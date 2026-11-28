@@ -202,8 +202,28 @@ async fn organization_project_recovers_the_issue_after_the_repository_commits() 
         source::Outcome::Created { number: 4 }
     );
     let detail = format!("{root}/{project}");
+    let load_detail = async || {
+        for _ in 0..5 {
+            let response = h
+                .http
+                .get(format!("{}{detail}", h.origin))
+                .header(header::COOKIE, &alice)
+                .send()
+                .await
+                .unwrap();
+            if response.status() == StatusCode::CONFLICT {
+                let body: Value = response.json().await.unwrap();
+                assert_eq!(body["error"]["code"], "page_changed", "{body}");
+                continue;
+            }
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+            return serde_json::from_slice::<Value>(&response.bytes().await.unwrap()).unwrap();
+        }
+        panic!("Project detail stayed conflicted during background recovery");
+    };
     let try_archive = async || {
-        let view = h.json(&detail, &alice).await;
+        let view = load_detail().await;
         send(
             "commands",
             json!({
