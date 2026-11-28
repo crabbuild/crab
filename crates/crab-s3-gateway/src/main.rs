@@ -2,7 +2,6 @@ use std::path::PathBuf;
 
 use clap::Parser;
 use crab_storage::cdn::{CdnConsumer, is_read_evidence_target, observe_service_build};
-use tracing::Level;
 use tracing_subscriber::{
     EnvFilter, Layer as _, filter::filter_fn, layer::SubscriberExt as _,
     util::SubscriberInitExt as _,
@@ -34,7 +33,7 @@ async fn main() -> Result<(), Box<crab_s3_gateway::Error>> {
         .with_writer(std::io::stderr)
         .with_filter(filter_fn(|metadata| {
             !is_read_evidence_target(metadata.target())
-                && dependency_event_is_safe(metadata.target(), metadata.level())
+                && crab_s3_gateway::log_event_is_safe(metadata.target(), metadata.level())
         }));
     let evidence = tracing_subscriber::fmt::layer()
         .json()
@@ -77,17 +76,6 @@ async fn main() -> Result<(), Box<crab_s3_gateway::Error>> {
     Ok(())
 }
 
-fn dependency_event_is_safe(target: &str, level: &Level) -> bool {
-    if target != "s3s" && !target.starts_with("s3s::") {
-        return true;
-    }
-
-    // s3s debug events include complete signed requests and signature material.
-    // Its XML decoder also attaches raw malformed bodies to error events.
-    let raw_body_logger = target == "s3s::http::de" || target.starts_with("s3s::http::de::");
-    !raw_body_logger && matches!(*level, Level::ERROR | Level::WARN | Level::INFO)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -107,21 +95,5 @@ mod tests {
             }
             assert!(Args::try_parse_from(args).is_err(), "{flag}");
         }
-    }
-
-    #[test]
-    fn dependency_filter_cannot_expose_signed_requests_or_malformed_bodies() {
-        assert!(!dependency_event_is_safe("s3s::service", &Level::DEBUG));
-        assert!(!dependency_event_is_safe(
-            "s3s::ops::signature",
-            &Level::TRACE
-        ));
-        assert!(!dependency_event_is_safe("s3s::http::de", &Level::ERROR));
-        assert!(dependency_event_is_safe("s3s::service", &Level::ERROR));
-        assert!(dependency_event_is_safe(
-            "crab_s3_gateway::server",
-            &Level::DEBUG
-        ));
-        assert!(dependency_event_is_safe("s3store", &Level::DEBUG));
     }
 }

@@ -76,6 +76,15 @@ impl RequestBodyDigest {
 
 /// Serve the configured gateway until SIGINT or SIGTERM.
 pub async fn serve(config: Config) -> Result<()> {
+    serve_until(config, shutdown_signal()).await
+}
+
+/// Serve the configured gateway until `shutdown` completes, then drain.
+///
+/// A process hosting the gateway beside other services passes its own
+/// shutdown. The gateway keeps its own S3 and management listeners, limits,
+/// and drain either way, so hosted and standalone serving behave the same.
+pub async fn serve_until(config: Config, shutdown: impl Future<Output = ()>) -> Result<()> {
     config.validate()?;
     let endpoint_domain = config.endpoint_domain.clone();
     let max_in_flight_requests = config.max_in_flight_requests;
@@ -118,7 +127,6 @@ pub async fn serve(config: Config) -> Result<()> {
     let graceful = GracefulShutdown::new();
     tracing::info!(address = %listen_address, "Crab S3 gateway listening");
     tracing::info!(address = %management_address, "Crab S3 gateway management listener ready");
-    let shutdown = shutdown_signal();
     tokio::pin!(shutdown);
     let mut accept_error = None;
 
