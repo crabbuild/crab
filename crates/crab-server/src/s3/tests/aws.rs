@@ -4,9 +4,9 @@
 //! cargo test -p crab-server --lib s3::tests::aws -- --ignored --nocapture
 //! ```
 //!
-//! The CLI runs with an isolated home and configuration, path-style
-//! addressing, and a multipart threshold above every upload, since S3 writes
-//! do not accept multipart uploads yet.
+//! The CLI runs with an isolated home and configuration and path-style
+//! addressing. It keeps its default 8 MB multipart threshold, so larger files
+//! travel as multipart uploads and larger copies as UploadPartCopy.
 
 use std::path::Path;
 
@@ -50,7 +50,7 @@ async fn aws_cli_reads_and_writes_tenant_repositories() {
     let home = home.path();
     std::fs::write(
         home.join("config"),
-        "[default]\nregion = us-east-1\ns3 =\n    addressing_style = path\n    multipart_threshold = 32MB\n",
+        "[default]\nregion = us-east-1\ns3 =\n    addressing_style = path\n",
     )
     .unwrap();
     std::fs::write(home.join("credentials"), "").unwrap();
@@ -109,6 +109,31 @@ async fn aws_cli_reads_and_writes_tenant_repositories() {
     .await;
     assert!(head.contains("\"ContentLength\": 3145728"), "{head}");
 
+    // Twenty megabytes travel as a three-part multipart upload.
+    let large: Vec<u8> = (0..20 * 1024 * 1024)
+        .map(|index| (index % 241) as u8)
+        .collect();
+    std::fs::write(home.join("large.bin"), &large).unwrap();
+    run(&["s3", "cp", "large.bin", "s3://team/private/data/large.bin"]).await;
+    // The CLI copies it with UploadPartCopy ranges into a new upload.
+    run(&[
+        "s3",
+        "cp",
+        "s3://team/private/data/large.bin",
+        "s3://team/private/data/copy/large.bin",
+    ])
+    .await;
+    run(&[
+        "s3",
+        "cp",
+        "s3://team/private/data/copy/large.bin",
+        "large-copy.bin",
+    ])
+    .await;
+    assert_eq!(std::fs::read(home.join("large-copy.bin")).unwrap(), large);
+    run(&["s3", "rm", "--recursive", "s3://team/private/data/copy/"]).await;
+    run(&["s3", "rm", "s3://team/private/data/large.bin"]).await;
+
     run(&["s3", "sync", "batch", "s3://team/private/data/batch/"]).await;
     let listed = run(&["s3", "ls", "s3://team/private/data/batch/"]).await;
     for name in ["a.csv", "b.csv", "c.csv"] {
@@ -125,7 +150,7 @@ async fn aws_cli_reads_and_writes_tenant_repositories() {
     ])
     .await;
     assert!(deleted.contains("private/data/data/data.bin"), "{deleted}");
-    // `aws s3 ls` exits 1 for an empty prefix; the API call lists no contents.
+    // Deleted LFS files keep their folders' tracking rules, as on the gateway.
     let listed = run(&[
         "s3api",
         "list-objects-v2",
@@ -133,8 +158,19 @@ async fn aws_cli_reads_and_writes_tenant_repositories() {
         "team",
         "--prefix",
         "private/data/",
+        "--query",
+        "Contents[].Key",
+        "--output",
+        "text",
     ])
     .await;
-    assert!(!listed.contains("\"Contents\""), "{listed}");
+    assert_eq!(
+        listed.split_whitespace().collect::<Vec<_>>(),
+        [
+            "private/data/.gitattributes",
+            "private/data/data/.gitattributes"
+        ],
+        "{listed}"
+    );
     h.close().await;
 }

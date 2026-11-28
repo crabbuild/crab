@@ -33,7 +33,12 @@ and migration limitations.
    catalog repositories: bucket = owner, key = `<repository>/<ref>/<path>` in
    the gateway's grammar (`crab_s3_gateway::{namespace, protocol}`). It
    admits through `app::membership` and writes only through
-   `receive::publish_objects`; keep S3 policy out of it.
+   `receive::publish_objects`; keep S3 policy out of it. Content over the
+   gateway's Git blob limit uploads to the repository's LFS store before its
+   pointer publishes; multipart state lives under
+   `.crab/http-server/v1/s3-uploads` in the storage root. An organization
+   turns S3 off with `s3_access` in its repository policy, which admission
+   reads as `app::Membership::s3_access`.
 3. `crates/crab-server/src/app.rs` — `admit / repository`: request repository/principal boundary and error mapping.
 4. `crates/crab-server/src/auth/mod.rs` — `Authentication`: identity and configuration; `auth/principal/` owns credentials and UUID-bound current grants; `auth/state.rs` owns durable sessions, `auth/http/mod.rs` owns login/session endpoints, and `auth/transport.rs` bounds provider requests.
    `auth/personal_tokens/` owns account-bound personal access tokens for

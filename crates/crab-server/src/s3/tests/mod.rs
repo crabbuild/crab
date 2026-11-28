@@ -88,6 +88,18 @@ fn signed(
     body: &[u8],
     key: &Key,
 ) -> reqwest::RequestBuilder {
+    signed_with(h, method, url, body, key, &[])
+}
+
+/// A signed request that also signs `headers`, such as `x-amz-copy-source`.
+fn signed_with(
+    h: &Harness,
+    method: Method,
+    url: &str,
+    body: &[u8],
+    key: &Key,
+    headers: &[(&str, &str)],
+) -> reqwest::RequestBuilder {
     let url = url::Url::parse(url).unwrap();
     let now = time::OffsetDateTime::now_utc();
     let date = format!(
@@ -109,9 +121,28 @@ fn signed(
         .map(|(name, value)| format!("{}={}", encode(&name), encode(&value)))
         .collect();
     query.sort();
-    let signed_headers = "host;x-amz-content-sha256;x-amz-date";
+    let mut signed: Vec<(String, String)> = vec![
+        ("host".into(), host),
+        ("x-amz-content-sha256".into(), payload.clone()),
+        ("x-amz-date".into(), amz_date.clone()),
+    ];
+    signed.extend(
+        headers
+            .iter()
+            .map(|(name, value)| (name.to_ascii_lowercase(), (*value).to_owned())),
+    );
+    signed.sort();
+    let signed_headers = signed
+        .iter()
+        .map(|(name, _)| name.as_str())
+        .collect::<Vec<_>>()
+        .join(";");
+    let canonical_headers: String = signed
+        .iter()
+        .map(|(name, value)| format!("{name}:{value}\n"))
+        .collect();
     let canonical = format!(
-        "{method}\n{}\n{}\nhost:{host}\nx-amz-content-sha256:{payload}\nx-amz-date:{amz_date}\n\n{signed_headers}\n{payload}",
+        "{method}\n{}\n{}\n{canonical_headers}\n{signed_headers}\n{payload}",
         url.path(),
         query.join("&"),
     );
@@ -125,10 +156,15 @@ fn signed(
         |key, part| hmac(&key, part),
     );
     let signature = hex(&hmac(&signing_key, &string_to_sign));
-    h.http
+    let mut request = h
+        .http
         .request(method, url.as_str())
         .header("x-amz-date", amz_date)
-        .header("x-amz-content-sha256", payload)
+        .header("x-amz-content-sha256", payload);
+    for (name, value) in headers {
+        request = request.header(*name, *value);
+    }
+    request
         .header(
             "authorization",
             format!(
@@ -296,5 +332,344 @@ async fn members_without_write_access_cannot_publish() {
     let (status, body) = text(signed(&h, Method::PUT, &object, b"notes", &key)).await;
     assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
     assert!(body.contains("AccessDenied"), "{body}");
+    h.close().await;
+}
+
+/// The text of the first `<tag>` element in an S3 XML response.
+fn xml_value(body: &str, tag: &str) -> String {
+    let open = format!("<{tag}>");
+    let start = body
+        .find(&open)
+        .unwrap_or_else(|| panic!("{tag} in {body}"))
+        + open.len();
+    let end = body[start..].find(&format!("</{tag}>")).unwrap() + start;
+    body[start..end].replace("&quot;", "\"")
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn large_and_pointer_shaped_puts_become_lfs_objects() {
+    let h = Harness::with_ci_key("s3").await;
+    let alice = h.login().await;
+    let key = create_key(&h, &alice, "write").await;
+    let s3 = serve(&h).await;
+    let object = format!("{}/team/private/data/models/big.bin", s3.endpoint);
+    let content: Vec<u8> = (0..2 * 1024 * 1024 + 7)
+        .map(|index| (index % 251) as u8)
+        .collect();
+    let response = signed(&h, Method::PUT, &object, &content, &key)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let etag = response.headers()["etag"].to_str().unwrap().to_owned();
+    // The ETag names the LFS pointer blob that reads and listings report too.
+    let pointer = crab_git::LfsPointer {
+        oid: Sha256::digest(&content).into(),
+        size: content.len() as u64,
+        extensions: Vec::new(),
+    }
+    .serialize();
+    let pointer_oid = crab_remote::objects::object_id(gix_object::Kind::Blob, &pointer).unwrap();
+    assert_eq!(etag, format!("\"{pointer_oid}\""));
+    let response = signed(&h, Method::GET, &object, b"", &key)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()["etag"], etag.as_str());
+    assert_eq!(response.bytes().await.unwrap().as_ref(), content.as_slice());
+    let response = signed(&h, Method::GET, &object, b"", &key)
+        .header("range", "bytes=1048576-1048580")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT);
+    assert_eq!(
+        response.bytes().await.unwrap().as_ref(),
+        &content[1_048_576..=1_048_580]
+    );
+    // Git clients smudge the file because its folder's attributes track it.
+    let attributes = format!("{}/team/private/data/models/.gitattributes", s3.endpoint);
+    let (status, rules) = text(signed(&h, Method::GET, &attributes, b"", &key)).await;
+    assert_eq!(status, StatusCode::OK, "{rules}");
+    assert!(
+        rules.contains("\"/big.bin\" filter=lfs diff=lfs merge=lfs -text"),
+        "{rules}"
+    );
+
+    // Replacing an LFS file keeps it in LFS, even with small content.
+    let response = signed(&h, Method::PUT, &object, b"small", &key)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let blob = crab_remote::objects::object_id(gix_object::Kind::Blob, b"small").unwrap();
+    assert_ne!(response.headers()["etag"], format!("\"{blob}\"").as_str());
+    let response = signed(&h, Method::GET, &object, b"", &key)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.bytes().await.unwrap().as_ref(), b"small");
+
+    // Bytes shaped like a pointer read back as themselves.
+    let shaped = format!(
+        "version https://git-lfs.github.com/spec/v1\noid sha256:{}\nsize 3\n",
+        "a".repeat(64)
+    );
+    let notes = format!("{}/team/private/data/notes.txt", s3.endpoint);
+    let (status, body) = text(signed(&h, Method::PUT, &notes, shaped.as_bytes(), &key)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let response = signed(&h, Method::GET, &notes, b"", &key)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.bytes().await.unwrap().as_ref(), shaped.as_bytes());
+    h.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn multipart_uploads_publish_one_object_and_complete_idempotently() {
+    let h = Harness::with_ci_key("s3").await;
+    let alice = h.login().await;
+    let key = create_key(&h, &alice, "write").await;
+    let s3 = serve(&h).await;
+    let object = format!("{}/team/private/data/upload.bin", s3.endpoint);
+    let (status, body) = text(signed(
+        &h,
+        Method::POST,
+        &format!("{object}?uploads"),
+        b"",
+        &key,
+    ))
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let upload = xml_value(&body, "UploadId");
+    let first = vec![b'a'; 5 * 1024 * 1024];
+    let second = b"tail".to_vec();
+    let mut etags = Vec::new();
+    for (number, part) in [(1, &first), (2, &second)] {
+        let response = signed(
+            &h,
+            Method::PUT,
+            &format!("{object}?partNumber={number}&uploadId={upload}"),
+            part,
+            &key,
+        )
+        .send()
+        .await
+        .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        etags.push(response.headers()["etag"].to_str().unwrap().to_owned());
+    }
+    let (status, body) = text(signed(
+        &h,
+        Method::GET,
+        &format!("{object}?uploadId={upload}"),
+        b"",
+        &key,
+    ))
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body.contains("<PartNumber>2</PartNumber>"), "{body}");
+    let (status, body) = text(signed(
+        &h,
+        Method::GET,
+        &format!("{}/team?uploads", s3.endpoint),
+        b"",
+        &key,
+    ))
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body.contains(&upload), "{body}");
+
+    let complete = format!(
+        "<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>{}</ETag></Part><Part><PartNumber>2</PartNumber><ETag>{}</ETag></Part></CompleteMultipartUpload>",
+        etags[0], etags[1]
+    );
+    let url = format!("{object}?uploadId={upload}");
+    let (status, body) = text(signed(&h, Method::POST, &url, complete.as_bytes(), &key)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let etag = xml_value(&body, "ETag");
+    // A client retrying after a timeout gets the same object.
+    let (status, again) = text(signed(&h, Method::POST, &url, complete.as_bytes(), &key)).await;
+    assert_eq!(status, StatusCode::OK, "{again}");
+    assert_eq!(xml_value(&again, "ETag"), etag);
+    let response = signed(&h, Method::GET, &object, b"", &key)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.headers()["etag"], etag.as_str());
+    let original = [first, second].concat();
+    assert_eq!(
+        response.bytes().await.unwrap().as_ref(),
+        original.as_slice()
+    );
+
+    // UploadPartCopy assembles ranges of a stored object into a new one.
+    let copied = format!("{}/team/private/data/copied.bin", s3.endpoint);
+    let (status, body) = text(signed(
+        &h,
+        Method::POST,
+        &format!("{copied}?uploads"),
+        b"",
+        &key,
+    ))
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let copy_upload = xml_value(&body, "UploadId");
+    let mut copy_etags = Vec::new();
+    for (number, range) in [(1, "bytes=0-5242879"), (2, "bytes=5242880-5242883")] {
+        let (status, body) = text(signed_with(
+            &h,
+            Method::PUT,
+            &format!("{copied}?partNumber={number}&uploadId={copy_upload}"),
+            b"",
+            &key,
+            &[
+                ("x-amz-copy-source", "team/private/data/upload.bin"),
+                ("x-amz-copy-source-range", range),
+            ],
+        ))
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        copy_etags.push(xml_value(&body, "ETag"));
+    }
+    assert_eq!(copy_etags, etags);
+    let (status, body) = text(signed(
+        &h,
+        Method::POST,
+        &format!("{copied}?uploadId={copy_upload}"),
+        complete.as_bytes(),
+        &key,
+    ))
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(xml_value(&body, "ETag"), etag);
+
+    // An aborted upload is gone.
+    let (_, body) = text(signed(
+        &h,
+        Method::POST,
+        &format!("{object}?uploads"),
+        b"",
+        &key,
+    ))
+    .await;
+    let aborted = xml_value(&body, "UploadId");
+    let url = format!("{object}?uploadId={aborted}");
+    let (status, body) = text(signed(&h, Method::DELETE, &url, b"", &key)).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    let (status, body) = text(signed(&h, Method::GET, &url, b"", &key)).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert!(body.contains("NoSuchUpload"), "{body}");
+    h.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn copies_within_a_repository_reuse_the_stored_object() {
+    let h = Harness::with_ci_key("s3").await;
+    let alice = h.login().await;
+    let key = create_key(&h, &alice, "write").await;
+    let s3 = serve(&h).await;
+    let source = format!("{}/team/private/data/a.txt", s3.endpoint);
+    let response = signed(&h, Method::PUT, &source, b"copied\n", &key)
+        .send()
+        .await
+        .unwrap();
+    let etag = response.headers()["etag"].to_str().unwrap().to_owned();
+    // SDK copies read the source's tags first; objects carry none.
+    let (status, body) = text(signed(
+        &h,
+        Method::GET,
+        &format!("{source}?tagging"),
+        b"",
+        &key,
+    ))
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body.contains("TagSet") && !body.contains("<Tag>"), "{body}");
+    let copy = format!("{}/team/private/data/nested/b.txt", s3.endpoint);
+    let (status, body) = text(signed_with(
+        &h,
+        Method::PUT,
+        &copy,
+        b"",
+        &key,
+        &[("x-amz-copy-source", "team/private/data/a.txt")],
+    ))
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(xml_value(&body, "ETag"), etag);
+    let response = signed(&h, Method::GET, &copy, b"", &key)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.bytes().await.unwrap().as_ref(), b"copied\n");
+    h.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn organizations_can_turn_s3_access_off() {
+    use crate::catalog::{MembershipActor, OrganizationAccess};
+
+    let h = Harness::with_ci_key("s3").await;
+    let (organization, _, _) = crate::test_support::http::organizations::bootstrap(&h).await;
+    let repository = h.server.repositories.values()[0].clone();
+    let catalog = h.server.catalog().unwrap();
+    let revision = catalog
+        .membership("team", "private")
+        .await
+        .unwrap()
+        .revision;
+    catalog
+        .set_organization_access(
+            "team",
+            "private",
+            repository.id,
+            revision,
+            OrganizationAccess {
+                id: organization,
+                teams: Vec::new(),
+            },
+            MembershipActor {
+                issuer: h.provider.issuer.clone(),
+                subject: "test-operator".into(),
+            },
+        )
+        .await
+        .unwrap();
+    catalog.mark_cell_ready(repository.id).await.unwrap();
+    let (document, _) = catalog.load().await.unwrap();
+    h.server.install_catalog(document).await.unwrap();
+    let alice = h.login().await;
+    let key = create_key(&h, &alice, "write").await;
+    let s3 = serve(&h).await;
+    let object = format!("{}/team/private/data/a.txt", s3.endpoint);
+    let (status, body) = text(signed(&h, Method::PUT, &object, b"allowed", &key)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let path = format!("/api/organizations/{organization}/repository-policy");
+    let mut policy = h.json(&path, &alice).await;
+    assert_eq!(policy["s3_access"], true);
+    policy["s3_access"] = json!(false);
+    h.write(Method::PUT, &path, &alice, policy)
+        .await
+        .error_for_status()
+        .unwrap();
+    for method in [Method::PUT, Method::GET] {
+        let (status, body) = text(signed(&h, method.clone(), &object, b"", &key)).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{method}: {body}");
+        assert!(body.contains("turned off S3"), "{method}: {body}");
+    }
+    let (status, body) = text(signed(
+        &h,
+        Method::GET,
+        &format!("{}/", s3.endpoint),
+        b"",
+        &key,
+    ))
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(!body.contains("<Name>team</Name>"), "{body}");
     h.close().await;
 }

@@ -162,6 +162,7 @@ impl Tenants {
         let visible = visible_matching(&self.server, &principal, None, |_| true)
             .await
             .map_err(|error| response_error(error.into_response()))?;
+        let visible = self.s3_visible(&principal, visible).await?;
         let mut owners = BTreeMap::<String, Option<u64>>::new();
         for visible in &visible {
             let owner = &visible.repository.config.owner;
@@ -220,10 +221,38 @@ impl Tenants {
         })
         .await
         .map_err(|error| response_error(error.into_response()))?;
-        if visible.is_empty() {
+        if self.s3_visible(&reader, visible).await?.is_empty() {
             return Err(s3_error!(NoSuchBucket));
         }
         Ok(())
+    }
+
+    /// Drops repositories whose governing organization has turned S3 off,
+    /// as admission does for object requests, with one grant read per
+    /// organization.
+    async fn s3_visible(
+        &self,
+        principal: &Principal,
+        visible: Vec<crate::api::catalog::VisibleRepository>,
+    ) -> S3Result<Vec<crate::api::catalog::VisibleRepository>> {
+        let organizations = visible
+            .iter()
+            .filter_map(|visible| visible.repository.organization)
+            .map(|id| (id, false))
+            .collect();
+        let grants =
+            crate::repository::access::organization_grants(&self.server, principal, organizations)
+                .await
+                .map_err(|error| response_error(error.into_response()))?;
+        Ok(visible
+            .into_iter()
+            .filter(|visible| {
+                visible
+                    .repository
+                    .organization
+                    .is_none_or(|id| grants.get(&id).is_some_and(|grant| grant.s3_access))
+            })
+            .collect())
     }
 
     pub(super) async fn objects(
@@ -289,6 +318,7 @@ impl Tenants {
         })
         .await
         .map_err(|error| response_error(error.into_response()))?;
+        let visible = self.s3_visible(&reader, visible).await?;
         if visible.is_empty() {
             return Err(s3_error!(NoSuchBucket));
         }

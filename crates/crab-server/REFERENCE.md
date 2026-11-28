@@ -517,6 +517,22 @@ url = "https://s3.crab.example.com"  # optional
   publication closes.
 - **Region:** buckets report `us-east-1`. Signatures verify under any region.
 
+### Turn S3 access off
+
+S3 access is off unless the configuration has an `[s3]` listener. Without one
+the server opens no S3 port, the access key API answers that S3 is disabled,
+and **Settings → S3 access keys** says S3 is not enabled. Removing `[s3]` turns
+S3 off for every account; existing keys stop working and return if it comes
+back.
+
+An organization can turn S3 off for its own repositories while the server
+keeps serving S3 to others. Organization owners clear **Allow S3 access to
+repositories** in **Settings → Member privileges**, or send `"s3_access": false`
+in `PUT /api/organizations/{id}/repository-policy`. The repositories it
+governs, members' personal forks of them included, then answer `AccessDenied`
+to every S3 request, whatever the key, and listings omit them. Git, the
+browser, and the APIs are unaffected. The setting is on by default.
+
 ### Create an S3 access key
 
 Open **Settings → S3 access keys**, or send `POST /api/s3-access-keys` from a
@@ -549,18 +565,11 @@ aws_access_key_id = CRAB0190F3C1A2B37000800000000000001A
 aws_secret_access_key = <secret access key>
 region = us-east-1
 endpoint_url = https://s3.crab.example.com
-s3 =
-    multipart_threshold = 32MB
 ```
-
-The AWS CLI and Boto3 split uploads above 8 MB into multipart uploads by
-default, which S3 writes do not accept yet. Raise the threshold to the 32 MiB
-write limit, as above for the CLI or with
-`TransferConfig(multipart_threshold=32 * 1024 * 1024)` in Boto3.
 
 ```sh
 aws --profile crab s3 ls s3://acme/datasets/main/
-aws --profile crab s3 cp report.csv s3://acme/datasets/main/reports/report.csv
+aws --profile crab s3 cp model.bin s3://acme/datasets/main/models/model.bin
 ```
 
 ### Address repositories, refs, and files
@@ -600,7 +609,8 @@ A read pins one commit of the requested ref and observes every write that
 completed before it.
 
 - **ETag:** the blob's Git object ID, quoted: 40 hexadecimal digits, not an
-  MD5 digest. A PUT returns the ETag later reads report.
+  MD5 digest. For a Git LFS or Crab file it names the pointer blob. A PUT or
+  completed multipart upload returns the ETag later reads report.
 - **Last-Modified:** the commit time of the pinned commit, so a commit changes
   it for every file of the branch.
 - **Ranges:** single byte ranges, and `partNumber=1`.
@@ -617,14 +627,15 @@ Symbolic links and submodules are not objects.
 
 ### Write objects
 
-PutObject, DeleteObject, and DeleteObjects publish through the same path as a
-browser edit, so rulesets, protected branches, archive state, LFS locks,
-attribution, and notifications apply as they do to a Git push. A refused
-publication answers `AccessDenied` with the policy's reason.
+PutObject, CopyObject, multipart uploads, DeleteObject, and DeleteObjects
+publish through the same path as a browser edit, so rulesets, protected
+branches, archive state, LFS locks, attribution, and notifications apply as
+they do to a Git push. A refused publication answers `AccessDenied` with the
+policy's reason.
 
 - **Commits:** each write publishes one commit authored by the account, named
-  `Put <path>` or `Delete <path>`. DeleteObjects publishes one commit per
-  repository branch.
+  `Put <path>`, `Copy <source> to <path>`, or `Delete <path>`. DeleteObjects
+  publishes one commit per repository branch.
 - **New branches:** a write to an absent branch creates it with a root commit,
   as on the S3 gateway.
 - **Concurrency:** a write builds on the current branch head. When another
@@ -634,23 +645,72 @@ publication answers `AccessDenied` with the policy's reason.
 - **Conditions:** `If-None-Match: *` creates only, and `If-Match` replaces or
   deletes only the expected object, evaluated against the head the commit
   builds on.
-- **Size:** objects up to 32 MiB are stored as Git blobs. Larger uploads answer
-  `EntityTooLarge`; push those files with Git LFS.
+- **Representation:** content up to 1 MiB is a Git blob. Larger content, and
+  content that would read as a Git LFS or Crab pointer, becomes a Git LFS
+  object: the commit points the key at an LFS pointer and adds a literal rule
+  for the file to its folder's `.gitattributes`, so Git LFS clients check out
+  the content. Replacing an LFS file keeps it in LFS, and deleting one leaves
+  its rule in place.
+- **Size:** a PUT carries up to 5 GiB and a multipart upload up to 5 TiB,
+  within the storage provider's Git LFS object limit. Larger uploads answer
+  `EntityTooLarge`.
+- **Crab files:** a path holding a Crab stored file can be read, copied within
+  its repository, and deleted, but not replaced over S3 yet (`NotImplemented`).
 - **Integrity:** SigV4 payload hashes and chunk signatures are verified, and so
-  is `Content-MD5`. `x-amz-checksum-*` values are not verified yet.
-- **Metadata:** `Content-Type`, user metadata, and other object metadata are not
-  stored.
-- **Representation:** a path holding a Git LFS or Crab pointer can be deleted
-  but not replaced over S3 yet (`NotImplemented`).
+  are `Content-MD5` and `x-amz-checksum-*` values (CRC32, CRC32C, CRC64NVME,
+  SHA-1, and SHA-256) in headers or aws-chunked trailers. Checksums are not
+  stored, so reads do not return them.
+- **Metadata:** `Content-Type`, user metadata, tags, and other object metadata
+  are not stored. GetObjectTagging answers an empty tag set, which SDK copies
+  read before copying tags.
 - **Git structure:** a key cannot name a file where a folder exists, or a
   folder below a file (`InvalidRequest`).
-- **Capacity:** four writes run at a time per server; more answer `SlowDown`.
+- **Capacity:** four PutObject, CopyObject, and CompleteMultipartUpload
+  requests run at a time per server, including their uploads; more answer
+  `SlowDown`. Bodies larger than 1 MiB, parts included, stage on local disk
+  within the server's transfer staging budget.
+
+### Copy objects
+
+CopyObject copies a key from any repository the account can read to a branch
+it can write.
+
+- **Within a repository:** the copy reuses the stored object, so Git LFS and
+  Crab files stay stored, with the `.gitattributes` rule they need at the new
+  key.
+- **Across repositories:** the server reads the source content and writes it
+  under the destination's representation rules.
+- **Conditions:** `x-amz-copy-source-if-*` apply to the source, and
+  `If-Match` and `If-None-Match` to the destination as on PutObject.
+- **ETag:** the response carries the destination object's ETag.
+
+### Upload large files in parts
+
+Multipart uploads follow S3, so the AWS CLI and SDKs use them above their
+8 MB default threshold without configuration.
+
+- **Parts:** 1 to 10,000 parts of 5 MiB to 5 GiB, the last one smaller if
+  needed. A part's ETag is its MD5 digest. Parts live in the server's storage
+  root, so any replica accepts them.
+- **Completion:** CompleteMultipartUpload publishes one commit named
+  `Put <path>` from the listed parts in order, under the single PUT rules for
+  representation and conditions. A retried completion returns the same ETag.
+- **Checksums:** each part's checksums are verified on upload, and a
+  full-object checksum on completion. Composite checksums are not computed, so
+  a completion that sends one answers `InvalidDigest`.
+- **Copies:** UploadPartCopy copies a byte range of any object the account
+  can read into a part, so SDK copies above the multipart threshold work.
+- **Ownership:** an upload belongs to the account that started it, through
+  any of its keys, and every request re-checks the account's write access.
+  ListMultipartUploads lists the account's open uploads in a bucket.
+- **Expiry:** an upload, completed or not, is removed a week after it starts.
 
 ### Know what S3 access does not support
 
-Multipart upload, CopyObject, bucket creation and deletion, ACLs and policies,
-versioning, tagging, lifecycle rules, encryption options, Object Lock, and
-unsigned anonymous requests answer `NotImplemented` or `AccessDenied`.
+Bucket creation and deletion, ACLs and policies, versioning, tag writes,
+lifecycle rules, encryption options, Object Lock, composite checksums, and
+unsigned anonymous requests answer `NotImplemented`, `InvalidDigest`, or
+`AccessDenied`.
 
 ## Repository browser and application APIs
 
@@ -1020,7 +1080,9 @@ Organization owners can read and update `/api/organizations/{id}/repository-poli
 and configure it in **Settings → Member privileges**. Updates carry the saved
 `version`, `member_creation`, `member_transfer`, `member_deletion`, `private_forks`,
 `external_forks`, `baseline`
-(`null`, `read`, `write`, or `admin`), and `default_branch` (a short Git branch name).
+(`null`, `read`, `write`, or `admin`), `default_branch` (a short Git branch name),
+and `s3_access` ([S3 access](#turn-s3-access-off) to the organization's
+repositories, on by default).
 By default only owners can create, transfer, or delete repositories, and
 members have no base access. Owners review changes to base repository permissions
 before saving them in the browser. Current organization members receive those

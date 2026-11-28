@@ -1,33 +1,40 @@
 //! Object writes.
 //!
 //! Each successful write publishes one commit through native publication, so
-//! every policy that applies to a Git push applies to S3 writes too.
+//! every policy that applies to a Git push applies to S3 writes too. Content
+//! takes the representation [`Content::representation`] chooses, and a Git
+//! LFS object is uploaded before the commit that points at it.
 
-use std::{sync::Arc, time::Duration};
+use std::sync::Arc;
 
 use axum::response::IntoResponse;
 use base64::Engine as _;
 use crab_remote::objects::{TreeEdits, object_id};
 use crab_remote_git::{
     ContentClassification, EntryKind, EntryMode, Error as ReadError, GitPath, OperationContext,
-    OperationKind, RemoteGitRepository, Revision,
+    OperationKind, RemoteGitRepository, RemoteGitSnapshot, Revision,
 };
-use crab_s3_gateway::{namespace, protocol};
-use futures_util::StreamExt;
+use crab_s3_gateway::{
+    namespace,
+    protocol::{self, ConditionContext, Digests, RequestChecksums},
+};
 use gix_hash::ObjectId;
 use gix_object::{Kind, tree};
-use md5::{Digest, Md5};
 use s3s::{
     S3Error, S3ErrorCode, S3Request, S3Response, S3Result,
     dto::{
-        DeleteObjectInput, DeleteObjectOutput, DeleteObjectsInput, DeleteObjectsOutput,
-        DeletedObject, ETag, ETagCondition, Error as KeyError, PutObjectInput, PutObjectOutput,
-        StreamingBlob,
+        CopyObjectInput, CopyObjectOutput, CopyObjectResult, CopySource, DeleteObjectInput,
+        DeleteObjectOutput, DeleteObjectsInput, DeleteObjectsOutput, DeletedObject, ETag,
+        ETagCondition, Error as KeyError, PutObjectInput, PutObjectOutput, Timestamp,
     },
     s3_error,
 };
 
-use super::{Tenants, busy, principal, read_error, response_error, service_error, split_key};
+use super::{
+    Tenants, busy,
+    content::{Content, MAX_PUT_BYTES, Representation},
+    principal, read_error, response_error, service_error, split_key,
+};
 use crate::{
     auth::Principal,
     git::{
@@ -37,17 +44,13 @@ use crate::{
     repository::Repository,
 };
 
-/// Single-part writes up to this size store a Git blob. Larger content needs
-/// Git LFS, which S3 writes do not produce yet.
-const MAX_INLINE_OBJECT_BYTES: usize = 32 * 1024 * 1024;
-const BODY_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 // A write rebuilds on the new head when another writer moved the branch.
 const PUBLISH_ATTEMPTS: usize = 4;
 const MAX_DELETE_KEYS: usize = 1000;
 /// The empty blob's object ID, which a folder marker reports as its ETag.
 const EMPTY_BLOB: &str = "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391";
 
-fn read_only() -> S3Error {
+pub(super) fn read_only() -> S3Error {
     s3_error!(
         AccessDenied,
         "Tags and commits are read-only; write to a branch"
@@ -57,7 +60,7 @@ fn read_only() -> S3Error {
 impl Tenants {
     /// Admits a writer to one repository. A missing, unreadable, and
     /// read-only repository refuse alike, so writes reveal no repository.
-    async fn writer(
+    pub(super) async fn writer(
         &self,
         principal: &Principal,
         bucket: &str,
@@ -85,6 +88,7 @@ impl Tenants {
     ) -> S3Result<S3Response<PutObjectOutput>> {
         protocol::reject_put_extensions(&req.input)?;
         let principal = principal(&req)?;
+        let trailers = req.trailing_headers;
         let input = req.input;
         let (name, rest) = split_key(&input.key).ok_or_else(|| s3_error!(InvalidArgument))?;
         let marker =
@@ -114,9 +118,16 @@ impl Tenants {
         let _write = Arc::clone(&self.writes)
             .try_acquire_owned()
             .map_err(|_| busy())?;
-        let content = read_body(input.body, input.content_length).await?;
-        verify_md5(&content, input.content_md5.as_deref())?;
-        let oid = object_id(Kind::Blob, &content).map_err(|_| s3_error!(InternalError))?;
+        let mut checksums = RequestChecksums::from(&input);
+        let (content, digests) = Content::receive(
+            &self.server,
+            input.body,
+            input.content_length,
+            MAX_PUT_BYTES,
+        )
+        .await?;
+        checksums.merge_trailers(trailers.as_ref())?;
+        verify_digests(&digests, input.content_md5.as_deref(), &checksums)?;
         let message = format!("Put {}", display(&address.path));
         let edit = Edit {
             path: address.path,
@@ -126,10 +137,109 @@ impl Tenants {
                 if_none_match: input.if_none_match,
             },
         };
-        self.publish(&repository, writer, &branch, vec![edit], &message)
-            .await?;
+        let etag = self
+            .publish(&repository, writer, &branch, vec![edit], &message)
+            .await?
+            .ok_or_else(|| s3_error!(InternalError))?;
         Ok(S3Response::new(PutObjectOutput {
-            e_tag: Some(ETag::Strong(oid.to_string())),
+            e_tag: Some(ETag::Strong(etag)),
+            ..Default::default()
+        }))
+    }
+
+    /// Copies an object. Within one repository the copy reuses the stored
+    /// object, LFS and Crab content included; across repositories it
+    /// carries the content and takes the destination's representation.
+    pub(super) async fn copy(
+        &self,
+        req: S3Request<CopyObjectInput>,
+    ) -> S3Result<S3Response<CopyObjectOutput>> {
+        let input = &req.input;
+        protocol::reject_copy_extensions(input)?;
+        // Objects carry no tags here, so a copy cannot set them.
+        if input.tagging.is_some() {
+            return Err(s3_error!(NotImplemented));
+        }
+        let (if_match, if_none_match) = protocol::copy_destination_conditions(&req.headers)?;
+        let CopySource::Bucket {
+            bucket: source_bucket,
+            key: source_key,
+            version_id,
+        } = &input.copy_source
+        else {
+            return Err(s3_error!(NotImplemented));
+        };
+        if version_id.is_some() {
+            return Err(s3_error!(NotImplemented));
+        }
+        let principal = principal(&req)?;
+        let located = self
+            .locate(&principal, source_bucket, source_key, true)
+            .await?;
+        protocol::evaluate_conditions(
+            input.copy_source_if_match.as_ref(),
+            input.copy_source_if_none_match.as_ref(),
+            input.copy_source_if_modified_since.as_ref(),
+            input.copy_source_if_unmodified_since.as_ref(),
+            &located.etag(),
+            &located.modified,
+            ConditionContext::CopySource,
+        )?;
+        let (name, rest) = split_key(&input.key).ok_or_else(|| s3_error!(InvalidArgument))?;
+        if namespace::directory_marker_address(rest)
+            .map_err(protocol::namespace_error)?
+            .is_some()
+        {
+            return Err(s3_error!(
+                InvalidRequest,
+                "A key ending in / is a folder and cannot hold content"
+            ));
+        }
+        let address = namespace::object_address(rest).map_err(protocol::namespace_error)?;
+        let branch = address.branch.ok_or_else(read_only)?;
+        let (repository, writer) = self.writer(&principal, &input.bucket, name).await?;
+        let _write = Arc::clone(&self.writes)
+            .try_acquire_owned()
+            .map_err(|_| busy())?;
+        let change = if repository.id == located.repository.id {
+            Change::Link {
+                oid: located.metadata.oid,
+                mode: located.metadata.mode,
+                classification: located.metadata.classification,
+                if_match,
+                if_none_match,
+            }
+        } else {
+            let size = located.size();
+            let body = self.content_body(&located, None, None).await?;
+            let (content, _) = Content::receive(
+                &self.server,
+                Some(body),
+                i64::try_from(size).ok(),
+                MAX_PUT_BYTES,
+            )
+            .await?;
+            Change::Put {
+                content,
+                if_match,
+                if_none_match,
+            }
+        };
+        let message = format!("Copy {source_key} to {}", display(&address.path));
+        let edit = Edit {
+            path: address.path,
+            change,
+        };
+        let etag = self
+            .publish(&repository, writer, &branch, vec![edit], &message)
+            .await?
+            .ok_or_else(|| s3_error!(InternalError))?;
+        Ok(S3Response::new(CopyObjectOutput {
+            copy_object_result: Some(CopyObjectResult {
+                e_tag: Some(ETag::Strong(etag)),
+                last_modified: Some(Timestamp::from(std::time::SystemTime::now())),
+                ..Default::default()
+            }),
             ..Default::default()
         }))
     }
@@ -232,7 +342,7 @@ impl Tenants {
             }
             .await;
             match result {
-                Ok(()) => deleted.extend(keys),
+                Ok(_) => deleted.extend(keys),
                 Err(error) => errors.extend(keys.into_iter().map(|key| key_error(key, &error))),
             }
         }
@@ -252,22 +362,29 @@ impl Tenants {
     }
 
     /// Publishes one commit applying `edits` to `branch`, rebuilt on the new
-    /// head when another writer moves the branch first. Edits that change
-    /// nothing publish nothing.
-    async fn publish(
+    /// head when another writer moves the branch first, and returns the ETag
+    /// of the object a put or copy left. Edits that change nothing publish
+    /// nothing.
+    pub(super) async fn publish(
         &self,
         repository: &Repository,
         writer: Principal,
         branch: &str,
-        edits: Vec<Edit>,
+        mut edits: Vec<Edit>,
         message: &str,
-    ) -> S3Result<()> {
+    ) -> S3Result<Option<String>> {
         let actor =
             crate::app::actor(&writer).map_err(|error| response_error(error.into_response()))?;
+        for edit in &mut edits {
+            if let Change::Put { content, .. } = &mut edit.change {
+                content.upload_if_lfs(repository).await?;
+            }
+        }
         let key = (
             repository.config.owner.clone(),
             repository.config.name.clone(),
         );
+        let mut uploaded = false;
         let mut attempt = 0;
         loop {
             attempt += 1;
@@ -292,8 +409,20 @@ impl Tenants {
                 .await
                 .map_err(read_error)?;
             let built = build(&git, &operation, head, &edits, &actor, seconds, message).await;
-            let Some((commit, objects)) = finish(operation, built).await? else {
-                return Ok(());
+            let built = finish(operation, built).await?;
+            let etag = built.etag.map(|oid| oid.to_string());
+            // LFS bytes must exist before the pointer that names them
+            // publishes; small content becomes LFS only when it replaces LFS.
+            if built.lfs && !uploaded {
+                for edit in &edits {
+                    if let Change::Put { content, .. } = &edit.change {
+                        content.upload_lfs(repository).await?;
+                    }
+                }
+                uploaded = true;
+            }
+            let Some(commit) = built.commit else {
+                return Ok(etag);
             };
             let update = crab_git::receive_plan::RefUpdate {
                 name: branch.to_owned(),
@@ -305,12 +434,12 @@ impl Tenants {
                 writer.clone(),
                 key.clone(),
                 update,
-                objects,
+                built.objects,
                 None,
             )
             .await
             {
-                Ok(()) => return Ok(()),
+                Ok(()) => return Ok(etag),
                 Err(error) if branch_moved(&error) && attempt < PUBLISH_ATTEMPTS => continue,
                 Err(error) => return Err(publication_error(&error)),
             }
@@ -318,9 +447,17 @@ impl Tenants {
     }
 }
 
-enum Change {
+pub(super) enum Change {
     Put {
-        content: Vec<u8>,
+        content: Content,
+        if_match: Option<ETagCondition>,
+        if_none_match: Option<ETagCondition>,
+    },
+    /// An object this repository already stores, as a same-repository copy.
+    Link {
+        oid: ObjectId,
+        mode: EntryMode,
+        classification: ContentClassification,
         if_match: Option<ETagCondition>,
         if_none_match: Option<ETagCondition>,
     },
@@ -329,9 +466,9 @@ enum Change {
     },
 }
 
-struct Edit {
-    path: GitPath,
-    change: Change,
+pub(super) struct Edit {
+    pub(super) path: GitPath,
+    pub(super) change: Change,
 }
 
 /// Why a write cannot apply to the head it builds on.
@@ -359,10 +496,20 @@ impl From<S3Error> for Refusal {
     }
 }
 
-type Built = Option<(ObjectId, Vec<(Kind, Vec<u8>)>)>;
+/// A commit built from a set of edits.
+struct Built {
+    /// The commit, or `None` when the tree is unchanged.
+    commit: Option<ObjectId>,
+    /// The commit's new objects; empty without a commit.
+    objects: Vec<(Kind, Vec<u8>)>,
+    /// The object a put or copy leaves at its key.
+    etag: Option<ObjectId>,
+    /// Whether a put stores its content as a Git LFS object.
+    lfs: bool,
+}
 
-/// Builds the commit applying `edits` to `head`, or `None` when the tree
-/// would not change. Conditions evaluate against `head`.
+/// Builds the commit applying `edits` to `head`. Conditions evaluate against
+/// `head`.
 async fn build(
     git: &RemoteGitRepository,
     operation: &OperationContext,
@@ -379,6 +526,8 @@ async fn build(
     let mut tree_edits = TreeEdits::default();
     let mut objects = Vec::new();
     let mut edited = false;
+    let mut etag = None;
+    let mut lfs = false;
     let mut changed = std::collections::BTreeSet::new();
     for edit in edits {
         let existing = match &snapshot {
@@ -398,64 +547,7 @@ async fn build(
         if !changed.insert(edit.path.as_bytes().to_vec()) {
             continue;
         }
-        match &edit.change {
-            Change::Put {
-                content,
-                if_match,
-                if_none_match,
-            } => {
-                let current = match existing {
-                    Existing::Blob(oid, mode, classification) => {
-                        if classification != ContentClassification::OrdinaryGit {
-                            return Err(s3_error!(
-                                NotImplemented,
-                                "S3 cannot replace a Git LFS or Crab stored file yet"
-                            )
-                            .into());
-                        }
-                        Some((oid, mode))
-                    }
-                    Existing::Absent => None,
-                    Existing::Other(EntryKind::Tree) => {
-                        return Err(s3_error!(
-                            InvalidRequest,
-                            "A folder already uses this key; Git cannot store both"
-                        )
-                        .into());
-                    }
-                    Existing::Other(_) => {
-                        return Err(s3_error!(
-                            InvalidRequest,
-                            "A link or submodule already uses this key"
-                        )
-                        .into());
-                    }
-                    Existing::UnderFile => {
-                        return Err(s3_error!(
-                            InvalidRequest,
-                            "A file already uses a folder in this key; Git cannot store both"
-                        )
-                        .into());
-                    }
-                };
-                write_conditions(
-                    current.map(|(oid, _)| oid),
-                    if_match.as_ref(),
-                    if_none_match.as_ref(),
-                )?;
-                let oid =
-                    object_id(Kind::Blob, content).map_err(crab_remote::objects::Error::from)?;
-                if current.is_some_and(|(current, _)| current == oid) {
-                    continue;
-                }
-                let mode = match current {
-                    Some((_, EntryMode::Executable)) => tree::EntryKind::BlobExecutable,
-                    _ => tree::EntryKind::Blob,
-                };
-                objects.push((Kind::Blob, content.clone()));
-                tree_edits.insert(&edit.path, Some((mode.into(), oid)))?;
-                edited = true;
-            }
+        let (oid, mode, track) = match &edit.change {
             Change::Delete { if_match } => {
                 let Existing::Blob(oid, _, _) = existing else {
                     // Deleting an absent key succeeds, as on S3.
@@ -467,11 +559,107 @@ async fn build(
                 write_conditions(Some(oid), if_match.as_ref(), None)?;
                 tree_edits.insert(&edit.path, None)?;
                 edited = true;
+                continue;
             }
+            Change::Put {
+                content,
+                if_match,
+                if_none_match,
+            } => {
+                let current = replaced(&existing)?;
+                write_conditions(
+                    current.map(|(oid, _, _)| oid),
+                    if_match.as_ref(),
+                    if_none_match.as_ref(),
+                )?;
+                let replaces_lfs = match current {
+                    Some((_, _, ContentClassification::LfsPointer)) => true,
+                    Some((_, _, ContentClassification::CrabPointer)) => {
+                        return Err(s3_error!(
+                            NotImplemented,
+                            "S3 cannot replace a Crab stored file yet; delete it first"
+                        )
+                        .into());
+                    }
+                    _ => false,
+                };
+                let (bytes, track) = match content.representation(replaces_lfs) {
+                    Representation::Blob(bytes) => (bytes.to_vec(), None),
+                    Representation::Lfs { track } => {
+                        lfs = true;
+                        (
+                            content.lfs_pointer(),
+                            track.then_some(protocol::lfs_attributes_line as fn(&[u8]) -> String),
+                        )
+                    }
+                };
+                let oid =
+                    object_id(Kind::Blob, &bytes).map_err(crab_remote::objects::Error::from)?;
+                etag = Some(oid);
+                if current.is_some_and(|(current, _, _)| current == oid) {
+                    continue;
+                }
+                objects.push((Kind::Blob, bytes));
+                let executable = current.is_some_and(|(_, mode, _)| mode == EntryMode::Executable);
+                (oid, executable, track)
+            }
+            Change::Link {
+                oid,
+                mode,
+                classification,
+                if_match,
+                if_none_match,
+            } => {
+                let current = replaced(&existing)?;
+                write_conditions(
+                    current.map(|(oid, _, _)| oid),
+                    if_match.as_ref(),
+                    if_none_match.as_ref(),
+                )?;
+                etag = Some(*oid);
+                if current.is_some_and(|(current, _, _)| current == *oid) {
+                    continue;
+                }
+                // A stored file stays stored at its new key only if Git
+                // clients filter that key too.
+                let track = match classification {
+                    ContentClassification::LfsPointer => {
+                        Some(protocol::lfs_attributes_line as fn(&[u8]) -> String)
+                    }
+                    ContentClassification::CrabPointer => {
+                        Some(protocol::crab_attributes_line as fn(&[u8]) -> String)
+                    }
+                    _ => None,
+                };
+                (*oid, *mode == EntryMode::Executable, track)
+            }
+        };
+        let kind = if mode {
+            tree::EntryKind::BlobExecutable
+        } else {
+            tree::EntryKind::Blob
+        };
+        tree_edits.insert(&edit.path, Some((kind.into(), oid)))?;
+        if let Some(line) = track {
+            track_path(
+                snapshot.as_ref(),
+                operation,
+                &edit.path,
+                line,
+                &mut tree_edits,
+                &mut objects,
+            )
+            .await?;
         }
+        edited = true;
     }
     if !edited {
-        return Ok(None);
+        return Ok(Built {
+            commit: None,
+            objects: Vec::new(),
+            etag,
+            lfs,
+        });
     }
     let root = match &snapshot {
         Some(snapshot) => {
@@ -486,7 +674,101 @@ async fn build(
     let commit = commit_bytes(root, &parents, actor, message, seconds)?;
     let oid = object_id(Kind::Commit, &commit).map_err(crab_remote::objects::Error::from)?;
     objects.push((Kind::Commit, commit));
-    Ok(Some((oid, objects)))
+    Ok(Built {
+        commit: Some(oid),
+        objects,
+        etag,
+        lfs,
+    })
+}
+
+/// The blob a put or copy replaces, refusing keys Git cannot hold as files.
+fn replaced(
+    existing: &Existing,
+) -> Result<Option<(ObjectId, EntryMode, ContentClassification)>, Refusal> {
+    match existing {
+        Existing::Blob(oid, mode, classification) => Ok(Some((*oid, *mode, *classification))),
+        Existing::Absent => Ok(None),
+        Existing::Other(EntryKind::Tree) => Err(s3_error!(
+            InvalidRequest,
+            "A folder already uses this key; Git cannot store both"
+        )
+        .into()),
+        Existing::Other(_) => {
+            Err(s3_error!(InvalidRequest, "A link or submodule already uses this key").into())
+        }
+        Existing::UnderFile => Err(s3_error!(
+            InvalidRequest,
+            "A file already uses a folder in this key; Git cannot store both"
+        )
+        .into()),
+    }
+}
+
+/// Adds the literal `.gitattributes` rule that filters `path` to the file in
+/// its folder, unless that file has it already.
+async fn track_path(
+    snapshot: Option<&RemoteGitSnapshot>,
+    operation: &OperationContext,
+    path: &GitPath,
+    line: fn(&[u8]) -> String,
+    tree_edits: &mut TreeEdits,
+    objects: &mut Vec<(Kind, Vec<u8>)>,
+) -> Result<(), Refusal> {
+    let bytes = path.as_bytes();
+    let (attributes, filename) = match bytes.iter().rposition(|byte| *byte == b'/') {
+        Some(slash) => (
+            [&bytes[..=slash], b".gitattributes".as_slice()].concat(),
+            &bytes[slash + 1..],
+        ),
+        None => (b".gitattributes".to_vec(), bytes),
+    };
+    let attributes = GitPath::new(attributes)?;
+    let (mut current, kind) = match snapshot {
+        None => (Vec::new(), tree::EntryKind::Blob),
+        Some(snapshot) => match snapshot.entry(&attributes, operation).await? {
+            None => (Vec::new(), tree::EntryKind::Blob),
+            Some(entry) if entry.kind == EntryKind::Blob => {
+                let blob = snapshot.read_blob(&attributes, operation).await?;
+                if blob.metadata.classification != ContentClassification::OrdinaryGit {
+                    return Err(s3_error!(
+                        InvalidRequest,
+                        "This folder's .gitattributes is a stored file and cannot track the key"
+                    )
+                    .into());
+                }
+                let kind = if entry.mode == EntryMode::Executable {
+                    tree::EntryKind::BlobExecutable
+                } else {
+                    tree::EntryKind::Blob
+                };
+                (blob.bytes.to_vec(), kind)
+            }
+            Some(_) => {
+                return Err(s3_error!(
+                    InvalidRequest,
+                    "This folder's .gitattributes is not a file and cannot track the key"
+                )
+                .into());
+            }
+        },
+    };
+    let line = line(filename);
+    if current
+        .split(|byte| *byte == b'\n')
+        .any(|existing| existing.strip_suffix(b"\r").unwrap_or(existing) == line.as_bytes())
+    {
+        return Ok(());
+    }
+    if !current.is_empty() && !current.ends_with(b"\n") {
+        current.push(b'\n');
+    }
+    current.extend_from_slice(line.as_bytes());
+    current.push(b'\n');
+    let oid = object_id(Kind::Blob, &current).map_err(crab_remote::objects::Error::from)?;
+    objects.push((Kind::Blob, current));
+    tree_edits.insert(&attributes, Some((kind.into(), oid)))?;
+    Ok(())
 }
 
 /// What the head holds at an edited key.
@@ -583,7 +865,9 @@ fn publication_error(error: &ReceiveError) -> S3Error {
             S3ErrorCode::InvalidRequest,
             "The branch name conflicts with another branch",
         ),
-        ReceiveError::Busy => (S3ErrorCode::SlowDown, "Git writes are busy; retry shortly"),
+        ReceiveError::Busy | ReceiveError::Staging(crate::local_disk::Error::Busy(_)) => {
+            (S3ErrorCode::SlowDown, "Git writes are busy; retry shortly")
+        }
         ReceiveError::TooLarge => (S3ErrorCode::EntityTooLarge, "The commit is too large"),
         error if branch_moved(error) => (
             S3ErrorCode::OperationAborted,
@@ -610,54 +894,23 @@ fn key_error(key: String, error: &S3Error) -> KeyError {
 }
 
 /// A path for a commit message; non-UTF-8 bytes cannot reach S3 keys.
-fn display(path: &GitPath) -> String {
+pub(super) fn display(path: &GitPath) -> String {
     String::from_utf8_lossy(path.as_bytes()).into_owned()
 }
 
-/// Reads a write's content, bounded by the inline limit and an idle timeout.
-async fn read_body(body: Option<StreamingBlob>, declared: Option<i64>) -> S3Result<Vec<u8>> {
-    if declared.is_some_and(|length| length > MAX_INLINE_OBJECT_BYTES as i64) {
-        return Err(too_large());
-    }
-    let Some(mut body) = body else {
-        return Ok(Vec::new());
-    };
-    let mut content = Vec::new();
-    loop {
-        let chunk = tokio::time::timeout(BODY_IDLE_TIMEOUT, body.next())
-            .await
-            .map_err(|_| s3_error!(RequestTimeout))?;
-        let Some(chunk) = chunk else {
-            return Ok(content);
-        };
-        // s3s reports payload signature and hash failures as S3 errors.
-        let chunk = chunk.map_err(|error| match error.downcast::<S3Error>() {
-            Ok(error) => *error,
-            Err(_) => s3_error!(IncompleteBody),
-        })?;
-        if content.len() + chunk.len() > MAX_INLINE_OBJECT_BYTES {
-            return Err(too_large());
+/// Verifies `Content-MD5` and the `x-amz-checksum-*` values a write supplied.
+pub(super) fn verify_digests(
+    digests: &Digests,
+    content_md5: Option<&str>,
+    checksums: &RequestChecksums,
+) -> S3Result<()> {
+    if let Some(expected) = content_md5 {
+        let expected = base64::engine::general_purpose::STANDARD
+            .decode(expected)
+            .map_err(|_| s3_error!(InvalidDigest))?;
+        if expected.as_slice() != digests.md5 {
+            return Err(s3_error!(BadDigest));
         }
-        content.extend_from_slice(&chunk);
     }
-}
-
-fn too_large() -> S3Error {
-    s3_error!(
-        EntityTooLarge,
-        "S3 writes store Git blobs up to 32 MiB; push larger files with Git LFS"
-    )
-}
-
-fn verify_md5(content: &[u8], expected: Option<&str>) -> S3Result<()> {
-    let Some(expected) = expected else {
-        return Ok(());
-    };
-    let expected = base64::engine::general_purpose::STANDARD
-        .decode(expected)
-        .map_err(|_| s3_error!(InvalidDigest))?;
-    if expected.as_slice() != Md5::digest(content).as_slice() {
-        return Err(s3_error!(BadDigest));
-    }
-    Ok(())
+    checksums.verify(digests)
 }

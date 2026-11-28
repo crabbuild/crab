@@ -475,6 +475,9 @@ pub async fn serve(config: Config) -> Result<()> {
                   if let Err(error) = result { break Err(error); }
                   verified = true;
                   server.node_healthy.store(true, Ordering::Release);
+                  if server.s3.is_some() {
+                      background.spawn(crate::s3::multipart::sweep(server.clone()));
+                  }
                   s3 = s3_listener.take().map(|listener| {
                       tokio_util::task::AbortOnDropHandle::new(tokio::spawn(crate::s3::serve(
                           server.clone(),

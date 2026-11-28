@@ -159,6 +159,15 @@ A repository the account cannot read is indistinguishable from a missing one:
 listings omit it and object requests answer `NoSuchKey`. Writes to a missing,
 unreadable, or read-only repository all answer the same `AccessDenied`.
 
+An organization's repository policy carries `s3_access`, on by default. While
+it is off, every S3 request to a repository the organization governs, forks of
+its repositories included, answers `AccessDenied`, and listings omit those
+repositories, whatever the key and role. Object requests read the setting from
+the organization grant that admission already loads (`app::membership`), so
+the check adds no Cell read; a listing reads one grant per organization it
+shows. Members, outside collaborators, and readers of public repositories see
+the same policy. When the policy cannot be read, S3 access fails closed.
+
 `ListBuckets` lists the owners whose repositories the account is granted:
 public repositories alone never make another owner one of its buckets. Any
 bucket with a repository the account can read, public ones included, exists
@@ -186,9 +195,9 @@ so a read observes every write that completed before it.
 
 ## Writes
 
-Each successful PutObject, DeleteObject, or DeleteObjects request publishes
-one commit (per repository branch for DeleteObjects) through crab-server's
-native publication path. The server builds the blob, trees, and commit in
+Each successful PutObject, CopyObject, CompleteMultipartUpload, DeleteObject,
+or DeleteObjects request publishes one commit (per repository branch for
+DeleteObjects) through crab-server's native publication path. The server builds the blob, trees, and commit in
 process and publishes them exactly like the browser editor does
 (`receive::publish_objects`). Every policy that applies to a Git push therefore
 applies to S3 writes, and a refused publication returns `AccessDenied` with its
@@ -206,12 +215,68 @@ reason.
   deletes only the expected object. Both evaluate against the head the commit
   builds on.
 - **Refs:** tags and commit IDs are read-only.
-- **Representation:** phase 1 stores Git blobs up to 32 MiB and rejects larger
-  single-part uploads with `EntityTooLarge`. A path that holds a Git LFS or
-  Crab pointer can be deleted but not replaced, so S3 never silently turns a
-  stored file into a Git blob.
-- **Capacity:** content stays in memory until publication packs it, so four
-  writes run at a time per server.
+- **Representation:** the gateway's rule, through its shared `protocol`
+  module. Content up to 1 MiB that would not read back as a Git LFS or Crab
+  pointer is a Git blob. Larger content and pointer-shaped bytes become a Git
+  LFS object: the server uploads the object to the repository's LFS store, then
+  publishes a commit that points the key at its pointer and adds a literal
+  `.gitattributes` rule for the file to its folder. Git LFS clients therefore
+  check out the content, and a byte sequence shaped like a pointer never reads
+  back as another object. Replacing an LFS file keeps it in LFS. The object
+  precedes its pointer; when publication fails, Crab GC's grace period covers
+  it until collection.
+- **Crab files:** a path holding a Crab pointer can be deleted, copied within
+  its repository, and read, but not replaced: S3 never turns a Crab stored
+  file into a Git blob or LFS object. Replacing it needs Xet ingestion (phase 3).
+- **Integrity:** SigV4 payload hashes and chunk signatures, `Content-MD5`, and
+  `x-amz-checksum-*` values in headers or aws-chunked trailers are verified in
+  the same pass that receives the body. Checksums are not stored.
+- **Bodies:** content up to 1 MiB stays in memory; larger bodies spill to local
+  staging within the server's transfer budget and stream to the LFS store
+  before the commit is built. Publication reserves staging of its own, so a
+  staged body never outlives that point.
+- **Capacity:** four PutObject, CopyObject, and CompleteMultipartUpload
+  requests run at a time per server, including their transfers. More answer
+  `SlowDown`, which SDKs retry. Multipart parts upload outside that limit.
+
+### CopyObject
+
+A copy within one repository links the stored object at the new key, so Git
+LFS and Crab files stay stored without moving bytes, and adds the
+`.gitattributes` rule the file needs at its new key. A copy across
+repositories reads the source through the read path and writes it as a new
+object under the destination's representation rules. Source conditions
+(`x-amz-copy-source-if-*`) evaluate against the source commit, and
+destination `If-Match` and `If-None-Match` evaluate against the head the
+commit builds on, as for PutObject.
+
+### Multipart uploads
+
+Parts and upload records live under the storage root
+(`.crab/http-server/v1/s3-uploads`), so any replica accepts a part or
+completes an upload. Records are grouped by bucket, so ListMultipartUploads
+reads only that bucket's records. A part's bytes are addressed by their MD5,
+so a retried or replaced part never conflicts with bytes a record names, and
+the latest upload of a part number wins, as on S3. An upload answers only the
+account that started it, and every request on it re-admits the account as a
+writer, so revoked access or an organization's S3 switch also stops uploads
+under way.
+
+UploadPartCopy reads a byte range of any object the account can read through
+the same read path as GetObject and stores it as a part, so SDK copies above
+their multipart threshold work.
+
+GetObjectTagging answers an empty tag set for any readable object, because
+SDKs read the source's tags before a multipart copy.
+
+Completion hashes the listed parts in order, verifies a full-object checksum
+and `x-amz-mp-object-size` when the request sends them, and publishes the
+result through the single-PUT path, so representation, conditions, and policy
+are identical. A second pass streams the parts into the LFS store. The record
+keeps the published ETag, so a retried completion returns the same answer,
+and the parts are deleted. An hourly sweep removes every upload a week after
+it starts. Composite checksums would need each part's checksum at completion
+and are not computed.
 
 ## Serving
 
@@ -233,16 +298,28 @@ The listener starts after Cell verification, stops the server if it fails, and
 drains on shutdown before Git publication closes. The process log filter from
 the gateway applies, so signed requests never reach logs.
 
+S3 is off unless `[s3]` is configured: no listener opens, the access key API
+answers that S3 is disabled, and existing keys stop working until it returns.
+Operators turn S3 off for the whole server this way; an organization turns it
+off for its repositories with its policy.
+
 ## Phases
 
 | Phase | Scope |
 | --- | --- |
-| 1 | Account S3 keys and their settings page; the tenant namespace; ListBuckets, HeadBucket, GetBucketLocation, ListObjectsV2 and ListObjects, HeadObject and GetObject with ranges and conditions, PutObject up to 32 MiB, DeleteObject and DeleteObjects through native publication |
-| 2 | Large objects and pointer paths through Git LFS with `.gitattributes` rules; multipart upload; CopyObject; checksum headers and user metadata; per-path `Last-Modified` |
-| 3 | Anonymous reads of public repositories; stable ID-namespace bucket aliases for short handles; S3 request metrics |
+| 1 | Account S3 keys and their settings page; the tenant namespace; ListBuckets, HeadBucket, GetBucketLocation, ListObjectsV2 and ListObjects, HeadObject and GetObject with ranges and conditions, PutObject, DeleteObject and DeleteObjects through native publication |
+| 2 | Large and pointer-shaped objects through Git LFS with literal `.gitattributes` rules; multipart upload; CopyObject; `x-amz-checksum-*` verification; the organization S3 switch |
+| 3 | Xet ingestion so S3 can replace Crab stored files; user metadata; per-path `Last-Modified`; anonymous reads of public repositories; stable ID-namespace bucket aliases for short handles; S3 request metrics |
 
 Phase 1 acceptance: an unchanged S3 client lists the tenants, repositories,
 branches, and files an account can read; reads return byte-identical content
 for plain and LFS files; writes appear as attributed commits that Git clients
 fetch; a member without write access cannot publish; and a read key cannot
 publish.
+
+Phase 2 acceptance: the AWS CLI with its default settings uploads a file
+larger than its multipart threshold and downloads identical bytes; content
+above 1 MiB lands as a Git LFS object that Git LFS clients check out; a copy
+within a repository reuses the stored object; a retried completion returns
+the same ETag; and an organization that turns S3 off disappears from
+listings and refuses object requests.
