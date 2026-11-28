@@ -59,6 +59,8 @@ pub(crate) struct Server {
     pub(crate) cancellation: CancellationToken,
     pub(crate) receives: tokio_util::task::TaskTracker,
     pub(crate) auth: Option<Authentication>,
+    /// The S3 listener's settings, when this server serves S3.
+    pub(crate) s3: Option<crate::S3Config>,
     pub(crate) github_actions: Option<crate::api::GitHubActions>,
     pub(crate) webhook_sender: Option<webhooks::Sender>,
     pub(crate) email: Option<email::Sender>,
@@ -104,6 +106,7 @@ impl Server {
             cancellation: CancellationToken::new(),
             receives: tokio_util::task::TaskTracker::new(),
             auth: None,
+            s3: None,
             github_actions: None,
             webhook_sender: None,
             email: None,
@@ -341,6 +344,12 @@ pub async fn serve(config: Config) -> Result<()> {
     let listener = tokio::net::TcpListener::bind(config.listen).await?;
     let public_address = listener.local_addr()?;
     let management_listener = tokio::net::TcpListener::bind(config.management_listen).await?;
+    // Bind before Cell startup so a taken port fails fast; accept only after
+    // verification, like the public listener.
+    let mut s3_listener = match &config.s3 {
+        Some(s3) => Some(tokio::net::TcpListener::bind(s3.listen).await?),
+        None => None,
+    };
     let internal_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let internal_address = internal_listener.local_addr()?;
     let peer_work = tokio_util::task::TaskTracker::new();
@@ -401,6 +410,7 @@ pub async fn serve(config: Config) -> Result<()> {
         cancellation: cancellation.clone(),
         receives: tokio_util::task::TaskTracker::new(),
         auth,
+        s3: config.s3.clone(),
         github_actions,
         webhook_sender,
         email,
@@ -428,6 +438,8 @@ pub async fn serve(config: Config) -> Result<()> {
         )))
     });
     let mut s3_gateway_ended = false;
+    let mut s3: Option<tokio_util::task::AbortOnDropHandle<std::io::Result<()>>> = None;
+    let mut s3_ended = false;
     let mut background = tokio::task::JoinSet::new();
     let stop = cancellation.clone();
     let public_app = http::router(server.clone());
@@ -463,6 +475,13 @@ pub async fn serve(config: Config) -> Result<()> {
                   if let Err(error) = result { break Err(error); }
                   verified = true;
                   server.node_healthy.store(true, Ordering::Release);
+                  s3 = s3_listener.take().map(|listener| {
+                      tokio_util::task::AbortOnDropHandle::new(tokio::spawn(crate::s3::serve(
+                          server.clone(),
+                          listener,
+                          cancellation.clone().cancelled_owned(),
+                      )))
+                  });
                   let refresh = server.clone();
                   background.spawn(async move { background::refresh_catalog(refresh).await; Ok(()) });
                   let projection = server.clone();
@@ -490,7 +509,16 @@ pub async fn serve(config: Config) -> Result<()> {
                   break result.map_err(crate::Error::from).and_then(|result| result.map_err(Into::into))
                       .and(Err(crate::Error::Config("management listener stopped unexpectedly")));
               },
-              result = hosted_gateway(&mut s3_gateway), if !s3_gateway_ended => {
+              result = completion(&mut s3), if !s3_ended => {
+                  s3_ended = true;
+                  break match result {
+                      Ok(Ok(())) if cancellation.is_cancelled() => Ok(()),
+                      Ok(Ok(())) => Err(crate::Error::Config("S3 listener stopped unexpectedly")),
+                      Ok(Err(error)) => Err(error.into()),
+                      Err(error) => Err(error.into()),
+                  };
+              },
+              result = completion(&mut s3_gateway), if !s3_gateway_ended => {
                   s3_gateway_ended = true;
                   break match result {
                       Ok(Ok(())) if cancellation.is_cancelled() => Ok(()),
@@ -528,6 +556,14 @@ pub async fn serve(config: Config) -> Result<()> {
             Ok(())
         } else {
             public.await.map_err(crate::Error::from)
+        };
+        // S3 writes publish through receives, so S3 drains before they close.
+        let s3 = match s3 {
+            Some(task) if !s3_ended => task
+                .await
+                .map_err(crate::Error::from)
+                .and_then(|result| result.map_err(Into::into)),
+            _ => Ok(()),
         };
         // The gateway drains from the same cancellation as public HTTP.
         let s3_gateway = match s3_gateway {
@@ -581,6 +617,7 @@ pub async fn serve(config: Config) -> Result<()> {
         peer_work.wait().await;
         let peers = transport.shutdown().await;
         public_result
+            .and(s3)
             .and(s3_gateway)
             .and(retention)
             .and(maintenance)
@@ -595,10 +632,10 @@ pub async fn serve(config: Config) -> Result<()> {
     primary.and(cleaned)
 }
 
-/// The hosted S3 gateway's completion, or never when none is configured.
-async fn hosted_gateway(
-    task: &mut Option<tokio_util::task::AbortOnDropHandle<crab_s3_gateway::Result<()>>>,
-) -> std::result::Result<crab_s3_gateway::Result<()>, tokio::task::JoinError> {
+/// A hosted listener task's completion, or never while it is not running.
+async fn completion<T>(
+    task: &mut Option<tokio_util::task::AbortOnDropHandle<T>>,
+) -> std::result::Result<T, tokio::task::JoinError> {
     match task {
         Some(task) => task.await,
         None => std::future::pending().await,

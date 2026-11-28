@@ -15,23 +15,18 @@ use axum::{
     http::StatusCode,
     routing::{delete, get},
 };
-use bytes::Bytes;
-use crab_storage::StorageError;
-use futures_util::StreamExt;
-use object_store::path::Path as ObjectPath;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use super::{AuthError, AuthState, Authentication, Identity, Principal, key, now_epoch};
+use super::{
+    AuthError, Authentication, Identity, Principal,
+    account_credentials::{Credential, Issuance, Issued, expired, manager},
+    key, now_epoch,
+};
 use crate::{RepositoryAccess, server::Server};
 
 const PREFIX: &str = "crab_pat_";
 const RECORD_FORMAT: u8 = 1;
-const MAX_TOKENS: usize = 50;
-const MAX_NAME_CHARS: usize = 100;
-const MAX_LIFETIME_DAYS: u64 = 366;
-const DAY: u64 = 24 * 60 * 60;
-const ORPHAN_GRACE_SECONDS: u64 = 10 * 60;
 
 /// A GitHub classic OAuth scope that Crab enforces or explicitly accepts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize, Serialize)]
@@ -153,7 +148,25 @@ impl From<&StoredToken> for TokenSummary {
             scopes: token.scopes.iter().map(|scope| scope.as_str()).collect(),
             created_at: token.created_at,
             expires_at: token.expires_at,
-            expired: now_epoch().is_ok_and(|now| now >= token.expires_at),
+            expired: expired(token.expires_at),
+        }
+    }
+}
+
+impl Credential for StoredToken {
+    const RECORDS: &'static str = "personal-tokens";
+    const INDEX: &'static str = "identity-personal-tokens";
+    const INDEX_CONTEXT: &'static str = "crab identity personal tokens v1";
+
+    fn issued(&self) -> Issued<'_> {
+        Issued {
+            current: self.format == RECORD_FORMAT,
+            id: self.id,
+            issuer: &self.issuer,
+            subject: &self.subject,
+            created_at: self.created_at,
+            expires_at: self.expires_at,
+            account_revision: self.account_revision,
         }
     }
 }
@@ -168,100 +181,17 @@ fn parse(token: &str) -> Option<Uuid> {
     Uuid::parse_str(id).ok().filter(|id| !id.is_nil())
 }
 
-impl AuthState {
-    fn token_path(&self, id: Uuid) -> ObjectPath {
-        ObjectPath::from(format!(
-            "{}/personal-tokens/{}.json",
-            self.prefix,
-            id.simple()
-        ))
-    }
-
-    fn identity_tokens_prefix(&self, issuer: &str, subject: &str) -> ObjectPath {
-        let mut digest = blake3::Hasher::new_derive_key("crab identity personal tokens v1");
-        digest.update(&(issuer.len() as u64).to_le_bytes());
-        digest.update(issuer.as_bytes());
-        digest.update(subject.as_bytes());
-        ObjectPath::from(format!(
-            "{}/identity-personal-tokens/{}/",
-            self.prefix,
-            digest.finalize().to_hex()
-        ))
-    }
-
-    fn identity_token_path(&self, issuer: &str, subject: &str, id: Uuid) -> ObjectPath {
-        ObjectPath::from(format!(
-            "{}/{}",
-            self.identity_tokens_prefix(issuer, subject),
-            id.simple()
-        ))
-    }
-
-    async fn read_token(&self, id: Uuid) -> Result<Option<StoredToken>, AuthError> {
-        match self
-            .store
-            .get_with_etag_bounded(&self.token_path(id), 8 * 1024)
-            .await
-        {
-            Ok((body, _)) => {
-                let record: StoredToken = serde_json::from_slice(&body)?;
-                if record.format != RECORD_FORMAT || record.id != id {
-                    return Err(AuthError::Invalid);
-                }
-                Ok(Some(record))
-            }
-            Err(StorageError::NotFound { .. }) => Ok(None),
-            Err(error) => Err(error.into()),
-        }
-    }
-
-    async fn identity_token_ids(
-        &self,
-        issuer: &str,
-        subject: &str,
-    ) -> Result<Vec<(Uuid, u64)>, AuthError> {
-        let mut entries = self
-            .store
-            .list_stream(&self.identity_tokens_prefix(issuer, subject));
-        let mut ids = Vec::new();
-        while let Some(entry) = entries.next().await {
-            let entry = entry?;
-            // Bound the listing even if the index was written past the cap.
-            if ids.len() > MAX_TOKENS {
-                break;
-            }
-            if let Some(id) = entry
-                .location
-                .filename()
-                .and_then(|name| Uuid::try_parse(name).ok())
-            {
-                let written = u64::try_from(entry.last_modified.timestamp()).unwrap_or(0);
-                ids.push((id, written));
-            }
-        }
-        Ok(ids)
-    }
-}
-
 impl Authentication {
     /// Verifies a presented token against its record and the account's
     /// current lifecycle revision.
     pub(super) async fn verify_personal_token(&self, token: &str) -> Option<Principal> {
-        let id = parse(token)?;
-        let state = &self.state;
-        let record = state.read_token(id).await.ok()??;
-        // `blake3::Hash` equality is constant time.
-        if blake3::Hash::from_hex(&record.digest).ok()? != blake3::Hash::from_bytes(key(token))
-            || record.issuer != self.issuer()
-            || record.expires_at <= now_epoch().ok()?
-        {
-            return None;
-        }
-        let account = state
-            .account_state(&record.issuer, &record.subject)
+        let record: StoredToken = self
+            .state
+            .live_credential(self.issuer(), parse(token)?)
             .await
-            .ok()?;
-        if account.suspended || account.revision != record.account_revision {
+            .ok()??;
+        // `blake3::Hash` equality is constant time.
+        if blake3::Hash::from_hex(&record.digest).ok()? != blake3::Hash::from_bytes(key(token)) {
             return None;
         }
         let token = PersonalToken {
@@ -281,120 +211,44 @@ impl Authentication {
         identity: &Identity,
         request: CreateRequest,
     ) -> Result<Created, AuthError> {
-        let state = &self.state;
-        let account = state
-            .account_state(&identity.issuer, &identity.subject)
-            .await?;
-        if account.suspended {
-            return Err(AuthError::Suspended);
-        }
-        let name = request.name.trim().to_owned();
-        let lifetime = request.expires_in_days.unwrap_or(30);
         let scopes: BTreeSet<Scope> = request
             .scopes
             .iter()
             .map(|scope| Scope::parse(scope).ok_or(AuthError::Invalid))
             .collect::<Result<_, _>>()?;
-        if name.is_empty()
-            || name.chars().count() > MAX_NAME_CHARS
-            || name.chars().any(char::is_control)
-            || !(1..=MAX_LIFETIME_DAYS).contains(&lifetime)
-        {
-            return Err(AuthError::Invalid);
-        }
-        if state
-            .identity_token_ids(&identity.issuer, &identity.subject)
-            .await?
-            .len()
-            >= MAX_TOKENS
-        {
-            return Err(AuthError::Busy);
-        }
-        let id = Uuid::now_v7();
+        let Issuance {
+            id,
+            issuer,
+            subject,
+            account_name,
+            name,
+            created_at,
+            expires_at,
+            account_revision,
+        } = self
+            .state
+            .issue::<StoredToken>(identity, &request.name, request.expires_in_days)
+            .await?;
         let secret = blake3::Hash::from_bytes(rand::random());
         let token = format!("{PREFIX}{}.{secret}", id.simple());
-        let created_at = now_epoch()?;
         let record = StoredToken {
             format: RECORD_FORMAT,
             id,
             digest: blake3::Hash::from_bytes(key(&token)).to_hex().to_string(),
-            issuer: identity.issuer.clone(),
-            subject: identity.subject.clone(),
-            account_name: identity.name.chars().take(160).collect(),
+            issuer,
+            subject,
+            account_name,
             name,
             scopes,
             created_at,
-            expires_at: created_at + lifetime * DAY,
-            account_revision: account.revision,
+            expires_at,
+            account_revision,
         };
-        let index = state.identity_token_path(&identity.issuer, &identity.subject, id);
-        // Publish the index entry first so a crash never leaves a usable token
-        // that its account cannot list or revoke.
-        state.store.create_strict(&index, Bytes::new()).await?;
-        if let Err(error) = state
-            .store
-            .create_strict(
-                &state.token_path(id),
-                Bytes::from(serde_json::to_vec(&record)?),
-            )
-            .await
-        {
-            let _ = state.delete_if_present(&index).await;
-            return Err(error.into());
-        }
+        self.state.store_credential(&record).await?;
         Ok(Created {
             token,
             summary: TokenSummary::from(&record),
         })
-    }
-
-    async fn list_personal_tokens(
-        &self,
-        identity: &Identity,
-    ) -> Result<Vec<TokenSummary>, AuthError> {
-        let state = &self.state;
-        let mut summaries = Vec::new();
-        let now = now_epoch()?;
-        for (id, written) in state
-            .identity_token_ids(&identity.issuer, &identity.subject)
-            .await?
-        {
-            match state.read_token(id).await? {
-                Some(record)
-                    if record.issuer == identity.issuer && record.subject == identity.subject =>
-                {
-                    summaries.push(TokenSummary::from(&record));
-                }
-                // A creation that never published its record names no token.
-                // Collect it only after any in-flight creation must be done.
-                None if written + ORPHAN_GRACE_SECONDS < now => {
-                    state
-                        .delete_if_present(&state.identity_token_path(
-                            &identity.issuer,
-                            &identity.subject,
-                            id,
-                        ))
-                        .await?;
-                }
-                _ => {}
-            }
-        }
-        summaries.sort_by_key(|summary| std::cmp::Reverse(summary.created_at));
-        Ok(summaries)
-    }
-
-    async fn revoke_personal_token(&self, identity: &Identity, id: Uuid) -> Result<(), AuthError> {
-        let state = &self.state;
-        let index = state.identity_token_path(&identity.issuer, &identity.subject, id);
-        // Another account's token ID is indistinguishable from an absent one.
-        if let Some(record) = state.read_token(id).await?
-            && record.issuer == identity.issuer
-            && record.subject == identity.subject
-        {
-            // Deleting the record revokes the token; the index follows.
-            state.delete_if_present(&state.token_path(id)).await?;
-        }
-        state.delete_if_present(&index).await
     }
 }
 
@@ -422,22 +276,16 @@ pub(super) fn routes() -> Router<Arc<Server>> {
         .route("/api/personal-access-tokens/{id}", delete(revoke))
 }
 
-/// Only an interactive browser session can manage tokens. A token cannot
-/// mint, list, or revoke credentials, even for its own account.
-fn manager(server: &Server, principal: &Principal) -> Result<Identity, AuthError> {
-    if server.auth.is_none() || !principal.has_browser_session() {
-        return Err(AuthError::Invalid);
-    }
-    principal.identity().ok_or(AuthError::Invalid)
-}
-
 async fn list(
     State(server): State<Arc<Server>>,
     Extension(principal): Extension<Principal>,
 ) -> Result<Json<Vec<TokenSummary>>, AuthError> {
-    let identity = manager(&server, &principal)?;
-    let auth = server.auth.as_ref().ok_or(AuthError::Invalid)?;
-    Ok(Json(auth.list_personal_tokens(&identity).await?))
+    let (auth, identity) = manager(&server, &principal)?;
+    let tokens = auth
+        .state
+        .list_credentials::<StoredToken>(&identity)
+        .await?;
+    Ok(Json(tokens.iter().map(TokenSummary::from).collect()))
 }
 
 async fn create(
@@ -445,8 +293,7 @@ async fn create(
     Extension(principal): Extension<Principal>,
     Json(request): Json<CreateRequest>,
 ) -> Result<(StatusCode, Json<Created>), AuthError> {
-    let identity = manager(&server, &principal)?;
-    let auth = server.auth.as_ref().ok_or(AuthError::Invalid)?;
+    let (auth, identity) = manager(&server, &principal)?;
     let created = auth.create_personal_token(&identity, request).await?;
     Ok((StatusCode::CREATED, Json(created)))
 }
@@ -456,8 +303,9 @@ async fn revoke(
     Extension(principal): Extension<Principal>,
     Path(id): Path<Uuid>,
 ) -> Result<StatusCode, AuthError> {
-    let identity = manager(&server, &principal)?;
-    let auth = server.auth.as_ref().ok_or(AuthError::Invalid)?;
-    auth.revoke_personal_token(&identity, id).await?;
+    let (auth, identity) = manager(&server, &principal)?;
+    auth.state
+        .revoke_credential::<StoredToken>(&identity, id)
+        .await?;
     Ok(StatusCode::NO_CONTENT)
 }

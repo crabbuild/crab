@@ -58,6 +58,7 @@ impl Host {
             notification_email: None,
             outbound_webhooks: vec![],
             s3_gateway: None,
+            s3: None,
         };
         let transport = crate::peer::PeerTransport::start(&tls).await.unwrap();
         let work = tokio_util::task::TaskTracker::new();

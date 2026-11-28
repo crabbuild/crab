@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+mod account_credentials;
 mod accounts;
 pub(crate) mod automation;
 mod backchannel_logout;
@@ -8,6 +9,7 @@ pub(crate) mod deploy_tokens;
 mod git_tokens;
 mod http;
 pub(crate) mod personal_tokens;
+pub(crate) mod s3_keys;
 pub(crate) mod scim;
 mod state;
 mod transport;
@@ -56,6 +58,8 @@ pub(crate) enum AuthError {
     Verification(#[source] Box<dyn std::error::Error + Send + Sync>),
     #[error("sign-in capacity exceeded")]
     Busy,
+    #[error("feature not enabled")]
+    Disabled,
     #[error("repository authorization unavailable")]
     Authority(#[source] Box<crate::app::Error>),
     #[error("identity provider request failed")]
@@ -103,6 +107,11 @@ impl IntoResponse for AuthError {
                 StatusCode::TOO_MANY_REQUESTS,
                 "sign_in_busy",
                 "Sign-in is busy. Try again shortly.",
+            ),
+            Self::Disabled => (
+                StatusCode::NOT_FOUND,
+                "not_enabled",
+                "This feature is not enabled on this server.",
             ),
             Self::Authority(_) => (
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -257,6 +266,7 @@ pub(crate) struct Authentication {
     cursor_key: [u8; 32],
     webhook_key: Option<[u8; 32]>,
     mirror_key: Option<[u8; 32]>,
+    s3_key: Option<[u8; 32]>,
     scim_key: Option<blake3::Hash>,
     scim_admission: Semaphore,
     admission: Semaphore,
@@ -307,7 +317,7 @@ impl Authentication {
                 Ok(ClientSecret::new(text.to_owned()))
             })
             .transpose()?;
-        let (cursor_key, webhook_key, mirror_key) = match &config.state_key_file {
+        let (cursor_key, webhook_key, mirror_key, s3_key) = match &config.state_key_file {
             Some(path) => {
                 let secret = std::fs::read(path).map_err(AuthError::provider)?;
                 if secret.len() < 32 {
@@ -323,9 +333,10 @@ impl Authentication {
                         "crab git mirror credential key v1",
                         &secret,
                     )),
+                    Some(blake3::derive_key("crab s3 access key secret v1", &secret)),
                 )
             }
-            None => (rand::random(), None, None),
+            None => (rand::random(), None, None, None),
         };
         let http = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
@@ -347,6 +358,7 @@ impl Authentication {
             cursor_key,
             webhook_key,
             mirror_key,
+            s3_key,
             scim_key,
             scim_admission: Semaphore::new(4),
             admission: Semaphore::new(8),
@@ -488,6 +500,7 @@ pub(crate) fn routes() -> axum::Router<std::sync::Arc<crate::server::Server>> {
                 .layer(axum::extract::DefaultBodyLimit::max(2048)),
         )
         .merge(personal_tokens::routes())
+        .merge(s3_keys::routes())
         .route("/api/session", get(session))
         .route("/auth/login", get(login))
         .route("/auth/callback", get(callback))

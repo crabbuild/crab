@@ -429,3 +429,44 @@ fn hosted_s3_gateway_config_loads_and_keeps_its_own_listeners() {
     config.s3_gateway = Some(gateway("127.0.0.1:8789"));
     assert!(matches!(config.s3_gateway(), Err(Error::Config(_))));
 }
+
+#[test]
+fn s3_listener_needs_a_state_key_its_own_port_and_a_root_url() {
+    let base = format!(
+        "listen='0.0.0.0:8788'\nmanagement_listen='0.0.0.0:8789'\n[storage]\nurl='s3://bucket/repositories'{CELLS}"
+    );
+    let identity = |state_key: &str| {
+        format!(
+            "\n[auth]\nissuer='https://identity.example/realm'\nclient_id='crab'\npublic_url='https://git.example'\n{state_key}\n"
+        )
+    };
+    let config = |state_key: &str, s3: &str| -> Config {
+        toml::from_str(&format!("{base}{}\n[s3]\n{s3}\n", identity(state_key))).unwrap()
+    };
+    let key = "state_key_file='/run/secrets/crab/state-key'";
+    assert!(config(key, "listen='0.0.0.0:9000'").validate().is_ok());
+    assert!(
+        config(key, "listen='0.0.0.0:9000'\nurl='https://s3.git.example'")
+            .validate()
+            .is_ok()
+    );
+    for (state_key, s3) in [
+        ("", "listen='0.0.0.0:9000'"),
+        (key, "listen='0.0.0.0:8788'"),
+        (key, "listen='0.0.0.0:8789'"),
+        (
+            key,
+            "listen='0.0.0.0:9000'\nurl='https://s3.git.example/path'",
+        ),
+        (key, "listen='0.0.0.0:9000'\nurl='ftp://s3.git.example'"),
+        (
+            key,
+            "listen='0.0.0.0:9000'\nurl='https://key:secret@s3.git.example'",
+        ),
+    ] {
+        assert!(
+            config(state_key, s3).validate().is_err(),
+            "{state_key} {s3}"
+        );
+    }
+}
