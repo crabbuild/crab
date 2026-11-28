@@ -33,6 +33,10 @@ pub(crate) struct Policy {
     pub external_forks: bool,
     #[serde(default)]
     pub member_visibility: bool,
+    /// Whether S3 clients may reach the organization's repositories. Policies
+    /// saved before this setting existed allow it, as new organizations do.
+    #[serde(default = "s3_access_allowed")]
+    pub s3_access: bool,
     pub baseline: Option<RepositoryAccess>,
     #[serde(default = "default_repository_branch")]
     pub default_branch: String,
@@ -49,10 +53,15 @@ impl Default for Policy {
             private_forks: false,
             external_forks: false,
             member_visibility: false,
+            s3_access: true,
             baseline: None,
             default_branch: default_repository_branch(),
         }
     }
+}
+
+const fn s3_access_allowed() -> bool {
+    true
 }
 
 impl Policy {

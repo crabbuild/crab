@@ -8,7 +8,7 @@ use super::{Action, representation, response_json};
 use crate::server::Server;
 use std::time::{Duration, Instant};
 
-pub(super) fn shared_cause(mut error: &Error) -> &Error {
+pub(crate) fn shared_cause(mut error: &Error) -> &Error {
     while let Error::SharedRead { source } = error {
         error = source;
     }

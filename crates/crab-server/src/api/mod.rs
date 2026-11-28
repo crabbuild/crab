@@ -1,10 +1,10 @@
 mod activity;
 mod archive;
-mod artifact_content;
+pub(crate) mod artifact_content;
 pub(crate) mod asset_transfer;
 mod assignees;
 mod branches;
-mod catalog;
+pub(crate) mod catalog;
 mod catalog_browse;
 mod checks;
 mod comment_visibility;
@@ -52,10 +52,10 @@ mod code_search;
 mod community_defaults;
 mod integrations;
 mod query;
-mod read_admission;
+pub(crate) mod read_admission;
 mod representation;
 mod response_json;
-mod revalidation;
+pub(crate) mod revalidation;
 pub(crate) use integrations::{GitHubActions, ci_git_path, webhook_path};
 pub(crate) use pulls::authorize_merge_publication;
 pub(crate) use pulls::authorize_suggestion_publication;
@@ -143,7 +143,7 @@ pub(crate) struct Parameters {
 }
 
 #[derive(Debug, thiserror::Error)]
-enum ApiError {
+pub(crate) enum ApiError {
     #[error("{0}")]
     Input(&'static str),
     #[error("remote Git operation failed")]

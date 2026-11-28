@@ -44,6 +44,7 @@ pub(crate) async fn serve(request: Request) -> Response {
             | "notifications"
             | "git-access"
             | "tokens"
+            | "s3-keys"
             | "organizations"
             | "repositories"
             | "saved-replies"

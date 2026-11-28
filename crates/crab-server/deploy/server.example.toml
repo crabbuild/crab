@@ -1,5 +1,8 @@
 listen = "0.0.0.0:8788"
 management_listen = "0.0.0.0:8789"
+# Also serve S3 clients from this process. The gateway configuration keeps its
+# own listeners, buckets, and access keys; see REFERENCE.md#host-the-s3-gateway.
+# s3_gateway = "/etc/crab/s3-gateway.toml"
 
 [cells]
 data_dir = "/var/lib/crab/cells"
@@ -28,3 +31,10 @@ client_secret_file = "/run/secrets/crab-oidc-client-secret"
 state_key_file = "/run/secrets/crab-state-key"
 # Require SCIM User provisioning for this issuer before sign-in.
 # scim_token_file = "/run/secrets/crab-scim-token"
+
+# Serve catalog repositories to S3 clients with accounts' S3 access keys:
+# s3://<owner>/<repository>/<ref>/<path>. Requires auth.state_key_file; see
+# REFERENCE.md#serve-s3-to-accounts.
+# [s3]
+# listen = "0.0.0.0:9000"
+# url = "https://s3.git.example.com"

@@ -7,8 +7,8 @@ description = "Self-hosted repository web application backed by Crab object stor
 publish = false
 
 [features]
-provider-cdn = ["dep:crab-auth-store", "crab-auth-store/operator-cdn", "dep:crab-cache", "dep:crab-cache-store", "crab-cache-store/lfs"]
-provider-cdn-qualification = ["provider-cdn", "crab-storage/provider-cdn-qualification"]
+provider-cdn = ["dep:crab-auth-store", "crab-auth-store/operator-cdn", "dep:crab-cache", "dep:crab-cache-store", "crab-cache-store/lfs", "crab-s3-gateway/provider-cdn"]
+provider-cdn-qualification = ["provider-cdn", "crab-storage/provider-cdn-qualification", "crab-s3-gateway/provider-cdn-qualification"]
 
 [dependencies]
 async-trait = { workspace = true }
@@ -43,6 +43,7 @@ http-body = "1"
 hyper = { version = "1", features = ["http1", "server"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 crab-remote-git = { workspace = true }
+crab-s3-gateway = { workspace = true }
 crab-storage = { workspace = true }
 ed25519-dalek = { workspace = true, features = ["pkcs8"] }
 rand = "0.9"
@@ -56,12 +57,14 @@ metrics = "0.24"
 metrics-exporter-prometheus = "0.16"
 rustls = "0.23"
 rustls-pemfile = "2"
+s3s = "=0.14.1"
 url = { version = "2", features = ["serde"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
 serde_yaml = { workspace = true }
 sha2 = "0.10"
 hmac = "0.12.1"
+md-5 = { workspace = true }
 sysinfo = "0.38.4"
 thiserror = { workspace = true }
 tikv-jemallocator = { version = "0.6", features = ["stats"] }

@@ -25,6 +25,21 @@ pub struct Config {
     pub notification_email: Option<NotificationEmailConfig>,
     #[serde(default)]
     pub outbound_webhooks: Vec<WebhookDestination>,
+    /// S3 gateway configuration this process serves beside the application.
+    /// The gateway keeps its own listeners, logical repositories, and access
+    /// keys, exactly as when it runs standalone.
+    pub s3_gateway: Option<PathBuf>,
+    pub s3: Option<S3Config>,
+}
+
+/// The S3 listener serving catalog repositories to accounts' S3 access keys.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct S3Config {
+    pub listen: SocketAddr,
+    /// The root URL S3 clients use. Hosts below it select a bucket with
+    /// virtual-hosted addressing; every other host uses path-style addressing.
+    pub url: Option<Url>,
 }
 
 /// Operator-approved outbound receiver for one repository UUID.
@@ -237,6 +252,30 @@ impl Config {
         Ok(config)
     }
 
+    /// Reads the S3 gateway configuration this process hosts, if any.
+    pub fn s3_gateway(&self) -> Result<Option<crab_s3_gateway::Config>> {
+        let Some(path) = &self.s3_gateway else {
+            return Ok(None);
+        };
+        let gateway = crab_s3_gateway::Config::read(path)?;
+        // Report a shared address as configuration, not as a bind failure
+        // midway through startup.
+        let own = [
+            Some(self.listen),
+            Some(self.management_listen),
+            self.s3.as_ref().map(|s3| s3.listen),
+        ];
+        if [gateway.listen, gateway.management_listen]
+            .iter()
+            .any(|address| own.contains(&Some(*address)))
+        {
+            return Err(Error::Config(
+                "S3 gateway listeners must differ from the server's own listeners",
+            ));
+        }
+        Ok(Some(gateway))
+    }
+
     /// Replaces the node-specific host advertised by the Cell peer listener.
     pub fn set_peer_advertise_host(&mut self, host: &str) -> Result<()> {
         let ipv6 = host
@@ -338,6 +377,9 @@ impl Config {
             return Err(Error::Config(
                 "public and management listeners must be different",
             ));
+        }
+        if let Some(s3) = &self.s3 {
+            validate_s3(s3, self)?;
         }
         validate_cells(&self.cells, self.management_listen)?;
         validate_import(&self.import)?;
@@ -471,6 +513,39 @@ fn validate_import(import: &ImportConfig) -> Result<()> {
                 "import.allowed_hosts contains an invalid host",
             ));
         }
+    }
+    Ok(())
+}
+
+fn validate_s3(s3: &S3Config, config: &Config) -> Result<()> {
+    if [config.listen, config.management_listen].contains(&s3.listen) {
+        return Err(Error::Config(
+            "s3.listen must differ from listen and management_listen",
+        ));
+    }
+    // Access key secrets derive from the shared state key, so every replica
+    // verifies the same signatures.
+    if config
+        .auth
+        .as_ref()
+        .is_none_or(|auth| auth.state_key_file.is_none())
+    {
+        return Err(Error::Config(
+            "S3 access requires browser authentication with a shared state key",
+        ));
+    }
+    if let Some(url) = &s3.url
+        && (!matches!(url.scheme(), "http" | "https")
+            || url.host_str().is_none()
+            || url.path() != "/"
+            || url.query().is_some()
+            || url.fragment().is_some()
+            || !url.username().is_empty()
+            || url.password().is_some())
+    {
+        return Err(Error::Config(
+            "s3.url must be an HTTP or HTTPS root URL without credentials",
+        ));
     }
     Ok(())
 }

@@ -25,6 +25,20 @@ and migration limitations.
    `src/cli/setup.rs` owns the private single-container configuration and stable
    peer identity; `deploy/entrypoint.sh` supervises its server/proxy lifecycle.
 2. `crates/crab-server/src/server/mod.rs` — `serve`: process composition and ordered shutdown; `src/server/http/mod.rs` composes routes and `src/repository/mod.rs` owns pinned reads and maintenance.
+   When `s3_gateway` is configured, `serve` hosts `crab_s3_gateway::serve_until`
+   in its lifecycle. The gateway keeps its own listeners, catalog, credentials,
+   limits, and drain; never route S3 traffic through the server's boundary or
+   add gateway policy here. Its repositories are not catalog repositories.
+   With `[s3]`, `serve` also runs `src/s3/`, the S3 protocol adapter for
+   catalog repositories: bucket = owner, key = `<repository>/<ref>/<path>` in
+   the gateway's grammar (`crab_s3_gateway::{namespace, protocol}`). It
+   admits through `app::membership` and writes only through
+   `receive::publish_objects`; keep S3 policy out of it. Content over the
+   gateway's Git blob limit uploads to the repository's LFS store before its
+   pointer publishes; multipart state lives under
+   `.crab/http-server/v1/s3-uploads` in the storage root. An organization
+   turns S3 off with `s3_access` in its repository policy, which admission
+   reads as `app::Membership::s3_access`.
 3. `crates/crab-server/src/app.rs` — `admit / repository`: request repository/principal boundary and error mapping.
 4. `crates/crab-server/src/auth/mod.rs` — `Authentication`: identity and configuration; `auth/principal/` owns credentials and UUID-bound current grants; `auth/state.rs` owns durable sessions, `auth/http/mod.rs` owns login/session endpoints, and `auth/transport.rs` bounds provider requests.
    `auth/personal_tokens/` owns account-bound personal access tokens for
@@ -33,6 +47,10 @@ and migration limitations.
    carry no OIDC group evidence; without `repo` scope they hold no member
    grant. The boundary accepts them only in the `Authorization` header of
    GitHub API requests and as the Basic password on Git transport.
+   `auth/s3_keys/` owns account-bound S3 access keys with the same lifecycle;
+   their secrets derive from the state key and a per-key salt, and only the S3
+   listener resolves them. `auth/account_credentials.rs` owns the record,
+   account index, issuance, and revocation both families share.
    `auth/deploy_tokens/` owns administrator issue and revoke plus Git-only
    authentication of read-only repository credentials. The repository Cell
    stores versioned digests and expiry. Authentication verifies each transport

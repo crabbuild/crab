@@ -46,6 +46,7 @@ import { organizationHref } from "@/lib/organization-route";
 import { ProfileAvatarPicker } from "./avatar-picker";
 import { ProfileForm } from "./form";
 import { PersonalAccessTokensSettingsPanel } from "./personal-access-tokens";
+import { S3AccessKeysSettingsPanel } from "./s3-access-keys";
 import { ReviewAvailabilitySettings } from "./review-availability";
 import { SavedReplies } from "./saved-replies";
 import {
@@ -64,6 +65,7 @@ export type SettingsSection =
   | "notifications"
   | "git-access"
   | "tokens"
+  | "s3-keys"
   | "organizations"
   | "repositories"
   | "review-availability"
@@ -169,6 +171,12 @@ export function ProfileSettings({
                 id: "tokens" as const,
                 href: "/-/settings/tokens",
                 label: "Personal access tokens",
+                Icon: KeyIcon,
+              },
+              {
+                id: "s3-keys" as const,
+                href: "/-/settings/s3-keys",
+                label: "S3 access keys",
                 Icon: KeyIcon,
               },
             ]
@@ -334,6 +342,8 @@ export function ProfileSettings({
             <GitAccessSettingsPanel session={session} />
           ) : section === "tokens" ? (
             <PersonalAccessTokensSettingsPanel session={session} />
+          ) : section === "s3-keys" ? (
+            <S3AccessKeysSettingsPanel session={session} />
           ) : section === "organizations" ? (
             <OrganizationsSettingsPanel csrf={csrf} />
           ) : section === "repositories" ? (

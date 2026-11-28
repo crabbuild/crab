@@ -6,10 +6,12 @@ mod auth;
 mod config;
 mod content;
 mod gateway;
+mod logging;
 mod metrics;
 mod multipart;
 mod mutation;
-mod namespace;
+pub mod namespace;
+pub mod protocol;
 mod repository;
 mod server;
 mod setup;
@@ -18,7 +20,8 @@ pub use config::{
     Config, CredentialConfig, LocalCacheConfig, RepositoryAccess, RepositoryConfig,
     RepositoryMember,
 };
-pub use server::{check_liveness, check_readiness, initialize, serve};
+pub use logging::log_event_is_safe;
+pub use server::{check_liveness, check_readiness, initialize, serve, serve_until};
 pub use setup::setup_container;
 
 /// Gateway startup, configuration, and runtime failures.

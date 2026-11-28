@@ -36,6 +36,7 @@ async function fixture(page: Page) {
       member_deletion: boolean;
       private_forks: boolean;
       member_visibility: boolean;
+      s3_access: boolean;
       baseline: "read" | "write" | "admin" | null;
       default_branch: string;
     };
@@ -70,6 +71,7 @@ async function fixture(page: Page) {
       member_deletion: false,
       private_forks: false,
       member_visibility: false,
+      s3_access: true,
       baseline: null,
       default_branch: "main",
     },
@@ -332,6 +334,9 @@ test("organization owners save repository policy from settings", async ({
       name: "Allow private forks in other organizations",
     })
     .check();
+  await page
+    .getByRole("checkbox", { name: "Allow S3 access to repositories" })
+    .uncheck();
   const savePolicy = page.getByRole("button", {
     name: "Save repository policy",
   });
@@ -359,6 +364,7 @@ test("organization owners save repository policy from settings", async ({
     private_forks: true,
     external_forks: true,
     member_visibility: false,
+    s3_access: false,
     baseline: "admin",
     default_branch: "trunk",
   });

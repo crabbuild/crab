@@ -79,6 +79,17 @@ enum Command {
         #[command(subcommand)]
         command: CellsCommand,
     },
+    /// Administer the S3 gateway this server hosts.
+    S3Gateway {
+        #[command(subcommand)]
+        command: S3GatewayCommand,
+    },
+}
+
+#[derive(Subcommand)]
+enum S3GatewayCommand {
+    /// Initialize the hosted gateway's configured repository prefixes.
+    Initialize,
 }
 
 #[derive(Subcommand)]
@@ -331,7 +342,10 @@ pub(super) async fn run() -> crab_server::Result<()> {
     let output = tracing_subscriber::fmt::layer()
         .with_target(false)
         .with_writer(std::io::stderr)
-        .with_filter(filter_fn(|event| !is_read_evidence_target(event.target())));
+        .with_filter(filter_fn(|event| {
+            !is_read_evidence_target(event.target())
+                && crab_s3_gateway::log_event_is_safe(event.target(), event.level())
+        }));
     let evidence = tracing_subscriber::fmt::layer()
         .json()
         .with_current_span(false)
@@ -365,13 +379,19 @@ pub(super) async fn run() -> crab_server::Result<()> {
     config.set_cell_failure_zone(arguments.cell_failure_zone.as_deref())?;
     match arguments.command.unwrap_or(Command::Serve) {
         Command::Serve => {
-            observe_service_build(
-                CdnConsumer::Server,
-                env!("CRAB_SERVICE_SOURCE_SHA"),
-                env!("CRAB_SERVICE_TARGET"),
-                env!("CRAB_SERVICE_PROFILE"),
-                env!("CRAB_SERVICE_FEATURES"),
-            );
+            let observe = |consumer| {
+                observe_service_build(
+                    consumer,
+                    env!("CRAB_SERVICE_SOURCE_SHA"),
+                    env!("CRAB_SERVICE_TARGET"),
+                    env!("CRAB_SERVICE_PROFILE"),
+                    env!("CRAB_SERVICE_FEATURES"),
+                );
+            };
+            observe(CdnConsumer::Server);
+            if config.s3_gateway.is_some() {
+                observe(CdnConsumer::S3Gateway);
+            }
             crab_server::serve(config).await
         }
         Command::Healthcheck => healthcheck(&config).await,
@@ -380,6 +400,14 @@ pub(super) async fn run() -> crab_server::Result<()> {
         Command::Accounts { command } => accounts(&config, command).await,
         Command::Repository { command } => repository(&config, command).await,
         Command::Cells { command } => cells(&config, command).await,
+        Command::S3Gateway {
+            command: S3GatewayCommand::Initialize,
+        } => {
+            let gateway = config
+                .s3_gateway()?
+                .ok_or(crab_server::Error::Config("s3_gateway is not configured"))?;
+            Ok(crab_s3_gateway::initialize(gateway).await?)
+        }
     }
 }
 
@@ -512,6 +540,11 @@ async fn cells(config: &crab_server::Config, command: CellsCommand) -> crab_serv
 
 async fn healthcheck(config: &crab_server::Config) -> crab_server::Result<()> {
     management_request(config, reqwest::Method::GET, "/readyz", None).await?;
+    // The hosted gateway reports liveness, as its standalone container does;
+    // repository readiness stays on its own management listener.
+    if let Some(gateway) = config.s3_gateway()? {
+        crab_s3_gateway::check_liveness(&gateway).await?;
+    }
     Ok(())
 }
 

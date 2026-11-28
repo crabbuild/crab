@@ -17,13 +17,20 @@ also apply.
 ## Code Map
 
 - `src/main.rs` — CLI selection, logging boundary, and process exit behavior.
+- `src/logging.rs` — the log filter every serving process applies, whether the
+  standalone binary or a host such as `crab-server`.
 - `src/server.rs` — S3 and management listeners, HTTP limits, probes, graceful
-  shutdown, and request/response observation.
+  shutdown, and request/response observation. `serve` is `serve_until` with
+  process signals; hosts pass their own shutdown and get the same service.
 - `src/config.rs` — strict TOML schema, secret-file checks, logical repository
   catalog, and startup validation.
 - `src/auth.rs` — access-key lookup, SigV4/SigV2 authentication material, and
   principal mapping.
 - `src/namespace.rs` — logical bucket, encoded ref, and Git path parsing.
+- `src/protocol.rs` — S3 conditions, listing encoding, ordered tree listing,
+  and unsupported-extension rules. `namespace` and `protocol` are public
+  because `crab-server`'s S3 adapter shares them, so a key and a condition
+  behave the same on both surfaces; change them as a cross-crate contract.
 - `src/repository.rs` — configured repository state and immutable read views.
 - `src/gateway.rs` — S3 operation implementation, authorization, response
   mapping, and admission ownership.
