@@ -25,6 +25,10 @@ pub struct Config {
     pub notification_email: Option<NotificationEmailConfig>,
     #[serde(default)]
     pub outbound_webhooks: Vec<WebhookDestination>,
+    /// S3 gateway configuration this process serves beside the application.
+    /// The gateway keeps its own listeners, logical repositories, and access
+    /// keys, exactly as when it runs standalone.
+    pub s3_gateway: Option<PathBuf>,
 }
 
 /// Operator-approved outbound receiver for one repository UUID.
@@ -235,6 +239,25 @@ impl Config {
         let config: Self = toml::from_str(&std::fs::read_to_string(path)?)?;
         config.validate()?;
         Ok(config)
+    }
+
+    /// Reads the S3 gateway configuration this process hosts, if any.
+    pub fn s3_gateway(&self) -> Result<Option<crab_s3_gateway::Config>> {
+        let Some(path) = &self.s3_gateway else {
+            return Ok(None);
+        };
+        let gateway = crab_s3_gateway::Config::read(path)?;
+        // Report a shared address as configuration, not as a bind failure
+        // midway through startup.
+        if [gateway.listen, gateway.management_listen]
+            .iter()
+            .any(|address| [self.listen, self.management_listen].contains(address))
+        {
+            return Err(Error::Config(
+                "S3 gateway listeners must differ from listen and management_listen",
+            ));
+        }
+        Ok(Some(gateway))
     }
 
     /// Replaces the node-specific host advertised by the Cell peer listener.

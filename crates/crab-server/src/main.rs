@@ -1,3 +1,7 @@
+// `main` awaits the whole server lifecycle, so this crate computes the same
+// deep async layouts as the library and needs the library's limit.
+#![recursion_limit = "256"]
+
 mod cli;
 
 // Cellar's pressure accounting and reclamation use jemalloc; without this,

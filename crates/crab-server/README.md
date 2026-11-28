@@ -487,6 +487,7 @@ boundary. [DESIGN.md](DESIGN.md) covers Git publication ownership.
 | Work on issues, pull requests, reviews, or merges | [Collaboration](REFERENCE.md#issues-pull-requests-and-reviews) |
 | Report CI results or enforce merge checks | [Statuses and checks](REFERENCE.md#commit-statuses-and-required-checks) |
 | Use the GitHub CLI and GitHub API clients | [GitHub API](REFERENCE.md#github-api-and-the-github-cli) |
+| Serve S3 clients from the same process | [Host the S3 gateway](REFERENCE.md#host-the-s3-gateway) |
 
 Pull request Files changed views support durable inline review threads in
 addition to the existing summary review. Members can anchor a comment to an

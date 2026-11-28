@@ -3192,6 +3192,7 @@ dependencies = [
  "crab-read",
  "crab-remote",
  "crab-remote-git",
+ "crab-s3-gateway",
  "crab-storage",
  "crab-workflow",
  "crab-write",

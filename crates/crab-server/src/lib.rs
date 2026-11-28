@@ -146,6 +146,8 @@ pub enum Error {
         #[source]
         source: reqwest::Error,
     },
+    #[error("hosted S3 gateway failed")]
+    S3Gateway(#[source] Box<crab_s3_gateway::Error>),
 }
 
 /// Server startup or lifecycle result.
@@ -154,6 +156,12 @@ pub type Result<T> = std::result::Result<T, Error>;
 impl From<crab_read::ReadError> for Error {
     fn from(source: crab_read::ReadError) -> Self {
         Self::Read(Box::new(source))
+    }
+}
+
+impl From<crab_s3_gateway::Error> for Error {
+    fn from(source: crab_s3_gateway::Error) -> Self {
+        Self::S3Gateway(Box::new(source))
     }
 }
 
