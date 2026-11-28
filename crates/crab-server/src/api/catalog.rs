@@ -258,8 +258,9 @@ pub(super) async fn list(
     Ok(Json(json!({"repositories":repositories})))
 }
 
-pub(super) struct VisibleRepository {
-    pub(super) repository: Arc<crate::repository::Repository>,
+pub(crate) struct VisibleRepository {
+    pub(crate) repository: Arc<crate::repository::Repository>,
+    pub(crate) created_at_ms: Option<u64>,
     pub(super) topics: Vec<String>,
     pub(super) homepage: String,
     pub(super) license: String,
@@ -267,7 +268,7 @@ pub(super) struct VisibleRepository {
     pub(super) metadata_updated_at_ms: Option<u64>,
     pub(super) team_access: Option<RepositoryAccess>,
     pub(super) team_access_inherited: bool,
-    pub(super) principal: Principal,
+    pub(crate) principal: Principal,
     pub(super) organization_owner: bool,
     can_create_at_visibility: bool,
     forking: Option<(bool, bool, crate::catalog::forking::Forking)>,
@@ -288,7 +289,7 @@ pub(super) async fn visible(
     .await
 }
 
-pub(super) async fn visible_matching(
+pub(crate) async fn visible_matching(
     server: &Server,
     principal: &Principal,
     team: Option<(Uuid, &[Uuid])>,
@@ -451,6 +452,7 @@ pub(super) async fn visible_matching(
                 record.attributes.is_template
             }),
             metadata_updated_at_ms: record.and_then(|record| record.metadata_updated_at_ms),
+            created_at_ms: record.and_then(|record| record.created_at_ms),
             repository,
             principal: current,
             organization_owner: organization.is_some_and(|grant| grant.owner),

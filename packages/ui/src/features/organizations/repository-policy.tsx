@@ -40,6 +40,7 @@ type Policy = {
   private_forks: boolean;
   external_forks?: boolean;
   member_visibility: boolean;
+  s3_access: boolean;
   baseline: BasePermission | null;
   default_branch: string;
 };
@@ -101,6 +102,7 @@ function PolicyForm({
   const [memberVisibility, setMemberVisibility] = useState(
     initial.member_visibility,
   );
+  const [s3Access, setS3Access] = useState(initial.s3_access);
   const [baseline, setBaseline] = useState(initial.baseline);
   const [defaultBranch, setDefaultBranch] = useState(initial.default_branch);
   const [notice, setNotice] = useState(false);
@@ -116,6 +118,7 @@ function PolicyForm({
     privateForks !== saved.private_forks ||
     externalForks !== (saved.external_forks ?? false) ||
     memberVisibility !== saved.member_visibility ||
+    s3Access !== saved.s3_access ||
     basePermissionsChanged ||
     defaultBranch !== saved.default_branch;
   async function save() {
@@ -128,6 +131,7 @@ function PolicyForm({
       private_forks: privateForks,
       ...(externalForks ? { external_forks: true } : {}),
       member_visibility: memberVisibility,
+      s3_access: s3Access,
       baseline,
       default_branch: defaultBranch,
     });
@@ -361,6 +365,28 @@ function PolicyForm({
             </FieldContent>
           </Field>
         )}
+        <Field orientation="horizontal">
+          <Checkbox
+            id="organization-s3-access"
+            aria-describedby="organization-s3-access-help"
+            checked={s3Access}
+            disabled={mutation.pending}
+            onCheckedChange={(value) => {
+              setS3Access(value === true);
+              setNotice(false);
+            }}
+          />
+          <FieldContent>
+            <FieldLabel htmlFor="organization-s3-access">
+              Allow S3 access to repositories
+            </FieldLabel>
+            <FieldDescription id="organization-s3-access-help">
+              Members can read and write this organization&apos;s repositories
+              with S3 access keys, up to their own permissions. Turning this off
+              blocks every S3 request to them.
+            </FieldDescription>
+          </FieldContent>
+        </Field>
         {notice && <p role="status">Repository policy saved.</p>}
         {mutation.error && (
           <p role="alert">

@@ -46,70 +46,32 @@ pub(crate) enum Error {
     Capacity(#[from] ScratchCapacityError),
 }
 
-pub(crate) struct Digests {
-    pub(crate) md5: [u8; 16],
-    pub(crate) sha1: [u8; 20],
-    pub(crate) sha256: [u8; 32],
-    pub(crate) crc32: u32,
-    pub(crate) crc32c: u32,
-    pub(crate) crc64nvme: u64,
-    pub(crate) blake3: [u8; 32],
-}
+pub(crate) use crate::protocol::Digests;
 
-pub(crate) struct Digester {
-    size: u64,
-    md5: md5::Md5,
-    sha1: sha1::Sha1,
-    sha256: sha2::Sha256,
-    crc32: crc_fast::Digest,
-    crc32c: crc_fast::Digest,
-    crc64nvme: crc_fast::Digest,
-    blake3: blake3::Hasher,
-}
+/// Request digests bounded by an operation's byte limit.
+pub(crate) struct Digester(crate::protocol::Digester);
 
 impl Digester {
     pub(crate) fn new() -> Self {
-        Self {
-            size: 0,
-            md5: md5::Md5::default(),
-            sha1: sha1::Sha1::default(),
-            sha256: sha2::Sha256::default(),
-            crc32: crc_fast::Digest::new(crc_fast::CrcAlgorithm::Crc32IsoHdlc),
-            crc32c: crc_fast::Digest::new(crc_fast::CrcAlgorithm::Crc32Iscsi),
-            crc64nvme: crc_fast::Digest::new(crc_fast::CrcAlgorithm::Crc64Nvme),
-            blake3: blake3::Hasher::new(),
-        }
+        Self(crate::protocol::Digester::new())
     }
 
     pub(crate) fn write(&mut self, bytes: &[u8], max_bytes: u64) -> Result<(), Error> {
-        let chunk_size = u64::try_from(bytes.len()).map_err(|_| Error::TooLarge)?;
-        self.size = self.size.checked_add(chunk_size).ok_or(Error::TooLarge)?;
-        if self.size > max_bytes {
+        let size = u64::try_from(bytes.len()).map_err(|_| Error::TooLarge)?;
+        if self
+            .0
+            .size()
+            .checked_add(size)
+            .is_none_or(|total| total > max_bytes)
+        {
             return Err(Error::TooLarge);
         }
-        md5::Digest::update(&mut self.md5, bytes);
-        sha1::Digest::update(&mut self.sha1, bytes);
-        sha2::Digest::update(&mut self.sha256, bytes);
-        self.crc32.update(bytes);
-        self.crc32c.update(bytes);
-        self.crc64nvme.update(bytes);
-        self.blake3.update(bytes);
+        self.0.update(bytes);
         Ok(())
     }
 
     pub(crate) fn finish(self) -> Result<(u64, Digests), Error> {
-        Ok((
-            self.size,
-            Digests {
-                md5: md5::Digest::finalize(self.md5).into(),
-                sha1: sha1::Digest::finalize(self.sha1).into(),
-                sha256: sha2::Digest::finalize(self.sha256).into(),
-                crc32: u32::try_from(self.crc32.finalize()).map_err(|_| Error::TooLarge)?,
-                crc32c: u32::try_from(self.crc32c.finalize()).map_err(|_| Error::TooLarge)?,
-                crc64nvme: self.crc64nvme.finalize(),
-                blake3: *self.blake3.finalize().as_bytes(),
-            },
-        ))
+        Ok(self.0.finish())
     }
 }
 
@@ -184,7 +146,7 @@ impl SpoolWriter {
     }
 
     pub(crate) fn size(&self) -> u64 {
-        self.digester.size
+        self.digester.0.size()
     }
 
     pub(crate) async fn finish(mut self) -> Result<Spool, Error> {

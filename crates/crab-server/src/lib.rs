@@ -17,6 +17,7 @@ mod metrics;
 mod peer;
 mod repository;
 mod resources;
+mod s3;
 mod server;
 mod storage_root;
 #[cfg(test)]
@@ -32,7 +33,7 @@ pub use cells::repository::search::index::{
 pub use config::{
     AuthProvider, BranchProtection, CellDurabilityMode, CellsConfig, Config, GitHubActionsBinding,
     GitHubActionsConfig, GitHubConfig, ImportConfig, NotificationEmailConfig, OidcConfig,
-    RepositoryAccess, RepositoryConfig, RepositoryGroup, RepositoryMember, StorageConfig,
+    RepositoryAccess, RepositoryConfig, RepositoryGroup, RepositoryMember, S3Config, StorageConfig,
     WebhookDestination,
 };
 pub use server::serve;

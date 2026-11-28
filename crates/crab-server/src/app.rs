@@ -1040,6 +1040,9 @@ pub(crate) struct Membership {
     organization_owner: bool,
     bypass_teams: Vec<uuid::Uuid>,
     organization_bypass_teams: Vec<uuid::Uuid>,
+    /// Whether the organization governing the repository lets S3 clients
+    /// reach it; true outside organizations. An unread policy refuses.
+    pub(crate) s3_access: bool,
 }
 
 impl Membership {
@@ -1243,6 +1246,7 @@ pub(crate) async fn membership(
             groups: Vec::new(),
             principal: principal.clone(),
             organization: repo.organization,
+            s3_access: repo.organization.is_none(),
             fork_destination: None,
             fork_creator: None,
             baseline: Default::default(),
@@ -1340,6 +1344,7 @@ pub(crate) async fn membership_for_config(
             groups: snapshot.groups,
             principal: principal.clone(),
             organization: None,
+            s3_access: organization.is_none() && snapshot.fork_destination.is_none(),
             fork_destination: None,
             fork_creator: None,
             baseline: snapshot.baseline,
@@ -1396,6 +1401,12 @@ pub(crate) async fn membership_for_config(
             )
             .with_public_visibility(snapshot.repository_id, snapshot.visibility.is_public())
     };
+    // S3 follows the organization that governs the repository: a fork's
+    // destination, else its owner.
+    let s3_access = snapshot
+        .fork_destination
+        .or(organization)
+        .is_none_or(|id| grants.get(&id).is_some_and(|grant| grant.s3_access));
     let grant = organization
         .and_then(|id| grants.remove(&id))
         .unwrap_or_default();
@@ -1423,6 +1434,7 @@ pub(crate) async fn membership_for_config(
         organization_owner,
         bypass_teams,
         organization_bypass_teams,
+        s3_access,
     })
 }
 

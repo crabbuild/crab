@@ -15,8 +15,9 @@ use crate::{app, auth::Principal, git::lfs, server::Server};
 
 mod native;
 
+/// Which pointer format a stored file uses.
 #[derive(Clone, Copy)]
-pub(super) enum Kind {
+pub(crate) enum Kind {
     Lfs,
     Crab,
 }
@@ -54,53 +55,10 @@ pub(super) async fn download(
     let Ok(_admission) = read_admission::acquire_bulk(&server) else {
         return Ok(read_admission::busy());
     };
-    let cancellation = server.cancellation.child_token();
-    let _cancel_on_drop = cancellation.clone().drop_guard();
-    let (git, captured, classification) = match kind {
-        Kind::Lfs => (
-            entry.revalidate(&server, &cancellation).await?.git,
-            None,
-            ContentClassification::LfsPointer,
-        ),
-        Kind::Crab => {
-            let capture = native::Capture::observe(&server, &entry.layout).await?;
-            let (view, git) = entry
-                .open_capsule_repository(&server, server.options, &cancellation)
-                .await?;
-            (
-                git,
-                Some((capture, view)),
-                ContentClassification::CrabPointer,
-            )
-        }
-    };
-    let operation = git.operation(OperationKind::Content, &cancellation).await?;
-    let pointer = async {
-        let snapshot = git.snapshot(&revision, &operation).await?;
-        let metadata = snapshot.blob_metadata(&path, &operation).await?;
-        if metadata.kind != EntryKind::Blob || metadata.classification != classification {
-            return Err(Error::PathNotFound);
-        }
-        operation.read_object(metadata.oid).await
-    }
-    .await;
-    let object = operation.finish(pointer).await?;
-    if let Err(error) = app::membership(&server, &principal, &entry).await {
-        return Ok(error.into_response());
-    }
-    // The verified commit and path supply the only allowed object identity and size.
-    let mut response = if let Some((capture, view)) = captured {
-        let pointer = crab_read::ArtifactPointer::parse(&object.data)?;
-        native::download(&server, &entry, capture, view, pointer, method, &headers).await?
-    } else {
-        let transfer = async {
-            let pointer = LfsPointer::parse(&object.data).map_err(lfs::Error::from)?;
-            lfs::validate_size(pointer.size, &entry.store)?;
-            lfs::download_object(&server, &entry, &pointer, method, &headers).await
-        }
-        .await;
-        transfer.into_response()
-    };
+    let mut response = stored_content(
+        &server, &principal, &entry, kind, &revision, &path, method, &headers,
+    )
+    .await?;
     response.headers_mut().insert(
         header::CACHE_CONTROL,
         HeaderValue::from_static("private, no-store"),
@@ -112,4 +70,65 @@ pub(super) async fn download(
         );
     }
     Ok(response)
+}
+
+/// Serves the content a pointer of `kind` at `path` in commit `revision`
+/// names, after the reader's current grant is confirmed. A path that is not
+/// such a pointer is not found.
+pub(crate) async fn stored_content(
+    server: &Server,
+    principal: &Principal,
+    entry: &crate::repository::Repository,
+    kind: Kind,
+    revision: &Revision,
+    path: &GitPath,
+    method: Method,
+    headers: &HeaderMap,
+) -> Result<Response, ApiError> {
+    let cancellation = server.cancellation.child_token();
+    let _cancel_on_drop = cancellation.clone().drop_guard();
+    let (git, captured, classification) = match kind {
+        Kind::Lfs => (
+            entry.revalidate(server, &cancellation).await?.git,
+            None,
+            ContentClassification::LfsPointer,
+        ),
+        Kind::Crab => {
+            let capture = native::Capture::observe(server, &entry.layout).await?;
+            let (view, git) = entry
+                .open_capsule_repository(server, server.options, &cancellation)
+                .await?;
+            (
+                git,
+                Some((capture, view)),
+                ContentClassification::CrabPointer,
+            )
+        }
+    };
+    let operation = git.operation(OperationKind::Content, &cancellation).await?;
+    let pointer = async {
+        let snapshot = git.snapshot(revision, &operation).await?;
+        let metadata = snapshot.blob_metadata(path, &operation).await?;
+        if metadata.kind != EntryKind::Blob || metadata.classification != classification {
+            return Err(Error::PathNotFound);
+        }
+        operation.read_object(metadata.oid).await
+    }
+    .await;
+    let object = operation.finish(pointer).await?;
+    if let Err(error) = app::membership(server, principal, entry).await {
+        return Ok(error.into_response());
+    }
+    // The verified commit and path supply the only allowed object identity and size.
+    if let Some((capture, view)) = captured {
+        let pointer = crab_read::ArtifactPointer::parse(&object.data)?;
+        return native::download(server, entry, capture, view, pointer, method, headers).await;
+    }
+    let transfer = async {
+        let pointer = LfsPointer::parse(&object.data).map_err(lfs::Error::from)?;
+        lfs::validate_size(pointer.size, &entry.store)?;
+        lfs::download_object(server, entry, &pointer, method, headers).await
+    }
+    .await;
+    Ok(transfer.into_response())
 }

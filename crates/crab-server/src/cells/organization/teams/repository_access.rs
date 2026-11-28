@@ -29,6 +29,9 @@ pub(crate) struct ActorTeams {
     pub external_forks: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub member_visibility: bool,
+    /// The organization's S3 policy; absent grants refuse S3 access.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub s3_access: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub baseline: Option<RepositoryAccess>,
     pub teams: Vec<Uuid>,
@@ -52,6 +55,7 @@ impl Read for RepositoryTeamsForActor {
                 private_forks: policy.private_forks,
                 external_forks: policy.external_forks,
                 member_visibility: policy.member_visibility,
+                s3_access: policy.s3_access,
                 baseline: policy.baseline,
                 ..ActorTeams::default()
             });
@@ -70,6 +74,7 @@ impl Read for RepositoryTeamsForActor {
             private_forks: policy.private_forks,
             external_forks: policy.external_forks,
             member_visibility: policy.member_visibility,
+            s3_access: policy.s3_access,
             baseline: policy.baseline,
             ..Default::default()
         };

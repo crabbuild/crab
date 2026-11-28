@@ -21,6 +21,7 @@ enum Credential {
     Local,
     User(Arc<Session>),
     Token(Arc<super::personal_tokens::PersonalToken>),
+    S3(Arc<super::s3_keys::S3Key>),
     Git(Arc<GitToken>),
     Automation(Arc<super::automation::Credential>),
     Deploy { expires_at: u64 },
@@ -82,6 +83,16 @@ impl Principal {
     pub(super) fn token(token: Arc<super::personal_tokens::PersonalToken>) -> Self {
         Self {
             credential: Credential::Token(token),
+            grant: None,
+            repository_scope: RepositoryScope::Unrestricted,
+            allow_public_reads: false,
+            public_read: None,
+        }
+    }
+
+    pub(super) fn s3_key(key: Arc<super::s3_keys::S3Key>) -> Self {
+        Self {
+            credential: Credential::S3(key),
             grant: None,
             repository_scope: RepositoryScope::Unrestricted,
             allow_public_reads: false,
@@ -272,16 +283,20 @@ impl Principal {
             Some(Self::user(Arc::clone(session)))
         } else if let Credential::Token(token) = &self.credential {
             Some(Self::token(Arc::clone(token)))
+        } else if let Credential::S3(key) = &self.credential {
+            Some(Self::s3_key(Arc::clone(key)))
         } else if self.is_local() {
             Some(Self::local())
         } else {
             None
         }
     }
-    /// Whether a human account is acting, through a browser session or its
-    /// own personal access token.
+    /// Whether a human account is acting, through a browser session or one
+    /// of its own personal access tokens or S3 access keys.
     pub(crate) fn is_user(&self) -> bool {
-        self.user_session().is_some() || self.personal_token().is_some()
+        self.user_session().is_some()
+            || self.personal_token().is_some()
+            || matches!(&self.credential, Credential::S3(key) if key.active())
     }
     pub(crate) fn is_git(&self) -> bool {
         matches!(
@@ -304,6 +319,7 @@ impl Principal {
             Credential::Local | Credential::Import(_) | Credential::AutoMerge(_) => true,
             Credential::User(session) => session.active(),
             Credential::Token(token) => token.active(),
+            Credential::S3(key) => key.active(),
             Credential::Git(token) => token.active(),
             Credential::Automation(credential) => credential.active(),
             Credential::Deploy { expires_at } => {
@@ -315,6 +331,7 @@ impl Principal {
         match &self.credential {
             Credential::User(session) if session.active() => Some(session.identity.clone()),
             Credential::Token(token) if token.active() => Some(token.identity().clone()),
+            Credential::S3(key) if key.active() => Some(key.identity().clone()),
             Credential::Git(token) if token.active() => Some(token.session.identity.clone()),
             Credential::Automation(credential) if credential.active() => {
                 Some(credential.identity())
@@ -368,6 +385,9 @@ impl Principal {
             Credential::Token(token) if token.active() => token
                 .ceiling()
                 .map(|ceiling| (token.identity(), &[][..], ceiling)),
+            // S3 keys carry no provider group evidence either; their scope
+            // caps the account's current role.
+            Credential::S3(key) if key.active() => Some((key.identity(), &[][..], key.ceiling())),
             Credential::Git(token)
                 if token.active()
                     && token.repository_id == repository

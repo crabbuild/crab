@@ -418,6 +418,14 @@ impl Harness {
         let address = listener.local_addr().unwrap();
         let origin = format!("http://{address}");
         let root = crate::storage_root::StorageRoot::memory(store.clone(), catalog_prefix);
+        // A shared state key is what S3 access needs; tests serve S3 themselves.
+        let s3 = auth_files
+            .as_ref()
+            .is_some_and(|files| files.state_key.is_some())
+            .then(|| crate::S3Config {
+                listen: std::net::SocketAddr::from(([127, 0, 0, 1], 0)),
+                url: None,
+            });
         let auth = if let Some(auth_files) = auth_files {
             let auth_config = if github {
                 crate::OidcConfig {
@@ -541,6 +549,7 @@ impl Harness {
             server.cursor_key = [7; 32];
             let webhook_key = auth.as_ref().and_then(|auth| auth.webhook_key().copied());
             server.auth = auth;
+            server.s3 = s3;
             server.github_actions = github_actions.map(|configure| configure(record.id));
             server.webhook_sender = Some({
                 let destinations: Vec<_> = webhook_endpoints

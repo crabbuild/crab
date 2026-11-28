@@ -17,7 +17,7 @@ use tokio::sync::{OwnedSemaphorePermit, TryAcquireError};
 use super::Action;
 use crate::server::Server;
 
-pub(super) struct Admission {
+pub(crate) struct Admission {
     _total: OwnedSemaphorePermit,
     _bulk: Option<OwnedSemaphorePermit>,
 }
@@ -33,8 +33,13 @@ pub(super) fn acquire(server: &Server, action: Action) -> Result<Admission, TryA
     reserve(server, bulk)
 }
 
-pub(super) fn acquire_bulk(server: &Server) -> Result<Admission, TryAcquireError> {
+pub(crate) fn acquire_bulk(server: &Server) -> Result<Admission, TryAcquireError> {
     reserve(server, true)
+}
+
+/// Admits a listing or metadata read, which never takes bulk capacity.
+pub(crate) fn acquire_metadata(server: &Server) -> Result<Admission, TryAcquireError> {
+    reserve(server, false)
 }
 
 pub(super) fn busy() -> Response {
@@ -106,7 +111,7 @@ impl http_body::Body for AdmittedBody {
     }
 }
 
-pub(super) fn retain(response: Response, admission: Admission) -> Response {
+pub(crate) fn retain(response: Response, admission: Admission) -> Response {
     let (parts, inner) = response.into_parts();
     Response::from_parts(
         parts,

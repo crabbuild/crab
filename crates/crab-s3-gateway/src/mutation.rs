@@ -18,6 +18,7 @@ use md5::Digest as _;
 use tokio::sync::{Notify, Semaphore, oneshot};
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
+use crate::protocol::lfs_attributes_line;
 use crate::{
     attributes,
     gateway::Repository,
@@ -3167,42 +3168,6 @@ async fn prepare_lfs_attributes(
         return Ok(None);
     }
     Ok(Some(LfsAttributesChange { object, mode }))
-}
-
-fn lfs_attributes_line(filename: &[u8]) -> String {
-    format!(
-        "{} filter=lfs diff=lfs merge=lfs -text",
-        quote_literal_attribute_pattern(filename)
-    )
-}
-
-fn quote_literal_attribute_pattern(filename: &[u8]) -> String {
-    let mut pattern = Vec::with_capacity(filename.len() + 1);
-    pattern.push(b'/');
-    for byte in filename {
-        if matches!(byte, b'\\' | b'*' | b'?' | b'[' | b']') {
-            pattern.push(b'\\');
-        }
-        pattern.push(*byte);
-    }
-
-    let mut quoted = String::with_capacity(pattern.len() + 2);
-    quoted.push('"');
-    for byte in pattern {
-        match byte {
-            b'"' => quoted.push_str("\\\""),
-            b'\\' => quoted.push_str("\\\\"),
-            0x20..=0x7e => quoted.push(char::from(byte)),
-            _ => {
-                quoted.push('\\');
-                quoted.push(char::from(b'0' + ((byte >> 6) & 0o7)));
-                quoted.push(char::from(b'0' + ((byte >> 3) & 0o7)));
-                quoted.push(char::from(b'0' + (byte & 0o7)));
-            }
-        }
-    }
-    quoted.push('"');
-    quoted
 }
 
 async fn load_directory(

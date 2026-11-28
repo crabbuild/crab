@@ -57,12 +57,14 @@ metrics = "0.24"
 metrics-exporter-prometheus = "0.16"
 rustls = "0.23"
 rustls-pemfile = "2"
+s3s = "=0.14.1"
 url = { version = "2", features = ["serde"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
 serde_yaml = { workspace = true }
 sha2 = "0.10"
 hmac = "0.12.1"
+md-5 = { workspace = true }
 sysinfo = "0.38.4"
 thiserror = { workspace = true }
 tikv-jemallocator = { version = "0.6", features = ["stats"] }
