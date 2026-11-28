@@ -32,7 +32,7 @@ use s3s::{
 
 use super::{
     Tenants, busy,
-    content::{Content, MAX_PUT_BYTES, Representation},
+    content::{Content, Held, MAX_PUT_BYTES, Representation},
     principal, read_error, response_error, service_error, split_key,
 };
 use crate::{
@@ -375,11 +375,6 @@ impl Tenants {
     ) -> S3Result<Option<String>> {
         let actor =
             crate::app::actor(&writer).map_err(|error| response_error(error.into_response()))?;
-        for edit in &mut edits {
-            if let Change::Put { content, .. } = &mut edit.change {
-                content.upload_if_lfs(repository).await?;
-            }
-        }
         let key = (
             repository.config.owner.clone(),
             repository.config.name.clone(),
@@ -404,12 +399,19 @@ impl Tenants {
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_err(|_| s3_error!(InternalError))?
                 .as_secs();
-            let operation = git
-                .operation(OperationKind::Repository, &cancellation)
-                .await
-                .map_err(read_error)?;
-            let built = build(&git, &operation, head, &edits, &actor, seconds, message).await;
-            let built = finish(operation, built).await?;
+            let mut built =
+                build_at(&git, head, &edits, &actor, seconds, message, &cancellation).await?;
+            // A key that holds a Crab file stays one: chunk the content once,
+            // then build again with its pointer.
+            if !built.needs_xet.is_empty() {
+                for &index in &built.needs_xet {
+                    if let Change::Put { content, .. } = &mut edits[index].change {
+                        content.prepare_xet(&self.server).await?;
+                    }
+                }
+                built =
+                    build_at(&git, head, &edits, &actor, seconds, message, &cancellation).await?;
+            }
             let etag = built.etag.map(|oid| oid.to_string());
             // LFS bytes must exist before the pointer that names them
             // publishes; small content becomes LFS only when it replaces LFS.
@@ -429,6 +431,10 @@ impl Tenants {
                 old: head,
                 new: Some(commit),
             };
+            let content = built.xet.and_then(|index| match &edits[index].change {
+                Change::Put { content, .. } => content.xet_content(),
+                _ => None,
+            });
             match receive::publish_objects(
                 Arc::clone(&self.server),
                 writer.clone(),
@@ -436,6 +442,7 @@ impl Tenants {
                 update,
                 built.objects,
                 None,
+                content,
             )
             .await
             {
@@ -506,6 +513,29 @@ struct Built {
     etag: Option<ObjectId>,
     /// Whether a put stores its content as a Git LFS object.
     lfs: bool,
+    /// The edit whose prepared Xet artifacts the commit's Crab pointer needs.
+    xet: Option<usize>,
+    /// Edits replacing a Crab file whose content still needs chunking; the
+    /// commit is not built until they are prepared.
+    needs_xet: Vec<usize>,
+}
+
+/// Builds `edits` on `head` within one read operation.
+async fn build_at(
+    git: &RemoteGitRepository,
+    head: Option<ObjectId>,
+    edits: &[Edit],
+    actor: &crate::auth::Identity,
+    seconds: u64,
+    message: &str,
+    cancellation: &tokio_util::sync::CancellationToken,
+) -> S3Result<Built> {
+    let operation = git
+        .operation(OperationKind::Repository, cancellation)
+        .await
+        .map_err(read_error)?;
+    let built = build(git, &operation, head, edits, actor, seconds, message).await;
+    finish(operation, built).await
 }
 
 /// Builds the commit applying `edits` to `head`. Conditions evaluate against
@@ -528,8 +558,10 @@ async fn build(
     let mut edited = false;
     let mut etag = None;
     let mut lfs = false;
+    let mut xet = None;
+    let mut needs_xet = Vec::new();
     let mut changed = std::collections::BTreeSet::new();
-    for edit in edits {
+    for (index, edit) in edits.iter().enumerate() {
         let existing = match &snapshot {
             None => Existing::Absent,
             Some(snapshot) => match snapshot.entry(&edit.path, operation).await {
@@ -572,32 +604,37 @@ async fn build(
                     if_match.as_ref(),
                     if_none_match.as_ref(),
                 )?;
-                let replaces_lfs = match current {
-                    Some((_, _, ContentClassification::LfsPointer)) => true,
-                    Some((_, _, ContentClassification::CrabPointer)) => {
-                        return Err(s3_error!(
-                            NotImplemented,
-                            "S3 cannot replace a Crab stored file yet; delete it first"
-                        )
-                        .into());
-                    }
-                    _ => false,
+                let held = match current {
+                    Some((_, _, ContentClassification::LfsPointer)) => Held::Lfs,
+                    Some((_, _, ContentClassification::CrabPointer)) => Held::Crab,
+                    _ => Held::Other,
                 };
-                let (bytes, track) = match content.representation(replaces_lfs) {
-                    Representation::Blob(bytes) => (bytes.to_vec(), None),
+                let Some(representation) = content.representation(held) else {
+                    needs_xet.push(index);
+                    continue;
+                };
+                let (bytes, track, native) = match representation {
+                    Representation::Blob(bytes) => (bytes.to_vec(), None, false),
                     Representation::Lfs { track } => {
                         lfs = true;
                         (
                             content.lfs_pointer(),
                             track.then_some(protocol::lfs_attributes_line as fn(&[u8]) -> String),
+                            false,
                         )
                     }
+                    // The key's existing rules already filter it with Crab.
+                    Representation::Crab(pointer) => (pointer, None, true),
                 };
                 let oid =
                     object_id(Kind::Blob, &bytes).map_err(crab_remote::objects::Error::from)?;
                 etag = Some(oid);
                 if current.is_some_and(|(current, _, _)| current == oid) {
                     continue;
+                }
+                // Only a pointer the commit changes may carry its artifacts.
+                if native {
+                    xet = Some(index);
                 }
                 objects.push((Kind::Blob, bytes));
                 let executable = current.is_some_and(|(_, mode, _)| mode == EntryMode::Executable);
@@ -653,12 +690,14 @@ async fn build(
         }
         edited = true;
     }
-    if !edited {
+    if !edited || !needs_xet.is_empty() {
         return Ok(Built {
             commit: None,
             objects: Vec::new(),
             etag,
             lfs,
+            xet: None,
+            needs_xet,
         });
     }
     let root = match &snapshot {
@@ -679,6 +718,8 @@ async fn build(
         objects,
         etag,
         lfs,
+        xet,
+        needs_xet,
     })
 }
 

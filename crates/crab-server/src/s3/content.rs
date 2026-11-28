@@ -4,7 +4,9 @@
 //! back as a Git LFS or Crab pointer is stored as a Git blob. Larger content,
 //! and pointer-shaped bytes, become a Git LFS object with a literal
 //! `.gitattributes` rule, so Git clients smudge it. A path that already holds
-//! an LFS object keeps that representation when it is replaced.
+//! an LFS object keeps that representation when it is replaced, and a path
+//! that holds a Crab file stays a Crab file: the content is chunked into Xet
+//! artifacts that upload with the commit.
 
 use std::{path::PathBuf, time::Duration};
 
@@ -22,12 +24,32 @@ use crate::{local_disk, repository::Repository, server::Server};
 pub(super) const MAX_PUT_BYTES: u64 = 5 * 1024 * 1024 * 1024;
 const BODY_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 const BLOB_MAX_BYTES: usize = DEFAULT_GIT_BLOB_MAX_BYTES as usize;
+/// Staging for Xet framing, shards, and the chunker's recipe store.
+const XET_OVERHEAD_BYTES: u64 = 16 * 1024 * 1024;
 
 /// The verified content of one write.
 pub(super) struct Content {
     pub(super) size: u64,
     pub(super) sha256: [u8; 32],
     source: Source,
+    /// Xet artifacts, once the key turns out to hold a Crab file.
+    xet: Option<Xet>,
+}
+
+/// Content chunked into native Crab artifacts in local staging, which must
+/// outlive the publication that uploads them.
+struct Xet {
+    pointer: Vec<u8>,
+    content: crab_remote::prepare::PreparedContent,
+    _staging: local_disk::StagingDirectory,
+}
+
+/// What a key holds before a write replaces it.
+#[derive(Clone, Copy)]
+pub(super) enum Held {
+    Lfs,
+    Crab,
+    Other,
 }
 
 enum Source {
@@ -44,8 +66,6 @@ enum Source {
         store: Box<Store>,
         paths: Vec<ObjectPath>,
     },
-    /// Content already stored as the repository's Git LFS object.
-    Lfs,
 }
 
 /// How a write stores its content.
@@ -55,6 +75,8 @@ pub(super) enum Representation {
     Lfs {
         track: bool,
     },
+    /// A Crab pointer whose Xet artifacts upload with the commit.
+    Crab(Vec<u8>),
 }
 
 impl Content {
@@ -115,6 +137,7 @@ impl Content {
             size,
             sha256: digests.sha256,
             source,
+            xet: None,
         };
         Ok((content, digests))
     }
@@ -151,17 +174,25 @@ impl Content {
             size,
             sha256: digests.sha256,
             source,
+            xet: None,
         };
         Ok((content, digests))
     }
 
-    /// The representation this content takes at a path, given what the path
-    /// holds now.
-    pub(super) fn representation(&self, replaces_lfs: bool) -> Representation {
-        if replaces_lfs {
-            return Representation::Lfs { track: false };
+    /// The representation this content takes at a key, given what the key
+    /// holds now, or `None` while a Crab file awaits [`Self::prepare_xet`].
+    pub(super) fn representation(&self, held: Held) -> Option<Representation> {
+        match held {
+            Held::Crab => {
+                return self
+                    .xet
+                    .as_ref()
+                    .map(|xet| Representation::Crab(xet.pointer.clone()));
+            }
+            Held::Lfs => return Some(Representation::Lfs { track: false }),
+            Held::Other => {}
         }
-        match &self.source {
+        Some(match &self.source {
             Source::Memory(bytes)
                 if matches!(
                     crab_git::classify(bytes),
@@ -173,7 +204,82 @@ impl Content {
             // Bytes shaped like a pointer would read back as its target, so
             // they are stored as verified LFS data instead.
             _ => Representation::Lfs { track: true },
+        })
+    }
+
+    /// Chunks this content into native Crab artifacts for a key that holds a
+    /// Crab file. They stay in local staging until the publication that
+    /// attaches them uploads them.
+    pub(super) async fn prepare_xet(&mut self, server: &Server) -> S3Result<()> {
+        if self.xet.is_some() {
+            return Ok(());
         }
+        // Xorbs hold the content again, at most, plus framing and shards.
+        let bytes = self
+            .size
+            .saturating_mul(2)
+            .saturating_add(XET_OVERHEAD_BYTES);
+        let staging = server
+            .local_staging
+            .create(bytes, &server.cancellation)
+            .await
+            .map_err(|error| staging_error(error, bytes))?;
+        let path = match &self.source {
+            Source::File { path, .. } => path.clone(),
+            Source::Memory(bytes) => {
+                let path = staging.path().join("content");
+                tokio::fs::write(&path, bytes).await.map_err(io_error)?;
+                path
+            }
+            Source::Parts { store, paths } => {
+                let path = staging.path().join("content");
+                let mut file = tokio::io::BufWriter::new(
+                    tokio::fs::File::create(&path).await.map_err(io_error)?,
+                );
+                let mut parts = std::pin::pin!(part_stream(Store::clone(store), paths.clone()));
+                while let Some(chunk) = parts.next().await {
+                    let chunk =
+                        chunk.map_err(|_| s3_error!(InternalError, "A part could not be read"))?;
+                    file.write_all(&chunk).await.map_err(io_error)?;
+                }
+                file.flush().await.map_err(io_error)?;
+                path
+            }
+        };
+        let sources = [crab_remote::prepare::NativeSource::Hydrated(
+            crab_remote::prepare::HydratedSource {
+                path,
+                descriptor: None,
+                size: self.size,
+                expected_hash: None,
+            },
+        )];
+        let cancel = server.cancellation.child_token();
+        let (content, pointers) =
+            crab_remote::prepare::prepare_native_content(&sources, staging.path(), bytes, &cancel)
+                .await
+                .map_err(|error| {
+                    tracing::error!(error = ?error, "S3 Crab content preparation failed");
+                    s3_error!(
+                        InternalError,
+                        "The content could not be prepared as a Crab file"
+                    )
+                })?;
+        let pointer = pointers
+            .into_iter()
+            .next()
+            .ok_or_else(|| s3_error!(InternalError))?;
+        self.xet = Some(Xet {
+            pointer,
+            content,
+            _staging: staging,
+        });
+        Ok(())
+    }
+
+    /// The Xet artifacts a publication attaches, once prepared.
+    pub(super) fn xet_content(&self) -> Option<crab_remote::prepare::PreparedContent> {
+        self.xet.as_ref().map(|xet| xet.content.clone())
     }
 
     /// The Git LFS pointer naming this content.
@@ -186,25 +292,10 @@ impl Content {
         .serialize()
     }
 
-    /// Uploads content that is Git LFS data whatever its key holds and drops
-    /// the local copy. Publication reserves local staging of its own, so a
-    /// staged body must not outlive this point.
-    pub(super) async fn upload_if_lfs(&mut self, repository: &Repository) -> S3Result<()> {
-        if matches!(self.representation(false), Representation::Blob(_)) {
-            return Ok(());
-        }
-        self.upload_lfs(repository).await?;
-        self.source = Source::Lfs;
-        Ok(())
-    }
-
     /// Uploads this content as the repository's Git LFS object. The object is
     /// content-addressed and precedes its pointer's publication; Crab's GC
     /// grace period protects it until then and collects it if none follows.
     pub(super) async fn upload_lfs(&self, repository: &Repository) -> S3Result<()> {
-        if matches!(self.source, Source::Lfs) {
-            return Ok(());
-        }
         crate::git::lfs::validate_size(self.size, &repository.store)
             .map_err(|_| too_large(self.size))?;
         let store =
@@ -238,7 +329,6 @@ impl Content {
                     .put_byte_stream_with_size(&self.sha256, self.size, parts)
                     .await
             }
-            Source::Lfs => Ok(()),
         };
         uploaded.map_err(|error| {
             tracing::error!(error = ?error, "S3 LFS object upload failed");
@@ -269,8 +359,8 @@ impl Content {
                     )
                     .await
             }
-            Source::Parts { .. } | Source::Lfs => {
-                return Err(s3_error!(InternalError, "Stored content cannot be a part"));
+            Source::Parts { .. } => {
+                return Err(s3_error!(InternalError, "Parts cannot be stored again"));
             }
         };
         stored.map_err(|error| {
@@ -307,11 +397,7 @@ impl Spool {
             .local_staging
             .create(bytes, &server.cancellation)
             .await
-            .map_err(|error| match error {
-                local_disk::Error::TooLarge => too_large(bytes),
-                local_disk::Error::Busy(_) => super::busy(),
-                _ => s3_error!(InternalError, "Upload staging is unavailable"),
-            })?;
+            .map_err(|error| staging_error(error, bytes))?;
         let path = staging.path().join("content");
         let file = tokio::fs::File::create(&path).await.map_err(io_error)?;
         Ok(Self {
@@ -331,6 +417,14 @@ impl Spool {
             path: self.path,
             _staging: self.staging,
         })
+    }
+}
+
+fn staging_error(error: local_disk::Error, bytes: u64) -> S3Error {
+    match error {
+        local_disk::Error::TooLarge => too_large(bytes),
+        local_disk::Error::Busy(_) => super::busy(),
+        _ => s3_error!(InternalError, "Upload staging is unavailable"),
     }
 }
 

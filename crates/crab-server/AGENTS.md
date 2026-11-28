@@ -35,7 +35,9 @@ and migration limitations.
    admits through `app::membership` and writes only through
    `receive::publish_objects`; keep S3 policy out of it. Content over the
    gateway's Git blob limit uploads to the repository's LFS store before its
-   pointer publishes; multipart state lives under
+   pointer publishes, and content replacing a Crab file is prepared as Xet
+   artifacts that `receive::publish_objects` attaches to the capsule;
+   multipart state lives under
    `.crab/http-server/v1/s3-uploads` in the storage root. An organization
    turns S3 off with `s3_access` in its repository policy, which admission
    reads as `app::Membership::s3_access`.

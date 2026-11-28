@@ -5,6 +5,7 @@ pub(crate) mod git;
 pub(crate) mod git_host;
 pub(crate) mod http;
 pub(crate) mod server;
+pub(crate) mod xet;
 
 #[cfg(unix)]
 pub(crate) mod tls;

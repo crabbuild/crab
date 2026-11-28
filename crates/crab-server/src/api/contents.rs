@@ -516,6 +516,7 @@ async fn upload(
         },
         built.objects,
         visibility_base(&input.branch, &publication_branch, expected),
+        None,
     )
     .await?;
     Ok((
@@ -608,6 +609,7 @@ async fn change(
         },
         built.objects,
         visibility_base(input.branch(), &publication_branch, expected),
+        None,
     )
     .await?;
     Ok((

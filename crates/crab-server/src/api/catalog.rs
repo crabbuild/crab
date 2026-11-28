@@ -930,6 +930,7 @@ async fn publish_initial_commit(
         },
         objects,
         None,
+        None,
     )
     .await
     .map_err(|error| match error {
