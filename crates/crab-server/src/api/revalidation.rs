@@ -198,7 +198,7 @@ mod tests {
 
     #[tokio::test]
     async fn conditional_file_reads_authorize_before_not_modified() {
-        use crate::test_support::http::Harness;
+        use crate::tests::http::Harness;
         use crab_metadata::capsule_protocol::{
             Capsule, CapsuleGitPack, CapsuleRefEdit, CapsuleSection, CapsuleSectionKind,
             CapsuleTransaction, CapsuleVisibilityDelta,
@@ -242,7 +242,7 @@ mod tests {
         *h.provider.mode.lock().await = "member".into();
         let bob = h.login().await;
         let repository = h.server.repositories.values()[0].clone();
-        let history = crate::test_support::git::history_with_entries(&[
+        let history = crate::tests::git::history_with_entries(&[
             ("asset", 0o100644, b"same bytes\n"),
             ("executable", 0o100755, b"same bytes\n"),
         ]);
@@ -320,7 +320,7 @@ mod tests {
 
         // A changed commit must invalidate JSON even when this path's bytes
         // are unchanged, including within the normal browse probe interval.
-        let changed = crate::test_support::git::history_with_blob(b"same bytes\n");
+        let changed = crate::tests::git::history_with_blob(b"same bytes\n");
         let root = crab_write::capsule_protocol::open_root(&repository.layout)
             .await
             .unwrap();

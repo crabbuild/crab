@@ -4,7 +4,7 @@ use crate::{
         directory::notifications::{Access, Deliver, Delivery, Notice, Recipient},
         repository::{CreateIssue, CreateIssueInput, CreateIssueOutcome, RepositoryAuthor},
     },
-    test_support::http::{Harness, browser::Browser, organizations::bootstrap},
+    tests::http::{Harness, browser::Browser, organizations::bootstrap},
 };
 use axum::http::StatusCode;
 use reqwest::Method;

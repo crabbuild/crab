@@ -2,7 +2,7 @@ use reqwest::{Method, StatusCode, Url};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use crate::test_support::{
+use crate::tests::{
     git,
     http::{Harness, browser::Browser},
 };

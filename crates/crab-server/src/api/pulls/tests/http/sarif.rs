@@ -1,4 +1,4 @@
-use crate::test_support::{git, http::browser::Browser};
+use crate::tests::{git, http::browser::Browser};
 use reqwest::Method;
 use uuid::Uuid;
 

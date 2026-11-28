@@ -11,7 +11,7 @@ async fn fixture() -> (Harness, String, String, Uuid, String) {
         .mark_cell_ready(h.server.repositories.values()[0].id)
         .await
         .unwrap();
-    let (organization, _, _) = crate::test_support::http::organizations::bootstrap(&h).await;
+    let (organization, _, _) = crate::tests::http::organizations::bootstrap(&h).await;
     let alice = h.login().await;
     let org = format!("/api/organizations/{organization}");
     let created: Value = h
@@ -451,7 +451,7 @@ async fn bulk_issue_types_rollback_stale_assignments_and_recover_after_policy_ch
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires agent-browser and built embedded UI; uses real OIDC/native Cells"]
 async fn native_browser_manages_and_assigns_issue_types() {
-    use crate::test_support::http::browser::Browser;
+    use crate::tests::http::browser::Browser;
 
     let (h, alice, org, repo, key) = fixture().await;
     repository_write(

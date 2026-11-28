@@ -1,7 +1,7 @@
 use super::{repositories::repository_write, *};
 use crate::{
     cells::{Address, repository::RepositoryAuthor, repository::review_requests::reviewer_id},
-    test_support::git,
+    tests::git,
 };
 
 #[tokio::test(flavor = "multi_thread")]
@@ -16,7 +16,7 @@ async fn team_review_routing_balances_and_rotates_across_organization_repositori
         .mark_cell_ready(h.server.repositories.values()[0].id)
         .await
         .unwrap();
-    let (organization, _, bob_id) = crate::test_support::http::organizations::bootstrap(&h).await;
+    let (organization, _, bob_id) = crate::tests::http::organizations::bootstrap(&h).await;
     let issuer = h.provider.issuer.clone();
     let carol_id = h
         .server

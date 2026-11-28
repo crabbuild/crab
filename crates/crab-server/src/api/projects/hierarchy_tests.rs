@@ -1,5 +1,5 @@
 use super::*;
-use crate::{RepositoryAccess, test_support::http::Harness};
+use crate::{RepositoryAccess, tests::http::Harness};
 use reqwest::{Method, StatusCode};
 
 const ROOT: &str = "/api/repos/team/private";
@@ -134,7 +134,7 @@ async fn sub_issue_order_checks_current_siblings_and_replays_the_saved_move() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires agent-browser and built embedded assets"]
 async fn browser_prioritizes_a_sub_issue_and_reloads_the_saved_order() {
-    use crate::test_support::http::browser::Browser;
+    use crate::tests::http::browser::Browser;
 
     let h = Harness::new(false).await;
     let alice = h.login().await;

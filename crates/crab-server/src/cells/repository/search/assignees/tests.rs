@@ -112,7 +112,7 @@ fn assignment_choices_replace_global_predicates_without_rewriting_or_groups() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn historical_choice_catalog_is_bounded_deduplicated_and_tracks_last_assignment_removal() {
-    use crate::{cells::repository::*, test_support::server as fixtures};
+    use crate::{cells::repository::*, tests::server as fixtures};
     let server = fixtures::fixture().await;
     let cell = server
         .cells()

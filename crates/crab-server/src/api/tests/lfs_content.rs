@@ -4,7 +4,7 @@ use reqwest::Method;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-use crate::test_support::{
+use crate::tests::{
     git,
     http::{Harness, browser::Browser},
 };

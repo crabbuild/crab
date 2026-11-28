@@ -1,6 +1,6 @@
 use super::*;
 use crate::cells::{Address, CellClient, application::Mutation};
-use crate::test_support::server as fixtures;
+use crate::tests::server as fixtures;
 
 fn create(subject: &str, handle: &str) -> CreateProfileInput {
     CreateProfileInput {

@@ -1,5 +1,5 @@
 use crate::cells::repository::{CreatePull, CreatePullInput, RepositoryAuthor};
-use crate::test_support::http::Harness;
+use crate::tests::http::Harness;
 use axum::http::{StatusCode, header};
 use reqwest::Method;
 use serde_json::json;
@@ -190,7 +190,7 @@ async fn merge_recovery_after_archive(published: bool, advance_base: bool) {
         ReservePullMergeInput, TransitionPullMerge, TransitionPullMergeInput,
         TransitionPullMergeOutcome,
     };
-    use crate::test_support::{git, server as fixtures};
+    use crate::tests::{git, server as fixtures};
     use std::sync::Arc;
     use tokio_util::sync::CancellationToken;
     let server = fixtures::fixture().await;

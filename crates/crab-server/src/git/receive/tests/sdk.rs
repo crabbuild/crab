@@ -48,7 +48,7 @@ async fn native_http_sdk_rustfs() {
         .store
         .head(&repository.layout.manifest_path())
         .await;
-    crate::test_support::server::close(&server).await;
+    crate::tests::server::close(&server).await;
     http.unwrap();
     let output = output.expect("run SDK HTTP test binary");
     assert!(

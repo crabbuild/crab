@@ -2,7 +2,7 @@ use crate::{
     cells::repository::{
         CreateIssue, CreateIssueInput, CreatePull, CreatePullInput, GetIssue, RepositoryAuthor,
     },
-    test_support::http::Harness,
+    tests::http::Harness,
 };
 use axum::http::{StatusCode, header};
 use reqwest::Method;

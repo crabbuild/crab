@@ -1,4 +1,4 @@
-use crate::test_support::http::Harness;
+use crate::tests::http::Harness;
 use axum::http::{StatusCode, header};
 use reqwest::Method;
 use serde_json::{Value, json};
@@ -243,7 +243,7 @@ async fn bulk_project_fields_apply_once_and_roll_back_on_a_stale_item() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires agent-browser and the built embedded UI"]
 async fn browser_bulk_edits_moves_and_undoes_project_items_with_column_limits() {
-    use crate::test_support::http::browser::Browser;
+    use crate::tests::http::browser::Browser;
     let h = Harness::new(false).await;
     let alice = h.login().await;
     let (project, _) = bulk_project(&h, &alice).await;

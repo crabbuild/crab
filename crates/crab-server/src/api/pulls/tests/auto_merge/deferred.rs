@@ -1,4 +1,4 @@
-use crate::test_support::http::browser::Browser;
+use crate::tests::http::browser::Browser;
 
 use super::*;
 

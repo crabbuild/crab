@@ -1,4 +1,4 @@
-use crate::test_support::http::Harness;
+use crate::tests::http::Harness;
 use axum::http::StatusCode;
 use axum::http::header;
 use serde_json::Value;
@@ -160,16 +160,16 @@ async fn browser_branch_creation_publishes_an_existing_commit_for_native_git() {
         .set_password(Some(token["token"].as_str().unwrap()))
         .unwrap();
     let source = tempfile::tempdir().unwrap();
-    crate::test_support::git::success(
+    crate::tests::git::success(
         source.path(),
         &["init", "--initial-branch=main", "--object-format=sha1", "."],
     )
     .await;
     std::fs::write(source.path().join("README.md"), "browser branch\n").unwrap();
-    crate::test_support::git::success(source.path(), &["add", "README.md"]).await;
-    crate::test_support::git::success(source.path(), &["commit", "-m", "base"]).await;
-    let commit = crate::test_support::git::success(source.path(), &["rev-parse", "HEAD"]).await;
-    crate::test_support::git::success(source.path(), &["push", git_url.as_str(), "main"]).await;
+    crate::tests::git::success(source.path(), &["add", "README.md"]).await;
+    crate::tests::git::success(source.path(), &["commit", "-m", "base"]).await;
+    let commit = crate::tests::git::success(source.path(), &["rev-parse", "HEAD"]).await;
+    crate::tests::git::success(source.path(), &["push", git_url.as_str(), "main"]).await;
 
     let protected =
         create_branch(&h, &alice, csrf, json!({"name":"main","source_oid":commit})).await;
@@ -190,7 +190,7 @@ async fn browser_branch_creation_publishes_an_existing_commit_for_native_git() {
     assert!(refs["refs"].as_array().unwrap().iter().any(|reference| {
         reference["name"] == "refs/heads/feature/browser" && reference["oid"] == commit
     }));
-    let advertised = crate::test_support::git::success(
+    let advertised = crate::tests::git::success(
         source.path(),
         &["ls-remote", git_url.as_str(), "refs/heads/feature/browser"],
     )
@@ -236,13 +236,12 @@ async fn browser_branch_creation_publishes_an_existing_commit_for_native_git() {
             .unwrap()
     );
 
-    crate::test_support::git::success(source.path(), &["checkout", "-b", "feature/policy"]).await;
+    crate::tests::git::success(source.path(), &["checkout", "-b", "feature/policy"]).await;
     std::fs::write(source.path().join("POLICY.md"), "protected by Crab\n").unwrap();
-    crate::test_support::git::success(source.path(), &["add", "POLICY.md"]).await;
-    crate::test_support::git::success(source.path(), &["commit", "-m", "policy change"]).await;
-    let policy_commit =
-        crate::test_support::git::success(source.path(), &["rev-parse", "HEAD"]).await;
-    let rejected = crate::test_support::git::git(
+    crate::tests::git::success(source.path(), &["add", "POLICY.md"]).await;
+    crate::tests::git::success(source.path(), &["commit", "-m", "policy change"]).await;
+    let policy_commit = crate::tests::git::success(source.path(), &["rev-parse", "HEAD"]).await;
+    let rejected = crate::tests::git::git(
         source.path(),
         &["push", git_url.as_str(), "HEAD:feature/policy"],
     )
@@ -268,13 +267,13 @@ async fn browser_branch_creation_publishes_an_existing_commit_for_native_git() {
     .await;
     assert_eq!(unprotected.0, StatusCode::OK, "{}", unprotected.1);
     assert_eq!(unprotected.1["version"], 2);
-    crate::test_support::git::success(
+    crate::tests::git::success(
         source.path(),
         &["push", git_url.as_str(), "HEAD:feature/policy"],
     )
     .await;
     assert_eq!(
-        crate::test_support::git::success(
+        crate::tests::git::success(
             source.path(),
             &["ls-remote", git_url.as_str(), "refs/heads/feature/policy"]
         )
@@ -307,9 +306,9 @@ async fn browser_branch_creation_publishes_an_existing_commit_for_native_git() {
     assert_eq!(external_policy.1["version"], 3);
 
     std::fs::write(source.path().join("POLICY.md"), "changed elsewhere\n").unwrap();
-    crate::test_support::git::success(source.path(), &["add", "POLICY.md"]).await;
-    crate::test_support::git::success(source.path(), &["commit", "-m", "external policy"]).await;
-    let rejected = crate::test_support::git::git(
+    crate::tests::git::success(source.path(), &["add", "POLICY.md"]).await;
+    crate::tests::git::success(source.path(), &["commit", "-m", "external policy"]).await;
+    let rejected = crate::tests::git::git(
         source.path(),
         &["push", git_url.as_str(), "HEAD:feature/policy"],
     )
@@ -321,7 +320,7 @@ async fn browser_branch_creation_publishes_an_existing_commit_for_native_git() {
     );
     let catalog = h.json("/api/repos", &alice).await;
     assert_eq!(catalog["repositories"][0]["protection_version"], 3);
-    crate::test_support::git::success(source.path(), &["checkout", "main"]).await;
+    crate::tests::git::success(source.path(), &["checkout", "main"]).await;
 
     for domain in [repo.layout.global_prefix(), repo.layout.repo_prefix()] {
         let sweep = crab_coordination::GcFenceLease::acquire_sweep(
@@ -366,7 +365,7 @@ async fn browser_branch_creation_publishes_an_existing_commit_for_native_git() {
     let refs = h.json("/api/repos/team/private/refs", &alice).await;
     assert_eq!(refs["head"]["name"], "refs/heads/feature/browser");
     assert_eq!(refs["head"]["oid"], commit);
-    let advertised_head = crate::test_support::git::success(
+    let advertised_head = crate::tests::git::success(
         source.path(),
         &["ls-remote", "--symref", git_url.as_str(), "HEAD"],
     )
@@ -444,8 +443,8 @@ async fn browser_branch_creation_publishes_an_existing_commit_for_native_git() {
     assert_eq!(proposed["branch"], "refs/heads/feature/proposed-edit");
     let proposal_commit = proposed["commit"].as_str().unwrap();
     let checkout = tempfile::tempdir().unwrap();
-    crate::test_support::git::success(checkout.path(), &["init", "--bare", "."]).await;
-    crate::test_support::git::success(
+    crate::tests::git::success(checkout.path(), &["init", "--bare", "."]).await;
+    crate::tests::git::success(
         checkout.path(),
         &[
             "-c",
@@ -457,16 +456,15 @@ async fn browser_branch_creation_publishes_an_existing_commit_for_native_git() {
     )
     .await;
     assert_eq!(
-        crate::test_support::git::success(checkout.path(), &["rev-parse", "FETCH_HEAD"]).await,
+        crate::tests::git::success(checkout.path(), &["rev-parse", "FETCH_HEAD"]).await,
         proposal_commit
     );
     assert_eq!(
-        crate::test_support::git::success(checkout.path(), &["show", "FETCH_HEAD:PROPOSAL.md"])
-            .await,
+        crate::tests::git::success(checkout.path(), &["show", "FETCH_HEAD:PROPOSAL.md"]).await,
         "proposed from protected main"
     );
     assert_eq!(
-        crate::test_support::git::success(
+        crate::tests::git::success(
             source.path(),
             &["ls-remote", git_url.as_str(), "refs/heads/main"]
         )
@@ -512,7 +510,7 @@ async fn browser_branch_creation_publishes_an_existing_commit_for_native_git() {
             .any(|reference| { reference["name"] == "refs/heads/feature/browser" })
     );
     assert!(
-        crate::test_support::git::success(
+        crate::tests::git::success(
             source.path(),
             &["ls-remote", git_url.as_str(), "refs/heads/feature/browser"]
         )
@@ -529,12 +527,11 @@ async fn browser_branch_creation_publishes_an_existing_commit_for_native_git() {
     assert_eq!(stale.0, StatusCode::CONFLICT);
     assert_eq!(stale.1["error"]["code"], "branch_changed");
 
-    crate::test_support::git::success(source.path(), &["checkout", "-b", "feature/archive"]).await;
+    crate::tests::git::success(source.path(), &["checkout", "-b", "feature/archive"]).await;
     std::fs::write(source.path().join("ARCHIVED.md"), "read only\n").unwrap();
-    crate::test_support::git::success(source.path(), &["add", "ARCHIVED.md"]).await;
-    crate::test_support::git::success(source.path(), &["commit", "-m", "archive boundary"]).await;
-    let archive_commit =
-        crate::test_support::git::success(source.path(), &["rev-parse", "HEAD"]).await;
+    crate::tests::git::success(source.path(), &["add", "ARCHIVED.md"]).await;
+    crate::tests::git::success(source.path(), &["commit", "-m", "archive boundary"]).await;
+    let archive_commit = crate::tests::git::success(source.path(), &["rev-parse", "HEAD"]).await;
     let archived = set_archive(
         &h,
         &alice,
@@ -643,7 +640,7 @@ async fn browser_branch_creation_publishes_an_existing_commit_for_native_git() {
             "{path}: {body}",
         );
     }
-    let rejected = crate::test_support::git::git(
+    let rejected = crate::tests::git::git(
         source.path(),
         &["push", git_url.as_str(), "HEAD:feature/archive"],
     )
@@ -678,13 +675,13 @@ async fn browser_branch_creation_publishes_an_existing_commit_for_native_git() {
     .await;
     assert_eq!(unarchived.0, StatusCode::OK, "{}", unarchived.1);
     assert_eq!(unarchived.1, json!({"version":2,"archived":false}));
-    crate::test_support::git::success(
+    crate::tests::git::success(
         source.path(),
         &["push", git_url.as_str(), "HEAD:feature/archive"],
     )
     .await;
     assert_eq!(
-        crate::test_support::git::success(
+        crate::tests::git::success(
             source.path(),
             &["ls-remote", git_url.as_str(), "refs/heads/feature/archive"]
         )

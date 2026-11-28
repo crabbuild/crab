@@ -1,6 +1,6 @@
 use std::path::Path;
 
-use crate::test_support::{
+use crate::tests::{
     git,
     http::{Harness, browser::Browser},
 };

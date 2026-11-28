@@ -5,7 +5,7 @@ use crate::cells::repository::collaboration::{
     activity::{self, ListActivity, Query},
     lifecycle::{PrepareLifecycleInput, PrepareLifecycleOutcome},
 };
-use crate::test_support::server as fixtures;
+use crate::tests::server as fixtures;
 use uuid::Uuid;
 
 fn actor() -> RepositoryAuthor {

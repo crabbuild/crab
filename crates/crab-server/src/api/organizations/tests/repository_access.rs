@@ -1,5 +1,5 @@
 use super::{repositories::repository_write, *};
-use crate::test_support::http::{browser::Browser, organizations::bootstrap};
+use crate::tests::http::{browser::Browser, organizations::bootstrap};
 
 mod conversion;
 mod reinstatement;

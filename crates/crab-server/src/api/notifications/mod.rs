@@ -683,7 +683,7 @@ mod tests {
         cells::directory::notifications::{
             Access, Deliver, Delivery, HandlesAt, Notice, Recipient, ResolveHandlesAt,
         },
-        test_support::http::Harness,
+        tests::http::Harness,
     };
     use axum::http::StatusCode;
     use reqwest::Method;

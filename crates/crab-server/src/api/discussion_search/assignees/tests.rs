@@ -1,6 +1,6 @@
 use crate::{
     cells::repository::{assignments::Assignee, *},
-    test_support::http::Harness,
+    tests::http::Harness,
 };
 use axum::http::{StatusCode, header};
 use reqwest::Method;

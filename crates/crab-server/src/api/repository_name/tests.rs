@@ -6,7 +6,7 @@ use uuid::Uuid;
 use crate::{
     RepositoryAccess, RepositoryMember,
     catalog::{Rename, RepositoryApplicationState},
-    test_support::{
+    tests::{
         git,
         http::{Harness, browser::Browser},
     },
@@ -16,7 +16,7 @@ const OLD: &str = "/api/repos/team/private";
 const NEW: &str = "/api/repos/team/renamed";
 
 async fn ready_harness() -> Harness {
-    crate::test_support::server::init_test_tracing();
+    crate::tests::server::init_test_tracing();
     let store =
         crab_storage::Store::new(std::sync::Arc::new(object_store::memory::InMemory::new()));
     let h = Harness::new_with_store_and_prefix(false, false, store, "repository-rename").await;

@@ -2,7 +2,7 @@ use super::*;
 use crate::cells::repository::search::index::{
     GetSearchIndexStatus, RebuildIndex, RebuildSearchInput, SearchIndexStatus,
 };
-use crate::{cells::RepositoryCell, test_support::server as fixtures};
+use crate::{cells::RepositoryCell, tests::server as fixtures};
 use uuid::Uuid;
 
 fn actor(subject: &str) -> RepositoryAuthor {

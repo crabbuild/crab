@@ -8,7 +8,7 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use super::wait_for_state;
-use crate::test_support::{
+use crate::tests::{
     git,
     http::Harness,
     xet::{SOURCE_FILE, UNRELATED_FILE, publish_history},
@@ -30,10 +30,9 @@ async fn private_fork_publishes_only_verified_xet_dependencies_of_its_history() 
         .mark_cell_ready(h.server.repositories.values()[0].id)
         .await
         .unwrap();
-    let (organization, _, _) = crate::test_support::http::organizations::bootstrap(&h).await;
+    let (organization, _, _) = crate::tests::http::organizations::bootstrap(&h).await;
     let alice = h.login().await;
-    crate::test_support::http::organizations::set_private_forks(&h, organization, &alice, true)
-        .await;
+    crate::tests::http::organizations::set_private_forks(&h, organization, &alice, true).await;
     let org = format!("/api/organizations/{organization}");
     let upstream: Value = h
         .write(
@@ -293,7 +292,7 @@ async fn browser_crab_content_uses_the_committed_catalog_and_verifies_transfers(
 async fn browser_previews_and_downloads_native_crab_artifacts() {
     let h = Harness::new(false).await;
     let commit = publish_browser_artifact(&h).await;
-    let browser = crate::test_support::http::browser::Browser::new("crab-content");
+    let browser = crate::tests::http::browser::Browser::new("crab-content");
     browser
         .run(&[
             "open",

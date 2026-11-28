@@ -1,7 +1,7 @@
 use super::*;
 
 use crate::cells::repository::*;
-use crate::test_support::server as fixtures;
+use crate::tests::server as fixtures;
 
 const BODY: &str = "Fix the keyboard focus in the search menu";
 async fn fixture(
@@ -195,7 +195,7 @@ async fn quoted_operators_colons_and_escaped_characters_are_literal() {
 #[tokio::test(flavor = "multi_thread")]
 async fn native_issue_and_pull_search_share_labels_boolean_logic_and_readiness() {
     use crate::cells::repository::*;
-    use crate::test_support::server as fixtures;
+    use crate::tests::server as fixtures;
     use uuid::Uuid;
     let server = fixtures::fixture().await;
     let cell = server

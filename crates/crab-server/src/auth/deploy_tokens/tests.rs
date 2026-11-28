@@ -2,7 +2,7 @@ use reqwest::{Method, StatusCode};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-use crate::test_support::{
+use crate::tests::{
     git::{self, with_http_token as git_command},
     http::Harness,
 };
@@ -232,7 +232,7 @@ async fn native_browser_creates_and_revokes_ci_checkout_credentials() {
     let h = Harness::new(false).await;
     let alice = h.login().await;
     let (work, remote, _) = seed(&h, &alice).await;
-    let browser = crate::test_support::http::browser::Browser::new("deploy-tokens");
+    let browser = crate::tests::http::browser::Browser::new("deploy-tokens");
     browser
         .run(&["open", &format!("{}/team/private/settings", h.origin)])
         .await;

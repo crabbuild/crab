@@ -4,7 +4,7 @@ use reqwest::{Method, Response};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use crate::test_support::http::Harness;
+use crate::tests::http::Harness;
 
 const ROOT: &str = "/api/repos/team/private";
 

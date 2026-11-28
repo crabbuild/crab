@@ -7,12 +7,12 @@ use uuid::Uuid;
 
 use super::native::{branches_and_tags, commit, harness};
 use super::wait_for_state;
-use crate::test_support::http::Harness;
-use crate::test_support::{git::git as run_git, git::success as git, git_host::GitHost};
+use crate::tests::http::Harness;
+use crate::tests::{git::git as run_git, git::success as git, git_host::GitHost};
 
 #[tokio::test(flavor = "multi_thread")]
 async fn pull_mirror_follows_its_upstream_and_refuses_every_other_write() {
-    crate::test_support::server::init_test_tracing();
+    crate::tests::server::init_test_tracing();
     let h = harness("pull-mirror").await;
     let cookie = h.login().await;
     let sources = tempfile::tempdir().unwrap();
@@ -186,7 +186,7 @@ async fn pull_mirror_follows_its_upstream_and_refuses_every_other_write() {
     h.close().await;
 }
 
-async fn remote(h: &crate::test_support::http::Harness, cookie: &str, access: &str) -> String {
+async fn remote(h: &crate::tests::http::Harness, cookie: &str, access: &str) -> String {
     let token: Value = h
         .write(
             Method::POST,
@@ -368,7 +368,7 @@ async fn private_pull_mirror_syncs_with_its_sealed_token() {
 async fn mirror_catches_up_with_real_history_without_local_staging() {
     let original = std::env::var("CRAB_MIRROR_QUALIFY_SOURCE")
         .expect("CRAB_MIRROR_QUALIFY_SOURCE names a Git repository to copy");
-    crate::test_support::server::init_test_tracing();
+    crate::tests::server::init_test_tracing();
     let h = harness("qualify-mirror").await;
     let cookie = h.login().await;
     let sources = tempfile::tempdir().unwrap();

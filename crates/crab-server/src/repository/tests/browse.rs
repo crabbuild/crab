@@ -15,7 +15,7 @@ async fn metadata_preview_does_not_materialize_the_blob() {
     .unwrap();
     let repo = repository(&server);
     let body = vec![b'x'; 1024 * 1024 + 1];
-    let history = crate::test_support::git::history_with_blob(&body);
+    let history = crate::tests::git::history_with_blob(&body);
     let root = crab_write::capsule_protocol::open_root(&repo.layout)
         .await
         .unwrap();
@@ -66,7 +66,7 @@ async fn raw_blob_reads_do_not_use_the_json_response_budget() {
     .unwrap();
     let repo = repository(&server);
     let body = vec![b'x'; 1024 * 1024 + 1];
-    let history = crate::test_support::git::history_with_blob(&body);
+    let history = crate::tests::git::history_with_blob(&body);
     let root = crab_write::capsule_protocol::open_root(&repo.layout)
         .await
         .unwrap();
@@ -125,7 +125,7 @@ async fn projection_reads_reuse_the_runtime_cell_during_background_ingestion() {
 async fn projected_attribution_survives_force_push_rewind_with_retained_graph_records() {
     let server = fixture().await;
     let repo = repository(&server);
-    let (history, _) = crate::test_support::git::merge_history_with_nested_tag();
+    let (history, _) = crate::tests::git::merge_history_with_nested_tag();
     let mut root = crab_write::capsule_protocol::open_root(&repo.layout)
         .await
         .unwrap();
@@ -249,7 +249,7 @@ async fn capsule_merge_and_nested_tag_preserve_graph_and_first_parent_attributio
     )
     .unwrap();
     let repo = repository(&server);
-    let (history, tag) = crate::test_support::git::merge_history_with_nested_tag();
+    let (history, tag) = crate::tests::git::merge_history_with_nested_tag();
     let root = crab_write::capsule_protocol::open_root(&repo.layout)
         .await
         .unwrap();

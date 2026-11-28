@@ -235,7 +235,7 @@ async fn squash_and_rebase_publish_stock_git_equivalent_trees_with_distinct_hist
 
 #[tokio::test]
 async fn only_current_repository_admins_can_change_merge_methods() {
-    let h = crate::test_support::http::Harness::new(false).await;
+    let h = crate::tests::http::Harness::new(false).await;
     let alice = h.login().await;
     *h.provider.mode.lock().await = "member".into();
     let bob = h.login().await;

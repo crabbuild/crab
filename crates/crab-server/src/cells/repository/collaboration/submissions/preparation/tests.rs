@@ -4,7 +4,7 @@ use crate::{
         RepositoryCell,
         repository::{CreateIssue, CreateIssueInput, RepositoryAuthor},
     },
-    test_support::server as fixtures,
+    tests::server as fixtures,
 };
 use uuid::Uuid;
 

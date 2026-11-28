@@ -1,4 +1,4 @@
-use crate::test_support::http::Harness;
+use crate::tests::http::Harness;
 use axum::http::StatusCode;
 use axum::http::header;
 use serde_json::Value;

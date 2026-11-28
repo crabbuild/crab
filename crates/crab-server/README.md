@@ -649,8 +649,8 @@ API, Git, and authentication owners assemble their own routes;
 Components with children use a single `<component>/mod.rs` entry point. Tests
 live with their owner, including the HTTP authorization suites under
 `api/<feature>/tests.rs` and `auth/<feature>/tests.rs`. Shared setup lives in
-`test_support/`; HTTP fixtures and their deterministic identity provider are
-under `test_support/http/`. Tests never import another feature's test suite.
+`src/tests/`; HTTP fixtures and their deterministic identity provider are
+under `src/tests/http/`. Tests never import another feature's test suite.
 
 The internal owners are:
 

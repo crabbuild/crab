@@ -5,7 +5,7 @@ use axum::http::{StatusCode, header};
 use reqwest::Method;
 use serde_json::{Value, json};
 
-use crate::test_support::{git, http::Harness};
+use crate::tests::{git, http::Harness};
 
 #[cfg(unix)]
 mod gh;
@@ -72,7 +72,7 @@ async fn rooted() -> Harness {
 }
 
 async fn alice(h: &Harness) -> (String, String) {
-    crate::test_support::server::init_test_tracing();
+    crate::tests::server::init_test_tracing();
     let cookie = h.login().await;
     h.choose_username(&cookie, "alice").await;
     let token = token(h, &cookie, &["repo", "read:org", "gist"]).await;

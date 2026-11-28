@@ -1,6 +1,6 @@
 use super::super::repositories::repository_write;
 use super::{Browser, Harness, StatusCode, Uuid, Value, json};
-use crate::test_support::git::success as git;
+use crate::tests::git::success as git;
 use reqwest::Method;
 use std::sync::Arc;
 
@@ -200,7 +200,7 @@ async fn native_browser_inherits_issue_templates_and_rechecks_source_access() {
         .mark_cell_ready(h.server.repositories.values()[0].id)
         .await
         .unwrap();
-    let (organization, _, _) = crate::test_support::http::organizations::bootstrap(&h).await;
+    let (organization, _, _) = crate::tests::http::organizations::bootstrap(&h).await;
     let admin = h.login().await;
     let create = async |name: &str| -> Value {
         h.write(

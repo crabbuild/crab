@@ -1,6 +1,6 @@
 use crate::server::http::router;
-use crate::test_support::git;
-use crate::test_support::server as fixtures;
+use crate::tests::git;
+use crate::tests::server as fixtures;
 use axum::extract::Request;
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;

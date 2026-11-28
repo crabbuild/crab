@@ -1,5 +1,5 @@
 use super::*;
-use crate::test_support::http::Harness;
+use crate::tests::http::Harness;
 use crab_workflow::ExperimentId;
 use futures_util::FutureExt;
 use reqwest::Method;

@@ -4,7 +4,7 @@ use crate::{
         directory::{IdentityKey, RegisterAccounts},
         organization::{Bootstrap, BootstrapInput},
     },
-    test_support::http::Harness,
+    tests::http::Harness,
 };
 use axum::http::{StatusCode, header};
 use reqwest::Method;
@@ -23,8 +23,7 @@ mod team_hierarchy;
 #[tokio::test]
 async fn people_search_filters_current_profiles_roles_teams_and_invitation_status() {
     let h = Harness::new(false).await;
-    let (id, alice_actor, bob_actor) =
-        crate::test_support::http::organizations::bootstrap(&h).await;
+    let (id, alice_actor, bob_actor) = crate::tests::http::organizations::bootstrap(&h).await;
     let alice = h.login().await;
     let owned = h.json("/api/organizations", &alice).await;
     assert_eq!(owned["items"][0]["organization"]["id"], json!(id));
@@ -110,7 +109,7 @@ async fn people_search_filters_current_profiles_roles_teams_and_invitation_statu
 #[tokio::test]
 async fn invitations_require_consent_and_current_qualified_authority_without_repository_grants() {
     let h = Harness::new(false).await;
-    let (id, alice_id, bob_id) = crate::test_support::http::organizations::bootstrap(&h).await;
+    let (id, alice_id, bob_id) = crate::tests::http::organizations::bootstrap(&h).await;
     let alice = h.login().await;
     *h.provider.mode.lock().await = "member".into();
     let bob = h.login().await;
@@ -326,7 +325,7 @@ async fn invitations_require_consent_and_current_qualified_authority_without_rep
 #[tokio::test]
 async fn organization_accounts_are_issuer_qualified_and_git_tokens_cannot_manage_them() {
     let h = Harness::new(false).await;
-    let (id, _, _) = crate::test_support::http::organizations::bootstrap(&h).await;
+    let (id, _, _) = crate::tests::http::organizations::bootstrap(&h).await;
     let alice = h.login().await;
     let root = format!("/api/organizations/{id}");
     assert_eq!(

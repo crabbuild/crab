@@ -106,7 +106,7 @@ async fn scrub_reports_dependency_loss_without_erasing_the_last_complete_proof()
         size: content.len() as u64,
         extensions: Vec::new(),
     };
-    crate::test_support::git::publish_blob(&layout, &pointer.serialize()).await;
+    crate::tests::git::publish_blob(&layout, &pointer.serialize()).await;
     let lfs = crab_lfs::LfsObjectStore::new(store, layout.repo_prefix());
     lfs.put(&oid, content).await.unwrap();
     let status = Status::default();
@@ -142,7 +142,7 @@ async fn scrub_reports_dependency_loss_without_erasing_the_last_complete_proof()
 
 #[tokio::test]
 async fn deployment_report_prevents_duplicate_scrubs_and_expires_fail_closed() {
-    let mut server = crate::test_support::server::fixture_without_cells().await;
+    let mut server = crate::tests::server::fixture_without_cells().await;
     let repository = server
         .repositories
         .get(&("team".into(), "repo".into()))
@@ -156,7 +156,7 @@ async fn deployment_report_prevents_duplicate_scrubs_and_expires_fail_closed() {
         size: content.len() as u64,
         extensions: Vec::new(),
     };
-    crate::test_support::git::publish_blob_at_current(&layout, &pointer.serialize()).await;
+    crate::tests::git::publish_blob_at_current(&layout, &pointer.serialize()).await;
     let lfs = crab_lfs::LfsObjectStore::new(store.clone(), layout.repo_prefix());
     lfs.put(&oid, content).await.unwrap();
     drop(repository);
@@ -225,12 +225,12 @@ async fn deployment_report_prevents_duplicate_scrubs_and_expires_fail_closed() {
             .state,
         State::Failed
     );
-    crate::test_support::server::close(&server).await;
+    crate::tests::server::close(&server).await;
 }
 
 #[tokio::test]
 async fn lease_loss_during_scrub_cancels_before_report_publication() {
-    let mut server = crate::test_support::server::fixture_without_cells().await;
+    let mut server = crate::tests::server::fixture_without_cells().await;
     let repository = server
         .repositories
         .get(&("team".into(), "repo".into()))
@@ -243,8 +243,7 @@ async fn lease_loss_during_scrub_cancels_before_report_publication() {
         size: content.len() as u64,
         extensions: Vec::new(),
     };
-    crate::test_support::git::publish_blob_at_current(&repository.layout, &pointer.serialize())
-        .await;
+    crate::tests::git::publish_blob_at_current(&repository.layout, &pointer.serialize()).await;
     let lfs = crab_lfs::LfsObjectStore::new(origin.clone(), repository.layout.repo_prefix());
     lfs.put(&oid, content).await.unwrap();
     let blocked_read = lfs.object_path_for(&oid).to_string();
@@ -333,5 +332,5 @@ async fn lease_loss_during_scrub_cancels_before_report_publication() {
     )
     .unwrap();
     assert_eq!(lock, replacement);
-    crate::test_support::server::close(&server).await;
+    crate::tests::server::close(&server).await;
 }

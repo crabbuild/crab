@@ -47,7 +47,7 @@ pub(super) async fn put(
 #[cfg(test)]
 #[tokio::test]
 async fn review_availability_retries_keep_the_original_expiry_and_reject_a_stale_change() {
-    use crate::test_support::http::Harness;
+    use crate::tests::http::Harness;
     use axum::http::header;
     use reqwest::Method;
     use serde_json::{Value, json};

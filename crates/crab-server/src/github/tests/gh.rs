@@ -25,7 +25,7 @@ use tokio::{
     net::{TcpListener, TcpStream, UnixListener},
 };
 
-use crate::test_support::http::Harness;
+use crate::tests::http::Harness;
 
 const HOST: &str = "crab.test";
 

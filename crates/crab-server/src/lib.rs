@@ -21,7 +21,7 @@ mod s3;
 mod server;
 mod storage_root;
 #[cfg(test)]
-mod test_support;
+mod tests;
 mod transfer_admission;
 
 pub use cells::directory::DirectoryState;

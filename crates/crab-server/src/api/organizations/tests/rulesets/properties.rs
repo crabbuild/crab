@@ -5,7 +5,7 @@ async fn required_properties_keep_a_default_and_public_reads_expose_only_effecti
     let store = crab_storage::Store::new(Arc::new(object_store::memory::InMemory::new()));
     let h = Harness::new_with_store_and_prefix(false, false, store, "org-property-public").await;
     h.initialize_directory().await;
-    let (organization, _, _) = crate::test_support::http::organizations::bootstrap(&h).await;
+    let (organization, _, _) = crate::tests::http::organizations::bootstrap(&h).await;
     let alice = h.login().await;
     let org = format!("/api/organizations/{organization}");
     let schema = format!("{org}/repository-properties");
@@ -133,7 +133,7 @@ async fn property_search_binds_continuations_to_values_and_visible_candidates() 
     let store = crab_storage::Store::new(Arc::new(object_store::memory::InMemory::new()));
     let h = Harness::new_with_store_and_prefix(false, false, store, "org-property-search").await;
     h.initialize_directory().await;
-    let (organization, _, _) = crate::test_support::http::organizations::bootstrap(&h).await;
+    let (organization, _, _) = crate::tests::http::organizations::bootstrap(&h).await;
     let alice = h.login().await;
     let org = format!("/api/organizations/{organization}");
     let schema = format!("{org}/repository-properties");
@@ -258,7 +258,7 @@ async fn bulk_property_edits_validate_every_repository_and_recover_the_receipt()
         .mark_cell_ready(h.server.repositories.values()[0].id)
         .await
         .unwrap();
-    let (organization, _, _) = crate::test_support::http::organizations::bootstrap(&h).await;
+    let (organization, _, _) = crate::tests::http::organizations::bootstrap(&h).await;
     let alice = h.login().await;
     let org = format!("/api/organizations/{organization}");
     let schema = format!("{org}/repository-properties");
@@ -383,7 +383,7 @@ async fn property_ruleset_tracks_defaults_overrides_and_current_organization_aut
         .mark_cell_ready(h.server.repositories.values()[0].id)
         .await
         .unwrap();
-    let (organization, _, _) = crate::test_support::http::organizations::bootstrap(&h).await;
+    let (organization, _, _) = crate::tests::http::organizations::bootstrap(&h).await;
     let alice = h.login().await;
     let org = format!("/api/organizations/{organization}");
     let schema = format!("{org}/repository-properties");

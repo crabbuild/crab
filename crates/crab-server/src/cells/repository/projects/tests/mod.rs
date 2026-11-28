@@ -2,7 +2,7 @@ use super::reads::ItemPage;
 use super::*;
 use crate::{
     cells::{MutationIdentity, RepositoryCell},
-    test_support::server as fixtures,
+    tests::server as fixtures,
 };
 fn actor() -> RepositoryAuthor {
     RepositoryAuthor {

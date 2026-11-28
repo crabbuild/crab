@@ -570,7 +570,7 @@ URLs from.
 - `peer/` owns private transport with TLS in `peer/tls/`; `server/` composes these
   owners and manages ordered startup/shutdown.
 - Keep unit tests with their module. Put larger suites in `<component>/tests/`;
-  share only reusable setup through `test_support/`, gated by `cfg(test)`.
+  share only reusable setup through `src/tests/`, gated by `cfg(test)`.
 
 ## Common changes
 
@@ -621,12 +621,12 @@ Tests live under their owner: `api/tests/`, `auth/tests/`,
 `api/profiles/attribution/tests.rs`,
 `api/pulls/tests/`, and `repository/tests/`. `server/peer_e2e_tests.rs`
 exercises process composition and native peer handoff.
-Shared setup lives in test-only `src/test_support/`; feature suites never import
+Shared setup lives in test-only `src/tests/`; feature suites never import
 fixtures from another suite. HTTP fixtures and their deterministic identity
-provider belong in `test_support/http/`. Git commands/history belong in `test_support/git.rs`,
-server/Cell lifecycle fixtures in `test_support/server.rs`, peer identities
-in `test_support/tls.rs`, and archive-race recovery checks in
-`test_support/archive.rs`.
+provider belong in `src/tests/http/`. Git commands/history belong in `src/tests/git.rs`,
+server/Cell lifecycle fixtures in `src/tests/server.rs`, peer identities
+in `src/tests/tls.rs`, and archive-race recovery checks in
+`src/tests/archive.rs`.
 
 Run from repository root. The target below is the example for worktree `089c`;
 replace it with a unique directory for your checkout. Before compilation, verify

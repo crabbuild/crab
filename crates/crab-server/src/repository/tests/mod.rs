@@ -4,7 +4,7 @@ use crate::repository::MaintenanceTrigger;
 use crate::repository::Repository;
 use crate::server::Server;
 use crate::server::http::router;
-use crate::test_support::server::{close, fixture, fixture_with_store, fixture_without_cells};
+use crate::tests::server::{close, fixture, fixture_with_store, fixture_without_cells};
 use axum::Router;
 use axum::body::Body;
 use axum::extract::Request;
@@ -29,7 +29,7 @@ use std::time::Instant;
 use tokio_util::sync::CancellationToken;
 use tower::ServiceExt;
 
-use crate::test_support::git::history as git_history;
+use crate::tests::git::history as git_history;
 
 mod browse;
 mod cdn;
@@ -690,7 +690,7 @@ async fn browse_revalidation_keeps_unchanged_capsule_payloads_cached() {
     let body = (0_u32..32 * 1024)
         .map(|index| blake3::hash(&index.to_le_bytes()).as_bytes()[0])
         .collect::<Vec<_>>();
-    let history = crate::test_support::git::history_with_blob(&body);
+    let history = crate::tests::git::history_with_blob(&body);
     let root = crab_write::capsule_protocol::open_root(&repo.layout)
         .await
         .unwrap();
@@ -730,7 +730,7 @@ async fn browse_open_leaves_git_pack_bodies_in_the_origin() {
     let body = (0_u32..32 * 1024)
         .map(|index| blake3::hash(&index.to_le_bytes()).as_bytes()[0])
         .collect::<Vec<_>>();
-    let history = crate::test_support::git::history_with_blob(&body);
+    let history = crate::tests::git::history_with_blob(&body);
     let root = crab_write::capsule_protocol::open_root(&repo.layout)
         .await
         .unwrap();

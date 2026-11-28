@@ -65,7 +65,7 @@ async fn metadata_preview_omits_payload_without_guessing_encoding() {
         ("lfs", 0o100644, lfs_pointer.as_slice()),
         ("link", 0o120000, b"large-utf8".as_slice()),
     ];
-    let history = crate::test_support::git::history_with_entries(&entries);
+    let history = crate::tests::git::history_with_entries(&entries);
     let large_oids = [&large_utf8, &large_binary, &large_non_utf8].map(|body| {
         gix_object::compute_hash(gix_hash::Kind::Sha1, gix_object::Kind::Blob, body)
             .unwrap()
@@ -104,7 +104,7 @@ async fn metadata_preview_omits_payload_without_guessing_encoding() {
     let reads = Arc::new(Reads::default());
     let store = Store::new(Arc::new(object_store::memory::InMemory::new()))
         .with_storage_observer(reads.clone());
-    let mut server = crate::test_support::server::fixture_with_store(store).await;
+    let mut server = crate::tests::server::fixture_with_store(store).await;
     let repository = server.repositories.values().pop().unwrap();
     let root = crab_write::capsule_protocol::open_root(&repository.layout)
         .await
@@ -444,7 +444,7 @@ async fn metadata_preview_omits_payload_without_guessing_encoding() {
         (status, error["error"]["code"].as_str()),
         (StatusCode::BAD_GATEWAY, Some("remote_read"))
     );
-    crate::test_support::server::close(&server).await;
+    crate::tests::server::close(&server).await;
     task.await.unwrap();
     assert_eq!(reads.active.load(Ordering::SeqCst), 0);
 }

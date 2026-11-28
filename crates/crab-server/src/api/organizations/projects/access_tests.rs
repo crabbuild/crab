@@ -1,5 +1,5 @@
 use super::*;
-use crate::test_support::http::{Harness, organizations::bootstrap};
+use crate::tests::http::{Harness, organizations::bootstrap};
 use reqwest::{Method, StatusCode};
 
 mod default_repository;
@@ -335,7 +335,7 @@ async fn organization_project_policy_binds_confirmation_to_the_inheriting_set() 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires agent-browser and the built embedded UI"]
 async fn native_browser_confirms_the_organization_project_default_and_affected_count() {
-    use crate::test_support::http::browser::Browser;
+    use crate::tests::http::browser::Browser;
     let h = Harness::new(false).await;
     let (organization, _, _) = bootstrap(&h).await;
     let alice = h.login().await;
@@ -395,7 +395,7 @@ async fn native_browser_confirms_the_organization_project_default_and_affected_c
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires agent-browser and the built embedded UI"]
 async fn native_browser_grants_an_organization_team_project_write_access() {
-    use crate::test_support::http::browser::Browser;
+    use crate::tests::http::browser::Browser;
     let h = Harness::new(false).await;
     let (organization, _, _) = bootstrap(&h).await;
     let alice = h.login().await;

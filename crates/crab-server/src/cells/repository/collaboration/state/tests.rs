@@ -8,7 +8,7 @@ use super::super::{
 use super::*;
 use crate::cells::repository::collaboration::submissions::preparation;
 use crate::cells::{RepositoryCell, application::Read};
-use crate::test_support::server as fixtures;
+use crate::tests::server as fixtures;
 use uuid::Uuid;
 fn actor() -> RepositoryAuthor {
     RepositoryAuthor {

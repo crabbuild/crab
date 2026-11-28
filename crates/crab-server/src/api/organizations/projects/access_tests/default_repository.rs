@@ -113,7 +113,7 @@ async fn default_repository_links_atomically_and_hides_inaccessible_destinations
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires agent-browser and the built embedded UI"]
 async fn native_browser_creates_project_issues_in_the_default_and_explicit_repositories() {
-    use crate::test_support::http::browser::Browser;
+    use crate::tests::http::browser::Browser;
 
     let h = Harness::new(false).await;
     let (organization, _, _) = bootstrap(&h).await;

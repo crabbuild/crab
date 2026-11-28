@@ -1,5 +1,5 @@
 use super::*;
-use crate::test_support::http::{browser::Browser, organizations};
+use crate::tests::http::{browser::Browser, organizations};
 use std::sync::atomic::Ordering;
 
 #[tokio::test(flavor = "multi_thread")]

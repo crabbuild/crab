@@ -16,7 +16,7 @@ use crate::{
     catalog::CatalogStore,
     cells::Address,
     server::Server,
-    test_support::http::{Harness, organizations::bootstrap_on},
+    tests::http::{Harness, organizations::bootstrap_on},
 };
 
 async fn replica(h: &Harness, host: &Host) -> (Arc<Server>, String, tokio::task::JoinHandle<()>) {
@@ -130,7 +130,7 @@ async fn organization_team_removal_revokes_existing_browser_git_and_lfs_access_a
     let store = crab_storage::Store::new(Arc::new(object_store::memory::InMemory::new()));
     let h = Harness::new_with_store_and_prefix(false, false, store, "repository-grants").await;
     let local = tempfile::TempDir::new().unwrap();
-    let files = crate::test_support::tls::IdentityFiles::generate();
+    let files = crate::tests::tls::IdentityFiles::generate();
     let bucket = Bucket::open_dev(&local.path().join("objects.sqlite")).unwrap();
     let first = Host::start(
         local.path(),
@@ -498,8 +498,8 @@ async fn organization_team_removal_revokes_existing_browser_git_and_lfs_access_a
         task.abort();
         let _ = task.await;
     }
-    crate::test_support::server::close(&server_b).await;
-    crate::test_support::server::close(&server_a).await;
+    crate::tests::server::close(&server_b).await;
+    crate::tests::server::close(&server_a).await;
     second.stop(ShutdownMode::Preserve).await;
     first.stop(ShutdownMode::Preserve).await;
     h.close().await;

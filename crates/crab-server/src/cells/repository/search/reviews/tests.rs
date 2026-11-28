@@ -3,7 +3,7 @@ use super::super::people::{self, Binding};
 use super::*;
 use crate::{
     cells::{RepositoryCell, application::Mutation, repository::*},
-    test_support::server as fixtures,
+    tests::server as fixtures,
 };
 use uuid::Uuid;
 

@@ -2,7 +2,7 @@ use super::*;
 use crate::cells::RepositoryCell;
 use crate::cells::repository::collaboration::{Target, reactions};
 use crate::cells::repository::*;
-use crate::test_support::server as fixtures;
+use crate::tests::server as fixtures;
 
 fn cell(server: &crate::server::Server) -> RepositoryCell {
     server

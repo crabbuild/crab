@@ -2,7 +2,7 @@ use super::*;
 use crate::{
     app,
     cells::repository::collaboration::watches::{Mutation, MutationResult, thread_key},
-    test_support::http::Harness,
+    tests::http::Harness,
 };
 use reqwest::Method;
 use serde_json::{Value, json};

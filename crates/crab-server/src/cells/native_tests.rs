@@ -253,9 +253,9 @@ async fn concurrent_archive_and_duplicate_mutations_keep_their_decisions_after_r
         .initialize(repository)
         .await
         .unwrap();
-    let recorded = crate::test_support::archive::run(&started.client, repository, &principal).await;
+    let recorded = crate::tests::archive::run(&started.client, repository, &principal).await;
     stop(started.node).await;
     let restored = runtime::test_node(local.path(), public.local_addr().unwrap()).await;
-    crate::test_support::archive::verify_recovered(&restored.client, repository, &recorded).await;
+    crate::tests::archive::verify_recovered(&restored.client, repository, &recorded).await;
     stop(restored.node).await;
 }

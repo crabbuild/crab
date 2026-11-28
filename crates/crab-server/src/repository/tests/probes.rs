@@ -99,7 +99,7 @@ async fn completed_maintenance_expires_and_observes_ref_only_changes() {
 async fn wide_raw_byte_tree_preserves_cell_attribution_across_batches() {
     let server = fixture().await;
     let repo = repository(&server);
-    let (history, paths) = crate::test_support::git::wide_history(1025);
+    let (history, paths) = crate::tests::git::wide_history(1025);
     let oid = history.oids[0].clone();
     let root = crab_write::capsule_protocol::open_root(&repo.layout)
         .await

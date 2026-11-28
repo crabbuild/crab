@@ -116,7 +116,7 @@ async fn repository_project_links_require_current_ownership_and_both_read_grants
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires agent-browser and the built embedded UI"]
 async fn native_browser_links_a_shared_project_from_a_repository() {
-    use crate::test_support::http::browser::Browser;
+    use crate::tests::http::browser::Browser;
 
     let h = Harness::new(false).await;
     let (organization, _, _) = bootstrap(&h).await;

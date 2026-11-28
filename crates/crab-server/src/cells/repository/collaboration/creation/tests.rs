@@ -2,7 +2,7 @@ use super::*;
 use crate::{
     cells::{MutationIdentity, RepositoryCell, repository::*},
     server::Server,
-    test_support::server as fixtures,
+    tests::server as fixtures,
 };
 use serde_json::{Value, json};
 

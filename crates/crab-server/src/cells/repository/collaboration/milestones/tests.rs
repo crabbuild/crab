@@ -5,7 +5,7 @@ use crate::cells::repository::{
 };
 use crate::cells::{MutationIdentity, RepositoryCell};
 use crate::server::Server;
-use crate::test_support::server as fixtures;
+use crate::tests::server as fixtures;
 use uuid::Uuid;
 
 fn actor() -> RepositoryAuthor {

@@ -5,7 +5,7 @@ use crate::{
         directory::notifications::{Access, Deliver, Delivery, Notice, Reason, Recipient},
         repository::collaboration::Target,
     },
-    test_support::http::Harness,
+    tests::http::Harness,
 };
 use axum::http::StatusCode;
 use reqwest::Method;

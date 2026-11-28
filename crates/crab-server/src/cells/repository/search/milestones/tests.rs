@@ -7,7 +7,7 @@ use crate::cells::{
         *,
     },
 };
-use crate::test_support::server as fixtures;
+use crate::tests::server as fixtures;
 use uuid::Uuid;
 
 fn author() -> RepositoryAuthor {

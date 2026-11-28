@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio_util::sync::CancellationToken;
 
-use crate::test_support::http::Harness;
+use crate::tests::http::Harness;
 
 #[cfg(unix)]
 mod aws;
@@ -613,7 +613,7 @@ async fn organizations_can_turn_s3_access_off() {
     use crate::catalog::{MembershipActor, OrganizationAccess};
 
     let h = Harness::with_ci_key("s3").await;
-    let (organization, _, _) = crate::test_support::http::organizations::bootstrap(&h).await;
+    let (organization, _, _) = crate::tests::http::organizations::bootstrap(&h).await;
     let repository = h.server.repositories.values()[0].clone();
     let catalog = h.server.catalog().unwrap();
     let revision = catalog
@@ -676,7 +676,7 @@ async fn organizations_can_turn_s3_access_off() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn puts_over_crab_files_store_new_crab_content() {
-    use crate::test_support::xet::{SOURCE_FILE, publish_history};
+    use crate::tests::xet::{SOURCE_FILE, publish_history};
 
     let h = Harness::with_ci_key("s3").await;
     let repository = h
@@ -687,11 +687,8 @@ async fn puts_over_crab_files_store_new_crab_content() {
     let mut catalog = crab_metadata::capsule_protocol::PointerCatalog::new();
     SOURCE_FILE.stage(&repository.layout, &mut catalog).await;
     let pointer = SOURCE_FILE.pointer(SOURCE_FILE.content.len(), SOURCE_FILE.shard_hash);
-    let history = crate::test_support::git::history_with_entries(&[(
-        "model.bin",
-        0o100644,
-        pointer.as_bytes(),
-    )]);
+    let history =
+        crate::tests::git::history_with_entries(&[("model.bin", 0o100644, pointer.as_bytes())]);
     publish_history(&repository.layout, "refs/heads/crab", history, catalog).await;
     let alice = h.login().await;
     let key = create_key(&h, &alice, "write").await;

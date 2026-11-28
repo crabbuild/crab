@@ -1,7 +1,7 @@
 use std::path::Path;
 
 use super::{Browser, Harness, StatusCode, Uuid, Value, json};
-use crate::test_support::{
+use crate::tests::{
     git::{git as run_git, success as git},
     http::github_workflow_delivery,
 };
@@ -179,7 +179,7 @@ async fn native_browser_publishes_the_tested_merge_candidate_after_a_lost_reply(
     remote.set_password(token["token"].as_str()).unwrap();
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path();
-    let head = crate::test_support::git::push_review_branches(path, remote.as_str()).await;
+    let head = crate::tests::git::push_review_branches(path, remote.as_str()).await;
 
     // Diverge the base before protecting it. Candidate promotion must publish
     // the tested two-parent commit, even though the head does not contain base.

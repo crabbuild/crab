@@ -1,4 +1,4 @@
-use crate::test_support::{
+use crate::tests::{
     git::{success as git, with_http_token},
     http::{Harness, browser::Browser},
 };

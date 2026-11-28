@@ -1,4 +1,4 @@
-use crate::test_support::git::{git, success};
+use crate::tests::git::{git, success};
 
 mod faults;
 pub(crate) use faults::{fault_plan_intent, fault_plan_receipt, hold_policy_lease};
@@ -6,7 +6,7 @@ mod sdk;
 
 use crate::server::Server;
 use crate::server::http::router;
-use crate::test_support::server as fixtures;
+use crate::tests::server as fixtures;
 use axum::extract::Request;
 use axum::http::StatusCode;
 use base64::Engine;

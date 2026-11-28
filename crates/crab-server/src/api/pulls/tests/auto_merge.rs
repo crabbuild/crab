@@ -5,7 +5,7 @@ use reqwest::Method;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use crate::test_support::{git, http::Harness};
+use crate::tests::{git, http::Harness};
 
 const REPO: &str = "/api/repos/team/private";
 const PULL: &str = "/api/repos/team/private/pulls/1";

@@ -1,4 +1,4 @@
-use crate::{RepositoryAccess, test_support::http::Harness};
+use crate::{RepositoryAccess, tests::http::Harness};
 use axum::http::StatusCode;
 use reqwest::Method;
 use serde_json::json;

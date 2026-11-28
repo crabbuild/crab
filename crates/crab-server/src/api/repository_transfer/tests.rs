@@ -5,7 +5,7 @@ use uuid::Uuid;
 
 use crate::{
     RepositoryAccess, RepositoryMember,
-    test_support::{
+    tests::{
         git,
         http::{Harness, browser::Browser, organizations},
     },
@@ -15,7 +15,7 @@ const INCOMING: &str = "/api/repository-transfers/incoming";
 const UNREAD: &str = "/api/notifications/unread";
 
 async fn fixture() -> (Harness, Uuid) {
-    crate::test_support::server::init_test_tracing();
+    crate::tests::server::init_test_tracing();
     let store =
         crab_storage::Store::new(std::sync::Arc::new(object_store::memory::InMemory::new()));
     let h = Harness::new_with_store_and_prefix(false, false, store, "repository-transfer").await;

@@ -17,7 +17,7 @@ async fn a_foreign_private_fork_keeps_destination_ownership_and_inherits_source_
         .mark_cell_ready(h.server.repositories.values()[0].id)
         .await
         .unwrap();
-    let (source_org, _, bob_actor) = crate::test_support::http::organizations::bootstrap(&h).await;
+    let (source_org, _, bob_actor) = crate::tests::http::organizations::bootstrap(&h).await;
     let destination = Uuid::now_v7();
     let cells = h.server.cells().unwrap();
     cells
@@ -160,7 +160,7 @@ async fn a_foreign_private_fork_keeps_destination_ownership_and_inherits_source_
     let source_route = format!("/api/repos/{source_namespace}/library");
     let fork_route = format!("{source_route}/forks");
     let request = json!({"request_id":request_id,"name":"library","organization":destination,"default_branch_only":true});
-    crate::test_support::http::organizations::set_private_forks(&h, source_org, &alice, true).await;
+    crate::tests::http::organizations::set_private_forks(&h, source_org, &alice, true).await;
     let denied = repository_write(
         &h,
         Method::POST,

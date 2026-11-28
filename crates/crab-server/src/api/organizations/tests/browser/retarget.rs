@@ -1,7 +1,7 @@
 use std::path::Path;
 
 use super::{Browser, Harness};
-use crate::test_support::git::success as git;
+use crate::tests::git::success as git;
 
 pub(super) async fn push_base(path: &Path, upstream: &str, base_tip: &str) -> String {
     git(path, &["checkout", "-b", "stable", base_tip]).await;

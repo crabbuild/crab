@@ -385,9 +385,9 @@ mod tests {
         use crab_metadata::capsule_protocol::{Capsule, CapsuleRefEdit, CapsuleTransaction};
         use tower::ServiceExt;
 
-        let history = crate::test_support::git::history_with_blob(b"source line\n");
+        let history = crate::tests::git::history_with_blob(b"source line\n");
         let commit = history.oids[0].clone();
-        let mut server = crate::test_support::server::fixture_without_cells().await;
+        let mut server = crate::tests::server::fixture_without_cells().await;
         Arc::get_mut(&mut server).unwrap().runtime = Arc::new(
             RemoteGitRuntime::new(
                 crab_remote_git::RuntimeOptions {
@@ -456,7 +456,7 @@ mod tests {
             _ => false,
         };
         drop(expected);
-        crate::test_support::server::close(&server).await;
+        crate::tests::server::close(&server).await;
         assert!(
             identical,
             "cached small blame waited for occupied CPU capacity"

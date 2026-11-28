@@ -1,6 +1,6 @@
 use crate::server::Server;
 use crate::server::http::router;
-use crate::test_support::server as fixtures;
+use crate::tests::server as fixtures;
 use axum::body::Body;
 use axum::extract::Request;
 use axum::http::StatusCode;
@@ -269,7 +269,7 @@ impl ObjectStore for FaultStore {
 }
 
 async fn body() -> (Vec<u8>, String) {
-    use crate::test_support::git::{git, success};
+    use crate::tests::git::{git, success};
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path();
     success(
@@ -541,7 +541,7 @@ async fn native_receive_replays_an_identical_wire_request_from_its_receipt() {
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires stock Git and agent-browser Chromium with the embedded UI built"]
 async fn commit_issue_closure_recovers_from_a_committed_default_ref_receipt() {
-    use crate::test_support::{
+    use crate::tests::{
         git::{success, with_http_token},
         http::{Harness, browser::Browser},
     };

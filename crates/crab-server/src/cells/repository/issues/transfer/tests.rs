@@ -1,5 +1,5 @@
 use super::*;
-use crate::{app, cells::RepositoryCell, test_support::http::Harness};
+use crate::{app, cells::RepositoryCell, tests::http::Harness};
 
 fn repository(h: &Harness, name: &str) -> RepositoryCell {
     let repo = h

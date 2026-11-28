@@ -1,5 +1,5 @@
 use super::*;
-use crate::test_support::{
+use crate::tests::{
     git,
     http::{browser::Browser, organizations},
 };

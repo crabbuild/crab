@@ -1,5 +1,5 @@
 use super::*;
-use crate::{cells::Address, test_support::server as fixtures};
+use crate::{cells::Address, tests::server as fixtures};
 
 #[tokio::test(flavor = "multi_thread")]
 async fn indexed_handle_completion_and_private_resolution_follow_renames_without_name_matching() {

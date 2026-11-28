@@ -1,5 +1,5 @@
 use super::{repositories::repository_write, *};
-use crate::test_support::git;
+use crate::tests::git;
 
 #[tokio::test]
 async fn codeowners_requests_reviews_and_enforces_base_policy_at_merge() {
@@ -13,7 +13,7 @@ async fn codeowners_requests_reviews_and_enforces_base_policy_at_merge() {
         .mark_cell_ready(h.server.repositories.values()[0].id)
         .await
         .unwrap();
-    let (organization, _, bob_id) = crate::test_support::http::organizations::bootstrap(&h).await;
+    let (organization, _, bob_id) = crate::tests::http::organizations::bootstrap(&h).await;
     let alice = h.login().await;
     *h.provider.mode.lock().await = "member".into();
     let bob = h.login().await;

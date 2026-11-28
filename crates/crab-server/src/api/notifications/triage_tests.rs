@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
     cells::directory::notifications::{Access, Deliver, Delivery, MAX_HISTORY, Notice, Recipient},
-    test_support::http::Harness,
+    tests::http::Harness,
 };
 use axum::http::StatusCode;
 use reqwest::Method;
@@ -257,7 +257,7 @@ async fn saved_threads_survive_history_eviction_and_done_tracks_the_seen_activit
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires agent-browser and the built embedded UI; uses isolated real OIDC/native Cells"]
 async fn native_browser_saves_completes_and_restores_an_inbox_conversation() {
-    use crate::test_support::http::browser::Browser;
+    use crate::tests::http::browser::Browser;
 
     let h = Harness::new(false).await;
     let alice = h.login().await;

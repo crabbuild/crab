@@ -5,7 +5,7 @@ use crate::{
         MergeMethod, PullMerge, PullMergeTransition, RepositoryAuthor, TransitionPullMerge,
         TransitionPullMergeInput, TransitionPullMergeOutcome,
     },
-    test_support::{git, http::Harness},
+    tests::{git, http::Harness},
 };
 use axum::http::StatusCode;
 use reqwest::Method;

@@ -6,7 +6,7 @@ use crate::{
         directory::IdentityKey,
         repository::recent_pushes::{Branch, Intent, Record, RecordInput},
     },
-    test_support::{
+    tests::{
         git,
         http::{Harness, browser::Browser},
     },

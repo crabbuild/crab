@@ -5,7 +5,7 @@ use serde_json::{Value, json};
 use super::*;
 use crate::{
     RepositoryAccess, RepositoryMember,
-    test_support::{
+    tests::{
         git,
         http::{Harness, organizations},
     },
@@ -13,7 +13,7 @@ use crate::{
 
 #[tokio::test(flavor = "multi_thread")]
 async fn public_visibility_grants_anonymous_code_and_discussion_reads_until_revoked() {
-    crate::test_support::server::init_test_tracing();
+    crate::tests::server::init_test_tracing();
     let store = crab_storage::Store::new(Arc::new(object_store::memory::InMemory::new()));
     let h = Harness::new_with_store_and_prefix(false, false, store, "public-visibility").await;
     h.initialize_directory().await;

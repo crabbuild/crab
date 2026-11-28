@@ -1,5 +1,5 @@
 use super::*;
-use crate::test_support::{git, http::Harness};
+use crate::tests::{git, http::Harness};
 use reqwest::Method;
 use serde_json::{Value, json};
 
@@ -345,7 +345,7 @@ async fn workspace_search_organization_scope_follows_the_current_catalog() {
         .mark_cell_ready(h.server.repositories.values()[0].id)
         .await
         .unwrap();
-    let (organization, _, _) = crate::test_support::http::organizations::bootstrap(&h).await;
+    let (organization, _, _) = crate::tests::http::organizations::bootstrap(&h).await;
     let alice = h.login().await;
     let created: Value = h
         .write(
@@ -805,7 +805,7 @@ async fn native_browser_finds_symbols_across_repositories_and_opens_the_definiti
             .await
             .unwrap();
     }
-    let browser = crate::test_support::http::browser::Browser::new("workspace-code-search");
+    let browser = crate::tests::http::browser::Browser::new("workspace-code-search");
     browser.run(&["open", &h.origin]).await;
     browser.sign_in().await;
     browser.run(&["wait", "a[href='/-/code-search']"]).await;

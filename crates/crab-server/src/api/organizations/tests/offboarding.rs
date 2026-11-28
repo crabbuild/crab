@@ -26,7 +26,7 @@ async fn invite(
 async fn offboarding_cancels_the_departing_senders_outstanding_invitations() {
     for converting in [false, true] {
         let h = Harness::new(false).await;
-        let (id, _, bob_id) = crate::test_support::http::organizations::bootstrap(&h).await;
+        let (id, _, bob_id) = crate::tests::http::organizations::bootstrap(&h).await;
         let root = format!("/api/organizations/{id}");
         let alice = h.login().await;
         *h.provider.mode.lock().await = "member".into();
@@ -177,7 +177,7 @@ async fn status(h: &Harness, path: &str, cookie: &str) -> StatusCode {
 #[tokio::test(flavor = "multi_thread")]
 async fn members_leave_on_their_own_but_cannot_remove_anyone_else() {
     let h = Harness::new(false).await;
-    let (id, alice_id, bob_id) = crate::test_support::http::organizations::bootstrap(&h).await;
+    let (id, alice_id, bob_id) = crate::tests::http::organizations::bootstrap(&h).await;
     let root = format!("/api/organizations/{id}");
     let removal = format!("{root}/members/removal");
     let alice = h.login().await;

@@ -4,7 +4,7 @@ use serde_json::{Value, json};
 use url::Url;
 use uuid::Uuid;
 
-use crate::test_support::{git, http::Harness};
+use crate::tests::{git, http::Harness};
 
 mod force_pushes;
 

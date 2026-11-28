@@ -149,10 +149,9 @@ async fn private_fork_push_synchronizes_only_the_matching_upstream_pull() {
         .mark_cell_ready(h.server.repositories.values()[0].id)
         .await
         .unwrap();
-    let (organization, _, _) = crate::test_support::http::organizations::bootstrap(&h).await;
+    let (organization, _, _) = crate::tests::http::organizations::bootstrap(&h).await;
     let alice = h.login().await;
-    crate::test_support::http::organizations::set_private_forks(&h, organization, &alice, true)
-        .await;
+    crate::tests::http::organizations::set_private_forks(&h, organization, &alice, true).await;
     let org_handle = h
         .json(&format!("/api/organizations/{organization}"), &alice)
         .await["organization"]["handle"]

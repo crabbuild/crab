@@ -1,7 +1,7 @@
 use super::*;
 use crate::cells::repository::search::{heads, index};
 use crate::cells::{RepositoryCell, application::Mutation, repository::*};
-use crate::test_support::server as fixtures;
+use crate::tests::server as fixtures;
 use uuid::Uuid;
 
 fn actor(name: &str) -> RepositoryAuthor {

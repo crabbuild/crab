@@ -1,4 +1,4 @@
-use crate::test_support::http::Harness;
+use crate::tests::http::Harness;
 use axum::http::StatusCode;
 use axum::http::header;
 use serde_json::Value;
@@ -150,7 +150,7 @@ async fn pull_routes_require_membership_and_csrf_before_repository_access() {
 
 #[tokio::test]
 async fn viewed_files_are_private_and_track_the_diff_identity() {
-    use crate::test_support::git;
+    use crate::tests::git;
     let h = Harness::new(false).await;
     h.initialize_directory().await;
     let alice = h.login().await;
@@ -249,7 +249,7 @@ async fn viewed_files_are_private_and_track_the_diff_identity() {
 
 #[tokio::test]
 async fn pending_review_keeps_comments_private_and_recovers_a_published_batch() {
-    use crate::test_support::git;
+    use crate::tests::git;
     use reqwest::Method;
     use uuid::Uuid;
 
@@ -473,7 +473,7 @@ async fn pending_review_keeps_comments_private_and_recovers_a_published_batch() 
 
 #[tokio::test]
 async fn suggestion_batches_publish_one_git_commit_or_leave_the_head_unchanged() {
-    use crate::test_support::git;
+    use crate::tests::git;
     use reqwest::Method;
 
     let h = Harness::new(false).await;
@@ -655,7 +655,7 @@ async fn pull_review_decisions_require_another_member_and_follow_the_exact_head(
     git_url.set_password(Some(&git_token)).unwrap();
     let source = tempfile::tempdir().unwrap();
     let path = source.path();
-    let first_head = crate::test_support::git::push_review_branches(path, git_url.as_str()).await;
+    let first_head = crate::tests::git::push_review_branches(path, git_url.as_str()).await;
     let created = mutate(
         &h,
         &alice,
@@ -1254,9 +1254,9 @@ async fn pull_review_decisions_require_another_member_and_follow_the_exact_head(
     );
 
     std::fs::write(path.join("README.md"), "base\nfeature\nupdated\n").unwrap();
-    crate::test_support::git::success(path, &["commit", "-am", "updated"]).await;
-    let second_head = crate::test_support::git::success(path, &["rev-parse", "HEAD"]).await;
-    crate::test_support::git::success(path, &["push", git_url.as_str(), "feature"]).await;
+    crate::tests::git::success(path, &["commit", "-am", "updated"]).await;
+    let second_head = crate::tests::git::success(path, &["rev-parse", "HEAD"]).await;
+    crate::tests::git::success(path, &["push", git_url.as_str(), "feature"]).await;
     let current_threads = h
         .json(&format!("{ROOT}/1/threads?outdated=false"), &alice)
         .await;
@@ -1486,7 +1486,7 @@ async fn pull_review_decisions_require_another_member_and_follow_the_exact_head(
         .0,
         StatusCode::FORBIDDEN
     );
-    crate::test_support::git::success(path, &["push", git_url.as_str(), ":feature"]).await;
+    crate::tests::git::success(path, &["push", git_url.as_str(), ":feature"]).await;
     let replay = report_status(
         &h,
         &git_token,

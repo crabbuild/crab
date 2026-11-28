@@ -1,4 +1,4 @@
-use crate::test_support::http::Harness;
+use crate::tests::http::Harness;
 use axum::http::StatusCode;
 use axum::http::header;
 use serde_json::Value;
@@ -119,16 +119,16 @@ async fn browser_release_publishes_and_recovers_native_git_tags() {
         .unwrap();
 
     let source = tempfile::tempdir().unwrap();
-    crate::test_support::git::success(
+    crate::tests::git::success(
         source.path(),
         &["init", "--initial-branch=main", "--object-format=sha1", "."],
     )
     .await;
     std::fs::write(source.path().join("README.md"), "release fixture\n").unwrap();
-    crate::test_support::git::success(source.path(), &["add", "README.md"]).await;
-    crate::test_support::git::success(source.path(), &["commit", "-m", "release base"]).await;
-    let commit = crate::test_support::git::success(source.path(), &["rev-parse", "HEAD"]).await;
-    crate::test_support::git::success(source.path(), &["push", git_url.as_str(), "main"]).await;
+    crate::tests::git::success(source.path(), &["add", "README.md"]).await;
+    crate::tests::git::success(source.path(), &["commit", "-m", "release base"]).await;
+    let commit = crate::tests::git::success(source.path(), &["rev-parse", "HEAD"]).await;
+    crate::tests::git::success(source.path(), &["push", git_url.as_str(), "main"]).await;
 
     for path in [
         "/team/private/blob/main/README.md",
@@ -309,13 +309,13 @@ async fn browser_release_publishes_and_recovers_native_git_tags() {
         .unwrap();
     assert_eq!(missing_asset.status(), StatusCode::NOT_FOUND);
 
-    crate::test_support::git::success(
+    crate::tests::git::success(
         source.path(),
         &["push", git_url.as_str(), ":refs/tags/v1.0.0"],
     )
     .await;
     assert!(
-        crate::test_support::git::success(
+        crate::tests::git::success(
             source.path(),
             &["ls-remote", git_url.as_str(), "refs/tags/v1.0.0"],
         )
@@ -333,25 +333,25 @@ async fn browser_release_publishes_and_recovers_native_git_tags() {
         h.json(&format!("{RELEASES}/1"), &alice).await["title"],
         "Crab 1.0"
     );
-    let advertised = crate::test_support::git::success(
+    let advertised = crate::tests::git::success(
         source.path(),
         &["ls-remote", git_url.as_str(), "refs/tags/v1.0.0"],
     )
     .await;
     assert_eq!(advertised, format!("{commit}\trefs/tags/v1.0.0"));
     let client = tempfile::tempdir().unwrap();
-    crate::test_support::git::success(
+    crate::tests::git::success(
         client.path(),
         &["init", "--bare", "--object-format=sha1", "."],
     )
     .await;
-    crate::test_support::git::success(
+    crate::tests::git::success(
         client.path(),
         &["fetch", git_url.as_str(), "refs/tags/v1.0.0"],
     )
     .await;
     assert_eq!(
-        crate::test_support::git::success(client.path(), &["rev-parse", "FETCH_HEAD"]).await,
+        crate::tests::git::success(client.path(), &["rev-parse", "FETCH_HEAD"]).await,
         commit
     );
 
@@ -367,22 +367,21 @@ async fn browser_release_publishes_and_recovers_native_git_tags() {
     assert_eq!(conflict.1["error"]["code"], "release_conflict");
 
     std::fs::write(source.path().join("NEXT.md"), "next commit\n").unwrap();
-    crate::test_support::git::success(source.path(), &["add", "NEXT.md"]).await;
-    crate::test_support::git::success(source.path(), &["commit", "-m", "next commit"]).await;
-    let next_commit =
-        crate::test_support::git::success(source.path(), &["rev-parse", "HEAD"]).await;
-    crate::test_support::git::success(
+    crate::tests::git::success(source.path(), &["add", "NEXT.md"]).await;
+    crate::tests::git::success(source.path(), &["commit", "-m", "next commit"]).await;
+    let next_commit = crate::tests::git::success(source.path(), &["rev-parse", "HEAD"]).await;
+    crate::tests::git::success(
         source.path(),
         &["push", git_url.as_str(), "HEAD:refs/heads/release-target"],
     )
     .await;
-    crate::test_support::git::success(
+    crate::tests::git::success(
         source.path(),
         &["tag", "-a", "v2.0.0", &commit, "-m", "annotated release"],
     )
     .await;
-    let tag_oid = crate::test_support::git::success(source.path(), &["rev-parse", "v2.0.0"]).await;
-    crate::test_support::git::success(
+    let tag_oid = crate::tests::git::success(source.path(), &["rev-parse", "v2.0.0"]).await;
+    crate::tests::git::success(
         source.path(),
         &["push", git_url.as_str(), "refs/tags/v2.0.0"],
     )
@@ -473,7 +472,7 @@ async fn browser_release_publishes_and_recovers_native_git_tags() {
         .await
         .unwrap();
     assert_eq!(missing_tag.status(), StatusCode::NOT_FOUND);
-    let retained_tag = crate::test_support::git::success(
+    let retained_tag = crate::tests::git::success(
         source.path(),
         &["ls-remote", git_url.as_str(), "refs/tags/v2.0.0"],
     )
@@ -526,7 +525,7 @@ async fn browser_release_publishes_and_recovers_native_git_tags() {
         draft.1
     );
     assert!(
-        crate::test_support::git::success(
+        crate::tests::git::success(
             source.path(),
             &["ls-remote", git_url.as_str(), "refs/tags/v3.0.0"],
         )
@@ -680,7 +679,7 @@ async fn browser_release_publishes_and_recovers_native_git_tags() {
         published.1
     );
     assert_eq!(
-        crate::test_support::git::success(
+        crate::tests::git::success(
             source.path(),
             &["ls-remote", git_url.as_str(), "refs/tags/v3.0.0"],
         )
@@ -959,7 +958,7 @@ async fn browser_release_publishes_and_recovers_native_git_tags() {
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires agent-browser and the built embedded UI; uses isolated real OIDC/native Cells"]
 async fn native_browser_watches_releases_and_opens_the_published_version() {
-    use crate::test_support::{git, http::browser::Browser};
+    use crate::tests::{git, http::browser::Browser};
     use reqwest::Method;
     use uuid::Uuid;
 

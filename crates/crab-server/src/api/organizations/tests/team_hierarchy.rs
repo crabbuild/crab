@@ -6,8 +6,7 @@ async fn nested_teams_inherit_access_and_drop_it_when_moved() {
     let storage = crab_storage::Store::new(Arc::new(object_store::memory::InMemory::new()));
     let h = Harness::new_with_store_and_prefix(false, false, storage, "team-hierarchy").await;
     h.initialize_directory().await;
-    let (organization, alice_id, bob_id) =
-        crate::test_support::http::organizations::bootstrap(&h).await;
+    let (organization, alice_id, bob_id) = crate::tests::http::organizations::bootstrap(&h).await;
     let alice = h.login().await;
     *h.provider.mode.lock().await = "member".into();
     let bob = h.login().await;

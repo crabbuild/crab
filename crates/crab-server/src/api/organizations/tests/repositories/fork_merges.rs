@@ -5,7 +5,7 @@ use gix_hash::ObjectId;
 use sha2::{Digest, Sha256};
 
 use super::{Harness, Method, StatusCode, Uuid, Value, json, repository_write};
-use crate::test_support::git::success as git;
+use crate::tests::git::success as git;
 
 pub(super) async fn exercise(
     h: &Harness,

@@ -3,7 +3,7 @@ use reqwest::Method;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use crate::test_support::{git, http::Harness};
+use crate::tests::{git, http::Harness};
 
 use super::branch_restore::remote;
 

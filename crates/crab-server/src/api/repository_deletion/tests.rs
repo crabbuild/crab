@@ -3,7 +3,7 @@ use reqwest::Method;
 use serde_json::{Value, json};
 
 use super::*;
-use crate::test_support::http::{Harness, organizations};
+use crate::tests::http::{Harness, organizations};
 
 #[tokio::test(flavor = "multi_thread")]
 async fn deletion_policy_and_restore_preserve_repository_identity() {

@@ -13,7 +13,7 @@ use crate::{
         },
         repository::collaboration::Target,
     },
-    test_support::http::Harness,
+    tests::http::Harness,
 };
 use axum::http::StatusCode;
 use reqwest::Method;

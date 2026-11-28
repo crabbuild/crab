@@ -2,7 +2,7 @@ use super::super::people::Binding;
 use super::*;
 use crate::{
     cells::{RepositoryCell, repository::*},
-    test_support::server as fixtures,
+    tests::server as fixtures,
 };
 
 #[test]

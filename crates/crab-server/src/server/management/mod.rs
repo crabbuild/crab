@@ -307,7 +307,7 @@ mod tests {
 
     #[tokio::test]
     async fn private_account_suspension_rejects_browser_and_git_requests() {
-        use crate::test_support::http::Harness;
+        use crate::tests::http::Harness;
 
         let h = Harness::new(false).await;
         let cookie = h.login().await;
@@ -376,7 +376,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn operator_preparation_advances_while_git_maintenance_is_saturated() {
         use crate::cells::repository::projection::{preparation, tests::Historical};
-        let server = crate::test_support::server::fixture().await;
+        let server = crate::tests::server::fixture().await;
         let cell = server
             .cells()
             .unwrap()
@@ -404,7 +404,7 @@ mod tests {
             .await
             .unwrap()
             .output;
-        crate::test_support::server::close(&server).await;
+        crate::tests::server::close(&server).await;
         assert_eq!(
             (response.status(), persisted),
             (
@@ -419,7 +419,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn operator_preparation_respects_application_capacity_and_shutdown() {
-        let server = crate::test_support::server::fixture().await;
+        let server = crate::tests::server::fixture().await;
         let occupied = server
             .app_admission
             .acquire_many(APP_ADMISSION_CAPACITY as u32)
@@ -430,7 +430,7 @@ mod tests {
         let available = prepare_projection(&server, 0).await.status();
         server.cancellation.cancel();
         let draining = prepare_projection(&server, 0).await.status();
-        crate::test_support::server::close(&server).await;
+        crate::tests::server::close(&server).await;
         assert_eq!(
             (busy, available, draining),
             (
@@ -443,7 +443,7 @@ mod tests {
 
     #[tokio::test]
     async fn scale_down_requests_native_handoff_and_cancels_admission() {
-        let server = crate::test_support::server::fixture_without_cells().await;
+        let server = crate::tests::server::fixture_without_cells().await;
         let response = router(Arc::clone(&server), Router::new())
             .oneshot(
                 Request::post("/internal/cells/v1/scale-down")
@@ -460,7 +460,7 @@ mod tests {
                 cellar::sdk::ShutdownMode::Handoff
             ),
         );
-        crate::test_support::server::close(&server).await;
+        crate::tests::server::close(&server).await;
         assert_eq!(observed, (StatusCode::ACCEPTED, true, true));
     }
 }
