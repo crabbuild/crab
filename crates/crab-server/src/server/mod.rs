@@ -253,6 +253,7 @@ fn lfs_read_cache(
 /// Serve configured repositories and compiled React assets until shutdown.
 pub async fn serve(config: Config) -> Result<()> {
     config.validate()?;
+    let s3_gateway = config.s3_gateway()?;
     let catalog = CatalogStore::from_config(&config)?;
     catalog.flush_membership_audit().await?;
     let (document, _) = catalog.load().await?;
@@ -418,6 +419,15 @@ pub async fn serve(config: Config) -> Result<()> {
             .with_graceful_shutdown(stopped.cancelled_owned())
             .await
     }));
+    // The hosted gateway owns its listeners, limits, and drain. This
+    // lifecycle starts it, stops when it fails, and awaits its drain.
+    let mut s3_gateway = s3_gateway.map(|gateway| {
+        tokio_util::task::AbortOnDropHandle::new(tokio::spawn(crab_s3_gateway::serve_until(
+            gateway,
+            cancellation.clone().cancelled_owned(),
+        )))
+    });
+    let mut s3_gateway_ended = false;
     let mut background = tokio::task::JoinSet::new();
     let stop = cancellation.clone();
     let public_app = http::router(server.clone());
@@ -480,6 +490,15 @@ pub async fn serve(config: Config) -> Result<()> {
                   break result.map_err(crate::Error::from).and_then(|result| result.map_err(Into::into))
                       .and(Err(crate::Error::Config("management listener stopped unexpectedly")));
               },
+              result = hosted_gateway(&mut s3_gateway), if !s3_gateway_ended => {
+                  s3_gateway_ended = true;
+                  break match result {
+                      Ok(Ok(())) if cancellation.is_cancelled() => Ok(()),
+                      Ok(Ok(())) => Err(crate::Error::Config("S3 gateway stopped unexpectedly")),
+                      Ok(Err(error)) => Err(error.into()),
+                      Err(error) => Err(error.into()),
+                  };
+              },
               result = node.finished() => {
                   node_ended = true;
                   break result.map_err(crate::cells::Error::sdk).map_err(crate::Error::Cell)
@@ -509,6 +528,14 @@ pub async fn serve(config: Config) -> Result<()> {
             Ok(())
         } else {
             public.await.map_err(crate::Error::from)
+        };
+        // The gateway drains from the same cancellation as public HTTP.
+        let s3_gateway = match s3_gateway {
+            Some(task) if !s3_gateway_ended => task
+                .await
+                .map_err(crate::Error::from)
+                .and_then(|result| result.map_err(Into::into)),
+            _ => Ok(()),
         };
         server.receives.close();
         server.receives.wait().await;
@@ -554,6 +581,7 @@ pub async fn serve(config: Config) -> Result<()> {
         peer_work.wait().await;
         let peers = transport.shutdown().await;
         public_result
+            .and(s3_gateway)
             .and(retention)
             .and(maintenance)
             .and(background_result)
@@ -565,6 +593,16 @@ pub async fn serve(config: Config) -> Result<()> {
         .await
         .map_err(|_| crate::Error::ShutdownTimeout)?;
     primary.and(cleaned)
+}
+
+/// The hosted S3 gateway's completion, or never when none is configured.
+async fn hosted_gateway(
+    task: &mut Option<tokio_util::task::AbortOnDropHandle<crab_s3_gateway::Result<()>>>,
+) -> std::result::Result<crab_s3_gateway::Result<()>, tokio::task::JoinError> {
+    match task {
+        Some(task) => task.await,
+        None => std::future::pending().await,
+    }
 }
 
 async fn shutdown_signal() {

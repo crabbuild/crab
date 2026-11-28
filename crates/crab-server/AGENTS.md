@@ -25,6 +25,10 @@ and migration limitations.
    `src/cli/setup.rs` owns the private single-container configuration and stable
    peer identity; `deploy/entrypoint.sh` supervises its server/proxy lifecycle.
 2. `crates/crab-server/src/server/mod.rs` — `serve`: process composition and ordered shutdown; `src/server/http/mod.rs` composes routes and `src/repository/mod.rs` owns pinned reads and maintenance.
+   When `s3_gateway` is configured, `serve` hosts `crab_s3_gateway::serve_until`
+   in its lifecycle. The gateway keeps its own listeners, catalog, credentials,
+   limits, and drain; never route S3 traffic through the server's boundary or
+   add gateway policy here. Its repositories are not catalog repositories.
 3. `crates/crab-server/src/app.rs` — `admit / repository`: request repository/principal boundary and error mapping.
 4. `crates/crab-server/src/auth/mod.rs` — `Authentication`: identity and configuration; `auth/principal/` owns credentials and UUID-bound current grants; `auth/state.rs` owns durable sessions, `auth/http/mod.rs` owns login/session endpoints, and `auth/transport.rs` bounds provider requests.
    `auth/personal_tokens/` owns account-bound personal access tokens for

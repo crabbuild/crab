@@ -12,6 +12,7 @@ Use this map to enter the reference without reading it in order.
 | --- | --- |
 | Build and initialize a local server | [Run the current development build](#run-the-current-development-build) |
 | Build and operate the container | [Run the container](#run-the-container) |
+| Serve S3 clients from the same process | [Host the S3 gateway](#host-the-s3-gateway) |
 | Understand the process and storage boundaries | [Understand the runtime architecture](#understand-the-runtime-architecture) |
 | Call repository browser APIs | [Repository browser and application APIs](#repository-browser-and-application-apis) |
 | Configure browser sign-in (OIDC or GitHub OAuth) | [Team sign-in](#team-sign-in) |
@@ -424,6 +425,61 @@ flowchart LR
 ```
 
 See `deploy/README.md`, `deploy/terraform/README.md`, `deploy/helm/crab-server/README.md`, and `deploy/operations.md`. Lambda is intentionally excluded from the full data plane because Git and LFS require long streaming requests, large bodies, and bounded scratch that do not preserve the same contract through Lambda/API Gateway buffering and limits.
+
+## Host the S3 gateway
+
+One `crab-server` process can also serve S3 traffic. It runs the Crab S3
+gateway beside the application, so one binary, image, and deployment serves the
+browser, the APIs, Git, and S3 clients. The gateway is the same service as
+the standalone `crab-s3-gateway` binary. Its configuration, buckets,
+credentials, wire contract, and limits are unchanged. The standalone binary
+and image remain supported.
+
+Point `s3_gateway` at a gateway configuration file:
+
+```toml
+listen = "0.0.0.0:8788"
+management_listen = "0.0.0.0:8789"
+s3_gateway = "/etc/crab/s3-gateway.toml"
+```
+
+The [gateway configuration](../crab-s3-gateway/README.md#configuration) keeps
+its own `listen` and `management_listen`. Both must differ from the server's
+two listeners; the server rejects a shared address before it starts. Use
+ports that no other listener in the process or container uses, for example
+`9000` for S3 and `9001` for the gateway's management listener. Behind a load
+balancer, route an S3 host name such as `s3.crab.example.com` to the gateway's
+port.
+
+Initialize the gateway's repository prefixes explicitly, once, as with
+`crab-s3-gateway --initialize`:
+
+```sh
+crab-server --config /etc/crab/server.toml s3-gateway initialize
+```
+
+Serving never initializes gateway storage.
+
+- **Lifecycle:** `serve` starts the gateway with the server. The server stops
+  if the gateway exits unexpectedly, for example when its port is taken. On
+  SIGTERM or SIGINT, both drain within the server's shutdown deadline.
+- **Health:** `crab-server healthcheck` also checks the gateway's liveness,
+  which is what the standalone gateway image checks. The gateway's
+  `/livez`, `/readyz`, and `/metrics` stay on its own private management
+  listener.
+- **Logs:** the server's log output applies the gateway's filter at every log
+  level, so `s3s` events never write signed requests or raw request bodies.
+- **Sizing:** the gateway's read cache and upload scratch space come on top of
+  the server's Cell disk budget. Give the cache its own volume, or lower
+  `cells.local_disk_limit_bytes` to leave room for it.
+
+The hosted gateway serves only the logical repositories in its configuration,
+with its own access keys. It does not expose the server's catalog repositories
+as buckets. Do not point gateway repositories at storage placements that the
+server's catalog owns: gateway writes would bypass the server's publication
+policy, such as rulesets, Cell projections, and push attribution. Sharing
+repositories needs one authorization owner for both services first; see the
+[gateway architecture](../../crab/docs/architecture/crab-s3-gateway.md#outcome-and-ownership).
 
 ## Repository browser and application APIs
 

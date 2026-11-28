@@ -650,6 +650,11 @@ backup/restore, upgrades, and rollback are documented in the
 
 ## Deployment
 
+The gateway runs standalone, or inside `crab-server` so that one process also
+serves the browser, the APIs, and Git. Both use the same configuration file and
+behave the same way; see
+[Host the S3 gateway](../crab-server/REFERENCE.md#host-the-s3-gateway).
+
 Build the checked container from the repository root:
 
 ```sh

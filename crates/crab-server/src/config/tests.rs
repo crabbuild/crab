@@ -397,3 +397,35 @@ fn github_app_webhook_requires_an_unambiguous_workflow_owner() {
     config.github_actions = Some(actions);
     assert!(config.validate().is_ok());
 }
+
+#[test]
+fn hosted_s3_gateway_config_loads_and_keeps_its_own_listeners() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let directory = tempfile::tempdir().unwrap();
+    let secret = directory.path().join("secret");
+    std::fs::write(&secret, "gateway-secret-key-for-tests").unwrap();
+    std::fs::set_permissions(&secret, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let gateway = |listen: &str| {
+        let path = directory.path().join(format!("gateway-{listen}.toml"));
+        std::fs::write(
+            &path,
+            format!(
+                "listen='{listen}'\nmanagement_listen='127.0.0.1:9001'\n[cache]\ndirectory='{}'\nmax_bytes=134217728\n[[credentials]]\naccess_key='hostedkey'\nsecret_key_file='{}'\nprincipal='tester'\n[[repositories]]\nname='demo'\nprovider='s3'\nbucket='storage'\nprefix='gateway/demo'\nmembers=[{{principal='tester',access='write'}}]\n",
+                directory.path().join("cache").display(),
+                secret.display(),
+            ),
+        )
+        .unwrap();
+        path
+    };
+    let mut config = local_config("s3://bucket/repositories");
+    assert!(config.s3_gateway().unwrap().is_none());
+    config.s3_gateway = Some(gateway("127.0.0.1:9000"));
+    assert_eq!(
+        config.s3_gateway().unwrap().map(|gateway| gateway.listen),
+        Some("127.0.0.1:9000".parse().unwrap())
+    );
+    config.s3_gateway = Some(gateway("127.0.0.1:8789"));
+    assert!(matches!(config.s3_gateway(), Err(Error::Config(_))));
+}

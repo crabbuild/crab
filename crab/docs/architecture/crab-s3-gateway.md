@@ -36,6 +36,11 @@ must not depend on the UI server or reproduce journal publication, hydration,
 locks or GC fencing. Shared authorization policy needs one owner before both
 servers can write the same protected repositories.
 
+`crab-server` may host the gateway in its process (`serve_until`), so one
+deployment serves both. Only the process is shared: the gateway keeps its own
+listeners, catalog, credentials, and limits, and still does not depend on the
+server.
+
 The gateway owns S3 signing verification, HTTP/XML translation, logical URI
 routing, credential-to-principal mapping and protocol-specific durable state.
 The SDK owns application-facing repository operations; shared crates retain

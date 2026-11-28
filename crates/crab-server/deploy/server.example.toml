@@ -1,5 +1,8 @@
 listen = "0.0.0.0:8788"
 management_listen = "0.0.0.0:8789"
+# Also serve S3 clients from this process. The gateway configuration keeps its
+# own listeners, buckets, and access keys; see REFERENCE.md#host-the-s3-gateway.
+# s3_gateway = "/etc/crab/s3-gateway.toml"
 
 [cells]
 data_dir = "/var/lib/crab/cells"
