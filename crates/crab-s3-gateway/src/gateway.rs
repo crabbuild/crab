@@ -21,6 +21,13 @@ use futures_util::StreamExt as _;
 use s3s::{S3, S3Request, S3Response, S3Result, dto::*, s3_error};
 use tokio_util::sync::CancellationToken;
 
+use crate::protocol::{
+    ConditionContext, encode_list_option, encode_list_value, evaluate_conditions,
+    list_url_encoding, list_visible_tree_blobs, multi_delete_condition, namespace_error,
+    reject_delete_extensions, reject_get_extensions, reject_head_extensions,
+    reject_list_extensions, reject_put_extensions, select_ref_keys, standard_storage_class,
+    timestamp,
+};
 use crate::{
     Config, RepositoryAccess, RepositoryConfig,
     admission::{Admission, RequestClass, RequestPermit},
@@ -3153,56 +3160,6 @@ fn complete_attribute_listing_response(
     }))
 }
 
-async fn list_visible_tree_blobs(
-    snapshot: &crab_remote_git::RemoteGitSnapshot,
-    prefix: Bytes,
-    after: Option<Bytes>,
-    delimiter: Option<u8>,
-    limit: usize,
-    operation: &crab_remote_git::OperationContext,
-) -> crab_remote_git::Result<crab_remote_git::TreeListingPage> {
-    let mut cursor = after;
-    let mut items = Vec::with_capacity(limit.saturating_add(1));
-    loop {
-        let page = snapshot
-            .list_tree_blobs(
-                &crab_remote_git::TreeListingRequest::new(
-                    prefix.clone(),
-                    cursor.clone(),
-                    delimiter,
-                    limit,
-                )?,
-                operation,
-            )
-            .await?;
-        let raw_last = page
-            .items
-            .last()
-            .map(|item| Bytes::copy_from_slice(item.path()));
-        items.extend(
-            page.items
-                .into_iter()
-                .filter(|item| namespace::listable_path(item.path())),
-        );
-        if items.len() > limit {
-            items.truncate(limit);
-            return Ok(crab_remote_git::TreeListingPage {
-                items,
-                has_more: true,
-            });
-        }
-        if !page.has_more {
-            return Ok(crab_remote_git::TreeListingPage {
-                items,
-                has_more: false,
-            });
-        }
-        cursor = Some(raw_last.ok_or(crab_remote_git::Error::InternalInvariant {
-            invariant: "tree listing returned an empty page with more results",
-        })?);
-    }
-}
-
 fn empty_list_objects_response(
     req: &S3Request<ListObjectsV2Input>,
     url_encode: bool,
@@ -3285,33 +3242,6 @@ fn verify_xml_request_integrity<T>(
     };
     checksums.merge_headers(&req.headers)?;
     checksums.verify(&digests)
-}
-
-fn reject_put_extensions(input: &PutObjectInput) -> S3Result<()> {
-    if input.acl.is_some()
-        || input.bucket_key_enabled.is_some()
-        || input.expected_bucket_owner.is_some()
-        || input.grant_full_control.is_some()
-        || input.grant_read.is_some()
-        || input.grant_read_acp.is_some()
-        || input.grant_write_acp.is_some()
-        || input.object_lock_legal_hold_status.is_some()
-        || input.object_lock_mode.is_some()
-        || input.object_lock_retain_until_date.is_some()
-        || input.request_payer.is_some()
-        || input.server_side_encryption.is_some()
-        || input.sse_customer_algorithm.is_some()
-        || input.sse_customer_key.is_some()
-        || input.sse_customer_key_md5.is_some()
-        || input.ssekms_encryption_context.is_some()
-        || input.ssekms_key_id.is_some()
-        || !standard_storage_class(input.storage_class.as_ref())
-        || input.website_redirect_location.is_some()
-        || input.write_offset_bytes.is_some()
-    {
-        return Err(s3_error!(NotImplemented));
-    }
-    Ok(())
 }
 
 fn virtual_marker_put_condition(input: &PutObjectInput) -> S3Result<mutation::PutCondition> {
@@ -3960,20 +3890,6 @@ fn verify_base64_checksum(expected: Option<&str>, actual: &[u8]) -> S3Result<()>
     Ok(())
 }
 
-fn reject_delete_extensions(input: &DeleteObjectInput) -> S3Result<()> {
-    if input.bypass_governance_retention.is_some()
-        || input.expected_bucket_owner.is_some()
-        || input.if_match_last_modified_time.is_some()
-        || input.if_match_size.is_some()
-        || input.mfa.is_some()
-        || input.request_payer.is_some()
-        || input.version_id.is_some()
-    {
-        return Err(s3_error!(NotImplemented));
-    }
-    Ok(())
-}
-
 fn copy_destination_conditions(
     headers: &http::HeaderMap,
 ) -> S3Result<(Option<ETagCondition>, Option<ETagCondition>)> {
@@ -3983,14 +3899,6 @@ fn copy_destination_conditions(
         etag_condition_header(headers, http::header::IF_MATCH)?,
         etag_condition_header(headers, http::header::IF_NONE_MATCH)?,
     ))
-}
-
-fn multi_delete_condition(etag: Option<ETag>) -> Option<ETagCondition> {
-    // s3s decodes the XML wildcard as a strong ETag containing `*`.
-    etag.map(|etag| match etag {
-        ETag::Strong(value) if value == "*" => ETagCondition::Any,
-        etag => ETagCondition::ETag(etag),
-    })
 }
 
 fn etag_condition_header(
@@ -4046,21 +3954,6 @@ fn reject_copy_extensions(input: &CopyObjectInput) -> S3Result<()> {
     Ok(())
 }
 
-fn reject_list_extensions(input: &ListObjectsV2Input) -> S3Result<()> {
-    if input
-        .delimiter
-        .as_deref()
-        .is_some_and(|value| !value.is_empty() && value != "/")
-        || input.expected_bucket_owner.is_some()
-        || input.fetch_owner.is_some()
-        || !supported_list_attributes(input.optional_object_attributes.as_ref())
-        || input.request_payer.is_some()
-    {
-        return Err(s3_error!(NotImplemented));
-    }
-    Ok(())
-}
-
 fn reject_create_multipart_extensions(input: &CreateMultipartUploadInput) -> S3Result<()> {
     if input.acl.is_some()
         || input.bucket_key_enabled.is_some()
@@ -4085,18 +3978,6 @@ fn reject_create_multipart_extensions(input: &CreateMultipartUploadInput) -> S3R
         return Err(s3_error!(NotImplemented));
     }
     Ok(())
-}
-
-fn standard_storage_class(storage_class: Option<&StorageClass>) -> bool {
-    storage_class.is_none_or(|value| value.as_str() == StorageClass::STANDARD)
-}
-
-fn supported_list_attributes(values: Option<&OptionalObjectAttributesList>) -> bool {
-    values.is_none_or(|values| {
-        values
-            .iter()
-            .all(|value| value.as_str() == OptionalObjectAttributes::RESTORE_STATUS)
-    })
 }
 
 fn reject_upload_part_extensions(input: &UploadPartInput) -> S3Result<()> {
@@ -4246,7 +4127,7 @@ impl Gateway {
         }
         let max_keys = max_keys.min(1000);
         let limit = usize::try_from(max_keys).map_err(|_| s3_error!(InvalidArgument))?;
-        let (keys, truncated) = select_ref_keys(&repo.remote().refs().entries, after, limit);
+        let (keys, truncated) = select_ref_keys(&repo.remote().refs().entries, "", after, limit);
         let next = truncated.then(|| keys.last().cloned()).flatten();
         let count = i32::try_from(keys.len()).map_err(|_| s3_error!(InternalError))?;
         Ok(S3Response::new(ListObjectsV2Output {
@@ -4272,80 +4153,6 @@ impl Gateway {
     }
 }
 
-fn reject_get_extensions(input: &GetObjectInput) -> S3Result<()> {
-    if input.expected_bucket_owner.is_some()
-        || input.version_id.is_some()
-        || input.request_payer.is_some()
-        || input.sse_customer_algorithm.is_some()
-        || input.sse_customer_key.is_some()
-        || input.sse_customer_key_md5.is_some()
-    {
-        return Err(s3_error!(NotImplemented));
-    }
-    Ok(())
-}
-
-fn reject_head_extensions(input: &HeadObjectInput) -> S3Result<()> {
-    if input.expected_bucket_owner.is_some()
-        || input.version_id.is_some()
-        || input.request_payer.is_some()
-        || input.sse_customer_algorithm.is_some()
-        || input.sse_customer_key.is_some()
-        || input.sse_customer_key_md5.is_some()
-    {
-        return Err(s3_error!(NotImplemented));
-    }
-    Ok(())
-}
-
-#[derive(Clone, Copy)]
-enum ConditionContext {
-    Read,
-    CopySource,
-}
-
-fn evaluate_conditions(
-    if_match: Option<&ETagCondition>,
-    if_none_match: Option<&ETagCondition>,
-    if_modified_since: Option<&Timestamp>,
-    if_unmodified_since: Option<&Timestamp>,
-    etag: &str,
-    modified: &Timestamp,
-    context: ConditionContext,
-) -> S3Result<()> {
-    let actual = ETag::Strong(etag.to_owned());
-    if let Some(condition) = if_match {
-        let matches = match condition {
-            ETagCondition::Any => true,
-            ETagCondition::ETag(expected) => actual.strong_cmp(expected),
-        };
-        if !matches {
-            return Err(s3_error!(PreconditionFailed));
-        }
-    } else if if_unmodified_since.is_some_and(|expected| modified > expected) {
-        return Err(s3_error!(PreconditionFailed));
-    }
-    if let Some(condition) = if_none_match {
-        let matches = match condition {
-            ETagCondition::Any => true,
-            ETagCondition::ETag(expected) => actual.weak_cmp(expected),
-        };
-        if matches {
-            return Err(condition_not_modified(context));
-        }
-    } else if if_modified_since.is_some_and(|expected| modified <= expected) {
-        return Err(condition_not_modified(context));
-    }
-    Ok(())
-}
-
-fn condition_not_modified(context: ConditionContext) -> s3s::S3Error {
-    match context {
-        ConditionContext::Read => s3_error!(NotModified),
-        ConditionContext::CopySource => s3_error!(PreconditionFailed),
-    }
-}
-
 async fn finish<T>(
     operation: crab_remote_git::OperationContext,
     result: S3Result<T>,
@@ -4354,77 +4161,6 @@ async fn finish<T>(
         Ok(()) => result,
         Err(error) => Err(remote_error(error)),
     }
-}
-
-fn timestamp(seconds: i64) -> S3Result<Timestamp> {
-    let seconds = u64::try_from(seconds).map_err(|_| s3_error!(InternalError))?;
-    UNIX_EPOCH
-        .checked_add(Duration::from_secs(seconds))
-        .map(Timestamp::from)
-        .ok_or_else(|| s3_error!(InternalError))
-}
-
-fn list_url_encoding(encoding: Option<&EncodingType>) -> S3Result<bool> {
-    match encoding {
-        None => Ok(false),
-        Some(value) if value.as_str() == EncodingType::URL => Ok(true),
-        Some(_) => Err(s3_error!(InvalidArgument, "Unsupported list encoding type")),
-    }
-}
-
-fn encode_list_option(value: Option<String>, enabled: bool) -> Option<String> {
-    value.map(|value| encode_list_value(&value, enabled))
-}
-
-fn encode_list_value(value: &str, enabled: bool) -> String {
-    if enabled {
-        percent_encoding::utf8_percent_encode(value, percent_encoding::NON_ALPHANUMERIC).to_string()
-    } else {
-        value.to_owned()
-    }
-}
-
-fn namespace_error(error: namespace::NamespaceError) -> s3s::S3Error {
-    match error {
-        namespace::NamespaceError::MissingObject => s3_error!(NoSuchKey),
-        _ => s3_error!(InvalidArgument),
-    }
-}
-
-fn select_ref_keys(
-    entries: &[crab_remote_git::RepositoryRef],
-    after: Option<&str>,
-    limit: usize,
-) -> (Vec<String>, bool) {
-    use std::collections::BinaryHeap;
-
-    if limit == 0 {
-        return (Vec::new(), false);
-    }
-    let retain = limit.saturating_add(1);
-    let mut selected = BinaryHeap::with_capacity(retain);
-    for key in entries
-        .iter()
-        .filter_map(|reference| reference.name.strip_prefix("refs/heads/"))
-        .map(|branch| {
-            format!(
-                "{}/",
-                percent_encoding::utf8_percent_encode(branch, percent_encoding::NON_ALPHANUMERIC)
-            )
-        })
-        .filter(|key| after.is_none_or(|marker| key.as_str() > marker))
-    {
-        if selected.len() < retain {
-            selected.push(key);
-        } else if selected.peek().is_some_and(|largest| key < *largest) {
-            selected.pop();
-            selected.push(key);
-        }
-    }
-    let truncated = selected.len() > limit;
-    let mut keys = selected.into_sorted_vec();
-    keys.truncate(limit);
-    (keys, truncated)
 }
 
 fn repository_batch_names<V>(
@@ -4889,11 +4625,11 @@ mod tests {
         .collect::<Vec<_>>();
 
         assert_eq!(
-            select_ref_keys(&entries, None, 2),
+            select_ref_keys(&entries, "", None, 2),
             (vec!["a/".to_owned(), "m/".to_owned()], true)
         );
         assert_eq!(
-            select_ref_keys(&entries, Some("m/"), 2),
+            select_ref_keys(&entries, "", Some("m/"), 2),
             (vec!["z/".to_owned()], false)
         );
     }
@@ -6283,15 +6019,6 @@ mod tests {
             Some("gzip, aws-chunked")
         );
         assert_eq!(stored_content_encoding(None, true), None);
-    }
-
-    #[test]
-    fn list_accepts_the_restore_status_optional_attribute() {
-        let values = vec![OptionalObjectAttributes::from_static(
-            OptionalObjectAttributes::RESTORE_STATUS,
-        )];
-
-        assert!(supported_list_attributes(Some(&values)));
     }
 
     #[test]

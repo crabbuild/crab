@@ -1,23 +1,32 @@
+//! The S3 key grammar for Crab repositories: `<ref>/<path>` below a
+//! repository's bucket or prefix, where `<ref>` is a percent-encoded branch,
+//! `refs%2Ftags%2F<tag>`, or a 40-digit commit ID.
+
 use percent_encoding::percent_decode_str;
 
 const MAX_KEY_BYTES: usize = 1024;
 
+/// One object key resolved to a Git revision and path.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct ObjectAddress {
+pub struct ObjectAddress {
+    /// The full ref name or lowercase commit ID the key reads.
     pub reference: String,
+    /// The full branch ref when the key names a writable branch.
     pub branch: Option<String>,
     pub path: crab_remote_git::GitPath,
 }
 
+/// Why a key falls outside the namespace.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum NamespaceError {
+pub enum NamespaceError {
     MissingReference,
     MissingObject,
     InvalidReference,
     InvalidPath,
 }
 
-pub(crate) fn object_address(key: &str) -> Result<ObjectAddress, NamespaceError> {
+/// Resolves an object key.
+pub fn object_address(key: &str) -> Result<ObjectAddress, NamespaceError> {
     if key.len() > MAX_KEY_BYTES {
         return Err(NamespaceError::InvalidPath);
     }
@@ -39,7 +48,8 @@ pub(crate) fn object_address(key: &str) -> Result<ObjectAddress, NamespaceError>
     })
 }
 
-pub(crate) fn directory_marker_address(key: &str) -> Result<Option<ObjectAddress>, NamespaceError> {
+/// Resolves a folder marker key (one ending in `/`), or `None` for other keys.
+pub fn directory_marker_address(key: &str) -> Result<Option<ObjectAddress>, NamespaceError> {
     let Some(path) = key.strip_suffix('/') else {
         return Ok(None);
     };
@@ -49,7 +59,9 @@ pub(crate) fn directory_marker_address(key: &str) -> Result<Option<ObjectAddress
     object_address(path).map(Some)
 }
 
-pub(crate) fn listing_reference(prefix: &str) -> Result<Option<(String, String)>, NamespaceError> {
+/// Splits a listing prefix into its ref and the path prefix below it, or
+/// `None` when the prefix stops above the ref level.
+pub fn listing_reference(prefix: &str) -> Result<Option<(String, String)>, NamespaceError> {
     let Some((encoded_ref, path_prefix)) = prefix.split_once('/') else {
         if prefix.is_empty() {
             return Ok(None);
@@ -70,7 +82,8 @@ pub(crate) fn listing_reference(prefix: &str) -> Result<Option<(String, String)>
     Ok(Some((reference, path_prefix.to_owned())))
 }
 
-pub(crate) fn listable_path(path: &[u8]) -> bool {
+/// Whether a tree path is a key this namespace can address.
+pub fn listable_path(path: &[u8]) -> bool {
     let path = path.strip_suffix(b"/").unwrap_or(path);
     std::str::from_utf8(path).is_ok_and(|path| validate_path(path).is_ok())
 }
