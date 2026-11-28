@@ -17,11 +17,25 @@ const COMPLETED: &str = "hooks/v1/completed/";
 const MAX_ATTEMPTS: u32 = 3;
 const MAX_HISTORY: usize = 50;
 
+fn default_active() -> bool {
+    true
+}
+
+fn is_true(value: &bool) -> bool {
+    *value
+}
+
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Subscription {
     pub id: Uuid,
     pub destination: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(default = "default_active", skip_serializing_if = "is_true")]
+    pub active: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secret_id: Option<Uuid>,
     pub push: bool,
     pub pull_request: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -40,6 +54,14 @@ impl Subscription {
             || self.issue_comment
             || self.pull_request_review
     }
+
+    pub(crate) fn is_managed(&self) -> bool {
+        self.url.is_some()
+    }
+
+    pub(crate) fn signing_id(&self) -> Uuid {
+        self.secret_id.unwrap_or(self.id)
+    }
 }
 
 fn subscriptions(context: &Transaction<'_>) -> crate::cells::Result<Vec<(String, Subscription)>> {
@@ -55,7 +77,7 @@ fn subscriptions(context: &Transaction<'_>) -> crate::cells::Result<Vec<(String,
 fn is_active(context: &Transaction<'_>, subscription: &Subscription) -> crate::cells::Result<bool> {
     Ok(subscriptions(context)?
         .iter()
-        .any(|(_, current)| current == subscription))
+        .any(|(_, current)| current.active && current == subscription))
 }
 
 #[derive(Clone, Copy, Deserialize, Serialize)]
@@ -323,7 +345,7 @@ pub(super) fn review(
 fn enqueue_event(context: &Transaction<'_>, event: Event) -> crate::cells::Result<()> {
     for (_, hook) in subscriptions(context)?
         .into_iter()
-        .filter(|(_, hook)| event.enabled(hook))
+        .filter(|(_, hook)| hook.active && event.enabled(hook))
     {
         enqueue(context, hook, event.clone())?;
     }
@@ -377,7 +399,7 @@ impl Mutation for QueuePush {
         }
         let mut subscriptions = subscriptions(context)?
             .into_iter()
-            .filter(|(_, hook)| hook.push)
+            .filter(|(_, hook)| hook.active && hook.push)
             .peekable();
         if subscriptions.peek().is_none() {
             return Ok(MutationResult::Rejected(()));
@@ -419,8 +441,33 @@ impl Mutation for Configure {
         if input.expected != current.map(|(_, hook)| hook.id) {
             return Ok(MutationResult::Rejected(false));
         }
-        if let Some(next) = &input.subscription
-            && (settings::archived(context)?
+        if let Some(next) = &input.subscription {
+            let valid_kind = match (&next.url, current) {
+                (Some(url), Some((_, prev))) => {
+                    !url.is_empty()
+                        && url.len() <= 1024
+                        && prev.is_managed()
+                        && (next.signing_id() == prev.signing_id() || next.signing_id() == next.id)
+                        && !active.iter().any(|(_, hook)| {
+                            hook.destination != input.destination
+                                && hook.url.as_deref() == Some(url.as_str())
+                        })
+                }
+                (Some(url), None) => {
+                    !url.is_empty()
+                        && url.len() <= 1024
+                        && next.signing_id() == next.id
+                        && !active
+                            .iter()
+                            .any(|(_, hook)| hook.url.as_deref() == Some(url.as_str()))
+                }
+                (None, Some((_, prev))) => {
+                    !prev.is_managed() && next.active && next.secret_id.is_none()
+                }
+                (None, None) => next.active && next.secret_id.is_none(),
+            };
+            if settings::archived(context)?
+                || !valid_kind
                 || next.id.is_nil()
                 || active.iter().any(|(_, hook)| hook.id == next.id)
                 || (current.is_none() && active.len() >= MAX_OUTBOUND_WEBHOOKS)
@@ -428,9 +475,10 @@ impl Mutation for Configure {
                 || next.destination != input.destination
                 || next.destination.len() != 64
                 || blake3::Hash::from_hex(&next.destination).is_err()
-                || context.document::<bool>(&revoked(next.id))?.is_some())
-        {
-            return Ok(MutationResult::Rejected(false));
+                || context.document::<bool>(&revoked(next.id))?.is_some()
+            {
+                return Ok(MutationResult::Rejected(false));
+            }
         }
         if let Some((_, hook)) = current {
             context.put_document(&revoked(hook.id), &true)?;

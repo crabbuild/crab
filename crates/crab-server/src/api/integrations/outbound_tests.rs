@@ -804,3 +804,285 @@ async fn native_browser_file_edit_triggers_a_push_webhook() {
     target.abort();
     let _ = target.await;
 }
+
+#[tokio::test]
+async fn repo_admin_webhook_crud_delivers_edits_pauses_rotates_and_deletes() {
+    use hmac::{Hmac, Mac};
+    use sha2::Sha256;
+
+    let (first_url, first_received, first_target) = receiver(false).await;
+    let (second_url, second_received, second_target) = receiver(false).await;
+    let h = Harness::with_webhook_receivers([], None).await;
+    let alice = h.login().await;
+    *h.provider.mode.lock().await = "member".into();
+    let bob = h.login().await;
+
+    let initial = h.json(PATH, &alice).await;
+    assert_eq!(initial["can_manage"], true);
+    assert_eq!(initial["allow_http"], true);
+    assert_eq!(initial["destinations"], json!([]));
+
+    let create_id = Uuid::now_v7();
+    let create_body = json!({
+        "kind": "create",
+        "id": create_id,
+        "url": first_url.as_str(),
+        "active": true,
+        "push": true,
+        "pull_request": true,
+        "issues": true,
+    });
+    assert_eq!(
+        h.write(Method::POST, PATH, &bob, create_body.clone())
+            .await
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    let created: Value = h
+        .write(Method::POST, PATH, &alice, create_body.clone())
+        .await
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let replay: Value = h
+        .write(Method::POST, PATH, &alice, create_body)
+        .await
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(created, replay);
+    let destination = created["destination"].as_str().unwrap().to_owned();
+    let secret = created["secret"].as_str().unwrap().to_owned();
+
+    let duplicate = h
+        .write(
+            Method::POST,
+            PATH,
+            &alice,
+            json!({
+                "kind": "create",
+                "id": Uuid::now_v7(),
+                "url": first_url.as_str(),
+                "active": true,
+                "push": true,
+                "pull_request": false,
+            }),
+        )
+        .await;
+    assert_eq!(duplicate.status(), StatusCode::BAD_REQUEST);
+
+    let head = stock_push(&h, &alice).await;
+    let issue_root = "/api/repos/team/private/issues";
+    h.write(
+        Method::POST,
+        issue_root,
+        &alice,
+        json!({"request_id": Uuid::now_v7(), "title": "First issue", "body": ""}),
+    )
+    .await
+    .error_for_status()
+    .unwrap();
+    open(
+        &h,
+        &alice,
+        &json!({
+            "request_id": Uuid::now_v7(),
+            "title": "PR with managed hook",
+            "body": "",
+            "base_ref": "refs/heads/main",
+            "head_ref": "refs/heads/feature",
+        }),
+    )
+    .await;
+    drain(&h).await;
+
+    let verify_sig = |row: &Received, key: &str| {
+        let mut mac = Hmac::<Sha256>::new_from_slice(key.as_bytes()).unwrap();
+        mac.update(&row.body);
+        let digest = blake3::Hash::from_bytes(mac.finalize().into_bytes().into());
+        assert_eq!(row.signature, format!("sha256={digest}"));
+    };
+    {
+        let rows = first_received.lock().await;
+        assert_eq!(rows.len(), 4, "two Git pushes + issues + pull_request");
+        for row in rows.iter() {
+            verify_sig(row, &secret);
+        }
+        assert!(rows.iter().any(|row| {
+            let body: Value = serde_json::from_slice(&row.body).unwrap();
+            row.event == "push"
+                && body["data"]["updates"]
+                    == json!([{"ref":"refs/heads/feature","before":null,"after":head}])
+        }));
+    }
+
+    let slot_path = format!("{PATH}?destination={destination}");
+    let update_id = Uuid::now_v7();
+    let updated: Value = h
+        .write(
+            Method::POST,
+            &slot_path,
+            &alice,
+            json!({
+                "kind": "update",
+                "expected": create_id,
+                "id": update_id,
+                "url": second_url.as_str(),
+                "active": true,
+                "rotate_secret": false,
+                "push": false,
+                "pull_request": false,
+                "issues": true,
+            }),
+        )
+        .await
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(updated["secret"].is_null());
+
+    h.write(
+        Method::PATCH,
+        &format!("{issue_root}/1"),
+        &alice,
+        json!({"version": 1, "title": "Edited issue"}),
+    )
+    .await
+    .error_for_status()
+    .unwrap();
+    drain(&h).await;
+    {
+        let rows = second_received.lock().await;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].event, "issues");
+        verify_sig(&rows[0], &secret);
+    }
+
+    let pause_id = Uuid::now_v7();
+    h.write(
+        Method::POST,
+        &slot_path,
+        &alice,
+        json!({
+            "kind": "update",
+            "expected": update_id,
+            "id": pause_id,
+            "url": second_url.as_str(),
+            "active": false,
+            "rotate_secret": false,
+            "push": false,
+            "pull_request": false,
+            "issues": true,
+        }),
+    )
+    .await
+    .error_for_status()
+    .unwrap();
+    h.write(
+        Method::POST,
+        issue_root,
+        &alice,
+        json!({"request_id": Uuid::now_v7(), "title": "Paused issue", "body": ""}),
+    )
+    .await
+    .error_for_status()
+    .unwrap();
+    drain(&h).await;
+    assert_eq!(second_received.lock().await.len(), 1);
+
+    let rotate_id = Uuid::now_v7();
+    let rotated: Value = h
+        .write(
+            Method::POST,
+            &slot_path,
+            &alice,
+            json!({
+                "kind": "update",
+                "expected": pause_id,
+                "id": rotate_id,
+                "url": second_url.as_str(),
+                "active": true,
+                "rotate_secret": true,
+                "push": false,
+                "pull_request": false,
+                "issues": true,
+            }),
+        )
+        .await
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let secret2 = rotated["secret"].as_str().unwrap().to_owned();
+    assert_ne!(secret2, secret);
+
+    h.write(
+        Method::POST,
+        issue_root,
+        &alice,
+        json!({"request_id": Uuid::now_v7(), "title": "Resumed issue", "body": ""}),
+    )
+    .await
+    .error_for_status()
+    .unwrap();
+    drain(&h).await;
+    {
+        let rows = second_received.lock().await;
+        assert_eq!(rows.len(), 2);
+        verify_sig(&rows[1], &secret2);
+    }
+
+    let state = h.json(&slot_path, &alice).await;
+    let latest_delivery = &state["deliveries"][0];
+    assert_eq!(latest_delivery["status"], "delivered");
+    assert_eq!(latest_delivery["can_redeliver"], true);
+    h.write(
+        Method::POST,
+        &slot_path,
+        &alice,
+        json!({"kind": "redeliver", "id": latest_delivery["id"], "version": latest_delivery["version"]}),
+    )
+    .await
+    .error_for_status()
+    .unwrap();
+    drain(&h).await;
+    assert_eq!(second_received.lock().await.len(), 3);
+
+    h.write(
+        Method::POST,
+        &slot_path,
+        &alice,
+        json!({"kind": "delete", "expected": rotate_id}),
+    )
+    .await
+    .error_for_status()
+    .unwrap();
+    let after_delete = h.json(PATH, &alice).await;
+    assert_eq!(after_delete["destinations"], json!([]));
+    assert!(after_delete["selected"].is_null());
+
+    h.write(
+        Method::POST,
+        issue_root,
+        &alice,
+        json!({"request_id": Uuid::now_v7(), "title": "After delete", "body": ""}),
+    )
+    .await
+    .error_for_status()
+    .unwrap();
+    drain(&h).await;
+    assert_eq!(second_received.lock().await.len(), 3);
+
+    h.close().await;
+    first_target.abort();
+    second_target.abort();
+    let _ = first_target.await;
+    let _ = second_target.await;
+}

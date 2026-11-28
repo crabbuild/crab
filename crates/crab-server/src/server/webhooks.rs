@@ -1,4 +1,9 @@
-use std::{collections::BTreeMap, sync::Arc, time::Duration};
+use std::{
+    collections::BTreeMap,
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+    sync::Arc,
+    time::Duration,
+};
 
 use crab_git::receive_plan::RefUpdate;
 use crab_metadata::capsule_protocol::{CapsulePlanReceipt, resolve_capsule_plan_receipt};
@@ -6,7 +11,8 @@ use futures_util::{StreamExt, stream};
 use hmac::{Hmac, Mac};
 use serde_json::{Value, json};
 use sha2::Sha256;
-use url::Url;
+use tokio::sync::Notify;
+use url::{Host, Url};
 use uuid::Uuid;
 
 use crate::{
@@ -19,17 +25,53 @@ use crate::{
     server::Server,
 };
 
+struct PublicDnsResolver;
+
+impl reqwest::dns::Resolve for PublicDnsResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let host = name.as_str().to_owned();
+        Box::pin(async move {
+            let addrs: Vec<SocketAddr> =
+                tokio::net::lookup_host((host.as_str(), 0)).await?.collect();
+            if addrs.is_empty() || addrs.iter().any(|addr| !is_global_ip(addr.ip())) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "webhook destination resolved to a non-public IP address",
+                )
+                .into());
+            }
+            let iter: reqwest::dns::Addrs = Box::new(addrs.into_iter());
+            Ok(iter)
+        })
+    }
+}
+
 pub(crate) struct Sender {
     client: reqwest::Client,
+    public_client: reqwest::Client,
     targets: BTreeMap<Uuid, BTreeMap<String, Url>>,
+    signing_key: Option<[u8; 32]>,
+    allow_private_http: bool,
+    wake: Notify,
 }
 
 impl Sender {
-    pub(crate) fn new(config: &[WebhookDestination]) -> crate::Result<Self> {
+    pub(crate) fn new(
+        config: &[WebhookDestination],
+        signing_key: Option<[u8; 32]>,
+        allow_private_http: bool,
+    ) -> crate::Result<Self> {
         let client = reqwest::Client::builder()
             .timeout(Duration::from_secs(8))
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .map_err(|error| crate::Error::Maintenance(Box::new(error)))?;
+        let public_client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(8))
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .dns_resolver(Arc::new(PublicDnsResolver))
             .build()
             .map_err(|error| crate::Error::Maintenance(Box::new(error)))?;
         let mut targets = BTreeMap::<_, BTreeMap<_, _>>::new();
@@ -39,7 +81,30 @@ impl Sender {
                 .or_default()
                 .insert(destination(&entry.url), entry.url.clone());
         }
-        Ok(Self { client, targets })
+        Ok(Self {
+            client,
+            public_client,
+            targets,
+            signing_key,
+            allow_private_http,
+            wake: Notify::new(),
+        })
+    }
+
+    pub(crate) fn can_manage(&self) -> bool {
+        self.signing_key.is_some()
+    }
+
+    pub(crate) fn allow_private_http(&self) -> bool {
+        self.allow_private_http
+    }
+
+    pub(crate) fn notify(&self) {
+        self.wake.notify_one();
+    }
+
+    pub(crate) fn validate_managed_url(&self, raw: &str) -> Result<Url> {
+        validate_managed_url(raw, self.allow_private_http)
     }
 
     pub(crate) fn destinations(&self, repository: Uuid) -> Option<&BTreeMap<String, Url>> {
@@ -52,6 +117,7 @@ impl Sender {
 
     async fn send(
         &self,
+        client: &reqwest::Client,
         target: &Url,
         id: Uuid,
         event: &str,
@@ -63,8 +129,7 @@ impl Sender {
             .map_err(|_| Error::CellContract("Invalid outbound webhook secret"))?;
         mac.update(&body);
         let digest = blake3::Hash::from_bytes(mac.finalize().into_bytes().into());
-        let response = self
-            .client
+        let response = client
             .post(target.clone())
             .header("content-type", "application/json")
             .header("x-crab-event", event)
@@ -81,12 +146,128 @@ impl Sender {
     }
 }
 
+fn is_global_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_global_v4(v4),
+        IpAddr::V6(v6) => is_global_v6(v6),
+    }
+}
+
+fn is_global_v4(ip: Ipv4Addr) -> bool {
+    let octets = ip.octets();
+    !(octets[0] == 0
+        || ip.is_private()
+        || ip.is_loopback()
+        || ip.is_link_local()
+        || ip.is_multicast()
+        || ip.is_broadcast()
+        || (octets[0] == 100 && (octets[1] & 0b1100_0000) == 64)
+        || (octets[0] == 192 && octets[1] == 0 && octets[2] == 0)
+        || (octets[0] == 192 && octets[1] == 0 && octets[2] == 2)
+        || (octets[0] == 198 && (octets[1] & 0b1111_1110) == 18)
+        || (octets[0] == 198 && octets[1] == 51 && octets[2] == 100)
+        || (octets[0] == 203 && octets[1] == 0 && octets[2] == 113)
+        || octets[0] >= 240)
+}
+
+fn is_global_v6(ip: Ipv6Addr) -> bool {
+    if let Some(mapped) = ip.to_ipv4_mapped() {
+        return is_global_v4(mapped);
+    }
+    let segments = ip.segments();
+    !(segments[0..6] == [0; 6]
+        || ip.is_unspecified()
+        || ip.is_loopback()
+        || ip.is_multicast()
+        || (segments[0] & 0xfe00) == 0xfc00
+        || (segments[0] & 0xffc0) == 0xfe80
+        || (segments[0] == 0x2001 && segments[1] == 0x0db8))
+}
+
+fn validate_managed_url(raw: &str, allow_private_http: bool) -> Result<Url> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 1024
+        || trimmed.bytes().any(|byte| byte.is_ascii_control())
+    {
+        return Err(Error::Invalid(
+            "Webhook URL must be 1–1024 characters without controls",
+        ));
+    }
+    let url = Url::parse(trimmed).map_err(|_| Error::Invalid("Webhook URL is invalid"))?;
+    let valid_scheme = if allow_private_http {
+        matches!(url.scheme(), "https" | "http")
+    } else {
+        url.scheme() == "https"
+    };
+    if !valid_scheme {
+        return Err(Error::Invalid(if allow_private_http {
+            "Webhook URL must use http or https"
+        } else {
+            "Webhook URL must use https"
+        }));
+    }
+    if url.host().is_none()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.fragment().is_some()
+    {
+        return Err(Error::Invalid(
+            "Webhook URL must have a host and no credentials or fragment",
+        ));
+    }
+    if !allow_private_http {
+        match url.host() {
+            Some(Host::Ipv4(ip)) if !is_global_v4(ip) => {
+                return Err(Error::Invalid(
+                    "Webhook URL cannot target a private or local IP address",
+                ));
+            }
+            Some(Host::Ipv6(ip)) if !is_global_v6(ip) => {
+                return Err(Error::Invalid(
+                    "Webhook URL cannot target a private or local IP address",
+                ));
+            }
+            Some(Host::Domain(domain)) => {
+                let lower = domain.trim_end_matches('.').to_ascii_lowercase();
+                if lower == "localhost"
+                    || lower.ends_with(".localhost")
+                    || lower.ends_with(".local")
+                    || lower.ends_with(".internal")
+                {
+                    return Err(Error::Invalid(
+                        "Webhook URL cannot target a local or internal host",
+                    ));
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(url)
+}
+
 pub(crate) fn destination(url: &Url) -> String {
     blake3::hash(url.as_str().as_bytes()).to_hex().to_string()
 }
 
+pub(crate) fn slot_destination(id: Uuid) -> String {
+    let mut hash = blake3::Hasher::new();
+    hash.update(b"crab/webhook-slot/v1\0");
+    hash.update(id.as_bytes());
+    hash.finalize().to_hex().to_string()
+}
+
 pub(crate) fn secret(server: &Server, repo: Uuid, id: Uuid) -> Option<String> {
-    let key = server.auth.as_ref()?.webhook_key()?;
+    let key = server
+        .auth
+        .as_ref()
+        .and_then(|auth| auth.webhook_key())
+        .or_else(|| {
+            server
+                .webhook_sender
+                .as_ref()
+                .and_then(|sender| sender.signing_key.as_ref())
+        })?;
     let mut hash = blake3::Hasher::new_keyed(key);
     hash.update(b"crab/outbound-webhook/v1");
     hash.update(repo.as_bytes());
@@ -119,10 +300,10 @@ pub(crate) fn observes_publication(
     let Some(sender) = &server.webhook_sender else {
         return false;
     };
-    let local = sender.destinations(repo.id).is_some();
+    let local = sender.can_manage() || sender.destinations(repo.id).is_some();
     let upstream = repo
         .forked_from
-        .is_some_and(|id| sender.destinations(id).is_some());
+        .is_some_and(|id| sender.can_manage() || sender.destinations(id).is_some());
     updates.iter().any(|update| {
         (local && update.old != update.new && is_push_ref(&update.name))
             || (upstream && head_changed(update))
@@ -138,19 +319,31 @@ pub(crate) async fn reserve_publication(
     let Some(sender) = &server.webhook_sender else {
         return Ok(());
     };
+    let push_change = updates
+        .iter()
+        .any(|update| update.old != update.new && is_push_ref(&update.name));
     let synchronize = updates.iter().any(head_changed);
-    if let Some(destinations) = sender.destinations(repo.id) {
+    if push_change && (sender.can_manage() || sender.destinations(repo.id).is_some()) {
         reserve_push(server, repo, plan).await?;
-        if synchronize {
-            reserve_sync(server, repo, None, plan, destinations).await?;
-        }
+    }
+    if synchronize && (sender.can_manage() || sender.destinations(repo.id).is_some()) {
+        let keys = sender
+            .destinations(repo.id)
+            .map(|map| map.keys().cloned().collect())
+            .unwrap_or_default();
+        reserve_sync(server, repo, None, plan, keys).await?;
     }
     if synchronize
         && let Some(upstream) = repo.fork_source(server)
-        && let Some(destinations) = sender.destinations(upstream.id)
+        && (sender.can_manage() || sender.destinations(upstream.id).is_some())
     {
-        reserve_sync(server, &upstream, Some(repo.id), plan, destinations).await?;
+        let keys = sender
+            .destinations(upstream.id)
+            .map(|map| map.keys().cloned().collect())
+            .unwrap_or_default();
+        reserve_sync(server, &upstream, Some(repo.id), plan, keys).await?;
     }
+    sender.notify();
     Ok(())
 }
 
@@ -159,7 +352,7 @@ async fn reserve_sync(
     repo: &Repository,
     source: Option<Uuid>,
     plan: &str,
-    destinations: &BTreeMap<String, Url>,
+    destinations: Vec<String>,
 ) -> Result<()> {
     let cell = app::repository_cell(server, repo)?;
     app::command_output(
@@ -170,7 +363,7 @@ async fn reserve_sync(
                 sync::Reservation {
                     plan: plan.to_owned(),
                     source,
-                    destinations: destinations.keys().cloned().collect(),
+                    destinations,
                 },
             )
             .await,
@@ -193,7 +386,7 @@ async fn resolve_sync(
     repo: &Repository,
     pending: &sync::Pending,
 ) -> sync::Resolution {
-    if sender.target(repo.id, &pending.destination).is_none() {
+    if !pending.managed && sender.target(repo.id, &pending.destination).is_none() {
         return sync::Resolution::Discard;
     }
     let fork = if let Some(id) = pending.source {
@@ -244,10 +437,23 @@ async fn deliver(
     repo: &Repository,
     delivery: &Delivery,
 ) -> Result<Outcome> {
-    let Some(url) = sender.target(repo.id, &delivery.subscription.destination) else {
-        return Ok(Outcome::Cancelled);
+    let (client, target): (&reqwest::Client, Url) = if let Some(raw) = &delivery.subscription.url {
+        let Ok(url) = sender.validate_managed_url(raw) else {
+            return Ok(Outcome::Cancelled);
+        };
+        let client = if sender.allow_private_http {
+            &sender.client
+        } else {
+            &sender.public_client
+        };
+        (client, url)
+    } else {
+        let Some(url) = sender.target(repo.id, &delivery.subscription.destination) else {
+            return Ok(Outcome::Cancelled);
+        };
+        (&sender.client, url.clone())
     };
-    let Some(secret) = secret(server, repo.id, delivery.subscription.id) else {
+    let Some(secret) = secret(server, repo.id, delivery.subscription.signing_id()) else {
         return Ok(Outcome::Cancelled);
     };
     let (name, event) = match &delivery.event {
@@ -279,7 +485,9 @@ async fn deliver(
         return Ok(Outcome::Cancelled);
     }
     let body = json!({"repository":repo.id,"delivery":delivery.id,"occurred_at_ms":delivery.queued_at,"data":event});
-    sender.send(url, delivery.id, name, &secret, body).await
+    sender
+        .send(client, &target, delivery.id, name, &secret, body)
+        .await
 }
 
 pub(crate) async fn drain(server: &Server, repo: &Repository, sender: &Sender) -> Result<()> {
@@ -293,7 +501,7 @@ pub(crate) async fn drain(server: &Server, repo: &Repository, sender: &Sender) -
         else {
             break;
         };
-        let resolution = resolve_sync(server, sender, repo, &pending).await;
+        let resolution = Box::pin(resolve_sync(server, sender, repo, &pending)).await;
         app::command_output(
             cell.client
                 .command::<sync::Advance>(
@@ -331,7 +539,7 @@ pub(crate) async fn drain(server: &Server, repo: &Repository, sender: &Sender) -
         if server.cancellation.is_cancelled() {
             break;
         }
-        let outcome = deliver(server, sender, repo, &delivery).await?;
+        let outcome = Box::pin(deliver(server, sender, repo, &delivery)).await?;
         app::command_output(
             cell.client
                 .command::<stored::Finish>(
@@ -357,13 +565,18 @@ pub(crate) async fn run(server: Arc<Server>) -> crate::Result<()> {
         tokio::select! {
             () = server.cancellation.cancelled() => return Ok(()),
             () = tokio::time::sleep(Duration::from_secs(2)) => {}
+            () = sender.wake.notified() => {}
         }
         let server = server.as_ref();
-        let targets = sender
-            .targets
-            .keys()
-            .filter_map(|id| server.repositories.by_id(*id))
-            .collect::<Vec<_>>();
+        let targets = if sender.can_manage() {
+            server.repositories.values()
+        } else {
+            sender
+                .targets
+                .keys()
+                .filter_map(|id| server.repositories.by_id(*id))
+                .collect::<Vec<_>>()
+        };
         let sweep = stream::iter(targets).for_each_concurrent(8, |repo| async move {
             if let Err(error) = drain(server, &repo, sender).await {
                 tracing::warn!(repository = %repo.id, %error, "outbound webhook queue will retry");
@@ -373,5 +586,48 @@ pub(crate) async fn run(server: Arc<Server>) -> crate::Result<()> {
             () = server.cancellation.cancelled() => return Ok(()),
             _ = sweep => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn managed_url_validation_blocks_ssrf_unless_local_loopback_mode() {
+        for blocked in [
+            "",
+            "http://example.com/hook",
+            "ftp://example.com/hook",
+            "https://user:pass@example.com/hook",
+            "https://example.com/hook#frag",
+            "https://127.0.0.1:8080/hook",
+            "https://10.0.0.1/hook",
+            "https://172.16.5.4/hook",
+            "https://192.168.1.1/hook",
+            "https://169.254.169.254/latest/meta-data/",
+            "https://0.0.0.0/hook",
+            "https://100.64.0.1/hook",
+            "https://[::1]/hook",
+            "https://[::ffff:169.254.169.254]/hook",
+            "https://[fe80::1]/hook",
+            "https://[fc00::1]/hook",
+            "https://localhost:8080/hook",
+            "https://api.localhost/hook",
+            "https://metadata.google.internal/hook",
+            "https://printer.local/hook",
+        ] {
+            assert!(
+                validate_managed_url(blocked, false).is_err(),
+                "expected {blocked:?} to be rejected in strict mode"
+            );
+        }
+        assert!(validate_managed_url("https://ci.example.com:8443/hooks?env=prod", false).is_ok());
+        assert!(validate_managed_url("https://[2001:4860:4860::8888]/hooks", false).is_ok());
+
+        assert!(validate_managed_url("http://127.0.0.1:9090/events", true).is_ok());
+        assert!(validate_managed_url("http://webhook-sink:9090/events", true).is_ok());
+        assert!(validate_managed_url("https://user@example.com/hook", true).is_err());
+        assert!(validate_managed_url("https://example.com/hook#frag", true).is_err());
     }
 }

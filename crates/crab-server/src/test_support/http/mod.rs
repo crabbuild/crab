@@ -524,17 +524,20 @@ impl Harness {
             server.cells = Some(cells.client.clone());
             server.cell_test_runtime = Some(cells);
             server.cursor_key = [7; 32];
+            let webhook_key = auth.webhook_key().copied();
             server.auth = Some(auth);
             server.github_actions = github_actions.map(|configure| configure(record.id));
-            server.webhook_sender = webhook_endpoints.map(|(urls, repository)| {
-                let destinations: Vec<_> = urls
+            server.webhook_sender = Some({
+                let destinations: Vec<_> = webhook_endpoints
                     .into_iter()
-                    .map(|url| crate::WebhookDestination {
-                        repository: repository.unwrap_or(record.id),
-                        url,
+                    .flat_map(|(urls, repository)| {
+                        urls.into_iter().map(move |url| crate::WebhookDestination {
+                            repository: repository.unwrap_or(record.id),
+                            url,
+                        })
                     })
                     .collect();
-                crate::server::webhooks::Sender::new(&destinations).unwrap()
+                crate::server::webhooks::Sender::new(&destinations, webhook_key, true).unwrap()
             });
             server.email = email_endpoint.map(|endpoint| {
                 crate::server::email::Sender::with_endpoint(

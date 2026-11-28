@@ -1687,7 +1687,13 @@ async fn commit_authorized(
     {
         // Reserve before publication so a process loss after the ref CAS
         // cannot lose the event. Delivery requires the exact plan receipt.
-        webhooks::reserve_publication(server, entry, plan, mutation.updates).await?;
+        Box::pin(webhooks::reserve_publication(
+            server,
+            entry,
+            plan,
+            mutation.updates,
+        ))
+        .await?;
     }
     let mut closing_publication = None;
     if let Some(update) = closing_ref {
