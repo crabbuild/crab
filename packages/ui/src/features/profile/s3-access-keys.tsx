@@ -248,7 +248,7 @@ export function S3AccessKeysSettingsPanel({ session }: { session: Session }) {
                 Add a profile to <code>~/.aws/config</code>, then list a bucket:
               </p>
               <code className="block whitespace-pre-wrap rounded-md border border-border bg-background p-2 text-xs">
-                {`[profile crab]\naws_access_key_id = ${created.access_key_id}\naws_secret_access_key = <secret access key>\nregion = ${region}\nendpoint_url = ${endpoint}\ns3 =\n    multipart_threshold = 32MB\n\naws --profile crab s3 ls s3://OWNER/`}
+                {`[profile crab]\naws_access_key_id = ${created.access_key_id}\naws_secret_access_key = <secret access key>\nregion = ${region}\nendpoint_url = ${endpoint}\n\naws --profile crab s3 ls s3://OWNER/`}
               </code>
             </div>
           )}
