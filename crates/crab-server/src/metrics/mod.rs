@@ -15,6 +15,9 @@ use metrics::{Counter, Gauge, Histogram, Key, KeyName, Label, Level, Metadata, R
 use metrics_exporter_prometheus::{PrometheusBuilder, PrometheusHandle};
 
 mod git;
+mod webhooks;
+
+pub(crate) use webhooks::{WebhookAttemptStatus, WebhookHttpClass};
 
 const METHOD_COUNT: usize = 6;
 const OUTCOME_COUNT: usize = 7;
@@ -61,6 +64,7 @@ pub(crate) struct Metrics {
 struct MetricsInner {
     handle: PrometheusHandle,
     git: git::GitReadMetrics,
+    webhooks: webhooks::WebhookMetrics,
     methods: [MethodMetrics; METHOD_COUNT],
     admission: [AdmissionMetrics; ADMISSION_COUNT],
     repositories: Gauge,
@@ -118,6 +122,7 @@ impl Metrics {
             inner: Arc::new(MetricsInner {
                 handle: recorder.handle(),
                 git: git::GitReadMetrics::new(&recorder),
+                webhooks: webhooks::WebhookMetrics::new(&recorder),
                 methods,
                 admission,
                 repositories: recorder.register_gauge(
@@ -278,6 +283,28 @@ impl Metrics {
 
     pub(crate) fn record_projection_origin_read(&self, kind: ProjectionOriginReadKind) {
         self.inner.projection_origin_reads[kind as usize].increment(1);
+    }
+
+    pub(crate) fn record_webhook_attempt(
+        &self,
+        status: WebhookAttemptStatus,
+        http_class: WebhookHttpClass,
+        elapsed: Option<Duration>,
+    ) {
+        self.inner
+            .webhooks
+            .record_attempt(status, http_class, elapsed);
+    }
+
+    pub(crate) fn set_webhook_queue_state(
+        &self,
+        queue_depth: usize,
+        oldest_due_age_seconds: f64,
+        circuits_open: usize,
+    ) {
+        self.inner
+            .webhooks
+            .set_queue_state(queue_depth, oldest_due_age_seconds, circuits_open);
     }
 
     pub(crate) fn render(&self, snapshot: RuntimeSnapshot) -> String {
@@ -665,6 +692,7 @@ fn describe_metrics(recorder: &impl Recorder) {
         "crab_git_projection_origin_reads_total",
         "Origin reads performed while rebuilding repository projections by kind.",
     );
+    webhooks::describe(recorder);
 }
 
 fn describe_counter(recorder: &impl Recorder, name: &'static str, description: &'static str) {

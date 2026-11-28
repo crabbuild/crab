@@ -185,6 +185,16 @@ async fn settings(
         .webhook_sender
         .as_ref()
         .is_some_and(webhooks::Sender::allow_private_http);
+    let failed_deliveries = selected
+        .as_deref()
+        .and_then(|id| snapshot.failed_by_destination.get(id).copied())
+        .unwrap_or(0);
+    let circuit_cooldown_seconds = selected.as_deref().and_then(|id| {
+        server
+            .webhook_sender
+            .as_ref()?
+            .destination_cooldown_seconds(repo.id, id)
+    });
     Ok(Json(json!({
         "can_manage": can_manage,
         "allow_http": allow_http,
@@ -193,6 +203,8 @@ async fn settings(
         "destination": target,
         "subscription": subscription,
         "active": active,
+        "failed_deliveries": failed_deliveries,
+        "circuit_cooldown_seconds": circuit_cooldown_seconds,
         "deliveries": deliveries,
     })))
 }
@@ -252,6 +264,10 @@ enum Change {
     Redeliver {
         id: Uuid,
         version: u64,
+    },
+    RedeliverFailed {
+        #[serde(default)]
+        since_hours: Option<u32>,
     },
 }
 
@@ -374,11 +390,23 @@ async fn change(
         Change::Redeliver { id, version } => {
             Box::pin(redeliver_webhook(
                 &server,
+                &repo,
                 &cell,
                 approved,
                 selection.destination,
                 id,
                 version,
+            ))
+            .await
+        }
+        Change::RedeliverFailed { since_hours } => {
+            Box::pin(redeliver_failed_webhooks(
+                &server,
+                &repo,
+                &cell,
+                approved,
+                selection.destination,
+                since_hours,
             ))
             .await
         }
@@ -587,6 +615,8 @@ async fn update_webhook(
         Some(subscription),
     )
     .await?;
+    sender.clear_cooldown(repo.id, &destination);
+    sender.notify_repo(repo.id);
     Ok(Json(json!({"destination": destination, "secret": secret})))
 }
 
@@ -614,19 +644,11 @@ async fn delete_webhook(
     Ok(Json(json!({"deleted": true})))
 }
 
-async fn redeliver_webhook(
-    server: &Server,
-    cell: &crate::cells::RepositoryCell,
+fn resolve_active_redeliver_destination(
     approved: Option<&BTreeMap<String, url::Url>>,
     selection: Option<String>,
-    id: Uuid,
-    version: u64,
-) -> Result<Json<Value>> {
-    let snapshot = app::query_output(
-        cell.client
-            .query::<hooks::View>(cell.target, None, ())
-            .await,
-    )?;
+    snapshot: &hooks::Snapshot,
+) -> Result<String> {
     let destination = match selection {
         Some(id) if blake3::Hash::from_hex(&id).is_ok() => id,
         Some(_) => return Err(Error::Invalid("Invalid webhook destination")),
@@ -637,7 +659,7 @@ async fn redeliver_webhook(
             {
                 key.clone()
             } else {
-                resolve_managed_destination(None, &snapshot)?
+                resolve_managed_destination(None, snapshot)?
             }
         }
     };
@@ -649,12 +671,30 @@ async fn redeliver_webhook(
     if !operator_approved && !managed_active {
         return Err(Error::NotFound);
     }
+    Ok(destination)
+}
+
+async fn redeliver_webhook(
+    server: &Server,
+    repo: &Repository,
+    cell: &crate::cells::RepositoryCell,
+    approved: Option<&BTreeMap<String, url::Url>>,
+    selection: Option<String>,
+    id: Uuid,
+    version: u64,
+) -> Result<Json<Value>> {
+    let snapshot = app::query_output(
+        cell.client
+            .query::<hooks::View>(cell.target, None, ())
+            .await,
+    )?;
+    let destination = resolve_active_redeliver_destination(approved, selection, &snapshot)?;
     let saved = app::command_output(
         cell.client
             .command::<hooks::Retry>(
                 cell.target,
                 app::mutation_identity()?,
-                (id, version, destination),
+                (id, version, destination.clone()),
             )
             .await,
     )?;
@@ -662,9 +702,48 @@ async fn redeliver_webhook(
         return Err(Error::PageChanged);
     }
     if let Some(sender) = &server.webhook_sender {
-        sender.notify();
+        sender.clear_cooldown(repo.id, &destination);
+        sender.notify_repo(repo.id);
     }
     Ok(Json(json!({"queued": true})))
+}
+
+async fn redeliver_failed_webhooks(
+    server: &Server,
+    repo: &Repository,
+    cell: &crate::cells::RepositoryCell,
+    approved: Option<&BTreeMap<String, url::Url>>,
+    selection: Option<String>,
+    since_hours: Option<u32>,
+) -> Result<Json<Value>> {
+    if since_hours.is_some_and(|hours| !(1..=168).contains(&hours)) {
+        return Err(Error::Invalid(
+            "Redelivery window must be between 1 and 168 hours",
+        ));
+    }
+    let snapshot = app::query_output(
+        cell.client
+            .query::<hooks::View>(cell.target, None, ())
+            .await,
+    )?;
+    let destination = resolve_active_redeliver_destination(approved, selection, &snapshot)?;
+    let requeued = app::command_output(
+        cell.client
+            .command::<hooks::BulkRetry>(
+                cell.target,
+                app::mutation_identity()?,
+                hooks::BulkRetryInput {
+                    destination: destination.clone(),
+                    since_hours,
+                },
+            )
+            .await,
+    )?;
+    if let Some(sender) = &server.webhook_sender {
+        sender.clear_cooldown(repo.id, &destination);
+        sender.notify_repo(repo.id);
+    }
+    Ok(Json(json!({"requeued": requeued})))
 }
 
 async fn configure_webhook(

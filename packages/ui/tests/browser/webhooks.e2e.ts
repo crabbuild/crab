@@ -1,6 +1,7 @@
 import { expect, test } from "@playwright/test";
 import { expectNoAccessibilityViolations } from "./accessibility";
 import { mockPullRequest } from "./pulls/fixture";
+import { chooseSelectOption } from "./select";
 
 test("webhook setup recovers its secret and redelivery keeps the delivery ID", async ({
   page,
@@ -249,11 +250,20 @@ test("repository admin creates, edits, rotates secret, and deletes a managed web
             destination: stored ? stored.url : null,
             subscription: stored ? stored.subscription : null,
             active: stored ? stored.subscription.active : false,
+            failed_deliveries: stored ? 2 : 0,
+            circuit_cooldown_seconds: stored ? 30 : null,
             deliveries: [],
           },
         });
       }
       const change = request.postDataJSON();
+      if (change.kind === "redeliver_failed") {
+        expect(change).toEqual({
+          kind: "redeliver_failed",
+          since_hours: 6,
+        });
+        return route.fulfill({ json: { requeued: 2 } });
+      }
       if (change.kind === "create") {
         secretCounter += 1;
         stored = {
@@ -319,6 +329,18 @@ test("repository admin creates, edits, rotates secret, and deletes a managed web
   await expect(
     page.getByRole("textbox", { name: "Copy this secret to your receiver." }),
   ).toHaveValue("managed-secret-1");
+  await expect(
+    page.getByText("2 failed deliveries retained in dead-letter storage."),
+  ).toBeVisible();
+  await expect(page.getByText("Circuit open:")).toBeVisible();
+  await chooseSelectOption(
+    page.getByRole("combobox", { name: "Failed delivery window" }),
+    { label: "Last 6 hours" },
+  );
+  await page.getByRole("button", { name: "Redeliver failed" }).click();
+  await expect(
+    page.getByText("Queued 2 failed deliveries for redelivery."),
+  ).toBeVisible();
   await expect(
     page.getByRole("region", { name: "Configured webhooks" }),
   ).toContainText("http://127.0.0.1:9090/events");

@@ -106,3 +106,31 @@ fn request_cancelled_before_response_is_counted_and_released() {
     );
     assert!(rendered.contains("crab_server_in_flight_requests{method=\"put\"} 0"));
 }
+
+#[test]
+fn webhook_metrics_record_attempts_latency_and_queue_state() {
+    let metrics = Metrics::new().unwrap();
+    metrics.record_webhook_attempt(
+        WebhookAttemptStatus::TransientFailure,
+        WebhookHttpClass::Http429,
+        Some(Duration::from_millis(250)),
+    );
+    metrics.record_webhook_attempt(
+        WebhookAttemptStatus::PermanentFailure,
+        WebhookHttpClass::Http4xx,
+        Some(Duration::from_millis(50)),
+    );
+    metrics.set_webhook_queue_state(4, 12.5, 1);
+
+    let rendered = metrics.render(snapshot());
+    assert!(rendered.contains(
+        "crab_server_webhook_delivery_attempts_total{status=\"transient_failure\",http_class=\"429\"} 1"
+    ));
+    assert!(rendered.contains(
+        "crab_server_webhook_delivery_attempts_total{status=\"permanent_failure\",http_class=\"4xx\"} 1"
+    ));
+    assert!(rendered.contains("crab_server_webhook_delivery_latency_seconds_count 2"));
+    assert!(rendered.contains("crab_server_webhook_queue_depth 4"));
+    assert!(rendered.contains("crab_server_webhook_oldest_due_age_seconds 12.5"));
+    assert!(rendered.contains("crab_server_webhook_circuits_open 1"));
+}

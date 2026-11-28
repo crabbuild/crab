@@ -5729,9 +5729,11 @@ the new configuration.
 The settings read (`GET /api/repos/{owner}/{name}/settings/webhooks`) lists
 configured destinations with opaque IDs (`managed: true` for repository-managed
 webhooks, `managed: false` for operator receivers) and includes the selected
-destination's subscription and recent deliveries. Use `?destination=<id>` with
+destination's subscription, `failed_deliveries` dead-letter count, optional
+`circuit_cooldown_seconds`, and recent deliveries. Use `?destination=<id>` with
 reads, updates, deletes, configures, disables, and redeliveries. `POST` accepts
-`kind` of `create`, `update`, `delete`, `configure`, `disable`, or `redeliver`.
+`kind` of `create`, `update`, `delete`, `configure`, `disable`, `redeliver`, or
+`redeliver_failed` (with optional `since_hours` in `1..=168`).
 
 Crab POSTs a JSON object with `repository` (the stable UUID), `delivery` (the
 delivery UUID), `occurred_at_ms`, and `data`. `X-Crab-Event` is `push`,
@@ -5793,14 +5795,39 @@ head before scheduling work that would supersede a newer run.
 
 Publication and delivery are separate. The worker resolves the committed Git
 plan before queueing or sending a ref event. An unconfirmed plan is cancelled
-after an hour. Delivery retries reuse the UUID and payload. A 2xx response confirms
-delivery. Other responses and connection failures retry after 10 and 20
-seconds, then remain visible as failed. **Recent deliveries** shows the selected
-receiver's entries within the repository's latest 50 deliveries and the last
-ten HTTP outcomes per entry. An administrator can redeliver completed deliveries
-for that receiver's current subscription. Disabling a webhook prevents
-new delivery attempts and cannot recall a request that already reached the
-receiver.
+after an hour. Delivery retries reuse the UUID (`X-Crab-Delivery`) and payload.
+A `2xx` response confirms delivery.
+
+- **Retries and permanent failures**: Transient failures (connection/timeout
+  errors, HTTP `408`, `429`, and `5xx`) retry up to 8 times across ~4 hours
+  (`10s`, `30s`, `2m`, `5m`, `15m`, `30m`, `1h`, `2h` with deterministic jitter,
+  honoring HTTP `Retry-After` on `429` and `503` clamped to `1s..=2h`).
+  Non-transient `3xx` and `4xx` responses (`400`, `401`, `403`, `404`, `410`)
+  fail immediately without retrying.
+- **Destination isolation**: HTTP deliveries fan out concurrently across
+  different destinations with a bounded global semaphore (`32` concurrent
+  requests). After `5` consecutive transient failures to a destination, its
+  circuit opens for `30s..=600s` (exponential backoff) so failing or slow
+  endpoints do not delay healthy receivers.
+- **Dead-letter retention and bulk replay**: **Recent deliveries** shows the
+  selected receiver's entries within the repository's latest 50 deliveries and
+  the last ten HTTP outcomes per entry. Failed deliveries remain retained
+  separately (up to `500` entries for `7` days) and can be replayed individually
+  (`redeliver`) or in bulk (`redeliver_failed` / **Redeliver failed**). Disabling
+  a webhook prevents new delivery attempts and cannot recall a request that
+  already reached the receiver.
+- **Metrics**: `GET /metrics` exposes
+  `crab_server_webhook_delivery_attempts_total{status,http_class}`,
+  `crab_server_webhook_delivery_latency_seconds`,
+  `crab_server_webhook_queue_depth`,
+  `crab_server_webhook_oldest_due_age_seconds`, and
+  `crab_server_webhook_circuits_open`.
+- **Receiver-side contract**: Verify `X-Hub-Signature-256` against the raw request
+  body, deduplicate using `X-Crab-Delivery` (delivery is at-least-once and
+  retries may arrive out of order relative to newer events), persist or enqueue
+  work asynchronously, return `202` or `204` within the 8-second request
+  timeout, and reconcile current branch/PR state against Crab's API when
+  ordering matters.
 
 ### Connect GitHub Actions
 

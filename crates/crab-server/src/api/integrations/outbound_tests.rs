@@ -1086,3 +1086,245 @@ async fn repo_admin_webhook_crud_delivers_edits_pauses_rotates_and_deletes() {
     let _ = first_target.await;
     let _ = second_target.await;
 }
+
+#[tokio::test]
+async fn outbound_permanent_4xx_fails_once_then_bulk_redeliver_recovers_and_records_metrics() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint =
+        url::Url::parse(&format!("http://{}/events", listener.local_addr().unwrap())).unwrap();
+    let status_code = Arc::new(std::sync::atomic::AtomicU16::new(404));
+    let rows = Arc::new(Mutex::new(Vec::new()));
+    let app = Router::new().route(
+        "/events",
+        post({
+            let status_code = status_code.clone();
+            let rows = rows.clone();
+            move |headers: HeaderMap, body: Bytes| {
+                let status_code = status_code.clone();
+                let rows = rows.clone();
+                async move {
+                    rows.lock().await.push(Received {
+                        id: Uuid::parse_str(headers["x-crab-delivery"].to_str().unwrap()).unwrap(),
+                        event: headers["x-crab-event"].to_str().unwrap().into(),
+                        signature: headers["x-hub-signature-256"].to_str().unwrap().into(),
+                        body,
+                    });
+                    let code = status_code.load(std::sync::atomic::Ordering::Acquire);
+                    StatusCode::from_u16(code).unwrap()
+                }
+            }
+        }),
+    );
+    let target = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let h = Harness::with_webhook_receivers([], None).await;
+    let alice = h.login().await;
+    let created: Value = h
+        .write(
+            Method::POST,
+            PATH,
+            &alice,
+            json!({
+                "kind": "create",
+                "id": Uuid::now_v7(),
+                "url": endpoint.as_str(),
+                "active": true,
+                "push": false,
+                "pull_request": false,
+                "issues": true,
+            }),
+        )
+        .await
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let slot_path = format!(
+        "{PATH}?destination={}",
+        created["destination"].as_str().unwrap()
+    );
+
+    h.write(
+        Method::POST,
+        "/api/repos/team/private/issues",
+        &alice,
+        json!({"request_id": Uuid::now_v7(), "title": "Permanent 404 issue", "body": ""}),
+    )
+    .await
+    .error_for_status()
+    .unwrap();
+    drain(&h).await;
+    // Permanent 4xx moves straight to dead-letter storage without retries.
+    assert_eq!(rows.lock().await.len(), 1);
+    let failed_state = h.json(&slot_path, &alice).await;
+    assert_eq!(failed_state["failed_deliveries"], 1);
+    assert_eq!(failed_state["deliveries"][0]["status"], "failed");
+    assert_eq!(failed_state["deliveries"][0]["attempts"], 1);
+    assert_eq!(failed_state["deliveries"][0]["http_status"], 404);
+
+    status_code.store(204, std::sync::atomic::Ordering::Release);
+    let replayed: Value = h
+        .write(
+            Method::POST,
+            &slot_path,
+            &alice,
+            json!({"kind": "redeliver_failed", "since_hours": 1}),
+        )
+        .await
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(replayed["requeued"], 1);
+    drain(&h).await;
+
+    let deliveries = rows.lock().await;
+    assert_eq!(deliveries.len(), 2);
+    assert_eq!(deliveries[0].id, deliveries[1].id);
+    drop(deliveries);
+
+    let recovered = h.json(&slot_path, &alice).await;
+    assert_eq!(recovered["failed_deliveries"], 0);
+    assert_eq!(recovered["deliveries"][0]["status"], "delivered");
+    assert_eq!(recovered["deliveries"][0]["attempts"], 2);
+
+    let rendered = h
+        .server
+        .metrics
+        .render(crate::metrics::RuntimeSnapshot::default());
+    assert!(rendered.contains(
+        "crab_server_webhook_delivery_attempts_total{status=\"permanent_failure\",http_class=\"4xx\"} 1"
+    ));
+    assert!(rendered.contains(
+        "crab_server_webhook_delivery_attempts_total{status=\"delivered\",http_class=\"2xx\"} 1"
+    ));
+
+    h.close().await;
+    target.abort();
+    let _ = target.await;
+}
+
+#[tokio::test]
+async fn outbound_retry_after_and_slow_destination_isolation() {
+    let slow_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let slow_url = url::Url::parse(&format!(
+        "http://{}/events",
+        slow_listener.local_addr().unwrap()
+    ))
+    .unwrap();
+    let slow_hits = Arc::new(Mutex::new(Vec::new()));
+    let slow_app = Router::new().route(
+        "/events",
+        post({
+            let slow_hits = slow_hits.clone();
+            move |headers: HeaderMap, body: Bytes| {
+                let slow_hits = slow_hits.clone();
+                async move {
+                    tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+                    slow_hits.lock().await.push(Received {
+                        id: Uuid::parse_str(headers["x-crab-delivery"].to_str().unwrap()).unwrap(),
+                        event: headers["x-crab-event"].to_str().unwrap().into(),
+                        signature: headers["x-hub-signature-256"].to_str().unwrap().into(),
+                        body,
+                    });
+                    (StatusCode::TOO_MANY_REQUESTS, [("retry-after", "120")])
+                }
+            }
+        }),
+    );
+    let slow_target =
+        tokio::spawn(async move { axum::serve(slow_listener, slow_app).await.unwrap() });
+
+    let (fast_url, fast_hits, fast_target) = receiver(false).await;
+    let h = Harness::with_webhook_receivers([], None).await;
+    let alice = h.login().await;
+    let slow_created: Value = h
+        .write(
+            Method::POST,
+            PATH,
+            &alice,
+            json!({
+                "kind": "create",
+                "id": Uuid::now_v7(),
+                "url": slow_url.as_str(),
+                "active": true,
+                "push": false,
+                "pull_request": false,
+                "issues": true,
+            }),
+        )
+        .await
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let fast_created: Value = h
+        .write(
+            Method::POST,
+            PATH,
+            &alice,
+            json!({
+                "kind": "create",
+                "id": Uuid::now_v7(),
+                "url": fast_url.as_str(),
+                "active": true,
+                "push": false,
+                "pull_request": false,
+                "issues": true,
+            }),
+        )
+        .await
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    h.write(
+        Method::POST,
+        "/api/repos/team/private/issues",
+        &alice,
+        json!({"request_id": Uuid::now_v7(), "title": "Fan-out issue", "body": ""}),
+    )
+    .await
+    .error_for_status()
+    .unwrap();
+    let started = std::time::Instant::now();
+    drain(&h).await;
+    // Concurrent fan-out completes both destinations in ~0.8s instead of serial blocking.
+    assert!(started.elapsed() < std::time::Duration::from_secs(4));
+    assert_eq!(slow_hits.lock().await.len(), 1);
+    assert_eq!(fast_hits.lock().await.len(), 1);
+
+    let fast_state = h
+        .json(
+            &format!(
+                "{PATH}?destination={}",
+                fast_created["destination"].as_str().unwrap()
+            ),
+            &alice,
+        )
+        .await;
+    assert_eq!(fast_state["deliveries"][0]["status"], "delivered");
+
+    let slow_state = h
+        .json(
+            &format!(
+                "{PATH}?destination={}",
+                slow_created["destination"].as_str().unwrap()
+            ),
+            &alice,
+        )
+        .await;
+    assert_eq!(slow_state["deliveries"][0]["status"], "queued");
+    assert_eq!(slow_state["deliveries"][0]["http_status"], 429);
+
+    h.close().await;
+    slow_target.abort();
+    fast_target.abort();
+    let _ = slow_target.await;
+    let _ = fast_target.await;
+}
