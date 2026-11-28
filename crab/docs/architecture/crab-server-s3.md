@@ -225,16 +225,25 @@ reason.
   back as another object. Replacing an LFS file keeps it in LFS. The object
   precedes its pointer; when publication fails, Crab GC's grace period covers
   it until collection.
-- **Crab files:** a path holding a Crab pointer can be deleted, copied within
-  its repository, and read, but not replaced: S3 never turns a Crab stored
-  file into a Git blob or LFS object. Replacing it needs Xet ingestion (phase 3).
+- **Crab files:** a key that holds a Crab pointer stays a Crab file. When the
+  build finds one, the server chunks the content with
+  `crab_remote::prepare::prepare_native_content`, the preparation SDK pushes
+  use, and builds again with the new pointer. Publication attaches the
+  prepared xorbs, shards, and pointer catalog to its capsule
+  (`Prepared::attach_content`), so they upload before the pointer becomes
+  visible and readers find them through the committed catalog. The artifacts
+  are kept across publish retries, so a moved branch rebuilds without chunking
+  again. New keys follow the LFS rule: S3 does not read `.gitattributes`
+  patterns.
 - **Integrity:** SigV4 payload hashes and chunk signatures, `Content-MD5`, and
   `x-amz-checksum-*` values in headers or aws-chunked trailers are verified in
   the same pass that receives the body. Checksums are not stored.
 - **Bodies:** content up to 1 MiB stays in memory; larger bodies spill to local
-  staging within the server's transfer budget and stream to the LFS store
-  before the commit is built. Publication reserves staging of its own, so a
-  staged body never outlives that point.
+  staging within the server's transfer budget and stay there until the commit
+  publishes, because the build decides whether they become LFS or Crab
+  content. Generated publications reserve staging for their own pack's size,
+  not the 8 GiB receive limit, so a staged body and its publication fit the
+  budget together.
 - **Capacity:** four PutObject, CopyObject, and CompleteMultipartUpload
   requests run at a time per server, including their transfers. More answer
   `SlowDown`, which SDKs retry. Multipart parts upload outside that limit.
@@ -309,7 +318,8 @@ off for its repositories with its policy.
 | --- | --- |
 | 1 | Account S3 keys and their settings page; the tenant namespace; ListBuckets, HeadBucket, GetBucketLocation, ListObjectsV2 and ListObjects, HeadObject and GetObject with ranges and conditions, PutObject, DeleteObject and DeleteObjects through native publication |
 | 2 | Large and pointer-shaped objects through Git LFS with literal `.gitattributes` rules; multipart upload; CopyObject; `x-amz-checksum-*` verification; the organization S3 switch |
-| 3 | Xet ingestion so S3 can replace Crab stored files; user metadata; per-path `Last-Modified`; anonymous reads of public repositories; stable ID-namespace bucket aliases for short handles; S3 request metrics |
+| 3 | Writes to Crab stored files through shared native content preparation in `crab-remote` |
+| 4 | User metadata; per-path `Last-Modified`; anonymous reads of public repositories; stable ID-namespace bucket aliases for short handles; S3 request metrics |
 
 Phase 1 acceptance: an unchanged S3 client lists the tenants, repositories,
 branches, and files an account can read; reads return byte-identical content

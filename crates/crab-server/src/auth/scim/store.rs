@@ -175,7 +175,7 @@ mod tests {
 
     #[tokio::test]
     async fn next_read_finishes_committed_deactivation() {
-        let harness = crate::test_support::http::Harness::scim().await;
+        let harness = crate::tests::http::Harness::scim().await;
         let directory = Directory {
             server: &harness.server,
             auth: harness.server.auth.as_ref().unwrap(),

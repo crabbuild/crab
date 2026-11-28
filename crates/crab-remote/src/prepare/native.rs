@@ -1,20 +1,31 @@
+//! Native Crab content preparation shared by every publisher.
+//!
+//! Files are chunked into xorbs and described by shards on local scratch
+//! storage, then validated as [`PreparedContent`] that a publication attaches
+//! to its Git pointers. The SDK prepares edits and local pushes this way, and
+//! crab-server prepares S3 writes that replace Crab stored files.
+
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use tokio_util::sync::CancellationToken;
 
-use crate::{Error, ErrorKind, Result};
+use super::{ContentArtifact, ContentFile, Error, PreparedContent, Result};
 
-pub(crate) struct HydratedSource {
+/// A file to chunk from local bytes.
+pub struct HydratedSource {
     pub path: PathBuf,
+    /// An open descriptor for `path`, read instead of reopening it.
     pub descriptor: Option<std::fs::File>,
     pub size: u64,
+    /// The committed file hash the bytes must reproduce, when one exists.
     pub expected_hash: Option<[u8; 32]>,
 }
 
+/// A file a local staging plan has already chunked into prepared xorbs.
 #[cfg(feature = "local")]
-pub(crate) struct StagedSource {
+pub struct StagedSource {
     pub file_hash: crab_xet::hash::MerkleHash,
     pub size: u64,
     pub chunks: Vec<crab_xet::hash::MerkleHash>,
@@ -22,7 +33,8 @@ pub(crate) struct StagedSource {
     pub staging_root: PathBuf,
 }
 
-pub(crate) enum NativeSource {
+/// One file to prepare as native Crab content.
+pub enum NativeSource {
     Hydrated(HydratedSource),
     #[cfg(feature = "local")]
     Staged(StagedSource),
@@ -42,43 +54,18 @@ struct NativeArtifact {
     path: PathBuf,
 }
 
-pub(crate) async fn prepare_sources(
-    sources: &[HydratedSource],
-    directory: &Path,
-    max_bytes: u64,
-    cancel: &CancellationToken,
-) -> Result<(crab_remote::prepare::PreparedContent, Vec<Vec<u8>>)> {
-    let sources = sources
-        .iter()
-        .map(|source| -> Result<NativeSource> {
-            Ok(NativeSource::Hydrated(HydratedSource {
-                path: source.path.clone(),
-                descriptor: source
-                    .descriptor
-                    .as_ref()
-                    .map(std::fs::File::try_clone)
-                    .transpose()
-                    .map_err(|source| {
-                        Error::with_source(
-                            ErrorKind::Io,
-                            "cannot clone hydrated source descriptor",
-                            source,
-                        )
-                    })?,
-                size: source.size,
-                expected_hash: source.expected_hash,
-            }))
-        })
-        .collect::<Result<Vec<_>>>()?;
-    prepare_native_sources(&sources, directory, max_bytes, cancel).await
-}
-
-pub(crate) async fn prepare_native_sources(
+/// Chunks `sources` into xorbs and shards below `directory` and returns the
+/// validated content with one Crab pointer per source: hydrated sources first,
+/// in order, then staged ones.
+///
+/// `max_bytes` bounds the prepared xorb and shard bytes. The artifacts stay in
+/// `directory` until the publication that attaches them uploads them.
+pub async fn prepare_native_content(
     sources: &[NativeSource],
     directory: &Path,
     max_bytes: u64,
     cancel: &CancellationToken,
-) -> Result<(crab_remote::prepare::PreparedContent, Vec<Vec<u8>>)> {
+) -> Result<(PreparedContent, Vec<Vec<u8>>)> {
     let staging = crab_staging::StagingArea::open(directory.join("native-staging"))
         .await
         .map_err(staging_error)?;
@@ -103,15 +90,8 @@ pub(crate) async fn prepare_native_sources(
         };
         let result = match &source.descriptor {
             Some(descriptor) => {
-                let descriptor = descriptor.try_clone().map_err(|source| {
-                    Error::with_source(
-                        ErrorKind::Io,
-                        "cannot clone hydrated source descriptor",
-                        source,
-                    )
-                })?;
                 crab_staging::stream::stage_file_streaming_from_descriptor_as(
-                    descriptor,
+                    descriptor.try_clone()?,
                     &source.path,
                     directory,
                     Path::new(&repository_path),
@@ -140,8 +120,7 @@ pub(crate) async fn prepare_native_sources(
                 .expected_hash
                 .is_some_and(|expected| expected != result.file_hash)
         {
-            return Err(Error::new(
-                ErrorKind::Corruption,
+            return Err(content(
                 "hydrated content differs from its committed Crab pointer",
             ));
         }
@@ -153,10 +132,7 @@ pub(crate) async fn prepare_native_sources(
                 .recipe_page(&result.recipe, occurrence)
                 .map_err(staging_error)?;
             if page.chunks.is_empty() || page.start_occurrence != occurrence {
-                return Err(Error::new(
-                    ErrorKind::Corruption,
-                    "staged hydrated recipe is incomplete",
-                ));
+                return Err(content("staged hydrated recipe is incomplete"));
             }
             occurrence = page.next_occurrence();
             chunks.extend(page.chunks.into_iter().map(|chunk| chunk.chunk_hash));
@@ -165,7 +141,7 @@ pub(crate) async fn prepare_native_sources(
         let mut dependencies = Vec::new();
         for xorb in result.prepared_xorbs {
             let info = crab_xet::shard::xorb_info_from_placements(xorb.hash, &xorb.placements)
-                .map_err(xet_error)?;
+                .map_err(Error::ContentFormat)?;
             for placement in &xorb.placements {
                 placements
                     .entry(placement.chunk_hash)
@@ -173,15 +149,7 @@ pub(crate) async fn prepare_native_sources(
             }
             dependencies.push(Arc::new(info));
             let protocol_hash: [u8; 32] = xorb.hash.into();
-            let body_hash = *blake3::Hash::from_hex(&xorb.payload_hash)
-                .map_err(|source| {
-                    Error::with_source(
-                        ErrorKind::Corruption,
-                        "prepared xorb body hash is invalid",
-                        source,
-                    )
-                })?
-                .as_bytes();
+            let body_hash = body_hash(&xorb.payload_hash)?;
             let artifact = NativeArtifact {
                 body_hash,
                 size: xorb.bytes,
@@ -190,10 +158,7 @@ pub(crate) async fn prepare_native_sources(
             if let Some(existing) = xorbs.insert(protocol_hash, artifact)
                 && (existing.body_hash != body_hash || existing.size != xorb.bytes)
             {
-                return Err(Error::new(
-                    ErrorKind::Corruption,
-                    "prepared xorb identity collision",
-                ));
+                return Err(content("prepared xorb identity collision"));
             }
         }
         staged_files.push(StagedFile {
@@ -217,8 +182,7 @@ pub(crate) async fn prepare_native_sources(
             || source.plan.chunk_count != source.chunks.len() as u64
             || !source.plan.staged_chunk_sequence_verified
         {
-            return Err(Error::new(
-                ErrorKind::Corruption,
+            return Err(content(
                 "prepared staging plan differs from its committed Crab pointer",
             ));
         }
@@ -236,7 +200,7 @@ pub(crate) async fn prepare_native_sources(
                 .collect::<std::result::Result<Vec<_>, _>>()
                 .map_err(staging_error)?;
             let info = crab_xet::shard::xorb_info_from_placements(xorb_hash, &planned_placements)
-                .map_err(xet_error)?;
+                .map_err(Error::ContentFormat)?;
             for placement in &planned_placements {
                 placements
                     .entry(placement.chunk_hash)
@@ -244,15 +208,7 @@ pub(crate) async fn prepare_native_sources(
             }
             dependencies.push(Arc::new(info));
             let protocol_hash: [u8; 32] = xorb_hash.into();
-            let body_hash = *blake3::Hash::from_hex(&planned.payload_hash)
-                .map_err(|source| {
-                    Error::with_source(
-                        ErrorKind::Corruption,
-                        "prepared xorb body hash is invalid",
-                        source,
-                    )
-                })?
-                .as_bytes();
+            let body_hash = body_hash(&planned.payload_hash)?;
             let artifact = NativeArtifact {
                 body_hash,
                 size: planned.bytes,
@@ -261,10 +217,7 @@ pub(crate) async fn prepare_native_sources(
             if let Some(existing) = xorbs.insert(protocol_hash, artifact)
                 && (existing.body_hash != body_hash || existing.size != planned.bytes)
             {
-                return Err(Error::new(
-                    ErrorKind::Corruption,
-                    "prepared xorb identity collision",
-                ));
+                return Err(content("prepared xorb identity collision"));
             }
         }
         if source
@@ -272,8 +225,7 @@ pub(crate) async fn prepare_native_sources(
             .iter()
             .any(|chunk| !placements.contains_key(chunk))
         {
-            return Err(Error::new(
-                ErrorKind::Corruption,
+            return Err(content(
                 "prepared staging plan does not cover every file chunk",
             ));
         }
@@ -295,7 +247,7 @@ pub(crate) async fn prepare_native_sources(
             &file.chunks,
             &file.placements,
         )
-        .map_err(xet_error)?;
+        .map_err(Error::ContentFormat)?;
         let required = info
             .segments
             .iter()
@@ -311,20 +263,18 @@ pub(crate) async fn prepare_native_sources(
         shard_indices.push(
             session
                 .add_file_bundle(info, &dependencies)
-                .map_err(xet_error)?,
+                .map_err(Error::ContentFormat)?,
         );
     }
-    let finalized = session.finalize().map_err(xet_error)?;
+    let finalized = session.finalize().map_err(Error::ContentFormat)?;
     let mut shards = Vec::with_capacity(finalized.len());
     let mut shard_hashes = Vec::with_capacity(finalized.len());
     for (index, (bytes, protocol_hash)) in finalized.into_iter().enumerate() {
         let path = directory.join(format!("native-shard-{index}"));
-        tokio::fs::write(&path, &bytes).await.map_err(|source| {
-            Error::with_source(ErrorKind::Io, "cannot write prepared shard", source)
-        })?;
+        tokio::fs::write(&path, &bytes).await?;
         let protocol: [u8; 32] = protocol_hash.into();
         shard_hashes.push(protocol);
-        shards.push(crab_remote::prepare::ContentArtifact::new(
+        shards.push(ContentArtifact::new(
             protocol,
             *blake3::hash(&bytes).as_bytes(),
             bytes.len() as u64,
@@ -336,7 +286,7 @@ pub(crate) async fn prepare_native_sources(
     for (file, shard_index) in staged_files.into_iter().zip(shard_indices) {
         let shard_hash = *shard_hashes
             .get(shard_index)
-            .ok_or_else(|| Error::new(ErrorKind::Corruption, "prepared shard index is missing"))?;
+            .ok_or_else(|| content("prepared shard index is missing"))?;
         pointers.push(
             crab_types::pointer::Pointer {
                 file_hash: file.file_hash.into(),
@@ -345,7 +295,7 @@ pub(crate) async fn prepare_native_sources(
             }
             .serialize(),
         );
-        files.push(crab_remote::prepare::ContentFile::new(
+        files.push(ContentFile::new(
             file.file_hash.into(),
             file.size,
             shard_hash,
@@ -355,7 +305,7 @@ pub(crate) async fn prepare_native_sources(
         .into_iter()
         .filter_map(|(protocol_hash, artifact)| {
             referenced_xorbs.contains(&protocol_hash).then(|| {
-                crab_remote::prepare::ContentArtifact::new(
+                ContentArtifact::new(
                     protocol_hash,
                     artifact.body_hash,
                     artifact.size,
@@ -364,32 +314,24 @@ pub(crate) async fn prepare_native_sources(
             })
         })
         .collect();
-    let content =
-        crab_remote::prepare::PreparedContent::new(xorbs, shards, files, max_bytes, cancel)
-            .await
-            .map_err(|source| {
-                Error::with_source(
-                    ErrorKind::Corruption,
-                    "cannot validate prepared hydrated content",
-                    source,
-                )
-            })?;
+    let content = PreparedContent::new(xorbs, shards, files, max_bytes, cancel).await?;
     Ok((content, pointers))
 }
 
-fn staging_error(source: crab_staging::StagingError) -> Error {
-    let kind = if matches!(source, crab_staging::StagingError::Cancelled) {
-        ErrorKind::Cancelled
-    } else {
-        ErrorKind::Io
-    };
-    Error::with_source(kind, "cannot prepare hydrated content", source)
+fn body_hash(hex: &str) -> Result<[u8; 32]> {
+    blake3::Hash::from_hex(hex)
+        .map(|hash| *hash.as_bytes())
+        .map_err(|_| content("prepared xorb body hash is invalid"))
 }
 
-fn xet_error(source: crab_xet::error::XetError) -> Error {
-    Error::with_source(
-        ErrorKind::Corruption,
-        "cannot prepare hydrated content",
-        source,
-    )
+fn content(reason: &str) -> Error {
+    Error::Content(reason.to_owned())
+}
+
+fn staging_error(source: crab_staging::StagingError) -> Error {
+    if matches!(source, crab_staging::StagingError::Cancelled) {
+        Error::Cancelled
+    } else {
+        Error::Staging(source)
+    }
 }

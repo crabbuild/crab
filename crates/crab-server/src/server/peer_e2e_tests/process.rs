@@ -14,7 +14,7 @@ use tokio::process::{Child, Command};
 use tokio_util::task::AbortOnDropHandle;
 use uuid::Uuid;
 
-use crate::test_support::{
+use crate::tests::{
     http::{Provider, TEST_SCIM_TOKEN, cookie_pair, start_provider},
     tls::IdentityFiles,
 };

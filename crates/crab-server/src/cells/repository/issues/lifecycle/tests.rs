@@ -11,7 +11,7 @@ use crate::cells::{
     application::{Mutation, MutationResult, Read},
     repository::*,
 };
-use crate::test_support::server as fixtures;
+use crate::tests::server as fixtures;
 use uuid::Uuid;
 
 fn actor() -> RepositoryAuthor {

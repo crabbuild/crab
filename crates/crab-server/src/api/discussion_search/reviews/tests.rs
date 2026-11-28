@@ -3,7 +3,7 @@ use crate::{
         review_requests::{Selection, SetReviewRequest},
         *,
     },
-    test_support::http::Harness,
+    tests::http::Harness,
 };
 use reqwest::{Method, StatusCode};
 use serde_json::{Value, json};
@@ -255,7 +255,7 @@ async fn ready_review_search(h: &Harness, cookie: &str, view: &str, query: &str)
 }
 #[tokio::test]
 async fn real_git_review_transitions_filter_both_list_kinds_with_consistent_rollups() {
-    use crate::test_support::git;
+    use crate::tests::git;
     let h = Harness::new(false).await;
     let alice = h.login().await;
     let root = "/api/repos/team/private";

@@ -12,7 +12,7 @@ use crate::{
             reactions::{Kind, Outcome, Selection, SetReaction},
         },
     },
-    test_support::http::Harness,
+    tests::http::Harness,
 };
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

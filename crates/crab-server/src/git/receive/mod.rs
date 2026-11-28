@@ -32,6 +32,8 @@ pub(crate) use publish::repository_options;
 mod validate;
 
 const MAX_BODY: u64 = 8 * 1024 * 1024 * 1024;
+/// Pack framing and per-object headers above a generated pack's object bytes.
+const GENERATED_PACK_OVERHEAD: u64 = 1024 * 1024;
 pub(crate) const INITIAL_RECEIVE_RESERVATION: u64 = 2 * 1024 * 1024 * 1024;
 pub(crate) const IMPORT_RECEIVE_INITIAL_RESERVATION: u64 = 64 * 1024 * 1024;
 pub(crate) const REQUEST_BUDGET: Duration = Duration::from_secs(30 * 60);
@@ -209,6 +211,8 @@ impl From<crab_remote::publication::Error> for ReceiveError {
     }
 }
 
+/// Publishes generated objects. `content` carries native Crab artifacts that
+/// the objects' new Crab pointers depend on; they upload with the capsule.
 pub(crate) async fn publish_objects(
     server: Arc<Server>,
     principal: Principal,
@@ -216,6 +220,7 @@ pub(crate) async fn publish_objects(
     update: crab_git::receive_plan::RefUpdate,
     objects: Vec<(gix_object::Kind, Vec<u8>)>,
     visibility_base: Option<(String, gix_hash::ObjectId)>,
+    content: Option<crab_remote::prepare::PreparedContent>,
 ) -> Result<()> {
     publish_generated_objects(
         server,
@@ -225,6 +230,7 @@ pub(crate) async fn publish_objects(
         objects,
         visibility_base,
         publish::Publication::NativePush,
+        content,
     )
     .await
 }
@@ -253,6 +259,7 @@ pub(crate) async fn publish_pull_request_objects(
         objects,
         visibility_base,
         publish::Publication::PullRequest(pull),
+        None,
     )
     .await
 }
@@ -292,6 +299,7 @@ pub(crate) async fn publish_branch_update(
         objects,
         source.previous_head.clone(),
         publish::Publication::BranchUpdate(source),
+        None,
     )
     .await
 }
@@ -312,6 +320,7 @@ pub(crate) async fn publish_suggestion_objects(
         objects,
         None,
         publish::Publication::ReviewSuggestions(suggestion),
+        None,
     )
     .await
 }
@@ -324,6 +333,7 @@ async fn publish_generated_objects(
     objects: Vec<(gix_object::Kind, Vec<u8>)>,
     visibility_base: Option<(String, gix_hash::ObjectId)>,
     publication: publish::Publication,
+    content: Option<crab_remote::prepare::PreparedContent>,
 ) -> Result<()> {
     let cancel = publication.cancellation(&server.cancellation).child_token();
     let permit = server.acquire_transfer(&cancel).await?;
@@ -384,9 +394,21 @@ async fn publish_generated_objects(
             {
                 return Err(ReceiveError::TooLarge);
             }
+            // The pack holds only these objects and the base pack, so reserve
+            // their size, not the receive limit; capsule scratch grows the
+            // reservation as it needs. An 8 GiB reservation per browser edit
+            // would starve concurrent publications of local staging.
+            let raw = objects
+                .iter()
+                .map(|(_, data)| data.len() as u64)
+                .chain(base_pack.as_ref().map(|pack| pack.size()))
+                .fold(0u64, u64::saturating_add);
+            let reserved = raw
+                .saturating_add(raw / 64)
+                .saturating_add(GENERATED_PACK_OVERHEAD);
             let directory = worker_server
                 .local_staging
-                .create(MAX_BODY, &worker_cancel)
+                .create(reserved, &worker_cancel)
                 .await?;
             let path = directory.path().join("generated.pack");
             let pack_path = path.clone();
@@ -423,6 +445,7 @@ async fn publish_generated_objects(
                 publish::PackPublication {
                     visibility_base,
                     kind: publication,
+                    content,
                 },
                 &worker_cancel,
             )

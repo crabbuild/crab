@@ -3,7 +3,7 @@ use serde_json::json;
 
 #[tokio::test]
 async fn verified_groups_survive_durable_session_reload_with_a_fifteen_minute_ceiling() {
-    let h = crate::test_support::http::Harness::new(false).await;
+    let h = crate::tests::http::Harness::new(false).await;
     h.provider
         .claims
         .lock()

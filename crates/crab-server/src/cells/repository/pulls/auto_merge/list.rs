@@ -236,7 +236,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn branch_queue_pages_follow_admission_order_across_removals() {
-        let server = crate::test_support::server::fixture().await;
+        let server = crate::tests::server::fixture().await;
         let repo = &server.repositories.values()[0];
         let cell = server.cells().unwrap().repository(repo.id).unwrap();
         let actor = author();
@@ -307,7 +307,7 @@ mod tests {
             ReplaceMergeMethods, ReplaceMergeMethodsInput, ReplaceMergeMethodsOutcome,
         };
 
-        let server = crate::test_support::server::fixture().await;
+        let server = crate::tests::server::fixture().await;
         let repo = &server.repositories.values()[0];
         let cell = server.cells().unwrap().repository(repo.id).unwrap();
         let actor = author();
@@ -384,7 +384,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn priority_and_begin_publication_fence_each_other() {
-        let server = crate::test_support::server::fixture().await;
+        let server = crate::tests::server::fixture().await;
         let repo = &server.repositories.values()[0];
         let cell = server.cells().unwrap().repository(repo.id).unwrap();
         let actor = author();

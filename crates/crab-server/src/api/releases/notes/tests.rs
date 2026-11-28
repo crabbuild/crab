@@ -3,7 +3,7 @@ use url::Url;
 use uuid::Uuid;
 
 use super::*;
-use crate::test_support::{
+use crate::tests::{
     git,
     http::{Harness, browser::Browser},
 };
@@ -294,7 +294,7 @@ async fn draft_notes_are_scoped_to_the_selected_commit_range_and_current_writer(
 async fn native_browser_previews_inserts_and_publishes_generated_release_notes() {
     use crate::cells::repository::SeedHistoricalMerges;
 
-    crate::test_support::server::init_test_tracing();
+    crate::tests::server::init_test_tracing();
     let h = Harness::new(false).await;
     let alice = h.login().await;
     let (target, _) = history(&h, &alice).await;

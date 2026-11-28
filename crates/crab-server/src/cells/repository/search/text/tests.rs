@@ -1,7 +1,7 @@
 use crate::{
     cells::repository::search::{Query, index, navigation, people},
     cells::{RepositoryCell, application::Mutation, repository::*},
-    test_support::server as fixtures,
+    tests::server as fixtures,
 };
 use uuid::Uuid;
 

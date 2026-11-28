@@ -1,6 +1,6 @@
 use crate::auth;
 use crate::server::http::router;
-use crate::test_support::http::Harness;
+use crate::tests::http::Harness;
 use axum::extract::Request;
 use axum::http::StatusCode;
 use axum::http::header;

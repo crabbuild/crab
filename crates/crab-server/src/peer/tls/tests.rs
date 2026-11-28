@@ -1,4 +1,4 @@
-use crate::test_support::tls::IdentityFiles;
+use crate::tests::tls::IdentityFiles;
 
 use axum::{Router, extract::ConnectInfo, routing::get};
 use tokio::sync::oneshot;

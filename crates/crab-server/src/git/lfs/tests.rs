@@ -1,8 +1,8 @@
 use crate::repository::settings;
 use crate::server::Server;
 use crate::server::http::router;
-use crate::test_support::git;
-use crate::test_support::server as fixtures;
+use crate::tests::git;
+use crate::tests::server as fixtures;
 use axum::body::{Body, Bytes};
 use axum::extract::Request;
 use axum::http::StatusCode;

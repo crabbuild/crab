@@ -930,6 +930,7 @@ async fn publish_initial_commit(
         },
         objects,
         None,
+        None,
     )
     .await
     .map_err(|error| match error {
@@ -998,13 +999,13 @@ async fn publish(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::{git, http::Harness};
+    use crate::tests::{git, http::Harness};
     use reqwest::Method;
     use serde_json::Value;
 
     #[tokio::test]
     async fn browser_creation_recovers_a_reserved_name_and_accepts_the_first_git_push() {
-        crate::test_support::server::init_test_tracing();
+        crate::tests::server::init_test_tracing();
         let store = crab_storage::Store::new(Arc::new(object_store::memory::InMemory::new()));
         let h =
             Harness::new_with_store_and_prefix(false, false, store, "repository-onboarding").await;
@@ -1256,7 +1257,7 @@ mod tests {
 
     #[tokio::test]
     async fn browser_creation_initializes_readme_gitignore_and_license_commit() {
-        crate::test_support::server::init_test_tracing();
+        crate::tests::server::init_test_tracing();
         let store = crab_storage::Store::new(Arc::new(object_store::memory::InMemory::new()));
         let h = Harness::new_with_store_and_prefix(false, false, store, "browser-init").await;
         h.initialize_directory().await;

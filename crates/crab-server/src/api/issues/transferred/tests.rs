@@ -3,7 +3,7 @@ use reqwest::Method;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use crate::{RepositoryAccess, RepositoryMember, test_support::http::Harness};
+use crate::{RepositoryAccess, RepositoryMember, tests::http::Harness};
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn old_issue_links_resolve_the_current_published_location_with_live_grants() {

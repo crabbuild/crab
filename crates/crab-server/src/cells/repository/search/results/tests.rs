@@ -3,7 +3,7 @@ use crate::cells::application::Mutation;
 use crate::cells::repository::search::index::{Direction, Sort};
 use crate::cells::repository::*;
 use crate::cells::{MutationIdentity, RepositoryCell};
-use crate::test_support::server as fixtures;
+use crate::tests::server as fixtures;
 use uuid::Uuid;
 
 async fn write<M: Mutation>(cell: &RepositoryCell, input: M::Input) -> M::Output {

@@ -5,7 +5,7 @@ use uuid::Uuid;
 
 use crate::{
     RepositoryAccess, RepositoryMember,
-    test_support::{
+    tests::{
         git,
         http::{Harness, browser::Browser},
     },

@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 
 use super::*;
-use crate::test_support::http::{Harness, organizations::bootstrap};
+use crate::tests::http::{Harness, organizations::bootstrap};
 use reqwest::Method;
 use serde_json::json;
 

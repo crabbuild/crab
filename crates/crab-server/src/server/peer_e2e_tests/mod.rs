@@ -28,7 +28,7 @@ impl Host {
     async fn start(
         directory: &std::path::Path,
         name: &str,
-        files: &crate::test_support::tls::IdentityFiles,
+        files: &crate::tests::tls::IdentityFiles,
         bucket: Bucket,
         durability: crate::CellDurabilityMode,
     ) -> Self {
@@ -156,7 +156,7 @@ async fn qualify_handoff(
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
         .with_test_writer()
         .try_init();
-    let files = crate::test_support::tls::IdentityFiles::generate();
+    let files = crate::tests::tls::IdentityFiles::generate();
     let first = Host::start(local, "crab-peer-one", &files, bucket.clone(), durability).await;
     let second = Host::start(local, "crab-peer-two", &files, bucket.clone(), durability).await;
     let third = if durability == crate::CellDurabilityMode::Fleet {

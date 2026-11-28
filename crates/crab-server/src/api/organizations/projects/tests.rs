@@ -3,14 +3,13 @@ use crate::cells::{
     directory::{IdentityKey, RegisterAccounts},
     organization::{ChangeOutcome, DecideInvitation, Decision, Invite, InviteInput, Role},
 };
-use crate::test_support::http::Harness;
+use crate::tests::http::Harness;
 use reqwest::Method;
 
 #[tokio::test]
 async fn organization_saved_view_settings_are_readable_by_members_and_editable_by_managers() {
     let h = Harness::new(false).await;
-    let (organization, owner, member) =
-        crate::test_support::http::organizations::bootstrap(&h).await;
+    let (organization, owner, member) = crate::tests::http::organizations::bootstrap(&h).await;
     let alice = h.login().await;
     let root = format!("/api/organizations/{organization}/projects");
     let commands = format!("{root}/commands");
@@ -136,7 +135,7 @@ async fn organization_saved_view_settings_are_readable_by_members_and_editable_b
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn bulk_project_planning_rechecks_access_to_every_source() {
     let h = Harness::new(true).await;
-    let (organization, owner, _) = crate::test_support::http::organizations::bootstrap(&h).await;
+    let (organization, owner, _) = crate::tests::http::organizations::bootstrap(&h).await;
     let alice = h.login().await;
     let repository = h
         .server
@@ -277,7 +276,7 @@ async fn bulk_project_planning_rechecks_access_to_every_source() {
 async fn native_browser_concurrent_project_edits_preserve_account_drafts_and_history() {
     let h = Harness::new(false).await;
     let (organization, alice_actor, bob_actor) =
-        crate::test_support::http::organizations::bootstrap(&h).await;
+        crate::tests::http::organizations::bootstrap(&h).await;
     let cells = h.server.cells().unwrap();
     let offered = cells
         .command::<Invite>(
@@ -369,7 +368,7 @@ async fn native_browser_concurrent_project_edits_preserve_account_drafts_and_his
 #[tokio::test]
 async fn organization_projects_require_csrf_and_do_not_grant_source_access() {
     let h = Harness::new(false).await;
-    let (id, _, _) = crate::test_support::http::organizations::bootstrap(&h).await;
+    let (id, _, _) = crate::tests::http::organizations::bootstrap(&h).await;
     let alice = h.login().await;
     let root = format!("/api/organizations/{id}/projects");
     let project = Uuid::now_v7();
@@ -410,7 +409,7 @@ async fn organization_projects_require_csrf_and_do_not_grant_source_access() {
 #[tokio::test]
 async fn shared_work_is_live_for_repository_readers_and_redacted_for_other_organization_members() {
     let h = Harness::new(true).await;
-    let (organization, owner, _) = crate::test_support::http::organizations::bootstrap(&h).await;
+    let (organization, owner, _) = crate::tests::http::organizations::bootstrap(&h).await;
     let alice = h.login().await;
     let repository = h
         .server

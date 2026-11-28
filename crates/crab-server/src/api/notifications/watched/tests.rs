@@ -4,7 +4,7 @@ use serde_json::{Value, json};
 
 use crate::{
     RepositoryAccess, RepositoryMember,
-    test_support::http::{Harness, browser::Browser},
+    tests::http::{Harness, browser::Browser},
 };
 
 const WATCHED: &str = "/api/notifications/watched";

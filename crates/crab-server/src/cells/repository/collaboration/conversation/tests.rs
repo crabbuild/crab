@@ -5,7 +5,7 @@ use crate::cells::{
     application::{Mutation, MutationResult},
     repository::*,
 };
-use crate::test_support::server as fixtures;
+use crate::tests::server as fixtures;
 
 fn actor(name: &str) -> RepositoryAuthor {
     RepositoryAuthor {

@@ -11,7 +11,7 @@
 use std::path::Path;
 
 use super::{Key, create_key, serve};
-use crate::test_support::http::Harness;
+use crate::tests::http::Harness;
 
 async fn aws(home: &Path, endpoint: &str, key: &Key, args: &[&str]) -> String {
     let output = tokio::process::Command::new("aws")

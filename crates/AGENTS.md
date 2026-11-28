@@ -36,7 +36,7 @@ Scoped rules for `crates/`. Root `AGENTS.md` also applies.
 - `crab-write` — shared Git catalog publication/lifecycle and journal commit/compaction; consumers own authorization, ref leases, generation-service election and GC fencing.
 - `crab-read` — fetch admission, ref advertisement, selection, term resolution, and verified hydration across cache, metadata, storage, and Xet.
 - `crab-remote-git` — bounded filesystem-free Git object reads from immutable packs using the committed object locator and object-store ranges.
-- `crab-remote` — internal remote-operation orchestration under construction; publication ref leases and GC fences are shared with HTTP receive. Authorization stays in callers; follow the SDK plan for remaining lifecycle extraction and qualification.
+- `crab-remote` — internal remote-operation orchestration under construction; publication ref leases and GC fences are shared with HTTP receive. `prepare::prepare_native_content` chunks files into Xet artifacts for every publisher (SDK edits and pushes, crab-server S3 writes). Authorization stays in callers; follow the SDK plan for remaining lifecycle extraction and qualification.
 - `crab-vfs` — FUSE/NFS mounts, overlays, snapshots, hydration, daemon/control IPC, leases, and mount lifecycle.
 
 ### Authentication and Protected Services

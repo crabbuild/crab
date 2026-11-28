@@ -1,5 +1,5 @@
 use super::{Harness, ROOT, StatusCode, Value, input, json, nonce, write};
-use crate::test_support::http::browser::Browser;
+use crate::tests::http::browser::Browser;
 use reqwest::Method;
 
 const REPOSITORY: &str = "/api/repos/team/private";

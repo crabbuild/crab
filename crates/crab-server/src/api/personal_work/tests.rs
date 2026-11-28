@@ -1,5 +1,5 @@
 use super::*;
-use crate::test_support::http::Harness;
+use crate::tests::http::Harness;
 use reqwest::{Method, header};
 use serde_json::{Value, json};
 use std::cmp::Reverse;
@@ -176,7 +176,7 @@ async fn personal_work_pages_across_current_grants_and_uses_typed_links() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn workspace_discussion_search_combines_types_and_rechecks_repository_scope() {
-    use crate::test_support::git;
+    use crate::tests::git;
 
     let h = Harness::new(false).await;
     h.add_repository("library").await;
@@ -429,7 +429,7 @@ async fn workspace_discussion_search_combines_types_and_rechecks_repository_scop
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires agent-browser and the built embedded UI"]
 async fn browser_opens_personal_work_from_multiple_repositories() {
-    use crate::test_support::http::browser::Browser;
+    use crate::tests::http::browser::Browser;
     let h = Harness::new(false).await;
     h.add_repository("library").await;
     let alice = h.login().await;

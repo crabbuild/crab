@@ -5,7 +5,7 @@ use serde_json::{Value, json};
 use super::process::{
     ProcessFixture, get_session, git, git_authenticated, login, provision, run, stop,
 };
-use crate::test_support::http::TEST_SCIM_TOKEN;
+use crate::tests::http::TEST_SCIM_TOKEN;
 
 const REPO: &str = "/api/repos/team/private/refs";
 

@@ -4,7 +4,7 @@ use std::time::Duration;
 use crate::{
     repository::{MaintenanceSchedule, MaintenanceTrigger, Repository},
     server::Server,
-    test_support::server as fixtures,
+    tests::server as fixtures,
 };
 use crab_metadata::capsule_protocol::{
     BrowseIndexes, Capsule, CapsuleRefEdit, CapsuleTransaction, load_root,
@@ -16,11 +16,7 @@ async fn indexed_fixture() -> (Arc<Server>, Arc<Repository>) {
         .repositories
         .get(&("team".into(), "repo".into()))
         .unwrap();
-    crate::test_support::git::publish_blob_at_current(
-        &repository.layout,
-        b"source probe fixture\n",
-    )
-    .await;
+    crate::tests::git::publish_blob_at_current(&repository.layout, b"source probe fixture\n").await;
     crab_remote::browse_indexes::ensure(
         &repository.layout,
         &repository.identity,
@@ -41,8 +37,7 @@ async fn unchanged_projection_reconciliation_does_not_publish_a_mutation() {
         .repositories
         .get(&("team".into(), "repo".into()))
         .unwrap();
-    crate::test_support::git::publish_blob_at_current(&repository.layout, b"Stable projection\n")
-        .await;
+    crate::tests::git::publish_blob_at_current(&repository.layout, b"Stable projection\n").await;
     crab_remote::browse_indexes::ensure(
         &repository.layout,
         &repository.identity,

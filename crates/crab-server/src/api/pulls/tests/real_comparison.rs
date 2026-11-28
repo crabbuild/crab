@@ -6,7 +6,7 @@ use uuid::Uuid;
 
 use crate::{
     api::encode_hex,
-    test_support::{
+    tests::{
         git::{self, success as git_ok, with_http_token},
         http::{Harness, browser::Browser, rustfs_store},
     },

@@ -129,6 +129,7 @@ async fn sync_locked(
         update,
         publish::PackPublication {
             visibility_base: None,
+            content: None,
             kind: publish::Publication::ForkSync {
                 source: Arc::clone(source),
                 plan_id,
@@ -215,6 +216,7 @@ pub(crate) async fn merge_fork_head(
             publish::PackPublication {
                 visibility_base: None,
                 kind: publish::Publication::PullRequest(pull),
+                content: None,
             },
             &cancel,
         )

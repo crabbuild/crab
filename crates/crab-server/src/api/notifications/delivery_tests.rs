@@ -5,7 +5,7 @@ use uuid::Uuid;
 
 use crate::{
     RepositoryAccess, RepositoryMember,
-    test_support::{git, http::Harness},
+    tests::{git, http::Harness},
 };
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

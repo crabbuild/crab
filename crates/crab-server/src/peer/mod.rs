@@ -264,7 +264,7 @@ mod tests {
 
     #[tokio::test]
     async fn refused_tls_peer_remains_a_connect_error_for_native_redispatch() {
-        let files = crate::test_support::tls::IdentityFiles::generate();
+        let files = crate::tests::tls::IdentityFiles::generate();
         let config = files.config(url::Url::parse("https://localhost:8789").unwrap());
         let tls = crate::peer::tls::LoadedPeerTls::load(&config).unwrap();
         let transport = PeerTransport::start(&tls).await.unwrap();

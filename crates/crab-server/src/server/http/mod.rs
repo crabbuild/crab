@@ -64,7 +64,7 @@ mod tests {
 
     #[tokio::test]
     async fn read_timeout_recovery_does_not_claim_an_unconfirmed_write() {
-        let server = crate::test_support::server::fixture_without_cells().await;
+        let server = crate::tests::server::fixture_without_cells().await;
         async fn stalled() -> StatusCode {
             std::future::pending().await
         }
@@ -89,7 +89,7 @@ mod tests {
             serde_json::from_slice(&read.into_body().collect().await.unwrap().to_bytes()).unwrap();
         let write: serde_json::Value =
             serde_json::from_slice(&write.into_body().collect().await.unwrap().to_bytes()).unwrap();
-        crate::test_support::server::close(&server).await;
+        crate::tests::server::close(&server).await;
         assert_eq!(
             (
                 statuses,
@@ -108,7 +108,7 @@ mod tests {
 
     #[tokio::test]
     async fn admitted_browser_write_cannot_follow_a_route_refresh_while_its_body_is_pending() {
-        let server = crate::test_support::server::fixture().await;
+        let server = crate::tests::server::fixture().await;
         let repository = server.repositories.values().pop().unwrap();
         let replacement = Uuid::now_v7();
         let cells = server.cells().unwrap();
@@ -162,7 +162,7 @@ mod tests {
             .await
             .unwrap()
             .output;
-        crate::test_support::server::close(&server).await;
+        crate::tests::server::close(&server).await;
         assert_eq!(
             (response.status(), record.is_none()),
             (StatusCode::NOT_FOUND, true)
@@ -171,7 +171,7 @@ mod tests {
 
     #[tokio::test]
     async fn browser_mutations_bind_repository_identity_before_native_effects() {
-        let server = crate::test_support::server::fixture().await;
+        let server = crate::tests::server::fixture().await;
         server
             .cells()
             .unwrap()
@@ -278,11 +278,11 @@ mod tests {
             serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()["number"],
             1
         );
-        crate::test_support::server::close(&server).await;
+        crate::tests::server::close(&server).await;
     }
     #[tokio::test]
     async fn scoped_catalog_skips_unrelated_cells() {
-        let server = crate::test_support::server::fixture().await;
+        let server = crate::tests::server::fixture().await;
         let existing = server.repositories.values().pop().unwrap();
         let mut config = existing.config.clone();
         config.owner = "other".into();
@@ -313,7 +313,7 @@ mod tests {
         let status = response.status();
         let body = response.into_body().collect().await.unwrap().to_bytes();
         let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
-        crate::test_support::server::close(&server).await;
+        crate::tests::server::close(&server).await;
         assert_eq!(
             (status, value["repositories"].as_array().map(Vec::len)),
             (StatusCode::OK, Some(1))

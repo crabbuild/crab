@@ -2,7 +2,7 @@ use serde_json::json;
 
 use crate::{
     RepositoryAccess, RepositoryMember,
-    test_support::http::{Harness, browser::Browser},
+    tests::http::{Harness, browser::Browser},
 };
 
 #[tokio::test(flavor = "multi_thread")]

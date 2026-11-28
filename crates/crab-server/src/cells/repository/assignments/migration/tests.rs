@@ -3,7 +3,7 @@ use crate::cells::repository::{
     CreateIssue, CreateIssueInput, CreateIssueOutcome, GetIssue, RepositoryAuthor,
 };
 use crate::cells::{RepositoryCell, application::Mutation};
-use crate::test_support::server as fixtures;
+use crate::tests::server as fixtures;
 use uuid::Uuid;
 
 pub(in crate::cells::repository) struct SeedSubjects;

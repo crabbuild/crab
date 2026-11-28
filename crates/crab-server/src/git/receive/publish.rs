@@ -117,6 +117,8 @@ impl Publication {
 pub(super) struct PackPublication {
     pub visibility_base: Option<(String, gix_hash::ObjectId)>,
     pub kind: Publication,
+    /// Native Crab artifacts the pack's new pointers depend on.
+    pub content: Option<crab_remote::prepare::PreparedContent>,
 }
 
 struct ReceiveInput {
@@ -127,6 +129,7 @@ struct ReceiveInput {
     defer_readiness: bool,
     wire: bool,
     native_repeat: Option<Box<NativeRepeat>>,
+    content: Option<crab_remote::prepare::PreparedContent>,
 }
 
 #[derive(Debug, Serialize)]
@@ -218,6 +221,7 @@ pub(super) async fn run(
                 defer_readiness,
                 wire: true,
                 native_repeat: native_repeat.take(),
+                content: None,
             },
             cancel,
         )
@@ -291,6 +295,7 @@ pub(crate) async fn publish_existing_objects(
             defer_readiness: false,
             wire: false,
             native_repeat: None,
+            content: None,
         },
         cancel,
     )
@@ -414,6 +419,7 @@ pub(super) async fn publish_pack(
             defer_readiness: false,
             wire: false,
             native_repeat: None,
+            content: publication.content,
         },
         cancel,
     )
@@ -1224,6 +1230,14 @@ async fn publish_attempt(
             return Ok(bytes);
         }
         Err(error) => return Err(error),
+    };
+    // Prepared Crab content uploads with this capsule, before the pointers
+    // that depend on it become visible.
+    let prepared = match input.content {
+        Some(content) => prepared
+            .attach_content(content)
+            .map_err(validate::map_error)?,
+        None => prepared,
     };
     (mutation.closing_issues, mutation.qualified_closing_issues) =
         std::mem::take(&mut *closing_issues.lock().map_err(|_| ReceiveError::Cancelled)?);

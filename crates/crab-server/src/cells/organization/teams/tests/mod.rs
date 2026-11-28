@@ -5,7 +5,7 @@ use crate::cells::organization::{
     GetOrganization, Invite, InviteInput, MemberChange,
 };
 use crate::cells::{Address, CellClient};
-use crate::test_support::server as fixtures;
+use crate::tests::server as fixtures;
 
 struct Fixture {
     server: std::sync::Arc<crate::server::Server>,

@@ -1,4 +1,4 @@
-use crate::test_support::http::Harness;
+use crate::tests::http::Harness;
 use axum::http::{StatusCode, header};
 use serde_json::{Value, json};
 
@@ -8,7 +8,7 @@ mod team_requests;
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires Chromium and the built embedded UI"]
 async fn browser_filters_pull_requests_by_branch_and_check_status() {
-    use crate::test_support::{git, http::browser::Browser};
+    use crate::tests::{git, http::browser::Browser};
     use reqwest::Method;
 
     let h = Harness::new(false).await;
@@ -197,7 +197,7 @@ async fn issue_workspace_returns_tagged_pull_results_and_paginates_colliding_num
     git_url.set_username("crab").unwrap();
     git_url.set_password(token["token"].as_str()).unwrap();
     let source = tempfile::tempdir().unwrap();
-    crate::test_support::git::push_review_branches(source.path(), git_url.as_str()).await;
+    crate::tests::git::push_review_branches(source.path(), git_url.as_str()).await;
     let issue: Value = h.write(reqwest::Method::POST, &format!("{root}/issues"), &cookie,
         json!({"request_id":uuid::Uuid::now_v7(),"title":"Issue result","body":"Private issue body"})).await.error_for_status().unwrap().json().await.unwrap();
     let pull: Value = h.write(reqwest::Method::POST, &format!("{root}/pulls"), &cookie,

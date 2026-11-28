@@ -13,7 +13,7 @@ use crate::{
         },
         repository::collaboration::{mentions::Pending, watches},
     },
-    test_support::{git, http::Harness},
+    tests::{git, http::Harness},
 };
 
 const ROOT: &str = "/api/repos/team/private";

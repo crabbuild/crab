@@ -1,5 +1,5 @@
 use super::*;
-use crate::test_support::http::{Harness, browser::Browser};
+use crate::tests::http::{Harness, browser::Browser};
 use axum::{Json, Router, extract::State, http::HeaderMap, routing::post};
 use reqwest::Method;
 use serde_json::{Value, json};
@@ -15,7 +15,7 @@ const REPOSITORY: &str = "/api/repos/team/private";
 async fn organization_invitation_mail_requires_a_current_offer_and_opt_in() {
     let (endpoint, messages, receiver) = test_provider().await;
     let h = Harness::with_notification_email(false, endpoint).await;
-    let (organization, _, actor) = crate::test_support::http::organizations::bootstrap(&h).await;
+    let (organization, _, actor) = crate::tests::http::organizations::bootstrap(&h).await;
     let alice = h.login().await;
     let bob = member(&h, "bob@example.test", true).await;
     let settings = h.json(SETTINGS, &bob).await;

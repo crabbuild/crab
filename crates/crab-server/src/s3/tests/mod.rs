@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio_util::sync::CancellationToken;
 
-use crate::test_support::http::Harness;
+use crate::tests::http::Harness;
 
 #[cfg(unix)]
 mod aws;
@@ -613,7 +613,7 @@ async fn organizations_can_turn_s3_access_off() {
     use crate::catalog::{MembershipActor, OrganizationAccess};
 
     let h = Harness::with_ci_key("s3").await;
-    let (organization, _, _) = crate::test_support::http::organizations::bootstrap(&h).await;
+    let (organization, _, _) = crate::tests::http::organizations::bootstrap(&h).await;
     let repository = h.server.repositories.values()[0].clone();
     let catalog = h.server.catalog().unwrap();
     let revision = catalog
@@ -671,5 +671,85 @@ async fn organizations_can_turn_s3_access_off() {
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert!(!body.contains("<Name>team</Name>"), "{body}");
+    h.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn puts_over_crab_files_store_new_crab_content() {
+    use crate::tests::xet::{SOURCE_FILE, publish_history};
+
+    let h = Harness::with_ci_key("s3").await;
+    let repository = h
+        .server
+        .repositories
+        .get(&("team".into(), "private".into()))
+        .unwrap();
+    let mut catalog = crab_metadata::capsule_protocol::PointerCatalog::new();
+    SOURCE_FILE.stage(&repository.layout, &mut catalog).await;
+    let pointer = SOURCE_FILE.pointer(SOURCE_FILE.content.len(), SOURCE_FILE.shard_hash);
+    let history =
+        crate::tests::git::history_with_entries(&[("model.bin", 0o100644, pointer.as_bytes())]);
+    publish_history(&repository.layout, "refs/heads/crab", history, catalog).await;
+    let alice = h.login().await;
+    let key = create_key(&h, &alice, "write").await;
+    let s3 = serve(&h).await;
+    let object = format!("{}/team/private/crab/model.bin", s3.endpoint);
+    let response = signed(&h, Method::GET, &object, b"", &key)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response.bytes().await.unwrap().as_ref(),
+        SOURCE_FILE.content
+    );
+
+    // A spooled body and an in-memory one both stay Crab files.
+    let large: Vec<u8> = (0..3 * 1024 * 1024 + 11)
+        .map(|index| (index % 239) as u8)
+        .collect();
+    for content in [large, b"small replacement".to_vec()] {
+        let response = signed(&h, Method::PUT, &object, &content, &key)
+            .send()
+            .await
+            .unwrap();
+        let etag = response
+            .headers()
+            .get("etag")
+            .map(|value| value.to_str().unwrap().to_owned());
+        let (status, body) = (response.status(), response.text().await.unwrap());
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let response = h
+            .http
+            .get(format!(
+                "{}/api/repos/team/private/file-preview?rev=refs%2Fheads%2Fcrab&path=model.bin",
+                h.origin
+            ))
+            .header(reqwest::header::COOKIE, &alice)
+            .send()
+            .await
+            .unwrap();
+        let (status, preview) = (response.status(), response.text().await.unwrap());
+        assert_eq!(status, StatusCode::OK, "{preview}");
+        let preview: serde_json::Value = serde_json::from_str(&preview).unwrap();
+        assert_eq!(preview["classification"], "CrabPointer", "{preview}");
+        assert_eq!(
+            etag.as_deref(),
+            Some(format!("\"{}\"", preview["oid"].as_str().unwrap()).as_str())
+        );
+        let response = signed(&h, Method::GET, &object, b"", &key)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.bytes().await.unwrap().as_ref(), content.as_slice());
+        let response = signed(&h, Method::GET, &object, b"", &key)
+            .header("range", "bytes=2-6")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(response.bytes().await.unwrap().as_ref(), &content[2..=6]);
+    }
     h.close().await;
 }

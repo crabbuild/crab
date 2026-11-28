@@ -3,7 +3,7 @@ use reqwest::Method;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use crate::test_support::{git, http::Harness};
+use crate::tests::{git, http::Harness};
 
 #[tokio::test(flavor = "multi_thread")]
 async fn candidate_refs_bind_the_comparison_and_recover_without_recreating_removed_refs() {

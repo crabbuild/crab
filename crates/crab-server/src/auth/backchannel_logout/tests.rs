@@ -1,7 +1,7 @@
 use crate::auth::Authentication;
-use crate::test_support::http::Harness;
-use crate::test_support::http::KEY_ONE;
-use crate::test_support::http::KEY_TWO;
+use crate::tests::http::Harness;
+use crate::tests::http::KEY_ONE;
+use crate::tests::http::KEY_TWO;
 use axum::http::StatusCode;
 use axum::http::header;
 use openidconnect::PrivateSigningKey;

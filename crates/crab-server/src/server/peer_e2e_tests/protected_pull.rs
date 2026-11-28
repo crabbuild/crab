@@ -9,7 +9,7 @@ use uuid::Uuid;
 use super::process::{
     ProcessFixture, get_session, git, git_authenticated, login, provision, run, stop,
 };
-use crate::test_support::{git::success as local_git, http::github_workflow_request};
+use crate::tests::{git::success as local_git, http::github_workflow_request};
 
 const ROOT: &str = "/api/repos/team/private";
 const PULL: &str = "/api/repos/team/private/pulls/1";

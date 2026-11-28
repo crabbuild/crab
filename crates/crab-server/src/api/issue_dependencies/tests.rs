@@ -2,7 +2,7 @@ use reqwest::{Method, StatusCode};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use crate::test_support::http::{Harness, browser::Browser};
+use crate::tests::http::{Harness, browser::Browser};
 
 const REPO: &str = "/api/repos/team/private";
 const BLOCKED: &str = "/api/repos/team/private/issues/1/dependencies/blocked_by";

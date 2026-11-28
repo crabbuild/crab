@@ -12,7 +12,7 @@ async fn public_forks_keep_destination_grants_and_survive_upstream_changes() {
         .await
         .unwrap();
     let (source_organization, _, bob_actor) =
-        crate::test_support::http::organizations::bootstrap(&h).await;
+        crate::tests::http::organizations::bootstrap(&h).await;
     let destination = Uuid::now_v7();
     let cells = h.server.cells().unwrap();
     cells

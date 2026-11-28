@@ -1,7 +1,7 @@
 use crate::cells::repository::collaboration::activity::{ListActivity, Query};
 use crate::cells::repository::*;
 use crate::cells::{MutationIdentity, RepositoryCell};
-use crate::test_support::server as fixtures;
+use crate::tests::server as fixtures;
 use serde::Serialize;
 use uuid::Uuid;
 

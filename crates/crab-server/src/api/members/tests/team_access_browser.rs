@@ -4,7 +4,7 @@ use uuid::Uuid;
 use super::*;
 use crate::{
     catalog::{MembershipActor, OrganizationAccess},
-    test_support::http::{browser::Browser, organizations::bootstrap},
+    tests::http::{browser::Browser, organizations::bootstrap},
 };
 
 #[tokio::test(flavor = "multi_thread")]

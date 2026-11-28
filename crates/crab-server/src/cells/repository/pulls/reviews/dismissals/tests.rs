@@ -6,7 +6,7 @@ use crate::cells::{
         activity::{ListActivity, Query},
     },
 };
-use crate::test_support::server as fixtures;
+use crate::tests::server as fixtures;
 use uuid::Uuid;
 fn actor(name: &str) -> RepositoryAuthor {
     RepositoryAuthor {

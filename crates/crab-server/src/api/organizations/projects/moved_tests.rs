@@ -1,5 +1,5 @@
 use super::*;
-use crate::{RepositoryAccess, RepositoryMember, test_support::http::Harness};
+use crate::{RepositoryAccess, RepositoryMember, tests::http::Harness};
 use axum::http::StatusCode;
 use reqwest::Method;
 
@@ -12,7 +12,7 @@ async fn a_home_organization_project_keeps_one_placement_through_transfer_and_re
         .mark_cell_ready(h.server.repositories.values()[0].id)
         .await
         .unwrap();
-    let (organization, _, _) = crate::test_support::http::organizations::bootstrap(&h).await;
+    let (organization, _, _) = crate::tests::http::organizations::bootstrap(&h).await;
     let alice = h.login().await;
     let csrf = h.json("/api/session", &alice).await["csrf"]
         .as_str()
@@ -136,7 +136,7 @@ async fn a_home_organization_project_keeps_one_placement_through_transfer_and_re
 async fn project_keeps_planning_fields_and_edits_after_the_issue_moves() {
     let h = Harness::new(false).await;
     h.add_repository("library").await;
-    let (organization, _, _) = crate::test_support::http::organizations::bootstrap(&h).await;
+    let (organization, _, _) = crate::tests::http::organizations::bootstrap(&h).await;
     let alice = h.login().await;
     let find_repo = |name: &str| {
         h.server

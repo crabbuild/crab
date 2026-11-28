@@ -2,7 +2,7 @@ use std::{path::Path, sync::atomic::Ordering};
 
 use super::{Browser, Harness, Method, StatusCode, Uuid, Value, header, json};
 use crate::api::organizations::tests::repositories::repository_write;
-use crate::test_support::git::success as git;
+use crate::tests::git::success as git;
 
 pub(super) async fn rebase_fork(
     h: &Harness,

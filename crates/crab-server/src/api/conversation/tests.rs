@@ -1,4 +1,4 @@
-use crate::test_support::{git, http::Harness};
+use crate::tests::{git, http::Harness};
 use reqwest::{Method, StatusCode};
 use serde_json::{Value, json};
 const ROOT: &str = "/api/repos/team/private";

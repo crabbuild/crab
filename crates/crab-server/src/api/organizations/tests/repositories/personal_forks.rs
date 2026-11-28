@@ -5,8 +5,7 @@ async fn personal_fork_is_retired_on_removal_and_restored_only_with_previous_acc
     let store = crab_storage::Store::new(Arc::new(object_store::memory::InMemory::new()));
     let h = Harness::new_with_store_and_prefix(false, false, store, "personal-fork").await;
     h.initialize_directory().await;
-    let (organization, _, bob_actor) =
-        crate::test_support::http::organizations::bootstrap(&h).await;
+    let (organization, _, bob_actor) = crate::tests::http::organizations::bootstrap(&h).await;
     let alice = h.login().await;
     *h.provider.mode.lock().await = "member".into();
     let bob = h.login().await;

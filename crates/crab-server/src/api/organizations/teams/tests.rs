@@ -1,5 +1,5 @@
 use super::*;
-use crate::test_support::http::{Harness, organizations::bootstrap};
+use crate::tests::http::{Harness, organizations::bootstrap};
 use reqwest::{Method, Response};
 use serde_json::{Value, json};
 async fn join(h: &Harness, id: Uuid, alice: &str, bob: &str, person: Uuid, version: u64) {

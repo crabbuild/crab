@@ -1,5 +1,5 @@
 use super::*;
-use crate::{cells::RepositoryCell, test_support::server as fixtures};
+use crate::{cells::RepositoryCell, tests::server as fixtures};
 
 fn actor() -> RepositoryAuthor {
     RepositoryAuthor {

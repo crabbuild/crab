@@ -409,7 +409,7 @@ impl Transfer<'_> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires agent-browser and the built embedded UI with native Cells"]
 async fn browser_moves_an_issue_to_a_moderated_repository() {
-    use crate::test_support::http::{Harness, browser::Browser};
+    use crate::tests::http::{Harness, browser::Browser};
     use reqwest::Method;
 
     let h = Harness::new(false).await;

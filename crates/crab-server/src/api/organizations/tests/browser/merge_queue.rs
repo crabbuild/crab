@@ -1,5 +1,5 @@
 use super::{Browser, Harness, Uuid, Value, json};
-use crate::test_support::git::{push_review_branches, success as git};
+use crate::tests::git::{push_review_branches, success as git};
 use reqwest::Method;
 use std::{sync::Arc, time::Duration};
 
@@ -598,7 +598,7 @@ async fn native_browser_requires_the_queue_only_on_the_configured_branch() {
     )
     .await;
     let rejected_push =
-        crate::test_support::git::git(path, &["push", remote.as_str(), "feature:main"]).await;
+        crate::tests::git::git(path, &["push", remote.as_str(), "feature:main"]).await;
     assert!(!rejected_push.status.success());
     assert!(String::from_utf8_lossy(&rejected_push.stderr).contains("requires the merge queue"));
     assert_eq!(

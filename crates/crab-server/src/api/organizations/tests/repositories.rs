@@ -2,7 +2,7 @@ use super::*;
 use crate::{
     catalog::{BrowserNamespace, MembershipActor, RepositoryApplicationState},
     cells::organization::repositories::{AuthorizeCreation, Creation, CreationOutcome},
-    test_support::git,
+    tests::git,
 };
 
 mod external_forks;
@@ -16,8 +16,7 @@ async fn repository_creation_visibility_restricts_members_and_binds_the_reservat
     let store = crab_storage::Store::new(Arc::new(object_store::memory::InMemory::new()));
     let h = Harness::new_with_store_and_prefix(false, false, store, "creation-visibility").await;
     h.initialize_directory().await;
-    let (organization, _, bob_actor) =
-        crate::test_support::http::organizations::bootstrap(&h).await;
+    let (organization, _, bob_actor) = crate::tests::http::organizations::bootstrap(&h).await;
     let alice = h.login().await;
     *h.provider.mode.lock().await = "member".into();
     let bob = h.login().await;
@@ -159,8 +158,7 @@ async fn repository_creation_visibility_restricts_members_and_binds_the_reservat
 #[tokio::test(flavor = "multi_thread")]
 async fn repository_policy_controls_creation_and_current_baseline_access() {
     let h = Harness::new(false).await;
-    let (organization, _, bob_actor) =
-        crate::test_support::http::organizations::bootstrap(&h).await;
+    let (organization, _, bob_actor) = crate::tests::http::organizations::bootstrap(&h).await;
     h.server
         .catalog()
         .unwrap()
@@ -366,7 +364,7 @@ async fn private_fork_recovers_git_publication_and_uses_live_source_permissions(
         .await
         .unwrap();
     let (organization, owner_actor, bob_actor) =
-        crate::test_support::http::organizations::bootstrap(&h).await;
+        crate::tests::http::organizations::bootstrap(&h).await;
     let alice = h.login().await;
     *h.provider.mode.lock().await = "member".into();
     let bob = h.login().await;
@@ -440,8 +438,7 @@ async fn private_fork_recovers_git_publication_and_uses_live_source_permissions(
         .status(),
         StatusCode::FORBIDDEN
     );
-    crate::test_support::http::organizations::set_private_forks(&h, organization, &alice, true)
-        .await;
+    crate::tests::http::organizations::set_private_forks(&h, organization, &alice, true).await;
     assert_eq!(
         h.json(&detail, &alice).await["repositories"][0]["can_fork"],
         true
@@ -537,8 +534,7 @@ async fn private_fork_recovers_git_publication_and_uses_live_source_permissions(
         .await
         .unwrap();
     assert_eq!(replay["state"], "succeeded");
-    crate::test_support::http::organizations::set_private_forks(&h, organization, &alice, false)
-        .await;
+    crate::tests::http::organizations::set_private_forks(&h, organization, &alice, false).await;
     assert_eq!(
         h.json(&detail, &alice).await["repositories"][0]["can_fork"],
         false
@@ -918,7 +914,7 @@ async fn organization_creation_retries_keep_the_branch_authorized_for_that_reque
         .mark_cell_ready(h.server.repositories.values()[0].id)
         .await
         .unwrap();
-    let (organization, actor, _) = crate::test_support::http::organizations::bootstrap(&h).await;
+    let (organization, actor, _) = crate::tests::http::organizations::bootstrap(&h).await;
     let alice = h.login().await;
     let root = format!("/api/organizations/{organization}");
     let policy = format!("{root}/repository-policy");
@@ -1003,7 +999,7 @@ async fn organization_repository_ownership_survives_creator_revocation_without_a
         .mark_cell_ready(h.server.repositories.values()[0].id)
         .await
         .unwrap();
-    let (id, alice_id, bob_id) = crate::test_support::http::organizations::bootstrap(&h).await;
+    let (id, alice_id, bob_id) = crate::tests::http::organizations::bootstrap(&h).await;
     let alice = h.login().await;
     *h.provider.mode.lock().await = "member".into();
     let bob = h.login().await;
@@ -1306,7 +1302,7 @@ async fn repository_team_access_follows_current_membership_and_private_team_visi
         .mark_cell_ready(h.server.repositories.values()[0].id)
         .await
         .unwrap();
-    let (organization, _, bob_id) = crate::test_support::http::organizations::bootstrap(&h).await;
+    let (organization, _, bob_id) = crate::tests::http::organizations::bootstrap(&h).await;
     let alice = h.login().await;
     *h.provider.mode.lock().await = "member".into();
     let bob = h.login().await;

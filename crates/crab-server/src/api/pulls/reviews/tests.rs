@@ -1,4 +1,4 @@
-use crate::test_support::{git, http::Harness};
+use crate::tests::{git, http::Harness};
 use reqwest::{Method, StatusCode};
 use serde_json::{Value, json};
 const ROOT: &str = "/api/repos/team/private/pulls/1";
@@ -28,7 +28,7 @@ async fn create_pull(h: &Harness, alice: &str) -> String {
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires Chromium and the built embedded UI"]
 async fn native_browser_updates_review_eligibility_during_merge_confirmation() {
-    use crate::test_support::http::browser::Browser;
+    use crate::tests::http::browser::Browser;
 
     let h = Harness::new(false).await;
     let alice = h.login().await;
@@ -397,7 +397,7 @@ async fn named_dismissal_grant_requires_current_write_and_every_explicit_rule() 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires agent-browser and the built embedded UI"]
 async fn browser_configures_and_uses_named_review_dismissal() {
-    use crate::test_support::http::browser::Browser;
+    use crate::tests::http::browser::Browser;
     let h = Harness::new(false).await;
     let alice = h.login().await;
     let head = create_pull(&h, &alice).await;

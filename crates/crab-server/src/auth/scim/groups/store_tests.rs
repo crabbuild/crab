@@ -1,6 +1,6 @@
 use super::*;
 
-use crate::test_support::http::{Harness, TEST_SCIM_TOKEN, browser::Browser, organizations};
+use crate::tests::http::{Harness, TEST_SCIM_TOKEN, browser::Browser, organizations};
 use reqwest::Method;
 
 async fn scim(h: &Harness, method: Method, path: &str, value: Value) -> reqwest::Response {

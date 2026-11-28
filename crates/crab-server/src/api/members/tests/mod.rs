@@ -1,5 +1,5 @@
 use crate::repository::catalog::RepositoryIndex;
-use crate::test_support::http::Harness;
+use crate::tests::http::Harness;
 use axum::http::StatusCode;
 use axum::http::header;
 use crab_storage::Store;
@@ -466,7 +466,7 @@ async fn malformed_membership_is_rejected_and_two_writers_cannot_overwrite_each_
 
 #[tokio::test]
 async fn triage_uses_durable_grants_for_issue_and_pull_management_without_git_write() {
-    use crate::test_support::git;
+    use crate::tests::git;
     use reqwest::Method;
     let h = Harness::new(false).await;
     h.initialize_directory().await;

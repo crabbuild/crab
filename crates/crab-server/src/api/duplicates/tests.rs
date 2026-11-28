@@ -5,7 +5,7 @@ use uuid::Uuid;
 use crate::{
     app,
     cells::repository::{CreatePull, CreatePullInput, CreatePullOutcome, RepositoryAuthor},
-    test_support::http::{Harness, browser::Browser},
+    tests::http::{Harness, browser::Browser},
 };
 
 const REPO: &str = "/api/repos/team/private";

@@ -1,5 +1,5 @@
 use super::{repositories::repository_write, repository_access::AccessFixture, *};
-use crate::test_support::{git, http::browser::Browser};
+use crate::tests::{git, http::browser::Browser};
 use sha2::{Digest, Sha256};
 
 async fn repositories(f: &AccessFixture) -> (Value, Value) {
@@ -310,7 +310,7 @@ async fn automation_follows_renames_and_a_returned_repository_requires_a_new_gra
     );
     assert!(git::with_http_token(workspace.path(), secret, &["ls-remote", &updated]).await);
 
-    let (destination, _, _) = crate::test_support::http::organizations::bootstrap(&f.h).await;
+    let (destination, _, _) = crate::tests::http::organizations::bootstrap(&f.h).await;
     let person = crate::catalog::MembershipActor {
         issuer: f.h.provider.issuer.clone(),
         subject: "alice-id".into(),
@@ -393,8 +393,7 @@ async fn automation_follows_renames_and_a_returned_repository_requires_a_new_gra
 #[tokio::test(flavor = "multi_thread")]
 async fn local_operator_lists_organization_automation() {
     let h = Harness::local().await;
-    let (organization, _) =
-        crate::test_support::http::organizations::bootstrap_local(&h, "aaaa").await;
+    let (organization, _) = crate::tests::http::organizations::bootstrap_local(&h, "aaaa").await;
     let by_handle = h.json("/api/organizations/by-handle/aaaa", "").await;
     assert_eq!(by_handle["organization"]["id"], json!(organization));
     let snapshot = h

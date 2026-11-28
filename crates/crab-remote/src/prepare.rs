@@ -33,6 +33,11 @@ use tokio::io::AsyncReadExt;
 use tokio_util::sync::CancellationToken;
 
 mod capsule;
+mod native;
+
+#[cfg(feature = "local")]
+pub use native::StagedSource;
+pub use native::{HydratedSource, NativeSource, prepare_native_content};
 
 /// Failure while validating and preparing incoming Git objects.
 #[derive(Debug, thiserror::Error)]
@@ -45,6 +50,8 @@ pub enum Error {
     Content(String),
     #[error("prepared content is corrupt")]
     ContentFormat(#[source] crab_xet::error::XetError),
+    #[error("content staging failed")]
+    Staging(#[source] crab_staging::StagingError),
     #[error("protected publication plan encoding failed")]
     Serialization(#[source] serde_json::Error),
     #[error("incoming pack rejected")]
@@ -205,6 +212,7 @@ impl ContentFile {
 }
 
 /// Native Crab artifacts that must become durable before their Git pointers.
+#[derive(Clone)]
 pub struct PreparedContent {
     pub(crate) xorbs: Vec<ContentArtifact>,
     pub(crate) shards: Vec<ContentArtifact>,

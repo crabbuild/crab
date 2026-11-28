@@ -9,7 +9,7 @@ use crate::cells::{
         projects::Item as PlanningItem,
     },
 };
-use crate::test_support::server as fixtures;
+use crate::tests::server as fixtures;
 use std::sync::Arc;
 
 async fn write<M: Mutation>(

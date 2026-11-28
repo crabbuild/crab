@@ -3,7 +3,7 @@ use reqwest::{Method, RequestBuilder};
 use serde_json::{Value, json};
 
 use super::{ERROR, ROOT, USER};
-use crate::test_support::http::{Harness, TEST_SCIM_TOKEN, organizations};
+use crate::tests::http::{Harness, TEST_SCIM_TOKEN, organizations};
 
 fn request(h: &Harness, method: Method, path: &str) -> RequestBuilder {
     h.http

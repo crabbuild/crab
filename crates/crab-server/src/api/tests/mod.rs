@@ -320,12 +320,12 @@ async fn history_http_continuations_cross_shared_key_replicas_and_restart_but_no
     }
 
     async fn stop(server: Arc<Server>, task: tokio::task::JoinHandle<()>) {
-        crate::test_support::server::close(&server).await;
+        crate::tests::server::close(&server).await;
         task.await.unwrap();
     }
 
     let store = Store::new(Arc::new(object_store::memory::InMemory::new()));
-    let history = crate::test_support::git::history(3);
+    let history = crate::tests::git::history(3);
     let mut repositories = BTreeMap::new();
     for (index, name) in ["repo", "fork"].into_iter().enumerate() {
         let layout = StoreLayout::new(store.clone(), format!("http-test/{name}"));

@@ -37,7 +37,7 @@ async fn ordinary_http_reads_use_verified_edge_bodies_and_keep_native_controls()
     // Fill the member budget so maintenance must publish a physical layer.
     // One ref-local pack would remain inside its original capsule run.
     for sequence in 0..8 {
-        let history = crate::test_support::git::history_with_blob(&[sequence]);
+        let history = crate::tests::git::history_with_blob(&[sequence]);
         let (next, tip) = publish_next(
             &repo,
             root,
@@ -49,7 +49,7 @@ async fn ordinary_http_reads_use_verified_edge_bodies_and_keep_native_controls()
         root = next;
         previous = Some(tip);
     }
-    let history = crate::test_support::git::history_with_blob(git_body);
+    let history = crate::tests::git::history_with_blob(git_body);
     publish_next(
         &repo,
         root,

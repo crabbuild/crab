@@ -23,7 +23,7 @@ fn reaction_target_addresses_reject_unscoped_and_malformed_paths() {
     );
 }
 
-use crate::test_support::http::Harness;
+use crate::tests::http::Harness;
 use axum::http::{StatusCode, header};
 use reqwest::Method;
 use serde_json::{Value, json};
@@ -203,7 +203,7 @@ async fn pull_discussion_views_preserve_reactions_through_replay_and_edits() {
     remote.set_password(token["token"].as_str()).unwrap();
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path();
-    use crate::test_support::git;
+    use crate::tests::git;
     git::success(
         path,
         &["init", "--initial-branch=main", "--object-format=sha1", "."],

@@ -1,5 +1,5 @@
 use super::{repositories::repository_write, *};
-use crate::test_support::git;
+use crate::tests::git;
 
 mod properties;
 
@@ -58,7 +58,7 @@ async fn protected_repository_names_follow_current_targets_and_requester_bypass(
     let store = crab_storage::Store::new(Arc::new(object_store::memory::InMemory::new()));
     let h = Harness::new_with_store_and_prefix(false, false, store, "org-rename-policy").await;
     h.initialize_directory().await;
-    let (organization, _, _) = crate::test_support::http::organizations::bootstrap(&h).await;
+    let (organization, _, _) = crate::tests::http::organizations::bootstrap(&h).await;
     let alice = h.login().await;
     *h.provider.mode.lock().await = "member".into();
     let bob = h.login().await;
@@ -208,7 +208,7 @@ async fn inherited_rules_follow_repository_targets_and_keep_bypass_sources_disti
         .mark_cell_ready(h.server.repositories.values()[0].id)
         .await
         .unwrap();
-    let (organization, _, bob_id) = crate::test_support::http::organizations::bootstrap(&h).await;
+    let (organization, _, bob_id) = crate::tests::http::organizations::bootstrap(&h).await;
     let alice = h.login().await;
     let org = format!("/api/organizations/{organization}");
     let org_rules = format!("{org}/rulesets");
@@ -519,7 +519,7 @@ async fn required_queues_publish_tested_commits_for_local_and_inherited_rulesets
         .mark_cell_ready(h.server.repositories.values()[0].id)
         .await
         .unwrap();
-    let (organization, _, _) = crate::test_support::http::organizations::bootstrap(&h).await;
+    let (organization, _, _) = crate::tests::http::organizations::bootstrap(&h).await;
     let alice = h.login().await;
     let org = format!("/api/organizations/{organization}");
     let worker = tokio::spawn(crate::api::auto_merge::run(Arc::clone(&h.server)));

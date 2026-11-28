@@ -5,7 +5,7 @@ use crate::{
         directory::{IdentityKey, RegisterAccounts},
     },
     git_import::workflow::reserve_destination,
-    test_support::http::organizations::bootstrap,
+    tests::http::organizations::bootstrap,
 };
 use reqwest::Method;
 

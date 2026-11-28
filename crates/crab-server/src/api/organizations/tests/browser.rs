@@ -1,7 +1,7 @@
 use super::*;
 use crate::cells::organization::{ChangeMember, ChangeOutcome, MemberChange, Role};
 use crate::cells::organization::{ListMembers, Page, PageQuery};
-use crate::test_support::http::browser::Browser;
+use crate::tests::http::browser::Browser;
 
 mod branch_update;
 mod candidate;
@@ -13,7 +13,7 @@ mod suggestions;
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires agent-browser and the built embedded UI; uses isolated real OIDC/native Cells"]
 async fn native_browser_auto_merge_follows_a_writer_and_waits_for_new_checks() {
-    use crate::test_support::git::success as git;
+    use crate::tests::git::success as git;
 
     let h = Harness::new(false).await;
     let writer = h.login().await;
@@ -40,7 +40,7 @@ async fn native_browser_auto_merge_follows_a_writer_and_waits_for_new_checks() {
     remote.set_password(token["token"].as_str()).unwrap();
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path();
-    let inspected = crate::test_support::git::push_review_branches(path, remote.as_str()).await;
+    let inspected = crate::tests::git::push_review_branches(path, remote.as_str()).await;
     let base = git(path, &["rev-parse", "main"]).await;
     h.write(Method::POST, &format!("{root}/pulls"), &writer,
         json!({"request_id":Uuid::now_v7(),"title":"Merge after checks","body":"Fixes: #2. `Closes #3`. Resolves #999.","base_ref":"refs/heads/main","head_ref":"refs/heads/feature"})).await.error_for_status().unwrap();
@@ -195,7 +195,7 @@ async fn native_browser_auto_merge_follows_a_writer_and_waits_for_new_checks() {
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires agent-browser and the built embedded UI; uses isolated real OIDC/native Cells"]
 async fn native_browser_squashes_a_protected_private_fork_pull_request() {
-    use crate::test_support::{git::success as git, http::github_workflow_delivery};
+    use crate::tests::{git::success as git, http::github_workflow_delivery};
     let h = Harness::with_ci_key("browser-fork").await;
     h.server
         .catalog()
@@ -203,10 +203,9 @@ async fn native_browser_squashes_a_protected_private_fork_pull_request() {
         .mark_cell_ready(h.server.repositories.values()[0].id)
         .await
         .unwrap();
-    let (organization, _, _) = crate::test_support::http::organizations::bootstrap(&h).await;
+    let (organization, _, _) = crate::tests::http::organizations::bootstrap(&h).await;
     let alice = h.login().await;
-    crate::test_support::http::organizations::set_private_forks(&h, organization, &alice, true)
-        .await;
+    crate::tests::http::organizations::set_private_forks(&h, organization, &alice, true).await;
     let repo: Value = h
         .write(
             Method::POST,
@@ -238,8 +237,7 @@ async fn native_browser_squashes_a_protected_private_fork_pull_request() {
     remote.set_username("crab").unwrap();
     remote.set_password(token["token"].as_str()).unwrap();
     let local = tempfile::tempdir().unwrap();
-    let feature =
-        crate::test_support::git::push_review_branches(local.path(), remote.as_str()).await;
+    let feature = crate::tests::git::push_review_branches(local.path(), remote.as_str()).await;
     let ancestor = git(local.path(), &["rev-parse", "main"]).await;
     let browser = Browser::new("private-fork");
     browser
@@ -853,7 +851,7 @@ async fn native_browser_saves_repository_team_access_and_review_requests() {
         .mark_cell_ready(h.server.repositories.values()[0].id)
         .await
         .unwrap();
-    let (organization, _, bob_id) = crate::test_support::http::organizations::bootstrap(&h).await;
+    let (organization, _, bob_id) = crate::tests::http::organizations::bootstrap(&h).await;
     let alice = h.login().await;
     *h.provider.mode.lock().await = "member".into();
     let bob = h.login().await;
@@ -1310,7 +1308,7 @@ async fn native_browser_saves_repository_team_access_and_review_requests() {
     remote.set_username("crab").unwrap();
     remote.set_password(token["token"].as_str()).unwrap();
     let source = tempfile::tempdir().unwrap();
-    crate::test_support::git::push_review_branches(source.path(), remote.as_str()).await;
+    crate::tests::git::push_review_branches(source.path(), remote.as_str()).await;
     let pulls = format!("/api/repos/{owner}/library/pulls");
     super::repositories::repository_write(&h, Method::POST, &pulls, &alice, repo_id,
         json!({"request_id":Uuid::now_v7(),"title":"Review this change","body":"","base_ref":"refs/heads/main","head_ref":"refs/heads/feature"}))
@@ -1796,7 +1794,7 @@ async fn native_browser_saves_repository_team_access_and_review_requests() {
         .await;
     let completed = h.json(&format!("{pulls}/1"), &alice).await;
     assert_eq!(completed["merge"]["bypass_rulesets"], json!([rule["id"]]));
-    let advertised = crate::test_support::git::success(
+    let advertised = crate::tests::git::success(
         source.path(),
         &["ls-remote", remote.as_str(), "refs/heads/main"],
     )
@@ -1816,7 +1814,7 @@ async fn native_browser_saves_repository_team_access_and_review_requests() {
 #[ignore = "requires agent-browser and the built embedded UI; uses isolated real OIDC/native Cell fixtures"]
 async fn native_browser_invitation_consent_and_removed_member_privacy() {
     let h = Harness::new(false).await;
-    let (id, alice, bob) = crate::test_support::http::organizations::bootstrap(&h).await;
+    let (id, alice, bob) = crate::tests::http::organizations::bootstrap(&h).await;
     let owner = Browser::new("owner");
     let invitee = Browser::new("invitee");
     let root = format!("{}/-/organizations/{id}", h.origin);

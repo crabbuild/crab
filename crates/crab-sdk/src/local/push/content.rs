@@ -132,17 +132,15 @@ async fn prepare_xet(
                 .iter()
                 .all(|chunk| planned_chunks.contains(chunk.hex().as_str()))
             {
-                sources.push(
-                    crate::client::mutation::native_content::NativeSource::Staged(
-                        crate::client::mutation::native_content::StagedSource {
-                            file_hash,
-                            size: pointer.size,
-                            chunks,
-                            plan,
-                            staging_root: staging.root().to_path_buf(),
-                        },
-                    ),
-                );
+                sources.push(crab_remote::prepare::NativeSource::Staged(
+                    crab_remote::prepare::StagedSource {
+                        file_hash,
+                        size: pointer.size,
+                        chunks,
+                        plan,
+                        staging_root: staging.root().to_path_buf(),
+                    },
+                ));
                 continue;
             }
         }
@@ -233,25 +231,23 @@ async fn prepare_xet(
             .map_err(|source| {
                 Error::with_source(ErrorKind::Io, "cannot flush staged push content", source)
             })?;
-        sources.push(
-            crate::client::mutation::native_content::NativeSource::Hydrated(
-                crate::client::mutation::native_content::HydratedSource {
-                    path,
-                    descriptor: None,
-                    size: pointer.size,
-                    expected_hash: Some(pointer.file_hash),
-                },
-            ),
-        );
+        sources.push(crab_remote::prepare::NativeSource::Hydrated(
+            crab_remote::prepare::HydratedSource {
+                path,
+                descriptor: None,
+                size: pointer.size,
+                expected_hash: Some(pointer.file_hash),
+            },
+        ));
     }
     drop(staging);
     if sources.is_empty() {
         return Ok(None);
     }
-    let (content, _) = crate::client::mutation::native_content::prepare_native_sources(
-        &sources, scratch, max_bytes, cancel,
-    )
-    .await?;
+    let (content, _) =
+        crab_remote::prepare::prepare_native_content(&sources, scratch, max_bytes, cancel)
+            .await
+            .map_err(preparation_error)?;
     Ok(Some(content))
 }
 

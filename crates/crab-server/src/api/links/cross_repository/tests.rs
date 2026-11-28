@@ -2,7 +2,7 @@ use super::*;
 use crate::{
     RepositoryAccess, RepositoryMember,
     cells::repository::{CreatePull, CreatePullInput, RepositoryAuthor},
-    test_support::{
+    tests::{
         git,
         http::{Harness, browser::Browser, organizations},
     },
@@ -98,7 +98,7 @@ async fn setup() -> (Harness, String, Uuid, Repo, Repo) {
 }
 
 async fn setup_on(store: crab_storage::Store) -> (Harness, String, Uuid, Repo, Repo) {
-    crate::test_support::server::init_test_tracing();
+    crate::tests::server::init_test_tracing();
     let h = Harness::new_with_store_and_prefix(false, false, store, "linked-work").await;
     h.initialize_directory().await;
     h.server

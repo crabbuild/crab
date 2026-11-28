@@ -223,8 +223,8 @@ async fn workspace_search_indexes_and_checks_a_real_repository_corpus() {
     let scratch = std::path::PathBuf::from(required("CARGO_TARGET_DIR"));
     let local = tempfile::tempdir_in(scratch).unwrap();
     let reads = Arc::new(StorageReads::default());
-    let store = crate::test_support::http::rustfs_store("search-corpus")
-        .with_storage_observer(reads.clone());
+    let store =
+        crate::tests::http::rustfs_store("search-corpus").with_storage_observer(reads.clone());
     let h = Harness::new_with_store(false, false, store).await;
     // Exercise the search index without starting unrelated browse projection
     // builds, which compete with the measurement and have smaller fixture limits.
@@ -344,7 +344,7 @@ async fn workspace_search_indexes_and_checks_a_real_repository_corpus() {
     assert!(before.verified < 256);
     let cursor = format!("{boolean}&cursor={}", before.first_cursor.unwrap());
 
-    let browser = crate::test_support::http::browser::Browser::new("search-corpus");
+    let browser = crate::tests::http::browser::Browser::new("search-corpus");
     browser
         .run(&["open", &format!("{}/-/code-search", h.origin)])
         .await;

@@ -8,7 +8,7 @@ use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use super::wait_for_state;
-use crate::test_support::{git::success as git, git_host::GitHost, http::Harness};
+use crate::tests::{git::success as git, git_host::GitHost, http::Harness};
 
 pub(super) async fn harness(prefix: &str) -> Harness {
     let h = Harness::new_with_store_and_prefix(
@@ -164,7 +164,7 @@ async fn imports_exactly_the_sources_branches_and_tags_over_smart_http() {
     assert_eq!(branches_and_tags(clone.path()).await, expected);
     git(clone.path(), &["fsck", "--strict", "--no-dangling"]).await;
     assert!(
-        crate::test_support::git::git(clone.path(), &["cat-file", "-e", &hidden])
+        crate::tests::git::git(clone.path(), &["cat-file", "-e", &hidden])
             .await
             .status
             .code()

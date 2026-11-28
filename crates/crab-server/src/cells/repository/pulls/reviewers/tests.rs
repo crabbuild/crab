@@ -1,5 +1,5 @@
 use super::*;
-use crate::{cells::RepositoryCell, test_support::server as fixtures};
+use crate::{cells::RepositoryCell, tests::server as fixtures};
 use uuid::Uuid;
 
 fn actor(issuer: &str, subject: &str) -> RepositoryAuthor {

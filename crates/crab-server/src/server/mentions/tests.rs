@@ -3,7 +3,7 @@ use reqwest::Method;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use crate::test_support::http::{Harness, organizations::bootstrap};
+use crate::tests::http::{Harness, organizations::bootstrap};
 
 const ROOT: &str = "/api/repos/team/private";
 const ISSUES: &str = "/api/repos/team/private/issues";

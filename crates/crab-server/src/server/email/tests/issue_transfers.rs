@@ -172,8 +172,7 @@ async fn issue_move_mail_follows_opt_in_both_grants_and_the_published_issue() {
 async fn organization_baseline_members_receive_issue_move_notifications() {
     let (endpoint, messages, receiver) = test_provider().await;
     let h = Harness::with_notification_email(false, endpoint).await;
-    let (organization, _, bob_actor) =
-        crate::test_support::http::organizations::bootstrap(&h).await;
+    let (organization, _, bob_actor) = crate::tests::http::organizations::bootstrap(&h).await;
     h.server
         .catalog()
         .unwrap()

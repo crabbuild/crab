@@ -654,8 +654,11 @@ policy's reason.
 - **Size:** a PUT carries up to 5 GiB and a multipart upload up to 5 TiB,
   within the storage provider's Git LFS object limit. Larger uploads answer
   `EntityTooLarge`.
-- **Crab files:** a path holding a Crab stored file can be read, copied within
-  its repository, and deleted, but not replaced over S3 yet (`NotImplemented`).
+- **Crab files:** a write to a key that holds a Crab stored file keeps it a
+  Crab file. The server chunks the content into Xet xorbs and shards, which
+  upload with the commit, so Crab clients and the browser read the new
+  content. Preparing it stages up to twice the content on local disk. New keys
+  follow the representation rule above.
 - **Integrity:** SigV4 payload hashes and chunk signatures are verified, and so
   are `Content-MD5` and `x-amz-checksum-*` values (CRC32, CRC32C, CRC64NVME,
   SHA-1, and SHA-256) in headers or aws-chunked trailers. Checksums are not
@@ -6489,7 +6492,7 @@ returns an error; it does not claim durable completion. See [CELLAR.md](CELLAR.m
 | Native restart, duplicate identity, archive/write ordering | `cells::native_tests` |
 | Signed peer routing over mTLS, owner handoff | `server::peer_e2e_tests` |
 | Real RustFS object publication and handoff | Ignored `rustfs_cellar_routes_over_mutual_tls_and_recovers_after_handoff` test with isolated test settings |
-| HTTP collaboration, authorization, CSRF, replay | `api::<feature>::tests` and `auth::<feature>::tests` use shared `test_support/http` fixtures with actual native nodes |
+| HTTP collaboration, authorization, CSRF, replay | `api::<feature>::tests` and `auth::<feature>::tests` use shared `src/tests/http` fixtures with actual native nodes |
 | Missing schema and membership installation | `api::members::tests` |
 | Retained staging capacity and restart | `local_disk::tests` |
 | Creation, Git push, issue replay, process restart | `tests/qualify_cellar_process.py` |

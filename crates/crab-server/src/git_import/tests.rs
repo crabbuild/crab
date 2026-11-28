@@ -3,7 +3,7 @@ use super::{
     git::{default_branch, mirror_refs},
     workflow::{finish_destination, open_destination, publish_snapshot},
 };
-use crate::test_support::{git::git, http::Harness};
+use crate::tests::{git::git, http::Harness};
 use crate::{
     RepositoryAccess, RepositoryMember,
     auth::Identity,
@@ -19,7 +19,7 @@ mod xet;
 
 #[tokio::test(flavor = "multi_thread")]
 async fn resumes_published_git_snapshot_after_worker_loss() {
-    crate::test_support::server::init_test_tracing();
+    crate::tests::server::init_test_tracing();
     let h = Harness::new_with_store_and_prefix(
         false,
         false,
@@ -238,8 +238,7 @@ async fn organization_import_requires_current_ownership_and_resumes_under_anothe
         .mark_cell_ready(h.server.repositories.values()[0].id)
         .await
         .unwrap();
-    let (organization, alice_id, bob_id) =
-        crate::test_support::http::organizations::bootstrap(&h).await;
+    let (organization, alice_id, bob_id) = crate::tests::http::organizations::bootstrap(&h).await;
     let alice = h.login().await;
     *h.provider.mode.lock().await = "member".into();
     let bob = h.login().await;
@@ -586,7 +585,7 @@ async fn organization_import_requires_current_ownership_and_resumes_under_anothe
 
 #[tokio::test(flavor = "multi_thread")]
 async fn private_fork_resumes_after_missing_historical_lfs_payload_is_restored() {
-    use crate::test_support::git::success as run_git;
+    use crate::tests::git::success as run_git;
     use reqwest::Method;
     use sha2::{Digest, Sha256};
 
@@ -598,10 +597,9 @@ async fn private_fork_resumes_after_missing_historical_lfs_payload_is_restored()
         .mark_cell_ready(h.server.repositories.values()[0].id)
         .await
         .unwrap();
-    let (organization, _, _) = crate::test_support::http::organizations::bootstrap(&h).await;
+    let (organization, _, _) = crate::tests::http::organizations::bootstrap(&h).await;
     let alice = h.login().await;
-    crate::test_support::http::organizations::set_private_forks(&h, organization, &alice, true)
-        .await;
+    crate::tests::http::organizations::set_private_forks(&h, organization, &alice, true).await;
     let org = format!("/api/organizations/{organization}");
     let upstream: serde_json::Value = h
         .write(
@@ -753,8 +751,7 @@ async fn private_fork_resumes_after_missing_historical_lfs_payload_is_restored()
     assert_eq!(token("fork", "read").await.status(), StatusCode::FORBIDDEN);
 
     upload().await.unwrap().error_for_status().unwrap();
-    crate::test_support::http::organizations::set_private_forks(&h, organization, &alice, false)
-        .await;
+    crate::tests::http::organizations::set_private_forks(&h, organization, &alice, false).await;
     assert_eq!(
         h.write(Method::POST, &format!("{status}/resume"), &alice, json!({}))
             .await
@@ -762,8 +759,7 @@ async fn private_fork_resumes_after_missing_historical_lfs_payload_is_restored()
         StatusCode::FORBIDDEN
     );
     assert_eq!(token("fork", "read").await.status(), StatusCode::FORBIDDEN);
-    crate::test_support::http::organizations::set_private_forks(&h, organization, &alice, true)
-        .await;
+    crate::tests::http::organizations::set_private_forks(&h, organization, &alice, true).await;
     h.write(Method::POST, &format!("{status}/resume"), &alice, json!({}))
         .await
         .error_for_status()

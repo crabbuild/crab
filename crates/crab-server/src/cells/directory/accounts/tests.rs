@@ -1,5 +1,5 @@
 use super::*;
-use crate::{cells::Address, test_support::server as fixtures};
+use crate::{cells::Address, tests::server as fixtures};
 
 #[tokio::test(flavor = "multi_thread")]
 async fn private_account_registration_is_qualified_idempotent_and_keeps_profile_identity() {

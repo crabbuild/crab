@@ -1,5 +1,5 @@
 use super::branch_restore::{open_pull, remote};
-use crate::test_support::{
+use crate::tests::{
     git,
     http::{Harness, browser::Browser},
 };

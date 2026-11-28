@@ -5,7 +5,7 @@ use uuid::Uuid;
 
 use crate::{
     RepositoryAccess, RepositoryMember,
-    test_support::http::{Harness, browser::Browser},
+    tests::http::{Harness, browser::Browser},
 };
 
 async fn get(h: &Harness, cookie: &str, path: &str) -> reqwest::Response {
@@ -24,7 +24,7 @@ async fn repository_update_order_uses_committed_metadata_and_invalidates_the_cur
     let h =
         Harness::new_with_store_and_prefix(false, false, store, "repository-update-order").await;
     h.initialize_directory().await;
-    let (organization, _, _) = crate::test_support::http::organizations::bootstrap(&h).await;
+    let (organization, _, _) = crate::tests::http::organizations::bootstrap(&h).await;
     let alice = h.login().await;
     let creation = format!("/api/organizations/{organization}/repositories/creation");
     let create = async |name| {
@@ -101,7 +101,7 @@ async fn organization_visibility_and_order_apply_across_repository_pages() {
         crab_storage::Store::new(std::sync::Arc::new(object_store::memory::InMemory::new()));
     let h = Harness::new_with_store_and_prefix(false, false, store, "repository-order").await;
     h.initialize_directory().await;
-    let (organization, _, _) = crate::test_support::http::organizations::bootstrap(&h).await;
+    let (organization, _, _) = crate::tests::http::organizations::bootstrap(&h).await;
     let alice = h.login().await;
     let creation = format!("/api/organizations/{organization}/repositories/creation");
     let create = async |name: &str| {
@@ -205,7 +205,7 @@ async fn personal_repository_browse_uses_stable_ownership_and_current_viewer_acc
         .mark_cell_ready(h.server.repositories.values()[0].id)
         .await
         .unwrap();
-    let (organization, _, _) = crate::test_support::http::organizations::bootstrap(&h).await;
+    let (organization, _, _) = crate::tests::http::organizations::bootstrap(&h).await;
     let alice = h.login().await;
     let profile: Value = h
         .write(
