@@ -17,7 +17,6 @@ use crate::{
 
 mod commit;
 mod failure;
-pub(crate) mod native_content;
 pub(crate) use failure::Failure;
 
 #[cfg(test)]

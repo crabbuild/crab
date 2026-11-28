@@ -356,20 +356,24 @@ async fn prepare_hydrated(
             continue;
         }
         edit_indices.push(index);
-        sources.push(super::native_content::HydratedSource {
-            path: body.path.clone(),
-            descriptor: Some(body.descriptor.try_clone().map_err(|source| {
-                Error::with_source(ErrorKind::Io, "cannot clone edit spool descriptor", source)
-            })?),
-            size: body.size,
-            expected_hash: None,
-        });
+        sources.push(crab_remote::prepare::NativeSource::Hydrated(
+            crab_remote::prepare::HydratedSource {
+                path: body.path.clone(),
+                descriptor: Some(body.descriptor.try_clone().map_err(|source| {
+                    Error::with_source(ErrorKind::Io, "cannot clone edit spool descriptor", source)
+                })?),
+                size: body.size,
+                expected_hash: None,
+            },
+        ));
     }
     if sources.is_empty() {
         return Ok(None);
     }
     let (content, pointers) =
-        super::native_content::prepare_sources(&sources, directory, max_bytes, cancel).await?;
+        crab_remote::prepare::prepare_native_content(&sources, directory, max_bytes, cancel)
+            .await
+            .map_err(|source| Error::from(Failure::from(source)))?;
     for (edit_index, pointer) in edit_indices.into_iter().zip(pointers) {
         let git_oid = crab_remote::objects::object_id(Kind::Blob, &pointer).map_err(|source| {
             Error::with_source(ErrorKind::Io, "cannot hash Crab pointer", source)
