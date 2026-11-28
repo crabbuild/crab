@@ -5691,10 +5691,22 @@ output and exact commit.
 
 ### Send repository webhooks
 
-Add up to 20 distinct approved receivers per repository UUID in the server configuration. Set
-`auth.state_key_file` to the same file on every serving peer. The destination
-must use HTTPS with no URL credentials, query, or fragment. The sender verifies
-TLS and does not follow redirects.
+Repository administrators can create, update, pause/resume, rotate secrets for,
+and delete outbound webhooks directly in **Settings → Webhooks**, and operators
+can also pre-approve up to 20 repository destinations in server configuration.
+Each repository supports up to 20 webhooks total.
+
+- **Repository-managed webhooks**: Created in **Settings → Webhooks** (or via
+  `POST /api/repos/{owner}/{name}/settings/webhooks`) with a payload URL, active
+  toggle, and subscribed events. In authenticated deployments, `auth.state_key_file`
+  is required, URLs must use `https://` without embedded credentials or fragments,
+  and private, loopback, link-local, or local/internal hosts (and DNS resolutions
+  to non-public IPs) are rejected. In local loopback mode (`auth` omitted), `http://`
+  and local/private addresses are permitted for end-to-end testing. Updating the
+  URL, event selection, or active state preserves the existing signing secret
+  unless **Rotate signing secret** (`"rotate_secret": true`) is requested.
+- **Operator-approved receivers**: Add up to 20 distinct receivers per repository
+  UUID in `server.toml` (requires `auth.state_key_file`):
 
 ```toml
 [[outbound_webhooks]]
@@ -5706,18 +5718,20 @@ repository = "01900000-0000-7000-8000-000000000101"
 url = "https://audit.example.test/events"
 ```
 
-A repository administrator opens **Settings → Webhooks**, selects a destination,
-chooses events, and copies the signing secret
-to that receiver. Each endpoint has its own subscriptions, secret, and
-delivery history. Saving creates a new secret for that endpoint and cancels
-its outstanding deliveries. Removing an approved endpoint stops delivery to
-it as peers take up the new configuration. Roll out consistent receiver
-assignments across the fleet before enabling subscriptions.
+The sender verifies TLS and does not follow redirects. Each webhook has its own
+subscriptions, signing secret, and delivery history. Saving an operator
+receiver or rotating a managed webhook's secret replaces the signing secret and
+cancels outstanding deliveries for that subscription. Deleting a managed webhook
+stops new deliveries and removes it from the repository's webhook list. Removing
+an operator endpoint from `server.toml` stops delivery to it as peers take up
+the new configuration.
 
-The settings read lists destinations with opaque IDs and includes the selected
-destination's subscription and recent deliveries. Use `?destination=<id>`
-with reads and mutations. A mutation can omit the selector when the repository
-has exactly one approved receiver.
+The settings read (`GET /api/repos/{owner}/{name}/settings/webhooks`) lists
+configured destinations with opaque IDs (`managed: true` for repository-managed
+webhooks, `managed: false` for operator receivers) and includes the selected
+destination's subscription and recent deliveries. Use `?destination=<id>` with
+reads, updates, deletes, configures, disables, and redeliveries. `POST` accepts
+`kind` of `create`, `update`, `delete`, `configure`, `disable`, or `redeliver`.
 
 Crab POSTs a JSON object with `repository` (the stable UUID), `delivery` (the
 delivery UUID), `occurred_at_ms`, and `data`. `X-Crab-Event` is `push`,

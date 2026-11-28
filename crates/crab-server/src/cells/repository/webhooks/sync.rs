@@ -63,7 +63,11 @@ impl Mutation for Reserve {
     ) -> crate::cells::Result<MutationResult<()>> {
         let mut receivers = subscriptions(context)?
             .into_iter()
-            .filter(|(_, hook)| hook.pull_request && input.destinations.contains(&hook.destination))
+            .filter(|(_, hook)| {
+                hook.active
+                    && hook.pull_request
+                    && (hook.is_managed() || input.destinations.contains(&hook.destination))
+            })
             .peekable();
         if receivers.peek().is_none() {
             return Ok(MutationResult::Rejected(()));
@@ -159,6 +163,8 @@ pub(crate) struct Pending {
     pub source: Option<Uuid>,
     pub plan: String,
     pub destination: String,
+    #[serde(default)]
+    pub managed: bool,
     pub heads: BTreeSet<String>,
 }
 
@@ -181,6 +187,7 @@ impl Read for Next {
         };
         let page = page(context, &job, job.last_pull)?;
         let heads = page.heads.into_iter().map(|(_, head)| head).collect();
+        let managed = job.subscription.is_managed();
         Ok(Some(Pending {
             id: job.id,
             due: job.due,
@@ -189,6 +196,7 @@ impl Read for Next {
             source: job.source,
             plan: job.plan,
             destination: job.subscription.destination,
+            managed,
             heads,
         }))
     }

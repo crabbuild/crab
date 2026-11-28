@@ -172,3 +172,183 @@ test("webhook setup recovers its secret and redelivery keeps the delivery ID", a
   await page.getByRole("button", { name: "Disable webhook" }).click();
   await expect(enable).toBeVisible();
 });
+
+test("repository admin creates, edits, rotates secret, and deletes a managed webhook", async ({
+  page,
+}) => {
+  const { lifecycle } = await mockPullRequest(page);
+  const slot = "a".repeat(64);
+  type ManagedSub = {
+    id: string;
+    active: boolean;
+    push: boolean;
+    pull_request: boolean;
+    issues: boolean;
+    issue_comment: boolean;
+    pull_request_review: boolean;
+  };
+  let stored: {
+    url: string;
+    subscription: ManagedSub;
+  } | null = null;
+  let secretCounter = 0;
+
+  await page.route("**/api/session", (route) =>
+    route.fulfill({
+      json: {
+        authenticated: true,
+        mode: "local",
+        user: null,
+        csrf: "fixture-csrf",
+      },
+    }),
+  );
+  await page.route(
+    (url) => url.pathname === "/api/repos",
+    (route) =>
+      route.fulfill({
+        json: {
+          repositories: [
+            {
+              id: lifecycle.repositoryId,
+              owner: "team",
+              name: "project",
+              description: "",
+              can_admin: true,
+              access: "admin",
+              archived: false,
+              archive_version: 0,
+              protection_version: 0,
+              protected_branches: [],
+            },
+          ],
+        },
+      }),
+  );
+  await page.route(
+    (url) => url.pathname === "/api/repos/team/project/settings/webhooks",
+    async (route) => {
+      const request = route.request();
+      if (request.method() === "GET") {
+        return route.fulfill({
+          json: {
+            can_manage: true,
+            allow_http: true,
+            destinations: stored
+              ? [
+                  {
+                    id: slot,
+                    url: stored.url,
+                    managed: true,
+                    active: stored.subscription.active,
+                    subscription: stored.subscription,
+                  },
+                ]
+              : [],
+            selected: stored ? slot : null,
+            destination: stored ? stored.url : null,
+            subscription: stored ? stored.subscription : null,
+            active: stored ? stored.subscription.active : false,
+            deliveries: [],
+          },
+        });
+      }
+      const change = request.postDataJSON();
+      if (change.kind === "create") {
+        secretCounter += 1;
+        stored = {
+          url: change.url,
+          subscription: {
+            id: change.id,
+            active: change.active,
+            push: change.push,
+            pull_request: change.pull_request,
+            issues: change.issues,
+            issue_comment: change.issue_comment,
+            pull_request_review: change.pull_request_review,
+          },
+        };
+        return route.fulfill({
+          json: {
+            destination: slot,
+            secret: `managed-secret-${secretCounter}`,
+          },
+        });
+      }
+      if (change.kind === "update") {
+        expect(change.expected).toBe(stored?.subscription.id);
+        stored = {
+          url: change.url,
+          subscription: {
+            id: change.id,
+            active: change.active,
+            push: change.push,
+            pull_request: change.pull_request,
+            issues: change.issues,
+            issue_comment: change.issue_comment,
+            pull_request_review: change.pull_request_review,
+          },
+        };
+        if (change.rotate_secret) secretCounter += 1;
+        return route.fulfill({
+          json: {
+            destination: slot,
+            secret: change.rotate_secret
+              ? `managed-secret-${secretCounter}`
+              : null,
+          },
+        });
+      }
+      expect(change).toEqual({
+        kind: "delete",
+        expected: stored?.subscription.id,
+      });
+      stored = null;
+      return route.fulfill({ json: { deleted: true } });
+    },
+  );
+
+  await page.goto("/team/project/settings/webhooks");
+  await expect(
+    page.getByRole("heading", { name: "Add webhook" }),
+  ).toBeVisible();
+  await page.getByLabel("Payload URL").fill("http://127.0.0.1:9090/events");
+  await page.getByRole("checkbox", { name: "Issues", exact: true }).check();
+  await page.getByRole("button", { name: "Create webhook" }).click();
+
+  await expect(
+    page.getByRole("textbox", { name: "Copy this secret to your receiver." }),
+  ).toHaveValue("managed-secret-1");
+  await expect(
+    page.getByRole("region", { name: "Configured webhooks" }),
+  ).toContainText("http://127.0.0.1:9090/events");
+  await expectNoAccessibilityViolations(page);
+
+  await page
+    .getByRole("textbox", { name: "Payload URL" })
+    .fill("http://127.0.0.1:9091/hooks");
+  await page
+    .getByRole("checkbox", { name: "Active (deliver events to this webhook)" })
+    .uncheck();
+  await page.getByRole("button", { name: "Save changes" }).click();
+  await expect(
+    page.getByRole("region", { name: "Configured webhooks" }),
+  ).toContainText("Paused");
+  await expect(
+    page.getByRole("textbox", { name: "Copy this secret to your receiver." }),
+  ).toHaveCount(0);
+
+  await page
+    .getByRole("checkbox", { name: "Active (deliver events to this webhook)" })
+    .check();
+  await page.getByRole("checkbox", { name: "Rotate signing secret" }).check();
+  await page.getByRole("button", { name: "Save with new secret" }).click();
+  await expect(
+    page.getByRole("textbox", { name: "Copy this secret to your receiver." }),
+  ).toHaveValue("managed-secret-2");
+
+  await page.getByRole("button", { name: "Delete webhook" }).click();
+  await expect(
+    page.getByRole("heading", { name: "Add webhook" }),
+  ).toBeVisible();
+});

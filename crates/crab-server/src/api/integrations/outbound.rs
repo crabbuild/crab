@@ -17,7 +17,7 @@ pub(super) fn routes() -> Router<Arc<Server>> {
         "/api/repos/{owner}/{name}/settings/webhooks",
         get(settings)
             .post(change)
-            .layer(DefaultBodyLimit::max(2048)),
+            .layer(DefaultBodyLimit::max(4096)),
     )
 }
 
@@ -26,6 +26,29 @@ fn destinations<'a>(
     repo: &Repository,
 ) -> Option<&'a BTreeMap<String, url::Url>> {
     server.webhook_sender.as_ref()?.destinations(repo.id)
+}
+
+fn default_active() -> bool {
+    true
+}
+
+fn subscription_json(hook: &hooks::Subscription) -> Value {
+    json!({
+        "id": hook.id,
+        "active": hook.active,
+        "push": hook.push,
+        "pull_request": hook.pull_request,
+        "issues": hook.issues,
+        "issue_comment": hook.issue_comment,
+        "pull_request_review": hook.pull_request_review,
+    })
+}
+
+struct ReceiverEntry {
+    id: String,
+    url: Option<String>,
+    managed: bool,
+    subscription: Option<hooks::Subscription>,
 }
 
 #[derive(Deserialize)]
@@ -49,37 +72,68 @@ async fn settings(
     )?;
     require_admin(&server, &principal, &repo).await?;
     let approved = destinations(&server, &repo);
-    let mut receivers: BTreeMap<_, _> = approved
+    let mut operator_entries: BTreeMap<String, ReceiverEntry> = approved
         .into_iter()
         .flat_map(|map| map.iter())
-        .map(|(id, url)| (id.clone(), Some(url)))
+        .map(|(id, url)| {
+            (
+                id.clone(),
+                ReceiverEntry {
+                    id: id.clone(),
+                    url: Some(url.to_string()),
+                    managed: false,
+                    subscription: None,
+                },
+            )
+        })
         .collect();
-    for id in snapshot
-        .subscriptions
-        .iter()
-        .map(|hook| &hook.destination)
-        .chain(
-            snapshot
-                .deliveries
-                .iter()
-                .map(|delivery| &delivery.subscription.destination),
-        )
-    {
-        receivers.entry(id.clone()).or_insert(None);
+    let mut managed_entries = Vec::new();
+    for hook in &snapshot.subscriptions {
+        if hook.is_managed() {
+            managed_entries.push(ReceiverEntry {
+                id: hook.destination.clone(),
+                url: hook.url.clone(),
+                managed: true,
+                subscription: Some(hook.clone()),
+            });
+        } else {
+            operator_entries
+                .entry(hook.destination.clone())
+                .and_modify(|entry| entry.subscription = Some(hook.clone()))
+                .or_insert_with(|| ReceiverEntry {
+                    id: hook.destination.clone(),
+                    url: None,
+                    managed: false,
+                    subscription: Some(hook.clone()),
+                });
+        }
     }
+    for delivery in &snapshot.deliveries {
+        if !delivery.subscription.is_managed() {
+            operator_entries
+                .entry(delivery.subscription.destination.clone())
+                .or_insert_with(|| ReceiverEntry {
+                    id: delivery.subscription.destination.clone(),
+                    url: None,
+                    managed: false,
+                    subscription: None,
+                });
+        }
+    }
+    managed_entries.sort_by_key(|entry| entry.subscription.as_ref().map(|hook| hook.id));
+    let mut receivers: Vec<ReceiverEntry> = operator_entries.into_values().collect();
+    receivers.extend(managed_entries);
+
     let selected = selection
         .destination
-        .filter(|id| receivers.contains_key(id))
-        .or_else(|| approved.and_then(|map| map.keys().next().cloned()))
-        .or_else(|| receivers.keys().next().cloned());
-    let target = selected
-        .as_ref()
-        .and_then(|id| receivers.get(id).copied().flatten());
-    let current = snapshot
-        .subscriptions
-        .iter()
-        .find(|hook| Some(&hook.destination) == selected.as_ref());
-    let active = current.is_some() && target.is_some();
+        .filter(|id| receivers.iter().any(|entry| &entry.id == id))
+        .or_else(|| receivers.first().map(|entry| entry.id.clone()));
+    let selected_entry = selected
+        .as_deref()
+        .and_then(|id| receivers.iter().find(|entry| entry.id == id));
+    let target = selected_entry.and_then(|entry| entry.url.as_deref());
+    let current = selected_entry.and_then(|entry| entry.subscription.as_ref());
+    let active = current.is_some_and(|hook| hook.active) && target.is_some();
     let deliveries = snapshot.deliveries.into_iter()
         .filter(|delivery| Some(&delivery.subscription.destination) == selected.as_ref())
         .map(|delivery| {
@@ -110,25 +164,76 @@ async fn settings(
             "can_redeliver":active && current == Some(&delivery.subscription) && matches!(delivery.status, hooks::Status::Failed | hooks::Status::Delivered),
         })
     }).collect::<Vec<_>>();
-    let subscription = current.map(|hook| {
-        json!({
-            "id":hook.id,"push":hook.push,"pull_request":hook.pull_request,
-            "issues":hook.issues,"issue_comment":hook.issue_comment,
-            "pull_request_review":hook.pull_request_review,
+    let subscription = current.map(subscription_json);
+    let receivers_json: Vec<_> = receivers
+        .iter()
+        .map(|entry| {
+            json!({
+                "id": entry.id,
+                "url": entry.url,
+                "managed": entry.managed,
+                "active": entry.subscription.as_ref().is_some_and(|hook| hook.active) && entry.url.is_some(),
+                "subscription": entry.subscription.as_ref().map(subscription_json),
+            })
         })
-    });
-    let receivers: Vec<_> = receivers
-        .into_iter()
-        .map(|(id, url)| json!({"id":id,"url":url}))
         .collect();
-    Ok(Json(
-        json!({"destinations":receivers,"selected":selected,"destination":target,"subscription":subscription,"active":active,"deliveries":deliveries}),
-    ))
+    let can_manage = server
+        .webhook_sender
+        .as_ref()
+        .is_some_and(webhooks::Sender::can_manage);
+    let allow_http = server
+        .webhook_sender
+        .as_ref()
+        .is_some_and(webhooks::Sender::allow_private_http);
+    Ok(Json(json!({
+        "can_manage": can_manage,
+        "allow_http": allow_http,
+        "destinations": receivers_json,
+        "selected": selected,
+        "destination": target,
+        "subscription": subscription,
+        "active": active,
+        "deliveries": deliveries,
+    })))
 }
 
 #[derive(Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 enum Change {
+    Create {
+        id: Uuid,
+        url: String,
+        #[serde(default = "default_active")]
+        active: bool,
+        push: bool,
+        pull_request: bool,
+        #[serde(default)]
+        issues: bool,
+        #[serde(default)]
+        issue_comment: bool,
+        #[serde(default)]
+        pull_request_review: bool,
+    },
+    Update {
+        expected: Uuid,
+        id: Uuid,
+        url: String,
+        #[serde(default = "default_active")]
+        active: bool,
+        #[serde(default)]
+        rotate_secret: bool,
+        push: bool,
+        pull_request: bool,
+        #[serde(default)]
+        issues: bool,
+        #[serde(default)]
+        issue_comment: bool,
+        #[serde(default)]
+        pull_request_review: bool,
+    },
+    Delete {
+        expected: Uuid,
+    },
     Configure {
         expected: Option<Uuid>,
         id: Uuid,
@@ -161,78 +266,63 @@ async fn require_admin(server: &Server, principal: &Principal, repo: &Repository
     Ok(())
 }
 
-async fn change(
-    State(server): State<Arc<Server>>,
-    Extension(principal): Extension<Principal>,
-    Path(key): Path<(String, String)>,
-    Query(selection): Query<Selection>,
-    Json(input): Json<Change>,
-) -> Result<Json<Value>> {
-    let repo = admin(&server, &principal, &key)?;
-    require_admin(&server, &principal, &repo).await?;
-    let cell = app::repository_cell(&server, &repo)?;
-    let approved = destinations(&server, &repo);
-    let destination = match selection.destination {
-        Some(id) if blake3::Hash::from_hex(&id).is_ok() => id,
-        Some(_) => return Err(Error::Invalid("Invalid webhook destination")),
+fn resolve_operator_destination(
+    selection: Option<String>,
+    approved: Option<&BTreeMap<String, url::Url>>,
+) -> Result<String> {
+    match selection {
+        Some(id) if blake3::Hash::from_hex(&id).is_ok() => Ok(id),
+        Some(_) => Err(Error::Invalid("Invalid webhook destination")),
         None => {
             let destinations = approved.ok_or(Error::NotFound)?;
             if destinations.len() != 1 {
                 return Err(Error::Invalid("Select a webhook destination"));
             }
-            destinations.keys().next().cloned().ok_or(Error::NotFound)?
+            destinations.keys().next().cloned().ok_or(Error::NotFound)
         }
-    };
-    if let Change::Redeliver { id, version } = input {
-        if !approved.is_some_and(|map| map.contains_key(&destination)) {
-            return Err(Error::NotFound);
-        }
-        let saved = app::command_output(
-            cell.client
-                .command::<hooks::Retry>(
-                    cell.target,
-                    app::mutation_identity()?,
-                    (id, version, destination),
-                )
-                .await,
-        )?;
-        return if saved {
-            Ok(Json(json!({"queued":true})))
-        } else {
-            Err(Error::PageChanged)
-        };
     }
-    let (expected, subscription, secret) = match input {
-        Change::Configure {
-            expected,
-            id,
-            push,
-            pull_request,
-            issues,
-            issue_comment,
-            pull_request_review,
-        } => {
-            if !approved.is_some_and(|map| map.contains_key(&destination)) {
-                return Err(Error::NotFound);
+}
+
+fn resolve_managed_destination(
+    selection: Option<String>,
+    snapshot: &hooks::Snapshot,
+) -> Result<String> {
+    match selection {
+        Some(id) if blake3::Hash::from_hex(&id).is_ok() => Ok(id),
+        Some(_) => Err(Error::Invalid("Invalid webhook destination")),
+        None => {
+            let mut managed = snapshot
+                .subscriptions
+                .iter()
+                .filter(|hook| hook.is_managed());
+            let first = managed.next().ok_or(Error::NotFound)?;
+            if managed.next().is_some() {
+                return Err(Error::Invalid("Select a webhook destination"));
             }
-            let subscription = hooks::Subscription {
-                id,
-                destination: destination.clone(),
-                push,
-                pull_request,
-                issues,
-                issue_comment,
-                pull_request_review,
-            };
-            if !subscription.has_events() || id.is_nil() {
-                return Err(Error::Invalid("Choose at least one webhook event"));
-            }
-            let secret = webhooks::secret(&server, repo.id, id).ok_or(Error::NotFound)?;
-            (expected, Some(subscription), Some(secret))
+            Ok(first.destination.clone())
         }
-        Change::Disable { expected } => (Some(expected), None, None),
-        Change::Redeliver { .. } => return Err(Error::PageChanged),
-    };
+    }
+}
+
+fn duplicate_url(
+    url: &str,
+    exclude_destination: Option<&str>,
+    approved: Option<&BTreeMap<String, url::Url>>,
+    snapshot: &hooks::Snapshot,
+) -> bool {
+    approved.is_some_and(|map| map.values().any(|item| item.as_str() == url))
+        || snapshot.subscriptions.iter().any(|hook| {
+            exclude_destination.is_none_or(|excluded| hook.destination != excluded)
+                && hook.url.as_deref() == Some(url)
+        })
+}
+
+async fn commit_configure(
+    cell: &crate::cells::RepositoryCell,
+    destination: String,
+    expected: Option<Uuid>,
+    subscription: Option<hooks::Subscription>,
+) -> Result<()> {
     let saved = app::command_output(
         cell.client
             .command::<hooks::Configure>(
@@ -249,5 +339,385 @@ async fn change(
     if !saved {
         return Err(Error::PageChanged);
     }
-    Ok(Json(json!({"secret":secret})))
+    Ok(())
+}
+
+async fn change(
+    State(server): State<Arc<Server>>,
+    Extension(principal): Extension<Principal>,
+    Path(key): Path<(String, String)>,
+    Query(selection): Query<Selection>,
+    Json(input): Json<Change>,
+) -> Result<Json<Value>> {
+    let repo = admin(&server, &principal, &key)?;
+    require_admin(&server, &principal, &repo).await?;
+    let cell = app::repository_cell(&server, &repo)?;
+    let approved = destinations(&server, &repo);
+    match input {
+        Change::Create { .. } => {
+            Box::pin(create_webhook(&server, &repo, &cell, approved, input)).await
+        }
+        Change::Update { .. } => {
+            Box::pin(update_webhook(
+                &server,
+                &repo,
+                &cell,
+                approved,
+                selection.destination,
+                input,
+            ))
+            .await
+        }
+        Change::Delete { expected } => {
+            Box::pin(delete_webhook(&cell, selection.destination, expected)).await
+        }
+        Change::Redeliver { id, version } => {
+            Box::pin(redeliver_webhook(
+                &server,
+                &cell,
+                approved,
+                selection.destination,
+                id,
+                version,
+            ))
+            .await
+        }
+        Change::Configure { .. } => {
+            Box::pin(configure_webhook(
+                &server,
+                &repo,
+                &cell,
+                approved,
+                selection.destination,
+                input,
+            ))
+            .await
+        }
+        Change::Disable { expected } => {
+            Box::pin(disable_webhook(
+                &cell,
+                approved,
+                selection.destination,
+                expected,
+            ))
+            .await
+        }
+    }
+}
+
+async fn create_webhook(
+    server: &Server,
+    repo: &Repository,
+    cell: &crate::cells::RepositoryCell,
+    approved: Option<&BTreeMap<String, url::Url>>,
+    input: Change,
+) -> Result<Json<Value>> {
+    let Change::Create {
+        id,
+        url,
+        active,
+        push,
+        pull_request,
+        issues,
+        issue_comment,
+        pull_request_review,
+    } = input
+    else {
+        return Err(Error::PageChanged);
+    };
+    let sender = server
+        .webhook_sender
+        .as_ref()
+        .filter(|sender| sender.can_manage())
+        .ok_or(Error::NotFound)?;
+    if id.is_nil() {
+        return Err(Error::Invalid("Webhook request ID is invalid"));
+    }
+    let validated_url = sender.validate_managed_url(&url)?;
+    let destination = webhooks::slot_destination(id);
+    let subscription = hooks::Subscription {
+        id,
+        destination: destination.clone(),
+        url: Some(validated_url.to_string()),
+        active,
+        secret_id: Some(id),
+        push,
+        pull_request,
+        issues,
+        issue_comment,
+        pull_request_review,
+    };
+    if !subscription.has_events() {
+        return Err(Error::Invalid("Choose at least one webhook event"));
+    }
+    let snapshot = app::query_output(
+        cell.client
+            .query::<hooks::View>(cell.target, None, ())
+            .await,
+    )?;
+    let secret = webhooks::secret(server, repo.id, id).ok_or(Error::NotFound)?;
+    if snapshot
+        .subscriptions
+        .iter()
+        .any(|hook| hook == &subscription)
+    {
+        return Ok(Json(json!({"destination": destination, "secret": secret})));
+    }
+    if duplicate_url(validated_url.as_str(), None, approved, &snapshot) {
+        return Err(Error::Invalid("A webhook with this URL already exists"));
+    }
+    if snapshot.subscriptions.len() >= crate::config::MAX_OUTBOUND_WEBHOOKS {
+        return Err(Error::Invalid("A repository can have at most 20 webhooks"));
+    }
+    commit_configure(cell, destination.clone(), None, Some(subscription)).await?;
+    Ok(Json(json!({"destination": destination, "secret": secret})))
+}
+
+async fn update_webhook(
+    server: &Server,
+    repo: &Repository,
+    cell: &crate::cells::RepositoryCell,
+    approved: Option<&BTreeMap<String, url::Url>>,
+    selection: Option<String>,
+    input: Change,
+) -> Result<Json<Value>> {
+    let Change::Update {
+        expected,
+        id,
+        url,
+        active,
+        rotate_secret,
+        push,
+        pull_request,
+        issues,
+        issue_comment,
+        pull_request_review,
+    } = input
+    else {
+        return Err(Error::PageChanged);
+    };
+    let sender = server
+        .webhook_sender
+        .as_ref()
+        .filter(|sender| sender.can_manage())
+        .ok_or(Error::NotFound)?;
+    if id.is_nil() {
+        return Err(Error::Invalid("Webhook request ID is invalid"));
+    }
+    let validated_url = sender.validate_managed_url(&url)?;
+    let snapshot = app::query_output(
+        cell.client
+            .query::<hooks::View>(cell.target, None, ())
+            .await,
+    )?;
+    let destination = resolve_managed_destination(selection, &snapshot)?;
+    let current = snapshot
+        .subscriptions
+        .iter()
+        .find(|hook| hook.destination == destination);
+    if let Some(hook) = current
+        && hook.id == id
+    {
+        let secret_id = if rotate_secret { id } else { hook.signing_id() };
+        let replay = hooks::Subscription {
+            id,
+            destination: destination.clone(),
+            url: Some(validated_url.to_string()),
+            active,
+            secret_id: Some(secret_id),
+            push,
+            pull_request,
+            issues,
+            issue_comment,
+            pull_request_review,
+        };
+        if hook == &replay {
+            let secret = if rotate_secret {
+                Some(webhooks::secret(server, repo.id, secret_id).ok_or(Error::NotFound)?)
+            } else {
+                None
+            };
+            return Ok(Json(json!({"destination": destination, "secret": secret})));
+        }
+    }
+    let current = current.ok_or(Error::NotFound)?;
+    if !current.is_managed() {
+        return Err(Error::NotFound);
+    }
+    if current.id != expected {
+        return Err(Error::PageChanged);
+    }
+    if duplicate_url(
+        validated_url.as_str(),
+        Some(&destination),
+        approved,
+        &snapshot,
+    ) {
+        return Err(Error::Invalid("A webhook with this URL already exists"));
+    }
+    let secret_id = if rotate_secret {
+        id
+    } else {
+        current.signing_id()
+    };
+    let secret = if rotate_secret {
+        Some(webhooks::secret(server, repo.id, secret_id).ok_or(Error::NotFound)?)
+    } else {
+        None
+    };
+    let subscription = hooks::Subscription {
+        id,
+        destination: destination.clone(),
+        url: Some(validated_url.to_string()),
+        active,
+        secret_id: Some(secret_id),
+        push,
+        pull_request,
+        issues,
+        issue_comment,
+        pull_request_review,
+    };
+    if !subscription.has_events() {
+        return Err(Error::Invalid("Choose at least one webhook event"));
+    }
+    commit_configure(
+        cell,
+        destination.clone(),
+        Some(expected),
+        Some(subscription),
+    )
+    .await?;
+    Ok(Json(json!({"destination": destination, "secret": secret})))
+}
+
+async fn delete_webhook(
+    cell: &crate::cells::RepositoryCell,
+    selection: Option<String>,
+    expected: Uuid,
+) -> Result<Json<Value>> {
+    let snapshot = app::query_output(
+        cell.client
+            .query::<hooks::View>(cell.target, None, ())
+            .await,
+    )?;
+    let destination = resolve_managed_destination(selection, &snapshot)?;
+    let current = snapshot
+        .subscriptions
+        .iter()
+        .find(|hook| hook.destination == destination);
+    if let Some(hook) = current
+        && !hook.is_managed()
+    {
+        return Err(Error::NotFound);
+    }
+    commit_configure(cell, destination, Some(expected), None).await?;
+    Ok(Json(json!({"deleted": true})))
+}
+
+async fn redeliver_webhook(
+    server: &Server,
+    cell: &crate::cells::RepositoryCell,
+    approved: Option<&BTreeMap<String, url::Url>>,
+    selection: Option<String>,
+    id: Uuid,
+    version: u64,
+) -> Result<Json<Value>> {
+    let snapshot = app::query_output(
+        cell.client
+            .query::<hooks::View>(cell.target, None, ())
+            .await,
+    )?;
+    let destination = match selection {
+        Some(id) if blake3::Hash::from_hex(&id).is_ok() => id,
+        Some(_) => return Err(Error::Invalid("Invalid webhook destination")),
+        None => {
+            if let Some(destinations) = approved
+                && destinations.len() == 1
+                && let Some(key) = destinations.keys().next()
+            {
+                key.clone()
+            } else {
+                resolve_managed_destination(None, &snapshot)?
+            }
+        }
+    };
+    let operator_approved = approved.is_some_and(|map| map.contains_key(&destination));
+    let managed_active = snapshot
+        .subscriptions
+        .iter()
+        .any(|hook| hook.destination == destination && hook.is_managed() && hook.active);
+    if !operator_approved && !managed_active {
+        return Err(Error::NotFound);
+    }
+    let saved = app::command_output(
+        cell.client
+            .command::<hooks::Retry>(
+                cell.target,
+                app::mutation_identity()?,
+                (id, version, destination),
+            )
+            .await,
+    )?;
+    if !saved {
+        return Err(Error::PageChanged);
+    }
+    if let Some(sender) = &server.webhook_sender {
+        sender.notify();
+    }
+    Ok(Json(json!({"queued": true})))
+}
+
+async fn configure_webhook(
+    server: &Server,
+    repo: &Repository,
+    cell: &crate::cells::RepositoryCell,
+    approved: Option<&BTreeMap<String, url::Url>>,
+    selection: Option<String>,
+    input: Change,
+) -> Result<Json<Value>> {
+    let Change::Configure {
+        expected,
+        id,
+        push,
+        pull_request,
+        issues,
+        issue_comment,
+        pull_request_review,
+    } = input
+    else {
+        return Err(Error::PageChanged);
+    };
+    let destination = resolve_operator_destination(selection, approved)?;
+    if !approved.is_some_and(|map| map.contains_key(&destination)) {
+        return Err(Error::NotFound);
+    }
+    let subscription = hooks::Subscription {
+        id,
+        destination: destination.clone(),
+        url: None,
+        active: true,
+        secret_id: None,
+        push,
+        pull_request,
+        issues,
+        issue_comment,
+        pull_request_review,
+    };
+    if !subscription.has_events() || id.is_nil() {
+        return Err(Error::Invalid("Choose at least one webhook event"));
+    }
+    let secret = webhooks::secret(server, repo.id, id).ok_or(Error::NotFound)?;
+    commit_configure(cell, destination, expected, Some(subscription)).await?;
+    Ok(Json(json!({"secret": secret})))
+}
+
+async fn disable_webhook(
+    cell: &crate::cells::RepositoryCell,
+    approved: Option<&BTreeMap<String, url::Url>>,
+    selection: Option<String>,
+    expected: Uuid,
+) -> Result<Json<Value>> {
+    let destination = resolve_operator_destination(selection, approved)?;
+    commit_configure(cell, destination, Some(expected), None).await?;
+    Ok(Json(json!({"secret": Value::Null})))
 }

@@ -271,9 +271,23 @@ pub async fn serve(config: Config) -> Result<()> {
         .zip(config.auth.as_ref())
         .map(|(settings, auth)| email::Sender::new(settings, &auth.public_url))
         .transpose()?;
-    let webhook_sender = (!config.outbound_webhooks.is_empty())
-        .then(|| webhooks::Sender::new(&config.outbound_webhooks))
-        .transpose()?;
+    let (webhook_signing_key, allow_private_webhook_http) = if let Some(auth) = &auth {
+        (auth.webhook_key().copied(), false)
+    } else {
+        let peer_key = std::fs::read(&config.cells.peer_private_key)?;
+        (
+            Some(blake3::derive_key(
+                "crab/local-outbound-webhook-key/v1",
+                &peer_key,
+            )),
+            true,
+        )
+    };
+    let webhook_sender = Some(webhooks::Sender::new(
+        &config.outbound_webhooks,
+        webhook_signing_key,
+        allow_private_webhook_http,
+    )?);
     let github_actions = config
         .github_actions
         .as_ref()
