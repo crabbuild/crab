@@ -12,7 +12,7 @@ use crate::{Error, Result};
 
 const MIN_CACHE_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_CACHE_BYTES: u64 = 1024 * 1024 * 1024 * 1024 * 1024;
-const DEFAULT_GIT_BLOB_MAX_BYTES: u64 = 1024 * 1024;
+use crate::protocol::DEFAULT_GIT_BLOB_MAX_BYTES;
 const MAX_CONFIGURABLE_GIT_BLOB_BYTES: u64 = 64 * 1024 * 1024;
 
 /// Listener, credentials, and logical repository catalog.

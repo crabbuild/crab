@@ -5,13 +5,16 @@
 
 use std::time::{Duration, UNIX_EPOCH};
 
+use base64::Engine as _;
 use bytes::Bytes;
 use s3s::{
     S3Result,
     dto::{
-        DeleteObjectInput, ETag, ETagCondition, EncodingType, GetObjectInput, HeadObjectInput,
-        ListObjectsV2Input, OptionalObjectAttributes, OptionalObjectAttributesList, PutObjectInput,
-        StorageClass, Timestamp,
+        ChecksumAlgorithm, CompleteMultipartUploadInput, CopyObjectInput,
+        CreateMultipartUploadInput, DeleteObjectInput, ETag, ETagCondition, EncodingType,
+        GetObjectInput, HeadObjectInput, ListObjectsV2Input, MetadataDirective,
+        OptionalObjectAttributes, OptionalObjectAttributesList, PutObjectInput, StorageClass,
+        Timestamp, UploadPartInput,
     },
     s3_error,
 };
@@ -310,6 +313,433 @@ pub fn select_ref_keys(
     let mut keys = selected.into_sorted_vec();
     keys.truncate(limit);
     (keys, truncated)
+}
+
+/// The destination `If-Match` and `If-None-Match` of a CopyObject request.
+pub fn copy_destination_conditions(
+    headers: &http::HeaderMap,
+) -> S3Result<(Option<ETagCondition>, Option<ETagCondition>)> {
+    // The s3s model does not expose destination COPY conditions. Read the
+    // authenticated original headers so this official surface is not ignored.
+    Ok((
+        etag_condition_header(headers, http::header::IF_MATCH)?,
+        etag_condition_header(headers, http::header::IF_NONE_MATCH)?,
+    ))
+}
+
+fn etag_condition_header(
+    headers: &http::HeaderMap,
+    name: http::header::HeaderName,
+) -> S3Result<Option<ETagCondition>> {
+    let mut values = headers.get_all(&name).iter();
+    let Some(value) = values.next() else {
+        return Ok(None);
+    };
+    if values.next().is_some() {
+        return Err(s3_error!(InvalidRequest, "Duplicate write precondition"));
+    }
+    ETagCondition::parse_http_header(value.as_bytes())
+        .map(Some)
+        .map_err(|_| s3_error!(InvalidRequest, "Invalid write precondition"))
+}
+
+/// Rejects copy options Crab cannot honor, such as ACLs, encryption, Object
+/// Lock, and metadata directives other than COPY and REPLACE.
+pub fn reject_copy_extensions(input: &CopyObjectInput) -> S3Result<()> {
+    let directive_supported = input.metadata_directive.as_ref().is_none_or(|value| {
+        matches!(
+            value.as_str(),
+            MetadataDirective::COPY | MetadataDirective::REPLACE
+        )
+    });
+    if !directive_supported
+        || input.acl.is_some()
+        || input.bucket_key_enabled.is_some()
+        || input.copy_source_sse_customer_algorithm.is_some()
+        || input.copy_source_sse_customer_key.is_some()
+        || input.copy_source_sse_customer_key_md5.is_some()
+        || input.expected_bucket_owner.is_some()
+        || input.expected_source_bucket_owner.is_some()
+        || input.grant_full_control.is_some()
+        || input.grant_read.is_some()
+        || input.grant_read_acp.is_some()
+        || input.grant_write_acp.is_some()
+        || input.object_lock_legal_hold_status.is_some()
+        || input.object_lock_mode.is_some()
+        || input.object_lock_retain_until_date.is_some()
+        || input.request_payer.is_some()
+        || input.server_side_encryption.is_some()
+        || input.sse_customer_algorithm.is_some()
+        || input.sse_customer_key.is_some()
+        || input.sse_customer_key_md5.is_some()
+        || input.ssekms_encryption_context.is_some()
+        || input.ssekms_key_id.is_some()
+        || !standard_storage_class(input.storage_class.as_ref())
+        || input.website_redirect_location.is_some()
+    {
+        return Err(s3_error!(NotImplemented));
+    }
+    Ok(())
+}
+
+/// Rejects ACLs, encryption, Object Lock, and other storage options on a
+/// multipart upload.
+pub fn reject_create_multipart_extensions(input: &CreateMultipartUploadInput) -> S3Result<()> {
+    if input.acl.is_some()
+        || input.bucket_key_enabled.is_some()
+        || input.expected_bucket_owner.is_some()
+        || input.grant_full_control.is_some()
+        || input.grant_read.is_some()
+        || input.grant_read_acp.is_some()
+        || input.grant_write_acp.is_some()
+        || input.object_lock_legal_hold_status.is_some()
+        || input.object_lock_mode.is_some()
+        || input.object_lock_retain_until_date.is_some()
+        || input.request_payer.is_some()
+        || input.server_side_encryption.is_some()
+        || input.sse_customer_algorithm.is_some()
+        || input.sse_customer_key.is_some()
+        || input.sse_customer_key_md5.is_some()
+        || input.ssekms_encryption_context.is_some()
+        || input.ssekms_key_id.is_some()
+        || !standard_storage_class(input.storage_class.as_ref())
+        || input.website_redirect_location.is_some()
+    {
+        return Err(s3_error!(NotImplemented));
+    }
+    Ok(())
+}
+
+/// Rejects customer-key encryption and requester-pays options on a part.
+pub fn reject_upload_part_extensions(input: &UploadPartInput) -> S3Result<()> {
+    if input.expected_bucket_owner.is_some()
+        || input.request_payer.is_some()
+        || input.sse_customer_algorithm.is_some()
+        || input.sse_customer_key.is_some()
+        || input.sse_customer_key_md5.is_some()
+    {
+        return Err(s3_error!(NotImplemented));
+    }
+    Ok(())
+}
+
+/// Rejects customer-key encryption and requester-pays options on completion.
+pub fn reject_complete_multipart_extensions(input: &CompleteMultipartUploadInput) -> S3Result<()> {
+    if input.expected_bucket_owner.is_some()
+        || input.request_payer.is_some()
+        || input.sse_customer_algorithm.is_some()
+        || input.sse_customer_key.is_some()
+        || input.sse_customer_key_md5.is_some()
+    {
+        return Err(s3_error!(NotImplemented));
+    }
+    Ok(())
+}
+
+/// Content of at most this many bytes stays a Git blob by default; larger S3
+/// writes become Git LFS objects.
+pub const DEFAULT_GIT_BLOB_MAX_BYTES: u64 = 1024 * 1024;
+
+/// Every digest an S3 request can check, from one pass over its content.
+pub struct Digests {
+    pub md5: [u8; 16],
+    pub sha1: [u8; 20],
+    pub sha256: [u8; 32],
+    pub crc32: u32,
+    pub crc32c: u32,
+    pub crc64nvme: u64,
+    pub blake3: [u8; 32],
+}
+
+/// Computes [`Digests`] incrementally.
+pub struct Digester {
+    size: u64,
+    md5: md5::Md5,
+    sha1: sha1::Sha1,
+    sha256: sha2::Sha256,
+    crc32: crc_fast::Digest,
+    crc32c: crc_fast::Digest,
+    crc64nvme: crc_fast::Digest,
+    blake3: blake3::Hasher,
+}
+
+impl Default for Digester {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Digester {
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            size: 0,
+            md5: md5::Md5::default(),
+            sha1: sha1::Sha1::default(),
+            sha256: sha2::Sha256::default(),
+            crc32: crc_fast::Digest::new(crc_fast::CrcAlgorithm::Crc32IsoHdlc),
+            crc32c: crc_fast::Digest::new(crc_fast::CrcAlgorithm::Crc32Iscsi),
+            crc64nvme: crc_fast::Digest::new(crc_fast::CrcAlgorithm::Crc64Nvme),
+            blake3: blake3::Hasher::new(),
+        }
+    }
+
+    pub fn update(&mut self, bytes: &[u8]) {
+        self.size = self.size.saturating_add(bytes.len() as u64);
+        md5::Digest::update(&mut self.md5, bytes);
+        sha1::Digest::update(&mut self.sha1, bytes);
+        sha2::Digest::update(&mut self.sha256, bytes);
+        self.crc32.update(bytes);
+        self.crc32c.update(bytes);
+        self.crc64nvme.update(bytes);
+        self.blake3.update(bytes);
+    }
+
+    /// Bytes digested so far.
+    #[must_use]
+    pub const fn size(&self) -> u64 {
+        self.size
+    }
+
+    #[must_use]
+    pub fn finish(self) -> (u64, Digests) {
+        // CRC-32 values occupy the low 32 bits of the shared 64-bit result.
+        let low = |value: u64| (value & u64::from(u32::MAX)) as u32;
+        (
+            self.size,
+            Digests {
+                md5: md5::Digest::finalize(self.md5).into(),
+                sha1: sha1::Digest::finalize(self.sha1).into(),
+                sha256: sha2::Digest::finalize(self.sha256).into(),
+                crc32: low(self.crc32.finalize()),
+                crc32c: low(self.crc32c.finalize()),
+                crc64nvme: self.crc64nvme.finalize(),
+                blake3: *self.blake3.finalize().as_bytes(),
+            },
+        )
+    }
+}
+
+/// The checksums an S3 write supplied in its headers, trailers, or body.
+#[derive(Clone, Default)]
+pub struct RequestChecksums {
+    pub(crate) algorithm: Option<ChecksumAlgorithm>,
+    pub(crate) crc32: Option<String>,
+    pub(crate) crc32c: Option<String>,
+    pub(crate) crc64nvme: Option<String>,
+    pub(crate) sha1: Option<String>,
+    pub(crate) sha256: Option<String>,
+}
+
+impl From<&PutObjectInput> for RequestChecksums {
+    fn from(input: &PutObjectInput) -> Self {
+        Self {
+            algorithm: input.checksum_algorithm.clone(),
+            crc32: input.checksum_crc32.clone(),
+            crc32c: input.checksum_crc32c.clone(),
+            crc64nvme: input.checksum_crc64nvme.clone(),
+            sha1: input.checksum_sha1.clone(),
+            sha256: input.checksum_sha256.clone(),
+        }
+    }
+}
+
+impl RequestChecksums {
+    /// The checksums an UploadPart request supplied.
+    pub fn from_upload_part(input: &UploadPartInput) -> Self {
+        Self {
+            algorithm: input.checksum_algorithm.clone(),
+            crc32: input.checksum_crc32.clone(),
+            crc32c: input.checksum_crc32c.clone(),
+            crc64nvme: input.checksum_crc64nvme.clone(),
+            sha1: input.checksum_sha1.clone(),
+            sha256: input.checksum_sha256.clone(),
+        }
+    }
+
+    /// The whole-object checksums a CompleteMultipartUpload request supplied.
+    pub fn from_complete(input: &CompleteMultipartUploadInput) -> Self {
+        Self {
+            algorithm: None,
+            crc32: input.checksum_crc32.clone(),
+            crc32c: input.checksum_crc32c.clone(),
+            crc64nvme: input.checksum_crc64nvme.clone(),
+            sha1: input.checksum_sha1.clone(),
+            sha256: input.checksum_sha256.clone(),
+        }
+    }
+
+    /// Adds checksums sent as aws-chunked trailers; conflicting values fail.
+    pub fn merge_trailers(&mut self, trailers: Option<&s3s::TrailingHeaders>) -> S3Result<()> {
+        let Some(headers) = trailers.and_then(s3s::TrailingHeaders::take) else {
+            return Ok(());
+        };
+        merge_checksum_header(&mut self.crc32, &headers, "x-amz-checksum-crc32")?;
+        merge_checksum_header(&mut self.crc32c, &headers, "x-amz-checksum-crc32c")?;
+        merge_checksum_header(&mut self.crc64nvme, &headers, "x-amz-checksum-crc64nvme")?;
+        merge_checksum_header(&mut self.sha1, &headers, "x-amz-checksum-sha1")?;
+        merge_checksum_header(&mut self.sha256, &headers, "x-amz-checksum-sha256")?;
+        Ok(())
+    }
+
+    /// Adds checksums sent as headers; conflicting values fail.
+    pub fn merge_headers(&mut self, headers: &http::HeaderMap) -> S3Result<()> {
+        merge_checksum_header(&mut self.crc32, headers, "x-amz-checksum-crc32")?;
+        merge_checksum_header(&mut self.crc32c, headers, "x-amz-checksum-crc32c")?;
+        merge_checksum_header(&mut self.crc64nvme, headers, "x-amz-checksum-crc64nvme")?;
+        merge_checksum_header(&mut self.sha1, headers, "x-amz-checksum-sha1")?;
+        merge_checksum_header(&mut self.sha256, headers, "x-amz-checksum-sha256")?;
+        Ok(())
+    }
+
+    /// Verifies the supplied checksum against the content's digests.
+    pub fn verify(&self, digests: &Digests) -> S3Result<()> {
+        self.ensure_single_value()?;
+        self.verify_values(digests)?;
+        if let Some(algorithm) = &self.algorithm {
+            let supplied = match algorithm.as_str() {
+                ChecksumAlgorithm::CRC32 => self.crc32.is_some(),
+                ChecksumAlgorithm::CRC32C => self.crc32c.is_some(),
+                ChecksumAlgorithm::CRC64NVME => self.crc64nvme.is_some(),
+                ChecksumAlgorithm::SHA1 => self.sha1.is_some(),
+                ChecksumAlgorithm::SHA256 => self.sha256.is_some(),
+                _ => return Err(s3_error!(InvalidRequest, "Unsupported checksum algorithm")),
+            };
+            if !supplied {
+                return Err(s3_error!(InvalidRequest, "Checksum value is missing"));
+            }
+        }
+        Ok(())
+    }
+
+    /// Verifies every supplied checksum value, whatever the algorithm header.
+    pub fn verify_values(&self, digests: &Digests) -> S3Result<()> {
+        verify_base64_checksum(self.crc32.as_deref(), &digests.crc32.to_be_bytes())?;
+        verify_base64_checksum(self.crc32c.as_deref(), &digests.crc32c.to_be_bytes())?;
+        verify_base64_checksum(self.crc64nvme.as_deref(), &digests.crc64nvme.to_be_bytes())?;
+        verify_base64_checksum(self.sha1.as_deref(), &digests.sha1)?;
+        verify_base64_checksum(self.sha256.as_deref(), &digests.sha256)?;
+        Ok(())
+    }
+
+    /// Whether no checksum value was supplied.
+    pub fn values_empty(&self) -> bool {
+        self.crc32.is_none()
+            && self.crc32c.is_none()
+            && self.crc64nvme.is_none()
+            && self.sha1.is_none()
+            && self.sha256.is_none()
+    }
+
+    /// Rejects requests that supply more than one checksum algorithm.
+    pub fn ensure_single_value(&self) -> S3Result<()> {
+        let count = [
+            self.crc32.is_some(),
+            self.crc32c.is_some(),
+            self.crc64nvme.is_some(),
+            self.sha1.is_some(),
+            self.sha256.is_some(),
+        ]
+        .into_iter()
+        .filter(|present| *present)
+        .count();
+        if count > 1 {
+            return Err(s3_error!(
+                InvalidRequest,
+                "Only one object checksum algorithm can be supplied"
+            ));
+        }
+        Ok(())
+    }
+
+    /// Whether a value for `algorithm` was supplied.
+    pub fn has_algorithm(&self, algorithm: &str) -> bool {
+        match algorithm {
+            ChecksumAlgorithm::CRC32 => self.crc32.is_some(),
+            ChecksumAlgorithm::CRC32C => self.crc32c.is_some(),
+            ChecksumAlgorithm::CRC64NVME => self.crc64nvme.is_some(),
+            ChecksumAlgorithm::SHA1 => self.sha1.is_some(),
+            ChecksumAlgorithm::SHA256 => self.sha256.is_some(),
+            _ => false,
+        }
+    }
+}
+
+fn merge_checksum_header(
+    current: &mut Option<String>,
+    headers: &http::HeaderMap,
+    name: &'static str,
+) -> S3Result<()> {
+    let Some(value) = headers.get(name) else {
+        return Ok(());
+    };
+    let value = value
+        .to_str()
+        .map_err(|_| s3_error!(InvalidDigest))?
+        .to_owned();
+    if current.as_ref().is_some_and(|current| current != &value) {
+        return Err(s3_error!(BadDigest));
+    }
+    *current = Some(value);
+    Ok(())
+}
+
+fn verify_base64_checksum(expected: Option<&str>, actual: &[u8]) -> S3Result<()> {
+    let Some(expected) = expected else {
+        return Ok(());
+    };
+    let expected = base64::engine::general_purpose::STANDARD
+        .decode(expected)
+        .map_err(|_| s3_error!(InvalidDigest))?;
+    if expected.as_slice() != actual {
+        return Err(s3_error!(BadDigest));
+    }
+    Ok(())
+}
+
+/// The `.gitattributes` line that tracks exactly `filename` with Git LFS.
+pub fn lfs_attributes_line(filename: &[u8]) -> String {
+    format!(
+        "{} filter=lfs diff=lfs merge=lfs -text",
+        quote_literal_attribute_pattern(filename)
+    )
+}
+
+/// The `.gitattributes` line that tracks exactly `filename` with Crab.
+pub fn crab_attributes_line(filename: &[u8]) -> String {
+    format!(
+        "{} filter=crab diff=crab merge=crab -text",
+        quote_literal_attribute_pattern(filename)
+    )
+}
+
+fn quote_literal_attribute_pattern(filename: &[u8]) -> String {
+    let mut pattern = Vec::with_capacity(filename.len() + 1);
+    pattern.push(b'/');
+    for byte in filename {
+        if matches!(byte, b'\\' | b'*' | b'?' | b'[' | b']') {
+            pattern.push(b'\\');
+        }
+        pattern.push(*byte);
+    }
+
+    let mut quoted = String::with_capacity(pattern.len() + 2);
+    quoted.push('"');
+    for byte in pattern {
+        match byte {
+            b'"' => quoted.push_str("\\\""),
+            b'\\' => quoted.push_str("\\\\"),
+            0x20..=0x7e => quoted.push(char::from(byte)),
+            _ => {
+                quoted.push('\\');
+                quoted.push(char::from(b'0' + ((byte >> 6) & 0o7)));
+                quoted.push(char::from(b'0' + ((byte >> 3) & 0o7)));
+                quoted.push(char::from(b'0' + (byte & 0o7)));
+            }
+        }
+    }
+    quoted.push('"');
+    quoted
 }
 
 #[cfg(test)]
