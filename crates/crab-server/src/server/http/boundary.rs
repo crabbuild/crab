@@ -219,6 +219,7 @@ async fn boundary_request(server: Arc<Server>, mut request: Request, next: Next)
         None
     };
     let mut admitted_public_repository = false;
+    let mut resolved_repository_id = None;
     if !denied && !rejected_mutation && (principal.authenticated() || public_read) {
         let address = params.as_ref().and_then(|params| {
             let owner = params.get("owner")?.as_str();
@@ -271,6 +272,7 @@ async fn boundary_request(server: Arc<Server>, mut request: Request, next: Next)
                 };
                 if current {
                     admitted_public_repository = principal.is_public_reader(repository.id);
+                    resolved_repository_id = Some(repository.id);
                     principal = principal.scoped_to_repository(Some(repository.id));
                 } else if !needs_lookup
                     && authorization_error.is_none()
@@ -395,6 +397,13 @@ async fn boundary_request(server: Arc<Server>, mut request: Request, next: Next)
     } else {
         next.run(request).await
     };
+    if unsafe_method
+        && response.status().is_success()
+        && let Some(repo_id) = resolved_repository_id
+        && let Some(sender) = &server.webhook_sender
+    {
+        sender.notify_repo(repo_id);
+    }
     // The shipped archive error takes precedence over invalid mutation input.
     // Guarded commands need the HTTP lookup only on client errors; never replace
     // a server error that may represent an ambiguous committed mutation.

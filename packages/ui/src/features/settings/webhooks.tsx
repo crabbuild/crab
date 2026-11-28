@@ -72,6 +72,8 @@ type Webhooks = {
   destination: string | null;
   subscription: Subscription | null;
   active: boolean;
+  failed_deliveries?: number;
+  circuit_cooldown_seconds?: number | null;
   deliveries: Delivery[];
 };
 
@@ -105,6 +107,8 @@ export function OutboundWebhooks({
   const mutation = useMutation(csrf, repo);
   const [secret, setSecret] = useState<string>();
   const [copied, setCopied] = useState(false);
+  const [failedWindow, setFailedWindow] = useState("24");
+  const [requeuedNotice, setRequeuedNotice] = useState<string | null>(null);
 
   async function change(key: string, body: object) {
     const result = await mutation.run<{
@@ -112,6 +116,7 @@ export function OutboundWebhooks({
       secret?: string | null;
       deleted?: boolean;
       queued?: boolean;
+      requeued?: number;
     }>(selectedPath(key), "POST", body);
     if (result) {
       if ("secret" in result) {
@@ -120,6 +125,15 @@ export function OutboundWebhooks({
       } else if (result.deleted) {
         setSecret(undefined);
         setCopied(false);
+      }
+      if (typeof result.requeued === "number") {
+        setRequeuedNotice(
+          result.requeued === 0
+            ? "No failed deliveries matched that window."
+            : `Queued ${result.requeued} failed ${result.requeued === 1 ? "delivery" : "deliveries"} for redelivery.`,
+        );
+      } else {
+        setRequeuedNotice(null);
       }
       settings.retry();
     }
@@ -214,6 +228,8 @@ export function OutboundWebhooks({
           destination,
           subscription,
           active,
+          failed_deliveries = 0,
+          circuit_cooldown_seconds = null,
           deliveries,
         }) => {
           const selectedItem =
@@ -455,14 +471,70 @@ export function OutboundWebhooks({
                       <h3 id="webhook-deliveries" className="font-semibold">
                         Recent deliveries
                       </h3>
+                      {failed_deliveries > 0 && (
+                        <p className="mt-1 text-xs text-muted-foreground">
+                          {failed_deliveries} failed{" "}
+                          {failed_deliveries === 1 ? "delivery" : "deliveries"}{" "}
+                          retained in dead-letter storage.
+                        </p>
+                      )}
+                      {circuit_cooldown_seconds != null && (
+                        <p className="mt-1 text-xs text-destructive">
+                          Circuit open: automatic retries paused for ~
+                          {circuit_cooldown_seconds}s after consecutive
+                          failures.
+                        </p>
+                      )}
+                      {requeuedNotice && (
+                        <p className="mt-1 text-xs text-muted-foreground">
+                          {requeuedNotice}
+                        </p>
+                      )}
                     </div>
-                    <Button
-                      size="sm"
-                      variant="outline"
-                      onClick={settings.retry}
-                    >
-                      Refresh deliveries
-                    </Button>
+                    <div className="flex flex-wrap items-center gap-2">
+                      {active && !repo.archived && failed_deliveries > 0 && (
+                        <>
+                          <FieldSelect
+                            id="webhook-failed-window"
+                            aria-label="Failed delivery window"
+                            className="h-8 w-auto min-w-[140px]"
+                            value={failedWindow}
+                            disabled={mutation.pending}
+                            onValueChange={setFailedWindow}
+                            options={[
+                              { value: "1", label: "Last 1 hour" },
+                              { value: "6", label: "Last 6 hours" },
+                              { value: "24", label: "Last 24 hours" },
+                              { value: "168", label: "Last 7 days" },
+                              { value: "all", label: "All retained" },
+                            ]}
+                          />
+                          <Button
+                            size="sm"
+                            variant="outline"
+                            disabled={mutation.pending}
+                            onClick={() =>
+                              void change(selected, {
+                                kind: "redeliver_failed",
+                                since_hours:
+                                  failedWindow === "all"
+                                    ? null
+                                    : Number(failedWindow),
+                              })
+                            }
+                          >
+                            Redeliver failed
+                          </Button>
+                        </>
+                      )}
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        onClick={settings.retry}
+                      >
+                        Refresh deliveries
+                      </Button>
+                    </div>
                   </header>
                   {deliveries.length ? (
                     <ul className="divide-y">

@@ -1,3 +1,5 @@
+use std::collections::{BTreeMap, BTreeSet};
+
 use super::{
     collaboration::{Subject, next_version, state::State},
     issues::lifecycle::Reason,
@@ -14,8 +16,19 @@ const ACTIVE: &str = "hooks/v1/active";
 const TASKS: &str = "hooks/v1/deliveries/";
 const DUE: &str = "hooks/v1/due/";
 const COMPLETED: &str = "hooks/v1/completed/";
-const MAX_ATTEMPTS: u32 = 3;
+const FAILED: &str = "hooks/v1/failed/";
+pub(crate) const MAX_ATTEMPTS: u32 = 9;
+const RETRY_DELAYS_MS: [u64; 8] = [
+    10_000, 30_000, 120_000, 300_000, 900_000, 1_800_000, 3_600_000, 7_200_000,
+];
+const MIN_RETRY_AFTER_MS: u64 = 1_000;
+const MAX_RETRY_AFTER_MS: u64 = 7_200_000;
+const PAGE_SIZE: usize = 50;
 const MAX_HISTORY: usize = 50;
+const MAX_DEAD_LETTER_HISTORY: usize = 500;
+const DEAD_LETTER_RETENTION_MS: u64 = 7 * 24 * 3_600_000;
+const MAX_CLAIM_BATCH: usize = 8;
+const CLAIM_SCAN_LIMIT: usize = 50;
 
 fn default_active() -> bool {
     true
@@ -231,6 +244,40 @@ fn due(at: u64, id: Uuid) -> String {
 
 fn revoked(id: Uuid) -> String {
     format!("hooks/v1/revoked/{id}")
+}
+
+fn failed(id: Uuid) -> String {
+    format!("{FAILED}{id}")
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+struct DeadLetter {
+    id: Uuid,
+    destination: String,
+    failed_at: u64,
+}
+
+fn list_all<T: serde::de::DeserializeOwned>(
+    context: &Transaction<'_>,
+    prefix: &str,
+    limit: usize,
+) -> crate::cells::Result<Vec<(String, T)>> {
+    let mut rows = Vec::new();
+    let mut before: Option<String> = None;
+    while rows.len() < limit {
+        let take = (limit - rows.len()).min(PAGE_SIZE);
+        let page = context.documents::<T>(prefix, before.as_deref(), take)?;
+        if page.is_empty() {
+            break;
+        }
+        before = page.last().map(|(key, _)| key.clone());
+        let done = page.len() < take;
+        rows.extend(page);
+        if done || before.is_none() {
+            break;
+        }
+    }
+    Ok(rows)
 }
 
 fn schedule(context: &Transaction<'_>, delivery: &Delivery) -> crate::cells::Result<()> {
@@ -499,6 +546,8 @@ impl Mutation for Configure {
 pub(crate) struct Snapshot {
     pub subscriptions: Vec<Subscription>,
     pub deliveries: Vec<Delivery>,
+    #[serde(default)]
+    pub failed_by_destination: BTreeMap<String, usize>,
 }
 
 pub(crate) struct View;
@@ -508,6 +557,13 @@ impl Read for View {
     type Input = ();
     type Output = Snapshot;
     fn execute(context: &mut Transaction<'_>, _: ()) -> crate::cells::Result<Snapshot> {
+        let now = timestamp(context.now_ms())?;
+        let mut failed_by_destination = BTreeMap::new();
+        for (_, entry) in list_all::<DeadLetter>(context, FAILED, MAX_DEAD_LETTER_HISTORY)? {
+            if now.saturating_sub(entry.failed_at) <= DEAD_LETTER_RETENTION_MS {
+                *failed_by_destination.entry(entry.destination).or_insert(0) += 1;
+            }
+        }
         Ok(Snapshot {
             subscriptions: subscriptions(context)?
                 .into_iter()
@@ -518,6 +574,7 @@ impl Read for View {
                 .into_iter()
                 .map(|(_, row)| row)
                 .collect(),
+            failed_by_destination,
         })
     }
 }
@@ -530,6 +587,49 @@ fn next_due(context: &Transaction<'_>) -> crate::cells::Result<Option<(String, U
         .into_iter()
         .next()
         .filter(|(key, _)| key < &boundary))
+}
+
+#[derive(Default, Deserialize, Serialize)]
+pub(crate) struct QueueStatsOutput {
+    pub depth: usize,
+    pub oldest_due_ms: Option<u64>,
+}
+
+pub(crate) struct QueueStats;
+impl Read for QueueStats {
+    const CLASS: &'static str = CLASS;
+    const ID: u32 = 480;
+    type Input = ();
+    type Output = QueueStatsOutput;
+    fn execute(context: &mut Transaction<'_>, _: ()) -> crate::cells::Result<QueueStatsOutput> {
+        let mut depth = 0usize;
+        let mut oldest_due_ms = None;
+        let mut after: Option<String> = None;
+        while depth < MAX_DEAD_LETTER_HISTORY {
+            let page = context.documents_after::<Uuid>(DUE, after.as_deref(), PAGE_SIZE)?;
+            if page.is_empty() {
+                break;
+            }
+            if oldest_due_ms.is_none()
+                && let Some((first_key, _)) = page.first()
+            {
+                oldest_due_ms = first_key
+                    .strip_prefix(DUE)
+                    .and_then(|rest| rest.split('/').next())
+                    .and_then(|digits| digits.parse::<u64>().ok());
+            }
+            let count = page.len();
+            depth = depth.saturating_add(count);
+            after = page.last().map(|(key, _)| key.clone());
+            if count < PAGE_SIZE || after.is_none() {
+                break;
+            }
+        }
+        Ok(QueueStatsOutput {
+            depth,
+            oldest_due_ms,
+        })
+    }
 }
 
 pub(crate) struct HasWork;
@@ -574,15 +674,78 @@ impl Mutation for Claim {
             .document::<Delivery>(&key(id))?
             .ok_or(crate::cells::Error::Invalid("Missing webhook delivery"))?;
         context.delete_document(&scheduled)?;
+        let now = timestamp(context.now_ms())?;
         if !is_active(context, &delivery.subscription)? {
-            complete(context, &mut delivery, Status::Cancelled)?;
+            complete(context, &mut delivery, Status::Cancelled, now)?;
             return Ok(MutationResult::Success(None));
         }
         delivery.status = Status::Sending;
         delivery.version = next_version(delivery.version)?;
-        delivery.due = timestamp(context.now_ms())?.saturating_add(60_000);
+        delivery.due = now.saturating_add(60_000);
         schedule(context, &delivery)?;
         Ok(MutationResult::Success(Some(delivery)))
+    }
+}
+
+#[derive(Deserialize, Serialize)]
+pub(crate) struct ClaimBatchInput {
+    #[serde(default)]
+    pub cooled_down: Vec<String>,
+    pub limit: usize,
+}
+
+pub(crate) struct ClaimBatch;
+impl Mutation for ClaimBatch {
+    const CLASS: &'static str = CLASS;
+    const ID: u32 = 480;
+    type Input = ClaimBatchInput;
+    type Output = Vec<Delivery>;
+    fn execute(
+        context: &mut Transaction<'_>,
+        input: ClaimBatchInput,
+    ) -> crate::cells::Result<MutationResult<Self::Output>> {
+        let limit = input.limit.clamp(1, MAX_CLAIM_BATCH);
+        let cooled_down: BTreeSet<&str> = input.cooled_down.iter().map(String::as_str).collect();
+        let now = timestamp(context.now_ms())?;
+        let boundary = format!("{DUE}{now:020}/~");
+        let candidates = context.documents_after::<Uuid>(DUE, None, CLAIM_SCAN_LIMIT)?;
+        let mut claimed = Vec::new();
+        let mut claimed_destinations = BTreeSet::new();
+        let mut cancelled_any = false;
+        for (scheduled, id) in candidates {
+            if scheduled >= boundary {
+                break;
+            }
+            let mut delivery = context
+                .document::<Delivery>(&key(id))?
+                .ok_or(crate::cells::Error::Invalid("Missing webhook delivery"))?;
+            if !is_active(context, &delivery.subscription)? {
+                context.delete_document(&scheduled)?;
+                complete(context, &mut delivery, Status::Cancelled, now)?;
+                cancelled_any = true;
+                continue;
+            }
+            let destination = &delivery.subscription.destination;
+            if cooled_down.contains(destination.as_str())
+                || claimed_destinations.contains(destination)
+            {
+                continue;
+            }
+            context.delete_document(&scheduled)?;
+            delivery.status = Status::Sending;
+            delivery.version = next_version(delivery.version)?;
+            delivery.due = now.saturating_add(60_000);
+            schedule(context, &delivery)?;
+            claimed_destinations.insert(destination.clone());
+            claimed.push(delivery);
+            if claimed.len() >= limit {
+                break;
+            }
+        }
+        if claimed.is_empty() && !cancelled_any {
+            return Ok(MutationResult::Rejected(Vec::new()));
+        }
+        Ok(MutationResult::Success(claimed))
     }
 }
 
@@ -590,8 +753,38 @@ impl Mutation for Claim {
 pub(crate) enum Outcome {
     WaitingForPublication,
     Delivered(u16),
-    Failed(Option<u16>),
+    Failed {
+        http_status: Option<u16>,
+        #[serde(default)]
+        permanent: bool,
+        #[serde(default)]
+        retry_after_ms: Option<u64>,
+    },
     Cancelled,
+}
+
+pub(crate) fn retry_delay_ms(id: Uuid, failures: u32, retry_after_ms: Option<u64>) -> u64 {
+    if let Some(delay_ms) = retry_after_ms {
+        return delay_ms.clamp(MIN_RETRY_AFTER_MS, MAX_RETRY_AFTER_MS);
+    }
+    let index = usize::try_from(failures.saturating_sub(1))
+        .unwrap_or(RETRY_DELAYS_MS.len() - 1)
+        .min(RETRY_DELAYS_MS.len() - 1);
+    let base = RETRY_DELAYS_MS[index];
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(id.as_bytes());
+    hasher.update(&failures.to_le_bytes());
+    let hash = hasher.finalize();
+    let sample = u64::from(u16::from_le_bytes([hash.as_bytes()[0], hash.as_bytes()[1]]));
+    if failures <= 1 {
+        // Keep the initial retry bounded to 10s..11s so fast transient recovery stays timely.
+        let jitter = (sample % 1_001) * base / 10_000;
+        base.saturating_add(jitter)
+    } else {
+        // Deterministic +-15% jitter for Cellar log replay consistency.
+        let permille = 850 + (sample % 301);
+        base.saturating_mul(permille) / 1_000
+    }
 }
 
 #[derive(Deserialize, Serialize)]
@@ -621,11 +814,11 @@ impl Mutation for Finish {
         let now = timestamp(context.now_ms())?;
         delivery.version = next_version(delivery.version)?;
         match input.outcome {
-            Outcome::Cancelled => complete(context, &mut delivery, Status::Cancelled)?,
+            Outcome::Cancelled => complete(context, &mut delivery, Status::Cancelled, now)?,
             Outcome::WaitingForPublication
                 if now.saturating_sub(delivery.queued_at) > 3_600_000 =>
             {
-                complete(context, &mut delivery, Status::Cancelled)?;
+                complete(context, &mut delivery, Status::Cancelled, now)?;
             }
             Outcome::WaitingForPublication => {
                 delivery.status = Status::Queued;
@@ -643,25 +836,30 @@ impl Mutation for Finish {
                 );
                 delivery.attempts = delivery.attempts.saturating_add(1);
                 delivery.http_status = Some(code);
-                complete(context, &mut delivery, Status::Delivered)?;
+                complete(context, &mut delivery, Status::Delivered, now)?;
             }
-            Outcome::Failed(code) => {
+            Outcome::Failed {
+                http_status,
+                permanent,
+                retry_after_ms,
+            } => {
                 delivery.recent_attempts.truncate(9);
                 delivery.recent_attempts.insert(
                     0,
                     Attempt {
                         at: now,
-                        http_status: code,
+                        http_status,
                     },
                 );
                 delivery.attempts = delivery.attempts.saturating_add(1);
-                delivery.failures += 1;
-                delivery.http_status = code;
-                if delivery.failures >= MAX_ATTEMPTS {
-                    complete(context, &mut delivery, Status::Failed)?;
+                delivery.failures = delivery.failures.saturating_add(1);
+                delivery.http_status = http_status;
+                if permanent || delivery.failures >= MAX_ATTEMPTS {
+                    complete(context, &mut delivery, Status::Failed, now)?;
                 } else {
                     delivery.status = Status::Queued;
-                    delivery.due = now.saturating_add(10_000 * u64::from(delivery.failures));
+                    let delay = retry_delay_ms(delivery.id, delivery.failures, retry_after_ms);
+                    delivery.due = now.saturating_add(delay);
                     schedule(context, &delivery)?;
                 }
             }
@@ -674,18 +872,50 @@ fn complete(
     context: &Transaction<'_>,
     delivery: &mut Delivery,
     status: Status,
+    now: u64,
 ) -> crate::cells::Result<()> {
     delivery.status = status;
     context.put_document(&key(delivery.id), delivery)?;
-    context.put_document(&format!("{COMPLETED}{}", delivery.id), &delivery.id)?;
-    // Retain the latest terminal deliveries and leave pending operations alone.
-    // Push plan reservations survive history eviction to prevent duplicate events.
-    if let Some((old, id)) = context
-        .documents::<Uuid>(COMPLETED, None, MAX_HISTORY + 1)?
-        .get(MAX_HISTORY)
-    {
-        context.delete_document(old)?;
-        context.delete_document(&key(*id))?;
+    if matches!(status, Status::Failed) {
+        let entry = DeadLetter {
+            id: delivery.id,
+            destination: delivery.subscription.destination.clone(),
+            failed_at: now,
+        };
+        context.put_document(&failed(delivery.id), &entry)?;
+        prune_dead_letters(context, now)?;
+    } else {
+        context.put_document(&format!("{COMPLETED}{}", delivery.id), &delivery.id)?;
+        // Retain the latest terminal deliveries and leave pending operations alone.
+        // Push plan reservations survive history eviction to prevent duplicate events.
+        if let Some((old, id)) = context
+            .documents::<Uuid>(COMPLETED, None, MAX_HISTORY + 1)?
+            .get(MAX_HISTORY)
+        {
+            context.delete_document(old)?;
+            context.delete_document(&key(*id))?;
+        }
+    }
+    Ok(())
+}
+
+fn prune_dead_letters(context: &Transaction<'_>, now: u64) -> crate::cells::Result<()> {
+    let entries = list_all::<DeadLetter>(context, FAILED, MAX_DEAD_LETTER_HISTORY + PAGE_SIZE)?;
+    let mut active = Vec::with_capacity(entries.len());
+    for (dead_key, entry) in entries {
+        if now.saturating_sub(entry.failed_at) > DEAD_LETTER_RETENTION_MS {
+            context.delete_document(&dead_key)?;
+            context.delete_document(&key(entry.id))?;
+        } else {
+            active.push((dead_key, entry));
+        }
+    }
+    if active.len() > MAX_DEAD_LETTER_HISTORY {
+        active.sort_by_key(|(_, a)| std::cmp::Reverse((a.failed_at, a.id)));
+        for (dead_key, entry) in active.into_iter().skip(MAX_DEAD_LETTER_HISTORY) {
+            context.delete_document(&dead_key)?;
+            context.delete_document(&key(entry.id))?;
+        }
     }
     Ok(())
 }
@@ -718,6 +948,7 @@ impl Mutation for Retry {
             return Ok(MutationResult::Rejected(false));
         }
         context.delete_document(&format!("{COMPLETED}{id}"))?;
+        context.delete_document(&failed(id))?;
         delivery.version = next_version(delivery.version)?;
         delivery.status = Status::Queued;
         delivery.failures = 0;
@@ -725,5 +956,97 @@ impl Mutation for Retry {
         schedule(context, &delivery)?;
         context.put_document(&receipt, &true)?;
         Ok(MutationResult::Success(true))
+    }
+}
+
+#[derive(Deserialize, Serialize)]
+pub(crate) struct BulkRetryInput {
+    pub destination: String,
+    #[serde(default)]
+    pub since_hours: Option<u32>,
+}
+
+pub(crate) struct BulkRetry;
+impl Mutation for BulkRetry {
+    const CLASS: &'static str = CLASS;
+    const ID: u32 = 481;
+    type Input = BulkRetryInput;
+    type Output = usize;
+    fn execute(
+        context: &mut Transaction<'_>,
+        input: BulkRetryInput,
+    ) -> crate::cells::Result<MutationResult<usize>> {
+        let active = subscriptions(context)?
+            .into_iter()
+            .any(|(_, hook)| hook.destination == input.destination && hook.active);
+        if !active {
+            return Ok(MutationResult::Rejected(0));
+        }
+        let now = timestamp(context.now_ms())?;
+        let cutoff = input
+            .since_hours
+            .map(|hours| now.saturating_sub(u64::from(hours).saturating_mul(3_600_000)));
+        let entries = list_all::<DeadLetter>(context, FAILED, MAX_DEAD_LETTER_HISTORY)?;
+        let mut requeued = 0usize;
+        for (dead_key, entry) in entries {
+            if entry.destination != input.destination {
+                continue;
+            }
+            if now.saturating_sub(entry.failed_at) > DEAD_LETTER_RETENTION_MS {
+                context.delete_document(&dead_key)?;
+                context.delete_document(&key(entry.id))?;
+                continue;
+            }
+            if cutoff.is_some_and(|min_at| entry.failed_at < min_at) {
+                continue;
+            }
+            let Some(mut delivery) = context.document::<Delivery>(&key(entry.id))? else {
+                context.delete_document(&dead_key)?;
+                continue;
+            };
+            context.delete_document(&dead_key)?;
+            if !matches!(delivery.status, Status::Failed) {
+                continue;
+            }
+            if !is_active(context, &delivery.subscription)? {
+                complete(context, &mut delivery, Status::Cancelled, now)?;
+                continue;
+            }
+            delivery.version = next_version(delivery.version)?;
+            delivery.status = Status::Queued;
+            delivery.failures = 0;
+            delivery.due = now;
+            schedule(context, &delivery)?;
+            requeued = requeued.saturating_add(1);
+        }
+        Ok(MutationResult::Success(requeued))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn retry_delay_schedule_grows_exponentially_with_deterministic_jitter() {
+        let id = Uuid::now_v7();
+        let first = retry_delay_ms(id, 1, None);
+        assert!((10_000..=11_000).contains(&first));
+        assert_eq!(retry_delay_ms(id, 1, None), first);
+
+        let expected_bases = [
+            30_000_u64, 120_000, 300_000, 900_000, 1_800_000, 3_600_000, 7_200_000,
+        ];
+        for (offset, base) in expected_bases.iter().enumerate() {
+            let attempt = u32::try_from(offset + 2).unwrap();
+            let delay = retry_delay_ms(id, attempt, None);
+            let min = base.saturating_mul(850) / 1_000;
+            let max = base.saturating_mul(1_150) / 1_000;
+            assert!((min..=max).contains(&delay));
+        }
+
+        assert_eq!(retry_delay_ms(id, 2, Some(200)), MIN_RETRY_AFTER_MS);
+        assert_eq!(retry_delay_ms(id, 2, Some(90_000)), 90_000);
+        assert_eq!(retry_delay_ms(id, 2, Some(99_000_000)), MAX_RETRY_AFTER_MS);
     }
 }

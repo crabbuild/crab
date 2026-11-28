@@ -1,8 +1,8 @@
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap, HashSet},
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
-    sync::Arc,
-    time::Duration,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use crab_git::receive_plan::RefUpdate;
@@ -11,7 +11,7 @@ use futures_util::{StreamExt, stream};
 use hmac::{Hmac, Mac};
 use serde_json::{Value, json};
 use sha2::Sha256;
-use tokio::sync::Notify;
+use tokio::sync::{Notify, Semaphore};
 use url::{Host, Url};
 use uuid::Uuid;
 
@@ -19,11 +19,20 @@ use crate::{
     WebhookDestination,
     app::{self, Error, Result},
     cells::repository::webhooks::{
-        self as stored, Delivery, Event, FinishInput, HeadChange, Outcome, sync,
+        self as stored, ClaimBatchInput, Delivery, Event, FinishInput, HeadChange, Outcome,
+        QueueStatsOutput, sync,
     },
+    metrics::{WebhookAttemptStatus, WebhookHttpClass},
     repository::Repository,
     server::Server,
 };
+
+const MAX_CONCURRENT_DELIVERIES: usize = 32;
+const CIRCUIT_FAILURE_THRESHOLD: u32 = 5;
+const CIRCUIT_BASE_COOLDOWN_MS: u64 = 30_000;
+const CIRCUIT_MAX_COOLDOWN_MS: u64 = 600_000;
+const DISCOVERY_SWEEP_BATCH: usize = 16;
+const DISCOVERY_SWEEP_INTERVAL: Duration = Duration::from_secs(10);
 
 struct PublicDnsResolver;
 
@@ -46,6 +55,11 @@ impl reqwest::dns::Resolve for PublicDnsResolver {
     }
 }
 
+struct CircuitState {
+    consecutive_failures: u32,
+    cooldown_until: Option<Instant>,
+}
+
 pub(crate) struct Sender {
     client: reqwest::Client,
     public_client: reqwest::Client,
@@ -53,6 +67,9 @@ pub(crate) struct Sender {
     signing_key: Option<[u8; 32]>,
     allow_private_http: bool,
     wake: Notify,
+    dirty: Mutex<HashSet<Uuid>>,
+    circuits: Mutex<HashMap<(Uuid, String), CircuitState>>,
+    permits: Arc<Semaphore>,
 }
 
 impl Sender {
@@ -88,6 +105,9 @@ impl Sender {
             signing_key,
             allow_private_http,
             wake: Notify::new(),
+            dirty: Mutex::new(HashSet::new()),
+            circuits: Mutex::new(HashMap::new()),
+            permits: Arc::new(Semaphore::new(MAX_CONCURRENT_DELIVERIES)),
         })
     }
 
@@ -99,8 +119,108 @@ impl Sender {
         self.allow_private_http
     }
 
-    pub(crate) fn notify(&self) {
+    pub(crate) fn notify_repo(&self, repository: Uuid) {
+        if let Ok(mut dirty) = self.dirty.lock() {
+            dirty.insert(repository);
+        }
         self.wake.notify_one();
+    }
+
+    fn take_dirty(&self) -> HashSet<Uuid> {
+        self.dirty
+            .lock()
+            .map(|mut dirty| std::mem::take(&mut *dirty))
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn clear_cooldown(&self, repository: Uuid, destination: &str) {
+        if let Ok(mut circuits) = self.circuits.lock() {
+            circuits.remove(&(repository, destination.to_owned()));
+        }
+    }
+
+    pub(crate) fn destination_cooldown_seconds(
+        &self,
+        repository: Uuid,
+        destination: &str,
+    ) -> Option<u64> {
+        let now = Instant::now();
+        let circuits = self.circuits.lock().ok()?;
+        let until = circuits
+            .get(&(repository, destination.to_owned()))?
+            .cooldown_until?;
+        (until > now).then(|| until.saturating_duration_since(now).as_secs().max(1))
+    }
+
+    fn cooled_down_destinations(&self, repository: Uuid) -> Vec<String> {
+        let now = Instant::now();
+        let Ok(circuits) = self.circuits.lock() else {
+            return Vec::new();
+        };
+        circuits
+            .iter()
+            .filter(|((repo, _), state)| {
+                *repo == repository && state.cooldown_until.is_some_and(|until| until > now)
+            })
+            .map(|((_, destination), _)| destination.clone())
+            .collect()
+    }
+
+    fn earliest_cooldown_remaining(&self, repository: Uuid) -> Option<Duration> {
+        let now = Instant::now();
+        let circuits = self.circuits.lock().ok()?;
+        circuits
+            .iter()
+            .filter_map(|((repo, _), state)| {
+                (*repo == repository)
+                    .then_some(state.cooldown_until)
+                    .flatten()
+                    .filter(|until| *until > now)
+                    .map(|until| until.saturating_duration_since(now))
+            })
+            .min()
+    }
+
+    fn open_circuits_count(&self) -> usize {
+        let now = Instant::now();
+        self.circuits
+            .lock()
+            .map(|circuits| {
+                circuits
+                    .values()
+                    .filter(|state| state.cooldown_until.is_some_and(|until| until > now))
+                    .count()
+            })
+            .unwrap_or(0)
+    }
+
+    fn record_circuit_success(&self, repository: Uuid, destination: &str) {
+        if let Ok(mut circuits) = self.circuits.lock() {
+            circuits.remove(&(repository, destination.to_owned()));
+        }
+    }
+
+    fn record_circuit_failure(&self, repository: Uuid, destination: &str) {
+        let Ok(mut circuits) = self.circuits.lock() else {
+            return;
+        };
+        let state = circuits
+            .entry((repository, destination.to_owned()))
+            .or_insert(CircuitState {
+                consecutive_failures: 0,
+                cooldown_until: None,
+            });
+        state.consecutive_failures = state.consecutive_failures.saturating_add(1);
+        if state.consecutive_failures >= CIRCUIT_FAILURE_THRESHOLD {
+            let shift = state
+                .consecutive_failures
+                .saturating_sub(CIRCUIT_FAILURE_THRESHOLD)
+                .min(10);
+            let cooldown_ms = CIRCUIT_BASE_COOLDOWN_MS
+                .saturating_mul(1_u64 << shift)
+                .min(CIRCUIT_MAX_COOLDOWN_MS);
+            state.cooldown_until = Some(Instant::now() + Duration::from_millis(cooldown_ms));
+        }
     }
 
     pub(crate) fn validate_managed_url(&self, raw: &str) -> Result<Url> {
@@ -117,6 +237,7 @@ impl Sender {
 
     async fn send(
         &self,
+        metrics: &crate::metrics::Metrics,
         client: &reqwest::Client,
         target: &Url,
         id: Uuid,
@@ -129,6 +250,7 @@ impl Sender {
             .map_err(|_| Error::CellContract("Invalid outbound webhook secret"))?;
         mac.update(&body);
         let digest = blake3::Hash::from_bytes(mac.finalize().into_bytes().into());
+        let started = Instant::now();
         let response = client
             .post(target.clone())
             .header("content-type", "application/json")
@@ -138,12 +260,75 @@ impl Sender {
             .body(body)
             .send()
             .await;
-        Ok(match response {
-            Ok(reply) if reply.status().is_success() => Outcome::Delivered(reply.status().as_u16()),
-            Ok(reply) => Outcome::Failed(Some(reply.status().as_u16())),
-            Err(_) => Outcome::Failed(None),
-        })
+        let elapsed = started.elapsed();
+        let (outcome, metric_status, http_class) = match response {
+            Ok(reply) if reply.status().is_success() => {
+                let code = reply.status().as_u16();
+                (
+                    Outcome::Delivered(code),
+                    WebhookAttemptStatus::Delivered,
+                    WebhookHttpClass::from_status(Some(code), true),
+                )
+            }
+            Ok(reply) => {
+                let code = reply.status().as_u16();
+                let transient = is_transient_status(code);
+                let retry_after_ms = matches!(code, 429 | 503)
+                    .then(|| parse_retry_after_ms(reply.headers(), SystemTime::now()))
+                    .flatten();
+                let metric_status = if transient {
+                    WebhookAttemptStatus::TransientFailure
+                } else {
+                    WebhookAttemptStatus::PermanentFailure
+                };
+                (
+                    Outcome::Failed {
+                        http_status: Some(code),
+                        permanent: !transient,
+                        retry_after_ms,
+                    },
+                    metric_status,
+                    WebhookHttpClass::from_status(Some(code), true),
+                )
+            }
+            Err(_) => (
+                Outcome::Failed {
+                    http_status: None,
+                    permanent: false,
+                    retry_after_ms: None,
+                },
+                WebhookAttemptStatus::TransientFailure,
+                WebhookHttpClass::Network,
+            ),
+        };
+        metrics.record_webhook_attempt(metric_status, http_class, Some(elapsed));
+        Ok(outcome)
     }
+}
+
+fn is_transient_status(code: u16) -> bool {
+    code == 408 || code == 429 || (500..=599).contains(&code)
+}
+
+fn parse_retry_after_ms(headers: &reqwest::header::HeaderMap, now: SystemTime) -> Option<u64> {
+    let raw = headers
+        .get(reqwest::header::RETRY_AFTER)?
+        .to_str()
+        .ok()?
+        .trim();
+    if let Ok(seconds) = raw.parse::<u64>() {
+        return Some(seconds.saturating_mul(1_000));
+    }
+    let parsed =
+        time::OffsetDateTime::parse(raw, &time::format_description::well_known::Rfc2822).ok()?;
+    let now_nanos = i128::try_from(now.duration_since(UNIX_EPOCH).ok()?.as_nanos()).ok()?;
+    let delta_nanos = parsed.unix_timestamp_nanos().saturating_sub(now_nanos);
+    if delta_nanos <= 0 {
+        return Some(0);
+    }
+    u64::try_from(delta_nanos / 1_000_000)
+        .ok()
+        .or(Some(u64::MAX))
 }
 
 fn is_global_ip(ip: IpAddr) -> bool {
@@ -325,6 +510,7 @@ pub(crate) async fn reserve_publication(
     let synchronize = updates.iter().any(head_changed);
     if push_change && (sender.can_manage() || sender.destinations(repo.id).is_some()) {
         reserve_push(server, repo, plan).await?;
+        sender.notify_repo(repo.id);
     }
     if synchronize && (sender.can_manage() || sender.destinations(repo.id).is_some()) {
         let keys = sender
@@ -332,6 +518,7 @@ pub(crate) async fn reserve_publication(
             .map(|map| map.keys().cloned().collect())
             .unwrap_or_default();
         reserve_sync(server, repo, None, plan, keys).await?;
+        sender.notify_repo(repo.id);
     }
     if synchronize
         && let Some(upstream) = repo.fork_source(server)
@@ -342,8 +529,8 @@ pub(crate) async fn reserve_publication(
             .map(|map| map.keys().cloned().collect())
             .unwrap_or_default();
         reserve_sync(server, &upstream, Some(repo.id), plan, keys).await?;
+        sender.notify_repo(upstream.id);
     }
-    sender.notify();
     Ok(())
 }
 
@@ -439,6 +626,11 @@ async fn deliver(
 ) -> Result<Outcome> {
     let (client, target): (&reqwest::Client, Url) = if let Some(raw) = &delivery.subscription.url {
         let Ok(url) = sender.validate_managed_url(raw) else {
+            server.metrics.record_webhook_attempt(
+                WebhookAttemptStatus::Cancelled,
+                WebhookHttpClass::None,
+                None,
+            );
             return Ok(Outcome::Cancelled);
         };
         let client = if sender.allow_private_http {
@@ -449,16 +641,31 @@ async fn deliver(
         (client, url)
     } else {
         let Some(url) = sender.target(repo.id, &delivery.subscription.destination) else {
+            server.metrics.record_webhook_attempt(
+                WebhookAttemptStatus::Cancelled,
+                WebhookHttpClass::None,
+                None,
+            );
             return Ok(Outcome::Cancelled);
         };
         (&sender.client, url.clone())
     };
     let Some(secret) = secret(server, repo.id, delivery.subscription.signing_id()) else {
+        server.metrics.record_webhook_attempt(
+            WebhookAttemptStatus::Cancelled,
+            WebhookHttpClass::None,
+            None,
+        );
         return Ok(Outcome::Cancelled);
     };
     let (name, event) = match &delivery.event {
         Event::Push { plan } => {
             let Some(receipt) = committed_plan(repo, plan).await else {
+                server.metrics.record_webhook_attempt(
+                    WebhookAttemptStatus::WaitingForPublication,
+                    WebhookHttpClass::None,
+                    None,
+                );
                 return Ok(Outcome::WaitingForPublication);
             };
             let updates = receipt.transaction().edits().iter()
@@ -466,6 +673,11 @@ async fn deliver(
                 .map(|edit| json!({"ref":edit.ref_name(),"before":edit.expected_old(),"after":edit.new_oid()}))
                 .collect::<Vec<_>>();
             if updates.is_empty() {
+                server.metrics.record_webhook_attempt(
+                    WebhookAttemptStatus::Cancelled,
+                    WebhookHttpClass::None,
+                    None,
+                );
                 return Ok(Outcome::Cancelled);
             }
             ("push", json!({"updates":updates}))
@@ -482,19 +694,85 @@ async fn deliver(
             .await,
     )?;
     if !active {
+        server.metrics.record_webhook_attempt(
+            WebhookAttemptStatus::Cancelled,
+            WebhookHttpClass::None,
+            None,
+        );
         return Ok(Outcome::Cancelled);
     }
     let body = json!({"repository":repo.id,"delivery":delivery.id,"occurred_at_ms":delivery.queued_at,"data":event});
     sender
-        .send(client, &target, delivery.id, name, &secret, body)
+        .send(
+            &server.metrics,
+            client,
+            &target,
+            delivery.id,
+            name,
+            &secret,
+            body,
+        )
         .await
 }
 
+async fn complete_delivery(
+    server: &Server,
+    sender: &Sender,
+    repo: &Repository,
+    cell: &crate::cells::RepositoryCell,
+    delivery: Delivery,
+) -> Result<()> {
+    let permit = tokio::select! {
+        () = server.cancellation.cancelled() => return Ok(()),
+        acquired = sender.permits.clone().acquire_owned() => match acquired {
+            Ok(permit) => permit,
+            Err(_) => return Ok(()),
+        }
+    };
+    let outcome = Box::pin(deliver(server, sender, repo, &delivery)).await;
+    drop(permit);
+    let outcome = outcome?;
+    match &outcome {
+        Outcome::Delivered(_) => {
+            sender.record_circuit_success(repo.id, &delivery.subscription.destination);
+        }
+        Outcome::Failed {
+            permanent: false, ..
+        } => {
+            sender.record_circuit_failure(repo.id, &delivery.subscription.destination);
+        }
+        _ => {}
+    }
+    app::command_output(
+        cell.client
+            .command::<stored::Finish>(
+                cell.target,
+                app::mutation_identity()?,
+                FinishInput {
+                    id: delivery.id,
+                    version: delivery.version,
+                    outcome,
+                },
+            )
+            .await,
+    )?;
+    Ok(())
+}
+
+#[cfg(test)]
 pub(crate) async fn drain(server: &Server, repo: &Repository, sender: &Sender) -> Result<()> {
+    drain_with_stats(server, repo, sender).await.map(|_| ())
+}
+
+async fn drain_with_stats(
+    server: &Server,
+    repo: &Repository,
+    sender: &Sender,
+) -> Result<QueueStatsOutput> {
     let cell = app::repository_cell(server, repo)?;
     for _ in 0..8 {
         if server.cancellation.is_cancelled() {
-            return Ok(());
+            return Ok(QueueStatsOutput::default());
         }
         let Some(pending) =
             app::query_output(cell.client.query::<sync::Next>(cell.target, None, ()).await)?
@@ -519,72 +797,171 @@ pub(crate) async fn drain(server: &Server, repo: &Repository, sender: &Sender) -
         )?;
     }
     for _ in 0..8 {
-        if server.cancellation.is_cancelled()
-            || !app::query_output(
-                cell.client
-                    .query::<stored::HasWork>(cell.target, None, ())
-                    .await,
-            )?
-        {
-            break;
-        }
-        let claimed = app::command_output(
-            cell.client
-                .command::<stored::Claim>(cell.target, app::mutation_identity()?, ())
-                .await,
-        )?;
-        let Some(delivery) = claimed else {
-            continue;
-        };
         if server.cancellation.is_cancelled() {
             break;
         }
-        let outcome = Box::pin(deliver(server, sender, repo, &delivery)).await?;
-        app::command_output(
+        let cooled_down = sender.cooled_down_destinations(repo.id);
+        let claimed = app::command_output(
             cell.client
-                .command::<stored::Finish>(
+                .command::<stored::ClaimBatch>(
                     cell.target,
                     app::mutation_identity()?,
-                    FinishInput {
-                        id: delivery.id,
-                        version: delivery.version,
-                        outcome,
+                    ClaimBatchInput {
+                        cooled_down,
+                        limit: 8,
                     },
                 )
                 .await,
         )?;
+        if claimed.is_empty() {
+            break;
+        }
+        let outcomes: Vec<Result<()>> = stream::iter(claimed)
+            .map(|delivery| complete_delivery(server, sender, repo, &cell, delivery))
+            .buffer_unordered(8)
+            .collect()
+            .await;
+        for outcome in outcomes {
+            outcome?;
+        }
     }
-    Ok(())
+    app::query_output(
+        cell.client
+            .query::<stored::QueueStats>(cell.target, None, ())
+            .await,
+    )
+}
+
+fn next_repo_wake_delay(
+    sender: &Sender,
+    repo_id: Uuid,
+    stats: &QueueStatsOutput,
+    now_ms: u64,
+) -> Duration {
+    if let Some(due_ms) = stats.oldest_due_ms {
+        if due_ms > now_ms {
+            return Duration::from_millis((due_ms - now_ms).clamp(1_000, 60_000));
+        }
+        if let Some(cooldown) = sender.earliest_cooldown_remaining(repo_id) {
+            return cooldown.clamp(Duration::from_secs(1), Duration::from_secs(60));
+        }
+        return Duration::from_secs(1);
+    }
+    Duration::from_secs(10)
 }
 
 pub(crate) async fn run(server: Arc<Server>) -> crate::Result<()> {
     let Some(sender) = &server.webhook_sender else {
         return Ok(());
     };
+    let mut scheduled: HashMap<Uuid, Instant> = HashMap::new();
+    let mut observed_queues: HashMap<Uuid, QueueStatsOutput> = HashMap::new();
+    let mut sweep_cursor = 0usize;
+    let mut last_discovery = Instant::now() - DISCOVERY_SWEEP_INTERVAL;
     loop {
-        tokio::select! {
-            () = server.cancellation.cancelled() => return Ok(()),
-            () = tokio::time::sleep(Duration::from_secs(2)) => {}
-            () = sender.wake.notified() => {}
+        if server.cancellation.is_cancelled() {
+            return Ok(());
         }
-        let server = server.as_ref();
-        let targets = if sender.can_manage() {
-            server.repositories.values()
-        } else {
-            sender
-                .targets
-                .keys()
-                .filter_map(|id| server.repositories.by_id(*id))
-                .collect::<Vec<_>>()
-        };
-        let sweep = stream::iter(targets).for_each_concurrent(8, |repo| async move {
-            if let Err(error) = drain(server, &repo, sender).await {
-                tracing::warn!(repository = %repo.id, %error, "outbound webhook queue will retry");
+        let now = Instant::now();
+        let mut due_ids: HashSet<Uuid> = sender.take_dirty();
+        scheduled.retain(|repo_id, wake_at| {
+            if *wake_at <= now {
+                due_ids.insert(*repo_id);
+                false
+            } else {
+                true
             }
         });
+        if now.duration_since(last_discovery) >= DISCOVERY_SWEEP_INTERVAL {
+            last_discovery = now;
+            let mut candidate_ids: Vec<Uuid> = if sender.can_manage() {
+                server
+                    .repositories
+                    .values()
+                    .into_iter()
+                    .map(|repo| repo.id)
+                    .collect()
+            } else {
+                sender.targets.keys().copied().collect()
+            };
+            candidate_ids.sort_unstable();
+            if !candidate_ids.is_empty() {
+                let len = candidate_ids.len();
+                let count = len.min(DISCOVERY_SWEEP_BATCH);
+                for offset in 0..count {
+                    due_ids.insert(candidate_ids[(sweep_cursor + offset) % len]);
+                }
+                sweep_cursor = (sweep_cursor + count) % len;
+            }
+        }
+        if !due_ids.is_empty() {
+            let repos: Vec<Arc<Repository>> = due_ids
+                .iter()
+                .filter_map(|id| server.repositories.by_id(*id))
+                .collect();
+            for id in &due_ids {
+                if server.repositories.by_id(*id).is_none() {
+                    observed_queues.remove(id);
+                }
+            }
+            let server_ref = server.as_ref();
+            let sweep = stream::iter(repos)
+                .map(|repo| async move {
+                    let repo_id = repo.id;
+                    (
+                        repo_id,
+                        Box::pin(drain_with_stats(server_ref, &repo, sender)).await,
+                    )
+                })
+                .buffer_unordered(8)
+                .collect::<Vec<_>>();
+            let results = tokio::select! {
+                () = server.cancellation.cancelled() => return Ok(()),
+                results = sweep => results,
+            };
+            let now_ms = u64::try_from(
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_millis(),
+            )
+            .unwrap_or(u64::MAX);
+            for (repo_id, result) in results {
+                match result {
+                    Ok(stats) if stats.depth == 0 => {
+                        observed_queues.remove(&repo_id);
+                        scheduled.remove(&repo_id);
+                    }
+                    Ok(stats) => {
+                        let delay = next_repo_wake_delay(sender, repo_id, &stats, now_ms);
+                        scheduled.insert(repo_id, Instant::now() + delay);
+                        observed_queues.insert(repo_id, stats);
+                    }
+                    Err(error) => {
+                        tracing::warn!(repository = %repo_id, %error, "outbound webhook queue will retry");
+                        scheduled.insert(repo_id, Instant::now() + Duration::from_secs(5));
+                    }
+                }
+            }
+            let total_depth: usize = observed_queues.values().map(|stats| stats.depth).sum();
+            let oldest_due_age_seconds = observed_queues
+                .values()
+                .filter_map(|stats| stats.oldest_due_ms)
+                .min()
+                .map_or(0.0, |due_ms| now_ms.saturating_sub(due_ms) as f64 / 1_000.0);
+            server.metrics.set_webhook_queue_state(
+                total_depth,
+                oldest_due_age_seconds,
+                sender.open_circuits_count(),
+            );
+        }
+        let next_scheduled = scheduled.values().copied().min();
+        let discovery_due = last_discovery + DISCOVERY_SWEEP_INTERVAL;
+        let sleep_until = next_scheduled.map_or(discovery_due, |at| at.min(discovery_due));
         tokio::select! {
             () = server.cancellation.cancelled() => return Ok(()),
-            _ = sweep => {}
+            () = tokio::time::sleep_until(tokio::time::Instant::from_std(sleep_until)) => {}
+            () = sender.wake.notified() => {}
         }
     }
 }
@@ -629,5 +1006,52 @@ mod tests {
         assert!(validate_managed_url("http://webhook-sink:9090/events", true).is_ok());
         assert!(validate_managed_url("https://user@example.com/hook", true).is_err());
         assert!(validate_managed_url("https://example.com/hook#frag", true).is_err());
+    }
+
+    #[test]
+    fn http_status_classification_and_retry_after_parsing() {
+        assert!(!is_transient_status(200));
+        assert!(!is_transient_status(302));
+        assert!(!is_transient_status(400));
+        assert!(!is_transient_status(401));
+        assert!(!is_transient_status(403));
+        assert!(!is_transient_status(404));
+        assert!(!is_transient_status(410));
+        assert!(is_transient_status(408));
+        assert!(is_transient_status(429));
+        assert!(is_transient_status(500));
+        assert!(is_transient_status(503));
+
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert(reqwest::header::RETRY_AFTER, "42".parse().unwrap());
+        assert_eq!(
+            parse_retry_after_ms(&headers, SystemTime::now()),
+            Some(42_000)
+        );
+
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        // 30 seconds after 2023-11-14T22:13:20Z -> 22:13:50 GMT
+        headers.insert(
+            reqwest::header::RETRY_AFTER,
+            "Tue, 14 Nov 2023 22:13:50 GMT".parse().unwrap(),
+        );
+        assert_eq!(parse_retry_after_ms(&headers, now), Some(30_000));
+    }
+
+    #[test]
+    fn circuit_breaker_opens_after_five_failures_and_resets_on_success() {
+        let sender = Sender::new(&[], None, false).unwrap();
+        let repo = Uuid::now_v7();
+        let dest = "a".repeat(64);
+        for _ in 0..4 {
+            sender.record_circuit_failure(repo, &dest);
+            assert!(sender.cooled_down_destinations(repo).is_empty());
+        }
+        sender.record_circuit_failure(repo, &dest);
+        assert_eq!(sender.cooled_down_destinations(repo), vec![dest.clone()]);
+        assert!(sender.destination_cooldown_seconds(repo, &dest).is_some());
+        sender.record_circuit_success(repo, &dest);
+        assert!(sender.cooled_down_destinations(repo).is_empty());
+        assert!(sender.destination_cooldown_seconds(repo, &dest).is_none());
     }
 }
