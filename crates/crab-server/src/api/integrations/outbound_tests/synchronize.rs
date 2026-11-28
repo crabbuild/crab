@@ -153,11 +153,17 @@ async fn private_fork_push_synchronizes_only_the_matching_upstream_pull() {
     let alice = h.login().await;
     crate::test_support::http::organizations::set_private_forks(&h, organization, &alice, true)
         .await;
+    let org_handle = h
+        .json(&format!("/api/organizations/{organization}"), &alice)
+        .await["organization"]["handle"]
+        .as_str()
+        .unwrap()
+        .to_owned();
     let upstream = catalog
         .reserve_git_import(
             BrowserNamespace::Organization {
                 id: organization,
-                owner: crate::catalog::derive_organization_handle("org", organization),
+                owner: org_handle,
             },
             crate::catalog::GitImportReservation {
                 id: upstream_id,

@@ -64,11 +64,7 @@ pub(crate) async fn serve(request: Request) -> Response {
         || global_route
         || (components.len() == 1 && crate::catalog::valid_organization_handle(components[0]))
         || (components.len() >= 2
-            && components[0] != "-"
-            && components[0] != "api"
-            && components[0] != "assets"
-            && components[0] != "auth"
-            && components[0] != "git"
+            && !crate::config::reserved_owner(components[0])
             && (components.len() == 2
                 || (components.len() == 3
                     && matches!(
@@ -320,6 +316,10 @@ mod tests {
             ("/api/repos/team/blob/main/missing", StatusCode::NOT_FOUND),
             ("/auth/repo/issues/1", StatusCode::NOT_FOUND),
             ("/git/repo/tree/main", StatusCode::NOT_FOUND),
+            ("/healthz", StatusCode::NOT_FOUND),
+            ("/readyz", StatusCode::NOT_FOUND),
+            ("/integrityz", StatusCode::NOT_FOUND),
+            ("/livez", StatusCode::NOT_FOUND),
             ("/unknown--handle", StatusCode::NOT_FOUND),
             ("/-unknown", StatusCode::NOT_FOUND),
             ("/unknown", StatusCode::OK),

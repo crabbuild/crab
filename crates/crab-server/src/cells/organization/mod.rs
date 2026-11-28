@@ -351,8 +351,8 @@ pub(crate) fn validate_profile(
             return Err("Website URL must start with http:// or https:// without whitespace");
         }
     }
-    if !email.is_empty() {
-        if email.trim() != email
+    if !email.is_empty()
+        && (email.trim() != email
             || email.chars().count() > 254
             || email
                 .chars()
@@ -361,10 +361,9 @@ pub(crate) fn validate_profile(
             || !email
                 .split('@')
                 .nth(1)
-                .is_some_and(|host| host.contains('.'))
-        {
-            return Err("Organization contact email must be a valid email address");
-        }
+                .is_some_and(|host| host.contains('.')))
+    {
+        return Err("Organization contact email must be a valid email address");
     }
     if !location.is_empty()
         && (location.trim() != location

@@ -593,7 +593,10 @@ pub(crate) fn valid_repository_description(value: &str) -> bool {
 
 /// Whether a repository owner would shadow a top-level server route.
 pub(crate) fn reserved_owner(owner: &str) -> bool {
-    matches!(owner, "api" | "assets" | "auth" | "git" | "-")
+    matches!(
+        owner,
+        "api" | "assets" | "auth" | "git" | "-" | "healthz" | "readyz" | "integrityz" | "livez"
+    )
 }
 
 pub(crate) fn valid_repository_component(value: &str) -> bool {

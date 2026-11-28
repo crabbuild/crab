@@ -257,11 +257,13 @@ pub(crate) fn utc_year(unix_seconds: u64) -> i32 {
     (y + i64::from(m <= 2)) as i32
 }
 
+pub(crate) type InitialCommit = (ObjectId, Vec<(Kind, Vec<u8>)>);
+
 pub(crate) fn build_initial_commit(
     files: &[(&str, Vec<u8>)],
     actor: &Identity,
     seconds: u64,
-) -> Result<(ObjectId, Vec<(Kind, Vec<u8>)>), crab_remote::objects::Error> {
+) -> Result<InitialCommit, crab_remote::objects::Error> {
     let mut objects = Vec::with_capacity(files.len() + 2);
     let mut entries = Vec::with_capacity(files.len());
     for (name, content) in files {
