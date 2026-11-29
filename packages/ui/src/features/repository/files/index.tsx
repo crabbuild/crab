@@ -1,4 +1,6 @@
 import { PaneResizer } from "@/components/layout/pane-resizer";
+import { downloadHref } from "./download";
+import { formatBytes } from "@/lib/format";
 import { Link } from "@/components/navigation/link";
 import { Result } from "@/components/request/result";
 import { Button } from "@/components/ui/button";
@@ -89,11 +91,6 @@ const unavailablePreview = {
       "This file is not valid UTF-8 text. Download the exact stored bytes to inspect it locally.",
   },
 };
-
-function formatSize(bytes: number) {
-  if (bytes < 1024) return `${bytes.toLocaleString()} bytes`;
-  return `${(bytes / 1024).toFixed(2)} KB`;
-}
 
 export function FileView({
   repo,
@@ -401,7 +398,7 @@ export function FileView({
                     <>
                       {" "}
                       <span aria-hidden="true">·</span>{" "}
-                      {formatSize(payloadSize)}
+                      {formatBytes(payloadSize)}
                     </>
                   )}
                 </span>
@@ -448,8 +445,13 @@ export function FileView({
                 )}
                 <Button asChild variant="outline" size="icon-sm">
                   <a
-                    href={contentUrl}
-                    download={name.split("/").pop()}
+                    href={downloadHref(
+                      repo,
+                      state.data?.commit ?? rev,
+                      path,
+                      state.data?.classification ?? "OrdinaryGit",
+                    )}
+                    download={storedFile ? undefined : name.split("/").pop()}
                     aria-label={downloadLabel}
                     title={downloadLabel}
                   >

@@ -387,6 +387,36 @@ pub(crate) async fn download_object(
         None
     };
     let cancel = server.cancellation.child_token();
+    if method == Method::HEAD {
+        let lfs = LfsObjectStore::new(entry.store.clone(), &entry.config.prefix);
+        // Metadata requests must not compete with payload transfers. Actual
+        // GETs retain the reader's complete-object integrity verification.
+        let metadata = tokio::select! {
+            () = cancel.cancelled() => return Err(Error::Cancelled),
+            result = tokio::time::timeout(BUDGET, lfs.head(&pointer.oid)) => result.map_err(|_| Error::Cancelled)?,
+        }.map_err(|error| match error {
+            LfsError::Storage { source: crab_storage::StorageError::NotFound { .. } } => LfsError::ObjectMissing {
+                oid: crab_git::lfs_pointer::hex_encode(&pointer.oid),
+            },
+            other => other,
+        })?;
+        if metadata.size != pointer.size {
+            return Err(LfsError::ObjectCorrupt {
+                oid: crab_git::lfs_pointer::hex_encode(&pointer.oid),
+            }
+            .into());
+        }
+        return Ok((
+            [
+                (header::CONTENT_TYPE, "application/octet-stream".to_owned()),
+                (header::ACCEPT_RANGES, "bytes".to_owned()),
+                (header::CONTENT_LENGTH, pointer.size.to_string()),
+                (header::ETAG, etag),
+            ],
+            Body::empty(),
+        )
+            .into_response());
+    }
     let permit = server.acquire_transfer(&cancel).await?;
     let guard = cancel.clone().drop_guard();
     let store = if method == Method::GET {

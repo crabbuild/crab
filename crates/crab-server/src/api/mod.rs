@@ -617,6 +617,10 @@ pub(crate) fn routes(server: Arc<Server>) -> axum::Router<Arc<Server>> {
             axum::routing::get(archive::download),
         )
         .route(
+            "/downloads/{delivery}/{repository}/{epoch}/{commit}/{path_hex}",
+            axum::routing::get(artifact_content::serve),
+        )
+        .route(
             "/api/repos/{owner}/{name}/lfs-content",
             axum::routing::get(artifact_content::download)
                 .layer(Extension(artifact_content::Kind::Lfs)),

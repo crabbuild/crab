@@ -129,6 +129,13 @@ session. Selecting **Preview** loads a recognized format from the same commit.
 Parquet uses HTTP ranges. Whole-file previews enforce the format's size limit
 before requesting the payload.
 
+Directory pages show logical sizes, LFS/Crab storage badges, and per-file
+download links pinned to the returned page commit. These links and the file
+toolbar opt into `download=true` for stored content. Configured browser CDN
+delivery returns a signed redirect; previews retain their same-origin content
+URL. Filename, size and badges require no payload hydration. Download controls
+remain visible on mobile while commit columns yield their space.
+
 Build the UI once, then use this checkout's external Cargo directory to check or
 regenerate the contract:
 

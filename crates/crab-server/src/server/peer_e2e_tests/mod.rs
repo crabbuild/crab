@@ -54,6 +54,7 @@ impl Host {
             cells,
             import: Default::default(),
             auth: None,
+            downloads: None,
             github_actions: None,
             notification_email: None,
             outbound_webhooks: vec![],

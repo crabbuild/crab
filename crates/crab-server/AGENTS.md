@@ -603,7 +603,7 @@ URLs from.
 ## Invariants
 
 - Keep transport identity/session checks and repository authorization before storage or Git effects; inspect auth and app boundary together.
-- The `provider-cdn` qualification feature is operator-owned and bound to an
+- The `provider-cdn` composition feature is operator-owned and bound to an
   exact native catalog placement. Attach it to verified browse and upload-pack
   readers. Catalog records, Cellar, receive, and maintenance use origin layouts.
   Source: `crates/crab-server/src/app.rs`.
@@ -614,7 +614,14 @@ URLs from.
 
 ## Features and platform
 
-No declared Cargo features. Both library and auto-discovered main binary exist. `crates/crab-server/build.rs` requires packages/ui/dist/index.html and rejects symlink assets. Build the frontend before any Cargo check/test/build for this crate; Node requirements are in its README.
+`provider-cdn` adds operator-owned physical-object CDN bindings and the bounded
+LFS read cache. `provider-cdn-qualification` enables the unqualified provider
+transport paths for dedicated validation builds. Default release HTTPS routes
+still require matching rows in `crates/crab-storage/src/cdn/qualified-scopes.txt`.
+Logical-file browser delivery is separate: `[downloads]` configures its viewer,
+and the supplied browser deployment profile currently targets CloudFront.
+
+Both library and auto-discovered main binary exist. `crates/crab-server/build.rs` requires packages/ui/dist/index.html and rejects symlink assets. Build the frontend before any Cargo check/test/build for this crate; Node requirements are in its README.
 
 ## Verification
 
@@ -661,6 +668,15 @@ built embedded UI assets; it drives two real OIDC sessions through invitation,
 consent and removal against isolated native Cells.
 `api::members::tests::team_access_browser` uses the same browser fixture to
 verify repository access before a grant, after saving it, and after revocation.
+`api::tests::large_downloads::browser_downloads_large_lfs_and_xet_without_cdn`
+is an explicitly ignored, local RustFS origin qualification. It drives directory
+downloads over 2 GiB for both formats and verifies saved hashes and range resume;
+`tests/qualify_browser_downloads.py` owns isolated storage setup and cleanup.
+Its external scratch and evidence command are in `README.md`.
+The sibling `browser_downloads_large_lfs_and_xet_through_cloudfront` case uses
+real S3 and the deployed edge; `tests/qualify_cloudfront_downloads.py` owns its
+AWS resources, HTTPS relay, deployment evidence and cleanup. Local policy tests
+do not replace a successful native CloudFront run.
 
 `tests/qualify_cellar_kubernetes.py` runs the Helm chart, container SIGKILL,
 large-file transfer and complete-root restore on an explicitly selected

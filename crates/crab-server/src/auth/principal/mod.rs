@@ -114,6 +114,10 @@ impl Principal {
         self.user_session().is_some()
     }
 
+    pub(crate) fn download_session(&self) -> Option<[u8; 32]> {
+        self.user_session().map(|session| session.session_key)
+    }
+
     pub(super) fn git(token: Arc<GitToken>) -> Self {
         Self {
             credential: Credential::Git(token),

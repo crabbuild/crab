@@ -118,7 +118,7 @@ def verify_file_view_range(root, origin, content):
         assert response.status == 206
         assert response.headers["ETag"] == etag
         assert response.headers["Content-Range"] == f"bytes {start}-{size - 1}/{size}"
-        assert response.headers["Content-Disposition"] == "attachment"
+        assert response.headers["Content-Disposition"] == "attachment; filename*=UTF-8''large.bin"
         with (root / "large-file-source" / "large.bin").open("rb") as source:
             source.seek(start)
             assert response.read() == source.read()

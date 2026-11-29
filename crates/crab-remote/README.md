@@ -116,6 +116,9 @@ complete closure, size and immutable-descriptor conflict checks.
 Scratch ownership does not freeze artifact bytes. Bounded reads revalidate the
 inspected raw Blake3 body identity before upload; Xet protocol identities retain
 their distinct word-ordered representation.
+Prepared shard closures sort those serialized protocol identities after
+conversion from raw digest bytes, preserving the catalog's canonical ordering
+for files spanning multiple xorbs.
 
 Capsule commitment retains exact
 verified create/read identities with their source catalog, publishes rebuildable

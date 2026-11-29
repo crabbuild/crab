@@ -17,7 +17,7 @@ use std::{
     collections::BTreeMap,
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
 };
 use url::Url;
@@ -59,6 +59,7 @@ pub(crate) fn rustfs_store(fixture: &str) -> Store {
 struct TestAuthFiles {
     state_key: Option<std::path::PathBuf>,
     scim_token: Option<std::path::PathBuf>,
+    download_url: Option<Url>,
 }
 
 type TestGitHubActions = Box<dyn FnOnce(Uuid) -> crate::api::GitHubActions + Send>;
@@ -74,6 +75,8 @@ pub(crate) struct Harness {
     pub(crate) drop_next_merge_reply: Arc<AtomicBool>,
     pub(crate) drop_next_branch_update_reply: Arc<AtomicBool>,
     pub(crate) drop_next_suggestion_reply: Arc<AtomicBool>,
+    // HEAD and GET arrivals at the logical-file origin, before cache delivery.
+    pub(crate) download_requests: Arc<[AtomicU64; 2]>,
     tasks: Vec<tokio::task::JoinHandle<()>>,
 }
 
@@ -263,6 +266,33 @@ impl Harness {
         harness
     }
 
+    pub(crate) async fn with_downloads(viewer: Url) -> Self {
+        let store = Store::new(Arc::new(object_store::memory::InMemory::new()));
+        Self::with_download_store(viewer, store).await
+    }
+
+    pub(crate) async fn with_download_store(viewer: Url, store: Store) -> Self {
+        let key = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(key.path(), [42_u8; 32]).unwrap();
+        let harness = Self::configured(
+            false,
+            false,
+            store,
+            "",
+            Some(TestAuthFiles {
+                state_key: Some(key.path().to_owned()),
+                download_url: Some(viewer),
+                ..Default::default()
+            }),
+            None,
+            None,
+            None,
+        )
+        .await;
+        harness.initialize_directory().await;
+        harness
+    }
+
     pub(crate) async fn new_unprepared(confidential: bool) -> Self {
         Self::new_with_auth(confidential, false).await
     }
@@ -426,6 +456,9 @@ impl Harness {
                 listen: std::net::SocketAddr::from(([127, 0, 0, 1], 0)),
                 url: None,
             });
+        let download_url = auth_files
+            .as_ref()
+            .and_then(|files| files.download_url.clone());
         let auth = if let Some(auth_files) = auth_files {
             let auth_config = if github {
                 crate::OidcConfig {
@@ -544,6 +577,7 @@ impl Harness {
                     4,
                 ),
             );
+            server.download_url = download_url;
             server.cells = Some(cells.client.clone());
             server.cell_test_runtime = Some(cells);
             server.cursor_key = [7; 32];
@@ -582,7 +616,9 @@ impl Harness {
         let drop_next_merge_reply = Arc::new(AtomicBool::new(false));
         let drop_next_branch_update_reply = Arc::new(AtomicBool::new(false));
         let drop_next_suggestion_reply = Arc::new(AtomicBool::new(false));
+        let download_requests = Arc::new([AtomicU64::new(0), AtomicU64::new(0)]);
         let app = router(Arc::clone(&server)).layer(axum::middleware::from_fn({
+            let download_requests = Arc::clone(&download_requests);
             let drop_git_push = Arc::clone(&drop_next_git_push_reply);
             let drop_import = Arc::clone(&drop_next_import_reply);
             let drop_sync = Arc::clone(&drop_next_fork_sync_reply);
@@ -590,6 +626,10 @@ impl Harness {
             let drop_branch_update = Arc::clone(&drop_next_branch_update_reply);
             let drop_suggestion = Arc::clone(&drop_next_suggestion_reply);
             move |request: axum::extract::Request, next: axum::middleware::Next| {
+                if request.uri().path().starts_with("/downloads/") {
+                    let index = usize::from(request.method() != axum::http::Method::HEAD);
+                    download_requests[index].fetch_add(1, Ordering::SeqCst);
+                }
                 let drop_git_push = Arc::clone(&drop_git_push);
                 let drop_import = Arc::clone(&drop_import);
                 let drop_sync = Arc::clone(&drop_sync);
@@ -656,6 +696,7 @@ impl Harness {
             drop_next_merge_reply,
             drop_next_branch_update_reply,
             drop_next_suggestion_reply,
+            download_requests,
             tasks: vec![task, provider_task],
         }
     }
