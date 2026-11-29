@@ -37,6 +37,8 @@ fn subscription_json(hook: &hooks::Subscription) -> Value {
         "id": hook.id,
         "active": hook.active,
         "push": hook.push,
+        "create": hook.create,
+        "delete": hook.delete,
         "pull_request": hook.pull_request,
         "issues": hook.issues,
         "issue_comment": hook.issue_comment,
@@ -139,8 +141,12 @@ async fn settings(
         .map(|delivery| {
         use hooks::Event;
         let event = delivery.event.name();
+        let reference = match &delivery.event {
+            Event::Create { ref_name, .. } | Event::Delete { ref_name, .. } => Some(ref_name.clone()),
+            _ => None,
+        };
         let (action, subject, comment, head_change, review) = match delivery.event {
-            Event::Push { .. } => (Value::Null, None, None, None, Value::Null),
+            Event::Push { .. } | Event::Create { .. } | Event::Delete { .. } => (Value::Null, None, None, None, Value::Null),
             Event::PullRequest { action, number, head_change, .. } => {
                 (json!(action), Some(Subject {kind: SubjectKind::Pull, number}), None, head_change, Value::Null)
             }
@@ -158,7 +164,7 @@ async fn settings(
         let issue = subject.filter(|value| value.kind == SubjectKind::Issue).map(|value| value.number);
         let pull = subject.filter(|value| value.kind == SubjectKind::Pull).map(|value| value.number);
         json!({
-            "id":delivery.id,"event":event,"action":action,"issue":issue,"pull":pull,"comment":comment,"review":review,"head_change":head_change,"queued_at":delivery.queued_at,
+            "id":delivery.id,"event":event,"ref":reference,"action":action,"issue":issue,"pull":pull,"comment":comment,"review":review,"head_change":head_change,"queued_at":delivery.queued_at,
             "status":delivery.status,"attempts":delivery.attempts,"http_status":delivery.http_status,
             "version":delivery.version,"recent_attempts":delivery.recent_attempts,
             "can_redeliver":active && current == Some(&delivery.subscription) && matches!(delivery.status, hooks::Status::Failed | hooks::Status::Delivered),
@@ -217,6 +223,10 @@ enum Change {
         url: String,
         #[serde(default = "default_active")]
         active: bool,
+        #[serde(default)]
+        create: bool,
+        #[serde(default)]
+        delete: bool,
         push: bool,
         pull_request: bool,
         #[serde(default)]
@@ -234,6 +244,10 @@ enum Change {
         active: bool,
         #[serde(default)]
         rotate_secret: bool,
+        #[serde(default)]
+        create: bool,
+        #[serde(default)]
+        delete: bool,
         push: bool,
         pull_request: bool,
         #[serde(default)]
@@ -249,6 +263,10 @@ enum Change {
     Configure {
         expected: Option<Uuid>,
         id: Uuid,
+        #[serde(default)]
+        create: bool,
+        #[serde(default)]
+        delete: bool,
         push: bool,
         pull_request: bool,
         #[serde(default)]
@@ -444,6 +462,8 @@ async fn create_webhook(
         id,
         url,
         active,
+        create,
+        delete,
         push,
         pull_request,
         issues,
@@ -469,6 +489,8 @@ async fn create_webhook(
         url: Some(validated_url.to_string()),
         active,
         secret_id: Some(id),
+        create,
+        delete,
         push,
         pull_request,
         issues,
@@ -515,6 +537,8 @@ async fn update_webhook(
         url,
         active,
         rotate_secret,
+        create,
+        delete,
         push,
         pull_request,
         issues,
@@ -553,6 +577,8 @@ async fn update_webhook(
             url: Some(validated_url.to_string()),
             active,
             secret_id: Some(secret_id),
+            create,
+            delete,
             push,
             pull_request,
             issues,
@@ -599,6 +625,8 @@ async fn update_webhook(
         url: Some(validated_url.to_string()),
         active,
         secret_id: Some(secret_id),
+        create,
+        delete,
         push,
         pull_request,
         issues,
@@ -757,6 +785,8 @@ async fn configure_webhook(
     let Change::Configure {
         expected,
         id,
+        create,
+        delete,
         push,
         pull_request,
         issues,
@@ -776,6 +806,8 @@ async fn configure_webhook(
         url: None,
         active: true,
         secret_id: None,
+        create,
+        delete,
         push,
         pull_request,
         issues,

@@ -11,6 +11,7 @@ use crate::tests::{
 };
 
 mod discussion;
+mod refs;
 mod reviews;
 mod synchronize;
 
@@ -178,7 +179,7 @@ async fn outbound_delivery_binds_publication_and_replays_signed_bytes() {
     );
 
     let repository = &h.server.repositories.values()[0];
-    crate::server::webhooks::reserve_push(&h.server, repository, &"9".repeat(64))
+    crate::server::webhooks::reserve_refs(&h.server, repository, &"9".repeat(64), &[])
         .await
         .unwrap();
     drain(&h).await;

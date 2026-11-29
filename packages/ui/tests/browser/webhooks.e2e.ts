@@ -11,6 +11,8 @@ test("webhook setup recovers its secret and redelivery keeps the delivery ID", a
   const destination = "https://ci.example.test/hooks/repository-events";
   let subscription: {
     id: string;
+    create: boolean;
+    delete: boolean;
     push: boolean;
     pull_request: boolean;
     issues: boolean;
@@ -104,6 +106,8 @@ test("webhook setup recovers its secret and redelivery keeps the delivery ID", a
           });
           subscription = {
             id: change.id,
+            create: change.create,
+            delete: change.delete,
             push: change.push,
             pull_request: change.pull_request,
             issues: change.issues,
@@ -187,6 +191,8 @@ test("repository admin creates, edits, rotates secret, and deletes a managed web
     issues: boolean;
     issue_comment: boolean;
     pull_request_review: boolean;
+    create: boolean;
+    delete: boolean;
   };
   let stored: {
     url: string;
@@ -265,12 +271,23 @@ test("repository admin creates, edits, rotates secret, and deletes a managed web
         return route.fulfill({ json: { requeued: 2 } });
       }
       if (change.kind === "create") {
+        expect(change).toMatchObject({
+          push: true,
+          create: true,
+          delete: true,
+          pull_request: true,
+          issues: true,
+          issue_comment: true,
+          pull_request_review: true,
+        });
         secretCounter += 1;
         stored = {
           url: change.url,
           subscription: {
             id: change.id,
             active: change.active,
+            create: change.create,
+            delete: change.delete,
             push: change.push,
             pull_request: change.pull_request,
             issues: change.issues,
@@ -292,6 +309,8 @@ test("repository admin creates, edits, rotates secret, and deletes a managed web
           subscription: {
             id: change.id,
             active: change.active,
+            create: change.create,
+            delete: change.delete,
             push: change.push,
             pull_request: change.pull_request,
             issues: change.issues,
@@ -323,9 +342,58 @@ test("repository admin creates, edits, rotates secret, and deletes a managed web
     page.getByRole("heading", { name: "Add webhook" }),
   ).toBeVisible();
   await page.getByLabel("Payload URL").fill("http://127.0.0.1:9090/events");
-  await page.getByRole("checkbox", { name: "Issues", exact: true }).check();
+  await page.getByRole("radio", { name: "Send all supported events" }).check();
+  await page.getByRole("radio", { name: "Just Git pushes" }).check();
+  await page
+    .getByRole("radio", { name: "Let me select individual events" })
+    .check();
+  await expect(
+    page.getByRole("checkbox", { name: "Git pushes", exact: true }),
+  ).toBeChecked();
+  await expect(
+    page.getByRole("checkbox", { name: "Pull requests", exact: true }),
+  ).not.toBeChecked();
+  await page
+    .getByRole("checkbox", { name: "Git pushes", exact: true })
+    .uncheck();
+  await expect(page.getByRole("status")).toContainText(
+    "Choose at least one event.",
+  );
+  await expect(
+    page.getByRole("button", { name: "Create webhook" }),
+  ).toBeDisabled();
+  await page.getByRole("radio", { name: "Send all supported events" }).check();
+  await page
+    .getByRole("radio", { name: "Let me select individual events" })
+    .check();
+  for (const label of [
+    "Git pushes",
+    "Branch and tag creation",
+    "Branch and tag deletion",
+    "Pull requests",
+    "Issues",
+    "Issue and pull request comments",
+    "Pull request reviews",
+  ]) {
+    await expect(
+      page.getByRole("checkbox", { name: label, exact: true }),
+    ).toBeChecked();
+  }
+  await expectNoAccessibilityViolations(page);
+  await page.screenshot({
+    path: test.info().outputPath("webhook-events-desktop.png"),
+    fullPage: true,
+  });
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.screenshot({
+    path: test.info().outputPath("webhook-events-mobile.png"),
+    fullPage: true,
+  });
   await page.getByRole("button", { name: "Create webhook" }).click();
 
+  await expect(
+    page.getByRole("radio", { name: "Send all supported events" }),
+  ).toBeChecked();
   await expect(
     page.getByRole("textbox", { name: "Copy this secret to your receiver." }),
   ).toHaveValue("managed-secret-1");
