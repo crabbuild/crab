@@ -110,7 +110,8 @@ status. Release evidence must exercise the native implementation.
 
 ## Validation
 
-Start narrow from the repository root:
+Start narrow from the repository root; root `AGENTS.md` owns build directories
+and caching:
 
 ```bash
 cargo fmt --check -p crab-types -p crab-storage
