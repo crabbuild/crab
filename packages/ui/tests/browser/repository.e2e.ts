@@ -217,6 +217,11 @@ test.beforeEach(async ({ page }) => {
   }> = [];
   await page.route("**/api/**", async (route) => {
     const url = new URL(route.request().url());
+    if (
+      url.pathname === "/api/repos/team/project/star" &&
+      route.request().method() === "GET"
+    )
+      return route.fulfill({ json: { count: 0, starred: false, version: 0 } });
     if (url.pathname === "/api/repos/team/project/issues/templates")
       return route.fulfill({ json: emptyIssueTemplates });
     if (

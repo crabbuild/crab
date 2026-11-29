@@ -42,6 +42,7 @@ mod repository_transfer;
 mod repository_visibility;
 mod results;
 mod rulesets;
+mod stars;
 mod statuses;
 mod write;
 
@@ -555,6 +556,7 @@ pub(crate) fn routes(server: Arc<Server>) -> axum::Router<Arc<Server>> {
     axum::Router::new()
         .merge(profiles::routes(Arc::clone(&server)))
         .merge(notifications::routes(Arc::clone(&server)))
+        .merge(stars::routes(Arc::clone(&server)))
         .merge(organizations::routes(Arc::clone(&server)))
         .merge(members::routes())
         .merge(milestones::routes(Arc::clone(&server)))

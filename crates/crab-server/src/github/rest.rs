@@ -248,7 +248,7 @@ impl Paging {
 
 const ACTOR: &str = "fragment actor on Actor { __typename login ...on User { id name } ...on Organization { id name } ...on Bot { id } }";
 
-const REPO: &str = "fragment repo on Repository { id name nameWithOwner description homepageUrl isTemplate url isPrivate isFork isArchived visibility createdAt updatedAt pushedAt owner { ...actor } defaultBranchRef { name } repositoryTopics(first: 100) { nodes { topic { name } } } }";
+const REPO: &str = "fragment repo on Repository { id name nameWithOwner description homepageUrl isTemplate url isPrivate isFork isArchived visibility createdAt updatedAt pushedAt stargazerCount owner { ...actor } defaultBranchRef { name } repositoryTopics(first: 100) { nodes { topic { name } } } }";
 
 const REPO_DETAIL: &str = "fragment detail on Repository { viewerPermission mergeCommitAllowed squashMergeAllowed rebaseMergeAllowed autoMergeAllowed deleteBranchOnMerge parent { ...repo } }";
 
@@ -311,8 +311,8 @@ fn repository_json(rest: &Rest, value: &Value) -> Value {
         "homepage": value["homepageUrl"],
         "is_template": value["isTemplate"],
         "size": 0,
-        "stargazers_count": 0,
-        "watchers_count": 0,
+        "stargazers_count": value["stargazerCount"],
+        "watchers_count": value["stargazerCount"],
         "language": null,
         "has_issues": true,
         "has_projects": true,

@@ -359,6 +359,7 @@ export function repositoryRoute(url: URL, refs?: Refs): RepositoryRoute | null {
           "integrations",
           "webhooks",
           "deploy-tokens",
+          "security",
           "rulesets",
         ].includes(tail[0]))
     )
@@ -374,7 +375,6 @@ export function repositoryRoute(url: URL, refs?: Refs): RepositoryRoute | null {
         "forks",
         "labels",
         "activity",
-        "security",
         "code-search",
         "rulesets",
       ].includes(page) &&

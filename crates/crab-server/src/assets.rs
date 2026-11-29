@@ -70,12 +70,7 @@ pub(crate) async fn serve(request: Request) -> Response {
                 || (components.len() == 3
                     && matches!(
                         components[2],
-                        "code-search"
-                            | "fork-compare"
-                            | "forks"
-                            | "projects"
-                            | "rulesets"
-                            | "security"
+                        "code-search" | "fork-compare" | "forks" | "projects" | "rulesets"
                     ))
                 || matches!(components.as_slice(), [_, _, "fork-compare", _])
                 || matches!(components.as_slice(), [_, _, "projects", id]
@@ -202,7 +197,11 @@ mod tests {
                 "/team/repo.name/fork-compare/feature%2Fx/unknown",
                 StatusCode::NOT_FOUND,
             ),
-            ("/team/repo.name/security?branch=main", StatusCode::OK),
+            (
+                "/team/repo.name/settings/security?branch=main",
+                StatusCode::OK,
+            ),
+            ("/team/repo.name/security", StatusCode::NOT_FOUND),
             ("/team/repo.name/security/unknown", StatusCode::NOT_FOUND),
             ("/team/repo.name/results", StatusCode::OK),
             (
