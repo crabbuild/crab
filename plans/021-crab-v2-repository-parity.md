@@ -273,7 +273,7 @@ Audited 2026-11-21 at `a12fb2931fe`, verified against `origin/crab-v2`. The defa
 
 | Investment | First production milestone | Prerequisites |
 | --- | --- | --- |
-| Hosted and self-hosted runners | Schedule and cancel an isolated CI job for an exact PR integration commit, then publish logs and its check result. | Scoped installations, event delivery, check provenance, workload isolation, secret access policy and quotas. |
+| Hosted and self-hosted runners | Schedule and cancel an isolated CI job for an exact PR integration commit, then publish logs and its check result. Follow the proposed [Cellar sandbox runner design and implementation plan](../crab/docs/architecture/crab-actions-runner.md). | Scoped installations, event delivery, check provenance, workload isolation, secret access policy and quotas. |
 | Package hosting | Publish and retrieve an immutable version for a private package through one conventional native package client. | Namespace authority, scoped publish credentials, durable manifests, accounting, artifact integrity and retention. |
 | Enterprise administration | Provision and remove an organization member, observe effective repository access and export the recorded audit decision. | Organization-owned namespaces and team grants, a durable identity lifecycle, revocation tests and audit retention. |
 
