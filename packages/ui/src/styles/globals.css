@@ -2331,7 +2331,9 @@ main {
   padding: var(--page-block) var(--page-gutter);
 }
 .issues-page,
-.labels-page {
+.labels-page,
+.milestones-page,
+.milestone-form {
   max-width: 1136px;
   margin: 0 auto;
 }
@@ -7086,7 +7088,6 @@ main {
 }
 .milestone-form {
   padding: --spacing(6);
-  max-width: 900px;
   margin-top: --spacing(4);
 }
 .milestone-form fieldset {

@@ -38,7 +38,9 @@ components. Use semantic roles rather than palette colors in feature code.
   Custom size utilities use an explicit length hint, such as
   `text-[length:var(--text-caption)]/5`, so `cn` preserves foreground colors.
 - Layout: `--page-gutter` and `--page-block` align repository, discussion, account,
-  and Projects content. They become more compact below 900px. Full-width source,
+  and Projects content. Issues, pull requests, labels, and milestone lists,
+  details, and forms share a centered 1136px content limit. Gutters become more
+  compact below 900px. Full-width source,
   table, and roadmap workspaces retain their own scrolling boundaries.
 - Surfaces: `background` for content, `muted` for subtle separation, `secondary`
   for selection, and `popover` for overlays. Status colors retain their meaning
