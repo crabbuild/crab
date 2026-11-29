@@ -476,6 +476,8 @@ impl UpdateIssue {
         if let Some(value) = input.title {
             issue.title = value;
         }
+        let previous_labels = issue.label_ids.clone();
+        let prior_assignees = issue.assignees.clone();
         let previous_body = input
             .body
             .map(|body| std::mem::replace(&mut issue.body, body));
@@ -552,6 +554,12 @@ impl UpdateIssue {
                 )?;
             }
         }
+        webhooks::metadata(
+            context,
+            subject,
+            (&previous_labels, &issue.label_ids),
+            (&prior_assignees, &issue.assignees),
+        )?;
         if was_closed != (issue.state != 0) {
             // A deferred merge applies to the observed open state even when
             // the issue title or other metadata changes while it is pending.

@@ -2,15 +2,22 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use super::{
     collaboration::{Subject, next_version, state::State},
-    issues::lifecycle::Reason,
-    pulls::{PullRecord, PullReviewRecord, ReviewState},
     *,
 };
 use crate::config::MAX_OUTBOUND_WEBHOOKS;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+pub(crate) mod catalog;
+mod events;
+mod producers;
 pub(crate) mod sync;
+pub(crate) use events::*;
+use producers::pull_event;
+pub(in crate::cells::repository) use producers::{
+    activity, check, comment, issue, label, metadata, milestone, pull, release, release_asset,
+    review, review_comment, review_thread, status,
+};
 
 const ACTIVE: &str = "hooks/v1/active";
 const TASKS: &str = "hooks/v1/deliveries/";
@@ -61,17 +68,53 @@ pub(crate) struct Subscription {
     pub issue_comment: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub pull_request_review: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub release: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub release_asset: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub label: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub milestone: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub status: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub check_run: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pull_request_review_comment: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pull_request_review_thread: bool,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub operations: BTreeMap<String, BTreeSet<String>>,
 }
 
 impl Subscription {
     pub(crate) fn has_events(&self) -> bool {
-        self.push
-            || self.create
-            || self.delete
-            || self.pull_request
-            || self.issues
-            || self.issue_comment
-            || self.pull_request_review
+        catalog::TYPES.iter().any(|kind| (kind.subscribed)(self))
+    }
+
+    pub(crate) fn accepts(&self, event: &str, operation: Option<&str>) -> bool {
+        let Some(kind) = catalog::TYPES.iter().find(|kind| kind.id == event) else {
+            return false;
+        };
+        self.active
+            && (kind.subscribed)(self)
+            && self.operations.get(event).is_none_or(|selected| {
+                operation.is_some_and(|operation| selected.contains(operation))
+            })
+    }
+
+    pub(crate) fn valid_operations(&self) -> bool {
+        self.operations.iter().all(|(event, selected)| {
+            catalog::TYPES.iter().any(|kind| {
+                kind.id == event
+                    && (kind.subscribed)(self)
+                    && !selected.is_empty()
+                    && selected
+                        .iter()
+                        .all(|operation| kind.operations.contains(&operation.as_str()))
+            })
+        })
     }
 
     pub(crate) fn is_managed(&self) -> bool {
@@ -97,121 +140,6 @@ fn is_active(context: &Transaction<'_>, subscription: &Subscription) -> crate::c
     Ok(subscriptions(context)?
         .iter()
         .any(|(_, current)| current.active && current == subscription))
-}
-
-#[derive(Clone, Copy, Deserialize, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub(crate) enum PullAction {
-    Opened,
-    Edited,
-    Closed,
-    Reopened,
-    ReadyForReview,
-    ConvertedToDraft,
-    Synchronize,
-}
-
-#[derive(Clone, Copy, Deserialize, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub(crate) enum IssueAction {
-    Opened,
-    Edited,
-    Closed,
-    Reopened,
-}
-
-#[derive(Clone, Copy, Deserialize, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub(crate) enum CommentAction {
-    Created,
-    Edited,
-}
-
-#[derive(Clone, Copy, Deserialize, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub(crate) enum ReviewAction {
-    Submitted,
-    Edited,
-    Dismissed,
-}
-
-#[derive(Clone, Deserialize, Serialize)]
-#[serde(tag = "event", rename_all = "snake_case")]
-pub(crate) enum Event {
-    Push {
-        plan: String,
-    },
-    Create {
-        plan: String,
-        ref_name: String,
-    },
-    Delete {
-        plan: String,
-        ref_name: String,
-    },
-    PullRequest {
-        action: PullAction,
-        number: u64,
-        title: String,
-        draft: bool,
-        version: u64,
-        base_ref: String,
-        base_sha: String,
-        head_ref: String,
-        head_sha: String,
-        head_repository: Option<Uuid>,
-        merge_commit: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        head_change: Option<HeadChange>,
-    },
-    Issues {
-        action: IssueAction,
-        number: u64,
-        title: String,
-        state: State,
-        state_reason: Option<Reason>,
-        version: u64,
-    },
-    IssueComment {
-        action: CommentAction,
-        subject: Subject,
-        comment: u64,
-        version: u64,
-    },
-    PullRequestReview {
-        action: ReviewAction,
-        pull: u64,
-        review: u64,
-        version: u64,
-        commit_oid: String,
-        decision: ReviewState,
-    },
-}
-
-impl Event {
-    pub(crate) const fn name(&self) -> &'static str {
-        match self {
-            Self::Push { .. } => "push",
-            Self::Create { .. } => "create",
-            Self::Delete { .. } => "delete",
-            Self::PullRequest { .. } => "pull_request",
-            Self::Issues { .. } => "issues",
-            Self::IssueComment { .. } => "issue_comment",
-            Self::PullRequestReview { .. } => "pull_request_review",
-        }
-    }
-
-    fn enabled(&self, hook: &Subscription) -> bool {
-        match self {
-            Self::Push { .. } => hook.push,
-            Self::Create { .. } => hook.create,
-            Self::Delete { .. } => hook.delete,
-            Self::PullRequest { .. } => hook.pull_request,
-            Self::Issues { .. } => hook.issues,
-            Self::IssueComment { .. } => hook.issue_comment,
-            Self::PullRequestReview { .. } => hook.pull_request_review,
-        }
-    }
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -317,6 +245,11 @@ fn enqueue_at(
     event: Event,
     queued_at: u64,
 ) -> crate::cells::Result<()> {
+    // Publication sync expansion also enters here; every producer must obey
+    // the same subscription and operation filters before a delivery exists.
+    if !event.enabled(&subscription) {
+        return Ok(());
+    }
     let now = timestamp(context.now_ms())?;
     schedule(
         context,
@@ -336,110 +269,14 @@ fn enqueue_at(
     )
 }
 
-pub(super) fn pull(
-    context: &Transaction<'_>,
-    record: &PullRecord,
-    action: PullAction,
-) -> crate::cells::Result<()> {
-    if matches!(action, PullAction::Reopened | PullAction::Synchronize) {
-        sync::route_changed(context, record.number)?;
-    }
-    enqueue_event(context, pull_event(record, action, None))
-}
-
-pub(super) fn issue(
-    context: &Transaction<'_>,
-    issue: &IssueRecord,
-    action: IssueAction,
-    reason: Option<Reason>,
-) -> crate::cells::Result<()> {
-    enqueue_event(
-        context,
-        Event::Issues {
-            action,
-            number: issue.number,
-            title: issue.title.clone(),
-            state: if issue.state == 0 {
-                State::Open
-            } else {
-                State::Closed
-            },
-            state_reason: reason,
-            version: issue.version,
-        },
-    )
-}
-
-pub(super) fn comment(
-    context: &Transaction<'_>,
-    subject: Subject,
-    comment: u64,
-    version: u64,
-    action: CommentAction,
-) -> crate::cells::Result<()> {
-    enqueue_event(
-        context,
-        Event::IssueComment {
-            action,
-            subject,
-            comment,
-            version,
-        },
-    )
-}
-
-pub(super) fn review(
-    context: &Transaction<'_>,
-    record: &PullReviewRecord,
-    version: u64,
-    action: ReviewAction,
-) -> crate::cells::Result<()> {
-    enqueue_event(
-        context,
-        Event::PullRequestReview {
-            action,
-            pull: record.pull,
-            review: record.number,
-            version,
-            commit_oid: record.commit_oid.clone(),
-            decision: record.state,
-        },
-    )
-}
-
 fn enqueue_event(context: &Transaction<'_>, event: Event) -> crate::cells::Result<()> {
     for (_, hook) in subscriptions(context)?
         .into_iter()
-        .filter(|(_, hook)| hook.active && event.enabled(hook))
+        .filter(|(_, hook)| event.enabled(hook))
     {
         enqueue(context, hook, event.clone())?;
     }
     Ok(())
-}
-
-fn pull_event(record: &PullRecord, action: PullAction, head_change: Option<HeadChange>) -> Event {
-    let merge = record.merge.as_ref();
-    let (base_sha, head_sha) = match (merge, record.retargeted_base.as_ref()) {
-        (Some(merge), _) => (&merge.base_oid, &merge.head_oid),
-        (None, Some(snapshot)) => (&snapshot.base_oid, &snapshot.head_oid),
-        _ => (&record.base_oid, &record.head_oid),
-    };
-    Event::PullRequest {
-        action,
-        number: record.number,
-        title: record.title.clone(),
-        draft: record.draft,
-        version: record.version,
-        base_ref: record.base_ref.clone(),
-        base_sha: base_sha.clone(),
-        head_ref: record.head_ref.clone(),
-        head_sha: head_change
-            .as_ref()
-            .map_or_else(|| head_sha.clone(), |change| change.after.clone()),
-        head_repository: record.head_repository,
-        merge_commit: merge.map(|value| value.commit_oid.clone()),
-        head_change,
-    }
 }
 
 #[derive(Deserialize, Serialize)]
@@ -560,6 +397,7 @@ impl Mutation for Configure {
                 || active.iter().any(|(_, hook)| hook.id == next.id)
                 || (current.is_none() && active.len() >= MAX_OUTBOUND_WEBHOOKS)
                 || !next.has_events()
+                || !next.valid_operations()
                 || next.destination != input.destination
                 || next.destination.len() != 64
                 || blake3::Hash::from_hex(&next.destination).is_err()

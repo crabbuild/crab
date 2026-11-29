@@ -161,6 +161,13 @@ impl Mutation for AttachReleaseAsset {
             statement("UPDATE repository_release_asset_submissions SET attached = 1 WHERE release_number = ? AND request_id = ? AND attached = 0", vec![integer(release.number)?, SqlValue::Blob(asset.request_id.to_vec())]),
             update_release_statement(&release, old_version)?,
         ] })?;
+        webhooks::release_asset(
+            context,
+            release.number,
+            release.version,
+            &asset,
+            webhooks::CrudAction::Created,
+        )?;
         release.assets.push(asset);
         release
             .assets
@@ -211,7 +218,7 @@ impl Mutation for DeleteReleaseAsset {
             ));
         };
         let old_version = release.version;
-        release.assets.remove(index);
+        let asset = release.assets.remove(index);
         release.version = next_version(release.version)?;
         release.updated_at_ms = timestamp(context.now_ms())?;
         context.sql(&SqlBatch { statements: vec![
@@ -220,6 +227,13 @@ impl Mutation for DeleteReleaseAsset {
             update_release_statement(&release, old_version)?,
         ] })?;
         advance_revision(context)?;
+        webhooks::release_asset(
+            context,
+            release.number,
+            release.version,
+            &asset,
+            webhooks::CrudAction::Deleted,
+        )?;
         Ok(MutationResult::Success(DeleteReleaseAssetOutcome::Deleted(
             Box::new(release),
         )))

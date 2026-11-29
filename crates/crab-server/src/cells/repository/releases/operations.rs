@@ -92,6 +92,9 @@ impl Mutation for CreateRelease {
             statement("INSERT INTO repository_release_tag_claims(tag_name, request_id, release_number) VALUES (?, ?, ?)", vec![SqlValue::Text(release.tag_name.clone()), SqlValue::Blob(release.create_submission_id.to_vec()), integer(release.number)?]),
         ] })?;
         advance_revision(context)?;
+        if release.draft {
+            webhooks::release(context, &release, webhooks::ReleaseAction::Created)?;
+        }
         Ok(MutationResult::Success(create_outcome(release)))
     }
 }
@@ -163,6 +166,15 @@ impl Mutation for UpdateRelease {
                 UpdateReleaseOutcome::PublicationPending(Box::new(release)),
             ));
         }
+        let changed = release.title != input.title
+            || release.body != input.body
+            || release.prerelease != input.prerelease
+            || release.draft != input.draft;
+        let action = if !release.draft && input.draft {
+            webhooks::ReleaseAction::Unpublished
+        } else {
+            webhooks::ReleaseAction::Edited
+        };
         release.title = input.title;
         release.body = input.body;
         release.prerelease = input.prerelease;
@@ -174,6 +186,9 @@ impl Mutation for UpdateRelease {
         release.updated_at_ms = now;
         update_release_row(context, &release, old_version)?;
         advance_revision(context)?;
+        if changed {
+            webhooks::release(context, &release, action)?;
+        }
         Ok(MutationResult::Success(UpdateReleaseOutcome::Updated(
             Box::new(release),
         )))
@@ -240,6 +255,10 @@ impl Mutation for CompleteReleasePublication {
         update_release_row(context, &release, old_version)?;
         advance_revision(context)?;
         collaboration::watches::published(context, release.number, input.publisher, now)?;
+        if input.expected_version == 0 {
+            webhooks::release(context, &release, webhooks::ReleaseAction::Created)?;
+        }
+        webhooks::release(context, &release, webhooks::ReleaseAction::Published)?;
         Ok(MutationResult::Success(
             CompleteReleasePublicationOutcome::Completed(Box::new(release)),
         ))
@@ -287,6 +306,7 @@ impl Mutation for DeleteRelease {
             statement("DELETE FROM repository_release_tag_claims WHERE release_number = ? AND request_id = ?", vec![integer(release.number)?, SqlValue::Blob(release.create_submission_id.to_vec())]),
         ] })?;
         advance_revision(context)?;
+        webhooks::release(context, &release, webhooks::ReleaseAction::Deleted)?;
         Ok(MutationResult::Success(DeleteReleaseOutcome::Deleted))
     }
 }

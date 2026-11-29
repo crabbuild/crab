@@ -133,6 +133,14 @@ impl Mutation for CreatePullReviewThread {
             &record.body,
         )?;
         let source = activity::append(context, target, &record.author, Action::Created)?;
+        webhooks::review_comment(
+            context,
+            record.pull,
+            record.number,
+            None,
+            record.version,
+            webhooks::CommentAction::Created,
+        )?;
         crate::cells::repository::collaboration::body_written(
             context,
             &source,
@@ -263,6 +271,14 @@ impl Mutation for UpdatePullReviewThread {
         };
         if edited {
             let source = activity::append(context, target, &input.actor, Action::Updated)?;
+            webhooks::review_comment(
+                context,
+                record.pull,
+                record.number,
+                None,
+                record.version,
+                webhooks::CommentAction::Edited,
+            )?;
             crate::cells::repository::collaboration::edit_history::record(
                 context,
                 &source,
@@ -286,6 +302,13 @@ impl Mutation for UpdatePullReviewThread {
                 Action::Unresolved
             };
             activity::append(context, target, &input.actor, action)?;
+            webhooks::review_thread(
+                context,
+                record.pull,
+                record.number,
+                record.version,
+                record.resolved,
+            )?;
         }
         Ok(MutationResult::Success(
             UpdatePullReviewThreadOutcome::Updated(Box::new(record)),
@@ -408,6 +431,14 @@ impl Mutation for CreatePullReviewReply {
             &record.body,
         )?;
         let source = activity::append(context, target, &record.author, Action::Created)?;
+        webhooks::review_comment(
+            context,
+            record.pull,
+            record.thread,
+            Some(record.number),
+            record.version,
+            webhooks::CommentAction::Created,
+        )?;
         crate::cells::repository::collaboration::body_written(
             context,
             &source,
@@ -496,6 +527,14 @@ impl Mutation for UpdatePullReviewReply {
             };
             crate::cells::repository::search::contributions::edit(context, target, &record.body)?;
             let source = activity::append(context, target, &input.actor, Action::Updated)?;
+            webhooks::review_comment(
+                context,
+                record.pull,
+                record.thread,
+                Some(record.number),
+                record.version,
+                webhooks::CommentAction::Edited,
+            )?;
             crate::cells::repository::collaboration::body_written(
                 context,
                 &source,

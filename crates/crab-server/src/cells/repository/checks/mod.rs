@@ -244,6 +244,15 @@ impl Mutation for CreateCheckRun {
         }
         summary::refresh(context, &run.oid)?;
         advance_revision(context)?;
+        webhooks::check(context, &run, webhooks::CheckAction::Created)?;
+        let initial_action = match run.status {
+            1 => Some(webhooks::CheckAction::InProgress),
+            2 => Some(webhooks::CheckAction::Completed),
+            _ => None,
+        };
+        if let Some(action) = initial_action {
+            webhooks::check(context, &run, action)?;
+        }
         Ok(MutationResult::Success(CreateCheckRunOutcome::Created(
             Box::new(CheckRunDetail {
                 run,
@@ -351,6 +360,14 @@ impl Mutation for UpdateCheckRun {
         })?;
         summary::refresh(context, &run.oid)?;
         advance_revision(context)?;
+        let action = if run.status == 2 {
+            webhooks::CheckAction::Completed
+        } else if current.run.status != run.status && run.status == 1 {
+            webhooks::CheckAction::InProgress
+        } else {
+            webhooks::CheckAction::Updated
+        };
+        webhooks::check(context, &run, action)?;
         Ok(MutationResult::Success(UpdateCheckRunOutcome::Updated(
             Box::new(CheckRunDetail {
                 run,

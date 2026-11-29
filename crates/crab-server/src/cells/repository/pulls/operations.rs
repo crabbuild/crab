@@ -290,6 +290,8 @@ impl Mutation for UpdatePull {
         if let Some(value) = input.title {
             pull.title = value;
         }
+        let previous_labels = pull.label_ids.clone();
+        let prior_assignees = pull.assignees.clone();
         let previous_body = input
             .body
             .map(|body| std::mem::replace(&mut pull.body, body));
@@ -353,6 +355,12 @@ impl Mutation for UpdatePull {
                 )?;
             }
         }
+        webhooks::metadata(
+            context,
+            subject,
+            (&previous_labels, &pull.label_ids),
+            (&prior_assignees, &pull.assignees),
+        )?;
         if was_closed != (pull.state != PullState::Open) {
             let action = if pull.state == PullState::Open {
                 Action::Reopened

@@ -228,7 +228,11 @@ installation/repository/workflow binding. The Repository Cell keeps standalone
 and App results separate so a signing authority change requires a new result. Dispatch reservations and run binding live in
 `cells/repository/integrations/dispatches.rs`.
 `cells/repository/webhooks.rs` owns destination-bound subscriptions, leased
-deliveries, and bounded completed history. `server/webhooks.rs` rechecks each
+deliveries, and bounded completed history. `webhooks/events.rs` owns typed
+event operations, `webhooks/catalog.rs` supplies the UI and validation catalog,
+and `webhooks/producers.rs` adapts committed native mutations. Operation filters
+are enforced at the final queue boundary, including sync expansion.
+`server/webhooks.rs` rechecks each
 approved destination before signing and sending. Public Git ref writes from HTTP Git and the browser
 reserve before publication and recover through the immutable plan receipt.
 Branch/tag `create` and `delete` events share that reservation and verify each

@@ -270,6 +270,11 @@ impl Mutation for CreateMilestone {
         context.put_document(&key(number), &milestone)?;
         super::super::search::milestones::project(context, &milestone)?;
         advance_revision(context)?;
+        super::super::webhooks::milestone(
+            context,
+            &milestone,
+            super::super::webhooks::MilestoneAction::Created,
+        )?;
         Ok(MutationResult::Success(Decision::Applied(milestone)))
     }
 }
@@ -303,6 +308,19 @@ impl Mutation for EditMilestone {
             return Ok(MutationResult::Rejected(Decision::NameConflict));
         }
         let state = input.state.unwrap_or(current.state);
+        let action = if state != current.state {
+            if state == MilestoneState::Closed {
+                super::super::webhooks::MilestoneAction::Closed
+            } else {
+                super::super::webhooks::MilestoneAction::Opened
+            }
+        } else {
+            super::super::webhooks::MilestoneAction::Edited
+        };
+        let changed = state != current.state
+            || current.title != input.title
+            || current.description != input.description
+            || current.due_on != input.due_on;
         context.delete_document(&name_key(&current.title))?;
         context.delete_document(&state_key(current.state, current.number))?;
         if current.state != state {
@@ -321,6 +339,9 @@ impl Mutation for EditMilestone {
         context.put_document(&key(current.number), &current)?;
         super::super::search::milestones::project(context, &current)?;
         advance_revision(context)?;
+        if changed {
+            super::super::webhooks::milestone(context, &current, action)?;
+        }
         Ok(MutationResult::Success(Decision::Applied(current)))
     }
 }
