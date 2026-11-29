@@ -6,15 +6,19 @@ use serde_json::{Value, json};
 const ROOT: &str = "/api/repos/team/private";
 
 async fn seed(h: &Harness, cookie: &str) -> Value {
-    h.write(
-        Method::POST,
-        &format!("{ROOT}/labels"),
-        cookie,
-        json!({"request_id":uuid::Uuid::now_v7(),"name":"bug","color":"1d76db"}),
-    )
-    .await
-    .error_for_status()
-    .unwrap();
+    let label: Value = h
+        .write(
+            Method::POST,
+            &format!("{ROOT}/labels"),
+            cookie,
+            json!({"request_id":uuid::Uuid::now_v7(),"name":"triage","color":"1d76db"}),
+        )
+        .await
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
     h.write(
         Method::POST,
         &format!("{ROOT}/milestones"),
@@ -24,7 +28,7 @@ async fn seed(h: &Harness, cookie: &str) -> Value {
     .await
     .error_for_status()
     .unwrap();
-    json!({"label_ids":[1],"assignee_ids":[h.assignee_id(cookie,"Bob").await],"milestone":1})
+    json!({"label_ids":[label["id"]],"assignee_ids":[h.assignee_id(cookie,"Bob").await],"milestone":1})
 }
 fn input(metadata: Value) -> Value {
     json!({"request_id":uuid::Uuid::now_v7(),"title":"Plan the release","body":"One atomic creation","metadata":metadata})
@@ -46,7 +50,10 @@ async fn initial_issue_metadata_is_atomic_and_replay_does_not_restore_old_assign
     assert_eq!(response.status(), StatusCode::CREATED);
     let created: Value = response.json().await.unwrap();
     assert_eq!(created["version"], 1);
-    assert_eq!(created["labels"][0]["id"], 1);
+    assert_eq!(
+        created["labels"][0]["id"],
+        request["metadata"]["label_ids"][0]
+    );
     assert_eq!(
         created["assignees"][0]["id"],
         request["metadata"]["assignee_ids"][0]

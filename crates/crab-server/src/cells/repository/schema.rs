@@ -21,6 +21,7 @@ pub(in crate::cells) fn initialize(
             ));
         }
         context.install_schema(include_str!("../schema.sql"))?;
+        labels::initialize(context)?;
         projection::preparation::initialize(context)?;
         super::issues::lifecycle::initialize(context)?;
         super::pulls::lifecycle::initialize(context)?;

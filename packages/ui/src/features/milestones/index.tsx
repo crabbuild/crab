@@ -1,14 +1,25 @@
 import { useState } from "react";
+import { ArrowLeftIcon, SearchIcon } from "lucide-react";
+import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import {
+  Empty,
+  EmptyDescription,
+  EmptyHeader,
+  EmptyMedia,
+  EmptyTitle,
+} from "@/components/ui/empty";
 import {
   IssueOpenedIcon,
   IssueClosedIcon,
   GitPullRequestIcon,
   GitMergeIcon,
+  MilestoneIcon,
 } from "@primer/octicons-react";
 import { endpoint, navigate, useRequest, type Repository } from "@/lib/api";
 import { useMutation } from "@/components/discussion/mutations";
 import { DiscussionMarkdown } from "@/components/discussion/markdown";
+import { RelativeTime } from "@/components/discussion/time";
 import { repoHref, repositoryRoute } from "@/lib/repository-route";
 import { Link } from "@/components/navigation/link";
 import { Result } from "@/components/request/result";
@@ -118,14 +129,21 @@ function MilestoneList({ repo, url }: { repo: Repository; url: URL }) {
                 ))}
               </ul>
             ) : (
-              <div className="notice milestone-empty">
-                <h3>No {state === "all" ? "" : `${state} `}milestones</h3>
-                <p>
-                  {state === "open"
-                    ? "Create a milestone to bring related work together and track completion."
-                    : "Milestones matching this state will appear here."}
-                </p>
-              </div>
+              <Empty className="min-h-56 py-12 panel">
+                <EmptyHeader>
+                  <EmptyMedia variant="icon">
+                    <MilestoneIcon aria-hidden="true" />
+                  </EmptyMedia>
+                  <EmptyTitle role="heading" aria-level={3}>
+                    No {state === "all" ? "" : `${state} `}milestones
+                  </EmptyTitle>
+                  <EmptyDescription>
+                    {state === "open"
+                      ? "Create a milestone to bring related work together and track completion."
+                      : "Milestones matching this state will appear here."}
+                  </EmptyDescription>
+                </EmptyHeader>
+              </Empty>
             )}
             <div className="discussion-pagination">
               {before && (
@@ -176,8 +194,12 @@ function MilestoneDetailPage({
     return <p className="notice error">Milestone not found.</p>;
   return (
     <section className="milestones-page">
-      <Link href={repoHref(repo, { view: "milestones" })}>
-        ← All milestones
+      <Link
+        className="milestone-back-link"
+        href={repoHref(repo, { view: "milestones" })}
+      >
+        <ArrowLeftIcon size={14} aria-hidden="true" />
+        Back to milestones
       </Link>
       <Result state={resource} timingLabel="Milestone">
         {({ milestone, can_manage }) =>
@@ -194,50 +216,88 @@ function MilestoneDetailPage({
             />
           ) : (
             <>
-              <div className="issues-heading">
-                <h1>{milestone.title}</h1>
-                {can_manage && !repo.archived && (
-                  <Button
-                    variant="outline"
-                    disabled={mutation.pending}
-                    onClick={() => setEditing(true)}
+              <header className="milestone-detail-header">
+                <div className="milestone-detail-heading">
+                  <h1>{milestone.title}</h1>
+                  <div className="milestone-detail-actions">
+                    {can_manage && !repo.archived && (
+                      <>
+                        <Button
+                          variant="outline"
+                          size="sm"
+                          disabled={mutation.pending}
+                          onClick={() => setEditing(true)}
+                        >
+                          Edit
+                        </Button>
+                        <Button
+                          variant="outline"
+                          size="sm"
+                          disabled={mutation.pending}
+                          onClick={async () => {
+                            const value = await mutation.run<Milestone>(
+                              endpoint(repo, `milestones/${number}`),
+                              "PATCH",
+                              {
+                                version: milestone.version,
+                                title: milestone.title,
+                                description: milestone.description,
+                                due_on: milestone.due_on,
+                                state:
+                                  milestone.state === "open"
+                                    ? "closed"
+                                    : "open",
+                              },
+                            );
+                            if (value) resource.retry();
+                          }}
+                        >
+                          {milestone.state === "open"
+                            ? "Close milestone"
+                            : "Reopen milestone"}
+                        </Button>
+                      </>
+                    )}
+                    {!repo.archived && !repo.public_read_only && (
+                      <Button
+                        variant="default"
+                        size="sm"
+                        onClick={() =>
+                          navigate(
+                            repoHref(repo, { view: "issues", issue: "new" }),
+                          )
+                        }
+                      >
+                        New issue
+                      </Button>
+                    )}
+                  </div>
+                </div>
+                <div className="milestone-detail-meta">
+                  <Badge
+                    variant={
+                      milestone.state === "open" ? "success" : "secondary"
+                    }
                   >
-                    Edit milestone
-                  </Button>
+                    {milestone.state === "open" ? "Open" : "Closed"}
+                  </Badge>
+                  <MilestoneDate milestone={milestone} />
+                  <span className="muted" aria-hidden="true">
+                    ·
+                  </span>
+                  <span className="muted">
+                    Last updated <RelativeTime value={milestone.updated_at} />
+                  </span>
+                </div>
+                {milestone.description.trim() && (
+                  <div className="milestone-detail-description">
+                    <DiscussionMarkdown>
+                      {milestone.description}
+                    </DiscussionMarkdown>
+                  </div>
                 )}
-              </div>
-              <div className="milestone-details">
-                <span className={`milestone-state ${milestone.state}`}>
-                  {milestone.state === "open" ? "Open" : "Closed"}
-                </span>
-                <MilestoneDate milestone={milestone} />
-              </div>
-              <MilestoneProgress milestone={milestone} />
-              <DiscussionMarkdown>{milestone.description}</DiscussionMarkdown>
-              {can_manage && !repo.archived && (
-                <Button
-                  variant="outline"
-                  disabled={mutation.pending}
-                  onClick={async () => {
-                    const value = await mutation.run<Milestone>(
-                      endpoint(repo, `milestones/${number}`),
-                      "PATCH",
-                      {
-                        version: milestone.version,
-                        title: milestone.title,
-                        description: milestone.description,
-                        due_on: milestone.due_on,
-                        state: milestone.state === "open" ? "closed" : "open",
-                      },
-                    );
-                    if (value) resource.retry();
-                  }}
-                >
-                  {milestone.state === "open"
-                    ? "Close milestone"
-                    : "Reopen milestone"}
-                </Button>
-              )}
+                <MilestoneProgress milestone={milestone} compact />
+              </header>
               {mutation.error && (
                 <p className="notice error" role="alert">
                   {mutation.error}{" "}
@@ -246,7 +306,7 @@ function MilestoneDetailPage({
                   </Button>
                 </p>
               )}
-              <MilestoneWork repo={repo} number={number} />
+              <MilestoneWork repo={repo} milestone={milestone} />
             </>
           )
         }
@@ -264,79 +324,167 @@ interface MilestoneWorkPage {
   next: number | null;
 }
 
-function MilestoneWork({ repo, number }: { repo: Repository; number: number }) {
+function MilestoneWork({
+  repo,
+  milestone,
+}: {
+  repo: Repository;
+  milestone: Milestone;
+}) {
   const [before, setBefore] = useState<string>();
-  const resource = useRequest<MilestoneWorkPage>(
-    endpoint(repo, `milestones/${number}/items`, { before }),
+  const [stateFilter, setStateFilter] = useState<"open" | "closed">(() =>
+    milestone.open_count === 0 && milestone.closed_count > 0
+      ? "closed"
+      : "open",
   );
+  const resource = useRequest<MilestoneWorkPage>(
+    endpoint(repo, `milestones/${milestone.number}/items`, { before }),
+  );
+  const hasAnyItems = milestone.open_count > 0 || milestone.closed_count > 0;
   return (
-    <section className="milestone-work">
-      <h2>Issues and pull requests</h2>
-      <p className="muted">Recently assigned</p>
-      <Result state={resource} timingLabel="Milestone work">
-        {(page) => (
-          <>
-            {page.items.length ? (
-              <ul className="milestone-work-list panel">
-                {page.items.map((item) => {
-                  const Icon =
-                    item.subject.kind === "issue"
-                      ? item.state === "open"
-                        ? IssueOpenedIcon
-                        : IssueClosedIcon
-                      : item.state === "merged"
-                        ? GitMergeIcon
-                        : GitPullRequestIcon;
-                  const href =
-                    item.subject.kind === "issue"
-                      ? repoHref(repo, {
-                          view: "issues",
-                          issue: String(item.subject.number),
-                        })
-                      : repoHref(repo, {
-                          view: "pulls",
-                          pull: String(item.subject.number),
-                        });
-                  return (
-                    <li key={`${item.subject.kind}/${item.subject.number}`}>
-                      <Icon aria-hidden="true" />
-                      <div>
-                        <Link href={href}>{item.title}</Link>
-                        <p className="muted">
-                          {item.subject.kind === "issue"
-                            ? "Issue"
-                            : "Pull request"}{" "}
-                          #{item.subject.number} · {item.state}
-                        </p>
-                      </div>
-                    </li>
-                  );
-                })}
-              </ul>
-            ) : (
-              <p className="notice">
-                No work assigned. Choose this milestone in an issue or pull
-                request’s sidebar.
-              </p>
-            )}
-            <div className="discussion-pagination">
-              {before && (
-                <Button variant="outline" onClick={() => setBefore(undefined)}>
-                  First page
-                </Button>
-              )}
-              {page.next !== null && (
-                <Button
-                  variant="outline"
-                  onClick={() => setBefore(String(page.next))}
-                >
-                  Older assignments
-                </Button>
-              )}
-            </div>
-          </>
-        )}
-      </Result>
+    <section className="milestone-work" aria-label="Milestone work">
+      <div className="milestone-work-panel panel">
+        <div className="milestone-work-toolbar">
+          <div
+            className="milestone-work-tabs"
+            role="group"
+            aria-label="Filter milestone work by state"
+          >
+            <button
+              type="button"
+              className="milestone-work-tab"
+              aria-pressed={stateFilter === "open"}
+              onClick={() => setStateFilter("open")}
+            >
+              Open
+              <Badge variant="secondary">{milestone.open_count}</Badge>
+            </button>
+            <button
+              type="button"
+              className="milestone-work-tab"
+              aria-pressed={stateFilter === "closed"}
+              onClick={() => setStateFilter("closed")}
+            >
+              Closed
+              <Badge variant="secondary">{milestone.closed_count}</Badge>
+            </button>
+          </div>
+          <Link
+            className="milestone-work-browse"
+            href={repoHref(repo, {
+              view: "issues",
+              q: `milestone:${JSON.stringify(milestone.title)}`,
+            })}
+          >
+            View in issues
+          </Link>
+        </div>
+        <Result state={resource} timingLabel="Milestone work">
+          {(page) => {
+            const visible = page.items.filter((item) =>
+              stateFilter === "open"
+                ? item.state === "open"
+                : item.state !== "open",
+            );
+            return (
+              <>
+                {visible.length ? (
+                  <ul className="milestone-work-list">
+                    {visible.map((item) => {
+                      const Icon =
+                        item.subject.kind === "issue"
+                          ? item.state === "open"
+                            ? IssueOpenedIcon
+                            : IssueClosedIcon
+                          : item.state === "merged"
+                            ? GitMergeIcon
+                            : GitPullRequestIcon;
+                      const href =
+                        item.subject.kind === "issue"
+                          ? repoHref(repo, {
+                              view: "issues",
+                              issue: String(item.subject.number),
+                            })
+                          : repoHref(repo, {
+                              view: "pulls",
+                              pull: String(item.subject.number),
+                            });
+                      return (
+                        <li key={`${item.subject.kind}/${item.subject.number}`}>
+                          <span
+                            className={`discussion-row-status ${item.subject.kind === "pull" ? "pull" : "issue"}-status-icon ${item.state}`}
+                            role="img"
+                            aria-label={item.state}
+                          >
+                            <Icon />
+                          </span>
+                          <div>
+                            <Link className="issue-link" href={href}>
+                              {item.title}
+                            </Link>
+                            <p className="muted">
+                              {item.subject.kind === "issue"
+                                ? "Issue"
+                                : "Pull request"}{" "}
+                              #{item.subject.number} · {item.state}
+                            </p>
+                          </div>
+                        </li>
+                      );
+                    })}
+                  </ul>
+                ) : (
+                  <Empty className="min-h-56 py-12">
+                    <EmptyHeader>
+                      <EmptyMedia variant="icon">
+                        {hasAnyItems ? (
+                          <SearchIcon aria-hidden="true" />
+                        ) : (
+                          <IssueOpenedIcon aria-hidden="true" />
+                        )}
+                      </EmptyMedia>
+                      <EmptyTitle role="heading" aria-level={3}>
+                        {hasAnyItems
+                          ? stateFilter === "open"
+                            ? "No open items in this milestone"
+                            : "No closed items in this milestone"
+                          : "No issues or pull requests yet"}
+                      </EmptyTitle>
+                      <EmptyDescription>
+                        {hasAnyItems
+                          ? stateFilter === "open"
+                            ? "Switch to Closed above to view completed work assigned to this milestone."
+                            : "Switch to Open above to view active work assigned to this milestone."
+                          : "Assign issues or pull requests to this milestone from their sidebar, or create a new issue to get started."}
+                      </EmptyDescription>
+                    </EmptyHeader>
+                  </Empty>
+                )}
+                {(before || page.next !== null) && (
+                  <div className="discussion-pagination">
+                    {before && (
+                      <Button
+                        variant="outline"
+                        onClick={() => setBefore(undefined)}
+                      >
+                        First page
+                      </Button>
+                    )}
+                    {page.next !== null && (
+                      <Button
+                        variant="outline"
+                        onClick={() => setBefore(String(page.next))}
+                      >
+                        Older assignments
+                      </Button>
+                    )}
+                  </div>
+                )}
+              </>
+            );
+          }}
+        </Result>
+      </div>
     </section>
   );
 }

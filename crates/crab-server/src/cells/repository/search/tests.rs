@@ -21,25 +21,36 @@ async fn fixture(
         subject: "alice".into(),
         name: "Alice Smith".into(),
     };
-    for name in ["help wanted", "a,b", "bug"] {
-        let result = cell
-            .client
-            .command::<CreateLabel>(
-                &cell.target,
-                crate::app::mutation_identity().unwrap(),
-                CreateLabelInput {
-                    submission_id: *uuid::Uuid::now_v7().as_bytes(),
-                    author: author.clone(),
-                    name: name.into(),
-                    color: "abcdef".into(),
-                    description: None,
-                },
-            )
-            .await
-            .unwrap()
-            .output;
-        assert!(matches!(result, CreateLabelOutcome::Created(_)));
-    }
+    let help_wanted = cell
+        .client
+        .query::<ListLabels>(&cell.target, None, ())
+        .await
+        .unwrap()
+        .output
+        .labels
+        .into_iter()
+        .find(|label| label.name == "help wanted")
+        .unwrap()
+        .number;
+    let CreateLabelOutcome::Created(comma) = cell
+        .client
+        .command::<CreateLabel>(
+            &cell.target,
+            crate::app::mutation_identity().unwrap(),
+            CreateLabelInput {
+                submission_id: *uuid::Uuid::now_v7().as_bytes(),
+                author: author.clone(),
+                name: "a,b".into(),
+                color: "abcdef".into(),
+                description: None,
+            },
+        )
+        .await
+        .unwrap()
+        .output
+    else {
+        panic!("label not created");
+    };
     let created = cell
         .client
         .command::<CreateIssue>(
@@ -72,7 +83,7 @@ async fn fixture(
                 title: None,
                 body: None,
                 state: None,
-                label_ids: Some(vec![1, 2]),
+                label_ids: Some(vec![help_wanted, comma.number]),
                 assignees: None,
             },
         )
@@ -210,23 +221,14 @@ async fn native_issue_and_pull_search_share_labels_boolean_logic_and_readiness()
     };
     let label = cell
         .client
-        .command::<CreateLabel>(
-            &cell.target,
-            crate::app::mutation_identity().unwrap(),
-            CreateLabelInput {
-                submission_id: *Uuid::now_v7().as_bytes(),
-                author: author.clone(),
-                name: "Help wanted".into(),
-                color: "abcdef".into(),
-                description: None,
-            },
-        )
+        .query::<ListLabels>(&cell.target, None, ())
         .await
         .unwrap()
-        .output;
-    let CreateLabelOutcome::Created(label) = label else {
-        panic!("label not created")
-    };
+        .output
+        .labels
+        .into_iter()
+        .find(|label| label.name == "help wanted")
+        .unwrap();
     for index in 0..3 {
         let title = if index == 2 {
             "Other work"

@@ -106,8 +106,9 @@ async fn label_deltas_ignore_retired_assignments_on_both_discussion_kinds() {
         .repository(server.repositories.values()[0].id)
         .unwrap();
     seed(&cell).await;
+    let mut ids = Vec::with_capacity(2);
     for name in ["retired", "current"] {
-        write::<CreateLabel>(
+        let CreateLabelOutcome::Created(label) = write::<CreateLabel>(
             &cell,
             CreateLabelInput {
                 submission_id: *Uuid::now_v7().as_bytes(),
@@ -117,12 +118,17 @@ async fn label_deltas_ignore_retired_assignments_on_both_discussion_kinds() {
                 description: None,
             },
         )
-        .await;
+        .await
+        else {
+            panic!("label creation failed");
+        };
+        ids.push(label.number);
     }
+    let (retired, current) = (ids[0], ids[1]);
     let change = input(
         selected(&cell, 1).await,
         Action::Labels {
-            add: vec![1],
+            add: vec![retired],
             remove: vec![],
         },
     );
@@ -130,7 +136,7 @@ async fn label_deltas_ignore_retired_assignments_on_both_discussion_kinds() {
     write::<DeleteLabel>(
         &cell,
         DeleteLabelInput {
-            number: 1,
+            number: retired,
             version: 1,
         },
     )
@@ -138,13 +144,19 @@ async fn label_deltas_ignore_retired_assignments_on_both_discussion_kinds() {
     let change = input(
         selected(&cell, 2).await,
         Action::Labels {
-            add: vec![2],
+            add: vec![current],
             remove: vec![],
         },
     );
     assert_eq!(applied(write::<Edit>(&cell, change).await), 2);
-    assert_eq!(read::<GetIssue>(&cell, 1).await.unwrap().label_ids, [2]);
-    assert_eq!(read::<GetPull>(&cell, 1).await.unwrap().label_ids, [2]);
+    assert_eq!(
+        read::<GetIssue>(&cell, 1).await.unwrap().label_ids,
+        [current]
+    );
+    assert_eq!(
+        read::<GetPull>(&cell, 1).await.unwrap().label_ids,
+        [current]
+    );
     fixtures::close(&server).await;
 }
 
@@ -224,8 +236,9 @@ async fn metadata_deltas_preserve_other_values_and_milestone_versions_fence_chan
         .repository(server.repositories.values()[0].id)
         .unwrap();
     seed(&cell).await;
+    let mut ids = Vec::with_capacity(2);
     for name in ["first", "second"] {
-        write::<CreateLabel>(
+        let CreateLabelOutcome::Created(label) = write::<CreateLabel>(
             &cell,
             CreateLabelInput {
                 submission_id: *Uuid::now_v7().as_bytes(),
@@ -235,12 +248,17 @@ async fn metadata_deltas_preserve_other_values_and_milestone_versions_fence_chan
                 description: None,
             },
         )
-        .await;
+        .await
+        else {
+            panic!("label creation failed");
+        };
+        ids.push(label.number);
     }
+    let (first, second) = (ids[0], ids[1]);
     for (version, add, remove) in [
-        (1, vec![1], vec![]),
-        (2, vec![2], vec![]),
-        (3, vec![], vec![1]),
+        (1, vec![first], vec![]),
+        (2, vec![second], vec![]),
+        (3, vec![], vec![first]),
     ] {
         let change = input(
             selected(&cell, version).await,
@@ -248,8 +266,11 @@ async fn metadata_deltas_preserve_other_values_and_milestone_versions_fence_chan
         );
         assert_eq!(applied(write::<Edit>(&cell, change).await), 2);
     }
-    assert_eq!(read::<GetIssue>(&cell, 1).await.unwrap().label_ids, [2]);
-    assert_eq!(read::<GetPull>(&cell, 1).await.unwrap().label_ids, [2]);
+    assert_eq!(
+        read::<GetIssue>(&cell, 1).await.unwrap().label_ids,
+        [second]
+    );
+    assert_eq!(read::<GetPull>(&cell, 1).await.unwrap().label_ids, [second]);
     let person = Assignee {
         id: Uuid::now_v7(),
         name: "Person".into(),

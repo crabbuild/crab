@@ -1,23 +1,42 @@
 import type { Milestone } from "./model";
 
-export function MilestoneProgress({ milestone }: { milestone: Milestone }) {
+export function MilestoneProgress({
+  milestone,
+  compact = false,
+}: {
+  milestone: Milestone;
+  compact?: boolean;
+}) {
   const total = milestone.open_count + milestone.closed_count;
   const percent = total
     ? Math.round((milestone.closed_count / total) * 100)
     : 0;
+  const track = (
+    <div
+      className="milestone-progress-track"
+      role="progressbar"
+      aria-label={`${milestone.title} progress`}
+      aria-valuemin={0}
+      aria-valuemax={100}
+      aria-valuenow={percent}
+      aria-valuetext={`${milestone.closed_count} of ${total} completed`}
+    >
+      <span style={{ width: `${percent}%` }} />
+    </div>
+  );
+  if (compact) {
+    return (
+      <div className="milestone-progress milestone-progress-inline">
+        <span className="milestone-progress-summary">
+          <strong>{percent}%</strong> complete
+        </span>
+        {track}
+      </div>
+    );
+  }
   return (
     <div className="milestone-progress">
-      <div
-        className="milestone-progress-track"
-        role="progressbar"
-        aria-label={`${milestone.title} progress`}
-        aria-valuemin={0}
-        aria-valuemax={100}
-        aria-valuenow={percent}
-        aria-valuetext={`${milestone.closed_count} of ${total} completed`}
-      >
-        <span style={{ width: `${percent}%` }} />
-      </div>
+      {track}
       <p className="muted">
         <strong>{percent}%</strong> complete
         <span>

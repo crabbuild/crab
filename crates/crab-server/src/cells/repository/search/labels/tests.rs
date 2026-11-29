@@ -179,23 +179,26 @@ async fn native_label_choices_search_the_whole_catalog_and_follow_assignments_re
         .unwrap()
         .repository(server.repositories.values()[0].id)
         .unwrap();
+    let mut created = Vec::with_capacity(24);
     for index in 0..24 {
-        assert!(matches!(
-            write::<CreateLabel>(
-                &cell,
-                CreateLabelInput {
-                    submission_id: *Uuid::now_v7().as_bytes(),
-                    author: author(),
-                    name: format!("Label {index:02}"),
-                    color: "abcdef".into(),
-                    description: Some("Useful context".into())
-                }
-            )
-            .await,
-            CreateLabelOutcome::Created(_)
-        ));
+        let CreateLabelOutcome::Created(label) = write::<CreateLabel>(
+            &cell,
+            CreateLabelInput {
+                submission_id: *Uuid::now_v7().as_bytes(),
+                author: author(),
+                name: format!("Label {index:02}"),
+                color: "abcdef".into(),
+                description: Some("Useful context".into()),
+            },
+        )
+        .await
+        else {
+            panic!("label creation failed");
+        };
+        created.push(label.number);
     }
-    for (number, labels) in [(1, vec![1]), (2, vec![1, 24]), (3, vec![])] {
+    let (first, last) = (created[0], created[23]);
+    for (number, labels) in [(1, vec![first]), (2, vec![first, last]), (3, vec![])] {
         write::<CreateIssue>(
             &cell,
             CreateIssueInput {
@@ -229,7 +232,7 @@ async fn native_label_choices_search_the_whole_catalog_and_follow_assignments_re
     assert_eq!(all.items.len(), 20);
     assert!(all.truncated);
     let one = options(&cell, "is:open", "label 23").await;
-    assert_eq!(one.items[0].number, 24);
+    assert_eq!(one.items[0].number, last);
     assert_eq!(one.items[0].description.as_deref(), Some("Useful context"));
     assert!(!one.truncated);
     assert_eq!(count(&cell, one.items[0].choice.query.clone()).await, 1);
@@ -249,7 +252,7 @@ async fn native_label_choices_search_the_whole_catalog_and_follow_assignments_re
     write::<UpdateLabel>(
         &cell,
         UpdateLabelInput {
-            number: 24,
+            number: last,
             version: 1,
             name: "New name".into(),
             color: "ff0000".into(),
@@ -266,7 +269,7 @@ async fn native_label_choices_search_the_whole_catalog_and_follow_assignments_re
         write::<DeleteLabel>(
             &cell,
             DeleteLabelInput {
-                number: 24,
+                number: last,
                 version: 2
             }
         )
@@ -304,7 +307,7 @@ async fn native_label_choices_search_the_whole_catalog_and_follow_assignments_re
             body: None,
             state: None,
             reopen_available: false,
-            label_ids: Some(vec![1]),
+            label_ids: Some(vec![first]),
             assignees: None,
         },
     )

@@ -192,6 +192,15 @@ test("repository metadata can be managed and assigned to an issue", async ({
   });
 
   await page.goto("/team/project/labels");
+  await expect(
+    page.getByRole("heading", { name: "No labels yet" }),
+  ).toBeVisible();
+  await expect(
+    page.getByText(
+      "Create a label above to categorize and filter issues and pull requests.",
+    ),
+  ).toBeVisible();
+  await expectNoAccessibilityViolations(page);
   await page.getByLabel("Name", { exact: true }).fill("bug");
 
   // Pick color via interactive popover (predefined swatches + HSV sliders)
@@ -268,5 +277,12 @@ test("repository metadata can be managed and assigned to an issue", async ({
   await page.goto("/team/project/labels");
   page.once("dialog", (dialog) => dialog.accept());
   await page.getByRole("button", { name: "Delete", exact: true }).click();
-  await expect(page.getByText("No labels yet")).toBeVisible();
+  await expect(
+    page.getByRole("heading", { name: "No labels yet" }),
+  ).toBeVisible();
+  await expect(
+    page.getByText(
+      "Create a label above to categorize and filter issues and pull requests.",
+    ),
+  ).toBeVisible();
 });

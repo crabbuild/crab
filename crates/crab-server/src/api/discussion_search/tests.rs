@@ -129,10 +129,10 @@ async fn completion_uses_authorized_repository_labels_and_bounds_cursor_input() 
     let cookie = h.login().await;
     let root = "/api/repos/team/private";
     let response = h.write(reqwest::Method::POST, &format!("{root}/labels"), &cookie, json!({
-        "request_id": uuid::Uuid::now_v7(), "name":"Help wanted", "color":"abcdef", "description":"First contribution",
+        "request_id": uuid::Uuid::now_v7(), "name":"Needs triage", "color":"abcdef", "description":"First contribution",
     })).await;
     assert_eq!(response.status(), StatusCode::CREATED);
-    let query = "🦀 label:he";
+    let query = "🦀 label:ne";
     let cursor = query.encode_utf16().count().to_string();
     let response = h
         .http
@@ -144,7 +144,7 @@ async fn completion_uses_authorized_repository_labels_and_bounds_cursor_input() 
         .unwrap();
     assert_eq!(response.status(), StatusCode::OK);
     let response: Value = response.json().await.unwrap();
-    assert_eq!(response["items"][0]["value"], "label:\"Help wanted\"");
+    assert_eq!(response["items"][0]["value"], "label:\"Needs triage\"");
     assert_eq!(
         (response["start"].as_u64(), response["end"].as_u64()),
         (Some(3), Some(11))
@@ -546,7 +546,7 @@ async fn label_choices_preserve_query_destinations_and_recheck_durable_access() 
             &cookie,
             json!({
                 "request_id": uuid::Uuid::now_v7(),
-                "name": "Help wanted",
+                "name": "Needs triage",
                 "color": "abcdef",
                 "description": "Good first issue",
             }),
@@ -579,7 +579,7 @@ async fn label_choices_preserve_query_destinations_and_recheck_durable_access() 
         .http
         .get(format!("{}{root}/discussion-search/labels", h.origin))
         .header(header::COOKIE, &cookie)
-        .query(&[("query", "is:open"), ("search", "wanted")])
+        .query(&[("query", "is:open"), ("search", "triage")])
         .send()
         .await
         .unwrap()
@@ -588,7 +588,7 @@ async fn label_choices_preserve_query_destinations_and_recheck_durable_access() 
         .json::<Value>()
         .await
         .unwrap();
-    assert_eq!(response["items"][0]["title"], "Help wanted");
+    assert_eq!(response["items"][0]["title"], "Needs triage");
     assert_eq!(response["items"][0]["description"], "Good first issue");
     assert_eq!(response["items"][0]["color"], "abcdef");
     for (field, matching) in [("query", 1), ("exclude_query", 0)] {
