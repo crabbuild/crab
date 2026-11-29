@@ -503,3 +503,74 @@ mod shutdown_tests {
         }
     }
 }
+
+// Capture SDK services behind one metrics callback so handler thread-safety
+// checks do not traverse the execution domain and its recursive worker graph.
+pub(crate) fn metrics(services: &cellar::sdk::HostServices) -> String {
+    use std::sync::atomic::Ordering;
+    let mut body = String::new();
+    let work = services.application_work();
+    let resources = services.sample_metrics();
+    body.push_str(&services.event_metrics().prometheus());
+    body.push_str(&format!("# TYPE crab_cellar_pending_events gauge\ncrab_cellar_pending_events {}\n# TYPE crab_cellar_retired_events_total counter\ncrab_cellar_retired_events_total {}\n# TYPE crab_cellar_rss_bytes gauge\ncrab_cellar_rss_bytes {}\n# TYPE crab_cellar_open_file_descriptors gauge\ncrab_cellar_open_file_descriptors {}\n", work.pending_events, work.retired_events, resources.rss_bytes, resources.open_fds));
+    if let Some(load) = services.node_load() {
+        for (name, kind, value) in [
+            (
+                "owned_cells",
+                "gauge",
+                load.owned_cells.load(Ordering::Acquire).to_string(),
+            ),
+            (
+                "resident_cells",
+                "gauge",
+                load.resident_cells.load(Ordering::Acquire).to_string(),
+            ),
+            (
+                "restoring_cells",
+                "gauge",
+                load.restoring.load(Ordering::Acquire).to_string(),
+            ),
+            (
+                "ownership_confirmed",
+                "gauge",
+                u8::from(load.ownership_confirmed.load(Ordering::Acquire)).to_string(),
+            ),
+            (
+                "memory_pressured",
+                "gauge",
+                u8::from(load.pressured.load(Ordering::Acquire)).to_string(),
+            ),
+            (
+                "native_draining",
+                "gauge",
+                u8::from(load.draining.load(Ordering::Acquire)).to_string(),
+            ),
+            (
+                "shed_cells_total",
+                "counter",
+                load.shed_cells.load(Ordering::Acquire).to_string(),
+            ),
+        ] {
+            body.push_str(&format!(
+                "# TYPE crab_cellar_{name} {kind}\ncrab_cellar_{name} {value}\n"
+            ));
+        }
+    }
+    body
+}
+
+// Fixtures retain native drain without exposing the SDK node graph to every
+// handler thread-safety proof. The runtime remains the shutdown owner.
+#[cfg(test)]
+#[async_trait::async_trait]
+pub(crate) trait TestShutdown: Send + Sync {
+    async fn shutdown(&self) -> crate::Result<()>;
+}
+
+#[cfg(test)]
+#[async_trait::async_trait]
+impl TestShutdown for TestRuntime {
+    async fn shutdown(&self) -> crate::Result<()> {
+        TestRuntime::shutdown(self).await
+    }
+}

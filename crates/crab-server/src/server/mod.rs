@@ -40,9 +40,9 @@ pub(crate) struct Server {
     pub(crate) repositories: RepositorySet,
     pub(crate) runtime: Arc<RemoteGitRuntime>,
     pub(crate) cells: Option<Arc<crate::cells::CellClient>>,
-    pub(crate) cell_services: Option<Arc<cellar::sdk::HostServices>>,
+    pub(crate) cell_metrics: Option<Arc<dyn Fn() -> String + Send + Sync>>,
     #[cfg(test)]
-    pub(crate) cell_test_runtime: Option<Arc<crate::cells::runtime::TestRuntime>>,
+    pub(crate) cell_test_runtime: Option<Arc<dyn crate::cells::runtime::TestShutdown>>,
     pub(crate) shutdown_mode: tokio::sync::watch::Sender<cellar::sdk::ShutdownMode>,
     pub(crate) options: RepositoryOptions,
     pub(crate) cursor_key: [u8; 32],
@@ -90,7 +90,7 @@ impl Server {
             repositories,
             runtime: Arc::new(runtime),
             cells: None,
-            cell_services: None,
+            cell_metrics: None,
             cell_test_runtime: None,
             shutdown_mode: tokio::sync::watch::channel(cellar::sdk::ShutdownMode::Preserve).0,
             options: RepositoryOptions::default(),
@@ -408,7 +408,10 @@ pub async fn serve(config: Config) -> Result<()> {
         repositories: repositories.into(),
         runtime: runtime.clone(),
         cells: Some(started.client.clone()),
-        cell_services: Some(node.services()),
+        cell_metrics: Some({
+            let services = node.services();
+            Arc::new(move || crate::cells::runtime::metrics(&services))
+        }),
         shutdown_mode: tokio::sync::watch::channel(cellar::sdk::ShutdownMode::Preserve).0,
         options,
         #[cfg(test)]
