@@ -46,7 +46,7 @@ export interface DraftCheckpoint {
   content: string;
 }
 export interface DraftRecord {
-  format: 1;
+  format: 2;
   account: string;
   project: string | null;
   item: string;
@@ -76,7 +76,7 @@ function prefix(account: string, scope: DraftScope) {
     "repo" in scope.target
       ? `repository:${scope.target.repo.id}`
       : `organization:${scope.target.organization}`;
-  return `crab.projects.draft.v1:${encodeURIComponent(account)}:${target}:${scope.project ?? "new"}:`;
+  return `crab.projects.draft.v2:${encodeURIComponent(account)}:${target}:${scope.project ?? "new"}:`;
 }
 export function draftKey(
   account: string,
@@ -219,7 +219,7 @@ export function readDraft(
   const value: unknown = JSON.parse(raw);
   if (
     !object(value) ||
-    value.format !== 1 ||
+    value.format !== 2 ||
     value.account !== account ||
     value.project !== scope.project ||
     value.item !== (scope.item ?? "new") ||
@@ -259,7 +259,7 @@ export function draftContent(
   data: DraftData,
 ) {
   return JSON.stringify({
-    format: 1,
+    format: 2,
     account,
     project: scope.project,
     item: scope.item ?? "new",

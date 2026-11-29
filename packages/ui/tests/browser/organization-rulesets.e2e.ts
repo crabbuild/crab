@@ -46,6 +46,7 @@ test("owners target repositories and repository admins see inherited rules as re
     route.fulfill({
       json: {
         authenticated: true,
+        account: null,
         mode: "local",
         user: null,
         csrf: "fixture-csrf",

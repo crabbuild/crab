@@ -5,7 +5,7 @@ use serde_json::{Value, json};
 
 #[tokio::test]
 async fn authors_use_current_public_profiles_without_exposing_private_keys_or_changing_source() {
-    let h = Harness::new_unprepared(false).await;
+    let h = Harness::new(false).await;
     let alice = h.login().await;
     let root = "/api/repos/team/private/issues";
     // Seed historical canonical data independently of the response enrichment.
@@ -32,21 +32,6 @@ async fn authors_use_current_public_profiles_without_exposing_private_keys_or_ch
         .unwrap();
     let source =
         serde_json::to_value(cells.query::<GetIssue>(repo, None, 1).await.unwrap().output).unwrap();
-    for path in [root.to_owned(), format!("{root}/1")] {
-        let unprepared = h
-            .http
-            .get(format!("{}{path}", h.origin))
-            .header(header::COOKIE, &alice)
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(unprepared.status(), StatusCode::SERVICE_UNAVAILABLE);
-        assert_eq!(
-            unprepared.json::<Value>().await.unwrap()["error"]["code"],
-            "directory_unavailable"
-        );
-    }
-    h.initialize_directory().await;
     assert_eq!(
         h.json(&format!("{root}/1"), &alice).await["author"],
         json!({"name":"Alice","profile":null})
@@ -216,11 +201,12 @@ async fn authors_use_current_public_profiles_without_exposing_private_keys_or_ch
     assert_eq!(scoped.status(), StatusCode::UNAUTHORIZED);
     *h.provider.mode.lock().await = "member".into();
     let bob = h.login().await;
+    let bob_account = h.account_id("bob-id").await;
     let members = h.server.repositories.values()[0]
         .config
         .members
         .iter()
-        .filter(|member| member.subject != "bob-id")
+        .filter(|member| member.account != bob_account)
         .cloned()
         .collect();
     h.server

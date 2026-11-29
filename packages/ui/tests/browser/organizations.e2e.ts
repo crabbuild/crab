@@ -93,6 +93,7 @@ async function fixture(page: Page) {
       return route.fulfill({
         json: {
           authenticated: true,
+          account: "01900000-0000-7000-8000-000000000501",
           mode: "oidc",
           csrf: "csrf",
           user: { issuer: "fixture", subject: "alice", name: "Alice" },
@@ -1436,6 +1437,7 @@ test("a 401 from deleted repositories or automation does not trigger an infinite
         json: sessionAuthenticated
           ? {
               authenticated: true,
+              account: null,
               mode: "local",
               user: null,
               csrf: null,
@@ -1443,6 +1445,7 @@ test("a 401 from deleted repositories or automation does not trigger an infinite
             }
           : {
               authenticated: false,
+              account: null,
               mode: "oidc",
               user: null,
               csrf: null,

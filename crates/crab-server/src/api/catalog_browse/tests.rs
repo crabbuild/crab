@@ -284,7 +284,7 @@ async fn personal_repository_browse_uses_stable_ownership_and_current_viewer_acc
     let repo = catalog.membership(&owner, "personal-a").await.unwrap();
     let mut members = repo.members;
     members.push(RepositoryMember {
-        subject: "bob-id".into(),
+        account: h.account_id("bob-id").await,
         name: "Bob".into(),
         access: RepositoryAccess::Read,
     });
@@ -419,7 +419,7 @@ async fn revoke_bob(h: &Harness, name: &str) {
             "team",
             name,
             vec![RepositoryMember {
-                subject: "alice-id".into(),
+                account: h.account_id("alice-id").await,
                 name: "Alice".into(),
                 access: RepositoryAccess::Admin,
             }],

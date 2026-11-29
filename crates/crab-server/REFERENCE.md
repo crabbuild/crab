@@ -342,6 +342,10 @@ The public listener serves `/livez`. Private mTLS management serves `/healthz`,
 `/readyz`, `/capacity`, `/integrityz`, and `/metrics`. Readiness checks catalog and
 native admission health plus repository read readiness. Startup verifies every
 ready repository's existing native application schema before public serving.
+Authenticated deployments also require the Directory's current prepared format.
+A missing, outdated or migrating Directory keeps readiness unavailable; probes
+neither initialize it nor contact the identity provider. Private Directory status,
+initialization and migration remain available while operators finish preparation.
 
 `cells metrics` fetches the private Prometheus sample. Crab exports HTTP,
 transfer, admission, catalog, and Git projection metrics; native event metrics
@@ -2152,12 +2156,600 @@ during the pass. A failed pass retains the prior complete proof for audit.
 
 ## Team sign-in
 
+The private `tenants` commands initialize the new native customer authority.
+The later source packet applies active-account eligibility during shared
+repository admission and discovery. The HTTP boundary includes local principals;
+local installation trust cannot enter bound customer repositories implicitly.
+Human credentials keep their current resource roles and ceilings only while the
+account is eligible in the repository's governing tenant scopes. An ineligible
+browser may retain explicit anonymous public reads, with identity and grants
+removed; a Git token cannot acquire anonymous read authority through that path.
+Imports recheck their captured account at role, property and publication stages.
+
+Later source applies the same cap to UUID-addressed visibility/deletion/transfer
+and incoming offers, including historical requester receipt reads. Organization
+HTTP authority now takes its organization UUID explicitly. Administration, teams,
+projects, repository creation and review-team lookups use that scoped check;
+organization discovery filters current member/invitation landings by eligibility.
+Selected policy-lease and publication checkpoints repeat the check after waiting.
+No atomic cancellation of already admitted work is claimed.
+
+These packets are uncompiled and unqualified. Connection trust, SSO freshness,
+scoped SCIM, notification delivery and credential approvals remain incomplete.
+Independent machine grants keep
+their existing lifecycle and still need tenant service policy. Reactivation does
+not yet implement fresh SSO/credential approval. Follow the
+[identity implementation plan](../../crab/docs/architecture/crab-server-identity-plan.md);
+this partial restriction is not an enterprise support claim.
+
+Human sessions and Git/PAT/S3 credentials retain a Directory account UUID.
+Organization grant lookup, profile operations and account preferences use that UUID rather than
+reconstructing the caller from login claims. Avatar, review availability and
+saved replies require an already registered account and preserve their saved
+versions. Local operators register through profile creation or private Directory
+administration before changing those preferences. Retained profile submission
+IDs continue to replay after renames. Direct catalog grants/ownership now use
+account UUIDs in unqualified source. Lifecycle revisions still retain provider
+keys; connection-aware sign-in and
+verified linking remain open.
+
+Prepare a private JSON input with `owner: {issuer, subject}` and `name`, then use
+the tenant UUID you intend to retain:
+
+```sh
+crab-server --config server.toml tenants bootstrap \
+  --tenant TENANT_UUID --input-file tenant.json
+crab-server --config server.toml tenants status \
+  --tenant TENANT_UUID --actor ADMINISTRATOR_ACCOUNT_UUID
+crab-server --config server.toml tenants bind-organization \
+  --tenant TENANT_UUID --organization ORGANIZATION_UUID \
+  --actor ADMINISTRATOR_AND_ORGANIZATION_OWNER_ACCOUNT_UUID
+crab-server --config server.toml tenants organization \
+  --tenant TENANT_UUID --organization ORGANIZATION_UUID \
+  --actor ADMINISTRATOR_ACCOUNT_UUID
+crab-server --config server.toml tenants audit \
+  --tenant TENANT_UUID --actor ADMINISTRATOR_ACCOUNT_UUID
+```
+
+Bootstrap returns the tenant and stable Directory administrator UUID. With
+authentication configured, the first administrator must use its exact issuer.
+An identical bootstrap is idempotent; a different bootstrap cannot replace an
+existing authority. Private requests use the existing fleet mTLS management
+transport, not public browser endpoints.
+
+`tenants account --tenant TENANT_UUID --actor ADMINISTRATOR_ACCOUNT_UUID
+--account ACCOUNT_UUID` reads eligibility, revision and incarnation. Register a
+target account with the existing private Directory command before using
+`tenants set-account --tenant TENANT_UUID --account ACCOUNT_UUID --input-file
+change.json`. Its JSON input is `{actor, expected_version, active, administrator}`;
+new accounts use version zero. Changes require a current active administrator,
+retain an active administrator, and commit their audit with the state. Read the
+current account after an uncertain CLI reply before submitting another change.
+Audit pages contain at most 50 events; pass `--after REVISION` using the returned
+`next`. Managed SCIM lifecycle and public tenant administration are later phases.
+
+Tenant status includes `availability: {enabled, revision}`. Fresh bootstrap is
+enabled. Stopping a tenant leaves private administrator recovery available and
+denies protected repository/organization access, including scoped deploy and
+automation credentials and captured human import workers. Anonymous public reads
+remain available. Re-enabling restores access only where the credential and its
+current resource grants still permit it; it does not issue new grants or rotate
+credentials. Connection approval and credential reapproval policy remain later
+work.
+
+Use `tenants set-availability --tenant TENANT_UUID --input-file change.json`
+through private mTLS management. Input is `{actor, expected_revision, enabled,
+reason}`; `expected_revision` is the **tenant status revision**, including account
+and connection changes. The reason must contain 1–512 characters. Every accepted
+intent advances that revision and commits its administrator, reason and previous/
+current availability in the tenant audit. An exact retry recovers the original
+outcome without applying its effect again, even after a later re-enable; a changed
+intent at the same revision conflicts. Current administrator authority is checked
+before recovery. Read status after an uncertain response before issuing a new
+intent.
+
+Update all serving peers before using this contract. A retained tenant with no
+availability document reports `availability: null`; protected runtime access
+fails closed until an administrator explicitly uses the same command at its
+current tenant revision to choose enabled or disabled. Missing state is never
+implicitly activated by startup, bootstrap replay or runtime reads. Malformed
+state is rejected and requires investigation, rather than being overwritten by
+this preparation. Tenant SQL format 1 and existing account incarnations remain
+unchanged.
+
+`tenants set-connection --tenant TENANT_UUID --connection CONNECTION_UUID
+--input-file connection.json` saves a provider draft. Use a fresh connection UUID
+and `expected_version: 0` for its first write; later writes name its current
+version. Example private input:
+
+```json
+{
+  "actor": "ADMINISTRATOR_ACCOUNT_UUID",
+  "expected_version": 0,
+  "name": "Enterprise SSO",
+  "client": {
+    "protocol": "oidc",
+    "issuer": "https://identity.example.com",
+    "client_id": "crab-browser",
+    "client_secret_file": "/run/secrets/crab/enterprise-client"
+  }
+}
+```
+
+The `github` protocol requires a mounted secret-file reference and supports an
+optional `endpoints` object using `authorize_url`, `token_url` and `api_url`;
+defaults target github.com. OIDC permits omitting the secret reference for a
+public PKCE client. Secret values are never part of these records. References
+must be absolute mounted paths; private operators provision the files on every
+serving replica. Customer-facing path/secret management is not implemented.
+
+`tenants connection --tenant TENANT_UUID --connection CONNECTION_UUID --actor
+ADMINISTRATOR_ACCOUNT_UUID` reads the draft. A connection UUID is permanently
+reserved to its tenant in Directory before the draft is saved. Interruption may
+leave that reservation without a draft; retry under the same tenant. Another
+tenant cannot claim the UUID. Configuration updates and their audit commit in
+Tenant; current administration is required before replay.
+
+Drafts are not available for sign-in. Qualification, activation, connection-aware
+callbacks, identity linking and tenant SSO remain implementation work. Draft URL
+validation makes no network request; activation must additionally apply outbound
+address policy and verify the provider. The single configured login client below
+remains the current sign-in path until its explicit replacement and preparation.
+
+Platform connections have a distinct immutable owner and private Directory
+configuration. Use `identities set-platform-connection --connection CONNECTION_UUID
+--input-file platform.json` with `{actor, expected_version, name, client, reason}`.
+The actor must already be registered in Directory. Private operator authority is
+required; a customer administrator's browser session is insufficient. Ownership,
+configuration and audit commit atomically. A Tenant connection cannot be promoted
+to platform ownership or claim an existing platform UUID.
+
+`identities import-configured-client --connection CONNECTION_UUID --input-file
+import.json` copies the running client's metadata into a platform draft. Its input
+is `{actor, expected_version, name, reason}`; issuer/client/protocol/endpoints come
+from the running server, rather than the import file. The operation preserves
+secret-file references without reading or storing secret values. Relative
+references become absolute using the serving process's working directory,
+matching the tagged client's file-read behavior. Canonical origin, state key and
+SCIM bearer configuration are not copied into the connection.
+
+Read with `identities platform-connection --connection CONNECTION_UUID`, and read
+history with `identities platform-connection-audit --connection CONNECTION_UUID`.
+Audit pages accept `--after REVISION` and contain at most 50 entries. Import does
+not activate a connection, change provider callbacks, migrate account bindings or
+switch the runtime's primary login. Complete those cutover/qualification steps
+from the identity plan before claiming provider support through the new path.
+
+Before starting the source-account fence, use `identities inspect-catalog
+--input-file inspection.json` with `{}` as the first input. This private read
+reports up to 50 exact issuer/subject requirements from current members,
+personal/fork owners and creators, transfer parties, restorable deleted records,
+and archived grants. Bare subjects use the exact running issuer; saved qualified
+owners retain their own issuer. Names and email never resolve an account.
+
+Each item reports its current Directory account and any issues:
+
+| Issue | Required action before conversion |
+| --- | --- |
+| `missing_account` | Explicitly register or recover the exact original identity before starting the account-origin fence |
+| `account_mismatch` | Resolve the disagreement with the archived grant's stored account; do not move the grant to a different account |
+| `issuer_outside_source` | Prepare an explicit connection mapping for this retained issuer; the current source client cannot claim it |
+
+When `next` is non-null, repeat with `{expected_catalog: CATALOG_DIGEST, after:
+NEXT_IDENTITY}`. The digest binds the complete catalog content and exact source
+issuer, so changing either refuses the next page even when a catalog revision
+number stays unchanged. Directory origins are read fresh per page; the report is
+not one cross-store transaction. Settle pending catalog membership/audit work
+first, drain writers for the final inventory, and recheck after repairs. This
+command makes no authority writes. An issue-free origin page does not prove
+prepared binding eligibility, group conversion, credential migration or runtime
+cutover.
+
+An unbound retained personal namespace can require its original owner even when
+that identity no longer appears in the member list. Supply explicit
+`owner_claims` to both catalog inspection and preparation:
+
+```json
+{
+  "owner_claims": [
+    {
+      "repository": "RETAINED_REPOSITORY_UUID",
+      "identity": {"issuer": "ORIGINAL_ISSUER", "subject": "ORIGINAL_SUBJECT"}
+    }
+  ]
+}
+```
+
+Each claim must name one unbound personal repository and reproduce its original
+derived owner address under the configured original issuer. Wrong identities,
+foreign issuers, duplicate/unused repository IDs and already bound owners refuse
+inspection. The exact Directory origin must exist before conversion; claims do
+not enroll accounts or recover identity from email/name. Recover missing origins
+explicitly before the source-account fence. Namespace recovery preserves the
+address and account UUID without adding a removed repository member grant.
+
+Repeat the same claims on every page. `catalog_digest` binds their canonical
+content as well as the original catalog and source. Use the inspected digest and
+source fingerprint in the preparation file:
+
+```json
+{
+  "expected_catalog": "CATALOG_DIGEST",
+  "expected_source": "SOURCE_FINGERPRINT",
+  "actor": "REGISTERED_OPERATOR_UUID",
+  "reason": "Verified original source and namespace owners",
+  "owner_claims": []
+}
+```
+
+Use the reviewed claims in place of the empty array when recovery is required.
+Run `identities prepare-catalog --input-file catalog-preparation.json`, then read
+`identities catalog-preparation`. The receipt includes `owner_claims_digest`;
+exact retry accepts reordered claims but refuses changed or omitted claims.
+Catalog inspection/preparation JSON is bounded to 8 MiB in the CLI and private
+HTTP route, matching the bounded catalog operation. Other identity command files
+retain their 32 KiB limit. This source path remains unqualified; completion of
+catalog preparation alone does not establish the aggregate upgrade gate.
+
+`identities prepare-configured-client --input-file preparation.json` copies one
+batch of up to 50 retained origins into account bindings. Its input is
+`{actor, connection, connection_version, reason}`. The server supplies the exact
+running client configuration; the imported platform draft must match it. Read
+the durable result with `identities preparation`; repeat the preparation command
+until `complete` is true. Each batch commits its bindings, audit and checkpoint
+atomically. A conflicting or retired mapping rolls the entire batch back.
+Matching origins keep their existing account UUIDs; other issuers are untouched.
+
+This command is a coordinated maintenance operation under development, not a
+completed deployment upgrade. Back up authority and drain public writers first.
+Beginning preparation freezes that source client's configuration and disables
+new account origins for its issuer, including after the copy reports complete.
+Existing origins remain resolvable. The fence prevents a new random UUID from
+being inserted behind the migration cursor. Changing the source or rolling back
+requires the matching authority backup; there is no automatic reset or alternate
+runtime reader. Account grants, credential reissuance and canonical login cutover
+still need implementation before a deployment can reopen on the new authority.
+
+Private `identities set --input-file binding.json` prepares an explicit mapping
+from a connection-qualified issuer/subject to an existing account UUID. This is
+operator migration/recovery work, requiring registered operator attribution and
+a recorded reason. Tenant connections additionally require a current administrator
+of that tenant. It is not a browser account-linking
+endpoint or proof that the operator completed an IdP login. Example input:
+
+```json
+{
+  "actor": "TENANT_ADMINISTRATOR_ACCOUNT_UUID",
+  "connection_version": 1,
+  "account": "EXISTING_ACCOUNT_UUID",
+  "identity": {
+    "connection": "CONNECTION_UUID",
+    "identity": {
+      "issuer": "https://identity.example.com",
+      "subject": "PROVIDER_SUBJECT"
+    }
+  },
+  "expected_version": 0,
+  "active": true,
+  "reason": "Verified retained-account migration mapping"
+}
+```
+
+`connection_version` must match the current draft, and the issuer must match it
+exactly. The inner `identity` is the qualified provider key; the outer identity
+adds its connection UUID. Matching subjects under different connections remain
+distinct. Matching email is not accepted as linking evidence. A binding cannot
+change its account UUID, including after retirement. Changing `active` requires
+the current binding version; reactivation increments its incarnation. Mapping
+records, lookup/account indexes and operator audit commit atomically in Directory.
+
+Read with `identities get --binding BINDING_UUID`, list with `identities list
+--account ACCOUNT_UUID`, and inspect history with `identities audit --binding
+BINDING_UUID`. List/audit pages hold at most 50 entries; pass their returned `next`
+as `--after`. These are current pages, rather than one snapshot across pages;
+mutations still require the binding's expected version. Audit records include
+the operator actor/reason and observed connection version.
+
+`identities lookup --input-file identity.json` resolves an exact connection,
+issuer and subject through private management. The file contains the outer
+`identity` object from the mapping example: `{connection, identity: {issuer,
+subject}}`. The result is the reserved binding, including an inactive binding,
+or `null` when absent. It never registers an account or reactivates a reservation.
+Use this to inspect the mapping before preparing retained grants; do not infer
+current login permission from the presence of a prepared binding.
+
+Prepared bindings do not yet replace current sign-in, grant identity or credential
+revocation. Retiring one does not revoke credentials from the existing single
+client. Verified browser linking, runtime connection activation, automatic
+enrollment, grant conversion and runtime binding checks remain implementation work.
+
+Human credentials now carry the stable Directory account UUID. After validating
+the provider response, the current single-client login registers that exact
+issuer/subject through Directory before issuing a session. Directory must already
+be explicitly prepared; a missing or outdated Directory refuses sign-in. No
+account is inferred from email. A second verified login resolves the same UUID.
+This does not yet select a prepared connection or enforce tenant SSO policy.
+
+Account preferences (avatar, review availability, saved replies and saved inbox
+filters) use that credential UUID. Their native operations require an existing
+account and do not enroll one. Saved inbox filters retain their UUID-addressed
+documents, revision checks, retry behavior and 15-filter limit. This does not
+convert inbox delivery, subscriptions or verified email binding, which still
+retain provider-key authority pending their separate cutover.
+
+Common repository admission and catalog discovery check that an account-bound
+human credential still names an existing Directory account before composing
+grants. PAT/S3 credential management uses that same current authority. A retained
+session or provider subject cannot replace a missing account after recovery;
+operators must restore the correct Directory state. These reads never enroll a
+replacement account. Catalog direct grants and resource owners still need their
+explicit UUID conversion before connection-aware serving is enabled.
+UUID-addressed transfer, visibility and deletion/restoration routes also validate
+the current account, including incoming-offer discovery and their final
+publication checks. PAT/S3 management returns `401 account_unavailable` for a
+missing credential account; an unavailable Directory remains an authority error.
+
+New auto-merge jobs pin the scheduling account UUID; authenticated automatic
+branch cleanup pins that UUID too. Local cleanup has an explicit local-mode
+authority. Worker execution and non-interactive publication require the current
+registered account and resource grant without looking up an owner from recorded
+provider claims. Attribution remains the original recorded identity. Unbound
+development job records require explicit preparation/recovery before upgrade.
+The private bounded workflow below prepares these four worker record families;
+its live historical-receipt upgrade qualification remains open. This is not
+tenant/SSO enforcement.
+
+#### Prepare retained Git import jobs (in development)
+
+This source packet is uncompiled and unqualified. It is not a deployment upgrade
+procedure. Import inventory discovery is implemented in source but unqualified;
+the aggregate admission gate remains unfinished. Keep public traffic and old
+workers drained throughout preparation.
+Preserve a complete authority-root backup, including original job objects and Git
+publication receipts. Verify the original provider registration before inspection;
+a configuration fingerprint alone does not establish historical identity.
+
+The current serving path uses version-2 job documents with account UUID, explicit
+local, or organization scope and a saved destination repository UUID. Only private
+preparation reads unversioned version-1 job objects. Discover retained keys first:
+
+```json
+{}
+```
+
+```bash
+crab-server --config server.toml identities inventory-imports --input-file imports-inventory.json
+```
+
+The private response contains `source`, `page.scanned`, at most eight
+`page.entries`, and `page.next`. For the next request, use
+`{"after":"EXACT_PAGE_NEXT_VALUE"}`; finish only when `page.next` is null.
+Every request consumes the complete unordered prefix listing while retaining at
+most nine candidate entries. `scanned` counts the whole prefix, including keys
+before the cursor. Listing failures, cancellation and unsupported keys refuse the
+response rather than returning a partial page. Inventory makes no writes.
+
+Each entry also reports `preparation.state`. The scan reads the selected source
+objects and streams all existing preparation receipts, using the same strict
+receipt decoder as the serving path. `prepared` requires the original scope and
+job ID, unchanged original bytes, the current source fingerprint, a completed
+receipt and an existing target with the saved scope/destination/frame. Later
+worker progress may change that target's status without invalidating coverage.
+
+| State | Required operator work |
+| --- | --- |
+| `unprepared` | Recover the exact original identity and inspect/prepare this job. |
+| `pending` | Inspect the reported frame receipt and recover its preparation. |
+| `source_changed` | Contain old writers and reconcile the changed original object against the backup. |
+| `source_mismatch` | Verify the original registration before further preparation. |
+| `target_missing` | Recover the prepared target and its authority before reopening. |
+| `prepared` | Retain the reported frame/destination as this page's coverage evidence. |
+
+Two completed copies for the same original key refuse inventory with a conflict;
+listing order cannot select the owning account. An incomplete competing frame
+cannot hide a completed copy. Each page rescans the receipts; run this operator
+inventory during maintenance and include its cost in upgrade qualification.
+
+Organization entries identify the original organization UUID. `account_hash`
+entries contain the old opaque scope, including local scopes: the hash alone
+does not establish an account or authorize reassignment. Recover the exact
+original identity from the deployment's Directory/backup, then inspect its job
+IDs. Discovery is not a transactional snapshot or a preparation completion
+certificate; keep original writers stopped across every page and frame.
+
+Inspect one reviewed frame of one to eight distinct job UUIDs:
+
+```json
+{
+  "origin": {
+    "kind": "account",
+    "identity": {"issuer": "https://issuer.example.com", "subject": "ORIGINAL_SUBJECT"}
+  },
+  "jobs": ["04040404-0404-0404-0404-040404040404"]
+}
+```
+
+Use `{"kind":"organization","organization":"ORGANIZATION_UUID"}` for an
+organization scope. `{"kind":"local"}` is accepted only on the original local
+configuration. Personal origin lookup uses the exact existing Directory key;
+it never registers an account or matches email or display names. Missing bound
+creator UUIDs require Directory recovery too.
+
+```bash
+crab-server --config server.toml identities inspect-imports --input-file imports-query.json
+```
+
+The response includes `source.fingerprint`, `frame.query`, `frame.digest`, proposed
+destinations and issues. Resolve `missing_account` or `missing_bound_account`
+explicitly, then inspect again. `active_job` requires the old worker to drain and
+its lease to expire. The returned digest binds the source bytes, original
+registration and resolved scope. Use those exact values in the preparation file:
+
+```json
+{
+  "query": {
+    "origin": {"kind":"account","identity":{"issuer":"https://issuer.example.com","subject":"ORIGINAL_SUBJECT"}},
+    "jobs": ["04040404-0404-0404-0404-040404040404"]
+  },
+  "expected": "FRAME_DIGEST",
+  "expected_source": "SOURCE_FINGERPRINT",
+  "actor": "REGISTERED_OPERATOR_UUID",
+  "reason": "Preserve retained imports"
+}
+```
+
+```bash
+crab-server --config server.toml identities prepare-imports --input-file imports-frame.json
+crab-server --config server.toml identities import-preparation --digest FRAME_DIGEST
+```
+
+Preparation persists an intent before copying, preserves the old destination
+recipe and all remaining job values, and leaves original objects unchanged.
+Copied targets remain unavailable until the frame's completion receipt commits.
+An exact retry recovers that receipt; changed source, attribution or reason
+conflicts. The operator UUID is attribution; private transport authentication
+provides authority and the account must still exist before receipt replay.
+
+Repeat for all reviewed scopes and job IDs, including terminal and interrupted
+jobs. Object-store listings are unordered; the first eight listed objects are not
+a stable page. After preparation, the private certificate workflow advances two
+complete ordered coverage passes over the original namespace. In this input,
+replace the fingerprint and operator placeholders with reviewed values:
+
+```json
+{
+  "expected_source": "SOURCE_FINGERPRINT",
+  "expected_revision": 0,
+  "actor": "REGISTERED_OPERATOR_UUID",
+  "reason": "Certify drained retained imports",
+  "writers_drained": true
+}
+```
+
+```bash
+crab-server --config server.toml identities certify-import-inventory --input-file imports-certificate.json
+crab-server --config server.toml identities import-inventory-certificate
+```
+
+Each successful step returns `revision` and `phase.state`: `capturing`,
+`verifying` or `complete`. Set `expected_revision` to that returned revision for
+the next step, preserving source, actor and reason. An exact retry recovers its
+checkpoint instead of skipping a page. Keep original writers drained throughout;
+the required acknowledgement does not fence an old server binary. Count drift,
+changed original bytes, mismatched frames and missing targets refuse completion.
+Recover inconsistent originals through the contained backup/recovery workflow.
+
+Each step verifies at most eight selected jobs and persists only its checkpoint;
+it rescans the full original listing and preparation receipts. Full listing cost
+scales with source/receipt counts and needs upgrade-load qualification. The
+certificate binds canonical key order, original byte digests, preparation frames
+and saved destinations. A second complete pass must reproduce the first digest
+and count before `complete` is stored. Original job objects remain unchanged.
+
+This workflow is uncompiled/unqualified source. Startup, catalog refresh and
+private certification now compose catalog/import readiness in one admission
+owner. A fresh legacy namespace requires no certificate write. Any retained
+legacy key requires the matching complete certificate; a pending, unreadable or
+wrong-source certificate keeps HTTP and catalog-backed S3 in maintenance. Catalog
+completion cannot override pending imports, and import completion cannot override
+pending catalog preparation. Private management and public liveness remain
+available. A later catalog read recovers its own gate after a transient failure.
+
+Import probes and certification serialize within each process. Other replicas
+observe durable state through their catalog refresh; this is not an atomic fleet
+fence against old binaries or already admitted work. Maintain the drained-writer
+condition and qualify rollout/restart behavior on the supported topology. Other
+identity authorities still need complete-source proof before aggregate upgrade
+readiness can be claimed. Qualify resume against real retained publication and
+native repository state.
+
+#### Prepare retained worker accounts
+
+Use a uniform new fleet during maintenance, with the original single-client
+configuration. Before the first frame, verify that its issuer, protocol and
+client are the original deployment's; configuration fingerprints do not prove
+historical identity. Back up the full authority root and Git publication receipts.
+Prepare workers before freezing new origins with `prepare-configured-client` and
+before derived merge-queue index backfill when old jobs remain.
+
+For every live and restorable repository UUID, inspect all four kinds:
+`active_merge`, `stopped_merge`, `prepared_cleanup` and `pending_cleanup`. Start
+with an input file containing `{"kind":"active_merge","after":null}`:
+
+```bash
+crab-server --config server.toml identities inspect-workers --repository REPOSITORY_UUID --input-file workers-page.json
+```
+
+The response contains the source fingerprint, page digest, existing/proposed
+authorities, issues and an exclusive next cursor. Frames contain at most eight
+records. Review the UUID mappings and resolve every issue. Missing origins require
+explicit trusted account registration before the source fence; foreign issuers
+require explicit recovery with their original authority. A missing already-bound
+UUID requires Directory recovery, never replacement with another account.
+
+Prepare the reviewed frame with this input shape, using the exact values just read:
+
+```json
+{
+  "query": {"kind":"active_merge","after":null},
+  "expected": "PAGE_DIGEST",
+  "expected_source": "SOURCE_FINGERPRINT",
+  "actor": "REGISTERED_OPERATOR_UUID",
+  "reason": "Prepare retained worker authority"
+}
+```
+
+```bash
+crab-server --config server.toml identities prepare-workers --repository REPOSITORY_UUID --input-file workers-frame.json
+crab-server --config server.toml identities worker-audit --repository REPOSITORY_UUID
+```
+
+Copy the returned `next` into the next inspection's `after` until it is null,
+then repeat for the other kinds. A stale page or changed source returns 409.
+After a lost response, inspect the same page again: already-bound records need no
+mapping, and a no-change preparation adds no audit event. Rescanning from the
+start is safe after restart. The first copied frame pins the configuration
+fingerprint for all later frames in that repository.
+
+Preparation changes only account authority and its own progress/audit. It neither
+grants repository access nor replaces original attribution, publication IDs,
+messages or ref transaction bindings. Native worker reads refuse unbound records;
+there is no provider-key serving fallback. Complete these frames and independently
+inventory repository authors, review ownership, catalog grants and import jobs
+before claiming a complete identity upgrade.
+
+Session and session-marker format 2 use the `account-sessions` and
+`account-session-markers` namespaces. Their account UUIDs must agree on each
+validation, including with a warm cache. Git credential format 3 pins that UUID
+as well as its repository UUID and parent session; issuance and revocation check
+the current parent account. PAT/S3 format 2 records carry the account UUID and
+use UUID-based indexes for listing, limits and owner-only revocation. Issuer and
+subject remain provider provenance and select the existing lifecycle revision
+until the account/connection lifecycle cutover is implemented.
+
+Upgrade serving peers together. Unbound older browser sessions and Git
+credentials require sign-in/reissuance; retained PAT/S3 records also require
+explicit reissuance. The new paths do not import or rewrite old credentials.
+Old opaque cookies cannot block creation of a new session. Back up complete
+authority before maintenance, and do not roll an older binary onto state written
+by this revision. Catalog grants and tenant approvals still need their own
+conversion and qualification; account UUIDs alone do not complete that upgrade.
+
 Team deployments use a provider-neutral authorization-code client with Proof Key
 for Code Exchange (PKCE) and the S256 challenge method. The default `oidc`
 provider discovers metadata and signing keys; the `github` provider uses
 GitHub's OAuth endpoints and performs the code exchange and user lookup on the
 server. The browser only receives the Crab session cookie. Neither mode stores
 passwords or uses email as the authorization identifier.
+
+Pending login flows use format 2 and bind the provider, exact issuer, client ID,
+canonical callback URI and GitHub endpoint configuration. A replica with different
+login settings rejects the flow before code exchange. Upgrade the serving fleet
+together; pending flows from the previous format require a new sign-in and expire
+within ten minutes. Existing sessions are not converted by this flow change.
+Connection-aware login, tenant SSO and their stronger flow bindings remain work
+in the identity plan; this configuration check does not provide multi-provider
+mix-up protection by itself.
 
 ### Configure the identity provider
 
@@ -2262,9 +2854,14 @@ five-second catalog poll and swaps routing only after materialization succeeds.
 Requests already holding the previous repository handle finish against that
 snapshot.
 
-Administrators can make the same full replacement in **Settings → Members**.
-The browser loads membership only when that section opens, presents stable
-subject, display name, and `read`/`triage`/`moderate`/`write`/`maintain`/`admin` access, and sends the session
+The schema-4 server contract below uses Directory account UUIDs. Its frontend
+contract/editor cutover and current-source qualification are still in progress;
+see [identity delivery evidence](../../crab/docs/architecture/crab-server-identity-progress.md).
+The current working tree is not deployable.
+
+Administrators manage the complete replacement in **Settings → Members**.
+The account editor must present the account, display name and
+`read`/`triage`/`moderate`/`write`/`maintain`/`admin` access, and send the session
 CSRF token with a single revision-guarded replacement. Add, edit, and remove
 are staged locally; removal requires an explicit confirmation. A conflict keeps
 the unsaved draft and requires **Reload members** before another save; it never
@@ -2276,7 +2873,10 @@ the browser confirms the accepted update and returns to the repository root.
 ```json
 {
   "revision": 42,
-  "members": [{"subject":"alice-id","name":"Alice","access":"admin"}]
+  "members": [{"account":"00000000-0000-0000-0000-000000000001","name":"Alice","access":"admin"}],
+  "groups": [],
+  "can_admin": true,
+  "groups_supported": true
 }
 ```
 
@@ -2284,13 +2884,14 @@ the browser confirms the accepted update and returns to the repository root.
 replacement with its next revision. It is limited to 256 KiB and rejects
 unknown fields. Missing repositories and non-administrators both receive `404`
 `repository_not_found`; a stale revision or catalog ETag race is `409`
-`membership_changed`; invalid fields are `422` `invalid_membership`; removing
+`membership_changed`; invalid fields are `422` `invalid_membership`; unknown
+account UUIDs are `422` `account_unavailable`; removing
 the final administrator is `422` `administrator_required`; unavailable catalog
 or audit storage is `503` `membership_unavailable`. The server does not return
 the competing array on a conflict. Browser requests inherit the canonical Origin
 and CSRF checks used by every other unsafe repository API.
 
-Each changed CLI or browser replacement writes a catalog v3 membership audit
+Each changed CLI or browser replacement writes a catalog schema-4 membership audit
 event in the same commit. Only version 3 catalogs and canonical relative audit
 references are accepted; there is no automatic catalog conversion.
 The bounded pending outbox flushes to
@@ -2534,13 +3135,19 @@ wait for the eight-hour session limit.
 
 If GitHub sign-in must retain signed back-channel logout, configure GitHub in
 an OIDC broker and point Crab at the broker with `provider = "oidc"`; the UI and
-membership subjects then remain provider-neutral.
+repository grants remain bound to Directory account UUIDs. The broker still
+owns its provider identities and logout delivery.
 
-Private operators can also suspend or reactivate a subject for the configured
-issuer using `accounts status`, `accounts suspend`, and `accounts reactivate`.
-Verification reads the current account state alongside the durable session and
-its marker. Sessions and derived Git tokens issued before a change in account
-revision stay invalid after reactivation. See [the operations runbook](deploy/operations.md#manage-membership-and-sessions).
+Private operators suspend or reactivate an existing stable account UUID with
+`accounts status --account`, `accounts suspend --account`, and
+`accounts reactivate --account`. Verification reads current UUID-global operator
+state and separate qualified original-client provisioning state alongside the
+durable session and marker. Either revision change permanently retires prior
+sessions and credentials; reactivation requires fresh issuance. Provider logout
+and group evidence stay issuer/subject scoped. Retained v1 lifecycle state
+requires explicit bounded account preparation and complete two-pass inventory
+certification before public admission; v2 credentials require reissue, while
+the existing SCIM roster and pending changes retain their namespace. See [the operations runbook](deploy/operations.md#manage-membership-and-sessions).
 
 `GET /api/session` returns the current account and CSRF token to the same-origin frontend. Anonymous repository APIs return HTTP 401. No cloud credential reaches the browser.
 

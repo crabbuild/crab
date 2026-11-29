@@ -475,6 +475,22 @@ and after a read error. In both project scopes, **Settings → Views** saves a
 default priority for a view. The priority filter in the workspace can override
 that default, and **Reset filters** clears the current work filters. Reopening
 the saved view restores its defaults.
+
+Account-owned browser state uses the Directory UUID returned as `Session.account`;
+login issuer, subject and display name do not identify a draft or pending command.
+Local installation authority keeps its explicit local key, independent of its
+optional profile. An authenticated nonlocal session without a resolved UUID shows
+a retryable account error before account-owned controls mount.
+
+Project draft and submission storage use format 2 and the
+`crab.projects.draft.v2` / `crab.projects.submission.v2` namespaces. Earlier
+provider-key records remain untouched and are not automatically imported or
+replayed. Before upgrading, export unfinished drafts and preserve unconfirmed
+submission records from browser session storage for operator-assisted recovery.
+Do not relabel those records with a current account UUID: the stored provider key
+does not prove current account ownership. New recovery retains the original
+target UUIDs, submission, payload and captured revisions.
+
 Project and organization planning dropdowns use the owned shadcn Select.
 Project, custom-field and milestone dates use the shared DatePicker, composed
 from the owned Calendar, Popover and Select. Dates remain nullable `YYYY-MM-DD`

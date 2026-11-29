@@ -76,7 +76,7 @@ async fn public_visibility_grants_anonymous_code_and_discussion_reads_until_revo
             owner,
             "library",
             vec![RepositoryMember {
-                subject: "bob-id".into(),
+                account: h.account_id("bob-id").await,
                 name: "Bob".into(),
                 access: RepositoryAccess::Admin,
             }],

@@ -42,7 +42,7 @@ and migration limitations.
    turns S3 off with `s3_access` in its repository policy, which admission
    reads as `app::Membership::s3_access`.
 3. `crates/crab-server/src/app.rs` — `admit / repository`: request repository/principal boundary and error mapping.
-4. `crates/crab-server/src/auth/mod.rs` — `Authentication`: identity and configuration; `auth/principal/` owns credentials and UUID-bound current grants; `auth/state.rs` owns durable sessions, `auth/http/mod.rs` owns login/session endpoints, and `auth/transport.rs` bounds provider requests.
+4. `crates/crab-server/src/auth/mod.rs` — `Authentication`: identity and configuration; `auth/principal/` owns account-bound credentials and credential ceilings; `auth/state.rs` owns durable sessions, `auth/http/mod.rs` owns login/session endpoints, and `auth/transport.rs` bounds provider requests.
    `auth/personal_tokens/` owns account-bound personal access tokens for
    GitHub clients: issue, list, and revoke from a browser session only, and
    verification against the account revision pinned at issuance. Tokens
@@ -52,7 +52,10 @@ and migration limitations.
    `auth/s3_keys/` owns account-bound S3 access keys with the same lifecycle;
    their secrets derive from the state key and a per-key salt, and only the S3
    listener resolves them. `auth/account_credentials.rs` owns the record,
-   account index, issuance, and revocation both families share.
+   account UUID index, issuance, and revocation both families share. Session and
+   PAT/S3 records now retain that UUID; Git credentials pin their parent account.
+   UUID-global operator holds and qualified original-client provisioning each
+   have fresh revision checks; v2 credentials pin both and retire old issuance.
    `auth/deploy_tokens/` owns administrator issue and revoke plus Git-only
    authentication of read-only repository credentials. The repository Cell
    stores versioned digests and expiry. Authentication verifies each transport
@@ -61,15 +64,45 @@ and migration limitations.
    repository UUID, and current ownership epoch. Its independent grant stays
    out of human membership and ruleset bypass. The Organization Cell owns
    issuance, token ceilings, revocation, and audit.
-   `auth/accounts.rs` owns durable suspension revisions, with mutations exposed
-   through private `server/management/accounts.rs` and the `accounts` CLI.
+   `auth/accounts.rs` owns durable UUID suspension and independent provisioning
+   revisions, exposed through private `server/management/accounts.rs` and the
+   `accounts` CLI. `accounts/preparation.rs` alone copies retained opaque v1
+   state through exact existing Directory origins and certifies the complete
+   inventory. Public admission stays closed for unmapped or conflicting state.
    `auth/scim/` owns the bearer-only user directory and its durable pending
-   change. Reconciliation applies managed state through the same account
-   revision authority while preserving independent operator holds.
+   change. Reconciliation advances original-client provisioning evidence while
+   preserving independent UUID-global operator holds and the original roster
+   namespace; scoped connection provisioning remains a later cutover.
    `auth/scim/groups/` owns the durable group roster and link intent.
    `cells/organization/teams/sync.rs` versions and projects membership into the
    ordinary roster, checking the current owner on link changes and fencing
    delayed refreshes by link generation and group revision.
+   `cells/tenant/` owns the new private customer authority: explicit bootstrap,
+   current administrators, account eligibility/incarnations and transactional
+   audit. `server/management/tenants/mod.rs` and `cli/tenants.rs` expose private
+   administration. Tenant checks precede native receipt replay.
+   `cells/organization/tenant.rs` owns the immutable customer binding and
+   Organization audit; private binding checks Tenant administration first.
+   A later source packet caps shared repository admission/discovery with active
+   Tenant accounts; it remains unqualified. Organization HTTP authority now takes
+   its organization UUID and applies the same cap; UUID lifecycle/transfer and
+   discovery checks are also unqualified source. Tenant SSO, machine approvals,
+   delivery and complete execution-time enforcement follow the identity plan.
+   Do not infer enterprise or multi-provider support from this partial layer.
+   `auth/connections/` owns shared OIDC/GitHub draft configuration. Directory reserves
+   immutable platform/tenant ownership of each connection UUID and stores platform
+   drafts/audit; Tenant stores its drafts/audit. Private connection commands and
+   configured-client import do not enable login or replace the current client.
+   `cells/directory/identities/` owns prepared connection-qualified account
+   bindings and operator audit. Private `identities` commands are explicit
+   migration/recovery, not browser linking or current credential revocation.
+   `identities/preparation/mod.rs` owns the bounded retained-source copy and its
+   new-origin fence. The source client remains immutable through cutover;
+   do not bypass that fence with ordinary account registration.
+   `catalog/identity/mod.rs` owns retained subject/owner inventory. Private catalog
+   preflight reads current Directory origins and checks archived account UUIDs;
+   it never creates accounts or grants. Include transfers and deleted/retained
+   state when replacing the catalog's identity authority.
 5. `crates/crab-server/src/git/receive/mod.rs` — `receive / publish_objects`: bounded native receive and publication orchestration.
 
 Trace one path: `crates/crab-server/src/main.rs` → `src/cli/mod.rs` → `serve` in
@@ -103,6 +136,13 @@ review presentation uses these native records directly in `api/pulls/reviews/`.
 publication receipt and holds both comparison tips and the new ref through
 the Cell mutation.
 `cells/repository/pulls/auto_merge.rs` owns durable PR auto-merge requests.
+Jobs pin account UUIDs; provider authors remain attribution. Automatic branch
+cleanup pins an account or explicit local authority. `app::membership` checks
+registered non-interactive accounts again at publication.
+`cells/repository/worker_accounts/mod.rs` owns bounded legacy-job preparation only.
+Its pure KV operations stay available before typed queue-index backfill. Preserve
+all active/stopped/prepared/pending payloads and Git receipts; never add a serving
+fallback or choose a worker account from recorded claims during execution.
 `git/receive/push_attribution.rs` records the exact planned Git transaction
 and committed predecessor under the ref and policy leases. Attribution checks
 durable upstream Write access, including for private fork pushes. The active
@@ -350,14 +390,27 @@ A personal namespace is the account's Directory username, or its derived
 owns it, and validation keeps one account per owner address. Never infer
 ownership from the address alone.
 `api/repository_transfer/` checks the current source and destination authorities.
+Its account admission shares the fresh Directory credential check with repository
+grants and discovery. UUID-addressed visibility and deletion/restoration reuse it;
+lease-protected publication repeats it without enrolling a replacement account.
 Its incoming view reads pending offers from the current catalog and applies
 recipient and organization-owner checks independently of source access.
 `catalog/transfer.rs` commits consent, the complete address and grant change,
 and the membership audit together. `catalog/rename.rs` owns historical addresses.
 `repository/access.rs` resolves current owner grants, and `app::membership`
 applies them alongside repository members and groups across browser and Git.
-`git_import/jobs.rs` owns actor-scoped durable import status and worker heartbeats.
-The job binds visibility and fork branch selection to the import intent.
+`git_import/jobs/` owns durable import status under account, local or organization
+authority, saved destination UUIDs and worker heartbeats. The job binds visibility
+and fork branch selection to the import intent. `jobs/preparation/` alone reads
+retained v1 jobs; its private inventory checks source/receipt/target coverage.
+`inventory/certificate/` persists CAS checkpoints for two complete ordered
+coverage passes. It binds source bytes, frame and saved destination without
+enrolling accounts. Original writers must stay drained. `server/identity_preparation/`
+composes catalog and import readiness for HTTP, S3, health and application startup;
+catalog installation cannot override pending import certification. Its per-process
+lock serializes import probes and certification. `server/identity_source.rs` owns
+the shared original-client fingerprint used by preparation and runtime admission.
+Other identity authorities still need their complete-source cutover proof.
 `git_import/workflow.rs`
 publishes the selected visibility at catalog readiness after snapshot verification.
 `api/fork_sync.rs` and `git/receive/fork_sync.rs` copy a missing upstream
@@ -441,9 +494,10 @@ assignee presentation. Both refresh grants after Directory reads. Private
 assignment inventory/migration live in `server/management/assignments.rs` and
 `cli/assignments.rs`. `src/cells/directory/` owns qualified private account identities and optional
 public profiles. `accounts/` owns stable UUID registration; `profiles/` owns
-chosen names/handles and immutable submissions. `migration/` alone reads format 1,
-with bounded, restartable format-2 conversion and colocated historical-input tests.
-Private status/migration/registration are in `server/management/directory.rs` and
+chosen names/handles and immutable submissions. `migration/` alone reads retained
+formats 1 and 2, with bounded, restartable format-3 conversion and historical-input
+tests. Finish the tagged in-progress format-2 preparation with its original binary.
+Private status/migration/registration are in `server/management/directory/mod.rs` and
 the `cells` CLI. Registration does not grant permissions.
 `cells/directory/lookup/` owns bounded qualified account-ID reads and public
 profile reads by qualified key or actor UUID. `cells/directory/search/` owns bounded indexed handle resolution
@@ -457,7 +511,14 @@ presentation. Issue content edit admission separates author or Moderate
 authority from Triage state changes. The native transaction attributes edits
 to the current editor while preserving the original author.
 `cells/directory/saved_replies.rs` owns account-private versioned snippets.
-Its HTTP handlers derive the account from the browser session.
+It and native avatar/review-availability operations use account UUIDs, require
+registered accounts and retain their UUID-addressed data. HTTP handlers derive
+that UUID from the current credential; preference writes never register identities.
+Profile creation/editing also require registered UUIDs; local profile submission
+alone performs explicit operator enrollment. Retained origins select historical
+submission digests and catalog namespace ownership; linking cannot add/change an
+existing UUID's origin. Do not reconstruct account ownership from login claims.
+Catalog grants and worker ownership still need their separate UUID cutover.
 `cells/repository/collaboration/attachments.rs` owns draft reservations,
 claims in the discussion transaction, and sealed cleanup records.
 `api/discussion_attachments/` owns current grants, bounded transfers,
@@ -493,10 +554,11 @@ the same catalog write that makes the repository ready.
 organization owners. The native team membership and grant-name read stays in
 `teams/`. The owner editor lives in `packages/ui/src/features/settings/team-access.tsx`.
 `src/api/profiles/` exposes session-authenticated profile reads/edits without
-exposing authentication claims. `src/server/management/directory.rs` owns explicit
+exposing authentication claims. `src/server/management/directory/mod.rs` owns explicit
 private initialization; serving never creates its schema implicitly. HTTP authorization and
-Cell error mapping stay in `src/app.rs`. No previous-runtime readers or catalog
-and session migration paths are supported.
+Cell error mapping stay in `src/app.rs`. No previous-runtime readers or serving-time
+catalog/session migration paths are supported. Private catalog preparation alone
+reads retained schema 3; ordinary serving refuses it.
 
 `github/` owns the GitHub-compatible REST (`/api/v3`) and GraphQL
 (`/api/graphql`) surfaces that GitHub clients such as `gh` use. `native.rs`

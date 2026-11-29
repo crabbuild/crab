@@ -21,6 +21,7 @@ import { teamHref } from "./teams/model";
 
 const actions: Record<AuditAction, string> = {
   organization_created: "Organization created",
+  tenant_bound: "Organization assigned to tenant",
   automation_changed: "Automation identity changed",
   repository_properties_changed: "Repository properties changed",
   issue_types_changed: "Issue types changed",

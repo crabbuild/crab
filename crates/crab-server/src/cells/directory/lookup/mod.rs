@@ -63,7 +63,7 @@ impl Read for LookupAccounts {
             .map(|identity| {
                 identity.validate()?;
                 let rows = context.query(
-                    "SELECT id FROM accounts WHERE issuer = ? AND subject = ?",
+                    "SELECT account_id FROM account_origins WHERE issuer = ? AND subject = ?",
                     &[
                         SqlValue::Text(identity.issuer.clone()),
                         SqlValue::Text(identity.subject.clone()),
@@ -123,7 +123,7 @@ fn identities<T>(
     ids.into_iter()
         .map(|id| {
             let rows = context.query(
-                "SELECT issuer, subject FROM accounts WHERE id = ?",
+                "SELECT issuer, subject FROM account_origins WHERE account_id = ?",
                 &[SqlValue::Blob(id.as_bytes().to_vec())],
             )?;
             match rows.rows.first().map(Vec::as_slice) {

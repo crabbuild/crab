@@ -604,6 +604,9 @@ async fn format_17_backfills_admitted_queue_entries_in_bounded_pages() {
     let cell = cell(&server);
     let base = "a".repeat(40);
     let head = "b".repeat(40);
+    // This fixture downgrades the derived index only. Job authority remains
+    // current; unbound worker records need their separate preparation.
+    let account = Uuid::now_v7();
     create(&cell, "Issue with the first queued number", "").await;
     for pull in 1..=10 {
         let base_ref = if pull % 2 == 0 {
@@ -641,6 +644,7 @@ async fn format_17_backfills_admitted_queue_entries_in_bounded_pages() {
                     job: Box::new(Job {
                         pull,
                         id: Uuid::now_v7(),
+                        account,
                         actor: actor(),
                         base_ref: base_ref.into(),
                         head_ref,

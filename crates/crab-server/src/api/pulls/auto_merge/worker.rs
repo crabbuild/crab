@@ -142,7 +142,9 @@ async fn reconcile(
         subject: job.actor.subject.clone(),
         name: job.actor.name.clone(),
     };
-    let principal = durable_principal(server, repo, actor.clone()).await?;
+    // Attribution remains the captured provider provenance. Execution authority
+    // belongs to the saved account and must never be retargeted by a login lookup.
+    let principal = durable_principal(server, repo, job.account, actor.clone()).await?;
     let (configured, queue_required) = tokio::try_join!(
         merge_methods::load_for_ref(server, repo, &pull.base_ref),
         settings::requires_merge_queue(server, repo, &pull.base_ref),

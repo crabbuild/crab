@@ -570,7 +570,7 @@ async fn native_browser_squashes_a_protected_private_fork_pull_request() {
     let reviewer_access = async |access: &str| {
         let acl = h.json(&members, &alice).await;
         super::repositories::repository_write(&h, Method::PUT, &members, &alice, id,
-            json!({"expected_revision":acl["revision"],"members":[{"subject":"bob-id","name":"Bob","access":access}],"groups":[]})).await.error_for_status().unwrap();
+            json!({"expected_revision":acl["revision"],"members":[{"account":h.account_id("bob-id").await,"name":"Bob","access":access}],"groups":[]})).await.error_for_status().unwrap();
     };
     reviewer_access("write").await;
     let approve = async |head: &str| {

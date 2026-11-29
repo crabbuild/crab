@@ -124,6 +124,7 @@ mod schema;
 pub(crate) mod search;
 mod settings;
 mod statuses;
+pub(crate) mod worker_accounts;
 pub(in crate::cells) use schema::initialize;
 pub(crate) use search::index::SearchInput;
 pub(crate) use search::results::{DiscussionSummary, ListDiscussions};

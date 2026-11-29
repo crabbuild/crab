@@ -167,7 +167,7 @@ async fn watch_preferences_apply_to_future_activity_and_current_access() {
             "team",
             "private",
             vec![RepositoryMember {
-                subject: "alice-id".into(),
+                account: h.account_id("alice-id").await,
                 name: "Alice".into(),
                 access: RepositoryAccess::Admin,
             }],

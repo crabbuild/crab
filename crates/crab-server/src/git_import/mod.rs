@@ -8,6 +8,8 @@ mod remote;
 mod source;
 mod workflow;
 
+pub(crate) use jobs::preparation as identity_preparation;
+
 use authority::{ForkSource, ImportAccount, OrganizationDestination};
 use source::{GitImportRequest, ValidatedImport, validate_request};
 use workflow::run_import;
@@ -395,6 +397,8 @@ enum ImportError {
     JobStorage(#[from] crab_storage::StorageError),
     #[error("durable Git import status encoding failed")]
     JobEncoding(#[from] serde_json::Error),
+    #[error("import identity preparation is unavailable")]
+    Preparation(#[source] Box<identity_preparation::Error>),
     #[error("the import was cancelled")]
     Cancelled,
     #[error("the import timed out")]
@@ -422,6 +426,12 @@ enum ImportError {
 impl From<crab_metadata::error::MetadataError> for ImportError {
     fn from(error: crab_metadata::error::MetadataError) -> Self {
         Self::Publication(Box::new(error))
+    }
+}
+
+impl From<identity_preparation::Error> for ImportError {
+    fn from(error: identity_preparation::Error) -> Self {
+        Self::Preparation(Box::new(error))
     }
 }
 
@@ -508,7 +518,7 @@ impl IntoResponse for ImportError {
                 "import_conflict",
                 "The import no longer matches the current job state",
             ),
-            Self::JobStorage(_) | Self::JobEncoding(_) => (
+            Self::JobStorage(_) | Self::JobEncoding(_) | Self::Preparation(_) => (
                 StatusCode::SERVICE_UNAVAILABLE,
                 "import_status_unavailable",
                 "Import status is temporarily unavailable. Retry the same request.",
@@ -858,15 +868,7 @@ async fn spawn_import(
     let worker_server = Arc::clone(&server);
     server.receives.spawn(async move {
         let _slot = slot;
-        run_import(
-            worker_server,
-            context,
-            Arc::new(writer),
-            request,
-            account,
-            status.id,
-        )
-        .await;
+        run_import(worker_server, context, Arc::new(writer), request, account).await;
     });
     status
 }

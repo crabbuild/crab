@@ -1,5 +1,7 @@
 //! The S3 surface through a real listener, with SigV4-signed requests.
 
+mod preparation;
+
 use axum::http::StatusCode;
 use hmac::{Hmac, Mac};
 use reqwest::Method;

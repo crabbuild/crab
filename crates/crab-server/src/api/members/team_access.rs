@@ -43,7 +43,7 @@ async fn lookup(
     principal: &Principal,
     route: &(String, String),
 ) -> Result<(CatalogStore, MembershipSnapshot, OrganizationAccess, Uuid)> {
-    let qualified = app::account(principal)?;
+    app::account(principal)?;
     let repository = app::repository(server, principal, route)?;
     if repository.forked_from.is_some() {
         return Err(Error::NotFound);
@@ -57,7 +57,7 @@ async fn lookup(
         return Err(Error::NotFound);
     }
     let organization = snapshot.organization.clone().ok_or(Error::NotFound)?;
-    let actor = crate::repository::access::actor_id(server, qualified)
+    let actor = crate::repository::access::credential_account(server, principal)
         .await?
         .ok_or(Error::NotFound)?;
     Ok((catalog, snapshot, organization, actor))

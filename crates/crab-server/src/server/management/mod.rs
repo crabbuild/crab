@@ -21,15 +21,18 @@ use std::{
 mod accounts;
 mod assignments;
 mod directory;
+mod import_jobs;
 mod lifecycle;
 mod organizations;
 mod search;
+mod tenants;
+mod worker_accounts;
 
 fn admit(server: &Server) -> crate::app::Result<tokio::sync::SemaphorePermit<'_>> {
     if server.cancellation.is_cancelled() {
         return Err(crate::app::Error::CellUnavailable);
     }
-    // Operator frames are bounded Cell commands. Sharing Git maintenance slots
+    // Operator preparation has bounded frames. Sharing Git maintenance slots
     // lets long indexing passes prevent preparation of another repository.
     server
         .app_admission
@@ -45,6 +48,9 @@ pub(crate) fn router(server: Arc<Server>, peers: Router) -> Router {
         .merge(directory::routes())
         .merge(lifecycle::routes())
         .merge(organizations::routes())
+        .merge(tenants::routes())
+        .merge(worker_accounts::routes())
+        .merge(import_jobs::routes())
         .route("/healthz", get(|| async { Json(json!({"status": "ok"})) }))
         .route("/readyz", get(readiness))
         .route("/capacity", get(render_capacity))
@@ -245,6 +251,33 @@ async fn check_readiness(server: &Server) -> Result<()> {
     if !server.catalog_healthy.load(Ordering::Acquire) {
         return Err(crate::Error::Config("catalog refresh is unhealthy"));
     }
+    if !server.preparation.ready() {
+        return Err(crate::Error::Config(
+            "server identity preparation is required",
+        ));
+    }
+    if server.auth.is_some() {
+        // Repository recovery does not prepare the shared account authority.
+        // Keep authenticated nodes out of routing until operators finish that
+        // explicit upgrade through the still-available private listener.
+        let directory = server
+            .cells()
+            .ok_or(crate::Error::Config("Directory routing is unavailable"))?
+            .query::<crate::cells::directory::GetDirectoryState>(
+                crate::cells::Address::Directory,
+                None,
+                (),
+            )
+            .await?;
+        if !matches!(
+            directory.output,
+            crate::cells::directory::DirectoryState::Ready { .. }
+        ) {
+            return Err(crate::Error::Config(
+                "Directory requires explicit preparation",
+            ));
+        }
+    }
     let catalog = server
         .catalog()
         .ok_or(crate::Error::Config("catalog is unavailable"))?;
@@ -305,6 +338,52 @@ mod tests {
     use axum::{body::Body, extract::Request};
     use tower::ServiceExt;
 
+    #[tokio::test(flavor = "multi_thread")]
+    async fn authenticated_readiness_waits_for_private_directory_preparation() {
+        let h = crate::tests::http::Harness::new_unprepared(false, false).await;
+        // The pending fixture repository is not yet published. Match production
+        // materialization and verified-node state before probing identity readiness.
+        let document = h.server.catalog().unwrap().load().await.unwrap().0;
+        h.server.install_catalog(document).await.unwrap();
+        h.server.node_healthy.store(true, Ordering::Release);
+        h.server.catalog_healthy.store(true, Ordering::Release);
+        let private = router(Arc::clone(&h.server), Router::new());
+        let probe = || Request::get("/readyz").body(Body::empty()).unwrap();
+        assert_eq!(
+            private.clone().oneshot(probe()).await.unwrap().status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        let (status, directory) = crate::tests::http::management::request(
+            &h.server,
+            "GET",
+            "/internal/directory",
+            json!(null),
+        )
+        .await;
+        assert_eq!(
+            (status, directory["state"].as_str()),
+            (StatusCode::OK, Some("missing"))
+        );
+        let (status, directory) = crate::tests::http::management::request(
+            &h.server,
+            "POST",
+            "/internal/directory",
+            json!(null),
+        )
+        .await;
+        assert_eq!(
+            (status, directory["state"].as_str()),
+            (StatusCode::OK, Some("ready"))
+        );
+        assert_eq!(
+            private.oneshot(probe()).await.unwrap().status(),
+            StatusCode::OK
+        );
+        let cookie = h.login().await;
+        assert_eq!(h.json("/api/session", &cookie).await["authenticated"], true);
+        h.close().await;
+    }
+
     #[tokio::test]
     async fn private_account_suspension_rejects_browser_and_git_requests() {
         use crate::tests::http::Harness;
@@ -312,7 +391,7 @@ mod tests {
         let h = Harness::new(false).await;
         let cookie = h.login().await;
         let signed_in = h.json("/api/session", &cookie).await;
-        let subject = signed_in["user"]["subject"].as_str().unwrap();
+        let account = signed_in["account"].as_str().unwrap();
         let issued: serde_json::Value = h
             .write(
                 reqwest::Method::POST,
@@ -343,7 +422,7 @@ mod tests {
         let suspend = Request::post("/internal/accounts/state")
             .header("content-type", "application/json")
             .body(Body::from(
-                json!({"subject":subject,"expected_revision":0,"suspended":true}).to_string(),
+                json!({"account":account,"expected_revision":0,"suspended":true}).to_string(),
             ))
             .unwrap();
         assert_eq!(

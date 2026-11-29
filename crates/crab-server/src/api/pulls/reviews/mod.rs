@@ -65,7 +65,6 @@ pub(in crate::api) async fn dismissal_allowed(
     server: &Server,
     repo: &crate::repository::Repository,
     grant: &app::Membership,
-    actor: &Identity,
     review: Option<&Detail>,
 ) -> Result<bool> {
     let Some(review) = review.filter(|review| review.dismissible) else {
@@ -76,7 +75,7 @@ pub(in crate::api) async fn dismissal_allowed(
     }
     let policy = crate::repository::settings::load_ref_policy(server, repo).await?;
     let dismissal = policy
-        .review_dismissal(server, repo, grant, actor, &review.base_ref)
+        .review_dismissal(server, repo, grant, &review.base_ref)
         .await?;
     Ok(dismissal.allows(
         grant.principal.can_admin(repo.id),
@@ -195,7 +194,6 @@ async fn list(
         &server,
         repo,
         &grant,
-        &actor,
         reviews.iter().find(|review| review.dismissible),
     )
     .await?;
@@ -317,7 +315,7 @@ async fn create(
     )
     .await?;
     let grant = app::membership(&server, &principal, repo).await?;
-    let can_dismiss = dismissal_allowed(&server, repo, &grant, &actor, Some(&review)).await?;
+    let can_dismiss = dismissal_allowed(&server, repo, &grant, Some(&review)).await?;
     Ok((
         StatusCode::CREATED,
         Json(review_view(
@@ -362,7 +360,7 @@ async fn detail(
     )
     .await?;
     let grant = app::membership(&server, &principal, repo).await?;
-    let can_dismiss = dismissal_allowed(&server, repo, &grant, &actor, Some(&review)).await?;
+    let can_dismiss = dismissal_allowed(&server, repo, &grant, Some(&review)).await?;
     Ok(Json(review_view(
         &authors,
         &review,
@@ -429,7 +427,7 @@ async fn edit(
     )
     .await?;
     let grant = app::membership(&server, &principal, repo).await?;
-    let can_dismiss = dismissal_allowed(&server, repo, &grant, &actor, Some(&review)).await?;
+    let can_dismiss = dismissal_allowed(&server, repo, &grant, Some(&review)).await?;
     Ok(Json(review_view(
         &authors,
         &review,

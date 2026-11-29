@@ -197,11 +197,12 @@ async fn lfs_content_streams_only_the_authenticated_pinned_file() {
     );
 
     let members = h.json(&format!("{ROOT}/members"), &f.alice).await;
+    let alice_account = json!(h.account_id("alice-id").await);
     let alice = members["members"]
         .as_array()
         .unwrap()
         .iter()
-        .find(|member| member["subject"] == "alice-id")
+        .find(|member| member["account"] == alice_account)
         .unwrap();
     h.write(Method::PUT, &format!("{ROOT}/members"), &f.alice,
         json!({"expected_revision":members["revision"],"members":[alice],"groups":members["groups"]}))

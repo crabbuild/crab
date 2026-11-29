@@ -1,8 +1,12 @@
 //! Process composition and lifecycle for the repository application.
 
 use crate::{
-    Config, Result, auth::Authentication, catalog::CatalogStore, git_import,
-    repository::catalog::RepositorySet, transfer_admission::TransferAdmission,
+    Config, Result,
+    auth::Authentication,
+    catalog::CatalogStore,
+    git_import,
+    repository::catalog::{RepositoryIndex, RepositorySet},
+    transfer_admission::TransferAdmission,
 };
 use capacity::CellCapacityReport;
 use crab_remote_git::{ObjectLimits, OperationLimits, RemoteGitRuntime, RepositoryOptions};
@@ -21,6 +25,8 @@ mod background;
 pub(crate) mod capacity;
 pub(crate) mod email;
 pub(crate) mod http;
+mod identity_preparation;
+mod identity_source;
 pub(crate) mod management;
 pub(crate) mod mentions;
 pub(crate) mod repository_route;
@@ -66,6 +72,7 @@ pub(crate) struct Server {
     pub(crate) email: Option<email::Sender>,
     pub(crate) git_import: Option<git_import::ImportContext>,
     pub(crate) catalog: Option<CatalogStore>,
+    pub(crate) preparation: identity_preparation::Preparation,
     repository_setup: Option<Arc<Config>>,
     pub(crate) catalog_healthy: AtomicBool,
     pub(crate) node_healthy: AtomicBool,
@@ -112,6 +119,7 @@ impl Server {
             email: None,
             git_import: None,
             catalog: None,
+            preparation: identity_preparation::Preparation::new(true, true, true),
             repository_setup: None,
             catalog_healthy: AtomicBool::new(false),
             node_healthy: AtomicBool::new(false),
@@ -168,7 +176,12 @@ impl Server {
         &self,
         document: crate::catalog::CatalogDocument,
     ) -> Result<()> {
-        if document.version <= self.repositories.version() {
+        self.preparation.refresh(self).await;
+        let active_version = self.repositories.version();
+        if document.version <= active_version {
+            if document.version == active_version {
+                self.preparation.set_catalog(true);
+            }
             return Ok(());
         }
         let catalog = self.catalog().ok_or(crate::Error::Config(
@@ -190,6 +203,7 @@ impl Server {
         router.verify_repositories(repositories).await?;
         let next = crate::repository::catalog::materialize(&catalog, document).await?;
         self.repositories.replace(next);
+        self.preparation.set_catalog(true);
         Ok(())
     }
 
@@ -253,14 +267,29 @@ fn lfs_read_cache(
     })
 }
 
+async fn initial_catalog(catalog: &CatalogStore) -> Result<(RepositoryIndex, bool)> {
+    let document = match catalog.load().await {
+        Ok((document, _)) => document,
+        Err(crate::catalog::CatalogError::AccountPreparationRequired) => {
+            // Retained grants must never reach public admission. Keep native
+            // routing and private management available for explicit preparation.
+            return Ok((RepositoryIndex::new(0, Default::default()), false));
+        }
+        Err(error) => return Err(error.into()),
+    };
+    catalog.flush_membership_audit().await?;
+    Ok((
+        crate::repository::catalog::materialize(catalog, document).await?,
+        true,
+    ))
+}
+
 /// Serve configured repositories and compiled React assets until shutdown.
 pub async fn serve(config: Config) -> Result<()> {
     config.validate()?;
     let s3_gateway = config.s3_gateway()?;
     let catalog = CatalogStore::from_config(&config)?;
-    catalog.flush_membership_audit().await?;
-    let (document, _) = catalog.load().await?;
-    let repositories = crate::repository::catalog::materialize(&catalog, document).await?;
+    let (repositories, catalog_prepared) = initial_catalog(&catalog).await?;
     let auth = match config.auth.clone() {
         Some(config) => Some(Authentication::new(config, catalog.root()).await.map_err(
             |source| crate::Error::Identity {
@@ -430,8 +459,9 @@ pub async fn serve(config: Config) -> Result<()> {
         email,
         git_import: Some(git_import::ImportContext::new(&config, public_address)),
         catalog: Some(catalog),
+        preparation: identity_preparation::Preparation::new(catalog_prepared, false, false),
         repository_setup: Some(Arc::new(config.clone())),
-        catalog_healthy: AtomicBool::new(true),
+        catalog_healthy: AtomicBool::new(catalog_prepared),
         node_healthy: AtomicBool::new(false),
         cell_capacity: capacity,
         metrics,
@@ -455,6 +485,7 @@ pub async fn serve(config: Config) -> Result<()> {
     let mut s3: Option<tokio_util::task::AbortOnDropHandle<std::io::Result<()>>> = None;
     let mut s3_ended = false;
     let mut background = tokio::task::JoinSet::new();
+    let mut prepared = server.preparation.subscribe();
     let stop = cancellation.clone();
     let public_app = http::router(server.clone());
     let public = async move {
@@ -469,17 +500,24 @@ pub async fn serve(config: Config) -> Result<()> {
     // The block drops an interrupted verification call before shutdown drains
     // ingress; retaining its request would hold that drain open unnecessarily.
     let primary: Result<()> = {
-        let recovery = started.client.verify_repositories(
-            server
-                .repositories
-                .values()
-                .iter()
-                .map(|repository| repository.id)
-                .collect(),
-        );
+        let recovery = async {
+            server.preparation.refresh(&server).await;
+            started
+                .client
+                .verify_repositories(
+                    server
+                        .repositories
+                        .values()
+                        .iter()
+                        .map(|repository| repository.id)
+                        .collect(),
+                )
+                .await
+        };
         let shutdown = shutdown_signal();
         tokio::pin!(recovery, shutdown);
         let mut verified = false;
+        let mut application_started = false;
         // Startup participates in the same lifecycle loop as serving. Signals,
         // peer/runtime failures and management cancellation must drain a restoring
         // node too; readiness probes must not launch maintenance before verification.
@@ -489,9 +527,6 @@ pub async fn serve(config: Config) -> Result<()> {
                   if let Err(error) = result { break Err(error); }
                   verified = true;
                   server.node_healthy.store(true, Ordering::Release);
-                  if server.s3.is_some() {
-                      background.spawn(crate::s3::multipart::sweep(server.clone()));
-                  }
                   s3 = s3_listener.take().map(|listener| {
                       tokio_util::task::AbortOnDropHandle::new(tokio::spawn(crate::s3::serve(
                           server.clone(),
@@ -501,6 +536,15 @@ pub async fn serve(config: Config) -> Result<()> {
                   });
                   let refresh = server.clone();
                   background.spawn(async move { background::refresh_catalog(refresh).await; Ok(()) });
+              },
+              result = async { prepared.wait_for(|ready| ready.ready()).await.map(|_| ()) }, if verified && !application_started => {
+                  if result.is_err() {
+                      break Err(crate::Error::Config("identity preparation signal stopped"));
+                  }
+                  application_started = true;
+                  if server.s3.is_some() {
+                      background.spawn(crate::s3::multipart::sweep(server.clone()));
+                  }
                   let projection = server.clone();
                   background.spawn(async move { background::sweep_projections(projection).await });
                   background.spawn(crate::repository::code_index::run(server.clone()));

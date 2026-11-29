@@ -79,11 +79,12 @@ async fn report_check(
 async fn set_bob_access(h: &Harness, alice: &str, access: &str) {
     let url = "/api/repos/team/private/members";
     let mut current = h.json(url, alice).await;
+    let bob_account = json!(h.account_id("bob-id").await);
     current["members"]
         .as_array_mut()
         .unwrap()
         .iter_mut()
-        .find(|member| member["subject"] == "bob-id")
+        .find(|member| member["account"] == bob_account)
         .unwrap()["access"] = json!(access);
     h.write(reqwest::Method::PUT, url, alice,
         json!({"expected_revision":current["revision"],"members":current["members"],"groups":current["groups"]}))

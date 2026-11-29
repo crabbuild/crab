@@ -8,7 +8,7 @@ export type SessionIdentity = { issuer: string, subject: string, name: string, }
 export type SessionMode = "local" | "oidc" | "github";
 
 // prettier-ignore
-export type Session = { authenticated: boolean, mode: SessionMode, user: SessionIdentity | null, csrf: string | null, can_sign_up: boolean, avatar?: AvatarConfig, };
+export type Session = { authenticated: boolean, mode: SessionMode, account: string | null, user: SessionIdentity | null, csrf: string | null, can_sign_up: boolean, avatar?: AvatarConfig, };
 
 // prettier-ignore
 export type MergeQueueState = "waiting" | "preparing" | "candidate_scheduled" | "publishing";
@@ -32,7 +32,7 @@ export type FilePreview = { oid: string, size: number, stored_size?: number, mod
 export type RepositoryAccess = "read" | "triage" | "moderate" | "write" | "maintain" | "admin";
 
 // prettier-ignore
-export type RepositoryMember = { subject: string, name: string, access: RepositoryAccess, };
+export type RepositoryMember = { account: string, name: string, access: RepositoryAccess, };
 
 // prettier-ignore
 export type RepositoryGroup = { group: string, access: RepositoryAccess, };
@@ -137,7 +137,7 @@ export type OrganizationProjectWorkspace = { name: string, can_create: boolean, 
 export type OrganizationProjectPolicy = { version: number, role: ProjectAccessRole, affected_projects: number, scope: string, };
 
 // prettier-ignore
-export type AuditAction = "organization_created" | "automation_changed" | "organization_edited" | "organization_membership" | "organization_invitation" | "rulesets_changed" | "repository_properties_changed" | "issue_types_changed" | "project_changed" | "team_created" | "team_edited" | "team_group_sync" | "team_deleted" | "team_membership" | "team_creation_policy" | "repository_policy_changed" | "project_policy_changed" | "repository_registered" | "repository_access_changed" | "repository_transferred_in" | "repository_transferred_out" | "repository_deleted" | "repository_restored" | "repository_visibility_changed" | "outside_collaborators_removed" | "collaborator_grants_retained";
+export type AuditAction = "organization_created" | "tenant_bound" | "automation_changed" | "organization_edited" | "organization_membership" | "organization_invitation" | "rulesets_changed" | "repository_properties_changed" | "issue_types_changed" | "project_changed" | "team_created" | "team_edited" | "team_group_sync" | "team_deleted" | "team_membership" | "team_creation_policy" | "repository_policy_changed" | "project_policy_changed" | "repository_registered" | "repository_access_changed" | "repository_transferred_in" | "repository_transferred_out" | "repository_deleted" | "repository_restored" | "repository_visibility_changed" | "outside_collaborators_removed" | "collaborator_grants_retained";
 
 // prettier-ignore
 export type AuditRepository = { id: string, name: string, };

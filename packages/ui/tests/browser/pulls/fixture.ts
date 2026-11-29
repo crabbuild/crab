@@ -276,7 +276,13 @@ export async function mockPullRequest(
       });
     if (path === "/api/session")
       return route.fulfill({
-        json: { authenticated: true, mode: "local", user: null, csrf: null },
+        json: {
+          authenticated: true,
+          account: null,
+          mode: "local",
+          user: null,
+          csrf: null,
+        },
       });
     if (path === "/api/repos")
       return route.fulfill({

@@ -35,8 +35,8 @@ async fn grant(h: &Harness, owner: &str, access: &str) {
         &path,
         owner,
         json!({"expected_revision":current["revision"],"members":[
-            {"subject":"alice-id","name":"Alice","access":"admin"},
-            {"subject":"bob-id","name":"Bob","access":access}
+            {"account":h.account_id("alice-id").await,"name":"Alice","access":"admin"},
+            {"account":h.account_id("bob-id").await,"name":"Bob","access":access}
         ],"groups":[]}),
     )
     .await

@@ -87,6 +87,7 @@ impl Command {
 #[serde(deny_unknown_fields)]
 pub(crate) struct Request {
     pub request_id: Uuid,
+    pub authority: crate::auth::AccountAuthority,
     pub actor: RepositoryAuthor,
     pub can_write: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -134,14 +135,20 @@ impl Mutation for Change {
     fn execute(context: &mut Transaction<'_>, input: Request) -> Result<MutationResult<Outcome>> {
         preparation::ensure_ready(context)?;
         validate_author(&input.actor)?;
-        if input.request_id.is_nil() {
+        if input.request_id.is_nil()
+            || input
+                .authority
+                .account()
+                .is_some_and(|account| account.is_nil())
+        {
             return Err(Error::Invalid("project submission ID is invalid"));
         }
-        let digest = blake3::hash(&serde_json::to_vec(&(
-            &input.command,
-            &input.actor.issuer,
-            &input.actor.subject,
-        ))?)
+        // Provider provenance is attribution; retry ownership follows the account.
+        // Retained opaque digests stay reserved at this key and refuse new intent.
+        let digest = blake3::Hash::from_bytes(blake3::derive_key(
+            "crab repository project account command v2",
+            &serde_json::to_vec(&(input.authority, &input.command))?,
+        ))
         .to_hex()
         .to_string();
         let key = format!("projects/v1/submissions/{}", input.request_id);

@@ -99,7 +99,7 @@ async fn queued_session_checks_share_one_fresh_verification() {
             second.is_some(),
             reads.requests.load(Ordering::SeqCst)
         ),
-        (true, true, 3)
+        (true, true, 4)
     );
 }
 
@@ -198,7 +198,7 @@ async fn a_revoked_shared_result_cannot_delete_newer_session_state() {
     assert!(futures_util::poll!(late.as_mut()).is_pending());
     reads.release.add_permits(1);
     let initial = first.await.unwrap();
-    let path = auth.state.path("sessions", &session.session_key);
+    let path = auth.state.path("account-sessions", &session.session_key);
     let (body, _) = store.get_with_etag_bounded(&path, 64 * 1024).await.unwrap();
     let mut current: serde_json::Value = serde_json::from_slice(&body).unwrap();
     current["csrf"] = serde_json::json!("replacement");

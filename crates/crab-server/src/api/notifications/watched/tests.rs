@@ -104,7 +104,7 @@ async fn watched_repositories_include_release_only_and_exclude_other_accounts_an
             "team",
             "private",
             vec![RepositoryMember {
-                subject: "alice-id".into(),
+                account: h.account_id("alice-id").await,
                 name: "Alice".into(),
                 access: RepositoryAccess::Admin,
             }],
@@ -238,7 +238,7 @@ async fn bulk_unwatch_preserves_newer_choices_and_recovers_committed_versions() 
             "team",
             "private",
             vec![RepositoryMember {
-                subject: "alice-id".into(),
+                account: h.account_id("alice-id").await,
                 name: "Alice".into(),
                 access: RepositoryAccess::Admin,
             }],

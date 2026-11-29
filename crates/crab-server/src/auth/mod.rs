@@ -2,9 +2,10 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 mod account_credentials;
-mod accounts;
+pub(crate) mod accounts;
 pub(crate) mod automation;
 mod backchannel_logout;
+pub(crate) mod connections;
 pub(crate) mod deploy_tokens;
 mod git_tokens;
 mod http;
@@ -12,6 +13,7 @@ pub(crate) mod personal_tokens;
 pub(crate) mod s3_keys;
 pub(crate) mod scim;
 mod state;
+pub(crate) mod tenant_access;
 mod transport;
 pub(crate) use accounts::AccountState;
 use backchannel_logout::backchannel_logout;
@@ -48,8 +50,12 @@ const STATE_CAS_ATTEMPTS: usize = 8;
 pub(crate) enum AuthError {
     #[error("sign-in suspended")]
     Suspended,
+    #[error("account lifecycle preparation required")]
+    PreparationRequired,
     #[error("account state changed")]
     AccountChanged,
+    #[error("credential account is missing")]
+    AccountMissing,
     #[error("invalid or expired sign-in")]
     Invalid,
     #[error("repository access denied")]
@@ -88,10 +94,20 @@ impl IntoResponse for AuthError {
                 "account_suspended",
                 "This account is suspended.",
             ),
+            Self::PreparationRequired => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "account_preparation_required",
+                "Complete private account lifecycle preparation before sign-in.",
+            ),
             Self::AccountChanged => (
                 StatusCode::CONFLICT,
                 "account_changed",
                 "Account state changed. Read the current revision before retrying.",
+            ),
+            Self::AccountMissing => (
+                StatusCode::UNAUTHORIZED,
+                "account_unavailable",
+                "The account for this credential is unavailable.",
             ),
             Self::Forbidden => (
                 StatusCode::FORBIDDEN,
@@ -140,7 +156,34 @@ pub(crate) struct Identity {
     pub name: String,
 }
 
+impl Identity {
+    pub(crate) fn local() -> Self {
+        Self {
+            issuer: "urn:crab:local".into(),
+            subject: "operator".into(),
+            name: "Local operator".into(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub(crate) enum AccountAuthority {
+    Local,
+    Account { account: uuid::Uuid },
+}
+
+impl AccountAuthority {
+    pub(crate) fn account(self) -> Option<uuid::Uuid> {
+        match self {
+            Self::Local => None,
+            Self::Account { account } => Some(account),
+        }
+    }
+}
+
 pub(crate) struct Session {
+    account: uuid::Uuid,
     identity: Identity,
     groups: Vec<String>,
     csrf: String,
@@ -151,7 +194,9 @@ pub(crate) struct Session {
 
 impl Session {
     fn active(&self) -> bool {
-        self.expires_at > now_epoch().unwrap_or(u64::MAX) && !self.revoked.load(Ordering::Acquire)
+        !self.account.is_nil()
+            && self.expires_at > now_epoch().unwrap_or(u64::MAX)
+            && !self.revoked.load(Ordering::Acquire)
     }
 }
 
@@ -187,6 +232,9 @@ struct AuthState {
     store: Store,
     prefix: String,
     account_prefix: String,
+    retained_account_prefix: String,
+    scim_prefix: String,
+    accounts_prepared: Arc<AtomicBool>,
     require_provisioning: bool,
     pending_checks: Arc<Mutex<HashMap<Key, futures_util::future::WeakShared<SessionCheck>>>>,
 }
@@ -194,6 +242,7 @@ struct AuthState {
 // Shared verification must not publish a mutable cache entry. A newer check
 // can revoke a cached session while an earlier batch still has waiting callers.
 struct VerifiedSession {
+    account: uuid::Uuid,
     identity: Identity,
     groups: Vec<String>,
     csrf: String,
@@ -206,6 +255,8 @@ type SessionCheck = futures_util::future::BoxFuture<'static, Option<Arc<Verified
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct StoredFlow {
+    format: u8,
+    client_binding: Key,
     provider: AuthProvider,
     nonce: String,
     verifier: String,
@@ -217,12 +268,12 @@ struct StoredFlow {
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct StoredSession {
+    format: u8,
+    account: uuid::Uuid,
     identity: Identity,
-    // Sessions issued before account lifecycle was added belong to revision zero.
-    #[serde(default)]
     account_revision: u64,
-    // No group claim is a valid credential. Existing sessions gain no group
-    // authority until a new login verifies that membership with the provider.
+    provisioning_revision: u64,
+    // Missing group evidence carries no provider grants.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     groups: Vec<String>,
     csrf: String,
@@ -234,6 +285,7 @@ struct StoredSession {
 #[serde(deny_unknown_fields)]
 struct IdentitySessionMarker {
     schema_version: u32,
+    account: uuid::Uuid,
     issuer: String,
     subject: String,
     session_key: Key,
@@ -245,6 +297,7 @@ struct IdentitySessionMarker {
 #[serde(deny_unknown_fields)]
 struct StoredGitToken {
     format: u8,
+    account: uuid::Uuid,
     repository_id: uuid::Uuid,
     session_key: Key,
     owner: String,
@@ -297,8 +350,11 @@ impl Authentication {
             .transpose()?;
         let state = AuthState {
             store: root.store.clone(),
-            prefix: root.path(".crab/http-server/v1/auth").to_string(),
-            account_prefix: root.path(".crab/http-server/v1/accounts").to_string(),
+            prefix: root.path(".crab/http-server/v2/auth").to_string(),
+            account_prefix: root.path(".crab/http-server/v2/accounts").to_string(),
+            retained_account_prefix: root.path(".crab/http-server/v1/accounts").to_string(),
+            scim_prefix: root.path(".crab/http-server/v1/auth").to_string(),
+            accounts_prepared: Arc::new(AtomicBool::new(false)),
             require_provisioning: scim_key.is_some(),
             pending_checks: Arc::default(),
         };
@@ -347,7 +403,7 @@ impl Authentication {
             AuthProvider::Oidc => Some(discover(&config, secret.clone(), &http).await?),
             AuthProvider::GitHub => None,
         };
-        Ok(Self {
+        let auth = Self {
             config,
             secret,
             http,
@@ -363,7 +419,9 @@ impl Authentication {
             scim_admission: Semaphore::new(4),
             admission: Semaphore::new(8),
             logout_admission: Semaphore::new(4),
-        })
+        };
+        auth.refresh_accounts_prepared().await;
+        Ok(auth)
     }
 
     fn can_sign_up(&self) -> bool {
@@ -376,6 +434,46 @@ impl Authentication {
 
     pub(crate) fn issuer(&self) -> &str {
         self.config.issuer.as_str()
+    }
+
+    pub(crate) fn configured_client_for_import(
+        &self,
+    ) -> Result<connections::ClientConfig, AuthError> {
+        // Tagged configuration reads relative secret paths from the process
+        // working directory. Preserve that reference without copying secrets.
+        let reference = |path: &std::path::Path| -> Result<std::path::PathBuf, AuthError> {
+            if path.is_absolute() {
+                return Ok(path.to_owned());
+            }
+            Ok(std::env::current_dir()
+                .map_err(AuthError::provider)?
+                .join(path))
+        };
+        let issuer = self.issuer().to_owned();
+        let client_id = self.config.client_id.clone();
+        Ok(match self.config.provider {
+            AuthProvider::Oidc => connections::ClientConfig::Oidc {
+                issuer,
+                client_id,
+                client_secret_file: self
+                    .config
+                    .client_secret_file
+                    .as_deref()
+                    .map(reference)
+                    .transpose()?,
+            },
+            AuthProvider::GitHub => connections::ClientConfig::GitHub {
+                issuer,
+                client_id,
+                client_secret_file: reference(
+                    self.config
+                        .client_secret_file
+                        .as_deref()
+                        .ok_or(AuthError::Invalid)?,
+                )?,
+                endpoints: self.config.github.clone().unwrap_or_default(),
+            },
+        })
     }
 
     pub(crate) fn cursor_key(&self) -> [u8; 32] {

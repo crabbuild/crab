@@ -78,6 +78,7 @@ async function fixture(page: Page, movedIssue = false) {
   const submissions: { request_id: string; command: WorkspaceCommand }[] = [];
   let defaultRepository: string | null | undefined;
   let lose = false;
+  let csrf = "test-csrf";
   const movedItem = "01900000-0000-7000-8000-000000000030";
   if (movedIssue) {
     linked.add(repositories[0].id);
@@ -112,9 +113,10 @@ async function fixture(page: Page, movedIssue = false) {
       return route.fulfill({
         json: {
           authenticated: true,
+          account: actor,
           mode: "oidc",
           user: { issuer: "test", subject: "alice", name: "Alice" },
-          csrf: "test-csrf",
+          csrf,
         },
       });
     if (path === "/api/repos")
@@ -168,7 +170,7 @@ async function fixture(page: Page, movedIssue = false) {
         json: { items: [project], next: null, revision: 1, can_create: true },
       });
     if (path === `${root}/commands` || path === `${root}/cancel`) {
-      expect(request.headers()["x-csrf-token"]).toBe("test-csrf");
+      expect(request.headers()["x-csrf-token"]).toBe(csrf);
       expect(request.headers()["x-crab-repository-id"]).toBeUndefined();
       const body = request.postDataJSON() as {
         request_id: string;
@@ -506,6 +508,9 @@ async function fixture(page: Page, movedIssue = false) {
     },
     loseNext() {
       lose = true;
+    },
+    rotateCsrf(value: string) {
+      csrf = value;
     },
   };
 }
@@ -889,9 +894,10 @@ test("an unfinished item draft survives reload and account changes without adopt
     route.fulfill({
       json: {
         authenticated: true,
+        account: "01900000-0000-7000-8000-000000000502",
         mode: "oidc",
         csrf: "bob-csrf",
-        user: { issuer: "test", subject: "bob", name: "Bob" },
+        user: { issuer: "test", subject: "alice", name: "Bob" },
       },
     }),
   );
@@ -1205,9 +1211,36 @@ test("a lost submission survives reload and stays bound to its original account"
     route.fulfill({
       json: {
         authenticated: true,
+        account: actor,
+        mode: "github",
+        csrf: "linked-csrf",
+        user: { issuer: "https://github.test", subject: "4242", name: "Alice" },
+      },
+    }),
+  );
+  await page.reload();
+  await expect(
+    page.getByRole("button", { name: "Retry submission", exact: true }),
+  ).toBeVisible();
+  expect(state.submissions).toHaveLength(1);
+  state.rotateCsrf("linked-csrf");
+  state.loseNext();
+  await page
+    .getByRole("button", { name: "Retry submission", exact: true })
+    .click();
+  await expect.poll(() => state.submissions.length).toBe(2);
+  await expect(page.locator(".project-feedback")).toContainText(
+    "Failed to fetch",
+  );
+  expect(state.submissions[1]).toEqual(original);
+  await page.route("**/api/session", (route) =>
+    route.fulfill({
+      json: {
+        authenticated: true,
+        account: "01900000-0000-7000-8000-000000000502",
         mode: "oidc",
         csrf: "bob-csrf",
-        user: { issuer: "test", subject: "bob", name: "Bob" },
+        user: { issuer: "https://github.test", subject: "4242", name: "Bob" },
       },
     }),
   );
@@ -1218,8 +1251,9 @@ test("a lost submission survives reload and stays bound to its original account"
   await expect(
     page.getByRole("button", { name: "Retry submission", exact: true }),
   ).toHaveCount(0);
-  expect(state.submissions).toHaveLength(1);
+  expect(state.submissions).toHaveLength(2);
   await page.unroute("**/api/session");
+  state.rotateCsrf("test-csrf");
   await page.reload();
   await page
     .getByRole("button", { name: "Retry submission", exact: true })
@@ -1227,7 +1261,7 @@ test("a lost submission survives reload and stays bound to its original account"
   await expect(
     page.getByText("Project submission", { exact: true }),
   ).toHaveCount(0);
-  expect(state.submissions[1]).toEqual(original);
+  expect(state.submissions[2]).toEqual(original);
   await page.reload();
   await expect(
     page.getByRole("button", { name: "Retry submission", exact: true }),
@@ -1239,6 +1273,74 @@ test("a lost submission survives reload and stays bound to its original account"
   await expect(page.getByLabel("Project name", { exact: true })).toHaveValue(
     "",
   );
+});
+
+test("a stale tab retains its original CSRF and recovery record after another account signs in", async ({
+  page,
+  context,
+}) => {
+  const state = await fixture(page);
+  await page.goto(home);
+  state.loseNext();
+  await page.getByRole("button", { name: "New project", exact: true }).click();
+  await page
+    .getByLabel("Project name", { exact: true })
+    .fill("Captured by Alice");
+  await page
+    .getByRole("button", { name: "Create project", exact: true })
+    .click();
+  const retry = page.getByRole("button", {
+    name: "Retry submission",
+    exact: true,
+  });
+  await expect(retry).toBeVisible();
+  const saved = await page.evaluate(
+    (account) =>
+      sessionStorage.getItem(`crab.projects.submission.v2:${account}`),
+    actor,
+  );
+  expect(saved).not.toBeNull();
+  await context.addCookies([
+    {
+      name: "browser-session",
+      value: "bob",
+      url: new URL(page.url()).origin,
+    },
+  ]);
+  let rejected = 0;
+  await page.route(
+    (url) => url.pathname === `${root}/commands`,
+    async (route) => {
+      expect((await route.request().allHeaders()).cookie).toContain(
+        "browser-session=bob",
+      );
+      expect(route.request().headers()["x-csrf-token"]).toBe("test-csrf");
+      expect(route.request().postDataJSON()).toEqual(state.submissions[0]);
+      rejected++;
+      await route.fulfill({
+        status: 403,
+        json: {
+          error: {
+            code: "csrf_rejected",
+            message: "Reload the page before trying again",
+          },
+        },
+      });
+    },
+  );
+  await retry.click();
+  await expect(page.getByRole("dialog").getByRole("alert")).toContainText(
+    "The submission is unconfirmed",
+  );
+  expect(rejected).toBe(1);
+  expect(state.submissions).toHaveLength(1);
+  expect(
+    await page.evaluate(
+      (account) =>
+        sessionStorage.getItem(`crab.projects.submission.v2:${account}`),
+      actor,
+    ),
+  ).toBe(saved);
 });
 
 test("bulk Project edits recover the original submission and Undo after reload", async ({
@@ -1610,4 +1712,115 @@ test("an unsupported draft stays exportable and cannot be silently overwritten",
   await expect(
     page.getByRole("button", { name: "Resume new project draft", exact: true }),
   ).toHaveCount(0);
+});
+
+test("an authenticated session without an account UUID cannot send account-owned changes", async ({
+  page,
+}) => {
+  const state = await fixture(page);
+  await page.route("**/api/session", (route) =>
+    route.fulfill({
+      json: {
+        authenticated: true,
+        account: null,
+        mode: "oidc",
+        csrf: "fixture-csrf",
+        user: { issuer: "test", subject: "alice", name: "Alice" },
+      },
+    }),
+  );
+  await page.goto(home);
+  await expect(
+    page.getByRole("heading", {
+      name: "Unable to verify your account",
+      exact: true,
+    }),
+  ).toBeVisible();
+  await expect(
+    page.getByRole("button", { name: "New project", exact: true }),
+  ).toHaveCount(0);
+  expect(state.submissions).toHaveLength(0);
+  await page.unroute("**/api/session");
+  await page.getByRole("button", { name: "Try again", exact: true }).click();
+  await expect(
+    page.getByRole("heading", { name: "Projects", exact: true }),
+  ).toBeVisible();
+});
+
+test("provider-key project recovery remains untouched and is not replayed as a UUID account", async ({
+  page,
+}) => {
+  const state = await fixture(page);
+  await page.goto(home);
+  const retained = await page.evaluate(
+    ({ actor, organization, projectId }) => {
+      const account = JSON.stringify(["test", "alice"]);
+      const intentKey = `crab.projects.submission.v1:${account}`;
+      const draftKey = `crab.projects.draft.v1:${encodeURIComponent(account)}:organization:${organization}:new:create:new`;
+      const records = {
+        [intentKey]: JSON.stringify({
+          format: 1,
+          intent: {
+            account,
+            target: { organization },
+            body: {
+              request_id: projectId,
+              command: {
+                kind: "create",
+                id: projectId,
+                name: "Earlier sign-in project",
+                template: "blank",
+              },
+            },
+          },
+        }),
+        [draftKey]: JSON.stringify({
+          format: 1,
+          account,
+          project: null,
+          item: "new",
+          data: {
+            kind: "create",
+            name: "Earlier sign-in draft",
+            template: "blank",
+            sourceVersion: null,
+          },
+        }),
+      };
+      for (const [key, value] of Object.entries(records))
+        sessionStorage.setItem(key, value);
+      return { records, account: actor };
+    },
+    { actor, organization, projectId },
+  );
+  await page.reload();
+  await expect(
+    page.getByRole("heading", { name: "Projects", exact: true }),
+  ).toBeVisible();
+  await expect(
+    page.getByRole("button", { name: "Retry submission", exact: true }),
+  ).toHaveCount(0);
+  await expect(
+    page.getByRole("button", { name: "Resume new project draft", exact: true }),
+  ).toHaveCount(0);
+  expect(state.submissions).toHaveLength(0);
+  await page.getByRole("button", { name: "New project", exact: true }).click();
+  await page
+    .getByLabel("Project name", { exact: true })
+    .fill("UUID-owned draft");
+  expect(
+    await page.evaluate(
+      ({ records, account }) => ({
+        retained: Object.fromEntries(
+          Object.keys(records).map((key) => [key, sessionStorage.getItem(key)]),
+        ),
+        draft: JSON.parse(
+          sessionStorage.getItem(
+            `crab.projects.draft.v2:${account}:organization:${location.pathname.split("/")[3]}:new:create:new`,
+          ) ?? "null",
+        )?.account,
+      }),
+      retained,
+    ),
+  ).toEqual({ retained: retained.records, draft: actor });
 });

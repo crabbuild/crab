@@ -12,7 +12,7 @@ async fn native_browser_queue_publishes_tested_commits_in_admission_order() {
     let members = format!("{root}/members");
     let revision = h.json(&members, &writer).await["revision"].clone();
     h.write(Method::PUT, &members, &writer, json!({"expected_revision":revision,"members":[
-        {"subject":"alice-id","name":"Alice","access":"admin"}, {"subject":"bob-id","name":"Bob","access":"read"}],"groups":[]}))
+        {"account":h.account_id("alice-id").await,"name":"Alice","access":"admin"}, {"account":h.account_id("bob-id").await,"name":"Bob","access":"read"}],"groups":[]}))
         .await.error_for_status().unwrap();
     *h.provider.mode.lock().await = "member".into();
     let reader = h.login().await;

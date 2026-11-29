@@ -35,7 +35,13 @@ test("publishes and browses GitHub-style releases and source tags", async ({
     const url = new URL(route.request().url());
     if (url.pathname === "/api/session")
       return route.fulfill({
-        json: { authenticated: true, mode: "local", user: null, csrf: null },
+        json: {
+          authenticated: true,
+          account: null,
+          mode: "local",
+          user: null,
+          csrf: null,
+        },
       });
     if (url.pathname === "/api/repos")
       return route.fulfill({

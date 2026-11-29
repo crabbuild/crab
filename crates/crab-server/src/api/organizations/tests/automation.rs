@@ -311,9 +311,14 @@ async fn automation_follows_renames_and_a_returned_repository_requires_a_new_gra
     assert!(git::with_http_token(workspace.path(), secret, &["ls-remote", &updated]).await);
 
     let (destination, _, _) = crate::tests::http::organizations::bootstrap(&f.h).await;
-    let person = crate::catalog::MembershipActor {
-        issuer: f.h.provider.issuer.clone(),
-        subject: "alice-id".into(),
+    let person = crate::catalog::AccountActor {
+        authority: crate::auth::AccountAuthority::Account {
+            account: f.h.account_id("alice-id").await,
+        },
+        identity: crate::catalog::MembershipActor {
+            issuer: f.h.provider.issuer.clone(),
+            subject: "alice-id".into(),
+        },
     };
     let replay = async |target: Uuid, name: &str| {
         let (state, _) = catalog.load_snapshot().await.unwrap();

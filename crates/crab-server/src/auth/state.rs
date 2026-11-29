@@ -15,6 +15,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 pub(crate) struct GroupEvidence(Arc<VerifiedSession>);
 
 impl GroupEvidence {
+    pub(crate) fn account_id(&self) -> uuid::Uuid {
+        self.0.account
+    }
+
     pub(crate) fn can_read(&self, grants: &[RepositoryGroup]) -> bool {
         self.0.expires_at > now_epoch().unwrap_or(u64::MAX)
             && group_access(&self.0.groups, grants).is_some()
@@ -22,6 +26,28 @@ impl GroupEvidence {
 }
 
 impl Authentication {
+    fn flow_binding(&self) -> Result<Key, AuthError> {
+        let redirect = self
+            .config
+            .public_url
+            .join("auth/callback")
+            .map_err(AuthError::provider)?;
+        let github = (self.config.provider == crate::AuthProvider::GitHub)
+            .then(|| self.config.github.clone().unwrap_or_default())
+            .map(|config| (config.authorize_url, config.token_url, config.api_url));
+        let client = serde_json::to_vec(&(
+            self.config.provider,
+            self.issuer(),
+            &self.config.client_id,
+            redirect.as_str(),
+            github,
+        ))?;
+        Ok(blake3::derive_key(
+            "crab sign-in client binding v1",
+            &client,
+        ))
+    }
+
     pub(crate) async fn mention_group(
         &self,
         subject: &str,
@@ -52,11 +78,10 @@ impl Authentication {
                 continue;
             };
             let session_key = *digest.as_bytes();
-            let paths = state.session_authority_paths(issuer, subject, &session_key);
-            if meta.location != paths.0 {
+            if meta.location != state.identity_session_path(issuer, subject, &session_key) {
                 continue;
             }
-            let Some(session) = state.session_check(session_key, Some(paths)).await.await else {
+            let Some(session) = state.session_check(session_key, None).await.await else {
                 continue;
             };
             if session.identity.issuer == issuer && session.identity.subject == subject {
@@ -70,8 +95,13 @@ impl Authentication {
     }
 
     pub(super) async fn store_flow(&self, state_key: Key, flow: Flow) -> Result<(), AuthError> {
+        if flow.provider != self.config.provider {
+            return Err(AuthError::Invalid);
+        }
         let state = &self.state;
         let record = StoredFlow {
+            format: 3,
+            client_binding: self.flow_binding()?,
             provider: flow.provider,
             nonce: flow.nonce.secret().clone(),
             verifier: flow.verifier.secret().clone(),
@@ -101,6 +131,12 @@ impl Authentication {
                 other => AuthError::Storage(other),
             })?;
         let mut record: StoredFlow = serde_json::from_slice(&body)?;
+        // Shared storage is not proof that two serving replicas represent the
+        // same login client. Reject replacement intent before consuming state
+        // or releasing a code/PKCE verifier to a different provider endpoint.
+        if record.format != 3 || record.client_binding != self.flow_binding()? {
+            return Err(AuthError::Invalid);
+        }
         if record.consumed || record.expires_at <= now_epoch()? {
             let _ = state.store.delete(&path).await;
             return Err(AuthError::Invalid);
@@ -124,16 +160,23 @@ impl Authentication {
     }
 
     pub(super) async fn store_session(&self, session: Arc<Session>) -> Result<(), AuthError> {
+        if session.account.is_nil() {
+            return Err(AuthError::Invalid);
+        }
         let state = &self.state;
-        let account = state
-            .account_state(&session.identity.issuer, &session.identity.subject)
-            .await?;
-        if account.suspended {
+        let (account, provisioning) = tokio::try_join!(
+            state.account_state(session.account),
+            state.provisioning_state(&session.identity.issuer, &session.identity.subject),
+        )?;
+        if account.suspended || provisioning.suspended(state.require_provisioning) {
             return Err(AuthError::Suspended);
         }
         let record = StoredSession {
+            format: 3,
+            account: session.account,
             identity: session.identity.clone(),
             account_revision: account.revision,
+            provisioning_revision: provisioning.revision(),
             groups: session.groups.clone(),
             csrf: session.csrf.clone(),
             expires_at: session.expires_at,
@@ -145,7 +188,8 @@ impl Authentication {
             &session.session_key,
         );
         let marker = IdentitySessionMarker {
-            schema_version: 1,
+            schema_version: 3,
+            account: session.account,
             issuer: session.identity.issuer.clone(),
             subject: session.identity.subject.clone(),
             session_key: session.session_key,
@@ -159,7 +203,7 @@ impl Authentication {
         if let Err(error) = state
             .store
             .create_strict(
-                &state.path("sessions", &session.session_key),
+                &state.path("account-sessions", &session.session_key),
                 Bytes::from(serde_json::to_vec(&record)?),
             )
             .await
@@ -175,7 +219,8 @@ impl Authentication {
                 .get_with_etag_bounded(&marker_path, 8 * 1024)
                 .await?;
             let current: IdentitySessionMarker = serde_json::from_slice(&body)?;
-            if current.schema_version != 1
+            if current.schema_version != 3
+                || current.account != marker.account
                 || current.issuer != marker.issuer
                 || current.subject != marker.subject
                 || current.session_key != marker.session_key
@@ -184,7 +229,12 @@ impl Authentication {
                 return Err(AuthError::Invalid);
             }
             // A suspension may have committed while the session was being written.
-            if state.account_state(&marker.issuer, &marker.subject).await? != account {
+            if state.account_state(marker.account).await? != account
+                || state
+                    .provisioning_state(&marker.issuer, &marker.subject)
+                    .await?
+                    != provisioning
+            {
                 return Err(AuthError::Suspended);
             }
             Ok(())
@@ -209,7 +259,12 @@ impl Authentication {
         let state = &self.state;
         let cached_paths = self.sessions.lock().await.get(&session_key).map(|session| {
             let identity = &session.identity;
-            state.session_authority_paths(&identity.issuer, &identity.subject, &session_key)
+            state.session_authority_paths(
+                session.account,
+                &identity.issuer,
+                &identity.subject,
+                &session_key,
+            )
         });
         let read = state.session_check(session_key, cached_paths).await;
         let checked = read.await?;
@@ -218,6 +273,7 @@ impl Authentication {
             return None;
         }
         let session = Arc::new(Session {
+            account: checked.account,
             identity: checked.identity.clone(),
             groups: checked.groups.clone(),
             csrf: checked.csrf.clone(),
@@ -229,7 +285,8 @@ impl Authentication {
             let mut sessions = self.sessions.lock().await;
             sessions.retain(|_, session| session.active());
             if let Some(cached) = sessions.get(&session_key) {
-                if cached.identity == session.identity
+                if cached.account == session.account
+                    && cached.identity == session.identity
                     && cached.groups == session.groups
                     && cached.csrf == session.csrf
                     && cached.expires_at == session.expires_at
@@ -250,7 +307,7 @@ impl Authentication {
 
     pub(super) async fn remove_session(&self, session_key: Key) -> Result<(), AuthError> {
         let state = &self.state;
-        let path = state.path("sessions", &session_key);
+        let path = state.path("account-sessions", &session_key);
         let mut stored = None;
         for attempt in 0..STATE_CAS_ATTEMPTS {
             let (body, etag) = match state.store.get_with_etag_bounded(&path, 64 * 1024).await {
@@ -259,6 +316,9 @@ impl Authentication {
                 Err(error) => return Err(error.into()),
             };
             let mut record: StoredSession = serde_json::from_slice(&body)?;
+            if record.format != 3 || record.account.is_nil() {
+                return Err(AuthError::Invalid);
+            }
             // Fence token attachment before taking the cleanup inventory. The
             // durable expired parent rejects new credentials during a retry.
             record.expires_at = 0;
@@ -279,7 +339,8 @@ impl Authentication {
         }
         if let Some(stored) = stored {
             let marker = IdentitySessionMarker {
-                schema_version: 1,
+                schema_version: 3,
+                account: stored.account,
                 issuer: stored.identity.issuer,
                 subject: stored.identity.subject,
                 session_key,
@@ -333,7 +394,8 @@ impl Authentication {
                 Err(error) => return Err(error.into()),
             };
             let mut marker: IdentitySessionMarker = serde_json::from_slice(&body)?;
-            if marker.schema_version != 1
+            if marker.schema_version != 3
+                || marker.account.is_nil()
                 || marker.issuer != issuer
                 || marker.subject != subject
                 || meta.location
@@ -352,7 +414,7 @@ impl Authentication {
                     etag,
                 )
                 .await?;
-            let parent_path = state.path("sessions", &marker.session_key);
+            let parent_path = state.path("account-sessions", &marker.session_key);
             match state
                 .store
                 .get_with_etag_bounded(&parent_path, 64 * 1024)
@@ -360,7 +422,11 @@ impl Authentication {
             {
                 Ok((body, _)) => {
                     let parent: StoredSession = serde_json::from_slice(&body)?;
-                    if parent.identity.issuer != issuer || parent.identity.subject != subject {
+                    if parent.format != 3
+                        || parent.account != marker.account
+                        || parent.identity.issuer != issuer
+                        || parent.identity.subject != subject
+                    {
                         return Err(AuthError::Invalid);
                     }
                 }
@@ -379,7 +445,7 @@ impl AuthState {
     async fn session_check(
         &self,
         session_key: Key,
-        cached_paths: Option<(ObjectPath, ObjectPath)>,
+        cached_paths: Option<(ObjectPath, ObjectPath, ObjectPath)>,
     ) -> Shared<super::SessionCheck> {
         let mut pending = self.pending_checks.lock().await;
         if let Some(read) = pending.get(&session_key).and_then(|read| read.upgrade()) {
@@ -412,9 +478,9 @@ impl AuthState {
     async fn verify_session(
         &self,
         session_key: Key,
-        cached_paths: Option<(ObjectPath, ObjectPath)>,
+        cached_paths: Option<(ObjectPath, ObjectPath, ObjectPath)>,
     ) -> Option<Arc<VerifiedSession>> {
-        let session_path = self.path("sessions", &session_key);
+        let session_path = self.path("account-sessions", &session_key);
         let record = self.store.get_with_etag_bounded(&session_path, 64 * 1024);
         let cached = async {
             let paths = cached_paths.as_ref()?;
@@ -425,23 +491,34 @@ impl AuthState {
         let (record, cached) = tokio::join!(record, cached);
         let record: StoredSession = serde_json::from_slice(&record.ok()?.0).ok()?;
         let identity = &record.identity;
-        let paths = self.session_authority_paths(&identity.issuer, &identity.subject, &session_key);
-        let (marker, account) = if cached_paths.as_ref() == Some(&paths) {
+        let paths = self.session_authority_paths(
+            record.account,
+            &identity.issuer,
+            &identity.subject,
+            &session_key,
+        );
+        let (marker, account, provisioning) = if cached_paths.as_ref() == Some(&paths) {
             cached?
         } else {
             self.read_session_authority(&paths).await?
         };
-        if marker.schema_version != 1
+        if record.format != 3
+            || record.account.is_nil()
+            || marker.schema_version != 3
+            || marker.account != record.account
             || marker.session_key != session_key
             || marker.issuer != record.identity.issuer
             || marker.subject != record.identity.subject
             || marker.expires_at != record.expires_at
             || account.suspended
             || account.revision != record.account_revision
+            || provisioning.suspended(self.require_provisioning)
+            || provisioning.revision() != record.provisioning_revision
         {
             return None;
         }
         Some(Arc::new(VerifiedSession {
+            account: record.account,
             identity: record.identity,
             groups: super::oidc::groups(record.groups).ok()?,
             csrf: record.csrf,
@@ -452,25 +529,36 @@ impl AuthState {
 
     fn session_authority_paths(
         &self,
+        account: uuid::Uuid,
         issuer: &str,
         subject: &str,
         session_key: &Key,
-    ) -> (ObjectPath, ObjectPath) {
+    ) -> (ObjectPath, ObjectPath, ObjectPath) {
         (
             self.identity_session_path(issuer, subject, session_key),
-            self.account_path(issuer, subject),
+            self.account_path(account),
+            self.provisioning_path(issuer, subject),
         )
     }
 
     async fn read_session_authority(
         &self,
-        (marker_path, account_path): &(ObjectPath, ObjectPath),
-    ) -> Option<(IdentitySessionMarker, super::AccountState)> {
-        let (marker, account) = tokio::join!(
+        (marker_path, account_path, provisioning_path): &(ObjectPath, ObjectPath, ObjectPath),
+    ) -> Option<(
+        IdentitySessionMarker,
+        super::AccountState,
+        super::accounts::ProvisioningState,
+    )> {
+        let (marker, account, provisioning) = tokio::join!(
             self.store.get_with_etag_bounded(marker_path, 8 * 1024),
             self.read_account(account_path),
+            self.read_provisioning(provisioning_path),
         );
-        Some((serde_json::from_slice(&marker.ok()?.0).ok()?, account.ok()?))
+        Some((
+            serde_json::from_slice(&marker.ok()?.0).ok()?,
+            account.ok()?,
+            provisioning.ok()?,
+        ))
     }
 
     pub(super) async fn cleanup_marker(
@@ -502,7 +590,7 @@ impl AuthState {
         hasher.update(b"\0");
         hasher.update(subject.as_bytes());
         ObjectPath::from(format!(
-            "{}/identity-sessions/{}/",
+            "{}/account-session-markers/{}/",
             self.prefix,
             hasher.finalize().to_hex()
         ))

@@ -165,12 +165,11 @@ async fn page(
     .await?;
     let grant = app::membership(server, principal, &repo).await?;
     let can_dismiss = match actor.as_ref() {
-        Some(actor) => {
+        Some(_) => {
             pulls::reviews::dismissal_allowed(
                 server,
                 &repo,
                 &grant,
-                actor,
                 page.items.iter().find_map(|entry| match entry {
                     Entry::Review(detail) if detail.dismissible => Some(detail),
                     _ => None,

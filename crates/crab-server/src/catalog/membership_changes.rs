@@ -13,7 +13,7 @@ use crate::{
 };
 
 use super::{
-    CatalogDocument, CatalogError, CatalogRecord, CatalogStore, MembershipActor,
+    AccountAuthority, CatalogDocument, CatalogError, CatalogRecord, CatalogStore, MembershipActor,
     MembershipAuditEvent,
     audit::{Action, OutsideGrantChange, Scope},
     valid_actor,
@@ -44,6 +44,12 @@ impl Pending {
                     && (1..MAX_VERSION).contains(&value.invitation_version)
                     && (1..MAX_VERSION).contains(&value.member_version)
                     && valid_actor(&value.identity)
+                    && match value.authority {
+                        AccountAuthority::Local => {
+                            value.identity == super::AccountActor::local().identity
+                        }
+                        AccountAuthority::Account { account } => account == value.recipient,
+                    }
             }
         }
     }
@@ -57,6 +63,7 @@ pub(crate) struct Rejoin {
     pub(crate) member_version: u64,
     pub(crate) reinstates: bool,
     pub(crate) identity: MembershipActor,
+    pub(crate) authority: AccountAuthority,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -77,6 +84,10 @@ struct ArchivedGrant {
 }
 
 impl FormerGrants {
+    pub(super) fn members(&self) -> impl Iterator<Item = &RepositoryMember> {
+        self.grants.values().map(|grant| &grant.member)
+    }
+
     fn new(removed_version: u64, prune_after: u64) -> Self {
         Self {
             removed_version,
@@ -111,7 +122,7 @@ pub(crate) struct Begin {
 }
 
 pub(crate) struct DepartureGrants {
-    pub(crate) identity: Option<MembershipActor>,
+    pub(crate) authority: AccountAuthority,
     pub(crate) name: String,
     pub(crate) teams: BTreeSet<Uuid>,
 }
@@ -182,7 +193,20 @@ impl CatalogStore {
         cancel: &CancellationToken,
     ) -> Result<(), CatalogError> {
         let (mut document, etag) = self.load_for_mutation().await?;
-        if !input.decision.valid() || input.members.len() != input.decision.members.len() {
+        if !input.decision.valid()
+            || input.members.len() != input.decision.members.len()
+            || input
+                .members
+                .iter()
+                .zip(&input.decision.members)
+                .any(|(grant, member)| match grant.authority {
+                    AccountAuthority::Account { account } => account != member.actor,
+                    AccountAuthority::Local => {
+                        member.actor != input.decision.owner
+                            || input.actor != super::AccountActor::local().identity
+                    }
+                })
+        {
             return Err(CatalogError::Invalid("Invalid membership departure plan"));
         }
         if document.version != input.revision
@@ -220,19 +244,16 @@ impl CatalogStore {
         {
             let mut changed = 0;
             for (requested, member) in input.decision.members.iter().zip(&input.members) {
-                let Some(identity) = &member.identity else {
-                    continue;
-                };
-                if repo.fork_creator.as_ref() == Some(identity) {
+                if repo.fork_creator.as_ref().map(|actor| actor.authority) == Some(member.authority)
+                {
                     repo.fork_creator = None;
                     changed += 1;
                     continue;
                 }
-                let subject = &identity.subject;
                 let direct = repo
                     .members
                     .iter()
-                    .position(|entry| &entry.subject == subject);
+                    .position(|entry| entry.account == requested.actor);
                 if !conversion {
                     if let Some(index) = direct {
                         let archived = archives.entry(requested.actor).or_insert_with(|| {
@@ -269,7 +290,7 @@ impl CatalogStore {
                     insert_member(
                         repo,
                         RepositoryMember {
-                            subject: subject.clone(),
+                            account: requested.actor,
                             name: member.name.clone(),
                             access,
                         },
@@ -285,21 +306,17 @@ impl CatalogStore {
         let current = now()?;
         if !conversion {
             for (requested, member) in input.decision.members.iter().zip(&input.members) {
-                if let Some(identity) = &member.identity {
-                    let forks = document.retire_personal_forks(
-                        input.organization,
-                        identity,
-                        &input.actor,
-                        current.saturating_mul(1_000),
-                    )?;
-                    if !forks.is_empty() {
-                        archives
-                            .entry(requested.actor)
-                            .or_insert_with(|| {
-                                FormerGrants::new(requested.version + 1, prune_after)
-                            })
-                            .forks = forks;
-                    }
+                let forks = document.retire_personal_forks(
+                    input.organization,
+                    member.authority,
+                    &input.actor,
+                    current.saturating_mul(1_000),
+                )?;
+                if !forks.is_empty() {
+                    archives
+                        .entry(requested.actor)
+                        .or_insert_with(|| FormerGrants::new(requested.version + 1, prune_after))
+                        .forks = forks;
                 }
             }
         }
@@ -479,8 +496,8 @@ fn apply_rejoin(
         };
         // Transfers and newer direct grants supersede the recorded access.
         if grant.ownership_epoch != repo.ownership_epoch
-            || grant.member.subject != decision.identity.subject
-            || RepositoryMember::access_for(&repo.members, &grant.member.subject).is_some()
+            || grant.member.account != decision.recipient
+            || RepositoryMember::access_for(&repo.members, grant.member.account).is_some()
         {
             continue;
         }
@@ -500,5 +517,58 @@ fn apply_rejoin(
             },
         )?;
     }
-    Ok(document.restore_personal_forks(organization, &decision.identity, &archived.forks))
+    Ok(document.restore_personal_forks(organization, decision.authority, &archived.forks))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+
+    #[tokio::test]
+    async fn departure_cannot_retarget_another_account_or_borrow_local_authority() {
+        let store = crab_storage::Store::new(Arc::new(object_store::memory::InMemory::new()));
+        let catalog = CatalogStore::new(crate::storage_root::StorageRoot::memory(
+            store,
+            "repositories",
+        ));
+        let owner = Uuid::from_u128(1);
+        let member = Uuid::from_u128(2);
+        let decision = Departure {
+            owner,
+            members: vec![crate::cells::organization::DepartureMember {
+                actor: member,
+                version: 1,
+            }],
+            mode: DepartureMode::Remove,
+        };
+        for authority in [
+            AccountAuthority::Account {
+                account: Uuid::from_u128(3),
+            },
+            AccountAuthority::Local,
+        ] {
+            let result = catalog
+                .prepare_departure(
+                    Begin {
+                        organization: Uuid::from_u128(4),
+                        revision: 0,
+                        decision: decision.clone(),
+                        members: vec![DepartureGrants {
+                            authority,
+                            name: String::new(),
+                            teams: BTreeSet::new(),
+                        }],
+                        actor: super::super::AccountActor::local().identity,
+                    },
+                    &CancellationToken::new(),
+                )
+                .await;
+            assert!(matches!(
+                result,
+                Err(CatalogError::Invalid("Invalid membership departure plan"))
+            ));
+        }
+        assert_eq!(catalog.load().await.unwrap().0, CatalogDocument::default());
+    }
 }

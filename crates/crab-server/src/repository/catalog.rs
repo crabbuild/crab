@@ -225,7 +225,7 @@ mod tests {
             "catalog-ordering",
         ));
         let member = crate::RepositoryMember {
-            subject: "revoked-member".into(),
+            account: uuid::Uuid::from_u128(1),
             name: "Member".into(),
             access: crate::RepositoryAccess::Write,
         };

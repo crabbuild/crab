@@ -92,6 +92,7 @@ test("notifications preserve unread state and open the exact review reply", asyn
     route.fulfill({
       json: {
         authenticated: true,
+        account: "01900000-0000-7000-8000-000000000502",
         user: { name: "Bob", subject: "bob" },
         csrf: "fixture-csrf",
       },
@@ -290,6 +291,7 @@ test("saved and done views persist and restore a conversation", async ({
     route.fulfill({
       json: {
         authenticated: true,
+        account: "01900000-0000-7000-8000-000000000502",
         user: { name: "Bob", subject: "bob" },
         csrf: "triage-csrf",
       },
@@ -422,6 +424,7 @@ test("bulk selection spans loaded pages and retries the same submission", async 
     route.fulfill({
       json: {
         authenticated: true,
+        account: "01900000-0000-7000-8000-000000000502",
         user: { name: "Bob", subject: "bob" },
         csrf: "bulk-csrf",
       },
@@ -599,6 +602,7 @@ test("unsubscribe recovers a lost reply and reports a stale row in a batch", asy
     route.fulfill({
       json: {
         authenticated: true,
+        account: "01900000-0000-7000-8000-000000000502",
         user: { name: "Bob", subject: "bob" },
         csrf: "unsubscribe-csrf",
       },
@@ -732,6 +736,7 @@ test("release notifications filter and open the exact publication", async ({
     route.fulfill({
       json: {
         authenticated: true,
+        account: "01900000-0000-7000-8000-000000000502",
         user: { name: "Bob", subject: "bob" },
         csrf: "fixture-csrf",
       },

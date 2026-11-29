@@ -122,11 +122,17 @@ impl CatalogStore {
                 fork.fork_creator = None;
                 fork.record_metadata_update(now_ms);
                 if let Some(owner) = fork.fork_owner.take() {
-                    fork.members = vec![crate::RepositoryMember {
-                        subject: owner.subject,
-                        name: "Fork owner".into(),
-                        access: crate::RepositoryAccess::Admin,
-                    }];
+                    fork.members = owner
+                        .authority
+                        .account()
+                        .map(|account| crate::RepositoryMember {
+                            account,
+                            name: "Fork owner".into(),
+                            access: crate::RepositoryAccess::Admin,
+                        })
+                        .into_iter()
+                        .collect();
+                    fork.personal_owner = Some(owner);
                     fork.groups.clear();
                     fork.organization = None;
                     fork.fork_baseline = RepositoryBaseline::Organization;

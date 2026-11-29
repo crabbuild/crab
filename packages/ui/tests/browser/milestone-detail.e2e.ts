@@ -26,6 +26,7 @@ async function setupMilestoneDetail(
       return route.fulfill({
         json: {
           authenticated: true,
+          account: null,
           mode: "local",
           user: null,
           csrf: null,

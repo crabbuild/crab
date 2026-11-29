@@ -62,6 +62,7 @@ async function fixture(page: Page) {
       return route.fulfill({
         json: {
           authenticated: true,
+          account: null,
           mode: "local",
           user: null,
           csrf: "assignee-csrf",

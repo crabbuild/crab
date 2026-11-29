@@ -49,7 +49,7 @@ async fn read_schema(
     Extension(principal): Extension<Principal>,
     Path(id): Path<Uuid>,
 ) -> Result<Json<Schema>> {
-    let actor = actor(&server, &principal).await?;
+    let actor = actor(&server, &principal, id).await?;
     let cells = server.cells().ok_or(Error::CellUnavailable)?;
     let result = cells
         .query::<GetSchema>(target(id)?, None, Caller { actor })
@@ -101,14 +101,15 @@ async fn update_schema(
     Path(id): Path<Uuid>,
     Json(input): Json<SchemaUpdate>,
 ) -> Result<Json<Schema>> {
-    let actor = actor(&server, &principal).await?;
+    let actor = actor(&server, &principal, id).await?;
     let command = SetSchemaInput {
         actor,
         expected_version: input.expected_version,
         definitions: input.definitions,
     };
     saved(
-        policy_write(server, id, |server, address, _| async move {
+        policy_write(server, id, move |server, address, _| async move {
+            super::actor(&server, &principal, id).await?;
             submit::<SetSchema>(&server, address, app::mutation_identity()?, command).await
         })
         .await?,
@@ -148,7 +149,7 @@ async fn read_values(
     let (organization, binding) = binding(&repo)?;
     let editor = match app::account(&principal) {
         Ok(_) if principal.is_public_reader(repo.id) => None,
-        Ok(identity) => crate::repository::access::actor_id(&server, identity)
+        Ok(_) => crate::repository::access::credential_account(&server, &principal)
             .await?
             .map(|actor| Editor {
                 actor,
@@ -211,7 +212,7 @@ async fn update_values(
 ) -> Result<Json<View>> {
     let repo = app::repository(&server, &principal, &path)?;
     let (organization, repository) = binding(&repo)?;
-    let actor = actor(&server, &principal).await?;
+    let actor = actor(&server, &principal, organization).await?;
     saved(
         policy_write(
             server,
@@ -280,7 +281,7 @@ async fn selection_owner(
     organization: Uuid,
     principal: &Principal,
 ) -> Result<Uuid> {
-    let actor = actor(server, principal).await?;
+    let actor = actor(server, principal, organization).await?;
     let role = crate::repository::access::organization_role(server, organization, actor).await?;
     if role != Some(Role::Owner) {
         return Err(Error::NotFound);
@@ -355,6 +356,7 @@ async fn update_selection(
         server,
         organization,
         move |server, address, cancel| async move {
+            super::actor(&server, &principal, organization).await?;
             let ids = command
                 .repositories
                 .iter()

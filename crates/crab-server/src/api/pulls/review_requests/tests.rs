@@ -262,12 +262,12 @@ async fn renaming_or_revoking_a_member_preserves_the_request_identity_and_cancel
         .unwrap();
     let members_path = "/api/repos/team/private/members";
     let members = h.json(members_path, &alice).await;
-    let renamed=h.write(Method::PUT,members_path,&alice,json!({"groups": [], "expected_revision":members["revision"],"members":[{"subject":"alice-id","name":"Alice","access":"admin"},{"subject":"bob-id","name":"Robert","access":"read"}]})).await.error_for_status().unwrap().json::<Value>().await.unwrap();
+    let renamed=h.write(Method::PUT,members_path,&alice,json!({"groups": [], "expected_revision":members["revision"],"members":[{"account":h.account_id("alice-id").await,"name":"Alice","access":"admin"},{"account":h.account_id("bob-id").await,"name":"Robert","access":"read"}]})).await.error_for_status().unwrap().json::<Value>().await.unwrap();
     let page = h.json(REVIEWERS, &alice).await;
     assert_eq!(page["items"][0]["reviewer"]["name"], "Bob");
     assert_eq!(page["candidates"][0]["name"], "Robert");
     assert_eq!(page["items"][0]["request"]["id"], created["id"]);
-    h.write(Method::PUT,members_path,&alice,json!({"groups": [], "expected_revision":renamed["revision"],"members":[{"subject":"alice-id","name":"Alice","access":"admin"}]})).await.error_for_status().unwrap();
+    h.write(Method::PUT,members_path,&alice,json!({"groups": [], "expected_revision":renamed["revision"],"members":[{"account":h.account_id("alice-id").await,"name":"Alice","access":"admin"}]})).await.error_for_status().unwrap();
     let page = h.json(REVIEWERS, &alice).await;
     assert_eq!(page["items"][0]["candidate_id"], Value::Null);
     assert_eq!(page["candidates"], json!([]));
@@ -387,7 +387,7 @@ async fn reviewer_ids_and_profiles_stay_qualified_and_survive_renames_and_revoca
             "team",
             "private",
             vec![crate::RepositoryMember {
-                subject: "alice-id".into(),
+                account: h.account_id("alice-id").await,
                 name: "Alice".into(),
                 access: crate::RepositoryAccess::Admin,
             }],
@@ -426,8 +426,9 @@ async fn a_read_only_pull_author_cannot_manage_reviewer_requests_after_downgrade
         .await
         .unwrap();
     let mut members = h.server.repositories.values()[0].config.members.clone();
+    let alice_account = h.account_id("alice-id").await;
     for member in &mut members {
-        member.access = if member.subject == "alice-id" {
+        member.access = if member.account == alice_account {
             crate::RepositoryAccess::Read
         } else {
             crate::RepositoryAccess::Admin

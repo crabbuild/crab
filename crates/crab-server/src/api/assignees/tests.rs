@@ -169,8 +169,23 @@ async fn current_membership_controls_candidates_and_issue_and_pull_assignments()
         .unwrap();
 
     let mut members = vec![repo.config.members[0].clone()];
+    let charlie = h
+        .server
+        .cells()
+        .unwrap()
+        .command::<crate::cells::directory::RegisterAccounts>(
+            crate::cells::Address::Directory,
+            crate::app::mutation_identity().unwrap(),
+            vec![crate::cells::directory::IdentityKey {
+                issuer: h.provider.issuer.clone(),
+                subject: "charlie-id".into(),
+            }],
+        )
+        .await
+        .unwrap()
+        .output[0];
     members.push(crate::RepositoryMember {
-        subject: "charlie-id".into(),
+        account: charlie,
         name: "Charlie".into(),
         access: crate::RepositoryAccess::Read,
     });
@@ -180,7 +195,7 @@ async fn current_membership_controls_candidates_and_issue_and_pull_assignments()
         .await
         .unwrap();
     // Keep the old routing object: no materialization may hide stale candidates.
-    assert_eq!(repo.config.members[1].subject, "bob-id");
+    assert_eq!(json!(repo.config.members[1].account), bob_id);
     let catalog = h.json(ASSIGNEES, &alice).await;
     assert_eq!(
         catalog["items"]

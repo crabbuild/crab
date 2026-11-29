@@ -203,21 +203,29 @@ pub struct BranchProtection {
     pub required_integrations: Vec<uuid::Uuid>,
 }
 
-/// A provider subject's explicit repository permission.
+/// An account's explicit repository permission.
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 #[cfg_attr(test, derive(ts_rs::TS))]
 pub struct RepositoryMember {
-    pub subject: String,
+    pub account: uuid::Uuid,
     pub name: String,
     pub access: RepositoryAccess,
 }
 
 impl RepositoryMember {
-    pub(crate) fn access_for(members: &[Self], subject: &str) -> Option<RepositoryAccess> {
+    pub(crate) fn valid(&self) -> bool {
+        !self.account.is_nil()
+            && self.name.trim() == self.name
+            && !self.name.is_empty()
+            && self.name.chars().count() <= 160
+            && !self.name.chars().any(char::is_control)
+    }
+
+    pub(crate) fn access_for(members: &[Self], account: uuid::Uuid) -> Option<RepositoryAccess> {
         members
             .iter()
-            .find(|member| member.subject == subject)
+            .find(|member| member.account == account)
             .map(|member| member.access)
     }
 }
@@ -615,22 +623,15 @@ pub(crate) fn validate_repository(repository: &RepositoryConfig) -> Result<()> {
             "repository groups require at most 100 unique exact OIDC group identifiers of at most 512 bytes",
         ));
     }
-    let mut subjects = HashSet::new();
+    let mut accounts = HashSet::new();
     let mut member_names = HashSet::new();
     for member in &repository.members {
-        if member.subject.trim() != member.subject
-            || member.subject.is_empty()
-            || member.subject.chars().count() > 512
-            || member.subject.chars().any(char::is_control)
-            || !subjects.insert(&member.subject)
-            || member.name.trim() != member.name
-            || member.name.is_empty()
-            || member.name.chars().count() > 160
-            || member.name.chars().any(char::is_control)
+        if !member.valid()
+            || !accounts.insert(member.account)
             || !member_names.insert(member.name.to_lowercase())
         {
             return Err(Error::Config(
-                "repository members require unique OIDC subjects of at most 512 characters and unique names of at most 160 characters",
+                "repository members require unique account UUIDs and unique names of at most 160 characters",
             ));
         }
     }
@@ -773,7 +774,7 @@ pub enum AuthProvider {
 
 /// GitHub OAuth endpoints. Defaults target github.com; loopback endpoints are
 /// useful for deterministic integration tests and local provider proxies.
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, serde::Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct GitHubConfig {
     #[serde(default = "default_github_authorize_url")]

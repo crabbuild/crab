@@ -9,6 +9,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 mod team_access_browser;
+mod tenant;
 
 #[tokio::test]
 async fn catalog_installation_preserves_revocation_before_http_access() {
@@ -19,11 +20,12 @@ async fn catalog_installation_preserves_revocation_before_http_access() {
     let catalog = h.server.catalog().unwrap();
     let repository = h.server.repositories.values()[0].clone();
     catalog.mark_cell_ready(repository.id).await.unwrap();
+    let bob = h.account_id("bob-id").await;
     let members = repository
         .config
         .members
         .iter()
-        .filter(|member| member.subject != "bob-id")
+        .filter(|member| member.account != bob)
         .cloned()
         .collect();
     catalog
@@ -140,10 +142,11 @@ async fn delayed_catalog_materialization_preserves_http_denial(h: Harness) {
         .unwrap();
     catalog.mark_cell_ready(repository.id).await.unwrap();
     let (delayed, _) = catalog.load().await.unwrap();
+    let bob = h.account_id("bob-id").await;
     let members = delayed.repositories[0]
         .members
         .iter()
-        .filter(|member| member.subject != "bob-id")
+        .filter(|member| member.account != bob)
         .cloned()
         .collect::<Vec<_>>();
     let response = replace(
@@ -409,21 +412,21 @@ async fn malformed_membership_is_rejected_and_two_writers_cannot_overwrite_each_
     let csrf = session["csrf"].as_str().unwrap();
     let before = h.json("/api/repos/team/private/members", &cookie).await;
     for mutation in [
-        "empty-subject",
-        "duplicate-subject",
+        "nil-account",
+        "duplicate-account",
         "duplicate-name",
         "unknown-access",
         "unknown-field",
-        "oversized-subject",
+        "invalid-account",
     ] {
         let mut members = before["members"].clone();
         match mutation {
-            "empty-subject" => members[0]["subject"] = json!(""),
-            "duplicate-subject" => members[1]["subject"] = members[0]["subject"].clone(),
+            "nil-account" => members[0]["account"] = json!(uuid::Uuid::nil()),
+            "duplicate-account" => members[1]["account"] = members[0]["account"].clone(),
             "duplicate-name" => members[1]["name"] = json!("alice"),
             "unknown-access" => members[1]["access"] = json!("owner"),
             "unknown-field" => members[1]["extra"] = json!(true),
-            _ => members[0]["subject"] = json!("s".repeat(513)),
+            _ => members[0]["account"] = json!("invalid UUID"),
         }
         let response = replace(
             &h,
@@ -669,3 +672,48 @@ async fn triage_uses_durable_grants_for_issue_and_pull_management_without_git_wr
 mod authorization;
 
 mod groups;
+
+#[tokio::test(flavor = "multi_thread")]
+async fn membership_replacement_refuses_unknown_account_ids_without_enrollment_or_catalog_changes()
+{
+    use crate::cells::{Address, directory::GetDirectoryRevision};
+    let h = Harness::new(false).await;
+    let cookie = h.login().await;
+    let session = h.json("/api/session", &cookie).await;
+    let catalog = h.server.catalog().unwrap();
+    let before = catalog.load().await.unwrap().0;
+    let cells = h.server.cells().unwrap();
+    let revision = cells
+        .query::<GetDirectoryRevision>(Address::Directory, None, ())
+        .await
+        .unwrap()
+        .output;
+    let mut members = serde_json::to_value(&before.repositories[0].members).unwrap();
+    members.as_array_mut().unwrap().push(json!({
+        "account":uuid::Uuid::now_v7(),"name":"Never enrolled","access":"read"
+    }));
+    let response = replace(
+        &h,
+        &cookie,
+        session["csrf"].as_str().unwrap(),
+        json!({
+            "expected_revision":before.version,"members":members,"groups":[]
+        }),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(
+        response.json::<Value>().await.unwrap()["error"]["code"],
+        "account_unavailable"
+    );
+    assert_eq!(catalog.load().await.unwrap().0, before);
+    assert_eq!(
+        cells
+            .query::<GetDirectoryRevision>(Address::Directory, None, ())
+            .await
+            .unwrap()
+            .output,
+        revision
+    );
+    h.close().await;
+}

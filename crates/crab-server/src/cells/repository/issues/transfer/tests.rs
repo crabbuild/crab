@@ -580,7 +580,8 @@ async fn publication_replays_a_retired_issue_with_its_comments_and_moderation() 
     let bob_session = h.login().await;
     let catalog = h.server.catalog().unwrap();
     let mut members = catalog.membership("team", "library").await.unwrap().members;
-    members.retain(|member| member.subject != "bob-id");
+    let bob_account = h.account_id("bob-id").await;
+    members.retain(|member| member.account != bob_account);
     catalog
         .set_members("team", "library", members, true)
         .await

@@ -1,8 +1,8 @@
-use super::{NoticeTarget, Reason, active_account};
+use super::{NoticeTarget, Reason};
 use crate::cells::{
     directory::{
-        CLASS, Error, IdentityKey, MAX_VERSION, Mutation, MutationResult, Read, Result,
-        Transaction, accounts, advance,
+        CLASS, Error, MAX_VERSION, Mutation, MutationResult, Read, Result, Transaction, accounts,
+        advance,
     },
     repository::collaboration::SubjectKind,
 };
@@ -112,14 +112,12 @@ pub(crate) struct ListFilters;
 impl Read for ListFilters {
     const CLASS: &'static str = CLASS;
     const ID: u32 = 33;
-    type Input = IdentityKey;
+    type Input = Uuid;
     type Output = Collection;
 
-    fn execute(context: &mut Transaction<'_>, identity: IdentityKey) -> Result<Self::Output> {
-        let Some(actor) = active_account(context, identity)? else {
-            return Ok(Collection::default());
-        };
-        Ok(context.document(&key(actor))?.unwrap_or_default())
+    fn execute(context: &mut Transaction<'_>, account: Uuid) -> Result<Self::Output> {
+        accounts::require(context, account)?;
+        Ok(context.document(&key(account))?.unwrap_or_default())
     }
 }
 
@@ -170,7 +168,7 @@ pub(crate) struct Update {
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Input {
-    pub identity: IdentityKey,
+    pub account: Uuid,
     pub update: Update,
 }
 
@@ -197,8 +195,8 @@ impl Mutation for UpdateFilters {
                 "Saved notification filter revision is invalid",
             ));
         }
-        let (actor, _) = accounts::ensure(context, &input.identity)?;
-        let key = key(actor);
+        accounts::require(context, input.account)?;
+        let key = key(input.account);
         let mut collection: Collection = context.document(&key)?.unwrap_or_default();
         let index = collection
             .items

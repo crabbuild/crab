@@ -489,11 +489,12 @@ async fn milestone_options_and_queries_follow_real_assignment_versions_and_repos
     }
     *h.provider.mode.lock().await = "member".into();
     let revoked = h.login().await;
+    let bob_account = h.account_id("bob-id").await;
     let members = h.server.repositories.values()[0]
         .config
         .members
         .iter()
-        .filter(|member| member.subject != "bob-id")
+        .filter(|member| member.account != bob_account)
         .cloned()
         .collect();
     h.server
@@ -627,11 +628,12 @@ async fn label_choices_preserve_query_destinations_and_recheck_durable_access() 
     }
     *h.provider.mode.lock().await = "member".into();
     let bob = h.login().await;
+    let bob_account = h.account_id("bob-id").await;
     let members = h.server.repositories.values()[0]
         .config
         .members
         .iter()
-        .filter(|member| member.subject != "bob-id")
+        .filter(|member| member.account != bob_account)
         .cloned()
         .collect();
     h.server

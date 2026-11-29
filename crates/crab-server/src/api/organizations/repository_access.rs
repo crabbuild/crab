@@ -96,7 +96,7 @@ async fn list(
     let Ok(admission) = read_admission::acquire_bulk(&server) else {
         return Ok(read_admission::busy());
     };
-    let caller = actor(&server, &principal).await?;
+    let caller = actor(&server, &principal, id).await?;
     let cells = server.cells().ok_or(Error::CellUnavailable)?;
     let selection = || async {
         cells
@@ -121,15 +121,24 @@ async fn list(
             .query::<LookupIdentities>(Address::Directory, None, vec![member])
             .await,
     )?;
-    let [Some(identity)] = identities.as_slice() else {
+    let [identity] = identities.as_slice() else {
         return Err(Error::CellContract(
-            "Organization member has no Directory identity",
+            "Organization member origin lookup returned an invalid result count",
         ));
     };
     let auth = server.auth.as_ref().ok_or(Error::NotFound)?;
-    let known_provider = auth.issuer() == identity.issuer;
+    let known_provider = identity
+        .as_ref()
+        .is_some_and(|identity| auth.issuer() == identity.issuer);
     let account_state = if known_provider {
-        auth.account_state(&identity.subject)
+        auth.account_state(member)
+            .await
+            .map_err(|error| Error::IdentityAuthority(Box::new(error)))?
+    } else {
+        Default::default()
+    };
+    let provisioning = if let Some(identity) = identity.as_ref().filter(|_| known_provider) {
+        auth.provisioning_state(&identity.subject)
             .await
             .map_err(|error| Error::IdentityAuthority(Box::new(error)))?
     } else {
@@ -137,7 +146,7 @@ async fn list(
     };
     let account = if !known_provider {
         MemberAccessAccount::ProviderUnavailable
-    } else if account_state.suspended {
+    } else if account_state.suspended || provisioning.suspended(auth.requires_provisioning()) {
         MemberAccessAccount::Suspended
     } else {
         MemberAccessAccount::Active
@@ -152,6 +161,7 @@ async fn list(
     }
     scope.update(&document.version.to_le_bytes());
     scope.update(&account_state.revision.to_le_bytes());
+    scope.update(&provisioning.revision().to_le_bytes());
     scope.update(&serde_json::to_vec(&roles)?);
     let signature = |repository: Uuid| {
         let mut digest = scope.clone();
@@ -201,9 +211,10 @@ async fn list(
             )
             .map_err(app::repository_access_error)?;
         let is_creator = known_provider
-            && repo.fork_creator.as_ref().is_some_and(|creator| {
-                creator.issuer == identity.issuer && creator.subject == identity.subject
-            });
+            && repo
+                .fork_creator
+                .as_ref()
+                .is_some_and(|creator| creator.authority.account() == Some(member));
         if repo.external_fork_destination(source).is_some() {
             let organization = source.organization.as_ref().ok_or(Error::NotFound)?;
             let organization_owner = known_provider && roles.owner;
@@ -232,8 +243,7 @@ async fn list(
                     RepositoryAccess::Read,
                 );
                 let fork_creator = (is_creator
-                    && (RepositoryMember::access_for(&source.members, &identity.subject)
-                        .is_some()
+                    && (RepositoryMember::access_for(&source.members, member).is_some()
                         || crate::repository::access::organization_access(
                             grant,
                             &organization.teams,
@@ -262,8 +272,8 @@ async fn list(
             });
             continue;
         }
-        let direct = RepositoryMember::access_for(&source.members, &identity.subject)
-            .filter(|_| known_provider);
+        let direct =
+            RepositoryMember::access_for(&source.members, member).filter(|_| known_provider);
         let organization_owner = known_provider && roles.owner;
         let baseline = repo
             .baseline()
@@ -336,7 +346,7 @@ async fn list(
     Ok(read_admission::retain(
         Json(MemberRepositoryAccess {
             account,
-            managed: account_state.managed,
+            managed: provisioning.managed(),
             items,
             next,
         })

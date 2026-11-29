@@ -35,8 +35,8 @@ async fn triage(h: &Harness, alice: &str) {
         &path,
         alice,
         json!({"expected_revision":current["revision"],"groups":[],"members":[
-            {"subject":"alice-id","name":"Alice","access":"admin"},
-            {"subject":"bob-id","name":"Bob","access":"triage"}
+            {"account":h.account_id("alice-id").await,"name":"Alice","access":"admin"},
+            {"account":h.account_id("bob-id").await,"name":"Bob","access":"triage"}
         ]}),
     )
     .await

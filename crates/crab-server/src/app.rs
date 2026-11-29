@@ -978,6 +978,36 @@ pub(crate) fn account(principal: &Principal) -> Result<crate::cells::directory::
     })
 }
 
+pub(crate) async fn registered_account(
+    server: &Server,
+    principal: &Principal,
+) -> Result<uuid::Uuid> {
+    // Account-owned actions require a live browser/local authority as well as
+    // a registered UUID. Repository-scoped credentials cannot use this path.
+    account(principal)?;
+    crate::repository::access::credential_account(server, principal)
+        .await?
+        .ok_or(Error::SessionRequired)
+}
+
+pub(crate) async fn catalog_actor(
+    server: &Server,
+    principal: &Principal,
+) -> Result<crate::catalog::AccountActor> {
+    let identity = account(principal)?;
+    crate::repository::access::validate_credential_account(server, principal).await?;
+    let authority = principal
+        .account_authority()
+        .ok_or(Error::SessionRequired)?;
+    Ok(crate::catalog::AccountActor {
+        authority,
+        identity: crate::catalog::MembershipActor {
+            issuer: identity.issuer,
+            subject: identity.subject,
+        },
+    })
+}
+
 pub(crate) async fn admit(
     State(server): State<Arc<Server>>,
     request: Request,
@@ -1102,7 +1132,7 @@ impl Membership {
             );
         }
         if let (Some(source), Some(creator)) = (self.organization, &self.fork_creator)
-            && let Some((_, crate::repository::access::ForkCreatorGrant::Durable)) =
+            && let Some((account, crate::repository::access::ForkCreatorGrant::Durable)) =
                 crate::repository::access::fork_creator_grant(
                     server,
                     creator,
@@ -1113,7 +1143,7 @@ impl Membership {
                 .await?
         {
             inherited.push(crate::RepositoryMember {
-                subject: creator.actor.subject.clone(),
+                account,
                 name: creator
                     .source_member
                     .as_ref()
@@ -1124,7 +1154,7 @@ impl Membership {
         for inherited in inherited {
             if let Some(member) = members
                 .iter_mut()
-                .find(|member| member.subject == inherited.subject)
+                .find(|member| member.account == inherited.account)
             {
                 member.access = member.access.max(inherited.access);
             } else {
@@ -1154,13 +1184,41 @@ impl Membership {
             .to_owned();
         // Only a current durable Write or Admin grant can qualify another
         // actor. OIDC group claims are evidence local to their own session.
-        let mut subjects = self
+        let ids = self
             .durable_members(server)
             .await?
             .into_iter()
             .filter(|member| member.access >= crate::RepositoryAccess::Write)
-            .map(|member| member.subject)
+            .map(|member| member.account)
             .collect::<Vec<_>>();
+        let cells = server.cells().ok_or(Error::CellUnavailable)?;
+        let mut subjects = Vec::new();
+        // The retained review projection still indexes historical qualified
+        // authors. Project only UUID-authorized accounts into that index;
+        // these origin bytes never select the repository grant.
+        for chunk in ids.chunks(100) {
+            let origins = query_output(
+                cells
+                    .query::<crate::cells::directory::LookupIdentities>(
+                        crate::cells::Address::Directory,
+                        None,
+                        chunk.to_vec(),
+                    )
+                    .await,
+            )?;
+            if origins.len() != chunk.len() {
+                return Err(Error::CellContract(
+                    "Reviewer origin lookup returned an invalid result count",
+                ));
+            }
+            subjects.extend(
+                origins
+                    .into_iter()
+                    .flatten()
+                    .filter(|origin| origin.issuer == issuer)
+                    .map(|origin| origin.subject),
+            );
+        }
         subjects.sort_unstable();
         Ok(MergeReviewers { issuer, subjects })
     }
@@ -1203,15 +1261,16 @@ pub(crate) async fn membership(
     repo: &Repository,
 ) -> Result<Membership> {
     if principal.is_auto_merge() {
-        // A persisted automation actor has no live session to enforce suspension.
+        // Queued human work has no live session. Recheck retained lifecycle
+        // authority before composing current catalog grants.
         let auth = server.auth.as_ref().ok_or(Error::NotFound)?;
         let actor = principal.identity().ok_or(Error::NotFound)?;
+        let account = principal.account_id().ok_or(Error::NotFound)?;
         if actor.issuer != auth.issuer()
             || auth
-                .account_state(&actor.subject)
+                .account_suspended(account, &actor.issuer, &actor.subject)
                 .await
                 .map_err(|error| Error::IdentityAuthority(Box::new(error)))?
-                .suspended
         {
             return Err(Error::NotFound);
         }
@@ -1233,6 +1292,9 @@ pub(crate) async fn membership(
                 || snapshot.ownership_epoch != repo.ownership_epoch
                 || snapshot.forked_from != repo.forked_from
             {
+                return Err(Error::NotFound);
+            }
+            if !crate::auth::tenant_access::repository(server, principal, &snapshot).await? {
                 return Err(Error::NotFound);
             }
         }
@@ -1339,6 +1401,9 @@ pub(crate) async fn membership_for_config(
 ) -> Result<Membership> {
     let organization = snapshot.organization.as_ref().map(|access| access.id);
     if principal.is_local() {
+        if !crate::auth::tenant_access::repository(server, principal, &snapshot).await? {
+            return Err(Error::NotFound);
+        }
         return Ok(Membership {
             members: snapshot.members,
             groups: snapshot.groups,
@@ -1355,6 +1420,15 @@ pub(crate) async fn membership_for_config(
             organization_bypass_teams: Vec::new(),
         });
     }
+    crate::repository::access::validate_credential_account(server, principal).await?;
+    let public_only = principal
+        .public_only()
+        .scoped_to_repository(Some(snapshot.repository_id));
+    let principal = if crate::auth::tenant_access::repository(server, principal, &snapshot).await? {
+        principal
+    } else {
+        &public_only
+    };
     let issuer = server.auth.as_ref().ok_or(Error::NotFound)?.issuer();
     let mut organizations = std::collections::HashMap::new();
     if !principal.is_anonymous()

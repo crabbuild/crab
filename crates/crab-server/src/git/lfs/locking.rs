@@ -110,14 +110,8 @@ fn page_limit(limit: Option<usize>) -> Result<usize> {
     Ok(limit)
 }
 
-fn api_lock(repository: &Repository, record: LockRecord) -> Result<ApiLock> {
-    let owner = repository
-        .config
-        .members
-        .iter()
-        .find(|member| member.subject == record.owner)
-        .map(|member| member.name.clone())
-        .unwrap_or_else(|| record.owner.clone());
+fn api_lock(record: LockRecord) -> Result<ApiLock> {
+    let owner = record.owner.clone();
     let seconds = i64::try_from(record.locked_at).map_err(|_| Error::LockTimestamp)?;
     let locked_at = OffsetDateTime::from_unix_timestamp(seconds)
         .map_err(|_| Error::LockTimestamp)?
@@ -234,7 +228,7 @@ pub(crate) async fn create_lock(
                 StatusCode::CONFLICT,
                 [(header::CONTENT_TYPE, CONTENT_TYPE)],
                 Json(json!({
-                    "lock": api_lock(&entry, existing)?,
+                    "lock": api_lock(existing)?,
                     "message": "LFS path is already locked",
                 })),
             )
@@ -245,7 +239,7 @@ pub(crate) async fn create_lock(
         StatusCode::CREATED,
         [(header::CONTENT_TYPE, CONTENT_TYPE)],
         Json(LockResponse {
-            lock: api_lock(&entry, record)?,
+            lock: api_lock(record)?,
         }),
     )
         .into_response())
@@ -281,7 +275,7 @@ pub(crate) async fn list_locks(
     let (records, next_cursor) = page(&server, &manager, path, id, cursor, limit).await?;
     let locks = records
         .into_iter()
-        .map(|record| api_lock(&entry, record))
+        .map(|record| api_lock(record))
         .collect::<Result<Vec<_>>>()?;
     Ok((
         [(header::CONTENT_TYPE, CONTENT_TYPE)],
@@ -307,7 +301,7 @@ pub(crate) async fn verify_locks(
     let mut theirs = Vec::new();
     for record in records {
         let mine = record.owner == identity.subject;
-        let record = api_lock(&entry, record)?;
+        let record = api_lock(record)?;
         if mine {
             ours.push(record);
         } else {
@@ -354,7 +348,7 @@ pub(crate) async fn unlock_lock(
     Ok((
         [(header::CONTENT_TYPE, CONTENT_TYPE)],
         Json(LockResponse {
-            lock: api_lock(&entry, record)?,
+            lock: api_lock(record)?,
         }),
     )
         .into_response())

@@ -283,13 +283,29 @@ async fn real_git_review_transitions_filter_both_list_kinds_with_consistent_roll
     *h.provider.mode.lock().await = "member".into();
     let bob = h.login().await;
     let membership_url = format!("{root}/members");
+    let bob_account = json!(h.account_id("bob-id").await);
+    let carol_account = h
+        .server
+        .cells()
+        .unwrap()
+        .command::<crate::cells::directory::RegisterAccounts>(
+            crate::cells::Address::Directory,
+            crate::app::mutation_identity().unwrap(),
+            vec![crate::cells::directory::IdentityKey {
+                issuer: h.provider.issuer.clone(),
+                subject: "carol-id".into(),
+            }],
+        )
+        .await
+        .unwrap()
+        .output[0];
     let mut current = h.json(&membership_url, &alice).await;
     let members = current["members"].as_array_mut().unwrap();
     members
         .iter_mut()
-        .find(|member| member["subject"] == "bob-id")
+        .find(|member| member["account"] == bob_account)
         .unwrap()["access"] = json!("write");
-    members.push(json!({"subject":"carol-id","name":"Carol","access":"write"}));
+    members.push(json!({"account":carol_account,"name":"Carol","access":"write"}));
     h.write(Method::PUT, &membership_url, &alice,
         json!({"expected_revision":current["revision"],"members":current["members"],"groups":current["groups"]}))
         .await.error_for_status().unwrap();

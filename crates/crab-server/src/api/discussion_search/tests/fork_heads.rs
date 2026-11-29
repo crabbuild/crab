@@ -191,7 +191,7 @@ async fn exercise(browser: Option<&Browser>) {
         &members,
         json!({
             "expected_revision":acl["revision"],
-            "members":[{"subject":"bob-id","name":"Bob","access":"write"}],"groups":[],
+            "members":[{"account":h.account_id("bob-id").await,"name":"Bob","access":"write"}],"groups":[],
         }),
     )
     .await;

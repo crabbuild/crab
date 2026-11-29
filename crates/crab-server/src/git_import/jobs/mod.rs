@@ -1,7 +1,9 @@
 use super::{ImportError, ValidatedImport, source};
 use crate::{
-    auth::Identity, catalog::visibility::Visibility,
-    cells::organization::properties::PropertyValue, storage_root::StorageRoot,
+    auth::{AccountAuthority, Identity},
+    catalog::visibility::Visibility,
+    cells::organization::properties::PropertyValue,
+    storage_root::StorageRoot,
 };
 use bytes::Bytes;
 use crab_storage::{ETag, StorageError};
@@ -17,6 +19,8 @@ const MAX_ACTIVE_JOBS: usize = 4;
 const MAX_JOB_BYTES: u64 = 144 * 1024;
 const LEASE: Duration = Duration::from_secs(60);
 pub(super) const HEARTBEAT: Duration = Duration::from_secs(15);
+
+pub(crate) mod preparation;
 
 #[derive(Clone, Default)]
 pub(super) struct Admission {
@@ -98,6 +102,7 @@ pub(super) struct Status {
 }
 
 #[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 struct Repository {
     owner: String,
     name: String,
@@ -148,6 +153,11 @@ impl Snapshot {
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Document {
+    schema_version: u32,
+    scope: Scope,
+    destination: Uuid,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    preparation: Option<String>,
     digest: String,
     expires_at_ms: u128,
     status: Status,
@@ -162,12 +172,31 @@ struct Document {
 }
 
 #[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub(super) struct Creator {
     pub(super) actor: Uuid,
     pub(super) member_identity: Option<Identity>,
 }
 
 impl Document {
+    fn valid(&self, scope: Scope, id: Uuid) -> bool {
+        let valid_scope = match self.scope {
+            Scope::Account { account } => !account.is_nil(),
+            Scope::Organization { organization } => !organization.is_nil(),
+            Scope::Local => true,
+        };
+        self.schema_version == 2
+            && self.scope == scope
+            && valid_scope
+            && self.status.id == id
+            && !id.is_nil()
+            && !self.destination.is_nil()
+            && self
+                .creator
+                .as_ref()
+                .is_none_or(|creator| !creator.actor.is_nil())
+    }
+
     fn visible(mut self) -> Result<Status, ImportError> {
         if matches!(self.status.state, State::Queued | State::Running)
             && now_ms()? >= self.expires_at_ms
@@ -192,20 +221,23 @@ pub(super) struct Jobs {
     viewer: Option<(Uuid, bool)>,
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 enum Scope {
-    Account(blake3::Hash),
-    Organization(Uuid),
+    Account { account: Uuid },
+    Organization { organization: Uuid },
+    Local,
 }
 
 impl Jobs {
-    pub(super) fn new(root: &StorageRoot, actor: &crate::auth::Identity) -> Self {
-        let mut hash = blake3::Hasher::new_derive_key("crab git import jobs account v1");
-        hash.update(actor.issuer.as_bytes());
-        hash.update(&[0]);
-        hash.update(actor.subject.as_bytes());
+    pub(super) fn new(root: &StorageRoot, authority: AccountAuthority) -> Self {
+        let scope = match authority {
+            AccountAuthority::Account { account } => Scope::Account { account },
+            AccountAuthority::Local => Scope::Local,
+        };
         Self {
             root: root.clone(),
-            scope: Scope::Account(hash.finalize()),
+            scope,
             viewer: None,
         }
     }
@@ -213,7 +245,7 @@ impl Jobs {
     pub(super) fn for_organization(root: &StorageRoot, organization: Uuid) -> Self {
         Self {
             root: root.clone(),
-            scope: Scope::Organization(organization),
+            scope: Scope::Organization { organization },
             viewer: None,
         }
     }
@@ -225,19 +257,29 @@ impl Jobs {
 
     fn path(&self, id: Uuid) -> object_store::path::Path {
         let scope = match self.scope {
-            Scope::Account(actor) => actor.to_hex().to_string(),
-            Scope::Organization(organization) => format!("organizations/{organization}"),
+            Scope::Account { account } => format!("accounts/{account}"),
+            Scope::Organization { organization } => format!("organizations/{organization}"),
+            Scope::Local => "local".into(),
         };
         self.root.path(&format!(
-            ".crab/http-server/v1/git-imports/{scope}/{id}.json"
+            ".crab/http-server/v2/git-imports/{scope}/{id}.json"
         ))
     }
 
-    pub(super) fn repository_id(&self, id: Uuid) -> Uuid {
-        let mut hash = blake3::Hasher::new_derive_key("crab git import destination v1");
+    fn repository_id(&self, id: Uuid) -> Uuid {
+        let mut hash = blake3::Hasher::new_derive_key("crab git import destination v2");
         match self.scope {
-            Scope::Account(actor) => hash.update(actor.as_bytes()),
-            Scope::Organization(organization) => hash.update(organization.as_bytes()),
+            Scope::Account { account } => {
+                hash.update(b"account\0");
+                hash.update(account.as_bytes());
+            }
+            Scope::Organization { organization } => {
+                hash.update(b"organization\0");
+                hash.update(organization.as_bytes());
+            }
+            Scope::Local => {
+                hash.update(b"local\0");
+            }
         };
         hash.update(id.as_bytes());
         let mut bytes = [0; 16];
@@ -254,6 +296,15 @@ impl Jobs {
         {
             Ok((body, etag)) => {
                 let document: Document = serde_json::from_slice(&body)?;
+                if !document.valid(self.scope, id) {
+                    return Err(ImportError::Unavailable);
+                }
+                if let Some(frame) = &document.preparation
+                    && !preparation::ready(&self.root, self.scope, id, document.destination, frame)
+                        .await?
+                {
+                    return Err(ImportError::Unavailable);
+                }
                 if let Some((actor, false)) = self.viewer
                     && !document
                         .creator
@@ -378,12 +429,7 @@ impl Jobs {
             .update(&path, Bytes::from(serde_json::to_vec(&document)?), etag)
             .await
         {
-            Ok(etag) => Ok(Some(Writer::new(
-                self.root.store.clone(),
-                path,
-                document,
-                etag,
-            ))),
+            Ok(etag) => Ok(Some(Writer::new(self.root.clone(), path, document, etag))),
             Err(StorageError::StateConflict { .. }) => Ok(None),
             Err(error) => Err(error.into()),
         }
@@ -411,6 +457,10 @@ impl Jobs {
             repository: None,
         };
         let document = Document {
+            schema_version: 2,
+            scope: self.scope,
+            destination: self.repository_id(id),
+            preparation: None,
             digest: digest(request)?,
             expires_at_ms: now_ms()? + LEASE.as_millis(),
             status,
@@ -422,6 +472,9 @@ impl Jobs {
                 member_identity,
             }),
         };
+        if !document.valid(self.scope, id) {
+            return Err(ImportError::Unavailable);
+        }
         let path = self.path(id);
         let store = self.root.store.clone();
         let body = serde_json::to_vec(&document)?;
@@ -433,7 +486,7 @@ impl Jobs {
             .create_strict_with_etag(&path, Bytes::from(body))
             .await
         {
-            Ok(etag) => Ok(Some(Writer::new(store, path, document, etag))),
+            Ok(etag) => Ok(Some(Writer::new(self.root.clone(), path, document, etag))),
             Err(StorageError::StateConflict { .. }) => Ok(None),
             Err(error) => Err(error.into()),
         }
@@ -441,7 +494,7 @@ impl Jobs {
 }
 
 pub(super) struct Writer {
-    store: crab_storage::Store,
+    root: StorageRoot,
     path: object_store::path::Path,
     lease: Uuid,
     document: tokio::sync::Mutex<(Document, ETag)>,
@@ -449,13 +502,13 @@ pub(super) struct Writer {
 
 impl Writer {
     fn new(
-        store: crab_storage::Store,
+        root: StorageRoot,
         path: object_store::path::Path,
         document: Document,
         etag: ETag,
     ) -> Self {
         Self {
-            store,
+            root,
             path,
             lease: document.lease,
             document: tokio::sync::Mutex::new((document, etag)),
@@ -474,6 +527,12 @@ impl Writer {
         self.document.lock().await.0.creator.clone()
     }
 
+    pub(super) async fn repository_id(&self) -> Uuid {
+        // A prepared retained job keeps its original destination even when its
+        // account scope changes. Re-deriving here would retarget a resumed import.
+        self.document.lock().await.0.destination
+    }
+
     pub(super) async fn pin(&self, snapshot: &Snapshot) -> Result<(), ImportError> {
         let mut stored = self.document.lock().await;
         if let Some(current) = &stored.0.snapshot {
@@ -489,12 +548,28 @@ impl Writer {
     }
 
     pub(super) async fn verify(&self) -> Result<(), ImportError> {
+        let (scope, id, destination) = {
+            let stored = self.document.lock().await;
+            (stored.0.scope, stored.0.status.id, stored.0.destination)
+        };
         let (body, _) = self
+            .root
             .store
             .get_with_etag_bounded(&self.path, MAX_JOB_BYTES)
             .await?;
         let document: Document = serde_json::from_slice(&body)?;
-        if document.lease != self.lease || !document.active()? {
+        if !document.valid(scope, id) {
+            return Err(ImportError::Unavailable);
+        }
+        if let Some(frame) = &document.preparation
+            && !preparation::ready(&self.root, scope, id, destination, frame).await?
+        {
+            return Err(ImportError::Unavailable);
+        }
+        if document.lease != self.lease
+            || document.destination != destination
+            || !document.active()?
+        {
             return Err(ImportError::LeaseLost);
         }
         Ok(())
@@ -538,6 +613,7 @@ impl Writer {
         }
         // A replaced worker cannot overwrite a newer claim or its result.
         match self
+            .root
             .store
             .update(&self.path, Bytes::from(body), stored.1.clone())
             .await
@@ -592,98 +668,4 @@ fn digest(request: &ValidatedImport) -> Result<String, ImportError> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::auth::Identity;
-    use crab_storage::Store;
-    use serde_json::json;
-
-    #[tokio::test]
-    async fn durable_import_jobs_replay_across_instances_and_expire_without_a_worker() {
-        let root = StorageRoot::memory(
-            Store::new(Arc::new(object_store::memory::InMemory::new())),
-            "import-status",
-        );
-        let identity = |subject: &str| Identity {
-            issuer: "issuer".into(),
-            subject: subject.into(),
-            name: subject.into(),
-        };
-        let jobs = Jobs::new(&root, &identity("alice"));
-        let second = Jobs::new(&root, &identity("alice"));
-        let other = Jobs::new(&root, &identity("bob"));
-        let import = ValidatedImport {
-            fork_source: None,
-            default_branch_only: false,
-            mirror: false,
-            source: "https://example.com/repo.git".into(),
-            owner: "example".into(),
-            name: "repo".into(),
-            description: "description".into(),
-            visibility: Visibility::Public,
-            properties: [(Uuid::now_v7(), PropertyValue::Boolean(false))].into(),
-            token: Some("fixture-secret".into()),
-        };
-        let id = Uuid::now_v7();
-        let writer = jobs.create(id, &import, None).await.unwrap().unwrap();
-        assert!(second.create(id, &import, None).await.unwrap().is_none());
-        assert!(matches!(other.status(id).await, Err(ImportError::NotFound)));
-        assert_eq!(
-            serde_json::to_value(second.status(id).await.unwrap()).unwrap()["state"],
-            "queued"
-        );
-        writer.update(State::Running, "Copying").await.unwrap();
-        let (saved, _) = root
-            .store
-            .get_with_etag_bounded(&jobs.path(id), MAX_JOB_BYTES)
-            .await
-            .unwrap();
-        assert!(!String::from_utf8_lossy(&saved).contains("fixture-secret"));
-
-        second.expire(id).await;
-        let interrupted = second.replay(id, &import).await.unwrap().unwrap();
-        assert_eq!(
-            serde_json::to_value(interrupted).unwrap()["state"],
-            "interrupted"
-        );
-        let mut changed = import.clone();
-        changed.visibility = Visibility::Private;
-        assert!(matches!(
-            second.replay(id, &changed).await,
-            Err(ImportError::SubmissionConflict)
-        ));
-        let (_, resumed) = second
-            .resume_request(id, Some("fresh-token".into()), &["example.com".into()])
-            .await
-            .unwrap();
-        let resumed = resumed.unwrap();
-        assert_eq!(resumed.visibility, Visibility::Public);
-        assert_eq!(resumed.properties, import.properties);
-        assert!(second.create(id, &import, None).await.unwrap().is_none());
-
-        let (left, right) = tokio::join!(jobs.claim(id, &import), second.claim(id, &import));
-        let left = left.unwrap();
-        let right = right.unwrap();
-        assert_ne!(left.is_some(), right.is_some());
-        let replacement = left.or(right).unwrap();
-        assert!(matches!(writer.verify().await, Err(ImportError::LeaseLost)));
-        assert!(matches!(
-            writer.heartbeat().await,
-            Err(ImportError::LeaseLost)
-        ));
-        assert!(matches!(
-            writer
-                .update(State::Succeeded, "Stale worker completed")
-                .await,
-            Err(ImportError::LeaseLost)
-        ));
-        replacement
-            .update(State::Succeeded, "Import complete")
-            .await
-            .unwrap();
-        assert_eq!(
-            serde_json::to_value(second.status(id).await.unwrap()).unwrap()["repository"],
-            json!({"owner":"example","name":"repo"})
-        );
-    }
-}
+mod tests;

@@ -30,7 +30,7 @@ pub(crate) struct Confirmed {
     pub organization: Uuid,
     pub actor: MembershipActor,
     pub confirmation: String,
-    pub subjects: BTreeSet<String>,
+    pub accounts: BTreeSet<Uuid>,
 }
 
 impl CatalogStore {
@@ -85,12 +85,12 @@ impl CatalogStore {
             if repo
                 .members
                 .iter()
-                .any(|grant| input.subjects.contains(&grant.subject))
+                .any(|grant| input.accounts.contains(&grant.account))
             {
                 before.insert(repo.id, repo.membership_digest()?);
                 let count = repo.members.len();
                 repo.members
-                    .retain(|grant| !input.subjects.contains(&grant.subject));
+                    .retain(|grant| !input.accounts.contains(&grant.account));
                 grants += count - repo.members.len();
             }
         }
@@ -99,7 +99,7 @@ impl CatalogStore {
         }
         let repositories: Vec<_> = before.keys().copied().collect();
         let impact = Impact {
-            collaborators: input.subjects.len(),
+            collaborators: input.accounts.len(),
             repositories: repositories.len(),
             grants,
         };

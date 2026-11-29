@@ -10,6 +10,9 @@ authentication key derivation remain unchanged by the crate rename.
 **Development status:** Cellar migration and production qualification are in progress.
 Read [the native runtime contract and outstanding release gates](CELLAR.md)
 before deployment. Historical runtime receipts do not qualify this implementation.
+The identity schema-4 conversion is incomplete and this working tree is not
+deployable; [current identity evidence and open gates](../../crab/docs/architecture/crab-server-identity-progress.md)
+track the backend, retained-data and frontend cutovers.
 
 The server executable uses jemalloc so Cellar's allocator pressure accounting
 and page reclamation observe the application's Rust heap. The SDK's Linux
@@ -484,6 +487,7 @@ boundary. [DESIGN.md](DESIGN.md) covers Git publication ownership.
 | Scrape metrics and define alerts | [Operations runbook](deploy/operations.md#observe-requests-and-capacity) |
 | Understand browser APIs and publication ownership | [Application behavior](REFERENCE.md#repository-browser-and-application-apis) |
 | Configure identity, membership, sessions, and protection | [Team sign-in](REFERENCE.md#team-sign-in) |
+| Plan self-hosted and managed enterprise identity | [Proposed identity design](../../crab/docs/architecture/crab-server-identity.md), [implementation phases](../../crab/docs/architecture/crab-server-identity-plan.md) |
 | Clone and fetch with scoped Git tokens | [Git HTTP reads](REFERENCE.md#git-http-reads) |
 | Transfer LFS objects | [Git LFS](REFERENCE.md#git-lfs-transfers) |
 | Push, handle uncertain publication, and inspect limits | [Native push](REFERENCE.md#native-git-push), [write design](DESIGN.md) |

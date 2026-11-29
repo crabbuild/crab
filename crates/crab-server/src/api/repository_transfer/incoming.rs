@@ -1,6 +1,10 @@
-use std::{cmp::Reverse, collections::HashMap};
+use std::{
+    cmp::Reverse,
+    collections::{BTreeSet, HashMap},
+};
 
 use axum::extract::Query;
+use futures_util::{StreamExt, TryStreamExt};
 
 use super::*;
 use crate::cells::organization::teams::repository_access::ActorTeams;
@@ -38,7 +42,7 @@ pub(super) async fn list(
     Extension(principal): Extension<Principal>,
     Query(parameters): Query<Parameters>,
 ) -> Result<Json<Page>> {
-    let actor = account(&principal)?;
+    let actor = app::catalog_actor(&server, &principal).await?;
     let before = parameters
         .before
         .as_deref()
@@ -51,9 +55,11 @@ pub(super) async fn list(
     let grants =
         access::organization_grants(&server, &principal, destinations(rows.iter().copied()))
             .await?;
+    rows.retain(|(_, offer)| allowed(&offer.recipient, &actor, &grants));
+    let scopes = tenant_scopes(&server, &actor, rows.iter().copied()).await?;
     let now = now()?;
     let mut visible = rows.into_iter().filter(|(record, offer)| {
-        offer.available(record, now) && allowed(&offer.recipient, &actor, &grants)
+        offer.available(record, now) && eligible(record, &offer.recipient, &scopes)
     });
     let items: Vec<_> = visible
         .by_ref()
@@ -66,7 +72,7 @@ pub(super) async fn list(
             .last()
             .map(|item| format!("{}:{}", item.expires_at_ms, item.id))
     });
-    account(&principal)?;
+    app::catalog_actor(&server, &principal).await?;
     Ok(Json(Page { items, next }))
 }
 
@@ -77,20 +83,30 @@ pub(in crate::api) async fn has_pending(server: &Server, principal: &Principal) 
     let Some(catalog) = server.catalog() else {
         return Ok(false);
     };
-    let actor = account(principal)?;
+    let actor = app::catalog_actor(server, principal).await?;
     let (document, _) = catalog.load_snapshot().await.map_err(catalog_error)?;
-    let mut offers = pending(&document, now()?, None);
-    if offers.clone().any(|(_, offer)| {
-        matches!(&offer.recipient, Recipient::Account { identity } if identity == &actor)
+    let mut offers = pending(&document, now()?, None).collect::<Vec<_>>();
+    let mut personal = offers.iter().copied().filter(|(_, offer)| {
+        matches!(&offer.recipient, Recipient::Account { authority } if *authority == actor.authority)
+    });
+    let scopes = tenant_scopes(server, &actor, personal.clone()).await?;
+    let current_time = now()?;
+    if personal.any(|(record, offer)| {
+        offer.available(record, current_time) && eligible(record, &offer.recipient, &scopes)
     }) {
+        app::catalog_actor(server, principal).await?;
         return Ok(true);
     }
+    offers.retain(|(_, offer)| matches!(offer.recipient, Recipient::Organization { .. }));
     let grants =
-        access::organization_grants(server, principal, destinations(offers.clone())).await?;
+        access::organization_grants(server, principal, destinations(offers.iter().copied()))
+            .await?;
+    offers.retain(|(_, offer)| allowed(&offer.recipient, &actor, &grants));
+    let scopes = tenant_scopes(server, &actor, offers.iter().copied()).await?;
     let now = now()?;
-    account(principal)?;
-    Ok(offers.any(|(record, offer)| {
-        offer.available(record, now) && allowed(&offer.recipient, &actor, &grants)
+    app::catalog_actor(server, principal).await?;
+    Ok(offers.into_iter().any(|(record, offer)| {
+        offer.available(record, now) && eligible(record, &offer.recipient, &scopes)
     }))
 }
 
@@ -119,11 +135,44 @@ fn destinations<'a>(
 
 fn allowed(
     recipient: &Recipient,
-    actor: &MembershipActor,
+    actor: &AccountActor,
     grants: &HashMap<Uuid, ActorTeams>,
 ) -> bool {
     match recipient {
-        Recipient::Account { identity } => identity == actor,
+        Recipient::Account { authority } => *authority == actor.authority,
         Recipient::Organization { id } => grants.get(id).is_some_and(|grant| grant.owner),
     }
+}
+
+async fn tenant_scopes<'a>(
+    server: &Server,
+    actor: &AccountActor,
+    offers: impl Iterator<Item = (&'a CatalogRecord, &'a Offer)>,
+) -> Result<HashMap<Uuid, bool>> {
+    // Resolve only offers that passed recipient authority. Otherwise an unrelated
+    // tenant outage could disclose a hidden offer or poison this account's badge.
+    let mut organizations = BTreeSet::new();
+    for (record, offer) in offers {
+        organizations.extend(record.organization_id());
+        if let Recipient::Organization { id } = offer.recipient {
+            organizations.insert(id);
+        }
+    }
+    futures_util::stream::iter(organizations.into_iter().map(|organization| async move {
+        let permitted = authorization::tenant_eligible(server, organization, actor).await?;
+        Ok((organization, permitted))
+    }))
+    .buffer_unordered(8)
+    .try_collect()
+    .await
+}
+
+fn eligible(record: &CatalogRecord, recipient: &Recipient, scopes: &HashMap<Uuid, bool>) -> bool {
+    record
+        .organization_id()
+        .is_none_or(|id| scopes.get(&id) == Some(&true))
+        && match recipient {
+            Recipient::Account { .. } => true,
+            Recipient::Organization { id } => scopes.get(id) == Some(&true),
+        }
 }

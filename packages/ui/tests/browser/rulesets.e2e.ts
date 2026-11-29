@@ -34,6 +34,7 @@ test("repository admins manage rulesets and readers see active rules", async ({
     route.fulfill({
       json: {
         authenticated: true,
+        account: null,
         mode: "local",
         user: null,
         csrf: "fixture-csrf",

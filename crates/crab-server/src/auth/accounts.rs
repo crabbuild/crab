@@ -6,25 +6,25 @@ use uuid::Uuid;
 
 use super::{AuthError, AuthState, Authentication};
 
+pub(crate) mod preparation;
+
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct AccountState {
     pub(crate) revision: u64,
     pub(crate) suspended: bool,
-    #[serde(skip)]
-    pub(crate) managed: bool,
 }
 
-#[derive(Default, Deserialize, Serialize)]
+// Provisioning belongs to its original client identity, not to every identity
+// linked to the account. Operator suspension is independently account-wide.
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(deny_unknown_fields)]
-struct AccountRecord {
+pub(crate) struct ProvisioningState {
     revision: u64,
-    suspended: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     managed: Option<Managed>,
 }
 
-#[derive(Clone, Copy, Deserialize, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Managed {
     pub(super) id: Uuid,
@@ -32,21 +32,57 @@ pub(super) struct Managed {
     pub(super) active: bool,
 }
 
+impl ProvisioningState {
+    pub(crate) fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    pub(crate) fn managed(&self) -> bool {
+        self.managed.is_some()
+    }
+
+    pub(crate) fn suspended(&self, required: bool) -> bool {
+        self.managed.map_or(required, |managed| !managed.active)
+    }
+}
+
 impl Authentication {
-    pub(crate) async fn account_state(&self, subject: &str) -> Result<AccountState, AuthError> {
-        validate_subject(subject)?;
-        self.state.account_state(self.issuer(), subject).await
+    pub(crate) fn requires_provisioning(&self) -> bool {
+        self.state.require_provisioning
+    }
+
+    pub(crate) async fn account_state(&self, account: Uuid) -> Result<AccountState, AuthError> {
+        self.state.account_state(account).await
+    }
+
+    pub(crate) async fn account_suspended(
+        &self,
+        account: Uuid,
+        issuer: &str,
+        subject: &str,
+    ) -> Result<bool, AuthError> {
+        let (account, provisioning) = tokio::try_join!(
+            self.state.account_state(account),
+            self.state.provisioning_state(issuer, subject),
+        )?;
+        Ok(account.suspended || provisioning.suspended(self.state.require_provisioning))
     }
 
     pub(crate) async fn set_account_suspended(
         &self,
-        subject: &str,
+        account: Uuid,
         expected_revision: u64,
         suspended: bool,
     ) -> Result<AccountState, AuthError> {
-        validate_subject(subject)?;
-        let path = self.state.account_path(self.issuer(), subject);
-        let (mut current, etag) = self.state.read_record(&path).await?;
+        self.state.require_accounts_prepared()?;
+        if account.is_nil() {
+            return Err(AuthError::Invalid);
+        }
+        let path = self.state.account_path(account);
+        let (mut current, etag) = self.state.read_record::<AccountState>(&path).await?;
+        if current.revision == 0 && current.suspended {
+            return Err(AuthError::Invalid);
+        }
         if current.revision != expected_revision {
             return Err(AuthError::AccountChanged);
         }
@@ -55,7 +91,14 @@ impl Authentication {
             current.suspended = suspended;
             self.state.write_record(&path, &current, etag).await?;
         }
-        Ok(self.state.effective(&current))
+        Ok(current)
+    }
+
+    pub(crate) async fn provisioning_state(
+        &self,
+        subject: &str,
+    ) -> Result<ProvisioningState, AuthError> {
+        self.state.provisioning_state(self.issuer(), subject).await
     }
 
     pub(super) async fn apply_managed(
@@ -63,10 +106,14 @@ impl Authentication {
         subject: &str,
         managed: Managed,
     ) -> Result<(), AuthError> {
+        self.state.require_accounts_prepared()?;
         validate_subject(subject)?;
-        let path = self.state.account_path(self.issuer(), subject);
+        if managed.id.is_nil() || managed.version == 0 {
+            return Err(AuthError::Invalid);
+        }
+        let path = self.state.provisioning_path(self.issuer(), subject);
         for _ in 0..8 {
-            let (mut current, etag) = self.state.read_record(&path).await?;
+            let (mut current, etag) = self.state.read_record::<ProvisioningState>(&path).await?;
             if let Some(previous) = current.managed {
                 if previous.id != managed.id {
                     return Err(AuthError::Invalid);
@@ -75,8 +122,6 @@ impl Authentication {
                     return Ok(());
                 }
             }
-            // Preserve the independent operator hold. Advancing the account
-            // fence on a lifecycle change denies previously issued credentials.
             if current
                 .managed
                 .is_none_or(|old| old.active != managed.active)
@@ -94,67 +139,85 @@ impl Authentication {
 }
 
 impl AuthState {
-    pub(super) async fn account_state(
-        &self,
-        issuer: &str,
-        subject: &str,
-    ) -> Result<AccountState, AuthError> {
-        self.read_account(&self.account_path(issuer, subject)).await
+    fn require_accounts_prepared(&self) -> Result<(), AuthError> {
+        if !self
+            .accounts_prepared
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return Err(AuthError::PreparationRequired);
+        }
+        Ok(())
     }
 
-    pub(super) fn account_path(&self, issuer: &str, subject: &str) -> ObjectPath {
-        let mut digest = blake3::Hasher::new_derive_key("crab account state v1");
-        digest.update(&(issuer.len() as u64).to_le_bytes());
-        digest.update(issuer.as_bytes());
-        digest.update(subject.as_bytes());
+    pub(super) async fn account_state(&self, account: Uuid) -> Result<AccountState, AuthError> {
+        self.require_accounts_prepared()?;
+        if account.is_nil() {
+            return Err(AuthError::Invalid);
+        }
+        self.read_account(&self.account_path(account)).await
+    }
+
+    pub(super) fn account_path(&self, account: Uuid) -> ObjectPath {
+        ObjectPath::from(format!("{}/{}.json", self.account_prefix, account))
+    }
+
+    pub(super) fn provisioning_path(&self, issuer: &str, subject: &str) -> ObjectPath {
         ObjectPath::from(format!(
-            "{}/{}",
-            self.account_prefix,
-            digest.finalize().to_hex()
+            "{}/identity-lifecycle/{}",
+            self.prefix,
+            identity_hash(issuer, subject)
         ))
     }
 
+    pub(super) async fn provisioning_state(
+        &self,
+        issuer: &str,
+        subject: &str,
+    ) -> Result<ProvisioningState, AuthError> {
+        self.require_accounts_prepared()?;
+        validate_subject(subject)?;
+        self.read_provisioning(&self.provisioning_path(issuer, subject))
+            .await
+    }
+
     pub(super) async fn read_account(&self, path: &ObjectPath) -> Result<AccountState, AuthError> {
-        let (record, _) = self.read_record(path).await?;
-        Ok(self.effective(&record))
-    }
-
-    fn effective(&self, record: &AccountRecord) -> AccountState {
-        AccountState {
-            revision: record.revision,
-            suspended: record.suspended
-                || record
-                    .managed
-                    .map_or(self.require_provisioning, |managed| !managed.active),
-            managed: record.managed.is_some(),
+        self.require_accounts_prepared()?;
+        let state = self.read_record::<AccountState>(path).await?.0;
+        if state.revision == 0 && state.suspended {
+            return Err(AuthError::Invalid);
         }
+        Ok(state)
     }
 
-    async fn read_record(
+    pub(super) async fn read_provisioning(
         &self,
         path: &ObjectPath,
-    ) -> Result<(AccountRecord, Option<ETag>), AuthError> {
+    ) -> Result<ProvisioningState, AuthError> {
+        self.require_accounts_prepared()?;
+        let state = self.read_record::<ProvisioningState>(path).await?.0;
+        if state.managed.is_some_and(|managed| {
+            managed.id.is_nil() || managed.version == 0 || state.revision == 0
+        }) {
+            return Err(AuthError::Invalid);
+        }
+        Ok(state)
+    }
+
+    async fn read_record<T: serde::de::DeserializeOwned + Default>(
+        &self,
+        path: &ObjectPath,
+    ) -> Result<(T, Option<ETag>), AuthError> {
         match self.store.get_with_etag_bounded(path, 1024).await {
-            Ok((body, etag)) => {
-                let state: AccountRecord = serde_json::from_slice(&body)?;
-                if state.revision == 0
-                    || state
-                        .managed
-                        .is_some_and(|value| value.id.is_nil() || value.version == 0)
-                {
-                    return Err(AuthError::Invalid);
-                }
-                Ok((state, Some(etag)))
-            }
-            Err(StorageError::NotFound { .. }) => Ok((AccountRecord::default(), None)),
+            Ok((body, etag)) => Ok((serde_json::from_slice(&body)?, Some(etag))),
+            Err(StorageError::NotFound { .. }) => Ok((T::default(), None)),
             Err(error) => Err(error.into()),
         }
     }
 
-    async fn write_record(
+    async fn write_record<T: Serialize>(
         &self,
         path: &ObjectPath,
-        next: &AccountRecord,
+        next: &T,
         etag: Option<ETag>,
     ) -> Result<(), AuthError> {
         let body = Bytes::from(serde_json::to_vec(next)?);
@@ -168,6 +231,14 @@ impl AuthState {
             Err(error) => Err(error.into()),
         }
     }
+}
+
+fn identity_hash(issuer: &str, subject: &str) -> String {
+    let mut digest = blake3::Hasher::new_derive_key("crab account state v1");
+    digest.update(&(issuer.len() as u64).to_le_bytes());
+    digest.update(issuer.as_bytes());
+    digest.update(subject.as_bytes());
+    digest.finalize().to_hex().to_string()
 }
 
 fn validate_subject(subject: &str) -> Result<(), AuthError> {

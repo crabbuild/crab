@@ -70,18 +70,12 @@ pub(crate) struct GetAvailability;
 impl Read for GetAvailability {
     const CLASS: &'static str = CLASS;
     const ID: u32 = 31;
-    type Input = IdentityKey;
+    type Input = Uuid;
     type Output = ReviewAvailability;
 
-    fn execute(context: &mut Transaction<'_>, identity: IdentityKey) -> Result<Self::Output> {
-        let actor = LookupAccounts::execute(context, vec![identity])?
-            .into_iter()
-            .next()
-            .flatten();
-        let preference = actor
-            .map(|actor| load(context, actor))
-            .transpose()?
-            .unwrap_or_default();
+    fn execute(context: &mut Transaction<'_>, account: Uuid) -> Result<Self::Output> {
+        accounts::require(context, account)?;
+        let preference = load(context, account)?;
         Ok(preference.view(context.now_ms()))
     }
 }
@@ -95,7 +89,7 @@ pub(crate) struct Change {
 
 #[derive(Deserialize, Serialize)]
 pub(crate) struct Input {
-    pub identity: IdentityKey,
+    pub account: Uuid,
     pub change: Change,
 }
 
@@ -116,7 +110,8 @@ impl Mutation for SetAvailability {
             .checked_add(1)
             .filter(|version| *version <= MAX_VERSION)
             .ok_or(Error::Invalid("Review availability version is invalid"))?;
-        let (actor, _) = accounts::ensure(context, &input.identity)?;
+        accounts::require(context, input.account)?;
+        let actor = input.account;
         let current = load(context, actor)?;
         let now = context.now_ms();
         if current.version == next && current.choice == input.change.choice {

@@ -245,6 +245,7 @@ async function fixture(page: Page, local = false) {
       return route.fulfill({
         json: {
           authenticated: true,
+          account: local ? null : state.account === "alice" ? alice : bob,
           mode: local ? "local" : "oidc",
           csrf: local ? null : "csrf",
           user: local

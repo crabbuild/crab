@@ -1,8 +1,9 @@
 use super::*;
+use crate::auth::AccountAuthority;
 use uuid::Uuid;
 
-const PREPARED: &str = "pulls/branch-cleanup/v1/prepared/";
-const PENDING: &str = "pulls/branch-cleanup/v1/pending/";
+pub(in crate::cells::repository) const PREPARED: &str = "pulls/branch-cleanup/v1/prepared/";
+pub(in crate::cells::repository) const PENDING: &str = "pulls/branch-cleanup/v1/pending/";
 pub(crate) const PAGE: usize = 16;
 
 #[derive(Deserialize, Serialize)]
@@ -12,6 +13,7 @@ pub(crate) struct CleanupPlan {
     pub ownership_epoch: u32,
     pub setting_generation: u64,
     pub ref_transaction: String,
+    pub authority: AccountAuthority,
     pub actor: RepositoryAuthor,
 }
 
@@ -35,7 +37,11 @@ pub(super) fn capture(
     let key = key(PREPARED, pull);
     if let Some(plan) = plan {
         validate_author(&plan.actor)?;
-        if plan.source.is_nil() || plan.setting_generation == 0 || plan.ref_transaction.is_empty() {
+        if plan.source.is_nil()
+            || plan.setting_generation == 0
+            || plan.ref_transaction.is_empty()
+            || matches!(plan.authority, AccountAuthority::Account { account } if account.is_nil())
+        {
             return Err(crate::cells::Error::Invalid("invalid branch cleanup plan"));
         }
         context.put_document(

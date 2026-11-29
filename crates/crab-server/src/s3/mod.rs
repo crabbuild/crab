@@ -160,6 +160,12 @@ struct SharedKeys(Arc<Keys>);
 #[async_trait::async_trait]
 impl S3Auth for SharedKeys {
     async fn get_secret_key(&self, access_key: &str) -> S3Result<SecretKey> {
+        if !self.0.server.preparation.ready() {
+            return Err(s3_error!(
+                ServiceUnavailable,
+                "Server identity preparation is required"
+            ));
+        }
         let auth = self
             .0
             .server
@@ -190,6 +196,12 @@ impl S3Auth for SharedKeys {
 #[async_trait::async_trait]
 impl S3Access for SharedKeys {
     async fn check(&self, cx: &mut S3AccessContext<'_>) -> S3Result<()> {
+        if !self.0.server.preparation.ready() {
+            return Err(s3_error!(
+                ServiceUnavailable,
+                "Server identity preparation is required"
+            ));
+        }
         let Some(credentials) = cx.credentials() else {
             return Err(s3_error!(
                 AccessDenied,

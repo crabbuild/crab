@@ -11,7 +11,13 @@ test("workspace search clears old results when access changes between pages", as
   let revoked = false;
   await page.route("**/api/session", (route) =>
     route.fulfill({
-      json: { authenticated: true, mode: "local", user: null, csrf: null },
+      json: {
+        authenticated: true,
+        account: null,
+        mode: "local",
+        user: null,
+        csrf: null,
+      },
     }),
   );
   await page.route(

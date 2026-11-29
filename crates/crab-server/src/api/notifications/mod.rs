@@ -848,7 +848,8 @@ mod tests {
         );
 
         let mut members = repo.config.members.clone();
-        members.retain(|member| member.subject != "bob-id");
+        let bob_account = h.account_id("bob-id").await;
+        members.retain(|member| member.account != bob_account);
         h.server
             .catalog()
             .unwrap()

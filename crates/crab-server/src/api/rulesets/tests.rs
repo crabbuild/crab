@@ -379,7 +379,7 @@ async fn pull_requirements_layer_classic_and_matching_rulesets_at_publication() 
     let members = h.json(&format!("{REPO}/members"), &alice).await;
     h.write(Method::PUT, &format!("{REPO}/members"), &alice, json!({
         "groups":[], "expected_revision":members["revision"],
-        "members":[{"subject":"alice-id","name":"Alice","access":"admin"},{"subject":"bob-id","name":"Bob","access":"write"}]
+        "members":[{"account":h.account_id("alice-id").await,"name":"Alice","access":"admin"},{"account":h.account_id("bob-id").await,"name":"Bob","access":"write"}]
     })).await.error_for_status().unwrap();
     *h.provider.mode.lock().await = "member".into();
     let bob = h.login().await;

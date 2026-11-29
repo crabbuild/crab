@@ -57,7 +57,10 @@ async fn repository_project_links_require_current_ownership_and_both_read_grants
         h.json(&candidates, &alice).await["items"][0]["id"],
         json!(project)
     );
-    set_repository_grants(json!([{"subject":"bob-id","name":"Bob","access":"read"}])).await;
+    set_repository_grants(
+        json!([{"account":h.account_id("bob-id").await,"name":"Bob","access":"read"}]),
+    )
+    .await;
     assert_eq!(h.json(&candidates, &bob).await["items"], json!([]));
     assert_eq!(
         h.write(

@@ -278,11 +278,12 @@ async fn author_completion_keeps_utf16_ranges_query_limits_and_durable_access_wi
     }
     *h.provider.mode.lock().await = "member".into();
     let bob = h.login().await;
+    let bob_account = h.account_id("bob-id").await;
     let members = h.server.repositories.values()[0]
         .config
         .members
         .iter()
-        .filter(|member| member.subject != "bob-id")
+        .filter(|member| member.account != bob_account)
         .cloned()
         .collect();
     h.server

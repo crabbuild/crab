@@ -229,7 +229,8 @@ async fn saved_threads_survive_history_eviction_and_done_tracks_the_seen_activit
     .error_for_status()
     .unwrap();
     let mut members = repo.config.members.clone();
-    members.retain(|member| member.subject != "bob-id");
+    let bob_account = h.account_id("bob-id").await;
+    members.retain(|member| member.account != bob_account);
     h.server
         .catalog()
         .unwrap()

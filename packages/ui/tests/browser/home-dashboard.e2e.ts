@@ -17,6 +17,7 @@ test("home dashboard renders GitHub-style layout, filters, feed, drawer, and com
       return route.fulfill({
         json: {
           authenticated: true,
+          account: "01900000-0000-7000-8000-000000000501",
           mode: "oidc",
           csrf: "fixture-csrf",
           can_sign_up: false,

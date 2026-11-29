@@ -66,7 +66,16 @@ async fn write(
     path: &str,
     input: Value,
 ) -> Response {
-    let session = h.json("/api/session", cookie).await;
+    let response = h
+        .http
+        .get(format!("{origin}/api/session"))
+        .header("cookie", cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()["cache-control"], "no-store");
+    let session: Value = response.json().await.unwrap();
     h.http
         .request(method, format!("{origin}{path}"))
         .header("cookie", cookie)
@@ -154,10 +163,7 @@ async fn organization_team_removal_revokes_existing_browser_git_and_lfs_access_a
         .initialize(Address::Directory)
         .await
         .unwrap();
-    let (organization, _, member) = bootstrap_on(&h, &first.cells.client).await;
-    let alice = h.login().await;
-    *h.provider.mode.lock().await = "member".into();
-    let bob = h.login().await;
+    let (organization, owner, member) = bootstrap_on(&h, &first.cells.client).await;
     let repo = h.server.repositories.values()[0].clone();
     first
         .cells
@@ -168,6 +174,20 @@ async fn organization_team_removal_revokes_existing_browser_git_and_lfs_access_a
         .initialize(repo.id)
         .await
         .unwrap();
+    let other_admin = first
+        .cells
+        .client
+        .command::<crate::cells::directory::RegisterAccounts>(
+            Address::Directory,
+            crate::app::mutation_identity().unwrap(),
+            vec![crate::cells::directory::IdentityKey {
+                issuer: h.provider.issuer.clone(),
+                subject: "other-admin".into(),
+            }],
+        )
+        .await
+        .unwrap()
+        .output[0];
     let catalog = h.server.catalog().unwrap();
     catalog.mark_cell_ready(repo.id).await.unwrap();
     catalog
@@ -175,7 +195,7 @@ async fn organization_team_removal_revokes_existing_browser_git_and_lfs_access_a
             "team",
             "private",
             vec![crate::RepositoryMember {
-                subject: "other-admin".into(),
+                account: other_admin,
                 name: "Other Admin".into(),
                 access: crate::RepositoryAccess::Admin,
             }],
@@ -201,6 +221,49 @@ async fn organization_team_removal_revokes_existing_browser_git_and_lfs_access_a
     let (document, _) = catalog.load().await.unwrap();
     server_b.install_catalog(document).await.unwrap();
     let org_path = format!("/api/organizations/{organization}");
+    // The harness owns a separate Directory. Its cookie must never acquire the
+    // remote owner's grants just because the provider identity matches.
+    let foreign = h.login().await;
+    let mut headers = axum::http::HeaderMap::new();
+    headers.insert("cookie", foreign.parse().unwrap());
+    let foreign_account = server_a
+        .auth
+        .as_ref()
+        .unwrap()
+        .principal(&headers)
+        .await
+        .account_id()
+        .unwrap();
+    assert_ne!(foreign_account, owner);
+    assert_eq!(
+        h.http
+            .get(format!("{origin_a}{org_path}"))
+            .header("cookie", &foreign)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    // Authentication and resource grants must use the same canonical Directory
+    // across both serving replicas; each callback exercises its native client.
+    let alice = h.login_at(&origin_a).await;
+    *h.provider.mode.lock().await = "member".into();
+    let bob = h.login_at(&origin_b).await;
+    for (server, cookie, expected) in [(&server_a, &alice, owner), (&server_b, &bob, member)] {
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert("cookie", cookie.parse().unwrap());
+        assert_eq!(
+            server
+                .auth
+                .as_ref()
+                .unwrap()
+                .principal(&headers)
+                .await
+                .account_id(),
+            Some(expected)
+        );
+    }
     let offer: Value = write(
         &h,
         &origin_a,

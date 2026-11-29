@@ -34,10 +34,53 @@ explicit identity, preparation and durability configuration.
 
 The compiled application binds `REPOSITORIES` to one native `Repository` Cell
 per catalog UUID, `DIRECTORY` to a shared native `Directory` Cell, and
-`ORGANIZATIONS` to independent native `Organization` Cells. Directory stores
+`ORGANIZATIONS` to independent native `Organization` Cells, and `TENANTS` to
+explicitly initialized native `Tenant` Cells. Directory stores
 private qualified account keys and chosen public actor profiles. Organization
 stores explicit membership, invitation and team authority. Repository grants
 remain in the catalog. Team grants resolve against current Organization membership.
+Tenant format 1 owns private bootstrap, current administrators, account
+eligibility/incarnations and transactional security audit. Its native authority
+check precedes receipt replay. Tenant availability is a strict separate document:
+fresh bootstrap enables it; retained tenants require explicit revision-bound
+private preparation before protected access. Private stop/re-enable commits its
+reason, previous/current state and recoverable intent with audit. Native account
+eligibility includes this stop bit; independent machine admission uses a narrow
+availability read. Crab source composes these reads with repository and
+organization HTTP admission, and captured human imports recheck before publication.
+Anonymous public reads remain independent. SQL format 1 is unchanged; deploy a
+uniform fleet before using the new availability document/operation contract.
+That source is unqualified and does not complete tenant SSO or credential policy; the
+[identity delivery evidence](../../crab/docs/architecture/crab-server-identity-progress.md)
+tracks that remaining work. Directory requires explicit preparation to format 3;
+Organization and catalog SQL formats are unchanged. Deploy a uniform fleet before
+using the new Tenant namespace or preparing Directory.
+Connection UUIDs have immutable platform/tenant owners in Directory. Platform
+draft configuration and its audit commit there together; customer drafts remain
+in their Tenant. Prepared account bindings include the connection scope, exact
+issuer/subject, stable account UUID and reactivation incarnation. Prepared
+connection/binding metadata does not select runtime providers or revoke existing
+credentials.
+Auto-merge jobs pin account UUIDs. Authenticated branch cleanup pins the account;
+local cleanup retains an explicit local authority. Their native worker reads
+refuse unbound records. Private worker-account preparation handles active/stopped
+merge jobs and prepared/pending cleanup in eight-record frames, preserving all
+other JSON values and publication receipts. Repository-bound content digests,
+an immutable source fingerprint, copy progress and transactional operator audit
+govern preparation. It is callable before derived assignment/queue-index work;
+it changes neither SQL formats nor current resource grants. See the
+[operator workflow](REFERENCE.md#prepare-retained-worker-accounts) and
+[qualification evidence](../../crab/docs/architecture/crab-server-identity-progress.md).
+The current single-client login now registers its verified qualified identity
+through Directory before issuing an account-bound session. It requires explicit
+Directory preparation and preserves an existing account's UUID. This runtime
+registration is not selection or activation of a prepared connection.
+Explicit initial-client preparation copies at most 50 origins per Directory
+transaction into account bindings, preserving UUIDs and committing its checkpoint
+with audit. An issuer/account covering index bounds source traversal. Starting
+this maintenance step fences new source origins and freezes the source client;
+retained origin lookup remains available. Complete grant/credential/runtime
+cutover is still required; a completed copy is not a deployment upgrade.
 `cells/client.rs` sends bounded typed requests through native ingress and checks
 the operation's class and read receipt's target before routing.
 `cells/application.rs` shares transaction, replay and output handling; each
@@ -151,17 +194,24 @@ reservations continue to read the current canonical records. Native transport
 receipts retain their original bytes and normal expiry; they are not rewritten
 or interpreted through a compatibility decoder.
 
-Directory format 2 separates `accounts` from optional `profiles`. Canonical
+Directory format 3 separates UUID-only `accounts`, immutable qualified
+`account_origins` provenance and optional `profiles`. Connection-qualified login
+binding and admission cutover remain identity-plan work; moving provenance does
+not itself enable multiple providers. Canonical
 bootstrap DDL lives in `cells/directory/identity.sql`, `schema.sql`,
 `accounts/schema.sql` and `profiles/schema.sql`. Run
 `cells initialize-directory` through the running server's private mTLS listener
 before exposing profiles or author-enriched issue/PR responses. Repeating initialization
-verifies the current schema; reads and writes never install tables. Format 1
-requires `cells migrate-directory`: bounded native transactions preserve actor
-UUIDs, profile versions/data, enrollment reservations and receipts. Progress is
+verifies the current schema; reads and writes never install tables. Formats 1 and 2
+require `cells migrate-directory`: bounded native transactions preserve actor
+UUIDs, accounts without profiles, profile versions/data, enrollment reservations
+and receipts. A partially completed format-1-to-format-2 upgrade must first finish
+with the previous binary; status/migration report `prior_migration_pending` and
+the CLI gives that recovery instruction without changing the pending source.
+Progress is
 durable across restart, and invalid source records roll back the whole current
 batch, including schema preparation. Only the explicit migration reads retired
-tables; other operations fail closed until format 2 is ready. Private native
+tables; other operations fail closed until format 3 is ready. Private native
 423 signals preparation required and becomes public 503 `schema_upgrade_required`.
 The typed `DirectoryState` is shared with the CLI; `cells directory-status` reports
 outdated/migrating/ready state. Peers must update together. Missing
@@ -169,6 +219,19 @@ preparation returns a visible 503 `directory_unavailable` from profile APIs and
 author-enriched discussion responses. Global readiness still verifies repositories; it does
 not certify Directory readiness. This directory
 adds no organization, team, project or repository grant authority.
+
+Private `tenants bind-organization` requires current tenant administration and
+current organization ownership. It writes one immutable tenant binding and an
+Organization audit event atomically. Repeating the same binding is idempotent;
+another tenant conflicts. Trusted admission can read this minimal native metadata
+without organization membership; public callers cannot select it by tenant ID.
+The later source packet reads this binding during shared repository admission and
+discovery, then calls the narrow `tenant::GetEligibility` boolean query with the
+credential account UUID. `GetAccount` remains administrator-only. This path is
+uncompiled/unqualified and does not implement tenant SSO or machine approvals.
+Cross-Cell
+administrator admission and Organization mutation are separate transactions;
+this provides admission-based checks, not atomic cross-Cell revocation.
 
 Current repository grants still belong to the catalog. HTTP admission resolves
 those grants before repository access, checks the configured issuer and stable
@@ -1645,7 +1708,12 @@ native reads. Mutation headers retain the shared stable-repository binding.
 
 `projects/commands` and `projects/cancel` accept the same `{request_id, command}`.
 The native transaction commits domain changes, discussion activity, and a
-permanent issuer/subject/payload-bound decision together. A rejection rolls back
+permanent account/local-authority/payload-bound decision together. Provider
+fields retain attribution; they cannot claim another account's decision.
+Retained provider-bound opaque decisions keep their original keys and conflict
+under the new digest. Reconcile their visible results during the drained upgrade;
+never generate replacement request IDs automatically after an uncertain result.
+A rejection rolls back
 domain work before its decision is recorded. Cancellation either recovers that
 decision or fences an unapplied command. Immutable JSON/body-limit rejections use the existing proven-rejection response
 marker; authority/transport failures remain unproven. An uncertain browser submission retains

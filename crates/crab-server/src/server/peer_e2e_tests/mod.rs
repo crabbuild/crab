@@ -188,7 +188,7 @@ async fn qualify_handoff(
         Address,
         directory::{
             CompleteHandles, CreateProfile, CreateProfileInput, GetActor, IdentityKey,
-            LookupActors, ProfileOutcome, ResolveHandles,
+            LookupActors, ProfileOutcome, RegisterAccounts, ResolveHandles,
         },
     };
     first
@@ -197,16 +197,27 @@ async fn qualify_handoff(
         .initialize(Address::Directory)
         .await
         .unwrap();
+    let lookup_identity = IdentityKey {
+        issuer: "https://identity.test".into(),
+        subject: "alice".into(),
+    };
+    let account = first
+        .cells
+        .client
+        .command::<RegisterAccounts>(
+            Address::Directory,
+            crate::app::mutation_identity().unwrap(),
+            vec![lookup_identity.clone()],
+        )
+        .await
+        .unwrap()
+        .output[0];
     let profile_input = CreateProfileInput {
         submission_id: Uuid::now_v7(),
-        identity: IdentityKey {
-            issuer: "https://identity.test".into(),
-            subject: "alice".into(),
-        },
+        account,
         handle: "alice".into(),
         name: "Alice".into(),
     };
-    let lookup_identity = profile_input.identity.clone();
     // A command ID is scoped to its authority. Reusing it for the repository
     // must neither conflict with nor replay the directory's decision.
     let actor = first
@@ -242,6 +253,21 @@ async fn qualify_handoff(
         .unwrap();
     let ChangeOutcome::Applied(organization_record) = &bootstrapped.output else {
         panic!("organization rejected");
+    };
+    let tenant_target = Address::Tenant(Uuid::now_v7());
+    first.cells.client.initialize(tenant_target).await.unwrap();
+    let tenant_input = crate::cells::tenant::BootstrapInput {
+        actor: profile.id,
+        name: "Peer tenant".into(),
+    };
+    let tenant_created = first
+        .cells
+        .client
+        .command::<crate::cells::tenant::Bootstrap>(tenant_target, identity, tenant_input.clone())
+        .await
+        .unwrap();
+    let crate::cells::tenant::Change::Applied(tenant_record) = &tenant_created.output else {
+        panic!("tenant rejected");
     };
     let created = cell
         .client
@@ -281,6 +307,24 @@ async fn qualify_handoff(
         *organization_record
     );
     first.stop(ShutdownMode::Handoff).await;
+    let tenant_replay = remote
+        .client
+        .command::<crate::cells::tenant::Bootstrap>(tenant_target, identity, tenant_input)
+        .await
+        .unwrap();
+    assert_eq!(tenant_replay, tenant_created);
+    let tenant_restored = remote
+        .client
+        .query::<crate::cells::tenant::Get>(
+            tenant_target,
+            Some(tenant_created.receipt),
+            crate::cells::tenant::Caller { actor: profile.id },
+        )
+        .await
+        .unwrap()
+        .output
+        .unwrap();
+    assert_eq!(&tenant_restored, tenant_record);
     let organization_replay = remote
         .client
         .command::<Bootstrap>(organization, identity, organization_input)

@@ -2,13 +2,18 @@ use super::*;
 use crate::cells::{Address, CellClient, application::Mutation};
 use crate::tests::server as fixtures;
 
-fn create(subject: &str, handle: &str) -> CreateProfileInput {
-    CreateProfileInput {
-        submission_id: Uuid::now_v7(),
-        identity: IdentityKey {
+async fn create(client: &CellClient, subject: &str, handle: &str) -> CreateProfileInput {
+    let account = write::<RegisterAccounts>(
+        client,
+        vec![IdentityKey {
             issuer: "https://identity.test".into(),
             subject: subject.into(),
-        },
+        }],
+    )
+    .await[0];
+    CreateProfileInput {
+        submission_id: Uuid::now_v7(),
+        account,
         handle: handle.into(),
         name: subject.into(),
     }
@@ -39,15 +44,40 @@ async fn revision(client: &CellClient) -> u64 {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn qualified_identity_and_unique_handles_do_not_conflate_accounts_or_replay_payloads() {
+async fn profile_writes_reject_unknown_account_uuids_without_enrolling_them() {
     let server = fixtures::fixture().await;
     let client = server.cells().unwrap();
     client.initialize(Address::Directory).await.unwrap();
-    let input = create("same-subject", "alice");
+    for account in [Uuid::nil(), Uuid::now_v7()] {
+        assert!(matches!(
+            client
+                .command::<CreateProfile>(
+                    Address::Directory,
+                    crate::app::mutation_identity().unwrap(),
+                    CreateProfileInput {
+                        submission_id: Uuid::now_v7(),
+                        account,
+                        handle: "profile".into(),
+                        name: "Profile".into(),
+                    },
+                )
+                .await,
+            Err(Error::Invalid(_))
+        ));
+    }
+    assert_eq!(revision(&client).await, 0);
+    fixtures::close(&server).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn account_ownership_and_unique_handles_do_not_conflate_profiles_or_replay_payloads() {
+    let server = fixtures::fixture().await;
+    let client = server.cells().unwrap();
+    client.initialize(Address::Directory).await.unwrap();
+    let input = create(&client, "alice", "alice").await;
+    let mut other = create(&client, "bob", "alice").await;
+    let before = revision(&client).await;
     let alice = saved(write::<CreateProfile>(&client, input.clone()).await);
-    let mut other = input.clone();
-    other.submission_id = Uuid::now_v7();
-    other.identity.issuer = "https://different-identity.test".into();
     assert_eq!(
         write::<CreateProfile>(&client, other.clone()).await,
         ProfileOutcome::HandleTaken
@@ -62,7 +92,7 @@ async fn qualified_identity_and_unique_handles_do_not_conflate_accounts_or_repla
         ProfileOutcome::RequestConflict
     );
     assert_eq!(saved(write::<CreateProfile>(&client, input).await), alice);
-    assert_eq!(revision(&client).await, 2);
+    assert_eq!(revision(&client).await, before + 2);
     fixtures::close(&server).await;
 }
 
@@ -71,10 +101,11 @@ async fn stale_profile_edits_keep_id_and_draft_retries_cannot_overwrite_newer_ve
     let server = fixtures::fixture().await;
     let client = server.cells().unwrap();
     client.initialize(Address::Directory).await.unwrap();
-    let input = create("alice", "alice");
+    let input = create(&client, "alice", "alice").await;
+    let before = revision(&client).await;
     let initial = saved(write::<CreateProfile>(&client, input.clone()).await);
     let edit = EditProfileInput {
-        identity: input.identity.clone(),
+        account: input.account,
         version: 1,
         handle: "alice-renamed".into(),
         name: "Alice 🦀".into(),
@@ -85,7 +116,7 @@ async fn stale_profile_edits_keep_id_and_draft_retries_cannot_overwrite_newer_ve
         saved(write::<EditProfile>(&client, edit.clone()).await),
         renamed
     );
-    assert_eq!(revision(&client).await, 2);
+    assert_eq!(revision(&client).await, before + 2);
     let mut later = edit.clone();
     later.version = 2;
     later.name = "Newer name".into();
@@ -107,20 +138,23 @@ async fn stale_profile_edits_keep_id_and_draft_retries_cannot_overwrite_newer_ve
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn concurrent_handle_claims_have_one_winner_without_duplicate_actors() {
+async fn concurrent_handle_claims_have_one_public_profile_winner() {
     let server = fixtures::fixture().await;
     let client = server.cells().unwrap();
     client.initialize(Address::Directory).await.unwrap();
+    let alice = create(&client, "alice", "shared").await;
+    let bob = create(&client, "bob", "shared").await;
+    let before = revision(&client).await;
     let (alice, bob) = tokio::join!(
-        write::<CreateProfile>(&client, create("alice", "shared")),
-        write::<CreateProfile>(&client, create("bob", "shared"))
+        write::<CreateProfile>(&client, alice),
+        write::<CreateProfile>(&client, bob)
     );
     assert!(matches!(
         (alice, bob),
         (ProfileOutcome::Saved(_), ProfileOutcome::HandleTaken)
             | (ProfileOutcome::HandleTaken, ProfileOutcome::Saved(_))
     ));
-    assert_eq!(revision(&client).await, 1);
+    assert_eq!(revision(&client).await, before + 1);
     fixtures::close(&server).await;
 }
 

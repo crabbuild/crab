@@ -4,6 +4,7 @@ pub(crate) mod collaborators;
 pub(crate) mod deletion;
 pub(crate) mod description;
 pub(crate) mod forking;
+pub(crate) mod identity;
 pub(crate) mod membership_changes;
 pub(crate) mod outside_removal;
 mod read;
@@ -24,10 +25,11 @@ use uuid::Uuid;
 
 use crate::{
     BranchProtection, RepositoryAccess, RepositoryConfig, RepositoryGroup, RepositoryMember,
+    auth::AccountAuthority,
     storage_root::{POLICY_LEASE_RESOURCE, POLICY_LEASE_TTL, StorageRoot},
 };
 
-const SCHEMA_VERSION: u32 = 3;
+const SCHEMA_VERSION: u32 = 4;
 const MAX_CATALOG_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_REPOSITORIES: usize = 10_000;
 const MAX_CAS_ATTEMPTS: usize = 8;
@@ -42,6 +44,8 @@ pub enum CatalogError {
     Json(#[from] serde_json::Error),
     #[error("repository catalog is invalid: {0}")]
     Invalid(&'static str),
+    #[error("repository catalog requires explicit account preparation")]
+    AccountPreparationRequired,
     #[error("repository destination is already in use")]
     NameUnavailable,
     #[error("repository catalog changed concurrently")]
@@ -75,11 +79,11 @@ pub struct CatalogRecord {
     )]
     fork_baseline: RepositoryBaseline,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) fork_owner: Option<MembershipActor>,
+    pub(crate) fork_owner: Option<AccountActor>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) personal_owner: Option<MembershipActor>,
+    pub(crate) personal_owner: Option<AccountActor>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) fork_creator: Option<MembershipActor>,
+    pub(crate) fork_creator: Option<AccountActor>,
     pub name: String,
     pub prefix: String,
     pub placement_generation: u64,
@@ -189,6 +193,8 @@ pub struct CatalogDocument {
     pub(crate) pending_membership_changes: BTreeMap<Uuid, membership_changes::Pending>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     former_repository_grants: BTreeMap<Uuid, BTreeMap<Uuid, membership_changes::FormerGrants>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) identity_preparation: Option<identity::Receipt>,
 }
 
 /// Revision-bound replacement of direct members and OIDC group grants.
@@ -210,6 +216,39 @@ pub struct MembershipActor {
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
+pub(crate) struct AccountActor {
+    pub authority: AccountAuthority,
+    pub identity: MembershipActor,
+}
+
+impl AccountActor {
+    pub(crate) fn local() -> Self {
+        let identity = crate::auth::Identity::local();
+        Self {
+            authority: AccountAuthority::Local,
+            identity: MembershipActor {
+                issuer: identity.issuer,
+                subject: identity.subject,
+            },
+        }
+    }
+
+    fn valid(&self) -> bool {
+        if !valid_actor(&self.identity) {
+            return false;
+        }
+        match self.authority {
+            AccountAuthority::Account { account } => !account.is_nil(),
+            AccountAuthority::Local => {
+                let local = Self::local();
+                self.identity == local.identity
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct MembershipSnapshot {
     pub repository_id: Uuid,
     pub revision: u64,
@@ -224,7 +263,7 @@ pub struct MembershipSnapshot {
     #[serde(skip)]
     pub(crate) forked_from: Option<Uuid>,
     #[serde(skip)]
-    pub(crate) fork_owner: Option<MembershipActor>,
+    pub(crate) fork_owner: Option<AccountActor>,
     #[serde(skip)]
     pub(crate) fork_destination: Option<Uuid>,
     #[serde(skip)]
@@ -240,7 +279,7 @@ pub struct MembershipSnapshot {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ForkCreatorAccess {
-    pub(crate) actor: MembershipActor,
+    pub(crate) actor: AccountActor,
     pub(crate) source_baseline: RepositoryBaseline,
     pub(crate) source_member: Option<RepositoryMember>,
     pub(crate) source_groups: Vec<RepositoryGroup>,
@@ -317,6 +356,7 @@ impl Default for CatalogDocument {
             pending_membership_audit: None,
             pending_membership_changes: BTreeMap::new(),
             former_repository_grants: BTreeMap::new(),
+            identity_preparation: None,
         }
     }
 }
@@ -347,6 +387,10 @@ impl CatalogDocument {
 
     fn validate(&self, root: &StorageRoot) -> Result<(), CatalogError> {
         if self.schema_version != SCHEMA_VERSION
+            || self
+                .identity_preparation
+                .as_ref()
+                .is_some_and(|receipt| !receipt.valid(self.version))
             || self.repositories.len() + self.deleted_repositories.len() > MAX_REPOSITORIES
             || self
                 .pending_membership_changes
@@ -358,9 +402,13 @@ impl CatalogDocument {
                 .any(|(organization, members)| {
                     organization.is_nil()
                         || members.is_empty()
-                        || members
-                            .iter()
-                            .any(|(actor, grants)| actor.is_nil() || !grants.valid())
+                        || members.iter().any(|(actor, grants)| {
+                            actor.is_nil()
+                                || !grants.valid()
+                                || grants
+                                    .members()
+                                    .any(|member| !member.valid() || member.account != *actor)
+                        })
                 })
         {
             return Err(CatalogError::Invalid(
@@ -420,14 +468,14 @@ impl CatalogDocument {
             }
             if let Some(owner) = &record.fork_owner
                 && (record.forked_from.is_none()
-                    || !valid_actor(owner)
+                    || !owner.valid()
                     || !valid_account_address(&record.owner))
             {
                 return Err(CatalogError::Invalid("personal fork owner is invalid"));
             }
             if let Some(owner) = &record.personal_owner
                 && (record.organization.is_some()
-                    || !valid_actor(owner)
+                    || !owner.valid()
                     || !valid_account_address(&record.owner))
             {
                 return Err(CatalogError::Invalid(
@@ -529,11 +577,8 @@ fn valid_actor(actor: &MembershipActor) -> bool {
     })
 }
 
-pub(crate) fn personal_namespace(issuer: &str, subject: &str) -> String {
-    let identity = format!("{issuer}\0{subject}");
-    let digest = blake3::derive_key("crab personal repository namespace v1", identity.as_bytes());
-    let hex = blake3::Hash::from_bytes(digest).to_hex();
-    format!("user-{}", &hex[..32])
+pub(crate) fn personal_namespace(account: Uuid) -> String {
+    format!("user-{}", account.simple())
 }
 
 /// The one personal namespace of a local server, which has no accounts.
@@ -607,16 +652,16 @@ pub(crate) fn derive_organization_handle(name: &str, id: Uuid) -> String {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum NamespaceOwner {
-    Personal(String),
+    Personal(AccountAuthority),
     Organization(Uuid),
     Unmanaged,
 }
 
 pub(crate) enum BrowserNamespace {
-    Personal(String),
+    Unmanaged(String),
     ManagedPersonal {
         owner: String,
-        actor: MembershipActor,
+        actor: AccountActor,
     },
     Organization {
         id: Uuid,
@@ -624,13 +669,13 @@ pub(crate) enum BrowserNamespace {
     },
     PersonalFork {
         organization: Uuid,
-        owner: MembershipActor,
+        owner: AccountActor,
         address: String,
     },
 }
 
 impl BrowserNamespace {
-    fn personal_owner(&self) -> Option<MembershipActor> {
+    fn personal_owner(&self) -> Option<AccountActor> {
         match self {
             Self::ManagedPersonal { actor, .. } => Some(actor.clone()),
             _ => None,
@@ -639,13 +684,13 @@ impl BrowserNamespace {
 
     fn reservation_owner(
         self,
-        actor: &MembershipActor,
+        actor: &AccountActor,
         members: &[RepositoryMember],
     ) -> Result<(String, Option<OrganizationAccess>), CatalogError> {
         if matches!(&self, Self::Organization { .. }) {
             if !members.is_empty()
                 && (members.len() != 1
-                    || members[0].subject != actor.subject
+                    || Some(members[0].account) != actor.authority.account()
                     || members[0].access != RepositoryAccess::Admin)
             {
                 return Err(CatalogError::Invalid(
@@ -662,7 +707,7 @@ impl BrowserNamespace {
         members: &[RepositoryMember],
     ) -> Result<(String, Option<OrganizationAccess>), CatalogError> {
         match self {
-            Self::Personal(owner) | Self::ManagedPersonal { owner, .. } => Ok((owner, None)),
+            Self::Unmanaged(owner) | Self::ManagedPersonal { owner, .. } => Ok((owner, None)),
             Self::PersonalFork {
                 organization,
                 address,
@@ -715,10 +760,10 @@ fn membership_digest(
     organization: Option<&OrganizationAccess>,
 ) -> Result<String, CatalogError> {
     let mut canonical = members.to_vec();
-    canonical.sort_by(|a, b| (&a.subject, &a.name, a.access).cmp(&(&b.subject, &b.name, b.access)));
+    canonical.sort_by(|a, b| (&a.account, &a.name, a.access).cmp(&(&b.account, &b.name, b.access)));
     let bytes = serde_json::to_vec(&canonical)?;
     let mut hasher = blake3::Hasher::new();
-    hasher.update(b"crab membership digest v1");
+    hasher.update(b"crab membership digest v2");
     hasher.update(&bytes);
     if !groups.is_empty() {
         let mut groups = groups.to_vec();
@@ -736,15 +781,11 @@ fn membership_digest(
 }
 
 impl CatalogRecord {
-    pub(crate) fn personal_namespace(&self) -> Option<String> {
+    pub(crate) fn personal_namespace(&self) -> Option<AccountAuthority> {
         self.personal_owner
             .as_ref()
             .or(self.fork_owner.as_ref())
-            .map(|actor| personal_namespace(&actor.issuer, &actor.subject))
-            .or_else(|| {
-                (self.organization.is_none() && is_personal_namespace(&self.owner))
-                    .then(|| self.owner.clone())
-            })
+            .map(|actor| actor.authority)
     }
 
     pub(crate) fn is_personal_repository(&self) -> bool {
@@ -766,7 +807,7 @@ impl CatalogRecord {
             self.forked_from.is_some()
                 && self.fork_owner.is_none()
                 && self.organization_id().is_some()
-                && valid_actor(creator)
+                && creator.valid()
         })
     }
 
@@ -873,7 +914,7 @@ impl CatalogRecord {
                 source_member: source
                     .members
                     .iter()
-                    .find(|member| member.subject == actor.subject)
+                    .find(|member| Some(member.account) == actor.authority.account())
                     .cloned(),
                 source_groups: source.groups.clone(),
                 actor,
@@ -1054,7 +1095,7 @@ impl CatalogStore {
         &self,
         namespace: BrowserNamespace,
         input: BrowserCreation,
-        actor: MembershipActor,
+        actor: AccountActor,
         members: Vec<RepositoryMember>,
     ) -> Result<CatalogRecord, CatalogError> {
         let personal_owner = namespace.personal_owner();
@@ -1110,7 +1151,7 @@ impl CatalogStore {
                 transfer: None,
                 mirror: None,
             },
-            InsertMode::Reserved(actor),
+            InsertMode::Reserved(actor.identity),
         )
         .await
     }
@@ -1119,7 +1160,7 @@ impl CatalogStore {
         &self,
         namespace: BrowserNamespace,
         input: GitImportReservation,
-        actor: MembershipActor,
+        actor: AccountActor,
         members: Vec<RepositoryMember>,
     ) -> Result<CatalogRecord, CatalogError> {
         let GitImportReservation {
@@ -1135,7 +1176,7 @@ impl CatalogStore {
         }
         let fork_owner = match &namespace {
             BrowserNamespace::PersonalFork { owner, .. }
-                if forked_from.is_some() && owner == &actor =>
+                if forked_from.is_some() && owner.authority == actor.authority =>
             {
                 Some(owner.clone())
             }
@@ -1189,7 +1230,7 @@ impl CatalogStore {
                 transfer: None,
                 mirror,
             },
-            InsertMode::Reserved(actor),
+            InsertMode::Reserved(actor.identity),
         )
         .await
     }
@@ -1686,9 +1727,15 @@ impl CatalogStore {
             }) {
                 let same = existing.organization_id() == record.organization_id()
                     && existing.forked_from == record.forked_from
-                    && existing.fork_owner == record.fork_owner
-                    && existing.personal_owner == record.personal_owner
-                    && existing.fork_creator == record.fork_creator
+                    && existing.fork_owner.as_ref().map(|actor| actor.authority)
+                        == record.fork_owner.as_ref().map(|actor| actor.authority)
+                    && existing
+                        .personal_owner
+                        .as_ref()
+                        .map(|actor| actor.authority)
+                        == record.personal_owner.as_ref().map(|actor| actor.authority)
+                    && existing.fork_creator.as_ref().map(|actor| actor.authority)
+                        == record.fork_creator.as_ref().map(|actor| actor.authority)
                     && match &mode {
                         InsertMode::ExistingPrefix => existing.prefix == record.prefix,
                         InsertMode::Reserved(_) => {

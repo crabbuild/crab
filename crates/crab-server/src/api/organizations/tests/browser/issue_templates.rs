@@ -287,7 +287,7 @@ async fn native_browser_inherits_issue_templates_and_rechecks_source_access() {
         let path = format!("{repo}/members");
         let acl = h.json(&path, &admin).await;
         let members = if visible {
-            json!([{"subject":"bob-id","name":"Bob","access":"read"}])
+            json!([{"account":h.account_id("bob-id").await,"name":"Bob","access":"read"}])
         } else {
             json!([])
         };

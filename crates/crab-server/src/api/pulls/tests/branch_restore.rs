@@ -226,6 +226,21 @@ async fn automatic_cleanup_recovers_once_and_skips_a_recreated_ref_or_stale_sett
                 .unwrap()
         };
         let (first, replay) = (pending().await, pending().await);
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert(axum::http::header::COOKIE, writer.parse().unwrap());
+        let account = h
+            .server
+            .auth
+            .as_ref()
+            .unwrap()
+            .principal(&headers)
+            .await
+            .account_id()
+            .unwrap();
+        assert_eq!(
+            first.plan.authority,
+            crate::auth::AccountAuthority::Account { account }
+        );
         let restore_ref = async || {
             // After a squash the original head is unreachable through live refs.
             let mut restore = h.json(HEAD_BRANCH, &writer).await["branch"].clone();

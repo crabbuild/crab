@@ -7,16 +7,25 @@ async fn indexed_handle_completion_and_private_resolution_follow_renames_without
     let client = server.cells().unwrap();
     client.initialize(Address::Directory).await.unwrap();
     for index in 0..24 {
+        let account = client
+            .command::<RegisterAccounts>(
+                Address::Directory,
+                crate::app::mutation_identity().unwrap(),
+                vec![IdentityKey {
+                    issuer: "https://one.test".into(),
+                    subject: format!("subject-{index}"),
+                }],
+            )
+            .await
+            .unwrap()
+            .output[0];
         client
             .command::<CreateProfile>(
                 Address::Directory,
                 crate::app::mutation_identity().unwrap(),
                 CreateProfileInput {
                     submission_id: Uuid::now_v7(),
-                    identity: IdentityKey {
-                        issuer: "https://one.test".into(),
-                        subject: format!("subject-{index}"),
-                    },
+                    account,
                     handle: format!("alice-{index:02}"),
                     name: "Same public name".into(),
                 },
@@ -58,13 +67,13 @@ async fn indexed_handle_completion_and_private_resolution_follow_renames_without
     assert_eq!(resolved.output[0].as_ref().unwrap().subject, "subject-23");
     assert!(resolved.output[1].is_none());
     assert_eq!(resolved.output[2].as_ref().unwrap().subject, "subject-0");
-    let identity = resolved.output[0].clone().unwrap();
+    let account = exact.output.items[0].id;
     client
         .command::<EditProfile>(
             Address::Directory,
             crate::app::mutation_identity().unwrap(),
             EditProfileInput {
-                identity,
+                account,
                 version: 1,
                 handle: "renamed".into(),
                 name: "Same public name".into(),

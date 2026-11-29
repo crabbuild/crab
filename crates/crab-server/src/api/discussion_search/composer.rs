@@ -16,7 +16,7 @@ use crate::{
     cells::{
         Address,
         directory::{
-            ActorSummary, LookupActors, MentionCandidate, MentionCandidates, MentionSearch,
+            ActorSummary, LookupProfiles, MentionCandidate, MentionCandidates, MentionSearch,
         },
         repository::{
             collaboration::{SubjectKind, SubjectSummary},
@@ -151,13 +151,17 @@ pub(super) async fn mentions(
     input.validate().map_err(Error::Invalid)?;
     let search = input.search.trim().to_lowercase();
     let initial = app::membership(&server, &principal, &repo).await?;
-    let keys = roster::identities(&principal, &roster::members(&server, &initial).await?)?;
+    let ids: Vec<_> = roster::members(&server, &initial)
+        .await?
+        .into_iter()
+        .map(|member| member.account)
+        .collect();
     let cells = server.cells().ok_or(Error::CellUnavailable)?;
     let mut matches = Vec::new();
-    for batch in keys.chunks(100) {
+    for batch in ids.chunks(100) {
         let profiles = app::query_output(
             cells
-                .query::<LookupActors>(Address::Directory, None, batch.to_vec())
+                .query::<LookupProfiles>(Address::Directory, None, batch.to_vec())
                 .await,
         )?;
         if profiles.len() != batch.len() {
@@ -168,25 +172,26 @@ pub(super) async fn mentions(
         matches.extend(batch.iter().zip(profiles).filter_map(|(key, profile)| {
             let profile = profile?;
             (profile.handle.contains(&search) || profile.name.to_lowercase().contains(&search))
-                .then_some((&key.subject, profile))
+                .then_some((*key, profile))
         }));
     }
     let group_matches = group_mentions(&server, &initial, &search).await?;
     let current = app::membership(&server, &principal, &repo).await?;
-    let current_subjects: BTreeSet<_> = roster::members(&server, &current)
+    let current_accounts: BTreeSet<_> = roster::members(&server, &current)
         .await?
         .into_iter()
-        .map(|member| member.subject)
+        .map(|member| member.account)
         .collect();
     let mut profiles: Vec<_> = matches
         .into_iter()
-        .filter_map(|(subject, actor)| current_subjects.contains(subject).then_some(actor))
+        .filter_map(|(account, actor)| current_accounts.contains(&account).then_some(actor))
         .chain(
             group_matches
                 .into_iter()
                 .filter_map(|(candidate, evidence)| {
-                    (current_subjects.contains(&candidate.subject)
-                        || evidence.can_read(&current.groups))
+                    (current_accounts.contains(&candidate.actor.id)
+                        || (evidence.account_id() == candidate.actor.id
+                            && evidence.can_read(&current.groups)))
                     .then_some(candidate.actor)
                 }),
         )
@@ -234,17 +239,21 @@ async fn group_mentions(
     let direct: BTreeSet<_> = membership
         .members
         .iter()
-        .map(|member| member.subject.as_str())
+        .map(|member| member.account)
         .collect();
     let candidates: Vec<_> = candidates
         .into_iter()
-        .filter(|candidate| !direct.contains(candidate.subject.as_str()))
+        .filter(|candidate| !direct.contains(&candidate.actor.id))
         .collect();
     let groups = &membership.groups;
     let mut checks = stream::iter(candidates)
         .map(|candidate| async move {
             let evidence = auth.mention_group(&candidate.subject, groups).await?;
-            Ok::<_, Error>(evidence.map(|proof| (candidate, proof)))
+            Ok::<_, Error>(
+                evidence
+                    .filter(|proof| proof.account_id() == candidate.actor.id)
+                    .map(|proof| (candidate, proof)),
+            )
         })
         .buffered(6);
     let mut matches = Vec::new();

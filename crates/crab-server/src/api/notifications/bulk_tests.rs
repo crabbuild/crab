@@ -172,7 +172,8 @@ async fn bulk_triage_is_atomic_across_repositories_and_replays_the_committed_int
         .get(&("team".into(), "library".into()))
         .unwrap();
     let mut members = repo.config.members.clone();
-    members.retain(|member| member.subject != "bob-id");
+    let bob_account = h.account_id("bob-id").await;
+    members.retain(|member| member.account != bob_account);
     h.server
         .catalog()
         .unwrap()

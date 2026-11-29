@@ -766,6 +766,10 @@ test("a selected suggestion batch recovers its original commit after reload", as
     route.fulfill({
       json: {
         authenticated: true,
+        account:
+          account === "writer"
+            ? "01900000-0000-7000-8000-000000000501"
+            : "01900000-0000-7000-8000-000000000502",
         mode: "oidc",
         user: {
           issuer: "https://accounts.example",

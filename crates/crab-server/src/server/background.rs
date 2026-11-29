@@ -73,7 +73,13 @@ pub(super) async fn refresh_catalog(server: Arc<Server>) {
         let active_version = server.repositories.version();
         let (document, _) = match catalog.load().await {
             Ok(value) => value,
+            Err(crate::catalog::CatalogError::AccountPreparationRequired) => {
+                server.preparation.set_catalog(false);
+                server.catalog_healthy.store(false, Ordering::Release);
+                continue;
+            }
             Err(error) => {
+                server.preparation.set_catalog(false);
                 server.catalog_healthy.store(false, Ordering::Release);
                 server.metrics.record_catalog_refresh_failure();
                 tracing::warn!(error = ?error, "repository catalog refresh failed");

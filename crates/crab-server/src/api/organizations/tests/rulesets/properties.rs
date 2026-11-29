@@ -171,7 +171,7 @@ async fn property_search_binds_continuations_to_values_and_visible_candidates() 
         grant(
             path,
             id,
-            json!([{"subject":"bob-id","name":"Bob","access":"read"}]),
+            json!([{"account":h.account_id("bob-id").await,"name":"Bob","access":"read"}]),
         )
         .await;
     }
@@ -536,7 +536,7 @@ async fn property_ruleset_tracks_defaults_overrides_and_current_organization_aut
     let members = format!("{release}/members");
     let revision = h.json(&members, &alice).await["revision"].clone();
     repository_write(&h, Method::PUT, &members, &alice, release_id, json!({
-        "expected_revision":revision,"groups":[],"members":[{"subject":"bob-id","name":"Bob","access":"admin"}]
+        "expected_revision":revision,"groups":[],"members":[{"account":h.account_id("bob-id").await,"name":"Bob","access":"admin"}]
     })).await.error_for_status().unwrap();
     *h.provider.mode.lock().await = "member".into();
     let bob = h.login().await;

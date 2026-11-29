@@ -80,6 +80,13 @@ async fn authenticate(State(server): State<Arc<Server>>, request: Request, next:
         )
             .into_response();
     }
+    if !auth
+        .state
+        .accounts_prepared
+        .load(std::sync::atomic::Ordering::Acquire)
+    {
+        return Error::busy().into_response();
+    }
     let Ok(_permit) = auth.scim_admission.try_acquire() else {
         return Error::busy().into_response();
     };

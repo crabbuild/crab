@@ -20,7 +20,7 @@ use super::catalog::visible_matching;
 use crate::{
     RepositoryAccess,
     app::{Error, Result},
-    auth::Principal,
+    auth::{AccountAuthority, Principal},
     catalog::visibility::Visibility,
     repository::{Repository, settings},
     server::Server,
@@ -29,7 +29,7 @@ use crate::{
 pub(super) enum Scope {
     All,
     Public,
-    Personal(String),
+    Personal(AccountAuthority),
     Organization(Uuid),
     Forks(Uuid),
     Team {

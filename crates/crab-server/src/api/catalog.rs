@@ -17,10 +17,10 @@ use uuid::Uuid;
 use super::catalog_browse::{self, Scope, Search};
 use crate::{
     RepositoryAccess, RepositoryMember, app,
-    auth::Principal,
+    auth::{AccountAuthority, Principal},
     catalog::{
-        BrowserCreation, BrowserNamespace, CatalogError, CatalogRecord, MembershipActor,
-        RepositoryApplicationState, visibility::Visibility,
+        BrowserCreation, BrowserNamespace, CatalogError, CatalogRecord, RepositoryApplicationState,
+        visibility::Visibility,
     },
     cells::{
         Address,
@@ -304,6 +304,7 @@ pub(crate) async fn visible_matching(
     if selected.is_empty() {
         return Ok(Vec::new());
     }
+    crate::repository::access::validate_credential_account(server, principal).await?;
     let local_listing = principal.is_local() && team.is_none();
     let document = if local_listing && selected.iter().all(|repo| repo.organization.is_none()) {
         None
@@ -388,6 +389,17 @@ pub(crate) async fn visible_matching(
                 team_access_inherited = inherited > direct;
             }
             let snapshot = record.access_snapshot(document.version, source);
+            // Discovery composes ACLs independently of the HTTP boundary. Cap
+            // them here too, before a revoked account can expose private rows.
+            let public_only = principal
+                .public_only()
+                .scoped_to_repository(Some(repository.id));
+            let eligible =
+                crate::auth::tenant_access::repository(server, principal, &snapshot).await?;
+            if !eligible && team.is_some() {
+                continue;
+            }
+            let principal = if eligible { principal } else { &public_only };
             let inherited = crate::repository::access::snapshot_organization_access(
                 &snapshot,
                 &organization_grants,
@@ -416,7 +428,8 @@ pub(crate) async fn visible_matching(
         }
         let organization = repository
             .organization
-            .and_then(|id| organization_grants.get(&id));
+            .and_then(|id| organization_grants.get(&id))
+            .filter(|_| !current.is_anonymous());
         let visibility = record.map_or(crate::catalog::visibility::Visibility::Private, |record| {
             record.visibility.value
         });
@@ -512,31 +525,25 @@ async fn forks(
     Ok(result)
 }
 
-fn namespace(principal: &Principal) -> app::Result<String> {
-    let identity = app::account(principal)?;
-    if principal.is_local() {
-        return Ok("local".into());
-    }
-    // Profiles can be renamed or reassigned. Only the verified qualified
-    // account determines the namespace for new personal repositories.
-    Ok(crate::catalog::personal_namespace(
-        &identity.issuer,
-        &identity.subject,
-    ))
+fn namespace(principal: &Principal) -> app::Result<AccountAuthority> {
+    app::account(principal)?;
+    principal
+        .account_authority()
+        .ok_or(app::Error::SessionRequired)
 }
 
 async fn personal_owner_name(server: &Server, principal: &Principal) -> app::Result<String> {
-    let identity = app::account(principal)?;
+    app::account(principal)?;
     if principal.is_local() {
         return Ok(crate::catalog::LOCAL_NAMESPACE.into());
     }
-    if let Some(username) = crate::repository::access::username(server, identity.clone()).await {
+    let account = crate::repository::access::credential_account(server, principal)
+        .await?
+        .ok_or(app::Error::SessionRequired)?;
+    if let Some(username) = crate::repository::access::username(server, account).await? {
         return Ok(username);
     }
-    Ok(crate::catalog::personal_namespace(
-        &identity.issuer,
-        &identity.subject,
-    ))
+    Ok(crate::catalog::personal_namespace(account))
 }
 
 async fn organization_owner_name(
@@ -601,7 +608,7 @@ async fn organization_creation(
     Extension(principal): Extension<Principal>,
     Path(organization): Path<Uuid>,
 ) -> app::Result<Json<CreationOptions>> {
-    let actor = super::organizations::actor(&server, &principal).await?;
+    let actor = super::organizations::actor(&server, &principal, organization).await?;
     let options = server
         .cells()
         .ok_or(app::Error::CellUnavailable)?
@@ -628,7 +635,7 @@ async fn create_organization(
     Path(organization): Path<Uuid>,
     Json(mut input): Json<BrowserCreation>,
 ) -> app::Result<(StatusCode, Json<CreatedRepository>)> {
-    let actor = super::organizations::actor(&server, &principal).await?;
+    let actor = super::organizations::actor(&server, &principal, organization).await?;
     input.normalize_templates();
     input.validate()?;
     app::account(&principal)?;
@@ -636,6 +643,7 @@ async fn create_organization(
     let worker = Arc::clone(&server);
     let account = principal.clone();
     let prepare = move |cancel: tokio_util::sync::CancellationToken| async move {
+        super::organizations::actor(&worker, &account, organization).await?;
         let cells = worker.cells().ok_or(app::Error::CellUnavailable)?;
         let address = Address::Organization(organization);
         let intent = Creation {
@@ -783,7 +791,7 @@ async fn create(
     Extension(principal): Extension<Principal>,
     Json(mut input): Json<BrowserCreation>,
 ) -> app::Result<(StatusCode, Json<CreatedRepository>)> {
-    let identity = app::account(&principal)?;
+    let actor = app::catalog_actor(&server, &principal).await?;
     let owner = personal_owner_name(&server, &principal).await?;
     input.normalize_templates();
     input.validate()?;
@@ -798,17 +806,7 @@ async fn create(
         ));
     }
     let initial = InitialFiles::from_creation(&input);
-    let destination = if principal.is_local() {
-        BrowserNamespace::Personal(owner)
-    } else {
-        BrowserNamespace::ManagedPersonal {
-            owner,
-            actor: MembershipActor {
-                issuer: identity.issuer,
-                subject: identity.subject,
-            },
-        }
-    };
+    let destination = BrowserNamespace::ManagedPersonal { owner, actor };
     let record = reserve(&server, &principal, destination, true, input).await?;
     publish(
         &server,
@@ -828,26 +826,22 @@ async fn reserve(
     input: BrowserCreation,
 ) -> app::Result<CatalogRecord> {
     let actor = app::actor(principal)?;
+    let authority = app::catalog_actor(server, principal).await?;
     let catalog = server.catalog().ok_or(app::Error::CellUnavailable)?;
     let members = if principal.is_local() || !grant_creator {
         Vec::new()
     } else {
         vec![RepositoryMember {
-            subject: actor.subject.clone(),
+            account: authority
+                .authority
+                .account()
+                .ok_or(app::Error::SessionRequired)?,
             name: actor.name.trim().into(),
             access: RepositoryAccess::Admin,
         }]
     };
     catalog
-        .reserve_browser_repository(
-            namespace,
-            input,
-            MembershipActor {
-                issuer: actor.issuer,
-                subject: actor.subject,
-            },
-            members,
-        )
+        .reserve_browser_repository(namespace, input, authority, members)
         .await
         .map_err(|error| match error {
             CatalogError::Conflict => app::Error::RepositoryNameUnavailable,
@@ -1029,9 +1023,14 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(without_csrf.status(), StatusCode::FORBIDDEN);
-        let actor = MembershipActor {
-            issuer: h.server.auth.as_ref().unwrap().issuer().into(),
-            subject: "alice-id".into(),
+        let actor = crate::catalog::AccountActor {
+            authority: AccountAuthority::Account {
+                account: h.account_id("alice-id").await,
+            },
+            identity: crate::catalog::MembershipActor {
+                issuer: h.server.auth.as_ref().unwrap().issuer().into(),
+                subject: "alice-id".into(),
+            },
         };
         let pending = catalog
             .reserve_browser_repository(
@@ -1051,7 +1050,7 @@ mod tests {
                 },
                 actor,
                 vec![RepositoryMember {
-                    subject: "alice-id".into(),
+                    account: h.account_id("alice-id").await,
                     name: "Alice".into(),
                     access: RepositoryAccess::Admin,
                 }],

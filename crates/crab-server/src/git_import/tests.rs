@@ -7,7 +7,10 @@ use crate::tests::{git::git, http::Harness};
 use crate::{
     RepositoryAccess, RepositoryMember,
     auth::Identity,
-    catalog::{BrowserNamespace, GitImportReservation, MembershipActor, visibility::Visibility},
+    catalog::{
+        AccountActor, BrowserNamespace, GitImportReservation, MembershipActor,
+        visibility::Visibility,
+    },
 };
 use std::sync::atomic::Ordering;
 use tokio_util::sync::CancellationToken;
@@ -41,9 +44,14 @@ async fn resumes_published_git_snapshot_after_worker_loss() {
         .await
         .unwrap();
     let context = h.server.git_import.as_ref().unwrap();
-    let jobs = jobs::Jobs::new(catalog.root(), &actor);
+    let actor_account = h.account_id(&actor.subject).await;
+    let jobs = jobs::Jobs::new(
+        catalog.root(),
+        crate::auth::AccountAuthority::Account {
+            account: actor_account,
+        },
+    );
     let id = Uuid::now_v7();
-    let repository_id = jobs.repository_id(id);
     let request = ValidatedImport {
         fork_source: None,
         default_branch_only: false,
@@ -57,6 +65,7 @@ async fn resumes_published_git_snapshot_after_worker_loss() {
         token: None,
     };
     let job = Arc::new(jobs.create(id, &request, None).await.unwrap().unwrap());
+    let repository_id = job.repository_id().await;
     job.update(jobs::State::Running, "Publishing")
         .await
         .unwrap();
@@ -72,7 +81,7 @@ async fn resumes_published_git_snapshot_after_worker_loss() {
     job.pin(&snapshot).await.unwrap();
     let record = catalog
         .reserve_git_import(
-            BrowserNamespace::Personal(request.owner),
+            BrowserNamespace::Unmanaged(request.owner),
             GitImportReservation {
                 id: repository_id,
                 name: request.name,
@@ -81,12 +90,17 @@ async fn resumes_published_git_snapshot_after_worker_loss() {
                 forked_from: None,
                 mirror: None,
             },
-            MembershipActor {
-                issuer: actor.issuer,
-                subject: actor.subject.clone(),
+            AccountActor {
+                authority: crate::auth::AccountAuthority::Account {
+                    account: actor_account,
+                },
+                identity: MembershipActor {
+                    issuer: actor.issuer,
+                    subject: actor.subject.clone(),
+                },
             },
             vec![RepositoryMember {
-                subject: actor.subject,
+                account: actor_account,
                 name: actor.name,
                 access: RepositoryAccess::Admin,
             }],
@@ -369,7 +383,7 @@ async fn organization_import_requires_current_ownership_and_resumes_under_anothe
         &refs,
     );
     writer.pin(&snapshot).await.unwrap();
-    let repository_id = scope.repository_id(id);
+    let repository_id = writer.repository_id().await;
     let record = catalog
         .reserve_git_import(
             BrowserNamespace::Organization {
@@ -384,9 +398,14 @@ async fn organization_import_requires_current_ownership_and_resumes_under_anothe
                 forked_from: None,
                 mirror: None,
             },
-            MembershipActor {
-                issuer: h.provider.issuer.clone(),
-                subject: "alice-id".into(),
+            crate::catalog::AccountActor {
+                authority: crate::auth::AccountAuthority::Account {
+                    account: h.account_id("alice-id").await,
+                },
+                identity: MembershipActor {
+                    issuer: h.provider.issuer.clone(),
+                    subject: "alice-id".into(),
+                },
             },
             Vec::new(),
         )

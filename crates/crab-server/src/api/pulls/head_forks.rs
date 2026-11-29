@@ -54,8 +54,7 @@ pub(super) async fn list(
         .related_catalog(upstream.id)
         .filter(|_| !grant.principal.is_public_reader(upstream.id))
         .ok_or(Error::Forbidden)?;
-    let actor = app::account(&principal)?;
-    let namespace = crate::catalog::personal_namespace(&actor.issuer, &actor.subject);
+    let authority = app::catalog_actor(&server, &principal).await?.authority;
     let query = search.q.trim().to_lowercase();
     // Resolve the fork network against one catalog snapshot and batched
     // organization grants. The composer independently rechecks on submission.
@@ -73,7 +72,7 @@ pub(super) async fn list(
         .filter(|row| row.principal.can_write(row.repository.id))
         .map(|row| Fork {
             id: row.repository.id,
-            owned: row.repository.personal_namespace.as_deref() == Some(namespace.as_str()),
+            owned: row.repository.personal_namespace == Some(authority),
             owner: row.repository.config.owner.clone(),
             name: row.repository.config.name.clone(),
         })

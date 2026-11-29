@@ -15,7 +15,7 @@ use crate::{
     cells::{
         self, Address, CellClient,
         directory::{
-            IdentityKey, LookupAccounts, LookupActors, LookupIdentities, RegisterAccounts,
+            IdentityKey, LookupAccounts, LookupActors, LookupIdentities,
             notifications::{
                 Access, Deliver, Delivery, HandlesAt, MAX_RECIPIENTS, Notice, NoticeTarget, Reason,
                 Recipient, ReleaseKind, ResolveHandlesAt,
@@ -66,11 +66,7 @@ pub(super) async fn recipient_has_grant(
     else {
         return Ok(false);
     };
-    if grants
-        .members
-        .iter()
-        .any(|member| member.subject == identity.subject)
-    {
+    if grants.members.iter().any(|member| member.account == actor) {
         return Ok(true);
     }
     if let Some(organization) = &grants.organization {
@@ -96,15 +92,14 @@ pub(super) async fn recipient_has_grant(
         }
     }
     if let Some(creator) = &grants.fork_creator
-        && creator.actor.issuer == identity.issuer
-        && creator.actor.subject == identity.subject
+        && creator.actor.authority.account() == Some(actor)
         && let Some(grant) = fork_creator_delivery(server, grants).await?
         && grant.actor == actor
         && (grant.access == Access::Direct
             || auth
                 .mention_group(&identity.subject, &grant.groups)
                 .await?
-                .is_some())
+                .is_some_and(|proof| proof.account_id() == actor))
     {
         return Ok(true);
     }
@@ -113,7 +108,7 @@ pub(super) async fn recipient_has_grant(
         && auth
             .mention_group(&identity.subject, &grants.groups)
             .await?
-            .is_some())
+            .is_some_and(|proof| proof.account_id() == actor))
 }
 
 async fn account_ids(client: &CellClient, identities: &[IdentityKey]) -> Result<Vec<Option<Uuid>>> {
@@ -177,7 +172,6 @@ type TeamKey = (Uuid, Uuid);
 
 struct DeliveryScope {
     issuer: String,
-    subjects: BTreeSet<String>,
     direct: BTreeSet<Uuid>,
     revision: u64,
     groups: Vec<RepositoryGroup>,
@@ -218,8 +212,8 @@ async fn fork_creator_delivery(
     };
     Ok(Some(ForkCreatorDelivery {
         identity: IdentityKey {
-            issuer: creator.actor.issuer.clone(),
-            subject: creator.actor.subject.clone(),
+            issuer: creator.actor.identity.issuer.clone(),
+            subject: creator.actor.identity.subject.clone(),
         },
         actor,
         access,
@@ -324,13 +318,14 @@ fn expand(
 }
 
 impl DeliveryScope {
-    fn access(&self, actor: &IdentityKey) -> Option<Access> {
-        if actor.issuer != self.issuer {
-            None
-        } else if self.subjects.contains(&actor.subject) {
+    fn access(&self, account: Uuid, identity: &IdentityKey) -> Option<Access> {
+        if self.direct.contains(&account) {
             Some(Access::Direct)
+        } else if identity.issuer != self.issuer {
+            None
         } else if let Some(creator) = &self.creator
-            && &creator.identity == actor
+            && creator.actor == account
+            && &creator.identity == identity
         {
             Some(creator.access)
         } else {
@@ -395,50 +390,26 @@ async fn publish(
 
 async fn watched_recipients(
     client: &CellClient,
-    candidates: Vec<(IdentityKey, Access)>,
+    scope: &DeliveryScope,
+    candidates: Vec<IdentityKey>,
     reason: Reason,
 ) -> Result<Vec<Recipient>> {
-    let identities: Vec<_> = candidates
-        .iter()
-        .map(|(identity, _)| identity.clone())
-        .collect();
-    let ids = account_ids(client, &identities).await?;
-    let missing: Vec<_> = identities
-        .into_iter()
-        .zip(&ids)
-        .filter_map(|(identity, id)| id.is_none().then_some(identity))
-        .collect();
-    let count = missing.len();
-    // A qualified author can start watching before ever opening the inbox.
-    let fresh = if missing.is_empty() {
-        Vec::new()
-    } else {
-        app::command_output(
-            client
-                .command::<RegisterAccounts>(Address::Directory, app::mutation_identity()?, missing)
-                .await,
-        )?
-    };
-    if fresh.len() != count {
-        return Err(Error::CellContract(
-            "Notification account registration returned an invalid count",
-        ));
-    }
-    let mut fresh = fresh.into_iter();
-    candidates
+    // Retained watch records carry qualified identities. Resolve existing
+    // origins only; delivery must never enroll accounts from historical input.
+    let ids = account_ids(client, &candidates).await?;
+    Ok(candidates
         .into_iter()
         .zip(ids)
-        .map(|((_, access), id)| {
-            let actor = id
-                .or_else(|| fresh.next())
-                .ok_or(Error::CellContract("Watch account is missing"))?;
-            Ok(Recipient {
+        .filter_map(|(identity, account)| {
+            let actor = account?;
+            let access = scope.access(actor, &identity)?;
+            Some(Recipient {
                 actor,
                 reason,
                 access,
             })
         })
-        .collect()
+        .collect())
 }
 
 enum Progress {
@@ -465,7 +436,7 @@ async fn enroll(
                 || auth
                     .mention_group(&identity.subject, scope.group_grants(&identity))
                     .await?
-                    .is_some()
+                    .is_some_and(|proof| proof.account_id() == candidate.actor)
             {
                 Ok::<_, Error>(Some(identity))
             } else {
@@ -522,17 +493,13 @@ async fn deliver(
         else {
             return Ok(Progress::WaitingForFollow);
         };
-        let candidates: Vec<_> = page
-            .recipients
-            .into_iter()
-            .filter_map(|actor| scope.access(&actor).map(|access| (actor, access)))
-            .collect();
+        let candidates: Vec<_> = page.recipients.into_iter().collect();
         if !candidates.is_empty() && scope.current(server, repo).await? {
             publish(
                 server,
                 client,
                 &notice,
-                watched_recipients(client, candidates, Reason::Subscribed).await?,
+                watched_recipients(client, scope, candidates, Reason::Subscribed).await?,
             )
             .await?;
         }
@@ -589,7 +556,14 @@ async fn deliver(
             account_ids(client, std::slice::from_ref(&sender_key)),
         )?;
         let sender = sender.into_iter().next().flatten();
-        let candidates: Vec<_> = scope.direct.iter().copied().collect();
+        let candidates: Vec<_> = scope
+            .direct
+            .iter()
+            .copied()
+            .chain(scope.creator.iter().map(|creator| creator.actor))
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
         let origin_settings = if event
             .current
             .iter()
@@ -647,7 +621,7 @@ async fn deliver(
         let mut qualified = Vec::new();
         for (&(actor, reason), identity) in batch.iter().zip(identities) {
             if let Some(identity) = identity
-                && let Some(access) = scope.access(&identity)
+                && let Some(access) = scope.access(actor, &identity)
             {
                 candidates.push(Recipient {
                     actor,
@@ -755,11 +729,7 @@ async fn deliver_release(
         else {
             return Ok(());
         };
-        let candidates: Vec<_> = page
-            .recipients
-            .into_iter()
-            .filter_map(|actor| scope.access(&actor).map(|access| (actor, access)))
-            .collect();
+        let candidates: Vec<_> = page.recipients.into_iter().collect();
         if !candidates.is_empty() && scope.current(server, repo).await? {
             let notice = Notice {
                 id: event.id,
@@ -775,7 +745,7 @@ async fn deliver_release(
                 server,
                 client,
                 &notice,
-                watched_recipients(client, candidates, Reason::Release).await?,
+                watched_recipients(client, scope, candidates, Reason::Release).await?,
             )
             .await?;
         }
@@ -832,27 +802,12 @@ pub(crate) async fn drain_repository(server: &Server, repo: &Repository) -> Resu
                     .await?,
                 );
             }
-            let identities: Vec<_> = members
-                .into_iter()
-                .map(|member| IdentityKey {
-                    issuer: auth.issuer().to_owned(),
-                    subject: member.subject,
-                })
-                .collect();
-            let mut ids: BTreeSet<_> = account_ids(&cell.client, &identities)
-                .await?
-                .into_iter()
-                .flatten()
-                .collect();
+            let ids: BTreeSet<_> = members.into_iter().map(|member| member.account).collect();
             let creator = fork_creator_delivery(server, snapshot).await?;
-            if let Some(creator) = &creator {
-                ids.insert(creator.actor);
-            }
             // Group candidates are only visible when the inbox principal has a
             // current verified repository grant. No background session is used.
             Some(DeliveryScope {
                 issuer: auth.issuer().to_owned(),
-                subjects: identities.into_iter().map(|actor| actor.subject).collect(),
                 direct: ids,
                 revision: snapshot.revision,
                 groups: if auth.is_oidc() {
@@ -883,9 +838,7 @@ pub(crate) async fn drain_repository(server: &Server, repo: &Repository) -> Resu
         )?;
         for event in events.discussions {
             let progress = if let Some(scope) = &roster
-                && (!scope.subjects.is_empty()
-                    || !scope.groups.is_empty()
-                    || scope.creator.is_some())
+                && (!scope.direct.is_empty() || !scope.groups.is_empty() || scope.creator.is_some())
             {
                 deliver(server, repo, &cell.client, scope, &settings, &event).await?
             } else {

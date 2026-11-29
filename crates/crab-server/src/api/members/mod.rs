@@ -284,6 +284,56 @@ async fn replace_authorized(
             "Membership changed. Reload members and try again.",
         );
     }
+    if input.members.iter().any(|member| !member.valid()) {
+        return error(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid_membership",
+            "Membership is invalid.",
+        );
+    }
+    let Some(cells) = server.cells() else {
+        return *membership_error(app::Error::CellUnavailable);
+    };
+    for batch in input.members.chunks(100) {
+        let accounts = batch.iter().map(|member| member.account).collect();
+        let present = match app::query_output(
+            cells
+                .query::<crate::cells::directory::AccountsExist>(
+                    crate::cells::Address::Directory,
+                    None,
+                    accounts,
+                )
+                .await,
+        ) {
+            Ok(present) => present,
+            Err(error) => return *membership_error(error),
+        };
+        if present.len() != batch.len() {
+            return *membership_error(app::Error::CellContract(
+                "Member account lookup returned an invalid result count",
+            ));
+        }
+        if present.iter().any(|present| !present) {
+            return error(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "account_unavailable",
+                "Choose registered accounts for repository membership.",
+            );
+        }
+    }
+    // Directory enrichment cannot preserve a stale administrator decision.
+    // The catalog CAS still binds this final check to the reviewed revision.
+    let (_, current) = match authorized(server, principal, owner, name).await {
+        Ok(current) => current,
+        Err(response) => return *response,
+    };
+    if current.version != document.version {
+        return error(
+            StatusCode::CONFLICT,
+            "membership_changed",
+            "Membership changed. Reload members and try again.",
+        );
+    }
     let Some(identity) = principal.identity() else {
         return error(
             StatusCode::NOT_FOUND,

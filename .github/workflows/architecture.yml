@@ -41,9 +41,7 @@ on:
       - "crab/scripts/release/update-homebrew.sh"
       - "crab/scripts/verify-nfs-smoke-report.py"
       - "crates/**"
-      - "packages/ui/src/lib/contracts.ts"
-      - "packages/ui/scripts/contracts.mjs"
-      - "packages/ui/package.json"
+      - "packages/ui/**"
   pull_request:
     paths:
       - ".github/workflows/architecture.yml"
@@ -83,9 +81,7 @@ on:
       - "crab/scripts/release/update-homebrew.sh"
       - "crab/scripts/verify-nfs-smoke-report.py"
       - "crates/**"
-      - "packages/ui/src/lib/contracts.ts"
-      - "packages/ui/scripts/contracts.mjs"
-      - "packages/ui/package.json"
+      - "packages/ui/**"
   workflow_dispatch:
 
 permissions:
@@ -223,7 +219,7 @@ jobs:
       - name: Set up repository frontend toolchain
         uses: actions/setup-node@v4
         with:
-          node-version: 22
+          node-version: 24
           cache: npm
           cache-dependency-path: packages/ui/package-lock.json
 
@@ -235,6 +231,11 @@ jobs:
 
       - name: Verify server and browser contracts
         run: npm run contracts:check --prefix packages/ui
+
+      - name: Install native identity browser driver
+        run: |
+          npm install --global agent-browser@0.37.1
+          agent-browser install --with-deps
 
       - name: Install AWS CLI
         run: |
@@ -312,6 +313,56 @@ jobs:
               cargo test -p crab-server --locked --lib \
               "server::peer_e2e_tests::$test" -- --ignored --exact --nocapture
           done
+
+      - name: Verify account grants through the browser and native writes
+        run: |
+          set -euo pipefail
+          proof="${RUNNER_TEMP}/crab-identity-proof"
+          mkdir -p "$proof"
+          git rev-parse HEAD > "$proof/source-commit.txt"
+          agent-browser --version > "$proof/browser-version.txt"
+          identity_test=api::members::tests::team_access_browser::account_member_browser_changes_commit_and_control_another_users_native_writes
+          auth_test_status=0
+          cargo test -p crab-server --locked --lib --message-format=json \
+            "$identity_test" -- --ignored --exact --nocapture \
+            2>&1 | tee "$proof/member-editor.log" || auth_test_status="$?"
+          python3 - "$proof" "$auth_test_status" "$identity_test" <<'PY'
+          import hashlib, json, pathlib, re, sys
+          proof = pathlib.Path(sys.argv[1])
+          output = (proof / "member-editor.log").read_text()
+          artifacts = []
+          for line in output.splitlines():
+              try:
+                  message = json.loads(line)
+              except ValueError:
+                  continue
+              if (isinstance(message, dict) and message.get("reason") == "compiler-artifact"
+                  and message.get("target", {}).get("name") == "crab_server"
+                  and message.get("profile", {}).get("test")
+                  and message.get("executable")):
+                  artifacts.append(message["executable"])
+          digest = None
+          if len(artifacts) == 1:
+              with pathlib.Path(artifacts[0]).open("rb") as binary:
+                  digest = hashlib.file_digest(binary, "sha256").hexdigest()
+          # A moved ignored test must fail instead of selecting zero tests.
+          passed = bool(digest and int(sys.argv[2]) == 0 and re.search(
+              r"test result: ok\. 1 passed; 0 failed; 0 ignored;", output))
+          receipt = {"source_commit": (proof / "source-commit.txt").read_text().strip(),
+                     "browser_version": (proof / "browser-version.txt").read_text().strip(),
+                     "test": sys.argv[3], "executable_sha256": digest,
+                     "command_exit_code": int(sys.argv[2]), "passed": passed}
+          (proof / "receipt.json").write_text(json.dumps(receipt, indent=2) + "\n")
+          sys.exit(0 if passed else 1)
+          PY
+
+      - name: Retain native identity browser evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: identity-browser-proof-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/crab-identity-proof/
+          if-no-files-found: warn
 
       - name: Qualify repository creation, Git push, and real process restart
         run: |

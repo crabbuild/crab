@@ -143,6 +143,24 @@ async fn bulk_outside_removal_is_current_atomic_and_recoverable() {
         record["owner"].as_str().unwrap()
     );
     let second_id = Uuid::parse_str(record["id"].as_str().unwrap()).unwrap();
+    let outside_accounts =
+        f.h.server
+            .cells()
+            .unwrap()
+            .command::<crate::cells::directory::RegisterAccounts>(
+                crate::cells::Address::Directory,
+                crate::app::mutation_identity().unwrap(),
+                ["visiting-engineer", "retained-account"]
+                    .into_iter()
+                    .map(|subject| crate::cells::directory::IdentityKey {
+                        issuer: f.h.provider.issuer.clone(),
+                        subject: subject.into(),
+                    })
+                    .collect(),
+            )
+            .await
+            .unwrap()
+            .output;
     let state = f.h.json(&second, &f.alice).await;
     repository_write(
         &f.h,
@@ -152,9 +170,9 @@ async fn bulk_outside_removal_is_current_atomic_and_recoverable() {
         second_id,
         json!({
             "expected_revision":state["revision"],"members":[
-                {"subject":"bob-id","name":"Bob guest","access":"write"},
-                {"subject":"visiting-engineer","name":"Visiting engineer","access":"read"},
-                {"subject":"retained-account","name":"Retained account","access":"read"}
+                {"account":f.member,"name":"Bob guest","access":"write"},
+                {"account":outside_accounts[0],"name":"Visiting engineer","access":"read"},
+                {"account":outside_accounts[1],"name":"Retained account","access":"read"}
             ],"groups":[]
         }),
     )
@@ -262,7 +280,7 @@ async fn bulk_outside_removal_is_current_atomic_and_recoverable() {
     let second_after = f.h.json(&second, &f.alice).await;
     assert_eq!(second_after["members"].as_array().unwrap().len(), 1);
     assert_eq!(second_after["members"][0]["name"], "Retained account");
-    let regranted = json!([{"subject":"bob-id","name":"Bob","access":"read"}]);
+    let regranted = json!([{"account":f.member,"name":"Bob","access":"read"}]);
     repository_write(
         &f.h,
         Method::PUT,

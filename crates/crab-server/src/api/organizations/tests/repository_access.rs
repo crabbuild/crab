@@ -104,7 +104,7 @@ impl AccessFixture {
             id,
             json!({
                 "expected_revision":page["revision"],
-                "members":[{"subject":"bob-id","name":"Bob","access":"read"}],
+                "members":[{"account":member,"name":"Bob","access":"read"}],
                 "groups":[{"group":"release-admins","access":"admin"}],
             }),
         )
@@ -226,7 +226,7 @@ async fn owner_inspects_configured_roles_and_a_team_revocation_invalidates_the_p
         .auth
         .as_ref()
         .unwrap()
-        .set_account_suspended("bob-id", 0, true)
+        .set_account_suspended(f.member, 0, true)
         .await
         .unwrap();
     let blocked = f.h.json(&path, &f.alice).await;
@@ -269,12 +269,26 @@ async fn owner_finds_outside_collaborators_and_revokes_a_repository_grant() {
         .error_for_status()
         .unwrap()
     };
-    let unregistered =
-        json!({"subject":"contractor-id","name":"External Contractor","access":"read"});
+    let contractor =
+        f.h.server
+            .cells()
+            .unwrap()
+            .command::<crate::cells::directory::RegisterAccounts>(
+                crate::cells::Address::Directory,
+                crate::app::mutation_identity().unwrap(),
+                vec![crate::cells::directory::IdentityKey {
+                    issuer: f.h.provider.issuer.clone(),
+                    subject: "contractor-id".into(),
+                }],
+            )
+            .await
+            .unwrap()
+            .output[0];
+    let unprofiled = json!({"account":contractor,"name":"External Contractor","access":"read"});
     write_other(
         json!(snapshot.revision),
         json!([
-            {"subject":"bob-id","name":"Bob","access":"write"}, unregistered
+            {"account":f.member,"name":"Bob","access":"write"}, unprofiled
         ]),
     )
     .await;
@@ -323,7 +337,7 @@ async fn owner_finds_outside_collaborators_and_revokes_a_repository_grant() {
 
     write_other(
         f.h.json(&other_members, &f.alice).await["revision"].clone(),
-        json!([unregistered]),
+        json!([unprofiled]),
     )
     .await;
     assert_eq!(
@@ -405,7 +419,7 @@ async fn bulk_outside_removal_revokes_all_selected_sources_and_survives_restore(
     use crate::{
         RepositoryAccess, RepositoryMember,
         catalog::{
-            MembershipActor,
+            AccountActor, MembershipActor,
             deletion::{Delete, Restore},
         },
     };
@@ -414,16 +428,38 @@ async fn bulk_outside_removal_revokes_all_selected_sources_and_survives_restore(
     let catalog = f.h.server.catalog().unwrap();
     let repo = f.repository.strip_prefix("/api/repos/").unwrap();
     let (owner, _) = repo.split_once('/').unwrap();
-    let members = [
+    let people = [
         ("bob-id", "Bob"),
         ("vendor-id", "Vendor"),
         ("contractor-id", "Contractor"),
-    ]
-    .map(|(subject, name)| RepositoryMember {
-        subject: subject.into(),
-        name: name.into(),
-        access: RepositoryAccess::Read,
-    });
+    ];
+    let accounts =
+        f.h.server
+            .cells()
+            .unwrap()
+            .command::<crate::cells::directory::RegisterAccounts>(
+                crate::cells::Address::Directory,
+                crate::app::mutation_identity().unwrap(),
+                people
+                    .iter()
+                    .map(|(subject, _)| crate::cells::directory::IdentityKey {
+                        issuer: f.h.provider.issuer.clone(),
+                        subject: (*subject).into(),
+                    })
+                    .collect(),
+            )
+            .await
+            .unwrap()
+            .output;
+    let members = people
+        .into_iter()
+        .zip(accounts)
+        .map(|((_, name), account)| RepositoryMember {
+            account,
+            name: name.into(),
+            access: RepositoryAccess::Read,
+        })
+        .collect::<Vec<_>>();
     for name in ["library", "private-tool"] {
         catalog
             .set_members(owner, name, members.to_vec(), true)
@@ -450,9 +486,14 @@ async fn bulk_outside_removal_revokes_all_selected_sources_and_survives_restore(
         .unwrap();
     let (document, _) = catalog.load().await.unwrap();
     let record = document.repository_by_id(repository).unwrap();
-    let actor = MembershipActor {
-        issuer: "urn:crab:local".into(),
-        subject: "operator".into(),
+    let actor = AccountActor {
+        authority: crate::auth::AccountAuthority::Account {
+            account: f.owner_id,
+        },
+        identity: MembershipActor {
+            issuer: f.h.provider.issuer.clone(),
+            subject: "alice-id".into(),
+        },
     };
     let operation = Uuid::now_v7();
     let now = std::time::SystemTime::now()

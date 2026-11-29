@@ -119,7 +119,8 @@ async fn committed_mentions_deliver_once_and_inbox_hides_revoked_repository() {
     assert_eq!(h.json(INBOX, &alice).await["items"], json!([]));
 
     let mut members = repo.config.members.clone();
-    members.retain(|member| member.subject != "bob-id");
+    let bob_account = h.account_id("bob-id").await;
+    members.retain(|member| member.account != bob_account);
     h.server
         .catalog()
         .unwrap()
@@ -335,7 +336,8 @@ async fn group_grant(h: &Harness, alice: &str, enabled: bool) {
     let path = format!("{ROOT}/members");
     let current = h.json(&path, alice).await;
     let mut members = current["members"].as_array().unwrap().clone();
-    members.retain(|member| member["subject"] != "bob-id");
+    let bob_account = serde_json::json!(h.account_id("bob-id").await);
+    members.retain(|member| member["account"] != bob_account);
     let groups = if enabled {
         json!([{"group":"reviewers","access":"read"}])
     } else {

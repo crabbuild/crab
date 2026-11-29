@@ -387,7 +387,8 @@ async fn workspace_search_indexes_and_checks_a_real_repository_corpus() {
     let membership = "/api/repos/team/nextjs/members";
     let current = h.json(membership, &alice).await;
     let mut members = current["members"].as_array().unwrap().clone();
-    members.retain(|member| member["subject"] != "bob-id");
+    let bob_account = serde_json::json!(h.account_id("bob-id").await);
+    members.retain(|member| member["account"] != bob_account);
     let session = h.json("/api/session", &alice).await;
     let repo = h
         .server

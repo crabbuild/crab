@@ -167,6 +167,7 @@ mod tests {
     ) -> Vec<Uuid> {
         let base_oid = "a".repeat(40);
         let head_oid = "b".repeat(40);
+        let account = Uuid::now_v7();
         for pull in 1..=count {
             let opened = cell
                 .client
@@ -206,6 +207,7 @@ mod tests {
                         job: Box::new(Job {
                             pull,
                             id,
+                            account,
                             actor: actor.clone(),
                             base_ref: BRANCH.into(),
                             head_ref: format!("refs/heads/feature-{pull}"),
@@ -232,6 +234,56 @@ mod tests {
             assert!(matches!(result.output, Outcome::Saved));
         }
         ids
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn queue_submission_cannot_replace_its_saved_account() {
+        let server = crate::tests::server::fixture().await;
+        let repo = &server.repositories.values()[0];
+        let cell = server.cells().unwrap().repository(repo.id).unwrap();
+        seed_queue(&cell, &author(), 1).await;
+        let saved = cell
+            .client
+            .query::<Get>(&cell.target, None, 1)
+            .await
+            .unwrap()
+            .output
+            .unwrap()
+            .job;
+        let replace = async |account| {
+            let mut job = saved.clone();
+            job.account = account;
+            job.queue = None;
+            cell.client
+                .command::<Edit>(
+                    &cell.target,
+                    crate::app::mutation_identity().unwrap(),
+                    Change::Arm {
+                        version: 1,
+                        job: Box::new(job),
+                        queue: true,
+                        configured_queue_required: true,
+                        ruleset_queue_required: false,
+                    },
+                )
+                .await
+        };
+        assert!(matches!(replace(Uuid::nil()).await, Err(Error::Invalid(_))));
+        assert!(matches!(
+            replace(Uuid::now_v7()).await.unwrap().output,
+            Outcome::Changed
+        ));
+        assert_eq!(
+            cell.client
+                .query::<Get>(&cell.target, None, 1)
+                .await
+                .unwrap()
+                .output
+                .unwrap()
+                .job,
+            saved
+        );
+        crate::tests::server::close(&server).await;
     }
 
     #[tokio::test(flavor = "multi_thread")]

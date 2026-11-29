@@ -65,8 +65,9 @@ pub(super) async fn list(
         .map(decode)
         .transpose()?
         .unwrap_or_default();
-    let identity = app::account(&principal)?;
-    let Some(actor) = crate::repository::access::actor_id(&server, identity).await? else {
+    app::account(&principal)?;
+    let Some(actor) = crate::repository::access::credential_account(&server, &principal).await?
+    else {
         return Ok(Json(Page::default()));
     };
     let cells = server.cells().ok_or(Error::CellUnavailable)?;

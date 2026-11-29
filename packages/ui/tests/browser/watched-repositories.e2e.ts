@@ -21,6 +21,7 @@ test("watched repositories can load past an empty page and save a release-only w
     route.fulfill({
       json: {
         authenticated: true,
+        account: "01900000-0000-7000-8000-000000000502",
         mode: "oidc",
         user: { name: "Bob", subject: "bob", issuer: "https://issuer.test" },
         csrf: "fixture-csrf",

@@ -66,6 +66,7 @@ test("an owner confirms publication and a signed-out visitor can find the code",
         return route.fulfill({
           json: {
             authenticated: admin,
+            account: admin ? "01900000-0000-7000-8000-000000000501" : null,
             mode: "oidc",
             ...(admin
               ? {

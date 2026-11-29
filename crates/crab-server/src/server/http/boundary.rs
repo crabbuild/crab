@@ -87,6 +87,18 @@ async fn boundary_request(server: Arc<Server>, mut request: Request, next: Next)
     if !valid_host {
         return StatusCode::FORBIDDEN.into_response();
     }
+    if !server.preparation.ready()
+        && !matches!(
+            request.uri().path(),
+            "/livez" | "/auth/logout" | "/auth/backchannel-logout"
+        )
+    {
+        return secure_response((
+            StatusCode::SERVICE_UNAVAILABLE,
+            [("retry-after", "5")],
+            Json(json!({"error":{"code":"identity_preparation_required","message":"Server identity preparation is required."}})),
+        ).into_response());
+    }
     // A delegated request carries the principal its outer GitHub API request
     // authenticated. Extensions never cross the network, so none is forged.
     let delegated = request
@@ -255,19 +267,17 @@ async fn boundary_request(server: Arc<Server>, mut request: Request, next: Next)
                 && authorization_error.is_none()
                 && let Some(repository) = repository
             {
-                let current = if principal.is_local() {
-                    true
-                } else {
-                    match app::membership(&server, &principal, &repository).await {
-                        Ok(current) => {
-                            principal = current.principal;
-                            true
-                        }
-                        Err(app::Error::NotFound) => false,
-                        Err(error) => {
-                            authorization_error = Some(error.into_response());
-                            false
-                        }
+                // Installation-local trust must still cross customer eligibility.
+                // Skipping membership here would bypass the bound Tenant on Git.
+                let current = match app::membership(&server, &principal, &repository).await {
+                    Ok(current) => {
+                        principal = current.principal;
+                        true
+                    }
+                    Err(app::Error::NotFound) => false,
+                    Err(error) => {
+                        authorization_error = Some(error.into_response());
+                        false
                     }
                 };
                 if current {
@@ -426,6 +436,10 @@ async fn boundary_request(server: Arc<Server>, mut request: Request, next: Next)
         }
         response = archived;
     }
+    secure_response(response)
+}
+
+fn secure_response(mut response: Response) -> Response {
     response
         .headers_mut()
         .entry("cache-control")

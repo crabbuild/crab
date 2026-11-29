@@ -26,7 +26,8 @@ pub(in crate::cells) fn dispatch_mutation(
         || id == issues::lifecycle::PrepareIssueLifecycle::ID
         || id == PreparePullLifecycle::ID
         || id == review_dismissals::PrepareReviewState::ID
-        || id == collaboration::submissions::preparation::Prepare::ID;
+        || id == collaboration::submissions::preparation::Prepare::ID
+        || id == worker_accounts::Prepare::ID;
     // Check reports and Git push attribution have independent storage. They
     // can commit while the discussion index is being prepared.
     let maintenance = maintenance
@@ -61,6 +62,11 @@ pub(in crate::cells) fn dispatch_mutation(
         search::index::ensure_ready(context)?;
     }
     let result = match id {
+        worker_accounts::Prepare::ID => invoke_mutation::<worker_accounts::Prepare>(context, input),
+        #[cfg(test)]
+        worker_accounts::tests::Seed::ID => {
+            invoke_mutation::<worker_accounts::tests::Seed>(context, input)
+        }
         <issues::transfer::Stage as Mutation>::ID => {
             invoke_mutation::<issues::transfer::Stage>(context, input)
         }
@@ -379,6 +385,12 @@ pub(in crate::cells) fn dispatch_read(
     input: serde_json::Value,
 ) -> crate::cells::Result<serde_json::Value> {
     match id {
+        worker_accounts::Inspect::ID => invoke_read::<worker_accounts::Inspect>(context, input),
+        worker_accounts::Audit::ID => invoke_read::<worker_accounts::Audit>(context, input),
+        #[cfg(test)]
+        worker_accounts::tests::Raw::ID => {
+            invoke_read::<worker_accounts::tests::Raw>(context, input)
+        }
         recent_pushes::List::ID => invoke_read::<recent_pushes::List>(context, input),
         push_attribution::Verify::ID => invoke_read::<push_attribution::Verify>(context, input),
         push_attribution::Latest::ID => invoke_read::<push_attribution::Latest>(context, input),

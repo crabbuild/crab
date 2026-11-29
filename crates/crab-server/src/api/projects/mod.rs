@@ -340,12 +340,17 @@ async fn submit(
         });
     }
     let actor = app::actor(&principal)?;
+    let authority = current
+        .principal
+        .account_authority()
+        .ok_or(Error::SessionRequired)?;
     let type_id = match &input.command {
         Command::CreateIssue { type_id, .. } if !cancel => *type_id,
         _ => None,
     };
     let mut request = Request {
         request_id: input.request_id,
+        authority,
         command: input.command,
         actor: (&actor).into(),
         can_write,

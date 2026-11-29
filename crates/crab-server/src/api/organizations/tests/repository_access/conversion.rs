@@ -293,18 +293,12 @@ async fn recovery_clears_an_already_finalized_conversion_exactly_once() {
                 decision: decision.clone(),
                 members: vec![
                     DepartureGrants {
-                        identity: Some(MembershipActor {
-                            issuer: f.h.provider.issuer.clone(),
-                            subject: "bob-id".into(),
-                        }),
+                        authority: crate::auth::AccountAuthority::Account { account: f.member },
                         name: "Bob".into(),
                         teams: [f.team].into_iter().collect(),
                     },
                     DepartureGrants {
-                        identity: Some(MembershipActor {
-                            issuer: f.h.provider.issuer.clone(),
-                            subject: "vendor-id".into(),
-                        }),
+                        authority: crate::auth::AccountAuthority::Account { account: vendor },
                         name: "Vendor".into(),
                         teams: Default::default(),
                     },

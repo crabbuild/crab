@@ -1,6 +1,6 @@
 use super::{
-    CLASS, Error, IdentityKey, LookupAccounts, MAX_VERSION, Mutation, MutationResult, Read, Result,
-    Transaction, accounts, advance,
+    CLASS, Error, MAX_VERSION, Mutation, MutationResult, Read, Result, Transaction, accounts,
+    advance,
 };
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -61,31 +61,22 @@ fn deletion(actor: Uuid, reply: Uuid) -> String {
     format!("saved-reply-deletions/v1/{actor}/{reply}")
 }
 
-fn account(context: &mut Transaction<'_>, identity: IdentityKey) -> Result<Option<Uuid>> {
-    Ok(LookupAccounts::execute(context, vec![identity])?
-        .into_iter()
-        .next()
-        .flatten())
-}
-
 pub(crate) struct ListSavedReplies;
 impl Read for ListSavedReplies {
     const CLASS: &'static str = CLASS;
     const ID: u32 = 15;
-    type Input = IdentityKey;
+    type Input = Uuid;
     type Output = Vec<SavedReply>;
 
-    fn execute(context: &mut Transaction<'_>, identity: IdentityKey) -> Result<Self::Output> {
-        let Some(actor) = account(context, identity)? else {
-            return Ok(Vec::new());
-        };
-        Ok(context.document(&collection(actor))?.unwrap_or_default())
+    fn execute(context: &mut Transaction<'_>, account: Uuid) -> Result<Self::Output> {
+        accounts::require(context, account)?;
+        Ok(context.document(&collection(account))?.unwrap_or_default())
     }
 }
 
 #[derive(Deserialize, Serialize)]
 pub(crate) struct PutInput {
-    pub identity: IdentityKey,
+    pub account: Uuid,
     pub id: Uuid,
     pub edit: ReplyEdit,
 }
@@ -113,7 +104,8 @@ impl Mutation for PutSavedReply {
         if input.id.is_nil() {
             return Err(Error::Invalid("Saved reply ID is invalid"));
         }
-        let (actor, _) = accounts::ensure(context, &input.identity)?;
+        accounts::require(context, input.account)?;
+        let actor = input.account;
         let key = collection(actor);
         let mut replies: Vec<SavedReply> = context.document(&key)?.unwrap_or_default();
         let index = replies.iter().position(|reply| reply.id == input.id);
@@ -166,7 +158,7 @@ impl Mutation for PutSavedReply {
 
 #[derive(Deserialize, Serialize)]
 pub(crate) struct DeleteInput {
-    pub identity: IdentityKey,
+    pub account: Uuid,
     pub id: Uuid,
     pub version: u64,
 }
@@ -192,9 +184,8 @@ impl Mutation for DeleteSavedReply {
         if input.id.is_nil() || !(1..=MAX_VERSION).contains(&input.version) {
             return Err(Error::Invalid("Saved reply ID or version is invalid"));
         }
-        let Some(actor) = account(context, input.identity)? else {
-            return Ok(MutationResult::Rejected(DeleteOutcome::Missing));
-        };
+        accounts::require(context, input.account)?;
+        let actor = input.account;
         let key = collection(actor);
         let deleted = deletion(actor, input.id);
         let mut replies: Vec<SavedReply> = context.document(&key)?.unwrap_or_default();

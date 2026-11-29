@@ -1,4 +1,5 @@
 pub(crate) mod browser;
+pub(crate) mod management;
 pub(crate) mod organizations;
 use crate::{
     RepositoryConfig,
@@ -112,6 +113,32 @@ pub(crate) fn github_workflow_request(
 }
 
 impl Harness {
+    pub(crate) async fn account_id(&self, subject: &str) -> Uuid {
+        use crate::cells::{
+            Address,
+            directory::{IdentityKey, LookupAccounts},
+        };
+        let values = self
+            .server
+            .cells()
+            .unwrap()
+            .query::<LookupAccounts>(
+                Address::Directory,
+                None,
+                vec![IdentityKey {
+                    issuer: self.provider.issuer.clone(),
+                    subject: subject.into(),
+                }],
+            )
+            .await
+            .unwrap()
+            .output;
+        match values.as_slice() {
+            [Some(account)] => *account,
+            _ => panic!("fixture account must be explicitly enrolled before assigning a grant"),
+        }
+    }
+
     pub(crate) async fn deliver_notifications(&self, owner: &str, name: &str) {
         let repo = self
             .server
@@ -252,19 +279,28 @@ impl Harness {
 
     pub(crate) async fn local() -> Self {
         let store = Store::new(Arc::new(object_store::memory::InMemory::new()));
-        let harness = Self::configured(false, false, store, "", None, None, None, None).await;
+        let harness = Self::configured(false, false, store, "", None, None, None, None, true).await;
         harness.initialize_directory().await;
         harness
     }
 
     pub(crate) async fn new(confidential: bool) -> Self {
-        let harness = Self::new_unprepared(confidential).await;
-        harness.initialize_directory().await;
-        harness
+        Self::new_with_auth(confidential, false).await
     }
 
-    pub(crate) async fn new_unprepared(confidential: bool) -> Self {
-        Self::new_with_auth(confidential, false).await
+    pub(crate) async fn new_unprepared(confidential: bool, github: bool) -> Self {
+        Self::configured(
+            confidential,
+            github,
+            Store::new(Arc::new(object_store::memory::InMemory::new())),
+            "",
+            Some(TestAuthFiles::default()),
+            None,
+            None,
+            None,
+            false,
+        )
+        .await
     }
 
     pub(crate) async fn new_github() -> Self {
@@ -286,7 +322,7 @@ impl Harness {
         store: Store,
         catalog_prefix: &str,
     ) -> Self {
-        Self::configured(
+        let harness = Self::configured(
             confidential,
             github,
             store,
@@ -295,8 +331,11 @@ impl Harness {
             None,
             None,
             None,
+            true,
         )
-        .await
+        .await;
+        harness.initialize_directory().await;
+        harness
     }
 
     pub(crate) async fn with_ci_key(catalog_prefix: &str) -> Self {
@@ -322,6 +361,7 @@ impl Harness {
             github_actions,
             None,
             None,
+            true,
         )
         .await;
         harness.initialize_directory().await;
@@ -339,6 +379,7 @@ impl Harness {
             None,
             Some(endpoint),
             None,
+            true,
         )
         .await;
         harness.initialize_directory().await;
@@ -369,6 +410,7 @@ impl Harness {
             None,
             None,
             Some((endpoints.into_iter().collect(), repository)),
+            true,
         )
         .await;
         harness.initialize_directory().await;
@@ -391,6 +433,7 @@ impl Harness {
             None,
             None,
             None,
+            true,
         )
         .await;
         harness.initialize_directory().await;
@@ -406,6 +449,7 @@ impl Harness {
         github_actions: Option<TestGitHubActions>,
         email_endpoint: Option<Url>,
         webhook_endpoints: Option<(Vec<Url>, Option<Uuid>)>,
+        directory_prepared: bool,
     ) -> Self {
         let (provider, provider_task) = start_provider(0).await;
         provider.confidential.store(confidential, Ordering::SeqCst);
@@ -417,6 +461,51 @@ impl Harness {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let origin = format!("http://{address}");
+        let cells = crate::cells::runtime::TestRuntime::start(address).await;
+        let members = if directory_prepared {
+            use crate::cells::{
+                Address,
+                directory::{IdentityKey, RegisterAccounts},
+            };
+            cells.client.initialize(Address::Directory).await.unwrap();
+            let mut identities = vec![
+                IdentityKey {
+                    issuer: provider.issuer.clone(),
+                    subject: if github { "4242" } else { "alice-id" }.into(),
+                },
+                IdentityKey {
+                    issuer: provider.issuer.clone(),
+                    subject: "bob-id".into(),
+                },
+            ];
+            if auth_files.is_none() {
+                identities.push(crate::app::account(&crate::auth::Principal::local()).unwrap());
+            }
+            let accounts = cells
+                .client
+                .command::<RegisterAccounts>(
+                    Address::Directory,
+                    crate::app::mutation_identity().unwrap(),
+                    identities,
+                )
+                .await
+                .unwrap()
+                .output;
+            vec![
+                crate::RepositoryMember {
+                    account: accounts[0],
+                    name: "Alice".into(),
+                    access: crate::RepositoryAccess::Admin,
+                },
+                crate::RepositoryMember {
+                    account: accounts[1],
+                    name: "Bob".into(),
+                    access: crate::RepositoryAccess::Read,
+                },
+            ]
+        } else {
+            Vec::new()
+        };
         let root = crate::storage_root::StorageRoot::memory(store.clone(), catalog_prefix);
         // A shared state key is what S3 access needs; tests serve S3 themselves.
         let s3 = auth_files
@@ -490,18 +579,7 @@ impl Harness {
                 prefix: prefix.clone(),
                 default_branch: "main".into(),
                 description: "Private project".into(),
-                members: vec![
-                    crate::RepositoryMember {
-                        subject: "alice-id".into(),
-                        name: "Alice".into(),
-                        access: crate::RepositoryAccess::Admin,
-                    },
-                    crate::RepositoryMember {
-                        subject: "bob-id".into(),
-                        name: "Bob".into(),
-                        access: crate::RepositoryAccess::Read,
-                    },
-                ],
+                members,
                 protected_branches: protected_branches.clone(),
             },
             layout,
@@ -526,7 +604,6 @@ impl Harness {
             .await
             .unwrap();
         repository.id = record.id;
-        let cells = crate::cells::runtime::TestRuntime::start(address).await;
         cells
             .client
             .repository(repository.id)
@@ -661,12 +738,13 @@ impl Harness {
     }
 
     pub(crate) async fn start_login(&self) -> (String, String) {
+        self.start_login_at(&self.origin).await
+    }
+
+    async fn start_login_at(&self, origin: &str) -> (String, String) {
         let response = self
             .http
-            .get(format!(
-                "{}/auth/login?return_to=%2Fteam%2Fprivate",
-                self.origin
-            ))
+            .get(format!("{origin}/auth/login?return_to=%2Fteam%2Fprivate"))
             .send()
             .await
             .unwrap();
@@ -688,7 +766,11 @@ impl Harness {
     }
 
     pub(crate) async fn login(&self) -> String {
-        let (callback, cookie) = self.start_login().await;
+        self.login_at(&self.origin).await
+    }
+
+    pub(crate) async fn login_at(&self, origin: &str) -> String {
+        let (callback, cookie) = self.start_login_at(origin).await;
         let response = self
             .http
             .get(callback)

@@ -2,6 +2,8 @@ use super::{commands::*, reads::*, *};
 use crate::cells::{Address, CellClient, application::MutationIdentity, runtime};
 use cellar::sdk::{NodeOutcome, ShutdownMode};
 
+mod tenant;
+
 async fn stop(node: cellar::sdk::Node) {
     let NodeOutcome::Stopped(report) = node.shutdown(ShutdownMode::Preserve).await.unwrap() else {
         panic!("native node did not stop");

@@ -30,7 +30,12 @@ fn lose_responses(remaining: Arc<AtomicUsize>) -> Arc<dyn cellar::sdk::Applicati
             Ok(output)
         })
     });
-    for class in [repository::CLASS, directory::CLASS, organization::CLASS] {
+    for class in [
+        repository::CLASS,
+        directory::CLASS,
+        organization::CLASS,
+        tenant::CLASS,
+    ] {
         let cells = cells.clone();
         registry = registry
             .cell(class, move |context, identity| {

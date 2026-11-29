@@ -299,10 +299,11 @@ async fn browser_promotes_an_issue_branch_to_its_pull_and_closes_the_issue_on_me
         json!([])
     );
 
+    let bob_account = h.account_id("bob-id").await;
     let mut members = source.config.members.clone();
     members
         .iter_mut()
-        .find(|member| member.subject == "bob-id")
+        .find(|member| member.account == bob_account)
         .unwrap()
         .access = crate::RepositoryAccess::Write;
     h.server
@@ -404,7 +405,8 @@ async fn development_branches_follow_the_issue_and_recheck_private_target_grants
         .config
         .members
         .clone();
-    members.retain(|member| member.subject != "bob-id");
+    let bob_account = h.account_id("bob-id").await;
+    members.retain(|member| member.account != bob_account);
     h.server
         .catalog()
         .unwrap()
@@ -418,6 +420,7 @@ async fn development_branches_follow_the_issue_and_recheck_private_target_grants
             .status(),
         StatusCode::FORBIDDEN
     );
+    let bob_account = h.account_id("bob-id").await;
     let mut source_members = h
         .server
         .repositories
@@ -428,7 +431,7 @@ async fn development_branches_follow_the_issue_and_recheck_private_target_grants
         .clone();
     source_members
         .iter_mut()
-        .find(|member| member.subject == "bob-id")
+        .find(|member| member.account == bob_account)
         .unwrap()
         .access = crate::RepositoryAccess::Write;
     h.server

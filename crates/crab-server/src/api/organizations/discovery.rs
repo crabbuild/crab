@@ -33,8 +33,9 @@ pub(super) async fn list(
     Extension(principal): Extension<Principal>,
     Query(params): Query<Parameters>,
 ) -> Result<Json<Value>> {
-    let identity = app::account(&principal)?;
-    let Some(actor) = crate::repository::access::actor_id(&server, identity).await? else {
+    app::account(&principal)?;
+    let Some(actor) = crate::repository::access::credential_account(&server, &principal).await?
+    else {
         return Ok(Json(json!({"items": [], "next": null})));
     };
     let cells = server.cells().ok_or(Error::CellUnavailable)?;
@@ -50,6 +51,7 @@ pub(super) async fn list(
             )
             .await,
     )?;
+    let account = principal.account_id();
     let entries: Vec<_> = stream::iter(candidates.items)
         .map(|candidate: Candidate| {
             let cells = &cells;
@@ -71,6 +73,14 @@ pub(super) async fn list(
                     Err(crate::cells::Error::NotInitialized) => None,
                     Err(error) => return Err(read_error(error)),
                 };
+                // Candidates are routing hints. Only a current native landing
+                // may disclose this association, and tenant revocation caps it.
+                if landing.is_some()
+                    && !crate::auth::tenant_access::account(cells, candidate.organization, account)
+                        .await?
+                {
+                    return Ok(None);
+                }
                 Ok(landing.map(|entry| match entry {
                     Landing::Member {
                         view,

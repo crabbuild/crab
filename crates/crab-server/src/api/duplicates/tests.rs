@@ -63,8 +63,8 @@ async fn grant(h: &Harness, alice: &str, access: &str) {
         &members,
         alice,
         json!({"expected_revision":revision,"groups":[],"members":[
-            {"subject":"alice-id","name":"Alice","access":"admin"},
-            {"subject":"bob-id","name":"Bob","access":access}
+            {"account":h.account_id("alice-id").await,"name":"Alice","access":"admin"},
+            {"account":h.account_id("bob-id").await,"name":"Bob","access":access}
         ]}),
     )
     .await

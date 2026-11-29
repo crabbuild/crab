@@ -68,8 +68,8 @@ async fn recent_pushes_are_private_and_require_the_live_committed_publication() 
         members,
         &alice,
         json!({"expected_revision":acl["revision"],"members":[
-            {"subject":"alice-id","name":"Alice","access":"admin"},
-            {"subject":"bob-id","name":"Bob","access":"write"}
+            {"account":h.account_id("alice-id").await,"name":"Alice","access":"admin"},
+            {"account":h.account_id("bob-id").await,"name":"Bob","access":"write"}
         ],"groups":[]}),
     )
     .await

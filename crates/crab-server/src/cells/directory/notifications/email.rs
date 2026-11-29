@@ -317,7 +317,7 @@ pub(crate) const TRANSFER_BATCH: usize = 32;
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct TransferMail {
-    pub recipient: IdentityKey,
+    pub actor: Uuid,
     pub repository: Uuid,
     pub source: TransferSource,
 }
@@ -338,9 +338,12 @@ impl Mutation for QueueTransferMail {
             if item.repository.is_nil() || item.source.offer.is_nil() {
                 return Err(Error::Invalid("Invalid transfer email source"));
             }
-            let Some(actor) = active_account(context, item.recipient)? else {
+            let actor = item.actor;
+            if crate::cells::directory::AccountsExist::execute(context, vec![actor])?.as_slice()
+                != [true]
+            {
                 continue;
-            };
+            }
             // The proposal UUID comes from the client. Bind it to this source
             // and lifetime without colliding with an ordinary inbox notice.
             let mut hash = blake3::Hasher::new_derive_key("crab transfer email v1");

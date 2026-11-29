@@ -3,9 +3,8 @@ use uuid::Uuid;
 use super::*;
 use crate::{
     catalog::{CatalogDocument, transfer::Recipient},
-    cells::directory::{
-        IdentityKey,
-        notifications::email::{QueueTransferMail, TRANSFER_BATCH, TransferMail, TransferSource},
+    cells::directory::notifications::email::{
+        QueueTransferMail, TRANSFER_BATCH, TransferMail, TransferSource,
     },
 };
 
@@ -50,14 +49,11 @@ pub(super) async fn reconcile(
     let now = crate::cells::unix_now_ms().map_err(Error::Cell)?;
     let mut pending = document.repositories.iter().filter_map(|record| {
         let offer = record.transfer.as_ref()?;
-        let Recipient::Account { identity } = &offer.recipient else {
+        let Recipient::Account { authority } = &offer.recipient else {
             return None;
         };
         offer.available(record, now).then_some(TransferMail {
-            recipient: IdentityKey {
-                issuer: identity.issuer.clone(),
-                subject: identity.subject.clone(),
-            },
+            actor: authority.account()?,
             repository: record.id,
             source: TransferSource {
                 offer: offer.id,
@@ -84,7 +80,7 @@ pub(super) async fn still_pending(
     server: &Server,
     repository: Uuid,
     source: TransferSource,
-    recipient: &IdentityKey,
+    recipient: Uuid,
 ) -> app::Result<bool> {
     let Some(catalog) = server.catalog() else {
         return Ok(false);
@@ -101,7 +97,7 @@ pub(super) async fn still_pending(
         offer.id == source.offer
             && u64::try_from(offer.created_at_ms()) == Ok(source.created_at_ms)
             && offer.available(record, now)
-            && matches!(&offer.recipient, Recipient::Account { identity }
-                if identity.issuer == recipient.issuer && identity.subject == recipient.subject)
+            && matches!(&offer.recipient, Recipient::Account { authority }
+                if authority.account() == Some(recipient))
     }))
 }

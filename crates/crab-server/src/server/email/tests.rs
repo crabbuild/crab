@@ -314,7 +314,7 @@ async fn muted_and_revoked_repositories_suppress_already_queued_email() {
             "team",
             "private",
             vec![crate::RepositoryMember {
-                subject: "alice-id".into(),
+                account: h.account_id("alice-id").await,
                 name: "Alice".into(),
                 access: crate::RepositoryAccess::Admin,
             }],
@@ -395,7 +395,7 @@ async fn ready_transfer_repository(h: &Harness) -> Uuid {
             "team",
             "private",
             vec![crate::RepositoryMember {
-                subject: "alice-id".into(),
+                account: h.account_id("alice-id").await,
                 name: "Alice".into(),
                 access: crate::RepositoryAccess::Admin,
             }],

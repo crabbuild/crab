@@ -10,9 +10,12 @@ use super::{Error, Result};
 pub(in crate::cells) const CLASS: &str = "Directory";
 pub(in crate::cells) const NAMESPACE: &str = "DIRECTORY";
 const MAX_VERSION: u64 = 9_007_199_254_740_991;
+const SCHEMA_FORMAT: u64 = 3;
 const COLUMNS: &str = "p.id, p.handle, p.name, p.version, p.created_at_ms, p.updated_at_ms";
 
 mod accounts;
+pub(crate) mod connections;
+pub(crate) mod identities;
 pub(crate) use accounts::RegisterAccounts;
 pub(crate) mod avatar;
 mod migration;
@@ -173,9 +176,10 @@ pub(in crate::cells) fn initialize(
         (GetDirectoryState::ID, false) | (MigrateDirectory::ID, true)
     );
     #[cfg(test)]
-    let maintenance =
-        maintenance || (operation == migration::tests::InspectSource::ID && !mutation);
-    if format(context)? != 2 && !maintenance {
+    let maintenance = maintenance
+        || (operation == migration::tests::InspectSource::ID && !mutation)
+        || (operation == migration::tests::MarkPriorMigration::ID && mutation);
+    if format(context)? != SCHEMA_FORMAT && !maintenance {
         return Err(Error::SchemaUnavailable);
     }
     Ok(())
@@ -207,7 +211,7 @@ fn profile(context: &Transaction<'_>, id: Uuid) -> Result<Option<ActorProfile>> 
 }
 fn own_profile(context: &Transaction<'_>, identity: &IdentityKey) -> Result<Option<ActorProfile>> {
     let rows = context.query(
-        &format!("SELECT {COLUMNS} FROM profiles p JOIN accounts a ON a.id = p.id WHERE a.issuer = ? AND a.subject = ?"),
+        &format!("SELECT {COLUMNS} FROM profiles p JOIN account_origins a ON a.account_id = p.id WHERE a.issuer = ? AND a.subject = ?"),
         &[
             SqlValue::Text(identity.issuer.clone()),
             SqlValue::Text(identity.subject.clone()),
@@ -228,12 +232,59 @@ fn advance(context: &Transaction<'_>) -> Result<()> {
     Ok(())
 }
 
+fn validate_operator_attribution(
+    context: &Transaction<'_>,
+    actor: Uuid,
+    reason: &str,
+) -> Result<()> {
+    // Private management supplies attribution, not fresh login proof. Keep
+    // the actor reference durable and the operator's reason explicit.
+    if actor.is_nil()
+        || reason.is_empty()
+        || reason.trim() != reason
+        || reason.chars().count() > 1000
+        || reason.chars().any(char::is_control)
+    {
+        return Err(Error::Invalid(
+            "Operator attribution needs an account and a 1–1000 character reason",
+        ));
+    }
+    let rows = context.query(
+        "SELECT 1 FROM accounts WHERE id = ?",
+        &[SqlValue::Blob(actor.as_bytes().to_vec())],
+    )?;
+    if rows.rows.is_empty() {
+        return Err(Error::Invalid(
+            "Register the operator account before preparing identity state",
+        ));
+    }
+    Ok(())
+}
+
 pub(in crate::cells) fn dispatch_read(
     context: &mut Transaction<'_>,
     id: u32,
     input: Value,
 ) -> Result<Value> {
     match id {
+        identities::preparation::Status::ID => {
+            invoke_read::<identities::preparation::Status>(context, input)
+        }
+        connections::platform::GetDraft::ID => {
+            invoke_read::<connections::platform::GetDraft>(context, input)
+        }
+        connections::platform::ReadAudit::ID => {
+            invoke_read::<connections::platform::ReadAudit>(context, input)
+        }
+        identities::GetBinding::ID => invoke_read::<identities::GetBinding>(context, input),
+        identities::LookupIdentity::ID => invoke_read::<identities::LookupIdentity>(context, input),
+        identities::ListAccountBindings::ID => {
+            invoke_read::<identities::ListAccountBindings>(context, input)
+        }
+        identities::ReadAudit::ID => invoke_read::<identities::ReadAudit>(context, input),
+        connections::GetConnectionOwner::ID => {
+            invoke_read::<connections::GetConnectionOwner>(context, input)
+        }
         <AccountsExist as Read>::ID => invoke_read::<AccountsExist>(context, input),
         <LookupAccounts as Read>::ID => invoke_read::<LookupAccounts>(context, input),
         <LookupProfiles as Read>::ID => invoke_read::<LookupProfiles>(context, input),
@@ -297,9 +348,29 @@ pub(in crate::cells) fn dispatch_mutation(
     input: Value,
 ) -> Result<MutationResult<Value>> {
     match id {
+        identities::preparation::Prepare::ID => {
+            invoke_mutation::<identities::preparation::Prepare>(context, input)
+        }
+        connections::platform::SetDraft::ID => {
+            invoke_mutation::<connections::platform::SetDraft>(context, input)
+        }
+        identities::OperatorSetBinding::ID => {
+            invoke_mutation::<identities::OperatorSetBinding>(context, input)
+        }
+        connections::ClaimConnection::ID => {
+            invoke_mutation::<connections::ClaimConnection>(context, input)
+        }
         #[cfg(test)]
         migration::tests::SeedVersionOne::ID => {
             invoke_mutation::<migration::tests::SeedVersionOne>(context, input)
+        }
+        #[cfg(test)]
+        migration::tests::SeedVersionTwo::ID => {
+            invoke_mutation::<migration::tests::SeedVersionTwo>(context, input)
+        }
+        #[cfg(test)]
+        migration::tests::MarkPriorMigration::ID => {
+            invoke_mutation::<migration::tests::MarkPriorMigration>(context, input)
         }
         MigrateDirectory::ID => invoke_mutation::<MigrateDirectory>(context, input),
         RegisterAccounts::ID => invoke_mutation::<RegisterAccounts>(context, input),

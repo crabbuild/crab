@@ -21,7 +21,7 @@ pub(super) async fn apply_to_fork(
     let members = format!("{upstream_api}/members");
     let acl = h.json(&members, writer).await;
     repository_write(h, Method::PUT, &members, writer, upstream,
-        json!({"expected_revision":acl["revision"],"members":[{"subject":"bob-id","name":"Bob","access":"read"}],"groups":[]}))
+        json!({"expected_revision":acl["revision"],"members":[{"account":h.account_id("bob-id").await,"name":"Bob","access":"read"}],"groups":[]}))
         .await.error_for_status().unwrap();
     let selected = h.json(&pull, writer).await;
     let comparison_base = git(

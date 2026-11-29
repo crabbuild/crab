@@ -58,7 +58,7 @@ async fn dismiss(
                     let policy = if can_write {
                         settings::load_ref_policy(server, repo)
                             .await?
-                            .review_dismissal(server, repo, &grant, &actor, &pull.base_ref)
+                            .review_dismissal(server, repo, &grant, &pull.base_ref)
                             .await?
                     } else {
                         ReviewDismissalPolicy::default()

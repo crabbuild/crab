@@ -258,7 +258,12 @@ impl Query {
             }
             Scope::Personal(owner) => {
                 digest.update(b"personal\0");
-                hash_field(&mut digest, owner.as_bytes());
+                match owner {
+                    crate::auth::AccountAuthority::Local => hash_field(&mut digest, b"local"),
+                    crate::auth::AccountAuthority::Account { account } => {
+                        hash_field(&mut digest, account.as_bytes());
+                    }
+                }
             }
             Scope::Forks(upstream) => {
                 digest.update(b"forks\0");

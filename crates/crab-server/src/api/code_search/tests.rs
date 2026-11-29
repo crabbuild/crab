@@ -119,7 +119,8 @@ async fn code_search_pins_its_pages_and_requires_current_repository_access() {
 
     let catalog = h.server.catalog().unwrap();
     let mut access = catalog.membership("team", "private").await.unwrap().members;
-    access.retain(|member| member.subject != "bob-id");
+    let bob_account = h.account_id("bob-id").await;
+    access.retain(|member| member.account != bob_account);
     catalog
         .set_members("team", "private", access, true)
         .await
@@ -233,7 +234,8 @@ async fn workspace_search_pins_current_repository_and_invalidates_pages_after_re
     let remove_reader = async |repo: &str| {
         let catalog = h.server.catalog().unwrap();
         let mut access = catalog.membership("team", repo).await.unwrap().members;
-        access.retain(|member| member.subject != "bob-id");
+        let bob_account = h.account_id("bob-id").await;
+        access.retain(|member| member.account != bob_account);
         catalog
             .set_members("team", repo, access, true)
             .await
@@ -447,7 +449,8 @@ async fn code_search_qualifiers_filter_pinned_results_without_widening_access() 
         .await
         .unwrap()
         .members;
-    members.retain(|member| member.subject != "bob-id");
+    let bob_account = h.account_id("bob-id").await;
+    members.retain(|member| member.account != bob_account);
     catalog
         .set_members("team", "restricted", members, true)
         .await
@@ -1110,7 +1113,8 @@ async fn boolean_code_search_agrees_between_git_and_the_index_and_respects_scope
         .await
         .unwrap()
         .members;
-    members.retain(|member| member.subject != "bob-id");
+    let bob_account = h.account_id("bob-id").await;
+    members.retain(|member| member.account != bob_account);
     catalog
         .set_members("team", "restricted", members, true)
         .await

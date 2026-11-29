@@ -64,10 +64,11 @@ async fn sub_issue_order_checks_current_siblings_and_replays_the_saved_move() {
     );
 
     let repo = h.server.repositories.values()[0].clone();
+    let bob_account = h.account_id("bob-id").await;
     let mut members = repo.config.members.clone();
     members
         .iter_mut()
-        .find(|member| member.subject == "bob-id")
+        .find(|member| member.account == bob_account)
         .unwrap()
         .access = RepositoryAccess::Triage;
     h.server

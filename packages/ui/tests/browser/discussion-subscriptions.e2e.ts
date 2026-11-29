@@ -19,6 +19,7 @@ test("subscriptions show quiet follows across pages and save changes using the r
     route.fulfill({
       json: {
         authenticated: true,
+        account: "01900000-0000-7000-8000-000000000502",
         mode: "oidc",
         user: { name: "Bob", subject: "bob", issuer: "https://issuer.test" },
         csrf: "fixture-csrf",
@@ -165,6 +166,7 @@ test("subscriptions filter by reason and keep the requested time order across pa
     route.fulfill({
       json: {
         authenticated: true,
+        account: "01900000-0000-7000-8000-000000000502",
         mode: "oidc",
         user: { name: "Bob", subject: "bob", issuer: "https://issuer.test" },
         csrf: "fixture-csrf",

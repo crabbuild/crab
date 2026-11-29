@@ -11,11 +11,11 @@ pub(super) async fn get(
     State(server): State<Arc<Server>>,
     Extension(principal): Extension<Principal>,
 ) -> Result<Json<Collection>> {
-    let identity = app::account(&principal)?;
+    let account = app::registered_account(&server, &principal).await?;
     let cells = server.cells().ok_or(Error::CellUnavailable)?;
     let filters = app::query_output(
         cells
-            .query::<ListFilters>(Address::Directory, None, identity)
+            .query::<ListFilters>(Address::Directory, None, account)
             .await,
     )?;
     app::account(&principal)?;
@@ -27,7 +27,7 @@ pub(super) async fn update(
     Extension(principal): Extension<Principal>,
     input: std::result::Result<Json<Update>, JsonRejection>,
 ) -> Result<Json<Collection>> {
-    let identity = app::account(&principal)?;
+    let account = app::registered_account(&server, &principal).await?;
     let Json(update) = input.map_err(Error::Body)?;
     let cells = server.cells().ok_or(Error::CellUnavailable)?;
     let result = app::command_output(
@@ -35,7 +35,7 @@ pub(super) async fn update(
             .command::<UpdateFilters>(
                 Address::Directory,
                 app::mutation_identity()?,
-                Input { identity, update },
+                Input { account, update },
             )
             .await,
     )?;

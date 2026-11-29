@@ -9,7 +9,13 @@ test("OIDC sign-in explains registration and preserves the requested destination
 }) => {
   await page.route("**/api/session", (route) =>
     route.fulfill({
-      json: { authenticated: false, mode: "oidc", user: null, csrf: null },
+      json: {
+        authenticated: false,
+        account: null,
+        mode: "oidc",
+        user: null,
+        csrf: null,
+      },
     }),
   );
   await page.route("**/auth/login?*", (route) =>
@@ -53,6 +59,7 @@ test("Sign up starts the provider registration flow and retains the destination"
     route.fulfill({
       json: {
         authenticated: false,
+        account: null,
         mode: "oidc",
         user: null,
         csrf: null,
@@ -76,7 +83,13 @@ test("Sign up starts the provider registration flow and retains the destination"
 test("GitHub sign-in links to GitHub account creation", async ({ page }) => {
   await page.route("**/api/session", (route) =>
     route.fulfill({
-      json: { authenticated: false, mode: "github", user: null, csrf: null },
+      json: {
+        authenticated: false,
+        account: null,
+        mode: "github",
+        user: null,
+        csrf: null,
+      },
     }),
   );
   await page.goto("/");

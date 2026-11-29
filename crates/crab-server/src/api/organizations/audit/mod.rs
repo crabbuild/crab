@@ -122,7 +122,7 @@ async fn list(
     let Ok(admission) = read_admission::acquire_bulk(&server) else {
         return Ok(read_admission::busy());
     };
-    let owner = actor(&server, &principal).await?;
+    let owner = actor(&server, &principal, organization).await?;
     let cells = server.cells().ok_or(Error::CellUnavailable)?;
     require_owner(&cells, address, owner).await?;
     let catalog = server.catalog().ok_or(Error::NotFound)?;

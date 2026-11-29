@@ -156,7 +156,7 @@ async fn project_issue_type_fields_follow_source_permissions_and_assignment() {
         let acl = h.json(&members, &alice).await;
         repository_write(
             &h, Method::PUT, &members, &alice, repo,
-            json!({"expected_revision":acl["revision"],"members":[{"subject":"bob-id","name":"Bob","access":access}],"groups":[]}),
+            json!({"expected_revision":acl["revision"],"members":[{"account":h.account_id("bob-id").await,"name":"Bob","access":access}],"groups":[]}),
         ).await.error_for_status().unwrap();
         let visible = h.json(&shared_items, &reader).await;
         assert_eq!(visible["can_manage"], false);

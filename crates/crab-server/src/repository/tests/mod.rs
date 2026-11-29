@@ -31,6 +31,7 @@ use tower::ServiceExt;
 
 use crate::tests::git::history as git_history;
 
+mod account_access;
 mod browse;
 mod cdn;
 

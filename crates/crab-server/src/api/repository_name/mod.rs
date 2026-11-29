@@ -166,7 +166,12 @@ async fn commit(
         if settings::load_lifecycle(server, &active).await?.archived {
             return Err(Error::Archived);
         }
-        settings::check_rename(server, current, app::account(principal)?).await?;
+        settings::check_rename(
+            server,
+            current,
+            app::catalog_actor(server, principal).await?.authority,
+        )
+        .await?;
     }
     // The policy and the catalog write use the same current source address.
     // Receipt replay does not change that address and survives later policies.

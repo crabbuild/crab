@@ -1,4 +1,5 @@
 use super::*;
+use crate::auth::AccountAuthority;
 use crate::cells::repository::pull_branch::{
     CleanupJob, CleanupPlan, FinishCleanup, PendingCleanup,
 };
@@ -15,7 +16,20 @@ pub(in crate::api::pulls) async fn capture(
         return Ok(None);
     }
     let actor = app::actor(publisher)?;
-    if principal(server, source, &actor).await?.is_none() {
+    let authority = if publisher.is_local() {
+        AccountAuthority::Local
+    } else {
+        let Some(account) =
+            crate::repository::access::credential_account(server, publisher).await?
+        else {
+            return Ok(None);
+        };
+        AccountAuthority::Account { account }
+    };
+    if principal(server, source, &authority, &actor)
+        .await?
+        .is_none()
+    {
         return Ok(None);
     }
     let names = [reference.to_owned()].into();
@@ -33,6 +47,7 @@ pub(in crate::api::pulls) async fn capture(
             ownership_epoch: source.ownership_epoch,
             setting_generation: policy.delete_head_branches_generation,
             ref_transaction: transaction.clone(),
+            authority,
             actor: (&actor).into(),
         }))
 }
@@ -40,13 +55,20 @@ pub(in crate::api::pulls) async fn capture(
 async fn principal(
     server: &Server,
     repo: &Repository,
+    authority: &AccountAuthority,
     actor: &Identity,
 ) -> Result<Option<Principal>> {
     let local = Principal::local();
-    let principal = if server.auth.is_none() && local.identity().as_ref() == Some(actor) {
-        local.scoped_to_repository(Some(repo.id))
-    } else {
-        Principal::auto_merge(repo.id, actor.clone())
+    let principal = match authority {
+        AccountAuthority::Local
+            if server.auth.is_none() && local.identity().as_ref() == Some(actor) =>
+        {
+            local.scoped_to_repository(Some(repo.id))
+        }
+        AccountAuthority::Local => return Ok(None),
+        AccountAuthority::Account { account } => {
+            Principal::auto_merge(repo.id, *account, actor.clone())
+        }
     };
     match app::membership(server, &principal, repo).await {
         Ok(grant) => Ok(grant
@@ -111,7 +133,7 @@ async fn apply(server: &Arc<Server>, upstream: &Arc<Repository>, job: &CleanupJo
         return Ok(());
     }
     let actor = storage::from_author(cleanup.actor.clone());
-    let Some(principal) = principal(server, &source, &actor).await? else {
+    let Some(principal) = principal(server, &source, &cleanup.authority, &actor).await? else {
         return Ok(());
     };
     let pull = associated_pull(server, upstream, &source, job.pull).await?;
@@ -153,4 +175,42 @@ async fn apply(server: &Arc<Server>, upstream: &Arc<Repository>, job: &CleanupJo
     )
     .await
     .map_err(edit_error)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tests::{http::Harness, server as fixtures};
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn local_cleanup_authority_requires_local_mode_and_the_exact_local_actor() {
+        let server = fixtures::fixture().await;
+        let repo = &server.repositories.values()[0];
+        let actor = Principal::local().identity().unwrap();
+        assert!(
+            principal(&server, repo, &AccountAuthority::Local, &actor)
+                .await
+                .unwrap()
+                .is_some()
+        );
+        let mut other = actor.clone();
+        other.subject.push_str("-other");
+        assert!(
+            principal(&server, repo, &AccountAuthority::Local, &other)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        fixtures::close(&server).await;
+
+        let h = Harness::new(false).await;
+        let repo = &h.server.repositories.values()[0];
+        assert!(
+            principal(&h.server, repo, &AccountAuthority::Local, &actor)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        h.close().await;
+    }
 }

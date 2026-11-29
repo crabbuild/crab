@@ -22,6 +22,7 @@ test("unified GitHub-style settings lets users configure profile, account, appea
       return route.fulfill({
         json: {
           authenticated: true,
+          account: "01900000-0000-7000-8000-000000000501",
           mode: "oidc",
           csrf: "fixture-csrf",
           can_sign_up: false,

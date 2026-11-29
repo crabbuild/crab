@@ -19,6 +19,15 @@ fn actor() -> MembershipActor {
     }
 }
 
+fn account_actor() -> AccountActor {
+    AccountActor {
+        authority: AccountAuthority::Account {
+            account: Uuid::from_u128(1),
+        },
+        identity: actor(),
+    }
+}
+
 #[tokio::test]
 async fn group_only_access_edits_are_audited_and_member_commands_preserve_them() {
     let catalog = catalog();
@@ -77,7 +86,7 @@ async fn group_only_access_edits_are_audited_and_member_commands_preserve_them()
 
 fn admin() -> RepositoryMember {
     RepositoryMember {
-        subject: "alice-id".into(),
+        account: Uuid::from_u128(1),
         name: "Alice".into(),
         access: crate::RepositoryAccess::Admin,
     }
@@ -286,7 +295,7 @@ async fn membership_audit_chain_survives_storage_root_relocation() {
 fn membership_digest_is_independent_of_presentation_order() {
     let first = admin();
     let second = RepositoryMember {
-        subject: "bob-id".into(),
+        account: Uuid::from_u128(2),
         name: "Bob".into(),
         access: crate::RepositoryAccess::Read,
     };
@@ -541,7 +550,7 @@ async fn adopted_repository_requires_empty_cell_and_ready_transition_is_idempote
 #[tokio::test]
 async fn unsupported_catalog_schemas_are_rejected() {
     let catalog = catalog();
-    for schema_version in [1, 2, 4] {
+    for schema_version in [1, 2, 5] {
         let document = CatalogDocument {
             schema_version,
             ..Default::default()
@@ -608,7 +617,7 @@ async fn reserve_personal(
                 gitignore_template: None,
                 license_template: None,
             },
-            actor(),
+            account_actor(),
             Vec::new(),
         )
         .await
@@ -617,31 +626,31 @@ async fn reserve_personal(
 #[tokio::test]
 async fn personal_namespaces_belong_to_one_account() {
     let catalog = catalog();
-    let account = |owner: &str, subject: &str| BrowserNamespace::ManagedPersonal {
+    let account = |owner: &str, account: Uuid| BrowserNamespace::ManagedPersonal {
         owner: owner.into(),
-        actor: MembershipActor {
-            issuer: actor().issuer,
-            subject: subject.into(),
+        actor: AccountActor {
+            authority: AccountAuthority::Account { account },
+            identity: actor(),
         },
     };
-    reserve_personal(&catalog, account("alice", "alice-id"), "notes")
+    reserve_personal(&catalog, account("alice", Uuid::from_u128(1)), "notes")
         .await
         .unwrap();
-    reserve_personal(&catalog, account("alice", "alice-id"), "tools")
+    reserve_personal(&catalog, account("alice", Uuid::from_u128(1)), "tools")
         .await
         .unwrap();
     reserve_personal(
         &catalog,
-        BrowserNamespace::Personal("team".into()),
+        BrowserNamespace::Unmanaged("team".into()),
         "project",
     )
     .await
     .unwrap();
     for namespace in [
-        account("alice", "bob-id"),
-        account("ALICE", "bob-id"),
-        BrowserNamespace::Personal("alice".into()),
-        account("team", "alice-id"),
+        account("alice", Uuid::from_u128(2)),
+        account("ALICE", Uuid::from_u128(2)),
+        BrowserNamespace::Unmanaged("alice".into()),
+        account("team", Uuid::from_u128(1)),
     ] {
         assert!(matches!(
             reserve_personal(&catalog, namespace, "claimed").await,
@@ -650,7 +659,7 @@ async fn personal_namespaces_belong_to_one_account() {
     }
     for owner in ["api", organization_namespace(Uuid::now_v7()).as_str()] {
         assert!(matches!(
-            reserve_personal(&catalog, account(owner, "alice-id"), "routed").await,
+            reserve_personal(&catalog, account(owner, Uuid::from_u128(1)), "routed").await,
             Err(CatalogError::Invalid(_))
         ));
     }
@@ -672,7 +681,7 @@ async fn import_reservation_rejects_an_existing_repository() {
         .unwrap();
     let result = catalog
         .reserve_git_import(
-            BrowserNamespace::Personal("team".into()),
+            BrowserNamespace::Unmanaged("team".into()),
             GitImportReservation {
                 id: Uuid::now_v7(),
                 name: "project".into(),
@@ -681,10 +690,7 @@ async fn import_reservation_rejects_an_existing_repository() {
                 forked_from: None,
                 mirror: None,
             },
-            MembershipActor {
-                issuer: "issuer".into(),
-                subject: "author".into(),
-            },
+            account_actor(),
             vec![],
         )
         .await;
@@ -706,7 +712,7 @@ async fn membership_replacement_is_atomic_and_idempotent() {
         .await
         .unwrap();
     let members = vec![RepositoryMember {
-        subject: "alice-sub".into(),
+        account: Uuid::from_u128(1),
         name: "Alice".into(),
         access: crate::RepositoryAccess::Admin,
     }];
@@ -752,7 +758,7 @@ async fn invalid_membership_cannot_change_the_catalog() {
         .unwrap();
     let (before, _) = catalog.load().await.unwrap();
     let member = RepositoryMember {
-        subject: "duplicate-subject".into(),
+        account: Uuid::from_u128(1),
         name: "Alice".into(),
         access: crate::RepositoryAccess::Admin,
     };
@@ -839,7 +845,7 @@ async fn organization_audit_retains_each_side_of_a_transfer_and_survives_root_re
             runtime.id,
             transfer::Proposal {
                 id: offer,
-                requester: actor(),
+                requester: account_actor(),
                 recipient: transfer::Recipient::Organization { id: current },
                 destination_handle: None,
                 recipient_label: "Destination".into(),
@@ -855,7 +861,7 @@ async fn organization_audit_retains_each_side_of_a_transfer_and_survives_root_re
             pending.version,
             offer,
             transfer::Decision::Accept {
-                actor: actor(),
+                actor: account_actor(),
                 display_name: "Alice".into(),
                 property_seed: None,
             },

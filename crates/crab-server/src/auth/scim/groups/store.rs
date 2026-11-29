@@ -82,7 +82,10 @@ impl<'a> Groups<'a> {
 
     fn path(&self) -> ObjectPath {
         let issuer = blake3::hash(self.auth.issuer().as_bytes());
-        ObjectPath::from(format!("{}/scim/{issuer}/groups", self.auth.state.prefix))
+        ObjectPath::from(format!(
+            "{}/scim/{issuer}/groups",
+            self.auth.state.scim_prefix
+        ))
     }
 
     async fn load(&self) -> Result<(Snapshot, Option<ETag>)> {

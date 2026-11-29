@@ -2,8 +2,9 @@
 //!
 //! Each credential is one record plus an entry in its account's index. The
 //! index entry is written first, so a crash never leaves a usable credential
-//! that its account cannot list or revoke. Issuance pins the account revision:
-//! suspension or a provisioning change revokes every credential for good.
+//! that its account cannot list or revoke. Issuance pins two independent revisions:
+//! UUID suspension permanently retires every account credential; a provisioning
+//! change retires only credentials of that qualified identity.
 
 use bytes::Bytes;
 use crab_storage::StorageError;
@@ -27,9 +28,6 @@ pub(super) trait Credential: Serialize + DeserializeOwned {
     const RECORDS: &'static str;
     /// Directory holding each account's index.
     const INDEX: &'static str;
-    /// Hash context naming an account's index directory.
-    const INDEX_CONTEXT: &'static str;
-
     fn issued(&self) -> Issued<'_>;
 }
 
@@ -38,22 +36,25 @@ pub(super) struct Issued<'a> {
     /// Whether the record is in its family's current format.
     pub(super) current: bool,
     pub(super) id: Uuid,
+    pub(super) account: Uuid,
     pub(super) issuer: &'a str,
     pub(super) subject: &'a str,
     pub(super) created_at: u64,
     pub(super) expires_at: u64,
     pub(super) account_revision: u64,
+    pub(super) provisioning_revision: u64,
 }
 
 impl Issued<'_> {
-    fn owned_by(&self, identity: &Identity) -> bool {
-        self.issuer == identity.issuer && self.subject == identity.subject
+    fn owned_by(&self, account: Uuid) -> bool {
+        self.account == account
     }
 }
 
 /// A validated new credential, before its family adds its own fields.
 pub(super) struct Issuance {
     pub(super) id: Uuid,
+    pub(super) account: Uuid,
     pub(super) issuer: String,
     pub(super) subject: String,
     pub(super) account_name: String,
@@ -61,6 +62,7 @@ pub(super) struct Issuance {
     pub(super) created_at: u64,
     pub(super) expires_at: u64,
     pub(super) account_revision: u64,
+    pub(super) provisioning_revision: u64,
 }
 
 pub(super) fn expired(expires_at: u64) -> bool {
@@ -77,28 +79,19 @@ impl AuthState {
         ))
     }
 
-    fn credential_index<C: Credential>(&self, issuer: &str, subject: &str) -> ObjectPath {
-        let mut digest = blake3::Hasher::new_derive_key(C::INDEX_CONTEXT);
-        digest.update(&(issuer.len() as u64).to_le_bytes());
-        digest.update(issuer.as_bytes());
-        digest.update(subject.as_bytes());
+    fn credential_index<C: Credential>(&self, account: Uuid) -> ObjectPath {
         ObjectPath::from(format!(
             "{}/{}/{}/",
             self.prefix,
             C::INDEX,
-            digest.finalize().to_hex()
+            account.simple()
         ))
     }
 
-    fn credential_index_entry<C: Credential>(
-        &self,
-        issuer: &str,
-        subject: &str,
-        id: Uuid,
-    ) -> ObjectPath {
+    fn credential_index_entry<C: Credential>(&self, account: Uuid, id: Uuid) -> ObjectPath {
         ObjectPath::from(format!(
             "{}/{}",
-            self.credential_index::<C>(issuer, subject),
+            self.credential_index::<C>(account),
             id.simple()
         ))
     }
@@ -112,7 +105,7 @@ impl AuthState {
             Ok((body, _)) => {
                 let record: C = serde_json::from_slice(&body)?;
                 let issued = record.issued();
-                if !issued.current || issued.id != id {
+                if !issued.current || issued.id != id || issued.account.is_nil() {
                     return Err(AuthError::Invalid);
                 }
                 Ok(Some(record))
@@ -139,19 +132,22 @@ impl AuthState {
         if issued.issuer != issuer || expired(issued.expires_at) {
             return Ok(None);
         }
-        let account = self.account_state(issued.issuer, issued.subject).await?;
-        let live = !account.suspended && account.revision == issued.account_revision;
+        let (account, provisioning) = tokio::try_join!(
+            self.account_state(issued.account),
+            self.provisioning_state(issued.issuer, issued.subject),
+        )?;
+        let live = !account.suspended
+            && account.revision == issued.account_revision
+            && !provisioning.suspended(self.require_provisioning)
+            && provisioning.revision() == issued.provisioning_revision;
         Ok(live.then_some(record))
     }
 
     async fn credential_ids<C: Credential>(
         &self,
-        issuer: &str,
-        subject: &str,
+        account: Uuid,
     ) -> Result<Vec<(Uuid, u64)>, AuthError> {
-        let mut entries = self
-            .store
-            .list_stream(&self.credential_index::<C>(issuer, subject));
+        let mut entries = self.store.list_stream(&self.credential_index::<C>(account));
         let mut ids = Vec::new();
         while let Some(entry) = entries.next().await {
             let entry = entry?;
@@ -174,14 +170,19 @@ impl AuthState {
     /// Validates a new credential for an active account below the cap.
     pub(super) async fn issue<C: Credential>(
         &self,
+        account_id: Uuid,
         identity: &Identity,
         name: &str,
         lifetime_days: Option<u64>,
     ) -> Result<Issuance, AuthError> {
-        let account = self
-            .account_state(&identity.issuer, &identity.subject)
-            .await?;
-        if account.suspended {
+        if account_id.is_nil() {
+            return Err(AuthError::Invalid);
+        }
+        let (account, provisioning) = tokio::try_join!(
+            self.account_state(account_id),
+            self.provisioning_state(&identity.issuer, &identity.subject),
+        )?;
+        if account.suspended || provisioning.suspended(self.require_provisioning) {
             return Err(AuthError::Suspended);
         }
         let name = name.trim();
@@ -193,17 +194,13 @@ impl AuthState {
         {
             return Err(AuthError::Invalid);
         }
-        if self
-            .credential_ids::<C>(&identity.issuer, &identity.subject)
-            .await?
-            .len()
-            >= MAX_PER_ACCOUNT
-        {
+        if self.credential_ids::<C>(account_id).await?.len() >= MAX_PER_ACCOUNT {
             return Err(AuthError::Busy);
         }
         let created_at = now_epoch()?;
         Ok(Issuance {
             id: Uuid::now_v7(),
+            account: account_id,
             issuer: identity.issuer.clone(),
             subject: identity.subject.clone(),
             // The issuing session's display name, recorded as attribution
@@ -213,6 +210,7 @@ impl AuthState {
             created_at,
             expires_at: created_at + lifetime * DAY,
             account_revision: account.revision,
+            provisioning_revision: provisioning.revision(),
         })
     }
 
@@ -221,7 +219,10 @@ impl AuthState {
         record: &C,
     ) -> Result<(), AuthError> {
         let issued = record.issued();
-        let index = self.credential_index_entry::<C>(issued.issuer, issued.subject, issued.id);
+        if !issued.current || issued.account.is_nil() || issued.id.is_nil() {
+            return Err(AuthError::Invalid);
+        }
+        let index = self.credential_index_entry::<C>(issued.account, issued.id);
         self.store.create_strict(&index, Bytes::new()).await?;
         if let Err(error) = self
             .store
@@ -240,25 +241,18 @@ impl AuthState {
     /// The account's credentials, newest first.
     pub(super) async fn list_credentials<C: Credential>(
         &self,
-        identity: &Identity,
+        account: Uuid,
     ) -> Result<Vec<C>, AuthError> {
         let mut records = Vec::new();
         let now = now_epoch()?;
-        for (id, written) in self
-            .credential_ids::<C>(&identity.issuer, &identity.subject)
-            .await?
-        {
+        for (id, written) in self.credential_ids::<C>(account).await? {
             match self.read_credential::<C>(id).await? {
-                Some(record) if record.issued().owned_by(identity) => records.push(record),
+                Some(record) if record.issued().owned_by(account) => records.push(record),
                 // A creation that never published its record names no
                 // credential. Collect it only after any in-flight creation.
                 None if written + ORPHAN_GRACE_SECONDS < now => {
-                    self.delete_if_present(&self.credential_index_entry::<C>(
-                        &identity.issuer,
-                        &identity.subject,
-                        id,
-                    ))
-                    .await?;
+                    self.delete_if_present(&self.credential_index_entry::<C>(account, id))
+                        .await?;
                 }
                 _ => {}
             }
@@ -269,35 +263,39 @@ impl AuthState {
 
     pub(super) async fn revoke_credential<C: Credential>(
         &self,
-        identity: &Identity,
+        account: Uuid,
         id: Uuid,
     ) -> Result<(), AuthError> {
         // Another account's credential is indistinguishable from an absent one.
         if let Some(record) = self.read_credential::<C>(id).await?
-            && record.issued().owned_by(identity)
+            && record.issued().owned_by(account)
         {
             // Deleting the record revokes the credential; the index follows.
             self.delete_if_present(&self.credential_path::<C>(id))
                 .await?;
         }
-        self.delete_if_present(&self.credential_index_entry::<C>(
-            &identity.issuer,
-            &identity.subject,
-            id,
-        ))
-        .await
+        self.delete_if_present(&self.credential_index_entry::<C>(account, id))
+            .await
     }
 }
 
 /// The account managing its credentials. Only an interactive browser session
 /// qualifies, so a leaked credential cannot mint, list, or revoke others.
-pub(super) fn manager<'a>(
+pub(super) async fn manager<'a>(
     server: &'a Server,
     principal: &Principal,
-) -> Result<(&'a Authentication, Identity), AuthError> {
+) -> Result<(&'a Authentication, Uuid, Identity), AuthError> {
     let auth = server.auth.as_ref().ok_or(AuthError::Invalid)?;
     if !principal.has_browser_session() {
         return Err(AuthError::Invalid);
     }
-    Ok((auth, principal.identity().ok_or(AuthError::Invalid)?))
+    let account = crate::repository::access::credential_account(server, principal)
+        .await
+        .map_err(|error| AuthError::Authority(Box::new(error)))?
+        .ok_or(AuthError::AccountMissing)?;
+    Ok((
+        auth,
+        account,
+        principal.identity().ok_or(AuthError::Invalid)?,
+    ))
 }

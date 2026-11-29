@@ -14,6 +14,7 @@ use crate::{
 #[cfg_attr(test, derive(ts_rs::TS))]
 pub(in crate::api) enum AuditAction {
     OrganizationCreated,
+    TenantBound,
     AutomationChanged,
     OrganizationEdited,
     OrganizationMembership,
@@ -87,6 +88,10 @@ impl From<organization::Event> for RawEvent {
         use organization::Action;
         event.action = match value.action {
             Action::Created => AuditAction::OrganizationCreated,
+            Action::TenantBound { tenant } => {
+                event.detail = Some(format!("Tenant {tenant}"));
+                AuditAction::TenantBound
+            }
             Action::RepositoryPolicyChanged => AuditAction::RepositoryPolicyChanged,
             Action::ProjectPolicyChanged {
                 before,

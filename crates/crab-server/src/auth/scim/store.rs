@@ -61,7 +61,7 @@ impl<'a> Directory<'a> {
         let issuer = blake3::hash(self.auth.issuer().as_bytes());
         Path::from(format!(
             "{}/scim/{issuer}/directory",
-            self.auth.state.prefix
+            self.auth.state.scim_prefix
         ))
     }
 
@@ -218,10 +218,10 @@ mod tests {
         assert!(
             !directory
                 .auth
-                .account_state(subject)
+                .provisioning_state(subject)
                 .await
                 .unwrap()
-                .suspended
+                .suspended(true)
         );
         let restarted = Directory {
             server: &harness.server,
@@ -231,10 +231,10 @@ mod tests {
         assert!(
             restarted
                 .auth
-                .account_state(subject)
+                .provisioning_state(subject)
                 .await
                 .unwrap()
-                .suspended
+                .suspended(true)
         );
         assert!(restarted.load().await.unwrap().0.pending.is_none());
         harness.close().await;

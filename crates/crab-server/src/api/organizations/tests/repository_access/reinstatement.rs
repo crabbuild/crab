@@ -17,7 +17,7 @@ async fn batch_removal_validates_the_whole_selection_before_revoking_access() {
         .unwrap();
     let mut direct = catalog.membership(owner, name).await.unwrap().members;
     direct.push(crate::RepositoryMember {
-        subject: "vendor-id".into(),
+        account: vendor,
         name: "Vendor".into(),
         access: crate::RepositoryAccess::Read,
     });
@@ -286,6 +286,7 @@ async fn recovery_only_restores_grants_for_the_exact_accepted_invitation() {
                 f.organization,
                 Rejoin {
                     recipient: f.member,
+                    authority: crate::auth::AccountAuthority::Account { account: f.member },
                     invitation_version: 3,
                     member_version: 2,
                     reinstates: true,
@@ -338,7 +339,7 @@ async fn recovery_only_restores_grants_for_the_exact_accepted_invitation() {
         assert_eq!(
             after["members"],
             if accept {
-                json!([{"subject":"bob-id", "name":"Bob", "access":"read"}])
+                json!([{"account":f.member, "name":"Bob", "access":"read"}])
             } else {
                 json!([])
             }

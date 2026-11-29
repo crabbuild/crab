@@ -242,7 +242,7 @@ async fn pull_bypass_is_explicit_actor_bound_and_rechecked_before_publication() 
     let acl = h.json(&format!("{REPO}/members"), &alice).await;
     h.write(Method::PUT, &format!("{REPO}/members"), &alice, json!({
         "expected_revision":acl["revision"],"groups":[],
-        "members":[{"subject":"alice-id","name":"Alice","access":"admin"},{"subject":"bob-id","name":"Bob","access":"write"}]
+        "members":[{"account":h.account_id("alice-id").await,"name":"Alice","access":"admin"},{"account":h.account_id("bob-id").await,"name":"Bob","access":"write"}]
     })).await.error_for_status().unwrap();
     *h.provider.mode.lock().await = "member".into();
     let bob = h.login().await;

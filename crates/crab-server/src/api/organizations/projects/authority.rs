@@ -3,7 +3,7 @@ use std::collections::BTreeSet;
 use super::*;
 use crate::{
     catalog::RepositoryApplicationState::CellReady,
-    cells::directory::{CompleteHandles, LookupIdentities, validate_handle_prefix},
+    cells::directory::{AccountsExist, CompleteHandles, validate_handle_prefix},
 };
 
 pub(super) async fn caller(
@@ -11,7 +11,7 @@ pub(super) async fn caller(
     principal: &Principal,
     organization: Uuid,
 ) -> Result<projects::AccessActor> {
-    let account = actor(server, principal).await?;
+    let account = actor(server, principal, organization).await?;
     viewer(server, principal, organization, account).await
 }
 
@@ -21,17 +21,13 @@ pub(super) async fn viewer(
     organization: Uuid,
     account: Uuid,
 ) -> Result<projects::AccessActor> {
+    if actor(server, principal, organization).await? != account {
+        return Err(Error::NotFound);
+    }
     if crate::repository::access::organization_role(server, organization, account)
         .await?
         .is_some()
     {
-        return Ok(account.into());
-    }
-    let identity = app::account(principal)?;
-    let Some(auth) = &server.auth else {
-        return Ok(account.into());
-    };
-    if auth.issuer() != identity.issuer {
         return Ok(account.into());
     }
     let catalog = server.catalog().ok_or(Error::NotFound)?;
@@ -42,7 +38,7 @@ pub(super) async fn viewer(
     let qualified = snapshot.repositories.iter().any(|repo| {
         repo.application == CellReady
             && repo.owns_direct_grants(organization)
-            && crate::RepositoryMember::access_for(&repo.members, &identity.subject).is_some()
+            && crate::RepositoryMember::access_for(&repo.members, account).is_some()
     });
     Ok(if qualified {
         projects::AccessActor::Guest { id: account }
@@ -60,28 +56,20 @@ pub(super) async fn eligible(
         return Ok(BTreeSet::new());
     }
     let cells = server.cells().ok_or(Error::CellUnavailable)?;
-    let identities = app::query_output(
+    let exists = app::query_output(
         cells
-            .query::<LookupIdentities>(Address::Directory, None, ids.clone())
+            .query::<AccountsExist>(Address::Directory, None, ids.clone())
             .await,
     )?;
-    if identities.len() != ids.len() {
+    if exists.len() != ids.len() {
         return Err(Error::CellContract(
-            "Project collaborator identity count is invalid",
+            "Project collaborator account count is invalid",
         ));
     }
-    let Some(auth) = &server.auth else {
-        return Ok(BTreeSet::new());
-    };
-    let issuer = auth.issuer();
-    let mut subjects: BTreeMap<_, _> = ids
+    let mut accounts: BTreeSet<_> = ids
         .into_iter()
-        .zip(identities)
-        .filter_map(|(id, identity)| {
-            identity
-                .filter(|identity| identity.issuer == issuer)
-                .map(|identity| (identity.subject, id))
-        })
+        .zip(exists)
+        .filter_map(|(id, exists)| exists.then_some(id))
         .collect();
     let catalog = server.catalog().ok_or(Error::NotFound)?;
     let (snapshot, _) = catalog
@@ -95,11 +83,11 @@ pub(super) async fn eligible(
         .filter(|repo| repo.application == CellReady && repo.owns_direct_grants(organization))
     {
         for grant in &repo.members {
-            if let Some(id) = subjects.remove(&grant.subject) {
+            if let Some(id) = accounts.take(&grant.account) {
                 eligible.insert(id);
             }
         }
-        if subjects.is_empty() {
+        if accounts.is_empty() {
             break;
         }
     }

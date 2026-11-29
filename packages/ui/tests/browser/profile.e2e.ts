@@ -40,6 +40,7 @@ async function fixture(page: Page) {
       return route.fulfill({
         json: {
           authenticated: true,
+          account: "01900000-0000-7000-8000-000000000501",
           mode: "oidc",
           csrf: "csrf",
           user: { issuer: "fixture", subject: "alice", name: "Alice" },
@@ -173,6 +174,7 @@ test("the session check shows progress until the signed-in app replaces it", asy
     return route.fulfill({
       json: {
         authenticated: true,
+        account: "01900000-0000-7000-8000-000000000501",
         mode: "oidc",
         csrf: "csrf",
         user: { issuer: "fixture", subject: "alice", name: "Alice" },
@@ -451,7 +453,13 @@ test("local sessions retain profile access without presenting SSO sign-out or Gi
   await fixture(page);
   await page.route("**/api/session", (route) =>
     route.fulfill({
-      json: { authenticated: true, mode: "local", csrf: null, user: null },
+      json: {
+        authenticated: true,
+        account: null,
+        mode: "local",
+        csrf: null,
+        user: null,
+      },
     }),
   );
   await page.goto("/");

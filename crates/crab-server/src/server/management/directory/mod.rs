@@ -15,8 +15,17 @@ use axum::{
 use serde_json::{Value, json};
 use std::sync::Arc;
 
+mod catalog;
+mod identities;
+mod platform;
+mod preparation;
+
 pub(super) fn routes() -> Router<Arc<Server>> {
     Router::new()
+        .merge(identities::routes())
+        .merge(catalog::routes())
+        .merge(platform::routes())
+        .merge(preparation::routes())
         .route("/internal/directory", get(status).post(initialize))
         .route("/internal/directory/migrate", post(migrate))
         .route("/internal/directory/accounts", post(register))

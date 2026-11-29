@@ -15,6 +15,51 @@ mod deferred;
 mod fork;
 
 #[tokio::test(flavor = "multi_thread")]
+async fn queued_authority_cannot_resolve_an_unknown_account_from_write_capable_provenance() {
+    use crate::{app, auth::Principal, cells::Address};
+
+    let h = Harness::new(false).await;
+    let cookie = h.login().await;
+    let mut headers = axum::http::HeaderMap::new();
+    headers.insert(axum::http::header::COOKIE, cookie.parse().unwrap());
+    let browser = h.server.auth.as_ref().unwrap().principal(&headers).await;
+    let account = browser.account_id().unwrap();
+    let actor = browser.identity().unwrap();
+    let repo = h
+        .server
+        .repositories
+        .get(&("team".into(), "private".into()))
+        .unwrap();
+    let registered = Principal::auto_merge(repo.id, account, actor.clone());
+    assert!(
+        app::membership(&h.server, &registered, &repo)
+            .await
+            .unwrap()
+            .principal
+            .can_write(repo.id)
+    );
+    let cells = h.server.cells().unwrap();
+    let revision = cells
+        .query::<crate::cells::directory::GetDirectoryRevision>(Address::Directory, None, ())
+        .await
+        .unwrap();
+    let unknown = Principal::auto_merge(repo.id, Uuid::now_v7(), actor);
+    assert!(matches!(
+        app::membership(&h.server, &unknown, &repo).await,
+        Err(app::Error::NotFound)
+    ));
+    assert_eq!(
+        cells
+            .query::<crate::cells::directory::GetDirectoryRevision>(Address::Directory, None, ())
+            .await
+            .unwrap()
+            .output,
+        revision.output
+    );
+    h.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn scheduled_merge_waits_for_the_new_head_and_disarms_after_revocation() {
     let h = Harness::new(false).await;
     let alice = h.login().await;
@@ -34,7 +79,7 @@ async fn scheduled_merge_waits_for_the_new_head_and_disarms_after_revocation() {
     let write_access = async |access: &str| {
         let expected = h.json(&members, &alice).await["revision"].clone();
         h.write(Method::PUT, &members, &alice, json!({"expected_revision":expected,"members":[
-            {"subject":"alice-id","name":"Alice","access":"admin"}, {"subject":"bob-id","name":"Bob","access":access}],"groups":[]}))
+            {"account":h.account_id("alice-id").await,"name":"Alice","access":"admin"}, {"account":h.account_id("bob-id").await,"name":"Bob","access":access}],"groups":[]}))
             .await.error_for_status().unwrap();
     };
     write_access("write").await;
@@ -102,9 +147,83 @@ async fn scheduled_merge_waits_for_the_new_head_and_disarms_after_revocation() {
     assert_eq!(h.json(AUTO, &alice).await["request"]["stopped"], "canceled");
     let revoked = input().await;
     let recorded = schedule(&bob, revoked.clone()).await;
+    let mut headers = axum::http::HeaderMap::new();
+    headers.insert(axum::http::header::COOKIE, bob.parse().unwrap());
+    let account = h
+        .server
+        .auth
+        .as_ref()
+        .unwrap()
+        .principal(&headers)
+        .await
+        .account_id()
+        .unwrap();
+    let repo = h
+        .server
+        .repositories
+        .get(&("team".into(), "private".into()))
+        .unwrap();
+    let cell = h.server.cells().unwrap().repository(repo.id).unwrap();
+    let job = cell
+        .client
+        .query::<crate::cells::repository::pull_auto_merge::Get>(&cell.target, None, 1)
+        .await
+        .unwrap()
+        .output
+        .unwrap()
+        .job;
+    assert_eq!(job.account, account);
     assert_eq!(
         schedule(&bob, revoked).await["request"],
         recorded["request"]
+    );
+    use crate::cells::repository::worker_accounts::{
+        Kind,
+        tests::{Seed, SeedInput},
+    };
+    let mut retained = serde_json::to_value(&job).unwrap();
+    retained.as_object_mut().unwrap().remove("account");
+    cell.client
+        .command::<Seed>(
+            &cell.target,
+            crate::app::mutation_identity().unwrap(),
+            SeedInput {
+                kind: Kind::ActiveMerge,
+                rows: vec![(1, retained)],
+            },
+        )
+        .await
+        .unwrap();
+    let management = format!("/internal/identities/repositories/{}/workers", repo.id);
+    let query = json!({"kind":"active_merge","after":null});
+    let (status, report) =
+        crate::tests::http::management::request(&h.server, "POST", &management, query.clone())
+            .await;
+    assert_eq!(status, StatusCode::OK, "{report}");
+    headers.insert(axum::http::header::COOKIE, alice.parse().unwrap());
+    let operator = h
+        .server
+        .auth
+        .as_ref()
+        .unwrap()
+        .principal(&headers)
+        .await
+        .account_id()
+        .unwrap();
+    let (status, prepared) = crate::tests::http::management::request(&h.server, "PUT", &management, json!({
+        "query":query,"expected":report["page"]["digest"],"expected_source":report["source"]["fingerprint"],
+        "actor":operator,"reason":"Recover the retained scheduling account",
+    })).await;
+    assert_eq!(status, StatusCode::OK, "{prepared}");
+    assert_eq!(
+        cell.client
+            .query::<crate::cells::repository::pull_auto_merge::Get>(&cell.target, None, 1)
+            .await
+            .unwrap()
+            .output
+            .unwrap()
+            .job,
+        job
     );
     write_access("read").await;
     let worker = tokio::spawn(crate::api::auto_merge::run(Arc::clone(&h.server)));

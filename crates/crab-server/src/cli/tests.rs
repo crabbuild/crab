@@ -288,11 +288,11 @@ fn members_file_accepts_stdin_and_preserves_admin_identity() {
     );
 
     let members = read_members(
-        b"members = [{ subject = 'alice-sub', name = 'Alice', access = 'admin' }]".as_slice(),
+        b"members = [{ account = '00000000-0000-0000-0000-000000000001', name = 'Alice', access = 'admin' }]".as_slice(),
     )
     .unwrap();
     assert_eq!(members.len(), 1);
-    assert_eq!(members[0].subject, "alice-sub");
+    assert_eq!(members[0].account, uuid::Uuid::from_u128(1));
     assert_eq!(members[0].access, RepositoryAccess::Admin);
 }
 

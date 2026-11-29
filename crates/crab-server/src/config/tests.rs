@@ -30,21 +30,23 @@ fn repository() -> RepositoryConfig {
 
 #[test]
 fn repository_members_require_an_explicit_known_permission() {
+    let account = "00000000-0000-0000-0000-000000000001";
     for member in [
-        "'alice'",
-        "{subject='alice'}",
-        "{subject='alice',name='Alice',access='owner'}",
-        "{subject='alice',name='Alice',access='read',extra=true}",
+        "'alice'".to_owned(),
+        "{subject='alice',name='Alice',access='admin'}".to_owned(),
+        format!("{{account='{account}'}}"),
+        format!("{{account='{account}',name='Alice',access='owner'}}"),
+        format!("{{account='{account}',name='Alice',access='read',extra=true}}"),
+        "{account='invalid UUID',name='Alice',access='read'}".to_owned(),
     ] {
         let source = format!(
             "owner='team'\nname='project'\nbucket='bucket'\nprefix='project'\nmembers=[{member}]"
         );
         assert!(toml::from_str::<RepositoryConfig>(&source).is_err());
     }
-    let administrator: RepositoryConfig = toml::from_str(
-        "owner='team'\nname='project'\nbucket='bucket'\nprefix='project'\nmembers=[{subject='alice',name='Alice',access='admin'}]",
-    )
-    .unwrap();
+    let administrator: RepositoryConfig = toml::from_str(&format!(
+        "owner='team'\nname='project'\nbucket='bucket'\nprefix='project'\nmembers=[{{account='{account}',name='Alice',access='admin'}}]",
+    )).unwrap();
     assert_eq!(administrator.members[0].access, RepositoryAccess::Admin);
 }
 
@@ -203,21 +205,23 @@ fn cell_failure_zone_is_an_optional_bounded_region_label() {
 }
 
 #[test]
-fn repository_members_require_bounded_unique_subjects_and_names() {
+fn repository_members_require_valid_unique_account_ids_and_bounded_unique_names() {
+    let first = "00000000-0000-0000-0000-000000000001";
+    let second = "00000000-0000-0000-0000-000000000002";
     for members in [
-        "[{subject='',name='Alice',access='read'}]".into(),
-        "[{subject=' alice',name='Alice',access='read'}]".into(),
+        "[{account='00000000-0000-0000-0000-000000000000',name='Alice',access='read'}]".into(),
+        format!("[{{account='{first}',name='',access='read'}}]"),
+        format!("[{{account='{first}',name=' Alice',access='read'}}]"),
         format!(
-            "[{{subject='{}',name='Alice',access='read'}}]",
-            "a".repeat(513)
-        ),
-        "[{subject='alice',name='',access='read'}]".into(),
-        "[{subject='alice',name=' Alice',access='read'}]".into(),
-        format!(
-            "[{{subject='alice',name='{}',access='read'}}]",
+            "[{{account='{first}',name='{}',access='read'}}]",
             "a".repeat(161)
         ),
-        "[{subject='alice',name='Alice',access='read'},{subject='bob',name='alice',access='write'}]".into(),
+        format!(
+            "[{{account='{first}',name='Alice',access='read'}},{{account='{first}',name='Bob',access='write'}}]"
+        ),
+        format!(
+            "[{{account='{first}',name='Alice',access='read'}},{{account='{second}',name='alice',access='write'}}]"
+        ),
     ] {
         let mut repository = repository();
         repository.members = toml::from_str::<RepositoryConfig>(&format!(
@@ -310,7 +314,7 @@ fn repository_owners_cannot_shadow_global_server_namespaces() {
 fn repository_triage_role_round_trips_without_becoming_write_access() {
     let mut repo = repository();
     repo.members.push(RepositoryMember {
-        subject: "triager".into(),
+        account: uuid::Uuid::from_u128(1),
         name: "Triager".into(),
         access: RepositoryAccess::Triage,
     });

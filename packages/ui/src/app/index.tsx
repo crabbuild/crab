@@ -251,15 +251,16 @@ export function App() {
     if (document.activeElement === document.body)
       document.getElementById("main")?.focus();
   }, [location, authenticated]);
-  const teamAccount = !session.data?.authenticated
+  // Account-owned state follows the Directory UUID across login identities.
+  // Local installation authority stays separate from its optional profile.
+  const account = !session.data?.authenticated
     ? null
     : session.data.mode === "local"
       ? "local"
-      : session.data.user
-        ? JSON.stringify([session.data.user.issuer, session.data.user.subject])
-        : null;
-  const importAccount = teamAccount ?? "local";
-  const teamCommands = useTeamCommands(session.data?.csrf ?? "", teamAccount);
+      : session.data.account;
+  const accountUnavailable =
+    authenticated && session.data?.mode !== "local" && !account;
+  const teamCommands = useTeamCommands(session.data?.csrf ?? "", account);
   const [signingOut, setSigningOut] = useState(false);
   const [sessionError, setSessionError] = useState<string>();
   const [avatarState, setAvatarState] = useState<{
@@ -267,7 +268,7 @@ export function App() {
     avatar: AvatarConfig | null;
   }>();
   const currentAvatar =
-    avatarState && avatarState.account === teamAccount
+    avatarState && avatarState.account === account
       ? avatarState.avatar
       : (session.data?.avatar ?? null);
   useEffect(() => {
@@ -410,6 +411,7 @@ export function App() {
   }, [importedRepository, repositoryCatalog.data, url.pathname]);
   if (
     session.error ||
+    accountUnavailable ||
     session.loading ||
     !session.data ||
     (!authenticated && !publicView)
@@ -418,10 +420,17 @@ export function App() {
       <TooltipProvider>
         <main id="main" className="sign-in-page" tabIndex={-1}>
           <div className="sign-in-main">
-            {session.error ? (
+            {session.error || accountUnavailable ? (
               <div className="notice error" role="alert">
-                <h1>Unable to check your session</h1>
-                <p>{session.error}</p>
+                <h1>
+                  {accountUnavailable
+                    ? "Unable to verify your account"
+                    : "Unable to check your session"}
+                </h1>
+                <p>
+                  {session.error ??
+                    "Your account is temporarily unavailable. Try again before continuing."}
+                </p>
                 <Button variant="outline" onClick={session.retry}>
                   Try again
                 </Button>
@@ -450,7 +459,7 @@ export function App() {
     <TooltipProvider>
       <ProjectCommandsProvider
         csrf={session.data?.csrf ?? ""}
-        account={teamAccount}
+        account={account}
       >
         <div className="app-shell">
           <a className="skip-link" href="#main">
@@ -518,13 +527,13 @@ export function App() {
             )}
             {homeDashboard && authenticated ? (
               <HomeDashboard
-                key={teamAccount}
+                key={account}
                 session={session.data}
                 avatar={currentAvatar}
                 url={url}
               />
             ) : myWork ? (
-              <PersonalWork key={teamAccount} url={url} />
+              <PersonalWork key={account} url={url} />
             ) : workSearch ? (
               <Suspense
                 fallback={
@@ -533,7 +542,7 @@ export function App() {
                   </p>
                 }
               >
-                <WorkSearch key={teamAccount} url={url} />
+                <WorkSearch key={account} url={url} />
               </Suspense>
             ) : codeSearch ? (
               <Suspense
@@ -543,23 +552,23 @@ export function App() {
                   </p>
                 }
               >
-                <WorkspaceCodeSearch key={teamAccount} url={url} />
+                <WorkspaceCodeSearch key={account} url={url} />
               </Suspense>
             ) : subscriptions ? (
               <DiscussionSubscriptions
-                key={teamAccount}
+                key={account}
                 csrf={session.data.csrf ?? ""}
                 repositories={catalog.data?.repositories ?? []}
                 url={url}
               />
             ) : watched ? (
               <WatchedRepositories
-                key={teamAccount}
+                key={account}
                 csrf={session.data.csrf ?? ""}
               />
             ) : inbox ? (
               <Notifications
-                key={teamAccount}
+                key={account}
                 csrf={session.data.csrf ?? ""}
                 repositories={catalog.data?.repositories ?? []}
                 url={url}
@@ -571,20 +580,17 @@ export function App() {
                 csrf={session.data.csrf ?? ""}
               />
             ) : newOrganization ? (
-              <NewOrganization
-                key={teamAccount}
-                csrf={session.data.csrf ?? ""}
-              />
+              <NewOrganization key={account} csrf={session.data.csrf ?? ""} />
             ) : organizations ? (
               <div className="px-4 py-6 sm:px-8">
                 <OrganizationDirectory
-                  key={teamAccount}
+                  key={account}
                   csrf={session.data.csrf ?? ""}
                 />
               </div>
             ) : newRepository ? (
               <NewRepository
-                key={teamAccount}
+                key={account}
                 session={session.data}
                 avatar={currentAvatar}
                 url={url}
@@ -616,7 +622,7 @@ export function App() {
                 session={session.data}
                 avatar={currentAvatar}
                 onAvatarSaved={(next) =>
-                  setAvatarState({ account: teamAccount, avatar: next })
+                  setAvatarState({ account, avatar: next })
                 }
                 csrf={session.data.csrf ?? ""}
                 suggestedName={session.data.user?.name ?? ""}
@@ -651,10 +657,10 @@ export function App() {
                         ? "Personal repositories"
                         : "Repositories"}
                   </h1>
-                  {authenticated && !publicRepositories && (
+                  {authenticated && account && !publicRepositories && (
                     <RepositoryOwnerActions
-                      key={importAccount}
-                      account={importAccount}
+                      key={account}
+                      account={account}
                       csrf={session.data.csrf ?? ""}
                       personal={personalRepositories}
                     />
@@ -752,7 +758,7 @@ export function App() {
                             codeThemes={codeThemeChoices[codeTheme].themes}
                             csrf={session.data?.csrf ?? ""}
                             identity={session.data?.user ?? null}
-                            account={teamAccount}
+                            account={account}
                             onRepositoryChanged={() => {
                               catalog.retry();
                               repositoryCatalog.retry();

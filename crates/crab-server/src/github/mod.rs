@@ -32,11 +32,7 @@ use uuid::Uuid;
 pub(crate) use native::Dispatch;
 use native::{Failure, Native, Outcome};
 
-use crate::{
-    auth::Principal,
-    cells::{Address, directory::IdentityKey},
-    server::Server,
-};
+use crate::{auth::Principal, cells::Address, server::Server};
 
 /// The GitHub Enterprise Server release whose API this surface follows.
 /// GitHub CLI gates features on it: Projects (classic) is absent from 3.17,
@@ -202,37 +198,26 @@ impl Context {
                     .identity()
                     .filter(|_| principal.is_user())
                     .ok_or_else(unauthenticated)?;
-                let key = IdentityKey {
-                    issuer: identity.issuer.clone(),
-                    subject: identity.subject.clone(),
-                };
+                let account =
+                    crate::repository::access::credential_account(&self.server, principal)
+                        .await
+                        .map_err(|_| unavailable())?
+                        .ok_or_else(unauthenticated)?;
                 let cells = self.server.cells().ok_or_else(unavailable)?;
                 let profile = cells
-                    .query::<crate::cells::directory::GetOwnProfile>(
-                        Address::Directory,
-                        None,
-                        key.clone(),
-                    )
+                    .query::<crate::cells::directory::GetActor>(Address::Directory, None, account)
                     .await
                     .map_err(|_| unavailable())?
                     .output;
-                let actor = match &profile {
-                    Some(profile) => Some(profile.id),
-                    None => crate::repository::access::actor_id(&self.server, key.clone())
-                        .await
-                        .map_err(|_| unavailable())?,
-                };
                 let login = profile
                     .as_ref()
                     .map(|profile| profile.handle.clone())
                     .filter(|handle| crate::catalog::valid_account_namespace(handle))
-                    .unwrap_or_else(|| {
-                        crate::catalog::personal_namespace(&key.issuer, &key.subject)
-                    });
+                    .unwrap_or_else(|| crate::catalog::personal_namespace(account));
                 Ok(Viewer {
                     login,
                     name: profile.map_or(identity.name, |profile| profile.name),
-                    actor,
+                    actor: Some(account),
                 })
             })
             .await

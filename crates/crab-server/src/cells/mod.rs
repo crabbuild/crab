@@ -10,6 +10,7 @@ pub(crate) mod organization;
 pub(crate) mod planning;
 mod records;
 pub(crate) mod runtime;
+pub(crate) mod tenant;
 pub(crate) use initializer::prepare_repository;
 pub(crate) mod repository;
 

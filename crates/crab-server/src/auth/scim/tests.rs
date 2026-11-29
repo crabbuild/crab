@@ -162,8 +162,13 @@ async fn only_managed_active_subjects_can_sign_in_and_deactivation_retires_crede
     );
 
     let auth = h.server.auth.as_ref().unwrap();
-    let revision = auth.account_state("alice-id").await.unwrap().revision;
-    auth.set_account_suspended("alice-id", revision, true)
+    let account = h.json("/api/session", &new_cookie).await["account"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let revision = auth.account_state(account).await.unwrap().revision;
+    auth.set_account_suspended(account, revision, true)
         .await
         .unwrap();
     for active in [false, true] {

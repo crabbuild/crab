@@ -115,7 +115,8 @@ async fn raster_draft_is_visible_only_to_uploader_until_native_issue_create() {
     assert_eq!(reader.bytes().await.unwrap().as_ref(), png.as_slice());
 
     let mut members = repository.config.members.clone();
-    members.retain(|member| member.subject != "bob-id");
+    let bob_account = h.account_id("bob-id").await;
+    members.retain(|member| member.account != bob_account);
     h.server
         .catalog()
         .unwrap()
@@ -536,9 +537,10 @@ async fn issue_transfer_publishes_verified_attachments_with_destination_access()
     *h.provider.mode.lock().await = "member".into();
     let bob = h.login().await;
     let catalog = h.server.catalog().unwrap();
+    let bob_account = h.account_id("bob-id").await;
     let mut source_members = catalog.membership("team", "private").await.unwrap().members;
     for member in &mut source_members {
-        if member.subject == "bob-id" {
+        if member.account == bob_account {
             member.access = crate::RepositoryAccess::Moderate;
         }
     }
@@ -586,7 +588,8 @@ async fn issue_transfer_publishes_verified_attachments_with_destination_access()
             .output
     );
     let mut members = catalog.membership("team", "private").await.unwrap().members;
-    members.retain(|member| member.subject != "bob-id");
+    let bob_account = h.account_id("bob-id").await;
+    members.retain(|member| member.account != bob_account);
     catalog
         .set_members("team", "private", members, true)
         .await

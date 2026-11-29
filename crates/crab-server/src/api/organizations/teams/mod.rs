@@ -121,7 +121,7 @@ async fn hierarchy_requests(
             "Choose a team request page size from 1 to 50",
         ));
     }
-    let actor = actor(&server, &principal).await?;
+    let actor = actor(&server, &principal, organization).await?;
     let cells = server.cells().ok_or(Error::CellUnavailable)?;
     let result = cells
         .query::<native::hierarchy_requests::List>(
@@ -194,7 +194,7 @@ async fn list(
         ));
     }
     let limit = params.limit()?;
-    let actor = actor(&server, &principal).await?;
+    let actor = actor(&server, &principal, id).await?;
     let cells = server.cells().ok_or(Error::CellUnavailable)?;
     let result = cells
         .query::<native::List>(
@@ -243,7 +243,7 @@ async fn view(
     id: Uuid,
     team: Uuid,
 ) -> Result<native::View> {
-    let actor = actor(server, principal).await?;
+    let actor = actor(server, principal, id).await?;
     let cells = server.cells().ok_or(Error::CellUnavailable)?;
     let view = cells
         .query::<native::Get>(target(id)?, None, native::Key { actor, team })
@@ -299,7 +299,7 @@ async fn group_status(
     id: Uuid,
     team: Uuid,
 ) -> Result<(Uuid, native::sync::Status)> {
-    let actor = actor(server, principal).await?;
+    let actor = actor(server, principal, id).await?;
     let cells = server.cells().ok_or(Error::CellUnavailable)?;
     let value = cells
         .query::<native::sync::GetSync>(target(id)?, None, native::Key { actor, team })
@@ -355,7 +355,7 @@ async fn policy(
     Extension(principal): Extension<Principal>,
     Path(id): Path<Uuid>,
 ) -> Result<Json<native::Policy>> {
-    let actor = actor(&server, &principal).await?;
+    let actor = actor(&server, &principal, id).await?;
     let cells = server.cells().ok_or(Error::CellUnavailable)?;
     let policy = cells
         .query::<native::GetPolicy>(target(id)?, None, Caller { actor })
@@ -370,7 +370,7 @@ async fn review_routing(
     Extension(principal): Extension<Principal>,
     Path((id, team)): Path<(Uuid, Uuid)>,
 ) -> Result<Json<native::review_routing::Settings>> {
-    let actor = actor(&server, &principal).await?;
+    let actor = actor(&server, &principal, id).await?;
     let cells = server.cells().ok_or(Error::CellUnavailable)?;
     let settings = cells
         .query::<native::review_routing::GetSettings>(
@@ -402,7 +402,7 @@ async fn people(
             "Team member pages do not accept a search filter",
         ));
     }
-    let actor = actor(server, principal).await?;
+    let actor = actor(server, principal, id).await?;
     let target = target(id)?;
     let cells = server.cells().ok_or(Error::CellUnavailable)?;
     let input = native::MemberInput {
@@ -492,7 +492,7 @@ async fn membership(
     Extension(principal): Extension<Principal>,
     Path((id, team, person)): Path<(Uuid, Uuid, Uuid)>,
 ) -> Result<Json<native::Membership>> {
-    let actor = actor(&server, &principal).await?;
+    let actor = actor(&server, &principal, id).await?;
     let cells = server.cells().ok_or(Error::CellUnavailable)?;
     let member = cells
         .query::<native::GetMembership>(
@@ -534,7 +534,7 @@ async fn save(
         Ok(id) => Uuid::from_bytes(id),
         Err(error) => return Ok(write::rejected(error)),
     };
-    let actor = actor(server, principal).await?;
+    let actor = actor(server, principal, id).await?;
     let cells = server.cells().ok_or(Error::CellUnavailable)?;
     app::account(principal)?;
     let creating = matches!(input.command, native::Command::Create { .. })
@@ -548,8 +548,9 @@ async fn save(
     let outcome = match submission {
         Submission::Apply => {
             let principal = principal.clone();
+            let worker = Arc::clone(server);
             super::with_org_policy(server, id, move |_| async move {
-                app::account(&principal)?;
+                super::actor(&worker, &principal, id).await?;
                 app::command_output(
                     cells
                         .command::<native::Change>(address, app::mutation_identity()?, request)

@@ -17,7 +17,7 @@ impl Read for ResolveHandles {
             .iter()
             .map(|handle| {
                 let rows = context.query(
-                    "SELECT a.issuer, a.subject FROM accounts a JOIN profiles p ON p.id = a.id WHERE p.handle = ?",
+                    "SELECT a.issuer, a.subject FROM account_origins a JOIN profiles p ON p.id = a.account_id WHERE p.handle = ?",
                     &[SqlValue::Text(handle.clone())],
                 )?;
                 match rows.rows.first().map(Vec::as_slice) {
@@ -118,7 +118,7 @@ impl Read for MentionCandidates {
         // Authorizing each possible group member requires a durable session
         // read. Rank exact and prefix handles before broad display-name hits.
         let rows = context.query(
-            "SELECT a.subject, p.id, p.handle, p.name FROM profiles p JOIN accounts a ON a.id = p.id
+            "SELECT a.subject, p.id, p.handle, p.name FROM profiles p JOIN account_origins a ON a.account_id = p.id
              WHERE a.issuer = ?1 AND (instr(p.handle, ?2) > 0 OR instr(lower(p.name), ?2) > 0)
              ORDER BY (p.handle = ?2) DESC, (substr(p.handle, 1, length(?2)) = ?2) DESC, p.handle
              LIMIT 64",

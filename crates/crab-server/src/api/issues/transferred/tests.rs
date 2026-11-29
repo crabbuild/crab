@@ -14,12 +14,12 @@ async fn old_issue_links_resolve_the_current_published_location_with_live_grants
     let session = h.json("/api/session", &alice).await;
     let csrf = session["csrf"].as_str().unwrap();
     let admin = RepositoryMember {
-        subject: "alice-id".into(),
+        account: h.account_id("alice-id").await,
         name: "Alice".into(),
         access: RepositoryAccess::Admin,
     };
     let reader = RepositoryMember {
-        subject: "bob-id".into(),
+        account: h.account_id("bob-id").await,
         name: "Bob".into(),
         access: RepositoryAccess::Read,
     };

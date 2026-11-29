@@ -276,11 +276,15 @@ async fn can_deliver(server: &Server, cells: &CellClient, job: &Job) -> Result<b
         return Ok(false);
     };
     if let Some(source) = job.transfer {
-        return Ok(!auth.account_state(&identity.subject).await?.suspended
-            && transfers::still_pending(server, job.repository, source, identity).await?);
+        return Ok(!auth
+            .account_suspended(job.id.actor, &identity.issuer, &identity.subject)
+            .await?
+            && transfers::still_pending(server, job.repository, source, job.id.actor).await?);
     }
     if let Some(source) = job.invitation {
-        return Ok(!auth.account_state(&identity.subject).await?.suspended
+        return Ok(!auth
+            .account_suspended(job.id.actor, &identity.issuer, &identity.subject)
+            .await?
             && invitations::pending(cells, source.organization, job.id.actor)
                 .await?
                 .is_some_and(|current| {
@@ -327,8 +331,9 @@ async fn can_deliver(server: &Server, cells: &CellClient, job: &Job) -> Result<b
     if preference.mode == watches::Mode::Muted {
         return Ok(false);
     }
-    let state = auth.account_state(&identity.subject).await?;
-    Ok(!state.suspended)
+    Ok(!auth
+        .account_suspended(job.id.actor, &identity.issuer, &identity.subject)
+        .await?)
 }
 
 #[cfg(test)]

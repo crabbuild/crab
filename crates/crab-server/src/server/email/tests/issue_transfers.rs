@@ -121,7 +121,7 @@ async fn issue_move_mail_follows_opt_in_both_grants_and_the_published_issue() {
     }
 
     let admin = RepositoryMember {
-        subject: "alice-id".into(),
+        account: h.account_id("alice-id").await,
         name: "Alice".into(),
         access: RepositoryAccess::Admin,
     };

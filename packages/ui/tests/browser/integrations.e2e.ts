@@ -45,6 +45,7 @@ test("a workflow can be connected, required by a branch, rotated, and disconnect
     route.fulfill({
       json: {
         authenticated: true,
+        account: null,
         mode: "local",
         user: null,
         csrf: "fixture-csrf",

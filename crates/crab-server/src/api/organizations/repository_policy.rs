@@ -16,7 +16,7 @@ async fn read(
     Extension(principal): Extension<Principal>,
     Path(id): Path<Uuid>,
 ) -> Result<Json<Policy>> {
-    let actor = actor(&server, &principal).await?;
+    let actor = actor(&server, &principal, id).await?;
     let cells = server.cells().ok_or(Error::CellUnavailable)?;
     let policy = cells
         .query::<Get>(target(id)?, None, Caller { actor })
@@ -34,9 +34,10 @@ async fn save(
     Json(policy): Json<Policy>,
 ) -> Result<Json<Policy>> {
     policy.validate().map_err(Error::Invalid)?;
-    let actor = actor(&server, &principal).await?;
+    let actor = actor(&server, &principal, id).await?;
     let address = target(id)?;
     let worker = Arc::clone(&server);
+    let account = principal.clone();
     let task = server.receives.spawn(async move {
         let worker = worker.as_ref();
         with_ruleset_lease(
@@ -47,6 +48,7 @@ async fn save(
                 if cancel.is_cancelled() {
                     return Err(Error::MergeBusy);
                 }
+                super::actor(worker, &account, id).await?;
                 let cells = worker.cells().ok_or(Error::CellUnavailable)?;
                 let saved = cells
                     .command::<Set>(address, app::mutation_identity()?, Update { actor, policy })

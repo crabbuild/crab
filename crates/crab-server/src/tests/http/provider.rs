@@ -32,7 +32,7 @@ use std::{
     collections::HashMap,
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -47,6 +47,7 @@ pub(crate) struct Provider {
     pub(crate) issuer: String,
     pub(crate) rotated: AtomicBool,
     pub(crate) confidential: AtomicBool,
+    pub(crate) exchanges: AtomicUsize,
     pub(crate) mode: Mutex<String>,
     pub(crate) claims: Mutex<serde_json::Map<String, Value>>,
     codes: Mutex<HashMap<String, HashMap<String, String>>>,
@@ -108,6 +109,7 @@ async fn token(
     headers: axum::http::HeaderMap,
     body: String,
 ) -> Json<Value> {
+    provider.exchanges.fetch_add(1, Ordering::SeqCst);
     let params: HashMap<String, String> = url::form_urlencoded::parse(body.as_bytes())
         .into_owned()
         .collect();
@@ -192,6 +194,7 @@ async fn github_authorize(
 }
 
 async fn github_token(State(provider): State<Arc<Provider>>, body: String) -> Json<Value> {
+    provider.exchanges.fetch_add(1, Ordering::SeqCst);
     let params: HashMap<String, String> = url::form_urlencoded::parse(body.as_bytes())
         .into_owned()
         .collect();
@@ -230,6 +233,7 @@ pub(crate) async fn start_provider(port: u16) -> (Arc<Provider>, tokio::task::Jo
         issuer: format!("http://{}", listener.local_addr().unwrap()),
         rotated: AtomicBool::new(false),
         confidential: AtomicBool::new(false),
+        exchanges: AtomicUsize::new(0),
         mode: Mutex::new(String::new()),
         claims: Mutex::new(serde_json::Map::new()),
         codes: Mutex::new(HashMap::new()),

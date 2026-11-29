@@ -1,3 +1,5 @@
+mod tenant;
+
 use axum::http::{StatusCode, header};
 use reqwest::Method;
 use serde_json::{Value, json};
@@ -348,7 +350,7 @@ async fn organization_transfer_rechecks_source_and_destination_authority() {
             "team",
             "private",
             vec![RepositoryMember {
-                subject: "bob-id".into(),
+                account: h.account_id("bob-id").await,
                 name: "Bob".into(),
                 access: RepositoryAccess::Admin,
             }],

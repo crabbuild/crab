@@ -40,13 +40,16 @@ async fn exercise(browser: Option<Browser>) {
     *h.provider.mode.lock().await = String::new();
 
     let members = format!("{REPO}/members");
+    let alice_account = h.account_id("alice-id").await;
+    let bob_account = h.account_id("bob-id").await;
+    let carol_account = h.account_id("carol-id").await;
     let roster = |version: Value, carol: &str| {
         json!({
             "expected_revision":version, "groups": [],
             "members":[
-                {"subject":"alice-id","name":"Alice","access":"admin"},
-                {"subject":"bob-id","name":"Bob","access":"write"},
-                {"subject":"carol-id","name":"Carol","access":carol}
+                {"account":alice_account,"name":"Alice","access":"admin"},
+                {"account":bob_account,"name":"Bob","access":"write"},
+                {"account":carol_account,"name":"Carol","access":carol}
             ]
         })
     };

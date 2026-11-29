@@ -21,12 +21,12 @@ async fn native_browser_maintainer_edits_topics_description_and_merge_options() 
             "private",
             vec![
                 RepositoryMember {
-                    subject: "alice-id".into(),
+                    account: h.account_id("alice-id").await,
                     name: "Alice".into(),
                     access: RepositoryAccess::Admin,
                 },
                 RepositoryMember {
-                    subject: "bob-id".into(),
+                    account: h.account_id("bob-id").await,
                     name: "Bob".into(),
                     access: RepositoryAccess::Maintain,
                 },

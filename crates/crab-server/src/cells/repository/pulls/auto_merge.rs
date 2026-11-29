@@ -7,16 +7,17 @@ mod priority;
 mod window;
 pub(crate) use priority::Priority;
 
-const ACTIVE: &str = "collaboration/v1/auto-merge/active/";
+pub(in crate::cells::repository) const ACTIVE: &str = "collaboration/v1/auto-merge/active/";
 const QUEUE: &str = "collaboration/v1/merge-queue/";
 const QUEUE_SEQUENCE: &str = "collaboration/v1/merge-queue-sequence";
-const STOPPED: &str = "collaboration/v1/auto-merge/stopped/";
+pub(in crate::cells::repository) const STOPPED: &str = "collaboration/v1/auto-merge/stopped/";
 pub(crate) const PAGE: usize = 32;
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub(crate) struct Job {
     pub pull: u64,
     pub id: Uuid,
+    pub account: Uuid,
     pub actor: RepositoryAuthor,
     pub base_ref: String,
     pub head_ref: String,
@@ -501,6 +502,7 @@ impl Mutation for Edit {
                 validate_oid(&job.head_oid)?;
                 validate_oid(&job.initial_base_oid)?;
                 if job.id.is_nil()
+                    || job.account.is_nil()
                     || job.queue.is_some()
                     || job
                         .tracked_head

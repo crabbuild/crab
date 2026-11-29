@@ -282,7 +282,10 @@ async fn enable(
             merge::message(input.method, &input.message, number, head)
         }
     };
-    if durable_principal(&server, &repo, actor.clone())
+    let account = crate::repository::access::credential_account(&server, &principal)
+        .await?
+        .ok_or(Error::NotFound)?;
+    if durable_principal(&server, &repo, account, actor.clone())
         .await?
         .is_none()
     {
@@ -296,8 +299,7 @@ async fn enable(
     if let Some(saved) = current(&server, &repo, number).await?
         && saved.job.id == input.request_id
     {
-        if saved.job.actor.issuer != actor.issuer
-            || saved.job.actor.subject != actor.subject
+        if saved.job.account != account
             || saved.job.method != input.method
             || saved.job.uses_queue() != input.queue
             || saved.job.when_ready != input.when_ready
@@ -368,6 +370,7 @@ async fn enable(
             job: Box::new(Job {
                 pull: number,
                 id: input.request_id,
+                account,
                 actor: (&actor).into(),
                 base_ref: pull.base_ref.clone(),
                 head_ref: pull.head_ref.clone(),
@@ -468,9 +471,16 @@ async fn stop(server: &Server, repo: &Repository, pull: u64, id: Uuid, reason: S
 async fn durable_principal(
     server: &Server,
     repo: &Repository,
+    account: Uuid,
     actor: Identity,
 ) -> Result<Option<Principal>> {
-    match app::membership(server, &Principal::auto_merge(repo.id, actor), repo).await {
+    match app::membership(
+        server,
+        &Principal::auto_merge(repo.id, account, actor),
+        repo,
+    )
+    .await
+    {
         Ok(grant) => Ok(grant
             .principal
             .can_write(repo.id)

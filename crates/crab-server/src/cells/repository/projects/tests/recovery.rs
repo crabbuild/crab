@@ -49,6 +49,9 @@ async fn same_item_conflicts_preserve_the_winner_and_deletion_fences_stale_creat
     .await;
     let requests = ["Alice", "Bob"].map(|name| Request {
         request_id: Uuid::now_v7(),
+        authority: crate::auth::AccountAuthority::Account {
+            account: Uuid::from_u128(if name == "Alice" { 1 } else { 2 }),
+        },
         actor: RepositoryAuthor {
             subject: name.into(),
             name: name.into(),

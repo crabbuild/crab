@@ -84,22 +84,73 @@ membership. Both publish the catalog revision and durable audit event. Servers
 refresh the catalog periodically; already-admitted operations can finish under
 their captured membership.
 
-Operators can suspend sign-in, browser sessions, and their derived Git and LFS
-credentials for a subject from this deployment's configured identity provider.
+Operators suspend a stable account UUID across its login identities, browser
+sessions, personal tokens, S3 keys and derived Git/LFS credentials. The global
+operator hold is independent of original-client SCIM provisioning.
 Run these through the private management listener on a current replica:
 
 ```sh
-crab-server --config /etc/crab/server.toml accounts status --subject SUBJECT
-crab-server --config /etc/crab/server.toml accounts suspend --subject SUBJECT --expected-revision 0
-crab-server --config /etc/crab/server.toml accounts reactivate --subject SUBJECT --expected-revision 1
+crab-server --config /etc/crab/server.toml accounts status --account ACCOUNT_UUID
+crab-server --config /etc/crab/server.toml accounts suspend --account ACCOUNT_UUID --expected-revision 0
+crab-server --config /etc/crab/server.toml accounts reactivate --account ACCOUNT_UUID --expected-revision 1
 ```
 
-Use the revision returned by `status`. The numbers above are for a subject's
+Use the revision returned by `status`. The numbers above are for an account's
 first suspension and reactivation. A conflict calls for reading current status
 before retrying. After suspension, new requests using browser or Git credentials
 fail across replicas. Reactivation requires a fresh sign-in. Repository and
 organization membership are managed through their existing controls. Coordinate
 replacement of all replicas before using account suspension.
+
+Before deploying the UUID lifecycle cutover, stop every old serving replica and
+SCIM writer. Retained `.crab/http-server/v1/accounts/<hash>` records close the
+public listener and readiness until their complete inventory is certified. An
+empty retained namespace needs no migration write. Keep the original provider
+registration and mounted secret references fixed during preparation; receipts
+bind that source without copying secrets. New credentials use
+`.crab/http-server/v2/auth`; existing sessions, PATs, S3 keys and Git tokens must
+be replaced after cutover. The existing SCIM users/groups and pending changes
+remain in their original namespace.
+
+Use `accounts preparation-status [--after HASH]` to inspect eight entries at a
+time. The report gives `source`, original byte `digest`, destination account if
+mapped, and preparation status. Review every page. Recover each opaque hash's
+exact issuer/subject from trusted records, then match the immutable existing
+Directory account origin. Preparation never enrolls accounts, including when
+Directory's configured-client preparation already fences new origins. Unknown,
+ambiguous or malformed sources stay closed and require operator recovery; do
+not delete records or invent an active default to unblock admission.
+
+`accounts prepare --input-file lifecycle.json` accepts at most eight mappings:
+
+```json
+{
+  "expected_source": "SOURCE_FROM_STATUS",
+  "actor": "REGISTERED_OPERATOR_ACCOUNT_UUID",
+  "reason": "Preserve reviewed retained lifecycle authority",
+  "writers_drained": true,
+  "mappings": [{
+    "identity": {"issuer": "https://id.example", "subject": "EXACT_SUBJECT"},
+    "account": "EXISTING_ACCOUNT_UUID",
+    "expected_digest": "ORIGINAL_BYTE_DIGEST_FROM_STATUS"
+  }]
+}
+```
+
+Retain the exact input to recover an interrupted copy. Immutable intent receipts
+precede the exact UUID-global and qualified provisioning targets. Copying
+preserves the revision, operator suspension, SCIM ID/version/active state and
+original bytes. Conflicting targets or changed originals are refused.
+
+After every entry reports `prepared`, run `accounts certify --input-file
+certificate.json` repeatedly with the same `expected_source`, registered
+`actor`, `reason`, `writers_drained: true`, and the returned `expected_revision`
+(start at zero). Each call advances at most eight source records; a complete
+capture and matching second pass are required. Repeating a lost call's expected
+revision returns its committed checkpoint. The public gate reopens only when
+`complete` is true and catalog/import preparation also passed. Original writers
+must remain stopped; certification is a migration admission proof, while every
+credential use still reads current UUID and provisioning revisions.
 
 Back-channel logout accepts signed, subject-scoped OIDC Logout Tokens. Test with
 a dedicated identity: sign in twice, issue a Git token, deliver logout, and verify

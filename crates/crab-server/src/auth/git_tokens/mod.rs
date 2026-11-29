@@ -143,7 +143,7 @@ impl Authentication {
             .ok()?
             .0;
         let record: StoredGitToken = serde_json::from_slice(&body).ok()?;
-        if record.format != 2 || record.repository_id.is_nil() {
+        if record.format != 3 || record.account.is_nil() || record.repository_id.is_nil() {
             return None;
         }
         if record.expires_at <= now_epoch().ok()? {
@@ -156,6 +156,9 @@ impl Authentication {
         let session = self
             .load_session_scoped(record.session_key, Some(token_key))
             .await?;
+        if session.account != record.account {
+            return None;
+        }
         let token = Arc::new(GitToken {
             repository_id: record.repository_id,
             session,
@@ -195,7 +198,8 @@ impl Authentication {
     ) -> Result<(), AuthError> {
         let state = &self.state;
         let record = StoredGitToken {
-            format: 2,
+            format: 3,
+            account: token.session.account,
             repository_id: token.repository_id,
             session_key: token.session.session_key,
             owner: token.owner.clone(),
@@ -212,7 +216,7 @@ impl Authentication {
             )
             .await?;
         if let Err(error) = self
-            .attach_git_token(state, token.session.session_key, token_key)
+            .attach_git_token(state, &token.session, token_key)
             .await
         {
             let _ = state
@@ -227,10 +231,10 @@ impl Authentication {
     async fn attach_git_token(
         &self,
         state: &AuthState,
-        session_key: Key,
+        parent: &Session,
         token_key: Key,
     ) -> Result<(), AuthError> {
-        let path = state.path("sessions", &session_key);
+        let path = state.path("account-sessions", &parent.session_key);
         for _ in 0..STATE_CAS_ATTEMPTS {
             let (body, etag) = state
                 .store
@@ -241,7 +245,11 @@ impl Authentication {
                     other => AuthError::Storage(other),
                 })?;
             let mut session: StoredSession = serde_json::from_slice(&body)?;
-            if session.expires_at <= now_epoch()? {
+            if session.format != 3
+                || session.account.is_nil()
+                || session.account != parent.account
+                || session.expires_at <= now_epoch()?
+            {
                 return Err(AuthError::Invalid);
             }
             if session.git_tokens.contains(&token_key) {
@@ -266,7 +274,7 @@ impl Authentication {
 
     pub(super) async fn remove_git_tokens(&self, session: &Arc<Session>) -> Result<(), AuthError> {
         let state = &self.state;
-        let session_path = state.path("sessions", &session.session_key);
+        let session_path = state.path("account-sessions", &session.session_key);
         let mut token_keys = None;
         for _ in 0..STATE_CAS_ATTEMPTS {
             let (body, etag) = state
@@ -278,6 +286,9 @@ impl Authentication {
                     other => AuthError::Storage(other),
                 })?;
             let mut stored: StoredSession = serde_json::from_slice(&body)?;
+            if stored.format != 3 || stored.account != session.account {
+                return Err(AuthError::Invalid);
+            }
             let keys = std::mem::take(&mut stored.git_tokens);
             match state
                 .store

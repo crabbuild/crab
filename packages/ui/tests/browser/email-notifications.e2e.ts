@@ -8,6 +8,7 @@ test("email settings explain verification and recover from a stale preference", 
     route.fulfill({
       json: {
         authenticated: true,
+        account: "01900000-0000-7000-8000-000000000502",
         mode: "oidc",
         csrf: "fixture-csrf",
         user: {

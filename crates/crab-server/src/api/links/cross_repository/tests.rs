@@ -72,13 +72,13 @@ impl Repo {
 
     async fn set_bob_access(&self, h: &Harness, access: Option<RepositoryAccess>) {
         let mut members = vec![RepositoryMember {
-            subject: "alice-id".into(),
+            account: h.account_id("alice-id").await,
             name: "Alice".into(),
             access: RepositoryAccess::Admin,
         }];
         if let Some(access) = access {
             members.push(RepositoryMember {
-                subject: "bob-id".into(),
+                account: h.account_id("bob-id").await,
                 name: "Bob".into(),
                 access,
             });

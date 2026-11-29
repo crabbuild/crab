@@ -57,6 +57,7 @@ test("repository metadata can be managed and assigned to an issue", async ({
       return route.fulfill({
         json: {
           authenticated: true,
+          account: null,
           mode: "local",
           user: null,
           csrf: null,

@@ -343,13 +343,47 @@ async fn establish_session(
     verified_email: Option<String>,
 ) -> Result<Response, AuthError> {
     let auth = server.auth.as_ref().ok_or(AuthError::Invalid)?;
+    if auth
+        .provisioning_state(&identity.subject)
+        .await?
+        .suspended(auth.state.require_provisioning)
+    {
+        return Err(AuthError::Suspended);
+    }
+    let account = async {
+        let cells = server.cells().ok_or(app::Error::CellUnavailable)?;
+        let accounts = app::command_output(
+            cells
+                .command::<crate::cells::directory::RegisterAccounts>(
+                    Address::Directory,
+                    app::mutation_identity()?,
+                    vec![IdentityKey {
+                        issuer: identity.issuer.clone(),
+                        subject: identity.subject.clone(),
+                    }],
+                )
+                .await,
+        )?;
+        match accounts.as_slice() {
+            [account] if !account.is_nil() => Ok(*account),
+            _ => Err(app::Error::CellContract(
+                "Verified account registration returned an invalid result",
+            )),
+        }
+    }
+    .await
+    .map_err(|error| AuthError::Authority(Box::new(error)))?;
+    if auth.account_state(account).await?.suspended {
+        return Err(AuthError::Suspended);
+    }
     if server.email.is_some() {
-        bind_email(server, auth, &identity, verified_email).await?;
+        bind_email(server, auth, account, &identity, verified_email).await?;
     }
     let now = now_epoch()?;
     let token = CsrfToken::new_random_len(32);
     let session_key = key(token.secret());
     let session = Arc::new(Session {
+        account,
         groups,
         identity,
         csrf: CsrfToken::new_random_len(32).secret().clone(),
@@ -378,10 +412,16 @@ async fn establish_session(
 async fn bind_email(
     server: &Server,
     auth: &Authentication,
+    account: uuid::Uuid,
     identity: &Identity,
     address: Option<String>,
 ) -> Result<(), AuthError> {
-    if auth.account_state(&identity.subject).await?.suspended {
+    if auth.account_state(account).await?.suspended
+        || auth
+            .provisioning_state(&identity.subject)
+            .await?
+            .suspended(auth.state.require_provisioning)
+    {
         return Err(AuthError::Suspended);
     }
     let result = async {
@@ -611,6 +651,7 @@ pub(crate) struct SessionIdentity {
 pub(crate) struct SessionResponse {
     authenticated: bool,
     mode: SessionMode,
+    account: Option<uuid::Uuid>,
     user: Option<SessionIdentity>,
     csrf: Option<String>,
     can_sign_up: bool,
@@ -635,13 +676,21 @@ pub(crate) async fn session(
         .auth
         .as_ref()
         .is_some_and(Authentication::can_sign_up);
-    let avatar = match (crate::app::account(&principal).ok(), server.cells()) {
-        (Some(identity), Some(cells)) => crate::app::query_output(
+    let account = if crate::app::account(&principal).is_ok() {
+        crate::repository::access::credential_account(&server, &principal)
+            .await
+            .ok()
+            .flatten()
+    } else {
+        None
+    };
+    let avatar = match (account, server.cells()) {
+        (Some(account), Some(cells)) => crate::app::query_output(
             cells
                 .query::<crate::cells::directory::avatar::GetOwnAvatar>(
                     crate::cells::Address::Directory,
                     None,
-                    identity,
+                    account,
                 )
                 .await,
         )
@@ -653,6 +702,7 @@ pub(crate) async fn session(
         SessionResponse {
             authenticated: true,
             mode: SessionMode::Local,
+            account,
             user: None,
             csrf: None,
             can_sign_up: false,
@@ -662,6 +712,7 @@ pub(crate) async fn session(
         SessionResponse {
             authenticated: true,
             mode,
+            account,
             // Keep the HTTP projection explicit so future private identity
             // fields cannot enter the browser session through serialization.
             user: Some(SessionIdentity {
@@ -677,6 +728,7 @@ pub(crate) async fn session(
         SessionResponse {
             authenticated: false,
             mode,
+            account: None,
             user: None,
             csrf: None,
             can_sign_up,
@@ -701,5 +753,7 @@ pub(crate) async fn logout(
         .into_response())
 }
 
+#[cfg(test)]
+mod project_accounts_tests;
 #[cfg(test)]
 mod tests;

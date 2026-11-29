@@ -81,7 +81,7 @@ async fn default_access(
     Extension(principal): Extension<Principal>,
     Path(id): Path<Uuid>,
 ) -> Result<Json<projects::DefaultAccessPreview>> {
-    let actor = actor(&server, &principal).await?;
+    let actor = actor(&server, &principal, id).await?;
     let cells = server.cells().ok_or(Error::CellUnavailable)?;
     let preview = cells
         .query::<projects::GetDefaultAccess>(
@@ -100,7 +100,7 @@ async fn access(
     Extension(principal): Extension<Principal>,
     Path((id, project)): Path<(Uuid, Uuid)>,
 ) -> Result<Json<Value>> {
-    let actor = actor(&server, &principal).await?;
+    let actor = actor(&server, &principal, id).await?;
     let cells = server.cells().ok_or(Error::CellUnavailable)?;
     let read = || async {
         let actor = authority::viewer(&server, &principal, id, actor).await?;
@@ -313,7 +313,7 @@ async fn detail(
     Extension(principal): Extension<Principal>,
     Path((id, selected)): Path<(Uuid, Uuid)>,
 ) -> Result<Json<Value>> {
-    let actor = actor(&server, &principal).await?.into();
+    let actor = actor(&server, &principal, id).await?.into();
     let view = project(&server, &principal, id, actor, selected).await?;
     let profiles = app::query_output(
         server
@@ -604,7 +604,7 @@ async fn candidates(
     Path((id, selected)): Path<(Uuid, Uuid)>,
     Query(input): Query<CandidateFilter>,
 ) -> Result<Json<Value>> {
-    let actor = actor(&server, &principal).await?.into();
+    let actor = actor(&server, &principal, id).await?.into();
     let view = project(&server, &principal, id, actor, selected).await?;
     if !view.can_manage || !view.repositories.contains(&input.repository) {
         return Err(Error::NotFound);
@@ -648,7 +648,7 @@ async fn submit(
     input: Submission,
     cancel: bool,
 ) -> Result<Json<projects::Outcome>> {
-    let actor = actor(&server, &principal).await?;
+    let actor = actor(&server, &principal, id).await?;
     if matches!(input.command, Command::CreateIssue { .. }) {
         return issue_creation::submit(server, principal, id, actor, input, cancel)
             .await
@@ -862,7 +862,7 @@ async fn submit_change(
         }
         _ => None,
     };
-    app::account(principal)?;
+    super::actor(server, principal, id).await?;
     if policy.is_some_and(tokio_util::sync::CancellationToken::is_cancelled) {
         return Err(Error::MergeBusy);
     }
