@@ -168,9 +168,14 @@ debug = 0
 strip = "symbols"
 
 [profile.dev]
-# Keep debug builds fast; full debug info only when profiling.
+# Line tables keep file:line backtraces at a fraction of full debuginfo's size,
+# link time, and rustc memory; dependencies carry none. For a debugger session,
+# run with CARGO_PROFILE_DEV_DEBUG=true.
 opt-level = 0
-debug = true
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
 
 [patch.crates-io]
 nfs3_server = { path = "vendor/nfs3_server" }
