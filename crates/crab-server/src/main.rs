@@ -9,9 +9,15 @@ mod cli;
 #[global_allocator]
 static ALLOCATOR: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 
-#[tokio::main]
-async fn main() -> crab_server::Result<()> {
-    cli::run().await
+fn main() -> crab_server::Result<()> {
+    // Native Git publication can exceed Tokio's default worker stack. Keep
+    // valid pushes from aborting the process, including in unoptimized builds.
+    const WORKER_STACK_BYTES: usize = 8 * 1024 * 1024;
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .thread_stack_size(WORKER_STACK_BYTES)
+        .enable_all()
+        .build()?;
+    runtime.block_on(cli::run())
 }
 
 #[cfg(test)]

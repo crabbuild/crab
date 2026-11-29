@@ -194,7 +194,13 @@ scim_token_file = {scim_key:?}
 
 fn server_command(binary: &Path, config: &Path) -> Command {
     let mut command = Command::new(binary);
-    command.arg("--config").arg(config).kill_on_drop(true);
+    // The protocol test runner enlarges its own stacks. The executable must
+    // prove its defaults, or CI can hide a crashing receive path.
+    command
+        .arg("--config")
+        .arg(config)
+        .env_remove("RUST_MIN_STACK")
+        .kill_on_drop(true);
     command
 }
 
