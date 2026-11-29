@@ -2699,6 +2699,7 @@ main {
 }
 .discussion-create-layout {
   row-gap: --spacing(4);
+  grid-template-rows: min-content 1fr;
 }
 .discussion-create-actions {
   min-width: 0;
@@ -2729,6 +2730,13 @@ main {
 }
 .creation-metadata .metadata-assignees li {
   min-width: 0;
+}
+.creation-projects {
+  display: grid;
+  gap: --spacing(1.5);
+  padding-inline: --spacing(2.5);
+  margin: 0;
+  list-style: none;
 }
 .assignee-avatars {
   display: inline-flex;
@@ -3326,6 +3334,9 @@ main {
   .discussion-create-layout > .discussion-metadata {
     grid-row: auto;
     grid-column: auto;
+  }
+  .discussion-create-layout {
+    grid-template-rows: none;
   }
 }
 

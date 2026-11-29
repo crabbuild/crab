@@ -13,6 +13,11 @@ import type { Issue } from "./model";
 import type { IssueTemplate } from "./templates";
 import type { MilestoneChoice } from "@/features/milestones/choices";
 import {
+  FinishIssueCreation,
+  IssueCreationSettings,
+  type IssueSettings,
+} from "./creation-settings";
+import {
   completeForm,
   formMarkdown,
   initialAnswers,
@@ -41,6 +46,11 @@ export function NewIssue({
     template?.content.format === "markdown" ? template.content.body : "",
   );
   const [answers, setAnswers] = useState(() => initialAnswers(fields ?? []));
+  const [settings, setSettings] = useState<IssueSettings>({
+    type: null,
+    projects: [],
+  });
+  const [created, setCreated] = useState<Issue>();
   const [metadata, setMetadata] = useState<MetadataDraft>({
     labels: template?.labels ?? [],
     assignees: template?.assignees ?? [],
@@ -52,9 +62,27 @@ export function NewIssue({
     repo,
     kind: "issues",
     csrf,
-    onCreated: (issue) =>
-      navigate(repoHref(repo, { view: "issues", issue: String(issue.number) })),
+    onCreated: (issue) => {
+      if (
+        !("transferred" in issue) &&
+        (settings.type || settings.projects.length)
+      )
+        setCreated(issue);
+      else
+        navigate(
+          repoHref(repo, { view: "issues", issue: String(issue.number) }),
+        );
+    },
   });
+  if (created)
+    return (
+      <FinishIssueCreation
+        repo={repo}
+        csrf={csrf}
+        issue={created}
+        settings={settings}
+      />
+    );
   return (
     <section className="issues-page">
       <Link href={chooser ?? repoHref(repo, { view: "issues" })}>
@@ -85,6 +113,14 @@ export function NewIssue({
           )
         }
         metadata={metadata}
+        metadataFields={
+          <IssueCreationSettings
+            repo={repo}
+            value={settings}
+            onChange={setSettings}
+            disabled={creation.locked}
+          />
+        }
         onMetadata={setMetadata}
         disabled={creation.locked}
         error={creation.error}

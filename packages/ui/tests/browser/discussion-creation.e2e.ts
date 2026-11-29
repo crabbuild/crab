@@ -1,131 +1,11 @@
+import { mockDiscussionCreation } from "./discussion-creation-fixture";
 import { expect, test, type Page } from "@playwright/test";
-import { mockPullRequest } from "./pulls/fixture";
 import { emptyIssueTemplates } from "./fixtures";
 import {
   expectNoAccessibilityViolations,
   selectDarkTheme,
 } from "./accessibility";
-import type { CreationSelection } from "@/components/discussion/create/metadata";
 
-interface Input {
-  request_id: string;
-  title: string;
-  body: string;
-  draft?: boolean;
-  metadata: CreationSelection;
-}
-async function fixture(
-  page: Page,
-  kind: "issues" | "pulls",
-  failures: "lost" | "rejected" | "none",
-) {
-  const base = await mockPullRequest(page);
-  const writes: Input[] = [];
-  let created: Input | undefined;
-  let effects = 0;
-  const label = {
-    id: 1,
-    name: "bug",
-    color: "1d76db",
-    description: "Confirmed defect",
-    version: 1,
-    created_at: 1_700_000_000_000,
-    updated_at: 1_700_000_000_000,
-  };
-  const person = {
-    id: "00000000-0000-4000-8000-000000000001",
-    name: "Local operator",
-    profile: null,
-  };
-  const milestone = {
-    number: 1,
-    title: "Release",
-    description: "",
-    state: "open",
-    due_on: null,
-    author: "Alice",
-    open_count: 1,
-    closed_count: 0,
-    version: 1,
-    created_at: 1_700_000_000_000,
-    updated_at: 1_700_000_000_000,
-    closed_at: null,
-  };
-  const detail = () => ({
-    ...base.pull(),
-    number: 2,
-    title: created!.title,
-    body: created!.body,
-    draft: created!.draft ?? false,
-    version: 1,
-    can_label: true,
-    can_assign: true,
-    can_close: true,
-    labels: created!.metadata.label_ids.length ? [label] : [],
-    assignees: created!.metadata.assignee_ids.length ? [person] : [],
-  });
-  await page.route("**/api/repos/team/project/**", async (route) => {
-    const request = route.request();
-    const url = new URL(request.url());
-    const root = "/api/repos/team/project/";
-    if (url.pathname === root + "issues/templates")
-      return route.fulfill({ json: emptyIssueTemplates });
-    if (url.pathname === root + "assignees")
-      return route.fulfill({ json: { items: [person], can_manage: true } });
-    if (url.pathname === root + "labels")
-      return route.fulfill({ json: { items: [label], can_manage: true } });
-    if (url.pathname === root + "discussion-search/milestones")
-      return route.fulfill({ json: { items: [milestone], truncated: false } });
-    if (url.pathname === root + "milestones/1")
-      return route.fulfill({ json: { milestone, can_manage: true } });
-    if (url.pathname === root + "milestones/1/items")
-      return route.fulfill({ json: { items: [], next: null } });
-    if (url.pathname === root + kind && request.method() === "POST") {
-      const input = request.postDataJSON() as Input;
-      writes.push(input);
-      if (failures === "rejected" && writes.length === 1)
-        return route.fulfill({
-          status: 400,
-          headers: { "X-Crab-Write-Outcome": "rejected" },
-          json: {
-            error: {
-              code: "creation_rejected",
-              message: "An initial label is no longer available",
-            },
-          },
-        });
-      if (!created) {
-        created = input;
-        effects++;
-      }
-      if (failures === "lost" && writes.length === 1)
-        return route.abort("failed");
-      if (failures === "lost" && writes.length === 2)
-        return route.fulfill({
-          status: 403,
-          json: {
-            error: {
-              code: "forbidden",
-              message: "Current context is unavailable",
-            },
-          },
-        });
-      return route.fulfill({ status: 201, json: detail() });
-    }
-    if (url.pathname === root + kind + "/2")
-      return route.fulfill({ json: detail() });
-    if (url.pathname === root + kind + "/2/milestone")
-      return route.fulfill({
-        json: {
-          milestone: created!.metadata.milestone ? milestone : null,
-          version: 1,
-          can_manage: true,
-        },
-      });
-    return route.fallback();
-  });
-  return { writes, effects: () => effects };
-}
 async function chooseMetadata(page: Page) {
   await page
     .getByRole("button", { name: "Choose labels", exact: true })
@@ -149,7 +29,7 @@ async function chooseMetadata(page: Page) {
 test("an issue opened from a milestone inherits it through template selection and reload", async ({
   page,
 }) => {
-  const state = await fixture(page, "issues", "none");
+  const state = await mockDiscussionCreation(page, "issues", "none");
   await page.route(
     (url) => url.pathname === "/api/repos/team/project/issues/templates",
     (route) =>
@@ -203,7 +83,7 @@ test("an issue opened from a milestone inherits it through template selection an
 test("the inherited milestone can be removed before creation", async ({
   page,
 }) => {
-  const state = await fixture(page, "issues", "none");
+  const state = await mockDiscussionCreation(page, "issues", "none");
   await page.goto("/team/project/issues/new?initial_milestone=1");
   await page
     .getByRole("button", { name: "Choose milestone", exact: true })
@@ -224,7 +104,7 @@ test("the inherited milestone can be removed before creation", async ({
 test("a failed milestone read blocks the draft until retry resolves it", async ({
   page,
 }) => {
-  const state = await fixture(page, "issues", "none");
+  const state = await mockDiscussionCreation(page, "issues", "none");
   let unavailable = true;
   await page.route(
     (url) => url.pathname === "/api/repos/team/project/milestones/1",
@@ -254,7 +134,7 @@ test("a failed milestone read blocks the draft until retry resolves it", async (
 test("readers explicitly leave milestone context before creating an unassigned issue", async ({
   page,
 }) => {
-  const state = await fixture(page, "issues", "none");
+  const state = await mockDiscussionCreation(page, "issues", "none");
   await page.route(
     (url) => url.pathname === "/api/repos/team/project/assignees",
     (route) => route.fulfill({ json: { items: [], can_manage: false } }),
@@ -284,7 +164,7 @@ for (const width of [1280, 375]) {
     test(`creation metadata layout at ${width}px in ${dark ? "dark" : "light"} theme`, async ({
       page,
     }, testInfo) => {
-      await fixture(page, "issues", "none");
+      await mockDiscussionCreation(page, "issues", "none");
       await page.setViewportSize({ width, height: 900 });
       const longTitle =
         "Release with a long milestone title andSupercalifragilisticexpialidociousUnbrokenTextThatMustWrap";
@@ -345,7 +225,7 @@ for (const width of [1280, 375]) {
 test("a Markdown template prefills an editable issue and keeps the same submission on retry", async ({
   page,
 }) => {
-  const state = await fixture(page, "issues", "lost");
+  const state = await mockDiscussionCreation(page, "issues", "lost");
   await page.route(
     (url) => url.pathname === "/api/repos/team/project/issues/templates",
     (route) =>
@@ -425,7 +305,7 @@ test("a Markdown template prefills an editable issue and keeps the same submissi
 test("a YAML template validates required answers and posts the rendered issue body", async ({
   page,
 }) => {
-  const state = await fixture(page, "issues", "lost");
+  const state = await mockDiscussionCreation(page, "issues", "lost");
   await page.route(
     (url) => url.pathname === "/api/repos/team/project/issues/templates",
     (route) =>
@@ -511,7 +391,7 @@ for (const kind of ["issues", "pulls"] as const) {
   test(`${kind}: creation includes metadata and recovers the original frozen intent after lost replies`, async ({
     page,
   }) => {
-    const state = await fixture(page, kind, "lost");
+    const state = await mockDiscussionCreation(page, kind, "lost");
     if (kind === "pulls")
       await page.setViewportSize({ width: 390, height: 844 });
     await page.goto(
@@ -590,7 +470,7 @@ for (const kind of ["issues", "pulls"] as const) {
   test(`${kind}: a proven rejection requires input review and a fresh creation ID`, async ({
     page,
   }) => {
-    const state = await fixture(page, kind, "rejected");
+    const state = await mockDiscussionCreation(page, kind, "rejected");
     await page.goto(
       `/team/project/${kind === "issues" ? "issues/new" : "compare"}`,
     );

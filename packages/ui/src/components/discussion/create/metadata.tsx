@@ -1,5 +1,5 @@
 import { useId, useRef, useState, type ReactNode } from "react";
-import { ChevronDownIcon, XIcon } from "lucide-react";
+import { SettingsIcon, XIcon } from "lucide-react";
 import type { RepositoryAssignee } from "@/lib/contracts";
 import {
   endpoint,
@@ -50,13 +50,7 @@ export function selection(draft: MetadataDraft): CreationSelection {
   };
 }
 
-function MultiPicker<
-  T extends {
-    id: string | number;
-    name: string;
-    profile?: { handle: string } | null;
-  },
->({
+export function MetadataMultiPicker<T extends { id: string | number }>({
   repo,
   kind,
   title,
@@ -67,9 +61,11 @@ function MultiPicker<
   limit,
   render,
   searchText,
+  choiceName,
+  selectable = () => true,
 }: {
   repo: Repository;
-  kind: "labels" | "assignees";
+  kind: "labels" | "assignees" | "projects";
   title: string;
   label: string;
   chosen: T[];
@@ -78,20 +74,26 @@ function MultiPicker<
   limit: number;
   render: (value: T) => ReactNode;
   searchText: (value: T) => string;
+  choiceName: (value: T) => string;
+  selectable?: (value: T) => boolean;
 }) {
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState("");
+  const [after, setAfter] = useState<string>();
   const input = useRef<HTMLInputElement>(null);
   const id = useId();
-  const catalog = useRequest<{ items: T[] }>(
-    open ? endpoint(repo, kind) : null,
+  const catalog = useRequest<{ items: T[]; next?: string | null }>(
+    open ? endpoint(repo, kind, { after }) : null,
   );
   return (
     <Popover
       open={open}
       onOpenChange={(next) => {
         setOpen(next);
-        if (next) setQuery("");
+        if (next) {
+          setQuery("");
+          setAfter(undefined);
+        }
       }}
     >
       <PopoverTrigger asChild>
@@ -103,7 +105,7 @@ function MultiPicker<
           disabled={disabled}
         >
           {label}
-          <ChevronDownIcon data-icon="inline-end" />
+          <SettingsIcon data-icon="inline-end" />
         </Button>
       </PopoverTrigger>
       {open && (
@@ -167,16 +169,16 @@ function MultiPicker<
                       const checked = chosen.some(
                         (value) => value.id === item.id,
                       );
-                      const available = data.items.some(
-                        (value) => value.id === item.id,
-                      );
+                      const available =
+                        selectable(item) &&
+                        data.items.some((value) => value.id === item.id);
                       return (
                         <FieldLabel
                           className="w-full cursor-pointer rounded-md p-2 hover:bg-accent"
                           key={item.id}
                         >
                           <Checkbox
-                            aria-label={item.profile?.handle ?? item.name}
+                            aria-label={choiceName(item)}
                             checked={checked}
                             disabled={
                               !checked && (!available || chosen.length >= limit)
@@ -204,10 +206,30 @@ function MultiPicker<
                     })}
                     {shown.length === 0 && (
                       <p className="p-2 text-muted-foreground" role="status">
-                        No {kind} match your search.
+                        {kind === "projects" && !query && !after
+                          ? "No projects yet. Create one from the Projects tab."
+                          : `No ${kind} match your search.`}
                       </p>
                     )}
                   </FieldSet>
+                  {data.next && (
+                    <Button
+                      variant="ghost"
+                      className="m-3"
+                      onClick={() => setAfter(data.next ?? undefined)}
+                    >
+                      More {kind}
+                    </Button>
+                  )}
+                  {after && (
+                    <Button
+                      variant="ghost"
+                      className="m-3"
+                      onClick={() => setAfter(undefined)}
+                    >
+                      First page
+                    </Button>
+                  )}
                 </div>
               );
             }}
@@ -251,7 +273,7 @@ function MilestoneDraftPicker({
           disabled={disabled}
         >
           Milestone
-          <ChevronDownIcon data-icon="inline-end" />
+          <SettingsIcon data-icon="inline-end" />
         </Button>
       </PopoverTrigger>
       {open && (
@@ -300,11 +322,13 @@ export function CreationMetadata({
   value,
   onChange,
   disabled,
+  children,
 }: {
   repo: Repository;
   value: MetadataDraft;
   onChange: (value: MetadataDraft) => void;
   disabled: boolean;
+  children?: ReactNode;
 }) {
   const permissions = useRequest<{ can_manage: boolean }>(
     endpoint(repo, "assignees"),
@@ -321,11 +345,14 @@ export function CreationMetadata({
               <header>
                 {!can_manage && <strong>Assignees</strong>}
                 {can_manage && (
-                  <MultiPicker<RepositoryAssignee>
+                  <MetadataMultiPicker<RepositoryAssignee>
                     repo={repo}
                     kind="assignees"
                     title="Assign people"
                     label="Assignees"
+                    choiceName={(person) =>
+                      person.profile?.handle ?? person.name
+                    }
                     chosen={value.assignees}
                     disabled={disabled}
                     limit={10}
@@ -366,11 +393,12 @@ export function CreationMetadata({
               <header>
                 {!can_manage && <strong>Labels</strong>}
                 {can_manage && (
-                  <MultiPicker<RepositoryLabel>
+                  <MetadataMultiPicker<RepositoryLabel>
                     repo={repo}
                     kind="labels"
                     title="Apply labels"
                     label="Labels"
+                    choiceName={(label) => label.name}
                     chosen={value.labels}
                     disabled={disabled}
                     limit={20}
@@ -413,6 +441,7 @@ export function CreationMetadata({
                 {value.milestone?.title ?? "No milestone"}
               </p>
             </section>
+            {can_manage && children}
           </>
         )}
       </Result>

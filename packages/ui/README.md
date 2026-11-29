@@ -13,6 +13,13 @@ sidebar, and is submitted with the issue in one creation request. Assigning it
 requires triage access. Unavailable milestone reads show an error instead of
 silently creating an unassigned issue.
 
+The new-issue sidebar also selects an issue type and repository projects.
+Issue types come from the repository's organization; project membership requires
+Write access. After the issue is created, its type and projects are saved through
+their existing settings commands before opening the issue. If a setting fails,
+the page identifies the created issue and retries only the remaining settings;
+Project response recovery uses the saved Project submission.
+
 ## Design system
 
 `src/styles/globals.css` owns the theme for both product CSS and Tailwind/shadcn
