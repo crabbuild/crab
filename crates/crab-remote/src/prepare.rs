@@ -393,12 +393,15 @@ impl PreparedContent {
             )?;
         }
         for artifact in &shards {
-            let dependencies = shard_xorbs
+            let mut dependencies = shard_xorbs
                 .remove(&artifact.protocol_hash)
                 .unwrap_or_default()
                 .into_iter()
                 .map(|hash| crab_xet::hash::MerkleHash::from(hash).hex())
-                .collect();
+                .collect::<Vec<_>>();
+            // Catalog closures use serialized identity order; Xet's word-ordered
+            // hex does not preserve the raw digest-byte order of the set above.
+            dependencies.sort_unstable();
             catalog.insert_shard(
                 crab_xet::hash::MerkleHash::from(artifact.protocol_hash).hex(),
                 ShardCatalogEntry::new(artifact.size, dependencies),
