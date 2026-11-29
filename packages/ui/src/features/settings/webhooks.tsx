@@ -2,7 +2,7 @@ import { Badge } from "@/components/ui/badge";
 import { Disclosure } from "@/components/ui/collapsible";
 import { Checkbox } from "@/components/ui/checkbox";
 import { FieldSelect } from "@/components/ui/field-select";
-import { useState, type FormEvent } from "react";
+import { useId, useState, type FormEvent } from "react";
 import { useSubmission } from "@/components/discussion/hooks";
 import { useMutation } from "@/components/discussion/mutations";
 import { Link } from "@/components/navigation/link";
@@ -16,16 +16,31 @@ import {
   FieldSet,
 } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
+import { RadioGroup, RadioGroupItem } from "@/components/ui/radio-group";
 import { endpoint, useRequest, type Repository } from "@/lib/api";
 import { short } from "@/lib/format";
 import { repoHref } from "@/lib/repository-route";
 
 const eventOptions = [
-  ["push", "Git pushes"],
-  ["pull_request", "Pull requests"],
-  ["issues", "Issues"],
-  ["issue_comment", "Issue and pull request comments"],
-  ["pull_request_review", "Pull request reviews"],
+  ["push", "Git pushes", "Branch and tag changes made in Crab."],
+  ["create", "Branch and tag creation", "New branches and tags made in Crab."],
+  ["delete", "Branch and tag deletion", "Deleted branches and tags in Crab."],
+  [
+    "pull_request",
+    "Pull requests",
+    "Opened, edited, closed, reopened, draft status, and head updates.",
+  ],
+  ["issues", "Issues", "Opened, edited, closed, and reopened issues."],
+  [
+    "issue_comment",
+    "Issue and pull request comments",
+    "Created and edited conversation comments.",
+  ],
+  [
+    "pull_request_review",
+    "Pull request reviews",
+    "Submitted, edited, and dismissed published reviews.",
+  ],
 ] as const;
 type WebhookEvent = (typeof eventOptions)[number][0];
 type EventFlags = Record<WebhookEvent, boolean>;
@@ -33,6 +48,8 @@ type Subscription = { id: string; active?: boolean } & EventFlags;
 
 const deliveryLabels: Record<WebhookEvent, string> = {
   push: "Push",
+  create: "Branch or tag created",
+  delete: "Branch or tag deleted",
   pull_request: "Pull request",
   issues: "Issue",
   issue_comment: "Comment",
@@ -42,6 +59,7 @@ const deliveryLabels: Record<WebhookEvent, string> = {
 type Delivery = {
   id: string;
   event: WebhookEvent;
+  ref?: string | null;
   action: string | null;
   issue: number | null;
   pull: number | null;
@@ -599,6 +617,11 @@ export function OutboundWebhooks({
                                 </Button>
                               )}
                             </div>
+                            {delivery.ref && (
+                              <code className="wrap-anywhere text-sm">
+                                {delivery.ref}
+                              </code>
+                            )}
                             {href && (
                               <Link
                                 href={`${href}${anchor}`}
@@ -666,37 +689,92 @@ export function OutboundWebhooks({
   );
 }
 
-function EventCheckboxes({
+function EventSelection({
   events,
+  pending,
   onChange,
 }: {
   events: EventFlags;
+  pending: boolean;
   onChange: (next: EventFlags) => void;
 }) {
+  const id = useId();
+  const [selection, setSelection] = useState(() =>
+    eventOptions.every(([event]) => events[event])
+      ? "all"
+      : events.push && eventOptions.slice(1).every(([event]) => !events[event])
+        ? "push"
+        : "custom",
+  );
+
+  function select(value: string) {
+    setSelection(value);
+    if (value === "custom") return;
+    onChange({
+      push: true,
+      create: value === "all",
+      delete: value === "all",
+      pull_request: value === "all",
+      issues: value === "all",
+      issue_comment: value === "all",
+      pull_request_review: value === "all",
+    });
+  }
+
   return (
     <FieldSet className="gap-3">
-      <FieldLegend variant="label">Events</FieldLegend>
-      {eventOptions.map(([event, label]) => (
-        <div key={event} className="grid gap-1">
-          <label className="flex items-center gap-2 text-sm">
-            <Checkbox
-              checked={events[event]}
-              onCheckedChange={(checked) =>
-                onChange({
-                  ...events,
-                  [event]: checked === true,
-                })
-              }
-            />{" "}
+      <FieldLegend id={id} variant="label">
+        Which events should trigger this webhook?
+      </FieldLegend>
+      <RadioGroup
+        aria-labelledby={id}
+        value={selection}
+        onValueChange={select}
+        disabled={pending}
+      >
+        {[
+          ["push", "Just Git pushes"],
+          ["all", "Send all supported events"],
+          ["custom", "Let me select individual events"],
+        ].map(([value, label]) => (
+          <label key={value} className="flex items-center gap-2 text-sm">
+            <RadioGroupItem value={value} />
             {label}
           </label>
-          {event === "push" && (
-            <FieldDescription className="ps-5">
-              Includes branch and tag changes made in Crab.
-            </FieldDescription>
+        ))}
+      </RadioGroup>
+      <FieldDescription>
+        Choose from pushes, branch and tag creation/deletion, pull requests,
+        issues, comments, and reviews. New event types require updating your
+        selection.
+      </FieldDescription>
+      {selection === "custom" && (
+        <div className="grid gap-3 ps-6">
+          {eventOptions.map(([event, label, description]) => (
+            <div key={event} className="grid gap-1">
+              <label className="flex items-center gap-2 text-sm">
+                <Checkbox
+                  checked={events[event]}
+                  disabled={pending}
+                  aria-describedby={`${id}-${event}`}
+                  onCheckedChange={(checked) =>
+                    onChange({ ...events, [event]: checked === true })
+                  }
+                />
+                {label}
+              </label>
+              <FieldDescription id={`${id}-${event}`} className="ps-6">
+                {description}
+              </FieldDescription>
+            </div>
+          ))}
+          {!Object.values(events).some(Boolean) && (
+            <p role="status" className="text-sm text-destructive">
+              Choose at least one event.
+            </p>
           )}
         </div>
-      ))}
+      )}
     </FieldSet>
   );
 }
@@ -717,6 +795,8 @@ function CreateWebhookForm({
   const [active, setActive] = useState(true);
   const [events, setEvents] = useState<EventFlags>({
     push: true,
+    create: false,
+    delete: false,
     pull_request: true,
     issues: false,
     issue_comment: false,
@@ -764,7 +844,7 @@ function CreateWebhookForm({
         />{" "}
         Active (deliver events to this webhook)
       </label>
-      <EventCheckboxes events={events} onChange={setEvents} />
+      <EventSelection events={events} pending={pending} onChange={setEvents} />
       <div className="flex flex-wrap gap-2">
         <Button
           type="submit"
@@ -808,6 +888,8 @@ function ManagedWebhookForm({
   const [rotateSecret, setRotateSecret] = useState(false);
   const [events, setEvents] = useState<EventFlags>({
     push: subscription.push,
+    create: subscription.create,
+    delete: subscription.delete,
     pull_request: subscription.pull_request,
     issues: subscription.issues,
     issue_comment: subscription.issue_comment,
@@ -852,7 +934,7 @@ function ManagedWebhookForm({
         />{" "}
         Active (deliver events to this webhook)
       </label>
-      <EventCheckboxes events={events} onChange={setEvents} />
+      <EventSelection events={events} pending={pending} onChange={setEvents} />
       <div className="grid gap-1">
         <label className="flex items-center gap-2 text-sm">
           <Checkbox
@@ -891,6 +973,8 @@ function EventsForm({
   const requestId = useSubmission();
   const [events, setEvents] = useState<EventFlags>({
     push: subscription?.push ?? true,
+    create: subscription?.create ?? false,
+    delete: subscription?.delete ?? false,
     pull_request: subscription?.pull_request ?? true,
     issues: subscription?.issues ?? false,
     issue_comment: subscription?.issue_comment ?? false,
@@ -907,7 +991,7 @@ function EventsForm({
   }
   return (
     <form className="grid gap-4 p-4" onSubmit={submit}>
-      <EventCheckboxes events={events} onChange={setEvents} />
+      <EventSelection events={events} pending={pending} onChange={setEvents} />
       {subscription && (
         <p className="text-sm text-muted-foreground">
           Saving replaces the signing secret and cancels outstanding deliveries

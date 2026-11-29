@@ -5988,6 +5988,13 @@ and delete outbound webhooks directly in **Settings → Webhooks**, and operator
 can also pre-approve up to 20 repository destinations in server configuration.
 Each repository supports up to 20 webhooks total.
 
+Choose **Just Git pushes**, **Send all supported events**, or **Let me select
+individual events** in the create and edit forms. Individual selection covers
+pushes, branch/tag creation and deletion, pull requests, issues, issue/PR comments,
+and published PR reviews, with an explanation of each event's actions. At least
+one event is required. All supported events selects those seven types; newly
+added event types require an explicit settings update. Existing subscriptions keep their saved selection.
+
 - **Repository-managed webhooks**: Created in **Settings → Webhooks** (or via
   `POST /api/repos/{owner}/{name}/settings/webhooks`) with a payload URL, active
   toggle, and subscribed events. In authenticated deployments, `auth.state_key_file`
@@ -6029,7 +6036,7 @@ reads, updates, deletes, configures, disables, and redeliveries. `POST` accepts
 
 Crab POSTs a JSON object with `repository` (the stable UUID), `delivery` (the
 delivery UUID), `occurred_at_ms`, and `data`. `X-Crab-Event` is `push`,
-`pull_request`, `issues`, `issue_comment`, or `pull_request_review`.
+`create`, `delete`, `pull_request`, `issues`, `issue_comment`, or `pull_request_review`.
 `X-Crab-Delivery` is the delivery UUID. Verify the raw bytes
 with the configured secret and `X-Hub-Signature-256` (`sha256=` plus the
 hex-encoded HMAC-SHA256), then deduplicate by delivery UUID before processing.
@@ -6041,6 +6048,16 @@ hex-encoded HMAC-SHA256), then deduplicate by delivery UUID before processing.
   merges. Each update contains `ref`, `before`, and `after`. Creation and
   deletion use `null` for the missing side. Private merge-candidate refs and
   Git import traffic stay outside the subscription.
+- `create` and `delete` contain `data.ref` (the branch or tag name without
+  `refs/heads/` or `refs/tags/`) and `data.ref_type` (`branch` or `tag`). One
+  delivery is reserved per created or deleted public ref and sent only after
+  its exact Git plan commits. They cover the same publication paths as `push`;
+  normal updates to an existing ref emit neither event. Selecting these events
+  does not require selecting `push`. Imports and private candidate refs remain
+  excluded. Delivery history shows the full ref name. The event names and ref
+  fields follow [GitHub's create](https://docs.github.com/en/webhooks/webhook-events-and-payloads#create)
+  and [delete](https://docs.github.com/en/webhooks/webhook-events-and-payloads#delete)
+  events; the envelope and headers remain Crab's contract.
 - `pull_request` contains `data.action`, PR number, title, draft state, version,
   base and head refs and SHAs, `head_repository`, and `merge_commit`. Actions
   include `opened`, `edited`, `closed`, `reopened`, `ready_for_review`,
@@ -6073,7 +6090,7 @@ hex-encoded HMAC-SHA256), then deduplicate by delivery UUID before processing.
   [GitHub review event](https://docs.github.com/en/webhooks/webhook-events-and-payloads#pull_request_review)
 
 Existing subscriptions keep their event selection. The settings command
-accepts the optional booleans `issues`, `issue_comment`, and
+accepts the optional booleans `create`, `delete`, `issues`, `issue_comment`, and
 `pull_request_review`, each defaulting to `false`. Upgrade all server replicas
 before enabling a newly supported event.
 

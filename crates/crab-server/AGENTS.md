@@ -231,6 +231,9 @@ and App results separate so a signing authority change requires a new result. Di
 deliveries, and bounded completed history. `server/webhooks.rs` rechecks each
 approved destination before signing and sending. Public Git ref writes from HTTP Git and the browser
 reserve before publication and recover through the immutable plan receipt.
+Branch/tag `create` and `delete` events share that reservation and verify each
+ref against the committed plan. `api/integrations/outbound_tests/refs.rs` covers
+independent subscriptions, multi-ref Git pushes and automatic browser delivery.
 `webhooks/sync.rs` expands committed branch updates into signed PR deliveries
 using bounded open-pull pages. A private fork reserves this work in its upstream
 Cell. Page advancement and delivery records commit together. PR, issue,

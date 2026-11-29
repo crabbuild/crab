@@ -460,15 +460,34 @@ pub(crate) fn secret(server: &Server, repo: Uuid, id: Uuid) -> Option<String> {
     Some(hash.finalize().to_hex().to_string())
 }
 
-pub(crate) fn is_push_ref(name: &str) -> bool {
+pub(crate) fn is_public_ref(name: &str) -> bool {
     name.starts_with("refs/heads/") || name.starts_with("refs/tags/")
 }
 
-pub(crate) async fn reserve_push(server: &Server, repo: &Repository, plan: &str) -> Result<()> {
+pub(crate) async fn reserve_refs(
+    server: &Server,
+    repo: &Repository,
+    plan: &str,
+    updates: &[RefUpdate],
+) -> Result<()> {
+    let mut created = Vec::new();
+    let mut deleted = Vec::new();
+    for update in updates.iter().filter(|update| is_public_ref(&update.name)) {
+        match (&update.old, &update.new) {
+            (None, Some(_)) => created.push(update.name.clone()),
+            (Some(_), None) => deleted.push(update.name.clone()),
+            _ => {}
+        }
+    }
+    let input = stored::Publication {
+        plan: plan.to_owned(),
+        created,
+        deleted,
+    };
     let cell = app::repository_cell(server, repo)?;
     app::command_output(
         cell.client
-            .command::<stored::QueuePush>(cell.target, app::mutation_identity()?, plan.to_owned())
+            .command::<stored::QueuePublication>(cell.target, app::mutation_identity()?, input)
             .await,
     )
 }
@@ -490,7 +509,7 @@ pub(crate) fn observes_publication(
         .forked_from
         .is_some_and(|id| sender.can_manage() || sender.destinations(id).is_some());
     updates.iter().any(|update| {
-        (local && update.old != update.new && is_push_ref(&update.name))
+        (local && update.old != update.new && is_public_ref(&update.name))
             || (upstream && head_changed(update))
     })
 }
@@ -504,12 +523,12 @@ pub(crate) async fn reserve_publication(
     let Some(sender) = &server.webhook_sender else {
         return Ok(());
     };
-    let push_change = updates
+    let ref_change = updates
         .iter()
-        .any(|update| update.old != update.new && is_push_ref(&update.name));
+        .any(|update| update.old != update.new && is_public_ref(&update.name));
     let synchronize = updates.iter().any(head_changed);
-    if push_change && (sender.can_manage() || sender.destinations(repo.id).is_some()) {
-        reserve_push(server, repo, plan).await?;
+    if ref_change && (sender.can_manage() || sender.destinations(repo.id).is_some()) {
+        reserve_refs(server, repo, plan, updates).await?;
         sender.notify_repo(repo.id);
     }
     if synchronize && (sender.can_manage() || sender.destinations(repo.id).is_some()) {
@@ -659,6 +678,42 @@ async fn deliver(
         return Ok(Outcome::Cancelled);
     };
     let (name, event) = match &delivery.event {
+        event @ (Event::Create { plan, ref_name } | Event::Delete { plan, ref_name }) => {
+            let Some(receipt) = committed_plan(repo, plan).await else {
+                server.metrics.record_webhook_attempt(
+                    WebhookAttemptStatus::WaitingForPublication,
+                    WebhookHttpClass::None,
+                    None,
+                );
+                return Ok(Outcome::WaitingForPublication);
+            };
+            let created = matches!(event, Event::Create { .. });
+            let committed = receipt.transaction().edits().iter().any(|edit| {
+                edit.ref_name() == ref_name
+                    && if created {
+                        edit.expected_old().is_none() && edit.new_oid().is_some()
+                    } else {
+                        edit.expected_old().is_some() && edit.new_oid().is_none()
+                    }
+            });
+            let reference = ref_name
+                .strip_prefix("refs/heads/")
+                .map(|name| (name, "branch"))
+                .or_else(|| {
+                    ref_name
+                        .strip_prefix("refs/tags/")
+                        .map(|name| (name, "tag"))
+                });
+            let Some((name, kind)) = reference.filter(|_| committed) else {
+                server.metrics.record_webhook_attempt(
+                    WebhookAttemptStatus::Cancelled,
+                    WebhookHttpClass::None,
+                    None,
+                );
+                return Ok(Outcome::Cancelled);
+            };
+            (event.name(), json!({"ref": name, "ref_type": kind}))
+        }
         Event::Push { plan } => {
             let Some(receipt) = committed_plan(repo, plan).await else {
                 server.metrics.record_webhook_attempt(
@@ -669,7 +724,7 @@ async fn deliver(
                 return Ok(Outcome::WaitingForPublication);
             };
             let updates = receipt.transaction().edits().iter()
-                .filter(|edit| edit.expected_old() != edit.new_oid() && is_push_ref(edit.ref_name()))
+                .filter(|edit| edit.expected_old() != edit.new_oid() && is_public_ref(edit.ref_name()))
                 .map(|edit| json!({"ref":edit.ref_name(),"before":edit.expected_old(),"after":edit.new_oid()}))
                 .collect::<Vec<_>>();
             if updates.is_empty() {

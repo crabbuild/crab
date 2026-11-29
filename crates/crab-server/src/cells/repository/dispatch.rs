@@ -295,7 +295,9 @@ pub(in crate::cells) fn dispatch_mutation(
         pending_reviews::Change::ID => invoke_mutation::<pending_reviews::Change>(context, input),
         pending_reviews::Submit::ID => invoke_mutation::<pending_reviews::Submit>(context, input),
         deploy_tokens::Change::ID => invoke_mutation::<deploy_tokens::Change>(context, input),
-        webhooks::QueuePush::ID => invoke_mutation::<webhooks::QueuePush>(context, input),
+        webhooks::QueuePublication::ID => {
+            invoke_mutation::<webhooks::QueuePublication>(context, input)
+        }
         webhooks::Configure::ID => invoke_mutation::<webhooks::Configure>(context, input),
         webhooks::Claim::ID => invoke_mutation::<webhooks::Claim>(context, input),
         webhooks::ClaimBatch::ID => invoke_mutation::<webhooks::ClaimBatch>(context, input),

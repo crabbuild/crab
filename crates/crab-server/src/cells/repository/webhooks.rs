@@ -52,6 +52,10 @@ pub(crate) struct Subscription {
     pub push: bool,
     pub pull_request: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub create: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub delete: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub issues: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub issue_comment: bool,
@@ -62,6 +66,8 @@ pub(crate) struct Subscription {
 impl Subscription {
     pub(crate) fn has_events(&self) -> bool {
         self.push
+            || self.create
+            || self.delete
             || self.pull_request
             || self.issues
             || self.issue_comment
@@ -135,6 +141,14 @@ pub(crate) enum Event {
     Push {
         plan: String,
     },
+    Create {
+        plan: String,
+        ref_name: String,
+    },
+    Delete {
+        plan: String,
+        ref_name: String,
+    },
     PullRequest {
         action: PullAction,
         number: u64,
@@ -178,6 +192,8 @@ impl Event {
     pub(crate) const fn name(&self) -> &'static str {
         match self {
             Self::Push { .. } => "push",
+            Self::Create { .. } => "create",
+            Self::Delete { .. } => "delete",
             Self::PullRequest { .. } => "pull_request",
             Self::Issues { .. } => "issues",
             Self::IssueComment { .. } => "issue_comment",
@@ -188,6 +204,8 @@ impl Event {
     fn enabled(&self, hook: &Subscription) -> bool {
         match self {
             Self::Push { .. } => hook.push,
+            Self::Create { .. } => hook.create,
+            Self::Delete { .. } => hook.delete,
             Self::PullRequest { .. } => hook.pull_request,
             Self::Issues { .. } => hook.issues,
             Self::IssueComment { .. } => hook.issue_comment,
@@ -424,35 +442,58 @@ fn pull_event(record: &PullRecord, action: PullAction, head_change: Option<HeadC
     }
 }
 
-pub(crate) struct QueuePush;
-impl Mutation for QueuePush {
+#[derive(Deserialize, Serialize)]
+pub(crate) struct Publication {
+    pub plan: String,
+    pub created: Vec<String>,
+    pub deleted: Vec<String>,
+}
+
+pub(crate) struct QueuePublication;
+impl Mutation for QueuePublication {
     const CLASS: &'static str = CLASS;
     const ID: u32 = 430;
-    type Input = String;
+    type Input = Publication;
     type Output = ();
 
     fn execute(
         context: &mut Transaction<'_>,
-        plan: String,
+        input: Publication,
     ) -> crate::cells::Result<MutationResult<()>> {
+        let plan = input.plan;
         if plan.len() != 64 || blake3::Hash::from_hex(&plan).is_err() {
             return Err(crate::cells::Error::Invalid(
                 "Invalid webhook publication plan",
             ));
         }
+        // Keep the publication receipt key shared with existing push reservations
+        // so recovery cannot enqueue a second push for the same committed plan.
         let recorded = format!("hooks/v1/push/{plan}");
         if context.document::<bool>(&recorded)?.is_some() {
             return Ok(MutationResult::Rejected(()));
         }
+        // Freeze selected events before publication; delivery verifies refs against
+        // this plan's receipt so later branch changes cannot change the payload.
+        let mut events = vec![Event::Push { plan: plan.clone() }];
+        events.extend(input.created.into_iter().map(|ref_name| Event::Create {
+            plan: plan.clone(),
+            ref_name,
+        }));
+        events.extend(input.deleted.into_iter().map(|ref_name| Event::Delete {
+            plan: plan.clone(),
+            ref_name,
+        }));
         let mut subscriptions = subscriptions(context)?
             .into_iter()
-            .filter(|(_, hook)| hook.active && hook.push)
+            .filter(|(_, hook)| hook.active && events.iter().any(|event| event.enabled(hook)))
             .peekable();
         if subscriptions.peek().is_none() {
             return Ok(MutationResult::Rejected(()));
         }
         for (_, hook) in subscriptions {
-            enqueue(context, hook, Event::Push { plan: plan.clone() })?;
+            for event in events.iter().filter(|event| event.enabled(&hook)) {
+                enqueue(context, hook.clone(), event.clone())?;
+            }
         }
         context.put_document(&recorded, &true)?;
         Ok(MutationResult::Success(()))
