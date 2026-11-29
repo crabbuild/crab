@@ -16,6 +16,9 @@ and page reclamation observe the application's Rust heap. The SDK's Linux
 allocator feature enables background purging. Applications embedding the library
 must install that allocator at their own executable entry point.
 
+The executable gives Tokio workers 8 MiB stacks so native Git publication can
+run safely in unoptimized builds.
+
 ## Browse indexing
 
 Capsule browse indexing is background work, independent of native Git receive.
