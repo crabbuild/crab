@@ -108,7 +108,7 @@ fn lfs_cache_namespace_respects_target_repository_and_viewer() {
                 CdnAccess::Public,
                 CdnTransport {
                     base: Url::parse(viewer).unwrap(),
-                    client: client_builder().no_proxy().build().unwrap(),
+                    client: Arc::new(client_builder().no_proxy().build().unwrap()),
                 },
                 Duration::from_secs(5),
             ))
@@ -525,7 +525,13 @@ async fn endpoint(response: &'static str) -> (CdnTransport, tokio::task::JoinHan
         let _ = stream.write_all(response.as_bytes()).await;
         request
     });
-    (CdnTransport { base, client }, received)
+    (
+        CdnTransport {
+            base,
+            client: Arc::new(client),
+        },
+        received,
+    )
 }
 
 #[derive(Default)]
@@ -741,7 +747,7 @@ fn service_read_target_reports_fingerprints_of_the_selected_layout() {
     let base = "http://127.0.0.1:1234/container";
     let transport = CdnTransport {
         base: Url::parse(base).unwrap(),
-        client: client_builder().no_proxy().build().unwrap(),
+        client: Arc::new(client_builder().no_proxy().build().unwrap()),
     };
     let origin = origin.with_target_identity([8; 32]);
     let routed = origin
@@ -1485,7 +1491,10 @@ async fn private_denial_rechecks_at_the_same_edge() {
                 "org/repo".into(),
                 None,
                 CdnAccess::Private(viewer.clone()),
-                CdnTransport { base, client },
+                CdnTransport {
+                    base,
+                    client: Arc::new(client),
+                },
                 Duration::from_secs(10),
             ))
             .unwrap();
@@ -1554,7 +1563,10 @@ async fn file_download_hashes_bounded_ranges_in_object_order() {
         "org/repo".into(),
         None,
         CdnAccess::Public,
-        CdnTransport { base, client },
+        CdnTransport {
+            base,
+            client: Arc::new(client),
+        },
         Duration::from_secs(10),
     );
     route.read_limits = vec![(
