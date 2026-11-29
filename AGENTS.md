@@ -73,40 +73,82 @@ composes native v2 SDK reads and the bundled CLI. There is no Python package.
 - Keep old behavior only for an explicit public API/config/data contract, tagged upgrade path, security/migration boundary, or dependency contract.
 - If unsure, ask before preserving compat. Do not keep aliases, shims, fallback stacks, stale names, or obsolete tests just in case.
 
-## Disk and external-checkout policy
+## Rust builds across worktrees
 
-The main disk is limited to 100 GB. Rust build artifacts and repositories used
-for real-repository qualification belong on the mounted workspace volume, not
-in this checkout or on the main disk.
+Many agents build at once, each in its own worktree, on one host: 12 cores,
+32 GB RAM, 100 GB main disk. Build output lives on the mounted workspace
+volume; compiled dependencies are shared through sccache.
 
-- Before any Cargo command that can compile (`build`, `check`, `test`,
-  `clippy`, `bench`, `doc`, `install`, `package`, or a Make target that invokes
-  one), set `CARGO_TARGET_DIR` beneath
-  `$HOME/Workspace/crabbuild-target`.
-- Every repository checkout and worktree must have its own target directory.
-  Never share one Cargo target directory between different repositories or
-  concurrent worktrees: feature sets, build scripts, and locks can collide.
-- Use a stable, descriptive directory such as
-  `$HOME/Workspace/crabbuild-target/crab-main` for this checkout and
-  `$HOME/Workspace/crabbuild-target/crab-<worktree-name>` for another
-  Crab worktree. For another repository, include that repository and
-  checkout/worktree name.
-- Set the variable on every new shell/tool invocation; do not assume an export
-  from an earlier command persists. For example:
+Host Cargo setup, once per machine (host-specific, so it lives in user config,
+not in this repository):
+
+```toml
+# ~/.cargo/config.toml
+[build]
+rustc-wrapper = "/opt/homebrew/bin/sccache"
+# One intermediate directory per checkout, keyed by workspace path.
+build-dir = "/Volumes/Workspace/crabbuild-target/build/{workspace-path-hash}"
+# sccache cannot cache incremental crates; incremental/ is ~40% of a test build.
+incremental = false
+# Per Cargo process: about cores / concurrent agents. RAM is the tighter limit.
+jobs = 4
+```
+
+sccache (`~/Library/Application Support/Mozilla.sccache/config`): `[cache.disk]`
+with `dir = "/Volumes/Workspace/sccache"` and `size = 32212254720` (30 GiB).
+Changes apply after the sccache server restarts.
+
+- Run plain Cargo from the checkout root: `cargo check -p crab-storage --locked`.
+  The checkout's ignored `target/` receives only final artifacts (binaries,
+  uplifted libraries, docs). Print the build dir with
+  `cargo metadata --format-version 1 --no-deps | jq -r .build_directory`.
+- No `CARGO_*` env vars or `RUSTFLAGS` on routine commands. sccache keys
+  include every `CARGO_*` variable except `CARGO_BUILD_JOBS`, and every rustc
+  flag, so a per-checkout `CARGO_TARGET_DIR` drops dependency cache hits to
+  zero. Pass one-off settings as flags (`-j`, `--config`); lint with
+  `cargo clippy ... -- -D warnings`, never `RUSTFLAGS=-Dwarnings`.
+- Keep the build shape shared: rustup's default toolchain (no `+toolchain`,
+  `rustup update`, or `rustup default`, except a documented MSRV check),
+  `--locked`, and the feature sets the docs name. Each extra toolchain, flag,
+  or feature set compiles another copy of every dependency it touches.
+- Default to `cargo check` or `cargo clippy` (no codegen, no linking). Build or
+  test only crates whose behavior needs proof. For test runs,
+  `cargo nextest run -p <crate> --locked` is faster; doctests still need
+  `cargo test --doc`, and `cargo test` remains the CI and Make contract.
+- No rust-analyzer, `cargo watch`, or `bacon` in agent worktrees.
+- Set `CARGO_TARGET_DIR` only for tests and scripts that read it at runtime
+  (live `crab-server` tests, `crab/tests/workflow_*.rs`,
+  `crab/scripts/qualify_*.py`, release and packaging scripts), as
+  `$HOME/Workspace/crabbuild-target/crab-<worktree>`. The checkout's build
+  dir is still reused.
+- Make and script targets read final binaries from `target/`, or from
+  `CARGO_TARGET_DIR` when set. Before packaging, install, release, benchmark,
+  or smoke-test targets, inspect how they locate artifacts; never let one
+  trigger a second build silently.
+- Never share a build or target directory between concurrent checkouts or
+  repositories: Cargo's lock serializes the builds and feature sets thrash.
+- New worktree: before its first build, seed the build dir from an idle
+  checkout on the same base. An APFS clone takes no space until either side
+  changes, and only workspace crates rebuild:
 
   ```bash
-  CARGO_TARGET_DIR=$HOME/Workspace/crabbuild-target/crab-main \
-    cargo test -p crab --locked
+  src=$(cargo metadata --format-version 1 --no-deps --manifest-path <idle-checkout>/Cargo.toml | jq -r .build_directory)
+  dst=$(cargo metadata --format-version 1 --no-deps | jq -r .build_directory)
+  [ -e "$dst" ] || { mkdir -p "${dst%/*}" && cp -c -R "$src" "$dst"; }
   ```
 
-- Verify the volume is mounted and the chosen directory is writable before a
-  long build. Create only the specific per-checkout directory needed. If
-  `$HOME/Workspace` is unavailable, stop and report it rather than
-  falling back to a local `target/` directory.
-- Do not delete, clean, or reuse another repository's target directory. Run
-  `cargo clean` only with the intended `CARGO_TARGET_DIR` explicitly set and
-  only when the task actually requires reclaiming or invalidating those
-  artifacts.
+- Removing a worktree: from inside it,
+  `rm -rf "$(cargo metadata --format-version 1 --no-deps | jq -r .build_directory)"`,
+  then `git worktree remove`. Never delete another checkout's build or target
+  directory; run `cargo clean` only when the task requires it.
+- If `/Volumes/Workspace` is not mounted, Cargo cannot create the build dir:
+  stop and report; never move builds to the main disk.
+
+## External checkouts
+
+Repositories used for real-repository qualification also belong on the
+mounted workspace volume, not in this checkout or on the main disk.
+
 - Find repositories used to qualify Crab against real repositories under
   `$HOME/Workspace/Github` first. When a task genuinely requires a
   missing public repository, clone it under
@@ -118,24 +160,17 @@ in this checkout or on the main disk.
   explicitly requires it. Keep generated Crab artifacts outside their tracked
   source or remove only artifacts created by the current task.
 
-Some Makefile and script targets consume binaries through a literal local
-`target/` path after Cargo finishes. Prefer direct Cargo commands with
-`CARGO_TARGET_DIR` for normal verification. Before using packaging, install,
-release, benchmark, or smoke-test targets, inspect the target and ensure its
-artifact lookup also points at the selected external directory; never allow it
-to trigger a second local build silently.
-
 ## Commands
 
 ### Rust (crab)
 
 ```bash
 cd crab
-CARGO_TARGET_DIR=$HOME/Workspace/crabbuild-target/crab-main make install  # release binaries + install + git-remote-crab symlink
-CARGO_TARGET_DIR=$HOME/Workspace/crabbuild-target/crab-main make test     # full cargo test + error_codes test
-CARGO_TARGET_DIR=$HOME/Workspace/crabbuild-target/crab-main make clippy   # lint
-CARGO_TARGET_DIR=$HOME/Workspace/crabbuild-target/crab-main make fmt      # format
-CARGO_TARGET_DIR=$HOME/Workspace/crabbuild-target/crab-main make check    # fast compile check
+make install  # release binaries + install + git-remote-crab symlink
+make test     # full cargo test + error_codes test
+make clippy   # lint
+make fmt      # format
+make check    # fast compile check
 ```
 
 **Never** `cargo install` or manually copy binaries. Always `make install`.
@@ -212,7 +247,7 @@ npm run check:links        # docs/link validation
 
 ## Tests
 
-- **Rust**: `cd crab && CARGO_TARGET_DIR=$HOME/Workspace/crabbuild-target/crab-main make test`. Property tests with `proptest`. Snapshot tests with `cargo insta`. `#[tokio::test(flavor = "multi_thread")]` for concurrency.
+- **Rust**: `cd crab && make test`. Property tests with `proptest`. Snapshot tests with `cargo insta`. `#[tokio::test(flavor = "multi_thread")]` for concurrency.
 - **Web**: `cd packages/web && npm run test` (Vitest); also run `npm run typecheck` and `npm run lint`, plus `npm run check:links` for docs/link changes.
 - Name the property, not the requirement: `batch_remove_preserves_entries_for_non_deleted_xorbs`.
 - One logical assertion per test. Clean timers/env/globals/mocks.

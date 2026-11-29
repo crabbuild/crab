@@ -200,21 +200,18 @@ Inline pipeline and hydration tests are feature-gated. Default crate tests do no
 
 Ignored Linux `native_mount` tests perform real FUSE/NFS OS operations. Run only
 in a dedicated environment with FUSE, the native NFS client and mount privileges:
-`cargo test -p crab-vfs --locked --lib --features fuse,nfs native_mount:: -- --ignored --nocapture --test-threads=1`,
-with the external `CARGO_TARGET_DIR` rule below. These tests use an in-memory
-origin with shard hints; Capsule/RustFS qualification remains a separate gate.
+`cargo test -p crab-vfs --locked --lib --features fuse,nfs native_mount:: -- --ignored --nocapture --test-threads=1`.
+These tests use an in-memory origin with shard hints; Capsule/RustFS
+qualification remains a separate gate.
 Mapped-transition probes also require Python 3 for a separate native client;
 the server's Git subprocesses must not inherit client descriptors or mappings.
 
-Run from repository root. The target below is the example for worktree `089c`;
-replace it with a unique directory for your checkout. Before compilation, verify
-`$HOME/Workspace` resolves to the mounted workspace volume and the target is
-writable. Stop if unavailable; never fall back to a local target directory.
+Run from repository root; root `AGENTS.md` owns build directories and caching.
 
 ```sh
-CARGO_TARGET_DIR="$HOME/Workspace/crabbuild-target/crab-089c" cargo test -p crab-vfs --locked --lib --features nfs repository::tests
-CARGO_TARGET_DIR="$HOME/Workspace/crabbuild-target/crab-089c" cargo test -p crab-vfs --locked --lib --features nfs pipeline::tests
-CARGO_TARGET_DIR="$HOME/Workspace/crabbuild-target/crab-089c" cargo test -p crab-vfs --locked --lib --features nfs hydration::tests
+cargo test -p crab-vfs --locked --lib --features nfs repository::tests
+cargo test -p crab-vfs --locked --lib --features nfs pipeline::tests
+cargo test -p crab-vfs --locked --lib --features nfs hydration::tests
 ```
 
 These are focused checks, not full runtime qualification. Use affected-consumer

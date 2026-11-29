@@ -49,14 +49,11 @@ needs dedicated identity-service proof.
 
 Inline lib tests cover credential conversion; refreshing_store tests cover destination changes including multipart; gateway_store tests cover out-of-scope paths.
 
-Run from repository root. The target below is the example for worktree `089c`;
-replace it with a unique directory for your checkout. Before compilation, verify
-`$HOME/Workspace` resolves to the mounted workspace volume and the target is
-writable. Stop if unavailable; never fall back to a local target directory.
+Run from repository root; root `AGENTS.md` owns build directories and caching.
 
 ```sh
-CARGO_TARGET_DIR="$HOME/Workspace/crabbuild-target/crab-089c" cargo test -p crab-auth-store --locked --lib --features refreshing-store refreshing_store::tests
-CARGO_TARGET_DIR="$HOME/Workspace/crabbuild-target/crab-089c" cargo test -p crab-auth-store --locked --lib --features refreshing-store gateway_store::tests
+cargo test -p crab-auth-store --locked --lib --features refreshing-store refreshing_store::tests
+cargo test -p crab-auth-store --locked --lib --features refreshing-store gateway_store::tests
 ```
 
 These are focused checks, not full runtime qualification. Use affected-consumer

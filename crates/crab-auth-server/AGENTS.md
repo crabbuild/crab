@@ -58,14 +58,11 @@ No declared Cargo features. Binaries: `crab-auth-receive` and `crab-auth-view`. 
 
 Receive/git_workspace and view contain inline tests for malformed packs/paths and unavailable workspaces; library test helpers isolate process-global temporary-directory overrides.
 
-Run from repository root. The target below is the example for worktree `089c`;
-replace it with a unique directory for your checkout. Before compilation, verify
-`$HOME/Workspace` resolves to the mounted workspace volume and the target is
-writable. Stop if unavailable; never fall back to a local target directory.
+Run from repository root; root `AGENTS.md` owns build directories and caching.
 
 ```sh
-CARGO_TARGET_DIR="$HOME/Workspace/crabbuild-target/crab-089c" cargo test -p crab-auth-server --locked --lib receive
-CARGO_TARGET_DIR="$HOME/Workspace/crabbuild-target/crab-089c" cargo test -p crab-auth-server --locked --lib view
+cargo test -p crab-auth-server --locked --lib receive
+cargo test -p crab-auth-server --locked --lib view
 ```
 
 These are focused checks, not full runtime qualification. Use affected-consumer

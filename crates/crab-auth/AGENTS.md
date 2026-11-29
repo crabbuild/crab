@@ -64,15 +64,12 @@ token persistence tests. Mock OIDC tests do not qualify real identity providers;
 
 Inline credential_response/protected_push tests validate payloads; token_cache tests exercise encrypted round trips. Managed protocol coverage is in `crates/crab-auth/tests/managed_contract.rs`.
 
-Run from repository root. The target below is the example for worktree `089c`;
-replace it with a unique directory for your checkout. Before compilation, verify
-`$HOME/Workspace` resolves to the mounted workspace volume and the target is
-writable. Stop if unavailable; never fall back to a local target directory.
+Run from repository root; root `AGENTS.md` owns build directories and caching.
 
 ```sh
-CARGO_TARGET_DIR="$HOME/Workspace/crabbuild-target/crab-089c" cargo test -p crab-auth --locked --lib credential_response
-CARGO_TARGET_DIR="$HOME/Workspace/crabbuild-target/crab-089c" cargo test -p crab-auth --locked --lib protected_push
-CARGO_TARGET_DIR="$HOME/Workspace/crabbuild-target/crab-089c" cargo test -p crab-auth --locked --lib --features oidc-client oidc
+cargo test -p crab-auth --locked --lib credential_response
+cargo test -p crab-auth --locked --lib protected_push
+cargo test -p crab-auth --locked --lib --features oidc-client oidc
 ```
 
 These are focused checks, not full runtime qualification. Use affected-consumer

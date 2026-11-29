@@ -80,14 +80,11 @@ No declared Cargo features. Binary `crab-cache-server` is declared at src/bin/cr
 The Unix TLS startup fixture requires `openssl` to generate temporary certificates.
 Inline state/handlers tests exercise routes and range errors; cache_store tests cover hash mismatch and persistence. Full service qualification is defined in `.github/workflows/cache-service.yml`.
 
-Run from repository root. The target below is the example for worktree `089c`;
-replace it with a unique directory for your checkout. Before compilation, verify
-`$HOME/Workspace` resolves to the mounted workspace volume and the target is
-writable. Stop if unavailable; never fall back to a local target directory.
+Run from repository root; root `AGENTS.md` owns build directories and caching.
 
 ```sh
-CARGO_TARGET_DIR="$HOME/Workspace/crabbuild-target/crab-089c" cargo test -p crab-cache-server --locked --lib state::tests
-CARGO_TARGET_DIR="$HOME/Workspace/crabbuild-target/crab-089c" cargo test -p crab-cache-server --locked --lib cache_store::tests
+cargo test -p crab-cache-server --locked --lib state::tests
+cargo test -p crab-cache-server --locked --lib cache_store::tests
 ```
 
 These are focused checks, not full runtime qualification. Use affected-consumer
