@@ -64,14 +64,11 @@ No declared Cargo features. Dependencies enable storage/index/lease capabilities
 
 Integration tests `crates/crab-write/tests/journal.rs` and `crates/crab-write/tests/generation.rs` exercise retained journal and ownership boundaries. Inline Capsule protocol tests exercise native initialization, publication, checkpointing and recovery. The unused mutable inventory publisher and initial-manifest publisher are removed.
 
-Run from repository root. The target below is the example for worktree `089c`;
-replace it with a unique directory for your checkout. Before compilation, verify
-`$HOME/Workspace` resolves to the mounted workspace volume and the target is
-writable. Stop if unavailable; never fall back to a local target directory.
+Run from repository root; root `AGENTS.md` owns build directories and caching.
 
 ```sh
-CARGO_TARGET_DIR="$HOME/Workspace/crabbuild-target/crab-089c" cargo test -p crab-write --locked --test journal
-CARGO_TARGET_DIR="$HOME/Workspace/crabbuild-target/crab-089c" cargo test -p crab-write --locked --test generation
+cargo test -p crab-write --locked --test journal
+cargo test -p crab-write --locked --test generation
 ```
 
 These are focused checks, not full runtime qualification. Use affected-consumer

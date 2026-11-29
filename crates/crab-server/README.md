@@ -694,9 +694,9 @@ cargo test -p crab-server --locked --lib auth::http::tests
 cargo clippy -p crab-server --locked --all-targets -- -D warnings
 ```
 
-Keep `CARGO_TARGET_DIR` set to the checkout's external directory for each shell
-invocation. Broader protocol, browser, live-storage, and container qualification
-belongs in CI or a dedicated test environment. See the
+Root `AGENTS.md` owns build directories and caching. Broader protocol, browser,
+live-storage, and container qualification belongs in CI or a dedicated test
+environment. See the
 [verification commands and evidence](REFERENCE.md#current-verification);
 component tests alone do not establish production readiness.
 

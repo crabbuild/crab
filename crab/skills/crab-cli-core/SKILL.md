@@ -114,11 +114,11 @@ isolated or project-scoped installs. Existing destination directories require
 
 ## Validation
 
-Use a volume-backed, checkout-specific Cargo target directory:
+Run from the checkout root; root `AGENTS.md` owns build directories and caching:
 
 ```bash
-CARGO_TARGET_DIR=$HOME/Workspace/crabbuild-target/<checkout> cargo check --locked
-CARGO_TARGET_DIR=$HOME/Workspace/crabbuild-target/<checkout> cargo test --locked
+cargo check --locked
+cargo test --locked
 ```
 
 Run the command’s real side effect in a disposable repository or local S3

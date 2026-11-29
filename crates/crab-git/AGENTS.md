@@ -109,14 +109,11 @@ Delta instruction validation and reconstruction share a private walker. Run
 directory configured; include incoming-pack and remote-reader consumer tests
 when changing instruction semantics.
 
-Run from repository root. The target below is the example for worktree `089c`;
-replace it with a unique directory for your checkout. Before compilation, verify
-`$HOME/Workspace` resolves to the mounted workspace volume and the target is
-writable. Stop if unavailable; never fall back to a local target directory.
+Run from repository root; root `AGENTS.md` owns build directories and caching.
 
 ```sh
-CARGO_TARGET_DIR="$HOME/Workspace/crabbuild-target/crab-089c" cargo test -p crab-git --locked --lib receive_plan::tests
-CARGO_TARGET_DIR="$HOME/Workspace/crabbuild-target/crab-089c" cargo test -p crab-git --locked --lib discover::tests
+cargo test -p crab-git --locked --lib receive_plan::tests
+cargo test -p crab-git --locked --lib discover::tests
 ```
 
 These are focused checks, not full runtime qualification. Use affected-consumer

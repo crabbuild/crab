@@ -57,14 +57,11 @@ Empty default. `object-store-lock` exposes lease/fence/admission code. `coordina
 
 Inline lease_operation tests cover lost-lease draining and error precedence; `crates/crab-coordination/src/active_active_tests.rs` covers coordinator behavior.
 
-Run from repository root. The target below is the example for worktree `089c`;
-replace it with a unique directory for your checkout. Before compilation, verify
-`$HOME/Workspace` resolves to the mounted workspace volume and the target is
-writable. Stop if unavailable; never fall back to a local target directory.
+Run from repository root; root `AGENTS.md` owns build directories and caching.
 
 ```sh
-CARGO_TARGET_DIR="$HOME/Workspace/crabbuild-target/crab-089c" cargo test -p crab-coordination --locked --lib --features object-store-lock lease_operation::tests
-CARGO_TARGET_DIR="$HOME/Workspace/crabbuild-target/crab-089c" cargo test -p crab-coordination --locked --lib active_active_tests
+cargo test -p crab-coordination --locked --lib --features object-store-lock lease_operation::tests
+cargo test -p crab-coordination --locked --lib active_active_tests
 ```
 
 These are focused checks, not full runtime qualification. Use affected-consumer
