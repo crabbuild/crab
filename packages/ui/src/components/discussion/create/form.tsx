@@ -24,6 +24,7 @@ export function CreationForm({
   descriptionBefore,
   descriptionHint,
   descriptionFields,
+  metadataFields,
   children,
 }: {
   repo: Repository;
@@ -42,6 +43,7 @@ export function CreationForm({
   descriptionBefore?: ReactNode;
   descriptionHint?: ReactNode;
   descriptionFields?: ReactNode;
+  metadataFields?: ReactNode;
   children: ReactNode;
 }) {
   return (
@@ -85,7 +87,9 @@ export function CreationForm({
         value={metadata}
         onChange={onMetadata}
         disabled={disabled}
-      />
+      >
+        {metadataFields}
+      </CreationMetadata>
       <div className="discussion-create-actions flex flex-col gap-3">
         {error && (
           <Alert variant="destructive">
