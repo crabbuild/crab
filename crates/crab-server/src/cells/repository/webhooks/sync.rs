@@ -64,8 +64,7 @@ impl Mutation for Reserve {
         let mut receivers = subscriptions(context)?
             .into_iter()
             .filter(|(_, hook)| {
-                hook.active
-                    && hook.pull_request
+                hook.accepts("pull_request", Some("synchronize"))
                     && (hook.is_managed() || input.destinations.contains(&hook.destination))
             })
             .peekable();

@@ -1,64 +1,29 @@
+import {
+  CreateWebhookForm,
+  ManagedWebhookForm,
+  EventsForm,
+  type EventType,
+  type Subscription,
+} from "./webhook-subscription";
 import { Badge } from "@/components/ui/badge";
 import { Disclosure } from "@/components/ui/collapsible";
-import { Checkbox } from "@/components/ui/checkbox";
 import { FieldSelect } from "@/components/ui/field-select";
-import { useId, useState, type FormEvent } from "react";
-import { useSubmission } from "@/components/discussion/hooks";
+import { useState } from "react";
 import { useMutation } from "@/components/discussion/mutations";
 import { Link } from "@/components/navigation/link";
 import { Result } from "@/components/request/result";
 import { Button } from "@/components/ui/button";
-import {
-  Field,
-  FieldDescription,
-  FieldLabel,
-  FieldLegend,
-  FieldSet,
-} from "@/components/ui/field";
+import { Field, FieldLabel } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
-import { RadioGroup, RadioGroupItem } from "@/components/ui/radio-group";
 import { endpoint, useRequest, type Repository } from "@/lib/api";
 import { short } from "@/lib/format";
 import { repoHref } from "@/lib/repository-route";
 
-const eventOptions = [
-  ["push", "Git pushes", "Branch and tag changes made in Crab."],
-  ["create", "Branch and tag creation", "New branches and tags made in Crab."],
-  ["delete", "Branch and tag deletion", "Deleted branches and tags in Crab."],
-  [
-    "pull_request",
-    "Pull requests",
-    "Opened, edited, closed, reopened, draft status, and head updates.",
-  ],
-  ["issues", "Issues", "Opened, edited, closed, and reopened issues."],
-  [
-    "issue_comment",
-    "Issue and pull request comments",
-    "Created and edited conversation comments.",
-  ],
-  [
-    "pull_request_review",
-    "Pull request reviews",
-    "Submitted, edited, and dismissed published reviews.",
-  ],
-] as const;
-type WebhookEvent = (typeof eventOptions)[number][0];
-type EventFlags = Record<WebhookEvent, boolean>;
-type Subscription = { id: string; active?: boolean } & EventFlags;
-
-const deliveryLabels: Record<WebhookEvent, string> = {
-  push: "Push",
-  create: "Branch or tag created",
-  delete: "Branch or tag deleted",
-  pull_request: "Pull request",
-  issues: "Issue",
-  issue_comment: "Comment",
-  pull_request_review: "Review",
-};
-
 type Delivery = {
   id: string;
-  event: WebhookEvent;
+  event: string;
+  thread?: number | null;
+  detail?: string | null;
   ref?: string | null;
   action: string | null;
   issue: number | null;
@@ -83,6 +48,7 @@ type DestinationItem = {
 };
 
 type Webhooks = {
+  event_types: EventType[];
   can_manage?: boolean;
   allow_http?: boolean;
   destinations: DestinationItem[];
@@ -102,11 +68,17 @@ const timeFormat = new Intl.DateTimeFormat(undefined, {
 
 function summarizeEvents(
   subscription: Subscription | null | undefined,
+  catalog: EventType[],
 ): string {
   if (!subscription) return "Not subscribed";
-  const activeLabels = eventOptions
-    .filter(([key]) => subscription[key])
-    .map(([key]) => deliveryLabels[key]);
+  const activeLabels = catalog
+    .filter(({ id }) => subscription[id] === true)
+    .map(({ id, label }) => {
+      const selected = subscription.operations?.[id];
+      return selected
+        ? `${label} (${selected.map((op) => op.replaceAll("_", " ")).join(", ")})`
+        : label;
+    });
   return activeLabels.length ? activeLabels.join(", ") : "No events";
 }
 
@@ -239,6 +211,7 @@ export function OutboundWebhooks({
       )}
       <Result state={settings} timingLabel="Outgoing webhooks">
         {({
+          event_types,
           can_manage = false,
           allow_http = false,
           destinations,
@@ -287,6 +260,7 @@ export function OutboundWebhooks({
                     )}
                   </header>
                   <CreateWebhookForm
+                    catalog={event_types}
                     allowHttp={allow_http}
                     pending={mutation.pending}
                     onCreate={async (payload) => {
@@ -344,7 +318,7 @@ export function OutboundWebhooks({
                                   `Former destination ${short(item.id)}`}
                               </span>
                               <span className="text-xs text-muted-foreground">
-                                {summarizeEvents(itemSub)}
+                                {summarizeEvents(itemSub, event_types)}
                               </span>
                             </div>
                             <div className="flex flex-wrap items-center gap-1.5">
@@ -455,6 +429,7 @@ export function OutboundWebhooks({
                     destination &&
                     !repo.archived ? (
                       <ManagedWebhookForm
+                        catalog={event_types}
                         key={`${selected}:${subscription.id}`}
                         url={destination}
                         subscription={subscription}
@@ -468,6 +443,7 @@ export function OutboundWebhooks({
                       destination &&
                       !repo.archived && (
                         <EventsForm
+                          catalog={event_types}
                           key={`${selected}:${subscription?.id ?? ""}`}
                           subscription={subscription}
                           pending={mutation.pending}
@@ -563,7 +539,9 @@ export function OutboundWebhooks({
                           ? `#pullrequestreview-${delivery.review.number}`
                           : delivery.comment != null
                             ? `#issuecomment-${delivery.comment}`
-                            : "";
+                            : delivery.thread != null
+                              ? `#review-thread-${delivery.thread}`
+                              : "";
                         const commit =
                           delivery.review?.commit_oid ??
                           delivery.head_change?.after;
@@ -574,6 +552,12 @@ export function OutboundWebhooks({
                                 view: issue ? "issues" : "pulls",
                                 issue: issue ? String(number) : undefined,
                                 pull: issue ? undefined : String(number),
+                                pull_tab:
+                                  delivery.thread != null ? "files" : undefined,
+                                thread:
+                                  delivery.thread != null
+                                    ? String(delivery.thread)
+                                    : undefined,
                                 repository_id: repo.id,
                               });
                         return (
@@ -587,7 +571,9 @@ export function OutboundWebhooks({
                                   {delivery.action === "synchronize"
                                     ? "Pull request head updated"
                                     : [
-                                        deliveryLabels[delivery.event],
+                                        event_types.find(
+                                          ({ id }) => id === delivery.event,
+                                        )?.delivery_label,
                                         delivery.action?.replaceAll("_", " "),
                                       ]
                                         .filter(Boolean)
@@ -617,6 +603,11 @@ export function OutboundWebhooks({
                                 </Button>
                               )}
                             </div>
+                            {delivery.detail && (
+                              <p className="wrap-anywhere text-sm">
+                                {delivery.detail}
+                              </p>
+                            )}
                             {delivery.ref && (
                               <code className="wrap-anywhere text-sm">
                                 {delivery.ref}
@@ -632,6 +623,8 @@ export function OutboundWebhooks({
                                   ` · Comment #${delivery.comment}`}
                                 {delivery.review &&
                                   ` · Review #${delivery.review.number}`}
+                                {delivery.thread != null &&
+                                  ` · Thread #${delivery.thread}`}
                               </Link>
                             )}
                             {commit && (
@@ -686,325 +679,5 @@ export function OutboundWebhooks({
         }}
       </Result>
     </section>
-  );
-}
-
-function EventSelection({
-  events,
-  pending,
-  onChange,
-}: {
-  events: EventFlags;
-  pending: boolean;
-  onChange: (next: EventFlags) => void;
-}) {
-  const id = useId();
-  const [selection, setSelection] = useState(() =>
-    eventOptions.every(([event]) => events[event])
-      ? "all"
-      : events.push && eventOptions.slice(1).every(([event]) => !events[event])
-        ? "push"
-        : "custom",
-  );
-
-  function select(value: string) {
-    setSelection(value);
-    if (value === "custom") return;
-    onChange({
-      push: true,
-      create: value === "all",
-      delete: value === "all",
-      pull_request: value === "all",
-      issues: value === "all",
-      issue_comment: value === "all",
-      pull_request_review: value === "all",
-    });
-  }
-
-  return (
-    <FieldSet className="gap-3">
-      <FieldLegend id={id} variant="label">
-        Which events should trigger this webhook?
-      </FieldLegend>
-      <RadioGroup
-        aria-labelledby={id}
-        value={selection}
-        onValueChange={select}
-        disabled={pending}
-      >
-        {[
-          ["push", "Just Git pushes"],
-          ["all", "Send all supported events"],
-          ["custom", "Let me select individual events"],
-        ].map(([value, label]) => (
-          <label key={value} className="flex items-center gap-2 text-sm">
-            <RadioGroupItem value={value} />
-            {label}
-          </label>
-        ))}
-      </RadioGroup>
-      <FieldDescription>
-        Choose from pushes, branch and tag creation/deletion, pull requests,
-        issues, comments, and reviews. New event types require updating your
-        selection.
-      </FieldDescription>
-      {selection === "custom" && (
-        <div className="grid gap-3 ps-6">
-          {eventOptions.map(([event, label, description]) => (
-            <div key={event} className="grid gap-1">
-              <label className="flex items-center gap-2 text-sm">
-                <Checkbox
-                  checked={events[event]}
-                  disabled={pending}
-                  aria-describedby={`${id}-${event}`}
-                  onCheckedChange={(checked) =>
-                    onChange({ ...events, [event]: checked === true })
-                  }
-                />
-                {label}
-              </label>
-              <FieldDescription id={`${id}-${event}`} className="ps-6">
-                {description}
-              </FieldDescription>
-            </div>
-          ))}
-          {!Object.values(events).some(Boolean) && (
-            <p role="status" className="text-sm text-destructive">
-              Choose at least one event.
-            </p>
-          )}
-        </div>
-      )}
-    </FieldSet>
-  );
-}
-
-function CreateWebhookForm({
-  allowHttp,
-  pending,
-  onCancel,
-  onCreate,
-}: {
-  allowHttp: boolean;
-  pending: boolean;
-  onCancel?: () => void;
-  onCreate: (payload: object) => Promise<void>;
-}) {
-  const requestId = useSubmission();
-  const [url, setUrl] = useState("");
-  const [active, setActive] = useState(true);
-  const [events, setEvents] = useState<EventFlags>({
-    push: true,
-    create: false,
-    delete: false,
-    pull_request: true,
-    issues: false,
-    issue_comment: false,
-    pull_request_review: false,
-  });
-
-  function submit(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault();
-    const intent = {
-      kind: "create",
-      url: url.trim(),
-      active,
-      ...events,
-    };
-    void onCreate({ ...intent, id: requestId(intent) });
-  }
-
-  return (
-    <form className="grid gap-4 p-4" onSubmit={submit}>
-      <Field>
-        <FieldLabel htmlFor="webhook-new-url">Payload URL</FieldLabel>
-        <Input
-          id="webhook-new-url"
-          type="url"
-          required
-          value={url}
-          disabled={pending}
-          onChange={(event) => setUrl(event.target.value)}
-          placeholder={
-            allowHttp
-              ? "http://127.0.0.1:9000/events"
-              : "https://ci.example.com/events"
-          }
-        />
-        <FieldDescription>
-          {allowHttp
-            ? "Crab signs JSON POST deliveries with X-Hub-Signature-256."
-            : "Requires HTTPS on a public host. Crab signs JSON POST deliveries with X-Hub-Signature-256."}
-        </FieldDescription>
-      </Field>
-      <label className="flex items-center gap-2 text-sm">
-        <Checkbox
-          checked={active}
-          onCheckedChange={(checked) => setActive(checked === true)}
-        />{" "}
-        Active (deliver events to this webhook)
-      </label>
-      <EventSelection events={events} pending={pending} onChange={setEvents} />
-      <div className="flex flex-wrap gap-2">
-        <Button
-          type="submit"
-          disabled={
-            pending || !url.trim() || !Object.values(events).some(Boolean)
-          }
-        >
-          Create webhook
-        </Button>
-        {onCancel && (
-          <Button
-            type="button"
-            variant="outline"
-            disabled={pending}
-            onClick={onCancel}
-          >
-            Cancel
-          </Button>
-        )}
-      </div>
-    </form>
-  );
-}
-
-function ManagedWebhookForm({
-  url: initialUrl,
-  subscription,
-  allowHttp,
-  pending,
-  onSave,
-}: {
-  url: string;
-  subscription: Subscription;
-  allowHttp: boolean;
-  pending: boolean;
-  onSave: (payload: object) => Promise<unknown>;
-}) {
-  const requestId = useSubmission();
-  const [url, setUrl] = useState(initialUrl);
-  const [active, setActive] = useState(subscription.active ?? true);
-  const [rotateSecret, setRotateSecret] = useState(false);
-  const [events, setEvents] = useState<EventFlags>({
-    push: subscription.push,
-    create: subscription.create,
-    delete: subscription.delete,
-    pull_request: subscription.pull_request,
-    issues: subscription.issues,
-    issue_comment: subscription.issue_comment,
-    pull_request_review: subscription.pull_request_review,
-  });
-
-  function submit(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault();
-    const intent = {
-      kind: "update",
-      expected: subscription.id,
-      url: url.trim(),
-      active,
-      rotate_secret: rotateSecret,
-      ...events,
-    };
-    void onSave({ ...intent, id: requestId(intent) });
-  }
-
-  return (
-    <form className="grid gap-4 p-4" onSubmit={submit}>
-      <Field>
-        <FieldLabel htmlFor="webhook-edit-url">Payload URL</FieldLabel>
-        <Input
-          id="webhook-edit-url"
-          type="url"
-          required
-          value={url}
-          disabled={pending}
-          onChange={(event) => setUrl(event.target.value)}
-          placeholder={
-            allowHttp
-              ? "http://127.0.0.1:9000/events"
-              : "https://ci.example.com/events"
-          }
-        />
-      </Field>
-      <label className="flex items-center gap-2 text-sm">
-        <Checkbox
-          checked={active}
-          onCheckedChange={(checked) => setActive(checked === true)}
-        />{" "}
-        Active (deliver events to this webhook)
-      </label>
-      <EventSelection events={events} pending={pending} onChange={setEvents} />
-      <div className="grid gap-1">
-        <label className="flex items-center gap-2 text-sm">
-          <Checkbox
-            checked={rotateSecret}
-            onCheckedChange={(checked) => setRotateSecret(checked === true)}
-          />{" "}
-          Rotate signing secret
-        </label>
-        <FieldDescription className="ps-5">
-          Saving cancels queued retries for the prior settings and keeps your
-          existing secret unless rotation is selected.
-        </FieldDescription>
-      </div>
-      <Button
-        className="w-fit"
-        type="submit"
-        disabled={
-          pending || !url.trim() || !Object.values(events).some(Boolean)
-        }
-      >
-        {rotateSecret ? "Save with new secret" : "Save changes"}
-      </Button>
-    </form>
-  );
-}
-
-function EventsForm({
-  subscription,
-  pending,
-  change,
-}: {
-  subscription: Subscription | null;
-  pending: boolean;
-  change: (payload: object) => Promise<unknown>;
-}) {
-  const requestId = useSubmission();
-  const [events, setEvents] = useState<EventFlags>({
-    push: subscription?.push ?? true,
-    create: subscription?.create ?? false,
-    delete: subscription?.delete ?? false,
-    pull_request: subscription?.pull_request ?? true,
-    issues: subscription?.issues ?? false,
-    issue_comment: subscription?.issue_comment ?? false,
-    pull_request_review: subscription?.pull_request_review ?? false,
-  });
-  function submit(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault();
-    const intent = {
-      kind: "configure",
-      expected: subscription?.id ?? null,
-      ...events,
-    };
-    void change({ ...intent, id: requestId(intent) });
-  }
-  return (
-    <form className="grid gap-4 p-4" onSubmit={submit}>
-      <EventSelection events={events} pending={pending} onChange={setEvents} />
-      {subscription && (
-        <p className="text-sm text-muted-foreground">
-          Saving replaces the signing secret and cancels outstanding deliveries
-          for this subscription.
-        </p>
-      )}
-      <Button
-        className="w-fit"
-        type="submit"
-        disabled={pending || !Object.values(events).some(Boolean)}
-      >
-        {subscription ? "Save with new secret" : "Enable webhook"}
-      </Button>
-    </form>
   );
 }

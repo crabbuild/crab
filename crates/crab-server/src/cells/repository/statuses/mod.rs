@@ -103,6 +103,7 @@ impl Mutation for CreateCommitStatus {
             )],
         })?;
         super::checks::summary::refresh(context, &status.oid)?;
+        webhooks::status(context, &status)?;
         advance_revision(context)?;
         Ok(MutationResult::Success(CreateCommitStatusOutcome::Created(
             Box::new(status),

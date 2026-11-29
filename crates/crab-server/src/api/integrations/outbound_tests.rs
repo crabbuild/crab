@@ -11,6 +11,7 @@ use crate::tests::{
 };
 
 mod discussion;
+mod operations;
 mod refs;
 mod reviews;
 mod synchronize;

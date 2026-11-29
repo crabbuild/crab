@@ -389,6 +389,7 @@ pub(in crate::cells::repository) fn append(
         created_at: timestamp(context.now_ms())?,
     };
     store(context, &event)?;
+    super::super::webhooks::activity(context, &event)?;
     super::watches::participate(context, &event)?;
     super::mentions::watched(context, &event)?;
     Ok(event)

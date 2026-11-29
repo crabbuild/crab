@@ -198,6 +198,7 @@ impl Mutation for CreateLabel {
             ],
         })?;
         advance_revision(context)?;
+        webhooks::label(context, &label, webhooks::CrudAction::Created)?;
         Ok(MutationResult::Success(CreateLabelOutcome::Created(label)))
     }
 }
@@ -247,6 +248,9 @@ impl Mutation for UpdateLabel {
         if !conflict[0].rows.is_empty() {
             return Ok(MutationResult::Rejected(UpdateLabelOutcome::NameConflict));
         }
+        let changed = label.name != input.name
+            || label.color != input.color
+            || label.description != input.description;
         label.name = input.name;
         label.color = input.color;
         label.description = input.description;
@@ -280,6 +284,9 @@ impl Mutation for UpdateLabel {
             return Ok(MutationResult::Rejected(UpdateLabelOutcome::Conflict));
         }
         advance_revision(context)?;
+        if changed {
+            webhooks::label(context, &label, webhooks::CrudAction::Edited)?;
+        }
         Ok(MutationResult::Success(UpdateLabelOutcome::Updated(label)))
     }
 }
@@ -307,21 +314,21 @@ impl Mutation for DeleteLabel {
         validate_number(input.version)?;
         let current = context.sql(&SqlBatch {
             statements: vec![statement(
-                "SELECT version, deleted_version FROM repository_labels WHERE number = ?",
+                "SELECT number, name, color, description, version, created_at_ms, updated_at_ms, deleted_version FROM repository_labels WHERE number = ?",
                 vec![integer(input.number)?],
             )],
         })?;
         let Some(row) = current[0].rows.first() else {
             return Ok(MutationResult::Rejected(DeleteLabelOutcome::NotFound));
         };
-        if let Some(SqlValue::Integer(deleted)) = row.get(1) {
+        if let Some(SqlValue::Integer(deleted)) = row.get(7) {
             return if u64::try_from(*deleted).ok() == Some(input.version) {
                 Ok(MutationResult::Success(DeleteLabelOutcome::Deleted))
             } else {
                 Ok(MutationResult::Rejected(DeleteLabelOutcome::NotFound))
             };
         }
-        if result_u64_from_row(row, 0)? != input.version {
+        if result_u64_from_row(row, 4)? != input.version {
             return Ok(MutationResult::Rejected(DeleteLabelOutcome::Conflict));
         }
         let deleted = context.sql(&SqlBatch {
@@ -338,6 +345,8 @@ impl Mutation for DeleteLabel {
             return Ok(MutationResult::Rejected(DeleteLabelOutcome::Conflict));
         }
         advance_revision(context)?;
+        let label = label_from_row(row)?;
+        webhooks::label(context, &label, webhooks::CrudAction::Deleted)?;
         Ok(MutationResult::Success(DeleteLabelOutcome::Deleted))
     }
 }

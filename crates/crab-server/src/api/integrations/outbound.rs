@@ -43,6 +43,15 @@ fn subscription_json(hook: &hooks::Subscription) -> Value {
         "issues": hook.issues,
         "issue_comment": hook.issue_comment,
         "pull_request_review": hook.pull_request_review,
+        "release": hook.release,
+        "release_asset": hook.release_asset,
+        "label": hook.label,
+        "milestone": hook.milestone,
+        "status": hook.status,
+        "check_run": hook.check_run,
+        "pull_request_review_comment": hook.pull_request_review_comment,
+        "pull_request_review_thread": hook.pull_request_review_thread,
+        "operations": hook.operations,
     })
 }
 
@@ -145,6 +154,19 @@ async fn settings(
             Event::Create { ref_name, .. } | Event::Delete { ref_name, .. } => Some(ref_name.clone()),
             _ => None,
         };
+        let thread = match &delivery.event {
+            Event::PullRequestReviewComment { thread, .. } | Event::PullRequestReviewThread { thread, .. } => Some(*thread),
+            _ => None,
+        };
+        let detail = match &delivery.event {
+            Event::Release { number, tag_name, .. } => Some(format!("Release #{number} · {tag_name}")),
+            Event::ReleaseAsset { release, name, .. } => Some(format!("Release #{release} · {name}")),
+            Event::Label { name, .. } => Some(format!("Label · {name}")),
+            Event::Milestone { number, title, .. } => Some(format!("Milestone #{number} · {title}")),
+            Event::Status { oid, context, .. } => Some(format!("{context} · {oid}")),
+            Event::CheckRun { name, oid, .. } => Some(format!("{name} · {oid}")),
+            _ => None,
+        };
         let (action, subject, comment, head_change, review) = match delivery.event {
             Event::Push { .. } | Event::Create { .. } | Event::Delete { .. } => (Value::Null, None, None, None, Value::Null),
             Event::PullRequest { action, number, head_change, .. } => {
@@ -156,6 +178,13 @@ async fn settings(
             Event::IssueComment { action, subject, comment, .. } => (
                 json!(action), Some(subject), Some(comment), None, Value::Null,
             ),
+            Event::Release { action, .. } => (json!(action), None, None, None, Value::Null),
+            Event::ReleaseAsset { action, .. } | Event::Label { action, .. } => (json!(action), None, None, None, Value::Null),
+            Event::Milestone { action, .. } => (json!(action), None, None, None, Value::Null),
+            Event::Status { state, .. } => (json!(state), None, None, None, Value::Null),
+            Event::CheckRun { action, .. } => (json!(action), None, None, None, Value::Null),
+            Event::PullRequestReviewComment { action, pull, .. } => (json!(action), Some(Subject { kind: SubjectKind::Pull, number: pull }), None, None, Value::Null),
+            Event::PullRequestReviewThread { action, pull, .. } => (json!(action), Some(Subject { kind: SubjectKind::Pull, number: pull }), None, None, Value::Null),
             Event::PullRequestReview { action, pull, review, commit_oid, .. } => (
                 json!(action), Some(Subject { kind: SubjectKind::Pull, number: pull }), None, None,
                 json!({"number":review,"commit_oid":commit_oid}),
@@ -164,7 +193,7 @@ async fn settings(
         let issue = subject.filter(|value| value.kind == SubjectKind::Issue).map(|value| value.number);
         let pull = subject.filter(|value| value.kind == SubjectKind::Pull).map(|value| value.number);
         json!({
-            "id":delivery.id,"event":event,"ref":reference,"action":action,"issue":issue,"pull":pull,"comment":comment,"review":review,"head_change":head_change,"queued_at":delivery.queued_at,
+            "id":delivery.id,"event":event,"ref":reference,"thread":thread,"detail":detail,"action":action,"issue":issue,"pull":pull,"comment":comment,"review":review,"head_change":head_change,"queued_at":delivery.queued_at,
             "status":delivery.status,"attempts":delivery.attempts,"http_status":delivery.http_status,
             "version":delivery.version,"recent_attempts":delivery.recent_attempts,
             "can_redeliver":active && current == Some(&delivery.subscription) && matches!(delivery.status, hooks::Status::Failed | hooks::Status::Delivered),
@@ -202,6 +231,7 @@ async fn settings(
             .destination_cooldown_seconds(repo.id, id)
     });
     Ok(Json(json!({
+        "event_types": hooks::catalog::TYPES,
         "can_manage": can_manage,
         "allow_http": allow_http,
         "destinations": receivers_json,
@@ -235,6 +265,24 @@ enum Change {
         issue_comment: bool,
         #[serde(default)]
         pull_request_review: bool,
+        #[serde(default)]
+        release: bool,
+        #[serde(default)]
+        release_asset: bool,
+        #[serde(default)]
+        label: bool,
+        #[serde(default)]
+        milestone: bool,
+        #[serde(default)]
+        status: bool,
+        #[serde(default)]
+        check_run: bool,
+        #[serde(default)]
+        pull_request_review_comment: bool,
+        #[serde(default)]
+        pull_request_review_thread: bool,
+        #[serde(default)]
+        operations: BTreeMap<String, std::collections::BTreeSet<String>>,
     },
     Update {
         expected: Uuid,
@@ -256,6 +304,24 @@ enum Change {
         issue_comment: bool,
         #[serde(default)]
         pull_request_review: bool,
+        #[serde(default)]
+        release: bool,
+        #[serde(default)]
+        release_asset: bool,
+        #[serde(default)]
+        label: bool,
+        #[serde(default)]
+        milestone: bool,
+        #[serde(default)]
+        status: bool,
+        #[serde(default)]
+        check_run: bool,
+        #[serde(default)]
+        pull_request_review_comment: bool,
+        #[serde(default)]
+        pull_request_review_thread: bool,
+        #[serde(default)]
+        operations: BTreeMap<String, std::collections::BTreeSet<String>>,
     },
     Delete {
         expected: Uuid,
@@ -275,6 +341,24 @@ enum Change {
         issue_comment: bool,
         #[serde(default)]
         pull_request_review: bool,
+        #[serde(default)]
+        release: bool,
+        #[serde(default)]
+        release_asset: bool,
+        #[serde(default)]
+        label: bool,
+        #[serde(default)]
+        milestone: bool,
+        #[serde(default)]
+        status: bool,
+        #[serde(default)]
+        check_run: bool,
+        #[serde(default)]
+        pull_request_review_comment: bool,
+        #[serde(default)]
+        pull_request_review_thread: bool,
+        #[serde(default)]
+        operations: BTreeMap<String, std::collections::BTreeSet<String>>,
     },
     Disable {
         expected: Uuid,
@@ -469,6 +553,15 @@ async fn create_webhook(
         issues,
         issue_comment,
         pull_request_review,
+        release,
+        release_asset,
+        label,
+        milestone,
+        status,
+        check_run,
+        pull_request_review_comment,
+        pull_request_review_thread,
+        operations,
     } = input
     else {
         return Err(Error::PageChanged);
@@ -496,9 +589,23 @@ async fn create_webhook(
         issues,
         issue_comment,
         pull_request_review,
+        release,
+        release_asset,
+        label,
+        milestone,
+        status,
+        check_run,
+        pull_request_review_comment,
+        pull_request_review_thread,
+        operations,
     };
     if !subscription.has_events() {
         return Err(Error::Invalid("Choose at least one webhook event"));
+    }
+    if !subscription.valid_operations() {
+        return Err(Error::Invalid(
+            "Choose valid operations for selected webhook events",
+        ));
     }
     let snapshot = app::query_output(
         cell.client
@@ -544,6 +651,15 @@ async fn update_webhook(
         issues,
         issue_comment,
         pull_request_review,
+        release,
+        release_asset,
+        label,
+        milestone,
+        status,
+        check_run,
+        pull_request_review_comment,
+        pull_request_review_thread,
+        operations,
     } = input
     else {
         return Err(Error::PageChanged);
@@ -584,6 +700,15 @@ async fn update_webhook(
             issues,
             issue_comment,
             pull_request_review,
+            release,
+            release_asset,
+            label,
+            milestone,
+            status,
+            check_run,
+            pull_request_review_comment,
+            pull_request_review_thread,
+            operations: operations.clone(),
         };
         if hook == &replay {
             let secret = if rotate_secret {
@@ -632,9 +757,23 @@ async fn update_webhook(
         issues,
         issue_comment,
         pull_request_review,
+        release,
+        release_asset,
+        label,
+        milestone,
+        status,
+        check_run,
+        pull_request_review_comment,
+        pull_request_review_thread,
+        operations,
     };
     if !subscription.has_events() {
         return Err(Error::Invalid("Choose at least one webhook event"));
+    }
+    if !subscription.valid_operations() {
+        return Err(Error::Invalid(
+            "Choose valid operations for selected webhook events",
+        ));
     }
     commit_configure(
         cell,
@@ -792,6 +931,15 @@ async fn configure_webhook(
         issues,
         issue_comment,
         pull_request_review,
+        release,
+        release_asset,
+        label,
+        milestone,
+        status,
+        check_run,
+        pull_request_review_comment,
+        pull_request_review_thread,
+        operations,
     } = input
     else {
         return Err(Error::PageChanged);
@@ -813,7 +961,21 @@ async fn configure_webhook(
         issues,
         issue_comment,
         pull_request_review,
+        release,
+        release_asset,
+        label,
+        milestone,
+        status,
+        check_run,
+        pull_request_review_comment,
+        pull_request_review_thread,
+        operations,
     };
+    if !subscription.valid_operations() {
+        return Err(Error::Invalid(
+            "Choose valid operations for selected webhook events",
+        ));
+    }
     if !subscription.has_events() || id.is_nil() {
         return Err(Error::Invalid("Choose at least one webhook event"));
     }

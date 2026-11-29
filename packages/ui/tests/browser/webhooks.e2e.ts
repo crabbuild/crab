@@ -3,6 +3,52 @@ import { expectNoAccessibilityViolations } from "./accessibility";
 import { mockPullRequest } from "./pulls/fixture";
 import { chooseSelectOption } from "./select";
 
+const eventTypes = (
+  [
+    ["push", "Git pushes", []],
+    ["create", "Branch and tag creation", ["branch", "tag"]],
+    ["delete", "Branch and tag deletion", ["branch", "tag"]],
+    ["pull_request", "Pull requests", ["opened", "closed", "synchronize"]],
+    ["issues", "Issues", ["opened", "edited", "closed", "reopened"]],
+    ["issue_comment", "Issue and pull request comments", ["created", "edited"]],
+    [
+      "pull_request_review",
+      "Pull request reviews",
+      ["submitted", "edited", "dismissed"],
+    ],
+    [
+      "pull_request_review_comment",
+      "Inline review comments",
+      ["created", "edited"],
+    ],
+    [
+      "pull_request_review_thread",
+      "Review threads",
+      ["resolved", "unresolved"],
+    ],
+    [
+      "release",
+      "Releases",
+      ["created", "published", "edited", "unpublished", "deleted"],
+    ],
+    ["release_asset", "Release assets", ["created", "deleted"]],
+    ["label", "Labels", ["created", "edited", "deleted"]],
+    ["milestone", "Milestones", ["created", "edited", "closed", "opened"]],
+    ["status", "Commit statuses", ["error", "failure", "pending", "success"]],
+    [
+      "check_run",
+      "Check runs",
+      ["created", "in_progress", "completed", "updated"],
+    ],
+  ] as const
+).map(([id, label, operations]) => ({
+  id,
+  label,
+  delivery_label: label,
+  operations,
+  description: `${label} from this repository.`,
+}));
+
 test("webhook setup recovers its secret and redelivery keeps the delivery ID", async ({
   page,
 }) => {
@@ -62,6 +108,7 @@ test("webhook setup recovers its secret and redelivery keeps the delivery ID", a
       if (request.method() === "GET")
         return route.fulfill({
           json: {
+            event_types: eventTypes,
             destinations: [
               { id: "ci", url: destination },
               { id: "audit", url: "https://audit.example.test/events" },
@@ -239,6 +286,7 @@ test("repository admin creates, edits, rotates secret, and deletes a managed web
       if (request.method() === "GET") {
         return route.fulfill({
           json: {
+            event_types: eventTypes,
             can_manage: true,
             allow_http: true,
             destinations: stored
@@ -258,7 +306,28 @@ test("repository admin creates, edits, rotates secret, and deletes a managed web
             active: stored ? stored.subscription.active : false,
             failed_deliveries: stored ? 2 : 0,
             circuit_cooldown_seconds: stored ? 30 : null,
-            deliveries: [],
+            deliveries: stored
+              ? [
+                  {
+                    id: "01900000-0000-7000-8000-000000000202",
+                    event: "pull_request_review_comment",
+                    action: "created",
+                    issue: null,
+                    pull: 1,
+                    thread: 7,
+                    comment: null,
+                    review: null,
+                    head_change: null,
+                    detail: null,
+                    queued_at: 1770000000000,
+                    status: "delivered",
+                    attempts: 1,
+                    version: 1,
+                    can_redeliver: false,
+                    recent_attempts: [],
+                  },
+                ]
+              : [],
           },
         });
       }
@@ -283,17 +352,7 @@ test("repository admin creates, edits, rotates secret, and deletes a managed web
         secretCounter += 1;
         stored = {
           url: change.url,
-          subscription: {
-            id: change.id,
-            active: change.active,
-            create: change.create,
-            delete: change.delete,
-            push: change.push,
-            pull_request: change.pull_request,
-            issues: change.issues,
-            issue_comment: change.issue_comment,
-            pull_request_review: change.pull_request_review,
-          },
+          subscription: change,
         };
         return route.fulfill({
           json: {
@@ -304,19 +363,10 @@ test("repository admin creates, edits, rotates secret, and deletes a managed web
       }
       if (change.kind === "update") {
         expect(change.expected).toBe(stored?.subscription.id);
+        expect(change.operations).toEqual({ issues: ["closed", "reopened"] });
         stored = {
           url: change.url,
-          subscription: {
-            id: change.id,
-            active: change.active,
-            create: change.create,
-            delete: change.delete,
-            push: change.push,
-            pull_request: change.pull_request,
-            issues: change.issues,
-            issue_comment: change.issue_comment,
-            pull_request_review: change.pull_request_review,
-          },
+          subscription: change,
         };
         if (change.rotate_secret) secretCounter += 1;
         return route.fulfill({
@@ -366,15 +416,7 @@ test("repository admin creates, edits, rotates secret, and deletes a managed web
   await page
     .getByRole("radio", { name: "Let me select individual events" })
     .check();
-  for (const label of [
-    "Git pushes",
-    "Branch and tag creation",
-    "Branch and tag deletion",
-    "Pull requests",
-    "Issues",
-    "Issue and pull request comments",
-    "Pull request reviews",
-  ]) {
+  for (const { label } of eventTypes) {
     await expect(
       page.getByRole("checkbox", { name: label, exact: true }),
     ).toBeChecked();
@@ -412,8 +454,41 @@ test("repository admin creates, edits, rotates secret, and deletes a managed web
   await expect(
     page.getByRole("region", { name: "Configured webhooks" }),
   ).toContainText("http://127.0.0.1:9090/events");
+  const inlineHref = await page
+    .getByRole("link", { name: "Pull request #1 · Thread #7" })
+    .getAttribute("href");
+  expect(inlineHref).toContain("/pull/1/files?");
+  const inlineUrl = new URL(inlineHref!, "http://localhost");
+  expect(inlineUrl.searchParams.get("thread")).toBe("7");
+  expect(inlineUrl.hash).toBe("#review-thread-7");
   await expectNoAccessibilityViolations(page);
 
+  await page
+    .getByRole("radio", { name: "Let me select individual events" })
+    .check();
+  await chooseSelectOption(
+    page.getByRole("combobox", { name: "Issues operations", exact: true }),
+    { label: "Choose operations" },
+  );
+  const issueOperations = page.getByRole("group", {
+    name: "Issues operations",
+    exact: true,
+  });
+  await page
+    .getByRole("button", { name: "Clear issues operations", exact: true })
+    .click();
+  await expect(
+    page.getByRole("button", { name: "Save changes" }),
+  ).toBeDisabled();
+  await expect(page.getByRole("status")).toContainText(
+    "Choose at least one operation for issues.",
+  );
+  for (const operation of ["closed", "reopened"]) {
+    await issueOperations
+      .getByRole("checkbox", { name: operation, exact: true })
+      .check();
+  }
+  await expectNoAccessibilityViolations(page);
   await page
     .getByRole("textbox", { name: "Payload URL" })
     .fill("http://127.0.0.1:9091/hooks");
@@ -421,6 +496,16 @@ test("repository admin creates, edits, rotates secret, and deletes a managed web
     .getByRole("checkbox", { name: "Active (deliver events to this webhook)" })
     .uncheck();
   await page.getByRole("button", { name: "Save changes" }).click();
+  await expect(
+    page
+      .getByRole("group", { name: "Issues operations", exact: true })
+      .getByRole("checkbox", { name: "closed", exact: true }),
+  ).toBeChecked();
+  await expect(
+    page
+      .getByRole("group", { name: "Issues operations", exact: true })
+      .getByRole("checkbox", { name: "opened", exact: true }),
+  ).not.toBeChecked();
   await expect(
     page.getByRole("region", { name: "Configured webhooks" }),
   ).toContainText("Paused");

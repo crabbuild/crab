@@ -5989,11 +5989,11 @@ can also pre-approve up to 20 repository destinations in server configuration.
 Each repository supports up to 20 webhooks total.
 
 Choose **Just Git pushes**, **Send all supported events**, or **Let me select
-individual events** in the create and edit forms. Individual selection covers
-pushes, branch/tag creation and deletion, pull requests, issues, issue/PR comments,
-and published PR reviews, with an explanation of each event's actions. At least
-one event is required. All supported events selects those seven types; newly
-added event types require an explicit settings update. Existing subscriptions keep their saved selection.
+individual events** in the create and edit forms. Individual selection supports
+15 event families. Each selected family can deliver all operations or an explicit
+subset. All supported events selects the current catalog with all its operations;
+new event families require a settings update. Existing subscriptions keep their
+saved selection.
 
 - **Repository-managed webhooks**: Created in **Settings → Webhooks** (or via
   `POST /api/repos/{owner}/{name}/settings/webhooks`) with a payload URL, active
@@ -6028,16 +6028,56 @@ the new configuration.
 The settings read (`GET /api/repos/{owner}/{name}/settings/webhooks`) lists
 configured destinations with opaque IDs (`managed: true` for repository-managed
 webhooks, `managed: false` for operator receivers) and includes the selected
-destination's subscription, `failed_deliveries` dead-letter count, optional
+destination's subscription, `event_types` (the canonical IDs, labels, descriptions
+and supported operations used by the UI), `failed_deliveries` dead-letter count, optional
 `circuit_cooldown_seconds`, and recent deliveries. Use `?destination=<id>` with
 reads, updates, deletes, configures, disables, and redeliveries. `POST` accepts
 `kind` of `create`, `update`, `delete`, `configure`, `disable`, `redeliver`, or
 `redeliver_failed` (with optional `since_hours` in `1..=168`).
 
+Use the family's ID as its boolean subscription field. `push` and `pull_request`
+are required fields; other event flags default to `false`. An omitted family in
+`operations` accepts all its supported operations. An explicit entry must be a
+nonempty subset for an enabled family. Unknown families, unknown operations,
+empty sets, and filters on disabled families are rejected. `push` has no operation
+filter; `create` and `delete` filter by `branch` or `tag`. Filters apply equally
+to managed and operator receivers, including push-driven PR synchronization.
+For example, select only issue closures and successful commit statuses:
+
+```json
+{
+  "kind": "create",
+  "id": "01900000-0000-7000-8000-000000000101",
+  "url": "https://ci.example.test/events",
+  "active": true,
+  "push": false,
+  "pull_request": false,
+  "issues": true,
+  "status": true,
+  "operations": { "issues": ["closed"], "status": ["success"] }
+}
+```
+
+| Event ID / subscription flag | Supported operations |
+| --- | --- |
+| `push` | One committed ref transaction; no operation filter |
+| `create`, `delete` | `branch`, `tag` |
+| `pull_request` | `opened`, `edited`, `closed`, `reopened`, `ready_for_review`, `converted_to_draft`, `synchronize`, `labeled`, `unlabeled`, `assigned`, `unassigned`, `locked`, `unlocked`, `milestoned`, `demilestoned`, `review_requested`, `review_request_removed`, `team_review_requested`, `team_review_request_removed`, `code_owner_reviews_requested`, `merge_queue_prioritized`, `linked`, `unlinked`, `project_changed`, `project_removed`, `marked_as_duplicate`, `unmarked_as_duplicate` |
+| `issues` | `opened`, `edited`, `closed`, `reopened`, `labeled`, `unlabeled`, `assigned`, `unassigned`, `locked`, `unlocked`, `pinned`, `unpinned`, `milestoned`, `demilestoned`, `parent_assigned`, `parent_removed`, `dependency_changed`, `marked_as_duplicate`, `unmarked_as_duplicate`, `project_changed`, `project_removed`, `close_reason_changed` |
+| `issue_comment` | `created`, `edited` |
+| `pull_request_review` | `submitted`, `edited`, `dismissed` |
+| `pull_request_review_comment` | `created`, `edited` |
+| `pull_request_review_thread` | `resolved`, `unresolved` |
+| `release` | `created`, `published`, `edited`, `unpublished`, `deleted` |
+| `release_asset` | `created`, `deleted` |
+| `label` | `created`, `edited`, `deleted` |
+| `milestone` | `created`, `edited`, `closed`, `opened` |
+| `status` | `error`, `failure`, `pending`, `success` |
+| `check_run` | `created`, `in_progress`, `completed`, `updated` |
+
 Crab POSTs a JSON object with `repository` (the stable UUID), `delivery` (the
-delivery UUID), `occurred_at_ms`, and `data`. `X-Crab-Event` is `push`,
-`create`, `delete`, `pull_request`, `issues`, `issue_comment`, or `pull_request_review`.
-`X-Crab-Delivery` is the delivery UUID. Verify the raw bytes
+delivery UUID), `occurred_at_ms`, and `data`. `X-Crab-Event` is an event ID from
+the table. `X-Crab-Delivery` is the delivery UUID. Verify the raw bytes
 with the configured secret and `X-Hub-Signature-256` (`sha256=` plus the
 hex-encoded HMAC-SHA256), then deduplicate by delivery UUID before processing.
 [Webhook signature guidance](https://docs.github.com/en/webhooks/using-webhooks/validating-webhook-deliveries)
@@ -6069,8 +6109,8 @@ hex-encoded HMAC-SHA256), then deduplicate by delivery UUID before processing.
   the PR's recorded comparison. A browser head-branch switch emits the
   recorded new comparison without `head_change`.
 - `issues` contains `data.action`, `number`, `title`, `state`, `state_reason`,
-  and `version`. Actions are `opened`, `edited` for title or description
-  changes, `closed`, and `reopened`. Closures from merges and commits use the
+  and `version`. Lifecycle actions are `opened`, `edited` for title or description
+  changes, `closed`, and `reopened`; metadata and collaboration actions are listed above. Closures from merges and commits use the
   same `closed` event as an interactive change.
 - `issue_comment` contains `data.action` (`created` or `edited`),
   `subject` (`kind` of `issue` or `pull` and its `number`), `comment` (the
@@ -6089,10 +6129,45 @@ hex-encoded HMAC-SHA256), then deduplicate by delivery UUID before processing.
   shows the reviewed commit and links directly to the review.
   [GitHub review event](https://docs.github.com/en/webhooks/webhook-events-and-payloads#pull_request_review)
 
-Existing subscriptions keep their event selection. The settings command
-accepts the optional booleans `create`, `delete`, `issues`, `issue_comment`, and
-`pull_request_review`, each defaulting to `false`. Upgrade all server replicas
-before enabling a newly supported event.
+- `pull_request_review_comment` identifies the `pull`, `thread`, optional `reply`
+  number (null for the root comment), and comment `version`. Root comments and
+  replies use the same created/edited contract. Saving a private pending review
+  emits nothing; publishing it atomically queues its public comments and review.
+- `pull_request_review_thread` identifies the `pull`, `thread`, and thread
+  `version` after resolution or reopening.
+- `release` includes `action`, `number`, `tag_name`, `target_oid`, `title`,
+  `draft`, `prerelease`, and `version`. Draft creation emits `created` immediately.
+  A release created as published emits `created` and `published` only when its
+  native Git publication is confirmed. Publishing an existing draft emits
+  `published`; withdrawing a published release emits `unpublished`.
+- `release_asset` includes `action`, parent `release`, asset UUID `asset`, `name`,
+  `size`, SHA-256 `digest`, and the parent release `version`. Only completed
+  attachment and committed removal emit events; upload reservations do not.
+- `label` includes `action`, `number`, `name`, `color`, and `version` for a
+  repository label definition. This is separate from labeling a discussion.
+- `milestone` includes `action`, `number`, `title`, `state`, `due_on`, and `version`
+  for a repository milestone definition. A state transition uses `closed` or
+  `opened`; other actual edits use `edited`. Assignment to a discussion instead
+  emits its `milestoned` or `demilestoned` action.
+- `status` includes the reported `state`, immutable report `number`, commit `oid`,
+  and status `context`. Operation filters match `state` rather than an `action`.
+- `check_run` includes `action`, `number`, commit `oid`, `name`, `status`, optional
+  `conclusion`, and `version`. Creation emits `created`; a check first reported
+  as in progress or completed also emits `in_progress` or `completed`, respectively. Subsequent progress transitions emit
+  `in_progress` or `completed`; other updates use `updated`.
+
+Discussion metadata emits one event per changed category (`labeled`, `unlabeled`,
+`assigned`, `unassigned`) in the same transaction as the change. A change that
+adds several labels emits one `labeled` event, not one per label. Collaboration
+operations include an `activity` number for authorized timeline reconciliation;
+metadata operations use the discussion's `version`. Read the current discussion
+and, when present, its activity through the authorized API to obtain affected
+labels, assignees, related issues, reviewers, or projects. Bodies, private draft
+text, and provider account identifiers are excluded from these event payloads.
+No-op label, milestone, and release edits emit no event. Retried committed
+creation/submission requests and rejected mutations enqueue no duplicates.
+
+Upgrade all server replicas before enabling a newly supported event or operation.
 
 A branch update emits one synchronization event per subscribed receiver for
 each open PR already tracking that repository and branch when publication
