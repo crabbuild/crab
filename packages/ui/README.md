@@ -40,7 +40,9 @@ components. Use semantic roles rather than palette colors in feature code.
 - Layout: `--page-gutter` and `--page-block` align repository, discussion, account,
   and Projects content. Issues, pull requests, labels, and milestone lists,
   details, and forms share a centered 1136px content limit. Gutters become more
-  compact below 900px. Full-width source,
+  compact below 900px. Detail sidebars space explicit metadata groups; nested
+  branch and dependency content owns its internal spacing without extra dividers.
+  Full-width source,
   table, and roadmap workspaces retain their own scrolling boundaries.
 - Surfaces: `background` for content, `muted` for subtle separation, `secondary`
   for selection, and `popover` for overlays. Status colors retain their meaning

@@ -251,16 +251,18 @@ export function IssueDetail({
           {!repo.archived &&
           current.issue_types?.length &&
           current.issue_type_version !== undefined ? (
-            <IssueTypeControl
-              key={`${current.issue_type_version}:${current.issue_type?.id ?? ""}:${current.issue_types.map((type) => type.id).join(",")}`}
-              repo={repo}
-              csrf={csrf}
-              number={number}
-              version={current.issue_type_version}
-              type={current.issue_type}
-              types={current.issue_types}
-              refresh={resource.retry}
-            />
+            <section className="metadata-section">
+              <IssueTypeControl
+                key={`${current.issue_type_version}:${current.issue_type?.id ?? ""}:${current.issue_types.map((type) => type.id).join(",")}`}
+                repo={repo}
+                csrf={csrf}
+                number={number}
+                version={current.issue_type_version}
+                type={current.issue_type}
+                types={current.issue_types}
+                refresh={resource.retry}
+              />
+            </section>
           ) : null}
           {!repo.public_read_only && (
             <IssueDependencies
@@ -286,15 +288,17 @@ export function IssueDetail({
             />
           )}
           {current.can_transfer && !repo.archived && (
-            <IssueMove
-              repo={repo}
-              csrf={csrf}
-              issue={current}
-              onAccepted={() => {
-                setIssue(undefined);
-                resource.retry();
-              }}
-            />
+            <section className="metadata-section">
+              <IssueMove
+                repo={repo}
+                csrf={csrf}
+                issue={current}
+                onAccepted={() => {
+                  setIssue(undefined);
+                  resource.retry();
+                }}
+              />
+            </section>
           )}
         </DiscussionMetadata>
       </div>

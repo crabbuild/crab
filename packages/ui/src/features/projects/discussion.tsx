@@ -58,7 +58,7 @@ export function DiscussionProjects({
     number: Number(path.split("/")[1]),
   };
   return (
-    <section className="discussion-projects">
+    <section className="discussion-projects metadata-section">
       <header>
         <strong>Projects</strong>
         {resource.data?.can_manage && !repo.archived && (

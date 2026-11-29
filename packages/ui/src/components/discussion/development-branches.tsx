@@ -113,7 +113,7 @@ export function DevelopmentBranches({
   );
 
   return (
-    <section aria-label="Development branches" className="mt-3 border-t pt-3">
+    <section aria-label="Development branches" className="development-branches">
       <header className="flex flex-wrap items-center justify-between gap-2">
         <strong>Linked branches</strong>
         {canManage && (

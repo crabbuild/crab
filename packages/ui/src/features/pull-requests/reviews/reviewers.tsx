@@ -127,7 +127,10 @@ export function Reviewers({
             team.name?.toLowerCase().includes(needle),
         );
         return (
-          <section className="reviewers" aria-label="Reviewers">
+          <section
+            className="reviewers metadata-section"
+            aria-label="Reviewers"
+          >
             <header>
               <strong>Reviewers</strong>
               {canManage && (

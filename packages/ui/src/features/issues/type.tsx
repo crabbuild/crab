@@ -42,7 +42,7 @@ export function IssueTypeControl({
         if (saved) refresh();
       }}
     >
-      <h3 className="text-sm font-semibold">Issue type</h3>
+      <h3 className="m-0 text-sm font-semibold">Issue type</h3>
       <div className="flex flex-wrap gap-2">
         <FieldSelect
           label="Issue type"
