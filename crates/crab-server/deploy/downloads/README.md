@@ -82,15 +82,22 @@ continues to consume byte responses; it never receives a browser redirect.
 The cache key includes the repository UUID, ownership epoch, commit and path.
 Tickets and sessions are excluded from the key, so authorized readers share a
 fill. **Never detach the viewer-request gate while retaining this cache policy.**
-An origin-response hook caches only admitted complete `200` responses for up to
-one day. Cold `206` responses remain uncached: native ranges prove selected
+An origin-response hook caches only admitted, identity-coded complete GET `200`
+responses with an ETag and explicit length within the cacheable-size ceiling, for
+up to one day. HEAD responses never seed a body cache entry. Cold `206` responses remain uncached: native ranges prove selected
 chunks, whereas complete reads also prove the whole-file hash. Warm complete
 copies can still serve ranges. A viewer-response hook restores `Cache-Control: private, no-store` before
 bytes reach the browser. Successful origin responses themselves are always `private,
 no-store`. Filename, ETag, exact length, single ranges, `If-Range` and `416`
 semantics come from Crab. Responses use identity coding.
 The viewer gate applies Crab's exact ETag rule to `If-Range` before cache lookup,
-so a mismatching resume validator requests the complete representation.
+so a mismatching resume validator requests the complete representation. It also
+asks the origin's existing Rust parser to normalize valid single ranges and
+reject unsatisfiable ranges with `416` before CloudFront can substitute different
+warm-cache range behavior. The authenticated HEAD probe returns the explicit
+`full` or `bytes=START-END` selection in `X-Crab-Download-Range`; the edge requires
+this contract and removes internal admission headers before viewer delivery. Unsupported
+units and multipart ranges request the full representation, matching Crab.
 
 The origin must remain reachable for the authorization HEAD, even on a cache
 hit. The gate fails closed after 3.5 seconds; this profile trades a small origin
@@ -148,7 +155,14 @@ query before collecting them. The template leaves distribution access logging
 disabled; the edge code never logs a request or ticket. Existing Crab HTTP logs
 record the path without the query. Do not put tickets in diagnostic receipts.
 
-Deploy a new version of the edge bundle together with its matching `OriginHost`;
+Old numbered versions are retained during stack updates because AWS may take
+hours to remove their edge replicas after disassociation. After propagation,
+delete unused retained versions explicitly; keep every version still associated
+with a distribution. See [AWS replica deletion](https://docs.aws.amazon.com/AmazonCloudFront/latest/DeveloperGuide/lambda-edge-delete-replicas.html).
+
+Deploy the matching Crab server before the edge bundle: the new gate fails
+closed if the origin lacks its range-probe contract. Deploy a new version of the
+edge bundle together with its matching `OriginHost`;
 `CodeSha256` prevents publishing an unintended archive. Preserve all three
 associations and cache/forwarding policies during updates. To disable CDN delivery, remove
 `[downloads]` from the servers before dismantling the distribution.
@@ -184,8 +198,55 @@ CARGO_TARGET_DIR="$HOME/Workspace/crabbuild-target/crab-your-worktree" \
 
 The container workflow also checks edge policy and builds the deployable bundle.
 
+## Live AWS browser qualification
+
+The native runner creates an isolated private S3 bucket, a small EC2 HTTPS relay,
+a fresh CloudFront distribution, and the exact versioned edge bundle. Crab,
+its synthetic OIDC provider, and Chromium run in the dedicated local checkout;
+SSH forwards only the test origin's download routes through the relay. No
+repository from the operator's environment is used. The relay obtains a public
+ACME certificate using an ephemeral IP-based sslip.io hostname; the AWS profile
+needs a default public VPC/subnet in us-east-1 and permission to create/delete
+these test-owned S3, EC2, IAM, Lambda and CloudFront resources.
+
+With the prerequisites for the local large-file qualification installed:
+
+```sh
+CARGO_TARGET_DIR="$HOME/Workspace/crabbuild-target/crab-your-worktree" \
+  python3 crates/crab-server/tests/qualify_cloudfront_downloads.py --profile crab
+```
+
+The test downloads 2 GiB + 12,345 nonrepeating bytes for **each format** from
+real S3 through the real distribution. It clicks each directory download twice,
+verifies both saved SHA-256 values, requires zero additional origin payload GETs
+for the warm browser save, and records CloudFront's `Hit from cloudfront` and POP
+headers. It also verifies full-file reconstruction from resumed ranges, invalid
+ranges, mismatched `If-Range`, private viewer cache policy, removal of internal
+authorization headers, and denial of previously valid warm tickets after logout.
+The runner binds deployment evidence to the deployed Lambda version's exact
+ZIP SHA-256. Ticket values and AWS credentials are excluded from evidence.
+
+The artifact directory under the Cargo target retains `resources.json`,
+`deployment.json`, `qualification.log` and the successful browser report. It
+always attempts cleanup, including on failure or interruption. AWS can hold
+Lambda@Edge replicas for several hours, so cleanup can wait for their release.
+An interrupted cleanup can be resumed using its original artifact directory:
+
+```sh
+python3 crates/crab-server/tests/qualify_cloudfront_downloads.py \
+  --profile crab --cleanup /absolute/path/to/cloudfront-live-RUN
+```
+
+A successful run is required before claiming deployed CloudFront qualification.
+The attempted deployment on 2026-11-29 reached creation of the edge function and
+policies, but AWS rejected distribution creation because the account must be
+verified by AWS Support before adding CloudFront resources. Its temporary bucket,
+EC2 relay, key, security group and rolled-back stack were removed. This account
+restriction leaves real CloudFront cache/download proof pending; the local
+origin multi-GiB and local warm-edge proofs remain separate evidence.
+
 These local checks do not qualify an AWS deployment. In a dedicated cloud
-namespace, retain proof for both storage kinds:
+namespace, retain additional release proof for both storage kinds:
 
 - Click Download in the real UI, verify filename, byte count and complete hash.
 - Repeat from another authorized session; observe a CloudFront cache hit and

@@ -12,6 +12,11 @@ Parameters:
   CodeSha256:
     Type: String
     Description: Contents of edge.sha256 from the uploaded build.
+Rules:
+  EdgeRegion:
+    Assertions:
+      - Assert: !Equals [!Ref 'AWS::Region', us-east-1]
+        AssertDescription: Lambda@Edge code and versions must be deployed in us-east-1.
 Resources:
   EdgeRole:
     Type: AWS::IAM::Role
@@ -38,6 +43,9 @@ Resources:
         S3Key: !Ref CodeKey
   EdgeVersion:
     Type: AWS::Lambda::Version
+    # CloudFront replication outlives an association update. Old versions must
+    # remain until AWS has removed their replicas, or stack updates can fail.
+    UpdateReplacePolicy: Retain
     Properties:
       FunctionName: !Ref Edge
       CodeSha256: !Ref CodeSha256
@@ -136,3 +144,9 @@ Resources:
 Outputs:
   ViewerUrl:
     Value: !Sub 'https://${Distribution.DomainName}'
+  DistributionId:
+    Value: !Ref Distribution
+  EdgeFunction:
+    Value: !Ref Edge
+  EdgeVersionArn:
+    Value: !Ref EdgeVersion

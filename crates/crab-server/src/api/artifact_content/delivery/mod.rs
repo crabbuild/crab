@@ -247,6 +247,34 @@ pub(crate) async fn serve(
     let Ok(_admission) = admission else {
         return Ok(read_admission::busy());
     };
+    // The viewer gate must apply the same range policy before warm cache hits.
+    // A probe validates metadata only; ordinary HEADs still ignore Range.
+    let probe = method == Method::HEAD
+        && headers
+            .get("x-crab-download-probe")
+            .is_some_and(|value| value == "1");
+    let probe_range = if probe {
+        match crate::git::lfs::requested_range(&headers, ticket.size, &ticket.etag) {
+            Ok(range) => range,
+            Err(_) => {
+                return Ok((
+                    StatusCode::RANGE_NOT_SATISFIABLE,
+                    [
+                        (header::CONTENT_RANGE, format!("bytes */{}", ticket.size)),
+                        (header::ACCEPT_RANGES, "bytes".to_owned()),
+                        (header::CACHE_CONTROL, "private, no-store".to_owned()),
+                        (
+                            header::HeaderName::from_static("x-crab-download-authorized"),
+                            "1".to_owned(),
+                        ),
+                    ],
+                )
+                    .into_response());
+            }
+        }
+    } else {
+        None
+    };
     let mut response = if method == Method::HEAD {
         // The ticket already proves the immutable representation. Cache-hit
         // admission checks live grants without reading payloads or taking a
@@ -304,6 +332,16 @@ pub(crate) async fn serve(
     response
         .headers_mut()
         .insert("x-crab-download-authorized", HeaderValue::from_static("1"));
+    if probe {
+        let selected = probe_range
+            .map(|range| format!("bytes={}-{}", range.start, range.end - 1))
+            .unwrap_or_else(|| "full".to_owned());
+        response.headers_mut().insert(
+            "x-crab-download-range",
+            HeaderValue::from_str(&selected)
+                .map_err(|_| ApiError::Input("Invalid download range"))?,
+        );
+    }
     Ok(response)
 }
 

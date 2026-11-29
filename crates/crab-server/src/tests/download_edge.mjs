@@ -6,9 +6,13 @@ const [origin, port] = process.argv.slice(2);
 const cache = new Map();
 let bodies = 0;
 let checks = 0;
-const handler = createHandler("https://fixture.invalid", async (url) => {
+const handler = createHandler("https://fixture.invalid", async (url, request) => {
   checks++;
-  return fetch(origin + url.pathname + url.search, { method: "HEAD", redirect: "manual" });
+  return fetch(origin + url.pathname + url.search, { method: "HEAD", redirect: "manual", headers: {
+    "x-crab-download-probe": "1",
+    ...(request.headers.range?.length === 1 ? { range: request.headers.range[0].value } : {}),
+    ...(request.headers["if-range"] ? { "if-range": request.headers["if-range"].map((header) => header.value).join(",") } : {}),
+  } });
 });
 const event = (eventType, request, response) => ({ Records: [{ cf: {
   config: { eventType }, request, response,
@@ -21,10 +25,10 @@ const server = createServer(async (incoming, outgoing) => {
       outgoing.end(JSON.stringify({ bodies, checks }));
       return;
     }
-    const request = { method: incoming.method, uri: url.pathname, querystring: url.search.slice(1), headers: {} };
+    const request = { method: incoming.method, uri: url.pathname, querystring: url.search.slice(1), headers: headers(new Headers(incoming.headers)) };
     const admitted = await handler(event("viewer-request", request));
     if (admitted.status) {
-      outgoing.writeHead(Number(admitted.status));
+      outgoing.writeHead(Number(admitted.status), Object.fromEntries(Object.entries(admitted.headers).map(([name, values]) => [name, values[0].value])));
       outgoing.end();
       return;
     }

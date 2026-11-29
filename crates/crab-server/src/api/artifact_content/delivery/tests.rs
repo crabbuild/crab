@@ -52,6 +52,108 @@ fn download_filename_encodes_unicode_and_header_delimiters() {
 
 const LFS_BODY: &[u8] = b"LFS browser download payload";
 
+#[tokio::test(flavor = "multi_thread")]
+async fn admission_probes_share_both_readers_range_policy_without_reading_payloads() {
+    let h = Harness::with_downloads(url::Url::parse("https://downloads.example").unwrap()).await;
+    let cookie = h.login().await;
+    let commit = publish_files(&h).await;
+    for (name, route, size) in [
+        ("model.lfs", "lfs-content", LFS_BODY.len()),
+        ("model.xet", "crab-content", SOURCE_FILE.content.len()),
+    ] {
+        let path = super::super::super::encode_hex(name.as_bytes());
+        let action = format!(
+            "{}/api/repos/team/private/{route}?rev={commit}&path_hex={path}&download=true",
+            h.origin
+        );
+        let issued = h
+            .http
+            .get(action)
+            .header(header::COOKIE, &cookie)
+            .send()
+            .await
+            .unwrap();
+        let viewer = url::Url::parse(issued.headers()[header::LOCATION].to_str().unwrap()).unwrap();
+        let origin = format!("{}{}?{}", h.origin, viewer.path(), viewer.query().unwrap());
+        let outside = format!("bytes={size}-");
+        for (range, validator, probe, status, selected) in [
+            ("bytes=0-2", None, true, StatusCode::OK, Some("bytes=0-2")),
+            ("Bytes=+0-+2", None, true, StatusCode::OK, Some("bytes=0-2")),
+            (
+                outside.as_str(),
+                None,
+                true,
+                StatusCode::RANGE_NOT_SATISFIABLE,
+                None,
+            ),
+            (
+                "bytes=2-1",
+                None,
+                true,
+                StatusCode::RANGE_NOT_SATISFIABLE,
+                None,
+            ),
+            (
+                "bytes=-0",
+                None,
+                true,
+                StatusCode::RANGE_NOT_SATISFIABLE,
+                None,
+            ),
+            (
+                "bytes=18446744073709551616-",
+                None,
+                true,
+                StatusCode::RANGE_NOT_SATISFIABLE,
+                None,
+            ),
+            (
+                "bytes=broken",
+                None,
+                true,
+                StatusCode::RANGE_NOT_SATISFIABLE,
+                None,
+            ),
+            ("items=0-2", None, true, StatusCode::OK, Some("full")),
+            ("bytes=0-2,4-6", None, true, StatusCode::OK, Some("full")),
+            (
+                "bytes=broken",
+                Some("\"other\""),
+                true,
+                StatusCode::OK,
+                Some("full"),
+            ),
+            ("bytes=broken", None, false, StatusCode::OK, None),
+        ] {
+            let mut request = h.http.head(&origin).header(header::RANGE, range);
+            if probe {
+                request = request.header("x-crab-download-probe", "1");
+            }
+            if let Some(validator) = validator {
+                request = request.header(header::IF_RANGE, validator);
+            }
+            let response = request
+                .send()
+                .await
+                .unwrap_or_else(|error| panic!("Probe failed: {}", error.without_url()));
+            let actual = response
+                .headers()
+                .get("x-crab-download-range")
+                .map(|value| value.to_str().unwrap());
+            assert_eq!(
+                (response.status(), actual),
+                (status, selected),
+                "{name} {range}"
+            );
+        }
+    }
+    assert_eq!(
+        h.download_requests[1].load(std::sync::atomic::Ordering::SeqCst),
+        0
+    );
+    h.close().await;
+}
+
 async fn publish_files(h: &Harness) -> String {
     let repository = h
         .server
@@ -257,7 +359,8 @@ async fn browser_downloads_both_readers_through_an_authorized_warm_edge() {
     drop(reservation);
     let viewer = url::Url::parse(&format!("http://127.0.0.1:{port}")).unwrap();
     let h = Harness::with_downloads(viewer.clone()).await;
-    publish_files(&h).await;
+    let commit = publish_files(&h).await;
+    let cookie = h.login().await;
     let mut edge = tokio::process::Command::new("node")
         .arg(concat!(
             env!("CARGO_MANIFEST_DIR"),
@@ -319,6 +422,40 @@ async fn browser_downloads_both_readers_through_an_authorized_warm_edge() {
     assert_eq!(
         (stats["bodies"].as_u64(), stats["checks"].as_u64()),
         (Some(2), Some(4))
+    );
+    for (name, route, size) in [
+        ("model.lfs", "lfs-content", LFS_BODY.len()),
+        ("model.xet", "crab-content", SOURCE_FILE.content.len()),
+    ] {
+        let path = super::super::super::encode_hex(name.as_bytes());
+        let action = format!(
+            "{}/api/repos/team/private/{route}?rev={commit}&path_hex={path}&download=true",
+            h.origin
+        );
+        let issued = h
+            .http
+            .get(action)
+            .header(header::COOKIE, &cookie)
+            .send()
+            .await
+            .unwrap();
+        let location = issued.headers()[header::LOCATION].to_str().unwrap();
+        let denied = h
+            .http
+            .get(location)
+            .header(header::RANGE, format!("bytes={size}-"))
+            .send()
+            .await
+            .unwrap_or_else(|error| panic!("Edge transfer failed: {}", error.without_url()));
+        assert_eq!(denied.status(), StatusCode::RANGE_NOT_SATISFIABLE);
+        assert_eq!(
+            denied.headers()[header::CONTENT_RANGE],
+            format!("bytes */{size}")
+        );
+    }
+    assert_eq!(
+        h.download_requests[1].load(std::sync::atomic::Ordering::SeqCst),
+        2
     );
     drop(browser);
     edge.kill().await.unwrap();

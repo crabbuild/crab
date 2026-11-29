@@ -454,6 +454,8 @@ CARGO_TARGET_DIR="$HOME/Workspace/crabbuild-target/crab-your-worktree" \
 
 This local origin proof does not qualify a cloud provider, proxy timeout,
 deployed CDN, or a browser engine other than the Chromium used by the harness.
+The native CloudFront runner, isolated AWS resources, required credentials and
+cleanup command are documented in [live AWS browser qualification](deploy/downloads/README.md#live-aws-browser-qualification).
 
 ## Provider CDN qualification
 

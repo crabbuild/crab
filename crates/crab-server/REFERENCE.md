@@ -1663,6 +1663,10 @@ action. When `[downloads].url` is configured, the response is a non-cacheable
 ownership epoch, exact commit/path, ETag, size and issuing session for ten minutes.
 The edge's viewer-request gate calls `HEAD /downloads/{delivery}/{uuid}/{epoch}/{commit}/{path_hex}?ticket=...`
 before every cache lookup. The origin reloads the session and current grants.
+The gate marks its HEAD with `X-Crab-Download-Probe: 1`; the origin's shared
+range parser returns `X-Crab-Download-Range: full` or `bytes=START-END`, or `416`.
+The edge applies this selection before cache lookup and strips internal response
+headers. Ordinary HEAD requests continue to ignore Range.
 The ticket proves the file identity validated at issuance; cache-hit admission
 does no Git or payload I/O. Cold GETs resolve the file through the same reader.
 Public tickets require current public visibility. This endpoint also serves

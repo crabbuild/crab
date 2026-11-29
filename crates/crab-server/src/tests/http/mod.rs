@@ -17,7 +17,7 @@ use std::{
     collections::BTreeMap,
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
 };
 use url::Url;
@@ -75,6 +75,8 @@ pub(crate) struct Harness {
     pub(crate) drop_next_merge_reply: Arc<AtomicBool>,
     pub(crate) drop_next_branch_update_reply: Arc<AtomicBool>,
     pub(crate) drop_next_suggestion_reply: Arc<AtomicBool>,
+    // HEAD and GET arrivals at the logical-file origin, before cache delivery.
+    pub(crate) download_requests: Arc<[AtomicU64; 2]>,
     tasks: Vec<tokio::task::JoinHandle<()>>,
 }
 
@@ -265,9 +267,13 @@ impl Harness {
     }
 
     pub(crate) async fn with_downloads(viewer: Url) -> Self {
+        let store = Store::new(Arc::new(object_store::memory::InMemory::new()));
+        Self::with_download_store(viewer, store).await
+    }
+
+    pub(crate) async fn with_download_store(viewer: Url, store: Store) -> Self {
         let key = tempfile::NamedTempFile::new().unwrap();
         std::fs::write(key.path(), [42_u8; 32]).unwrap();
-        let store = Store::new(Arc::new(object_store::memory::InMemory::new()));
         let harness = Self::configured(
             false,
             false,
@@ -610,7 +616,9 @@ impl Harness {
         let drop_next_merge_reply = Arc::new(AtomicBool::new(false));
         let drop_next_branch_update_reply = Arc::new(AtomicBool::new(false));
         let drop_next_suggestion_reply = Arc::new(AtomicBool::new(false));
+        let download_requests = Arc::new([AtomicU64::new(0), AtomicU64::new(0)]);
         let app = router(Arc::clone(&server)).layer(axum::middleware::from_fn({
+            let download_requests = Arc::clone(&download_requests);
             let drop_git_push = Arc::clone(&drop_next_git_push_reply);
             let drop_import = Arc::clone(&drop_next_import_reply);
             let drop_sync = Arc::clone(&drop_next_fork_sync_reply);
@@ -618,6 +626,10 @@ impl Harness {
             let drop_branch_update = Arc::clone(&drop_next_branch_update_reply);
             let drop_suggestion = Arc::clone(&drop_next_suggestion_reply);
             move |request: axum::extract::Request, next: axum::middleware::Next| {
+                if request.uri().path().starts_with("/downloads/") {
+                    let index = usize::from(request.method() != axum::http::Method::HEAD);
+                    download_requests[index].fetch_add(1, Ordering::SeqCst);
+                }
                 let drop_git_push = Arc::clone(&drop_git_push);
                 let drop_import = Arc::clone(&drop_import);
                 let drop_sync = Arc::clone(&drop_sync);
@@ -684,6 +696,7 @@ impl Harness {
             drop_next_merge_reply,
             drop_next_branch_update_reply,
             drop_next_suggestion_reply,
+            download_requests,
             tasks: vec![task, provider_task],
         }
     }

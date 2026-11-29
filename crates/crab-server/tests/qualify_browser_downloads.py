@@ -19,7 +19,7 @@ def run(*arguments, **options):
     return subprocess.run(arguments, check=True, **options)
 
 
-def main():
+def build_binary():
     workspace = (Path.home() / "Workspace").resolve(strict=True)
     target = Path(os.environ["CARGO_TARGET_DIR"]).absolute()
     if not workspace.is_mount() or not target.resolve().is_relative_to(workspace / "crabbuild-target"):
@@ -48,6 +48,11 @@ def main():
                   and record["target"]["name"] == "crab_server"
                   and record["profile"]["test"] and record.get("executable"))
 
+    return target, env, binary
+
+
+def main():
+    target, env, binary = build_binary()
     name = "crab-browser-downloads-" + uuid.uuid4().hex[:12]
     # These credentials are public fixture values, scoped to this local container.
     env.pop("AWS_SESSION_TOKEN", None)

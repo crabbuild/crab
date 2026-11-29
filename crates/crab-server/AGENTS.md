@@ -676,6 +676,10 @@ is an explicitly ignored, local RustFS origin qualification. It drives directory
 downloads over 2 GiB for both formats and verifies saved hashes and range resume;
 `tests/qualify_browser_downloads.py` owns isolated storage setup and cleanup.
 Its external scratch and evidence command are in `README.md`.
+The sibling `browser_downloads_large_lfs_and_xet_through_cloudfront` case uses
+real S3 and the deployed edge; `tests/qualify_cloudfront_downloads.py` owns its
+AWS resources, HTTPS relay, deployment evidence and cleanup. Local policy tests
+do not replace a successful native CloudFront run.
 
 `tests/qualify_cellar_kubernetes.py` runs the Helm chart, container SIGKILL,
 large-file transfer and complete-root restore on an explicitly selected

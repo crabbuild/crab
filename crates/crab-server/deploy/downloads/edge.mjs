@@ -11,9 +11,13 @@ function denied(status, description) {
 
 // Viewer authorization runs before cache lookup. Origin-request authorization
 // alone would expose warm private bodies after logout or membership removal.
-export function createHandler(origin, probe = (url) => fetch(url, {
+export function createHandler(origin, probe = (url, request) => fetch(url, {
   method: "HEAD", redirect: "manual", cache: "no-store",
-  headers: { "cache-control": "no-store" }, signal: AbortSignal.timeout(3500),
+  headers: {
+    "cache-control": "no-store", "x-crab-download-probe": "1",
+    ...(request.method === "GET" && request.headers.range?.length === 1 ? { range: request.headers.range[0].value } : {}),
+    ...(request.method === "GET" && request.headers["if-range"] ? { "if-range": request.headers["if-range"].map((header) => header.value).join(",") } : {}),
+  }, signal: AbortSignal.timeout(3500),
 })) {
   const authority = new URL(origin);
   if (authority.protocol !== "https:" || authority.port || authority.pathname !== "/" || authority.search || authority.hash || authority.username || authority.password) {
@@ -26,7 +30,9 @@ export function createHandler(origin, probe = (url) => fetch(url, {
       // Only complete representations seed the cache: native ranges prove
       // selected chunks, while complete reads also prove the whole-file hash.
       // CloudFront checks framing as the reader withholds its final bytes.
-      if (cf.request.uri.startsWith("/downloads/cached/") && response.status === "200" && response.headers["x-crab-download-authorized"]?.[0]?.value === "1") {
+      const length = response.headers["content-length"]?.[0]?.value;
+      const framed = /^(0|[1-9][0-9]*)$/.test(length ?? "") && BigInt(length) <= 50000000000n;
+      if (cf.request.method === "GET" && cf.request.uri.startsWith("/downloads/cached/") && response.status === "200" && response.headers["x-crab-download-authorized"]?.[0]?.value === "1" && response.headers.etag?.length === 1 && response.headers.etag[0].value && framed && !response.headers["content-range"] && !response.headers["content-encoding"]) {
         response.headers["cache-control"] = [{ key: "Cache-Control", value: "public, max-age=0, s-maxage=86400" }];
       } else {
         response.headers["cache-control"] = noStore;
@@ -37,6 +43,7 @@ export function createHandler(origin, probe = (url) => fetch(url, {
       const response = cf.response;
       response.headers["cache-control"] = noStore;
       delete response.headers["x-crab-download-authorized"];
+      delete response.headers["x-crab-download-range"];
       return response;
     }
     if (cf.config.eventType !== "viewer-request") return denied(403, "Forbidden");
@@ -48,15 +55,27 @@ export function createHandler(origin, probe = (url) => fetch(url, {
     const url = new URL(request.uri, authority);
     url.searchParams.set("ticket", tickets[0]);
     try {
-      const checked = await probe(url);
-      if (checked.status !== 200 || checked.headers.get("x-crab-download-authorized") !== "1") return denied(403, "Forbidden");
-      // A real authorization response identifies the ticket's representation.
-      // Reject an incomplete proxy response before it can admit a warm hit.
+      const checked = await probe(url, request);
+      // Preserve retryable origin overload/failure without admitting cached
+      // bytes or misreporting a temporary outage as lost authorization.
+      if (checked.status === 429 || checked.status >= 500) return denied(503, "Service Unavailable");
+      if (checked.headers.get("x-crab-download-authorized") !== "1") return denied(403, "Forbidden");
+      if (checked.status === 416) {
+        const range = checked.headers.get("content-range");
+        if (!/^bytes \*\/(0|[1-9][0-9]*)$/.test(range ?? "")) return denied(503, "Service Unavailable");
+        const response = denied(416, "Range Not Satisfiable");
+        response.headers["accept-ranges"] = [{ key: "Accept-Ranges", value: "bytes" }];
+        response.headers["content-range"] = [{ key: "Content-Range", value: range }];
+        return response;
+      }
+      if (checked.status !== 200) return denied(403, "Forbidden");
+      // The existing Rust parser normalizes the range in the authenticated
+      // HEAD probe, so warm hits cannot substitute CloudFront's own rules.
       if (!checked.headers.get("etag") || !/^(0|[1-9][0-9]*)$/.test(checked.headers.get("content-length") ?? "")) return denied(503, "Service Unavailable");
-      // Apply the origin's strong-validator rule before cache lookup too.
-      // A mismatching resume validator must receive the complete file.
-      const conditional = request.headers["if-range"];
-      if (request.headers.range && conditional && (conditional.length !== 1 || conditional[0].value !== checked.headers.get("etag"))) {
+      const range = checked.headers.get("x-crab-download-range");
+      if (range !== "full" && !/^bytes=[0-9]+-[0-9]+$/.test(range ?? "")) return denied(503, "Service Unavailable");
+      if (request.method === "GET" && range !== "full") request.headers.range = [{ key: "Range", value: range }];
+      else {
         delete request.headers.range;
         delete request.headers["if-range"];
       }
