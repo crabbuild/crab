@@ -30,6 +30,8 @@ pub(crate) mod deploy_tokens;
 pub(crate) mod integrations;
 pub(crate) mod webhooks;
 pub(crate) use issues::{ListComments, UpdateComment, UpdateIssue};
+#[cfg(test)]
+pub(crate) use labels::DEFAULT_LABELS;
 pub(crate) use labels::{CreateLabel, DeleteLabel, ListLabels, UpdateLabel};
 #[cfg(test)]
 pub(crate) use pulls::SeedHistoricalMerges;

@@ -383,20 +383,24 @@ async fn github_cli_manages_repositories_issues_and_pull_requests() {
     assert!(repositories.contains("alice/demo"), "{repositories}");
 
     // Issues and labels.
+    let default_labels = cli.gh(&clone, &["label", "list"]).await;
+    assert!(default_labels.contains("bug"), "{default_labels}");
     cli.gh(
         &clone,
         &[
             "label",
             "create",
-            "bug",
+            "triage",
             "--color",
-            "d73a4a",
+            "0e8a16",
             "--description",
-            "Something is broken",
+            "Needs triage",
         ],
     )
     .await;
-    assert!(cli.gh(&clone, &["label", "list"]).await.contains("bug"));
+    let listed_labels = cli.gh(&clone, &["label", "list"]).await;
+    assert!(listed_labels.contains("bug"), "{listed_labels}");
+    assert!(listed_labels.contains("triage"), "{listed_labels}");
     let issue = cli
         .gh(
             &clone,

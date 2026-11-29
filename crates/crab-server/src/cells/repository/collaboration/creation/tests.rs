@@ -83,20 +83,26 @@ async fn create(
 async fn initial_selections_and_rejections_are_consistent_for_both_discussion_kinds() {
     let server = fixtures::fixture().await;
     let cell = cell(&server);
-    cell.client
+    let CreateLabelOutcome::Created(label) = cell
+        .client
         .command::<CreateLabel>(
             &cell.target,
             identity(),
             CreateLabelInput {
                 author: actor(),
                 submission_id: *Uuid::now_v7().as_bytes(),
-                name: "bug".into(),
+                name: "triage".into(),
                 color: "1d76db".into(),
                 description: None,
             },
         )
         .await
-        .unwrap();
+        .unwrap()
+        .output
+    else {
+        panic!("label not created");
+    };
+    let label_id = label.number;
     cell.client
         .command::<milestones::CreateMilestone>(
             &cell.target,
@@ -118,7 +124,7 @@ async fn initial_selections_and_rejections_are_consistent_for_both_discussion_ki
     let metadata = Input {
         can_triage: true,
         selection: Selection {
-            label_ids: vec![1],
+            label_ids: vec![label_id],
             assignee_ids: vec![person.id],
             milestone: Some(1),
         },
@@ -159,7 +165,7 @@ async fn initial_selections_and_rejections_are_consistent_for_both_discussion_ki
             .unwrap();
         assert_eq!(created["Created"]["number"], 1);
         assert_eq!(created["Created"]["version"], 1);
-        assert_eq!(created["Created"]["label_ids"], json!([1]));
+        assert_eq!(created["Created"]["label_ids"], json!([label_id]));
         assert_eq!(created["Created"]["assignees"][0]["id"], json!(person.id));
     }
     let milestone = cell

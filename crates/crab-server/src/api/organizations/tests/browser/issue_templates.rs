@@ -80,17 +80,20 @@ body:
     git(path, &["add", ".github"]).await;
     git(path, &["commit", "-m", "Draft a template on feature"]).await;
     git(path, &["push", remote.as_str(), "feature"]).await;
-    for (name, color) in [("bug", "c0442b"), ("staff", "2a5dc3")] {
-        h.write(
+    let staff: Value = h
+        .write(
             Method::POST,
             &format!("{root}/labels"),
             &admin,
-            json!({"request_id":Uuid::now_v7(),"name":name,"color":color}),
+            json!({"request_id":Uuid::now_v7(),"name":"staff","color":"2a5dc3"}),
         )
         .await
         .error_for_status()
+        .unwrap()
+        .json()
+        .await
         .unwrap();
-    }
+    let staff_id = staff["id"].as_u64().unwrap();
     let endpoint = format!("{root}/issues/templates");
     assert_eq!(
         h.json(&endpoint, &admin).await["blank_maintainers_only"],
@@ -105,7 +108,7 @@ body:
     assert_eq!(data["items"][0]["name"], "Report a bug");
     assert_eq!(data["items"][1]["content"]["body"], "## Proposal\n");
     let forged = h.write(Method::POST, &format!("{root}/issues"), &reader,
-        json!({"request_id":Uuid::now_v7(),"title":"Rejected metadata","body":"","metadata":{"label_ids":[2]},"template_grant":data["items"][0]["grant"]})).await;
+        json!({"request_id":Uuid::now_v7(),"title":"Rejected metadata","body":"","metadata":{"label_ids":[staff_id]},"template_grant":data["items"][0]["grant"]})).await;
     assert_eq!(forged.status(), StatusCode::FORBIDDEN);
 
     let browser = Browser::new("issue-templates");
@@ -269,19 +272,17 @@ async fn native_browser_inherits_issue_templates_and_rechecks_source_access() {
         ("config.yml", "blank_issues_enabled: false\n"),
     ], "## Shared review checklist\n").await;
     // The inherited name must resolve to a label in the destination.
-    for name in ["internal", "bug"] {
-        repository_write(
-            &h,
-            Method::POST,
-            &format!("{target}/labels"),
-            &admin,
-            application_id,
-            json!({"request_id":Uuid::now_v7(),"name":name,"color":"c0442b"}),
-        )
-        .await
-        .error_for_status()
-        .unwrap();
-    }
+    repository_write(
+        &h,
+        Method::POST,
+        &format!("{target}/labels"),
+        &admin,
+        application_id,
+        json!({"request_id":Uuid::now_v7(),"name":"internal","color":"c0442b"}),
+    )
+    .await
+    .error_for_status()
+    .unwrap();
     let access = async |repo: &str, id, visible| {
         let path = format!("{repo}/members");
         let acl = h.json(&path, &admin).await;

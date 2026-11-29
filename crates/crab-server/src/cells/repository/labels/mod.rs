@@ -1,5 +1,91 @@
 use super::*;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct DefaultLabel {
+    pub name: &'static str,
+    pub color: &'static str,
+    pub description: &'static str,
+}
+
+pub(crate) const DEFAULT_LABELS: &[DefaultLabel] = &[
+    DefaultLabel {
+        name: "bug",
+        color: "d73a4a",
+        description: "Something isn't working",
+    },
+    DefaultLabel {
+        name: "documentation",
+        color: "0075ca",
+        description: "Improvements or additions to documentation",
+    },
+    DefaultLabel {
+        name: "duplicate",
+        color: "cfd3d7",
+        description: "This issue or pull request already exists",
+    },
+    DefaultLabel {
+        name: "enhancement",
+        color: "a2eeef",
+        description: "New feature or request",
+    },
+    DefaultLabel {
+        name: "good first issue",
+        color: "7057ff",
+        description: "Good for newcomers",
+    },
+    DefaultLabel {
+        name: "help wanted",
+        color: "008672",
+        description: "Extra attention is needed",
+    },
+    DefaultLabel {
+        name: "invalid",
+        color: "e4e669",
+        description: "This doesn't seem right",
+    },
+    DefaultLabel {
+        name: "question",
+        color: "d876e3",
+        description: "Further information is requested",
+    },
+    DefaultLabel {
+        name: "wontfix",
+        color: "ffffff",
+        description: "This will not be worked on",
+    },
+];
+
+pub(in crate::cells::repository) fn initialize(
+    context: &Transaction<'_>,
+) -> crate::cells::Result<()> {
+    let now_sql = integer(timestamp(context.now_ms())?)?;
+    let mut statements = Vec::with_capacity(DEFAULT_LABELS.len() + 1);
+    for (index, label) in DEFAULT_LABELS.iter().enumerate() {
+        let number = u64::try_from(index + 1)
+            .map_err(|_| crate::cells::Error::Invalid("default label count overflowed"))?;
+        statements.push(statement(
+            "INSERT INTO repository_labels(number, name_key, name, color, description, version, created_at_ms, updated_at_ms) VALUES (?, ?, ?, ?, ?, 1, ?, ?)",
+            vec![
+                integer(number)?,
+                SqlValue::Text(label.name.to_lowercase()),
+                SqlValue::Text(label.name.to_owned()),
+                SqlValue::Text(label.color.to_owned()),
+                SqlValue::Text(label.description.to_owned()),
+                now_sql.clone(),
+                now_sql.clone(),
+            ],
+        ));
+    }
+    let count = u64::try_from(DEFAULT_LABELS.len())
+        .map_err(|_| crate::cells::Error::Invalid("default label count overflowed"))?;
+    statements.push(statement(
+        "UPDATE repository_sequences SET last = ? WHERE kind = 'label'",
+        vec![integer(count)?],
+    ));
+    context.sql(&SqlBatch { statements })?;
+    Ok(())
+}
+
 pub(crate) struct CreateLabel;
 
 impl Mutation for CreateLabel {
