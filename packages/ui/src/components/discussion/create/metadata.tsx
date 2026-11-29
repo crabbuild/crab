@@ -1,5 +1,5 @@
 import { useId, useRef, useState, type ReactNode } from "react";
-import { PencilIcon, XIcon } from "lucide-react";
+import { ChevronDownIcon, XIcon } from "lucide-react";
 import type { RepositoryAssignee } from "@/lib/contracts";
 import {
   endpoint,
@@ -60,6 +60,7 @@ function MultiPicker<
   repo,
   kind,
   title,
+  label,
   chosen,
   onChange,
   disabled,
@@ -70,6 +71,7 @@ function MultiPicker<
   repo: Repository;
   kind: "labels" | "assignees";
   title: string;
+  label: string;
   chosen: T[];
   onChange: (values: T[]) => void;
   disabled: boolean;
@@ -94,12 +96,14 @@ function MultiPicker<
     >
       <PopoverTrigger asChild>
         <Button
-          size="icon-sm"
+          size="lg"
           variant="ghost"
+          className="w-full justify-between"
           aria-label={`Choose ${kind}`}
           disabled={disabled}
         >
-          <PencilIcon />
+          {label}
+          <ChevronDownIcon data-icon="inline-end" />
         </Button>
       </PopoverTrigger>
       {open && (
@@ -240,12 +244,14 @@ function MilestoneDraftPicker({
     <Popover open={open} onOpenChange={setOpen}>
       <PopoverTrigger asChild>
         <Button
-          size="icon-sm"
+          size="lg"
           variant="ghost"
+          className="w-full justify-between"
           aria-label="Choose milestone"
           disabled={disabled}
         >
-          <PencilIcon />
+          Milestone
+          <ChevronDownIcon data-icon="inline-end" />
         </Button>
       </PopoverTrigger>
       {open && (
@@ -304,18 +310,22 @@ export function CreationMetadata({
     endpoint(repo, "assignees"),
   );
   return (
-    <aside className="discussion-metadata" aria-label="Initial metadata">
+    <aside
+      className="discussion-metadata creation-metadata"
+      aria-label="Initial metadata"
+    >
       <Result state={permissions} timingLabel="Creation permissions">
         {({ can_manage }) => (
           <>
             <section>
               <header>
-                <strong>Assignees</strong>
+                {!can_manage && <strong>Assignees</strong>}
                 {can_manage && (
                   <MultiPicker<RepositoryAssignee>
                     repo={repo}
                     kind="assignees"
                     title="Assign people"
+                    label="Assignees"
                     chosen={value.assignees}
                     disabled={disabled}
                     limit={10}
@@ -354,12 +364,13 @@ export function CreationMetadata({
             </section>
             <section>
               <header>
-                <strong>Labels</strong>
+                {!can_manage && <strong>Labels</strong>}
                 {can_manage && (
                   <MultiPicker<RepositoryLabel>
                     repo={repo}
                     kind="labels"
                     title="Apply labels"
+                    label="Labels"
                     chosen={value.labels}
                     disabled={disabled}
                     limit={20}
@@ -388,7 +399,7 @@ export function CreationMetadata({
             </section>
             <section>
               <header>
-                <strong>Milestone</strong>
+                {!can_manage && <strong>Milestone</strong>}
                 {can_manage && (
                   <MilestoneDraftPicker
                     repo={repo}
@@ -398,7 +409,7 @@ export function CreationMetadata({
                   />
                 )}
               </header>
-              <p className="muted">
+              <p className={value.milestone ? undefined : "muted"}>
                 {value.milestone?.title ?? "No milestone"}
               </p>
             </section>

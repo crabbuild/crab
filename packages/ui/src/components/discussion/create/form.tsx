@@ -79,36 +79,6 @@ export function CreationForm({
             </Field>
           )}
         </FieldGroup>
-        <div className="mt-4 flex flex-col gap-3">
-          {error && (
-            <Alert variant="destructive">
-              <AlertDescription>
-                <p>{error}</p>
-                {recovering && (
-                  <p>
-                    The original title, description and metadata are retained.
-                    Retry the original submission to recover a possible
-                    completed creation.
-                  </p>
-                )}
-                {rejected && (
-                  <>
-                    <p>
-                      This submission was rejected. Review your selections
-                      before creating a new submission.
-                    </p>
-                    <Button variant="outline" onClick={onReview}>
-                      Review inputs
-                    </Button>
-                  </>
-                )}
-              </AlertDescription>
-            </Alert>
-          )}
-          <div className="flex flex-wrap items-center justify-end gap-2">
-            {children}
-          </div>
-        </div>
       </div>
       <CreationMetadata
         repo={repo}
@@ -116,6 +86,36 @@ export function CreationForm({
         onChange={onMetadata}
         disabled={disabled}
       />
+      <div className="discussion-create-actions flex flex-col gap-3">
+        {error && (
+          <Alert variant="destructive">
+            <AlertDescription>
+              <p>{error}</p>
+              {recovering && (
+                <p>
+                  The original title, description and metadata are retained.
+                  Retry the original submission to recover a possible completed
+                  creation.
+                </p>
+              )}
+              {rejected && (
+                <>
+                  <p>
+                    This submission was rejected. Review your selections before
+                    creating a new submission.
+                  </p>
+                  <Button variant="outline" onClick={onReview}>
+                    Review inputs
+                  </Button>
+                </>
+              )}
+            </AlertDescription>
+          </Alert>
+        )}
+        <div className="flex flex-wrap items-center justify-end gap-2">
+          {children}
+        </div>
+      </div>
     </form>
   );
 }

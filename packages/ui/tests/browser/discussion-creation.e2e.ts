@@ -17,7 +17,7 @@ interface Input {
 async function fixture(
   page: Page,
   kind: "issues" | "pulls",
-  failures: "lost" | "rejected",
+  failures: "lost" | "rejected" | "none",
 ) {
   const base = await mockPullRequest(page);
   const writes: Input[] = [];
@@ -76,6 +76,10 @@ async function fixture(
       return route.fulfill({ json: { items: [label], can_manage: true } });
     if (url.pathname === root + "discussion-search/milestones")
       return route.fulfill({ json: { items: [milestone], truncated: false } });
+    if (url.pathname === root + "milestones/1")
+      return route.fulfill({ json: { milestone, can_manage: true } });
+    if (url.pathname === root + "milestones/1/items")
+      return route.fulfill({ json: { items: [], next: null } });
     if (url.pathname === root + kind && request.method() === "POST") {
       const input = request.postDataJSON() as Input;
       writes.push(input);
@@ -140,6 +144,202 @@ async function chooseMetadata(page: Page) {
     .click();
   await page.getByRole("radio", { name: "Release", exact: true }).check();
   await page.getByRole("button", { name: "Done", exact: true }).click();
+}
+
+test("an issue opened from a milestone inherits it through template selection and reload", async ({
+  page,
+}) => {
+  const state = await fixture(page, "issues", "none");
+  await page.route(
+    (url) => url.pathname === "/api/repos/team/project/issues/templates",
+    (route) =>
+      route.fulfill({
+        json: {
+          ...emptyIssueTemplates,
+          items: [
+            {
+              file: "work.md",
+              name: "Planned work",
+              description: "Describe the work",
+              title: "[Work] ",
+              content: { format: "markdown", body: "## Plan\n" },
+              labels: [],
+              assignees: [],
+              grant: null,
+            },
+          ],
+          contact_links: [
+            { name: "Support", about: "Get help", url: "https://example.test" },
+          ],
+        },
+      }),
+  );
+  await page.goto("/team/project/milestones/1");
+  await page.getByRole("button", { name: "New issue", exact: true }).click();
+  await page.getByRole("link", { name: "Use Planned work" }).click();
+  const metadata = page.getByRole("complementary", {
+    name: "Initial metadata",
+  });
+  await expect(metadata).toBeVisible();
+  await expect(metadata).toContainText("Release");
+  await expect(
+    page.getByRole("textbox", { name: "Title", exact: true }),
+  ).toHaveValue("[Work] ");
+  await page.getByRole("link", { name: "Back to issue templates" }).click();
+  await page.getByRole("link", { name: "Open blank issue" }).click();
+  await page.reload();
+  await expect(metadata).toContainText("Release");
+  await page
+    .getByRole("textbox", { name: "Title", exact: true })
+    .fill("Milestone work");
+  await page.getByRole("button", { name: "Create issue", exact: true }).click();
+  await expect(page).toHaveURL(/\/issues\/2$/);
+  expect(state.writes[0].metadata.milestone).toBe(1);
+  await expect(
+    page.getByRole("complementary", { name: "Metadata", exact: true }),
+  ).toContainText("Release");
+});
+
+test("the inherited milestone can be removed before creation", async ({
+  page,
+}) => {
+  const state = await fixture(page, "issues", "none");
+  await page.goto("/team/project/issues/new?initial_milestone=1");
+  await page
+    .getByRole("button", { name: "Choose milestone", exact: true })
+    .click();
+  await expect(
+    page.getByRole("radio", { name: "Release", exact: true }),
+  ).toBeChecked();
+  await page.getByRole("radio", { name: "No milestone", exact: true }).check();
+  await page.getByRole("button", { name: "Done", exact: true }).click();
+  await page
+    .getByRole("textbox", { name: "Title", exact: true })
+    .fill("Unassigned work");
+  await page.getByRole("button", { name: "Create issue", exact: true }).click();
+  await expect(page).toHaveURL(/\/issues\/2$/);
+  expect(state.writes[0].metadata.milestone).toBeNull();
+});
+
+test("a failed milestone read blocks the draft until retry resolves it", async ({
+  page,
+}) => {
+  const state = await fixture(page, "issues", "none");
+  let unavailable = true;
+  await page.route(
+    (url) => url.pathname === "/api/repos/team/project/milestones/1",
+    (route) =>
+      unavailable
+        ? route.fulfill({
+            status: 404,
+            json: {
+              error: { code: "not_found", message: "Milestone not found" },
+            },
+          })
+        : route.fallback(),
+  );
+  await page.goto("/team/project/issues/new?initial_milestone=1");
+  await expect(page.getByRole("alert")).toContainText("Milestone not found");
+  await expect(
+    page.getByRole("button", { name: "Create issue", exact: true }),
+  ).toHaveCount(0);
+  expect(state.writes).toHaveLength(0);
+  unavailable = false;
+  await page.getByRole("button", { name: "Try again" }).click();
+  await expect(
+    page.getByRole("complementary", { name: "Initial metadata" }),
+  ).toContainText("Release");
+});
+
+test("readers explicitly leave milestone context before creating an unassigned issue", async ({
+  page,
+}) => {
+  const state = await fixture(page, "issues", "none");
+  await page.route(
+    (url) => url.pathname === "/api/repos/team/project/assignees",
+    (route) => route.fulfill({ json: { items: [], can_manage: false } }),
+  );
+  await page.goto(
+    "/team/project/issues/new?initial_milestone=1&template=blank",
+  );
+  await expect(page.getByRole("alert")).toContainText(
+    "Triage access is required",
+  );
+  await expect(
+    page.getByRole("button", { name: "Create issue", exact: true }),
+  ).toHaveCount(0);
+  await page
+    .getByRole("link", { name: "Create an issue without a milestone" })
+    .click();
+  await page
+    .getByRole("textbox", { name: "Title", exact: true })
+    .fill("Reader report");
+  await page.getByRole("button", { name: "Create issue", exact: true }).click();
+  await expect(page).toHaveURL(/\/issues\/2$/);
+  expect(state.writes[0].metadata.milestone).toBeNull();
+});
+
+for (const width of [1280, 375]) {
+  for (const dark of [false, true]) {
+    test(`creation metadata layout at ${width}px in ${dark ? "dark" : "light"} theme`, async ({
+      page,
+    }, testInfo) => {
+      await fixture(page, "issues", "none");
+      await page.setViewportSize({ width, height: 900 });
+      const longTitle =
+        "Release with a long milestone title andSupercalifragilisticexpialidociousUnbrokenTextThatMustWrap";
+      await page.route(
+        (url) => url.pathname === "/api/repos/team/project/milestones/1",
+        (route) =>
+          route.fulfill({
+            json: {
+              milestone: { number: 1, title: longTitle, state: "closed" },
+              can_manage: true,
+            },
+          }),
+      );
+      await page.goto("/team/project/issues/new?initial_milestone=1");
+      if (dark) await selectDarkTheme(page);
+      const metadata = page.getByRole("complementary", {
+        name: "Initial metadata",
+      });
+      await expect(metadata).toContainText(longTitle);
+      const picker = page.getByRole("button", {
+        name: "Choose labels",
+        exact: true,
+      });
+      await picker.focus();
+      await page.keyboard.press("Enter");
+      await expect(
+        page.getByRole("textbox", { name: "Filter labels" }),
+      ).toBeFocused();
+      await page.getByRole("checkbox", { name: "bug", exact: true }).check();
+      await page.keyboard.press("Escape");
+      await expect(picker).toBeFocused();
+      await expect(metadata).toContainText("bug");
+      const box = (await metadata.boundingBox())!;
+      const title = (await page
+        .getByRole("textbox", { name: "Title", exact: true })
+        .boundingBox())!;
+      const submit = (await page
+        .getByRole("button", { name: "Create issue", exact: true })
+        .boundingBox())!;
+      if (width < 600) {
+        expect(box.y).toBeGreaterThan(title.y + title.height);
+        expect(submit.y).toBeGreaterThanOrEqual(box.y + box.height);
+      } else expect(box.x).toBeGreaterThan(title.x + title.width);
+      expect(
+        await page.evaluate(
+          () => document.documentElement.scrollWidth <= window.innerWidth,
+        ),
+      ).toBe(true);
+      await expectNoAccessibilityViolations(page);
+      await page.screenshot({
+        path: testInfo.outputPath("creation.png"),
+        fullPage: true,
+      });
+    });
+  }
 }
 
 test("a Markdown template prefills an editable issue and keeps the same submission on retry", async ({

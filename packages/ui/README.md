@@ -7,6 +7,12 @@ Use **Manage filters** in Notifications to name a view and save its repository,
 organization, reason, notification type, and original author. Saved filters
 follow your account across sessions and use current repository access.
 
+Opening **New issue** from a milestone preselects that milestone. The selection
+survives the template chooser and page reloads, stays editable in the creation
+sidebar, and is submitted with the issue in one creation request. Assigning it
+requires triage access. Unavailable milestone reads show an error instead of
+silently creating an unassigned issue.
+
 ## Design system
 
 `src/styles/globals.css` owns the theme for both product CSS and Tailwind/shadcn

@@ -264,7 +264,11 @@ function MilestoneDetailPage({
                         size="sm"
                         onClick={() =>
                           navigate(
-                            repoHref(repo, { view: "issues", issue: "new" }),
+                            repoHref(repo, {
+                              view: "issues",
+                              issue: "new",
+                              initial_milestone: String(number),
+                            }),
                           )
                         }
                       >

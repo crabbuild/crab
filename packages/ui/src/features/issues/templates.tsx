@@ -13,6 +13,7 @@ import { repoHref } from "@/lib/repository-route";
 import type { TemplateGrant } from "@/components/discussion/create/submission";
 import { NewIssue } from "./create";
 import type { FormField } from "./template-fields";
+import type { MilestoneDetail } from "@/features/milestones/model";
 
 export interface IssueTemplate {
   file: string;
@@ -41,15 +42,30 @@ export function IssueTemplatePicker({
   repo,
   csrf,
   selected,
+  initialMilestone,
 }: {
   repo: Repository;
   csrf: string;
   selected: string | null;
+  initialMilestone: string | null;
 }) {
   const resource = useRequest<Catalog>(endpoint(repo, "issues/templates"));
-  const chooser = repoHref(repo, { view: "issues", issue: "new" });
+  const milestone = useRequest<MilestoneDetail>(
+    initialMilestone !== null
+      ? endpoint(repo, `milestones/${encodeURIComponent(initialMilestone)}`)
+      : null,
+  );
+  const permissions = useRequest<{ can_manage: boolean }>(
+    initialMilestone !== null ? endpoint(repo, "assignees") : null,
+  );
+  const context = {
+    view: "issues",
+    issue: "new",
+    initial_milestone: initialMilestone ?? undefined,
+  };
+  const chooser = repoHref(repo, context);
   const templateHref = (template: string) =>
-    repoHref(repo, { view: "issues", issue: "new", template });
+    repoHref(repo, { ...context, template });
   return (
     <Result state={resource} timingLabel="Issue templates">
       {(catalog) => {
@@ -76,15 +92,49 @@ export function IssueTemplatePicker({
           (catalog.blank_allowed &&
             (selected === "blank" || (!selected && !showChooser)))
         ) {
-          return (
+          const form = (
             <NewIssue
-              key={template?.file ?? "blank"}
+              key={`${template?.file ?? "blank"}:${initialMilestone ?? ""}`}
               repo={repo}
               csrf={csrf}
               template={template}
               chooser={showChooser ? chooser : undefined}
               provenance={provenance}
+              initialMilestone={milestone.data?.milestone}
             />
+          );
+          // Resolve the milestone before initializing the draft; failed reads must
+          // never turn a milestone-scoped creation into an unassigned issue.
+          return initialMilestone !== null ? (
+            <Result state={milestone} timingLabel="Initial milestone">
+              {() => (
+                <Result state={permissions} timingLabel="Creation permissions">
+                  {({ can_manage }) =>
+                    can_manage ? (
+                      form
+                    ) : (
+                      <div className="notice error" role="alert">
+                        <p>
+                          Triage access is required to create an issue in this
+                          milestone.
+                        </p>
+                        <Link
+                          href={repoHref(repo, {
+                            view: "issues",
+                            issue: "new",
+                            template: selected ?? undefined,
+                          })}
+                        >
+                          Create an issue without a milestone
+                        </Link>
+                      </div>
+                    )
+                  }
+                </Result>
+              )}
+            </Result>
+          ) : (
+            form
           );
         }
         return (
