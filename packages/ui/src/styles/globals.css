@@ -2697,6 +2697,39 @@ main {
   gap: --spacing(2);
   font-weight: 600;
 }
+.discussion-create-layout {
+  row-gap: --spacing(4);
+}
+.discussion-create-actions {
+  min-width: 0;
+  grid-column: 1;
+}
+.discussion-create-layout > .creation-metadata {
+  grid-column: 2;
+  grid-row: 1 / span 2;
+  min-width: 0;
+  font-size: var(--text-sm);
+  overflow-wrap: anywhere;
+}
+.creation-metadata section {
+  padding-bottom: --spacing(5);
+}
+.creation-metadata section + section {
+  padding-top: --spacing(4);
+}
+.creation-metadata section:last-child {
+  border-bottom: 0;
+  padding-bottom: 0;
+}
+.creation-metadata header > strong,
+.creation-metadata section > p,
+.creation-metadata .metadata-assignees,
+.creation-metadata .discussion-labels {
+  padding-inline: --spacing(2.5);
+}
+.creation-metadata .metadata-assignees li {
+  min-width: 0;
+}
 .assignee-avatars {
   display: inline-flex;
   flex: 0 0 auto;
@@ -3292,6 +3325,7 @@ main {
   }
   .discussion-create-layout > .discussion-metadata {
     grid-row: auto;
+    grid-column: auto;
   }
 }
 

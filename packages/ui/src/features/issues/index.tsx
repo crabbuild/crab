@@ -32,6 +32,7 @@ export function Issues({
         repo={repo}
         csrf={csrf}
         selected={url.searchParams.get("template")}
+        initialMilestone={url.searchParams.get("initial_milestone")}
       />
     );
   if (issue) {

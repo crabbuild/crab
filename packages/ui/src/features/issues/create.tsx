@@ -11,6 +11,7 @@ import {
 import { useCreateSubmission } from "@/components/discussion/create/submission";
 import type { Issue } from "./model";
 import type { IssueTemplate } from "./templates";
+import type { MilestoneChoice } from "@/features/milestones/choices";
 import {
   completeForm,
   formMarkdown,
@@ -24,12 +25,14 @@ export function NewIssue({
   template,
   chooser,
   provenance,
+  initialMilestone,
 }: {
   repo: Repository;
   csrf: string;
   template?: IssueTemplate;
   chooser?: string;
   provenance?: ReactNode;
+  initialMilestone?: MilestoneChoice;
 }) {
   const fields =
     template?.content.format === "form" ? template.content.fields : undefined;
@@ -41,7 +44,7 @@ export function NewIssue({
   const [metadata, setMetadata] = useState<MetadataDraft>({
     labels: template?.labels ?? [],
     assignees: template?.assignees ?? [],
-    milestone: null,
+    milestone: initialMilestone ?? null,
   });
   const creation = useCreateSubmission<
     Issue | { number: number; transferred: true }
