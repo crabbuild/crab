@@ -1,3 +1,5 @@
+#![recursion_limit = "256"]
+
 mod cli;
 
 // Cellar's pressure accounting and reclamation use jemalloc; without this,
