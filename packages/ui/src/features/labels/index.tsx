@@ -4,6 +4,13 @@ import { useMutation } from "@/components/discussion/mutations";
 import { Result } from "@/components/request/result";
 import { Button } from "@/components/ui/button";
 import {
+  Empty,
+  EmptyDescription,
+  EmptyHeader,
+  EmptyMedia,
+  EmptyTitle,
+} from "@/components/ui/empty";
+import {
   endpoint,
   useRequest,
   type Repository,
@@ -108,10 +115,21 @@ export function LabelsPage({ repo, csrf }: { repo: Repository; csrf: string }) {
                   />
                 ))
               ) : (
-                <div className="notice">
-                  <TagIcon size={28} />
-                  <h3>No labels yet</h3>
-                </div>
+                <Empty className="min-h-56 py-12">
+                  <EmptyHeader>
+                    <EmptyMedia variant="icon">
+                      <TagIcon aria-hidden="true" />
+                    </EmptyMedia>
+                    <EmptyTitle role="heading" aria-level={3}>
+                      No labels yet
+                    </EmptyTitle>
+                    <EmptyDescription>
+                      {data.can_manage && !repo.archived
+                        ? "Create a label above to categorize and filter issues and pull requests."
+                        : "Labels created for this repository will appear here."}
+                    </EmptyDescription>
+                  </EmptyHeader>
+                </Empty>
               )}
             </div>
           </>
