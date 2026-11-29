@@ -91,7 +91,7 @@ impl RemoteGitSnapshot {
             return Ok(cached.value);
         }
         let _producer =
-            crate::metrics::BlameProducerObservation::new(operation.runtime().metrics());
+            crate::metrics::BlameProducerObservation::new(operation.runtime().metrics().as_ref());
         let budget_before = operation.budget_usage().await;
         let head_blob = read_blame_blob(self, path, operation).await?;
         let path_index = self.repository.path_state(operation).await?;
