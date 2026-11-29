@@ -64,7 +64,7 @@ export function MilestonePicker({
     setOpen(next);
   }
   return (
-    <section className="milestone-metadata">
+    <section className="milestone-metadata metadata-section">
       <header>
         <strong>Milestone</strong>
         {saved?.can_manage && !repo.archived && (

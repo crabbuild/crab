@@ -294,9 +294,12 @@ export function DiscussionMetadata({
   reviewers?: ReactNode;
 }) {
   return (
-    <aside className="discussion-metadata" aria-label="Metadata">
+    <aside
+      className="discussion-metadata discussion-detail-metadata"
+      aria-label="Metadata"
+    >
       {reviewers}
-      <section>
+      <section className="metadata-section">
         <header>
           <strong>Assignees</strong>
           {canAssign && (
@@ -333,7 +336,7 @@ export function DiscussionMetadata({
           <p className="muted">No one assigned</p>
         )}
       </section>
-      <section>
+      <section className="metadata-section">
         <header>
           <strong>Labels</strong>
           {canLabel && (

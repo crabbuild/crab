@@ -175,8 +175,8 @@ export function PinnedIssues({
                       }}
                     >
                       <Card size="sm" className="h-full min-h-36 gap-2">
-                        <CardHeader>
-                          <CardTitle className="flex min-w-0 items-start gap-2">
+                        <CardHeader className="items-center">
+                          <CardTitle className="flex min-w-0 items-center gap-2">
                             <span
                               role="img"
                               aria-label={
@@ -185,7 +185,7 @@ export function PinnedIssues({
                                   : item.state
                               }
                               className={cn(
-                                "issue-status-icon mt-0.5 shrink-0",
+                                "issue-status-icon",
                                 item.state,
                                 notPlanned && "not-planned",
                               )}
@@ -201,7 +201,7 @@ export function PinnedIssues({
                             </Link>
                           </CardTitle>
                           {editable && (
-                            <CardAction className="flex items-center">
+                            <CardAction className="flex items-center self-center">
                               <Button
                                 variant="ghost"
                                 size="icon-xs"
@@ -331,7 +331,7 @@ export function PinIssue({
       >
         {(data) =>
           data.can_manage ? (
-            <section className="flex flex-col items-start gap-2">
+            <section className="metadata-section flex flex-col items-start gap-2">
               <Button
                 ref={focus}
                 variant="ghost"

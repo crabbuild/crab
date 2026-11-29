@@ -92,7 +92,7 @@ export function DiscussionWatch({
   subject: string;
 }) {
   return (
-    <section>
+    <section className="metadata-section">
       <header>
         <strong>Notifications</strong>
       </header>
