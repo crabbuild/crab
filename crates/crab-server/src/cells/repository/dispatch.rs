@@ -61,6 +61,7 @@ pub(in crate::cells) fn dispatch_mutation(
         search::index::ensure_ready(context)?;
     }
     let result = match id {
+        stars::Set::ID => invoke_mutation::<stars::Set>(context, input),
         <issues::transfer::Stage as Mutation>::ID => {
             invoke_mutation::<issues::transfer::Stage>(context, input)
         }
@@ -379,6 +380,7 @@ pub(in crate::cells) fn dispatch_read(
     input: serde_json::Value,
 ) -> crate::cells::Result<serde_json::Value> {
     match id {
+        stars::Get::ID => invoke_read::<stars::Get>(context, input),
         recent_pushes::List::ID => invoke_read::<recent_pushes::List>(context, input),
         push_attribution::Verify::ID => invoke_read::<push_attribution::Verify>(context, input),
         push_attribution::Latest::ID => invoke_read::<push_attribution::Latest>(context, input),

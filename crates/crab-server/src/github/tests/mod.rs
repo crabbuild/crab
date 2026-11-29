@@ -758,3 +758,33 @@ async fn scopes_roles_and_account_state_bound_every_token() {
     );
     h.close().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn github_repository_star_fields_follow_native_preferences() {
+    let h = rooted().await;
+    let (cookie, token) = alice(&h).await;
+    h.write(
+        Method::PUT,
+        "/api/repos/team/private/star",
+        &cookie,
+        json!({"starred":true,"version":0}),
+    )
+    .await
+    .error_for_status()
+    .unwrap();
+    let repository = data(&h, &token, "query { repository(owner: \"team\", name: \"private\") { stargazerCount viewerHasStarred } }", json!({})).await;
+    assert_eq!(
+        repository["repository"],
+        json!({"stargazerCount":1,"viewerHasStarred":true})
+    );
+    let repository: Value = rest(&h, &token, Method::GET, "/repos/team/private", None)
+        .await
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(repository["stargazers_count"], 1);
+    assert_eq!(repository["watchers_count"], 1);
+    h.close().await;
+}

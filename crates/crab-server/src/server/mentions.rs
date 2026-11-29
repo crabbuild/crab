@@ -66,10 +66,11 @@ pub(super) async fn recipient_has_grant(
     else {
         return Ok(false);
     };
-    if grants
-        .members
-        .iter()
-        .any(|member| member.subject == identity.subject)
+    if grants.visibility.is_public()
+        || grants
+            .members
+            .iter()
+            .any(|member| member.subject == identity.subject)
     {
         return Ok(true);
     }
@@ -180,6 +181,7 @@ struct DeliveryScope {
     subjects: BTreeSet<String>,
     direct: BTreeSet<Uuid>,
     revision: u64,
+    public: bool,
     groups: Vec<RepositoryGroup>,
     creator: Option<ForkCreatorDelivery>,
 }
@@ -327,7 +329,7 @@ impl DeliveryScope {
     fn access(&self, actor: &IdentityKey) -> Option<Access> {
         if actor.issuer != self.issuer {
             None
-        } else if self.subjects.contains(&actor.subject) {
+        } else if self.public || self.subjects.contains(&actor.subject) {
             Some(Access::Direct)
         } else if let Some(creator) = &self.creator
             && &creator.identity == actor
@@ -352,7 +354,7 @@ impl DeliveryScope {
         let Some(fresh) = current_grants(server, repo).await? else {
             return Ok(false);
         };
-        if fresh.revision != self.revision {
+        if fresh.revision != self.revision || fresh.visibility.is_public() != self.public {
             // A roster change can move an account between inbox retention
             // classes. Resolve the delivery again against the new grant.
             return Err(Error::PageChanged);
@@ -855,6 +857,7 @@ pub(crate) async fn drain_repository(server: &Server, repo: &Repository) -> Resu
                 subjects: identities.into_iter().map(|actor| actor.subject).collect(),
                 direct: ids,
                 revision: snapshot.revision,
+                public: snapshot.visibility.is_public(),
                 groups: if auth.is_oidc() {
                     snapshot.groups.clone()
                 } else {
@@ -882,8 +885,11 @@ pub(crate) async fn drain_repository(server: &Server, repo: &Repository) -> Resu
                 .await,
         )?;
         for event in events.discussions {
+            // Public watchers need no member roster entry. Skipping an empty
+            // roster would acknowledge their event without delivering it.
             let progress = if let Some(scope) = &roster
-                && (!scope.subjects.is_empty()
+                && (scope.public
+                    || !scope.subjects.is_empty()
                     || !scope.groups.is_empty()
                     || scope.creator.is_some())
             {

@@ -1,6 +1,13 @@
 import { Input } from "@/components/ui/input";
 import { Spinner } from "@/components/ui/spinner";
 import { Button } from "@/components/ui/button";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogTitle,
+  DialogTrigger,
+} from "@/components/ui/dialog";
 import { Checkbox } from "@/components/ui/checkbox";
 import { FieldSelect } from "@/components/ui/field-select";
 import {
@@ -374,17 +381,23 @@ export function GitImport({
     }
   }
 
-  if (!open)
-    return canStart ? (
-      <Button variant="outline" onClick={() => setOpen(true)}>
-        {fork ? (
-          <RepoForkedIcon data-icon="inline-start" />
-        ) : (
-          <GitPullRequestIcon data-icon="inline-start" />
-        )}
-        {fork ? "Fork repository" : "Import from Git"}
-      </Button>
-    ) : null;
+  const launcher = canStart ? (
+    <Button
+      variant="outline"
+      size={fork ? "sm" : "default"}
+      aria-label={fork ? "Fork repository" : undefined}
+      onClick={() => setOpen(true)}
+    >
+      {fork ? (
+        <RepoForkedIcon data-icon="inline-start" />
+      ) : (
+        <GitPullRequestIcon data-icon="inline-start" />
+      )}
+      {fork ? "Fork" : "Import from Git"}
+    </Button>
+  ) : null;
+  const Title = fork ? DialogTitle : "h2";
+  const Description = fork ? DialogDescription : "p";
 
   const running =
     job?.state === "queued" ||
@@ -398,15 +411,18 @@ export function GitImport({
     const value = job?.properties?.[id];
     return value === undefined ? [] : [{ id, name, value }];
   });
-  return (
-    <section className="panel git-import" aria-labelledby="git-import-title">
+  const form = (
+    <section
+      className={fork ? "min-w-0" : "panel git-import"}
+      aria-labelledby="git-import-title"
+    >
       <header className="git-import-header">
         <div>
           {!forkJob && <p className="git-import-eyebrow">REMOTE IMPORT</p>}
-          <h2 id="git-import-title">
+          <Title id="git-import-title">
             {forkJob ? "Fork repository" : "Bring a repository from Git"}
-          </h2>
-          <p className="muted">
+          </Title>
+          <Description className="muted">
             {forkJob ? (
               fork?.visibility === "public" || job?.visibility === "public" ? (
                 "The fork is public and links to the source repository."
@@ -420,19 +436,21 @@ export function GitImport({
                 only needed for private repositories and is never stored.
               </>
             )}
-          </p>
+          </Description>
         </div>
-        <Button
-          variant="outline"
-          aria-label={forkJob ? "Close fork form" : "Close Git import"}
-          onClick={() => {
-            setOpen(false);
-            setToken("");
-          }}
-        >
-          <XIcon data-icon="inline-start" />
-          Close
-        </Button>
+        {!fork && (
+          <Button
+            variant="outline"
+            aria-label="Close Git import"
+            onClick={() => {
+              setOpen(false);
+              setToken("");
+            }}
+          >
+            <XIcon data-icon="inline-start" />
+            Close
+          </Button>
+        )}
       </header>
       <form className="git-import-form" onSubmit={submit}>
         <div className="git-import-grid">
@@ -804,5 +822,23 @@ export function GitImport({
         </div>
       </form>
     </section>
+  );
+  return fork ? (
+    <Dialog
+      open={open}
+      onOpenChange={(next) => {
+        setOpen(next);
+        if (!next) setToken("");
+      }}
+    >
+      <DialogTrigger asChild>{launcher}</DialogTrigger>
+      <DialogContent className="max-h-[90dvh] overflow-y-auto p-0 sm:max-w-2xl">
+        {form}
+      </DialogContent>
+    </Dialog>
+  ) : open ? (
+    form
+  ) : (
+    launcher
   );
 }

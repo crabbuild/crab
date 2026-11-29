@@ -56,16 +56,27 @@ export default function RepositorySecurity({
     }));
   const selectedBranch = history.data?.branch ?? branch ?? refs.head?.name;
   const href = (filters: Record<string, string | undefined> = {}) =>
-    repoHref(repo, { view: "security", branch: selectedBranch, ...filters });
+    repoHref(repo, {
+      view: "settings",
+      section: "security",
+      branch: selectedBranch,
+      ...filters,
+    });
   return (
     <section
-      className="mx-auto grid w-full max-w-6xl min-w-0 gap-5 p-4 md:p-6"
+      className="settings-content grid min-w-0 gap-5"
       aria-labelledby="code-scanning-heading"
     >
       <div className="flex flex-wrap items-end justify-between gap-3">
-        <h2 id="code-scanning-heading" className="text-2xl font-semibold">
-          Code scanning
-        </h2>
+        <div className="grid gap-1">
+          <h2 id="code-scanning-heading" className="text-xl font-semibold">
+            Security
+          </h2>
+          <p className="m-0 text-sm text-muted-foreground">
+            Review SARIF reports uploaded by your CI or external scanners. Crab
+            does not run security scans automatically.
+          </p>
+        </div>
         <div className="flex flex-wrap items-end gap-2">
           {branches.length > 0 && (
             <div className="grid gap-1">

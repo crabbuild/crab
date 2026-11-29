@@ -123,6 +123,7 @@ mod releases;
 mod schema;
 pub(crate) mod search;
 mod settings;
+pub(crate) mod stars;
 mod statuses;
 pub(in crate::cells) use schema::initialize;
 pub(crate) use search::index::SearchInput;

@@ -334,6 +334,21 @@ Release pages address tags directly. The release tag API uses the existing
 unique tag index and the same repository permissions and draft visibility as
 numbered reads.
 
+## Repository stars
+
+`GET /api/repos/{owner}/{name}/star` returns `count`, `starred`, and `version`.
+Anonymous public readers see the count without an account choice.
+`PUT` accepts `{ "starred": true, "version": 0 }` through the browser session,
+CSRF, current repository access, and UUID boundary. Read access is sufficient;
+archiving does not freeze personal stars or notification preferences.
+The Repository Cell commits the qualified account's desired state and aggregate
+count together. Repeating the same choice is idempotent; a stale opposite choice
+returns a conflict. GitHub-compatible repository metadata reports the same count
+and viewer state. GitHub star mutation/list APIs are not exposed.
+
+Uploaded SARIF reports remain available at `/<owner>/<repo>/settings/security`;
+Crab does not schedule a scanner itself.
+
 ## Build and run
 
 For a new S3-backed Cell deployment that requires every acknowledged mutation

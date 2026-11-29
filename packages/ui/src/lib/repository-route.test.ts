@@ -28,7 +28,15 @@ const refs: Refs = {
 };
 
 describe("GitHub repository addresses", () => {
+  it("keeps Security under Settings", () => {
+    expect(repositoryRoute(url("/team/repo.name/security"))).toBeNull();
+  });
   it.each([
+    [
+      { view: "settings", section: "security", branch: "refs/heads/main" },
+      "/team/repo.name/settings/security?branch=refs%2Fheads%2Fmain",
+      { view: "settings", section: "security" },
+    ],
     [{}, "/team/repo.name", { view: "code" }],
     [
       { rev: "refs/heads/feature/x", path: hex("src"), kind: "Tree" },

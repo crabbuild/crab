@@ -530,6 +530,11 @@ test("a personal fork keeps its job scope across reload and resume", async ({
   await page.route("**/api/**", (route) => {
     const req = route.request();
     const { pathname, searchParams } = new URL(req.url());
+    if (
+      /^\/api\/repos\/[^/]+\/[^/]+\/star$/.test(pathname) &&
+      req.method() === "GET"
+    )
+      return route.fulfill({ json: { count: 0, starred: false, version: 0 } });
     if (pathname === "/api/session")
       return route.fulfill({
         json: {

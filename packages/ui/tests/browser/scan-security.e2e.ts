@@ -3,7 +3,7 @@ import { expectNoAccessibilityViolations } from "./accessibility";
 import { mockPullRequest } from "./pulls/fixture";
 import { chooseSelectOption } from "./select";
 
-test("repository Security recovers a stale history page on mobile", async ({
+test("Security settings recover a stale history page on mobile", async ({
   page,
 }) => {
   await page.setViewportSize({ width: 390, height: 844 });
@@ -37,10 +37,20 @@ test("repository Security recovers a stale history page on mobile", async ({
     },
   );
 
-  await page.goto("/team/project/security");
+  await page.goto("/team/project/settings/security");
   await expect(
-    page.getByRole("heading", { name: "Code scanning" }),
+    page.getByRole("heading", { name: "Security", exact: true }),
   ).toBeVisible();
+  await expect(
+    page
+      .getByRole("navigation", { name: "Repository", exact: true })
+      .getByRole("link", { name: "Security", exact: true }),
+  ).toHaveCount(0);
+  await expect(
+    page
+      .getByRole("navigation", { name: "Repository settings" })
+      .getByRole("link", { name: "Security", exact: true }),
+  ).toHaveAttribute("aria-current", "page");
   await expect(
     page.getByText("No scan reports in the 30 commits on this page."),
   ).toBeVisible();
@@ -57,6 +67,9 @@ test("repository Security recovers a stale history page on mobile", async ({
   );
   await expect(page.getByRole("link", { name: "bbbbbbb" })).toBeVisible();
   await expectNoAccessibilityViolations(page);
+  await page.screenshot({
+    path: test.info().outputPath("security-settings-mobile.png"),
+  });
   expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(
     390,
   );

@@ -20,6 +20,17 @@ their existing settings commands before opening the issue. If a setting fails,
 the page identifies the created issue and retries only the remaining settings;
 Project response recovery uses the saved Project submission.
 
+Repository headers group Watch, Star, and Fork actions across repository pages,
+including local mode. Stars persist per account in the Repository Cell; counts
+and the current choice survive reloads. Starring does not subscribe to activity.
+Watch retains its notification topics and release preference, and Fork opens the
+existing owner/destination workflow in a dialog.
+
+Uploaded scan reports live under **Settings → Security** at
+`/<owner>/<repo>/settings/security`. Repository readers retain access to the
+reports; administration controls remain restricted. Crab displays uploaded SARIF
+reports from CI or external scanners and does not run scans automatically.
+
 ## Design system
 
 `src/styles/globals.css` owns the theme for both product CSS and Tailwind/shadcn
