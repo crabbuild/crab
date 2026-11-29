@@ -13,10 +13,12 @@ use serde::Deserialize;
 use super::{ApiError, decode_hex, read_admission};
 use crate::{app, auth::Principal, git::lfs, server::Server};
 
+mod delivery;
 mod native;
+pub(crate) use delivery::serve;
 
 /// Which pointer format a stored file uses.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, serde::Serialize, Deserialize)]
 pub(crate) enum Kind {
     Lfs,
     Crab,
@@ -27,6 +29,8 @@ pub(crate) enum Kind {
 pub(super) struct Parameters {
     rev: String,
     path_hex: String,
+    #[serde(default)]
+    download: bool,
 }
 
 pub(super) async fn download(
@@ -55,6 +59,12 @@ pub(super) async fn download(
     let Ok(_admission) = read_admission::acquire_bulk(&server) else {
         return Ok(read_admission::busy());
     };
+    if parameters.download
+        && let Some(viewer) = &server.download_url
+    {
+        return delivery::redirect(&server, &principal, &entry, kind, &revision, &path, viewer)
+            .await;
+    }
     let mut response = stored_content(
         &server, &principal, &entry, kind, &revision, &path, method, &headers,
     )
@@ -64,10 +74,9 @@ pub(super) async fn download(
         HeaderValue::from_static("private, no-store"),
     );
     if response.status().is_success() {
-        response.headers_mut().insert(
-            header::CONTENT_DISPOSITION,
-            HeaderValue::from_static("attachment"),
-        );
+        response
+            .headers_mut()
+            .insert(header::CONTENT_DISPOSITION, delivery::disposition(&path)?);
     }
     Ok(response)
 }

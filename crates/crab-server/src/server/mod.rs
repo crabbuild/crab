@@ -46,6 +46,7 @@ pub(crate) struct Server {
     pub(crate) shutdown_mode: tokio::sync::watch::Sender<cellar::sdk::ShutdownMode>,
     pub(crate) options: RepositoryOptions,
     pub(crate) cursor_key: [u8; 32],
+    pub(crate) download_url: Option<url::Url>,
     pub(crate) code_indexes: crate::repository::code_index::Cache,
     pub(crate) admission: Arc<Semaphore>,
     pub(crate) bulk_reads: Arc<Semaphore>,
@@ -85,6 +86,7 @@ impl Server {
         #[cfg(feature = "provider-cdn")]
         let lfs_read_cache = lfs_read_cache(local_staging.test_cache_root(), 16 * 1024 * 1024);
         Self {
+            download_url: None,
             repositories,
             runtime: Arc::new(runtime),
             cells: None,
@@ -399,6 +401,10 @@ pub async fn serve(config: Config) -> Result<()> {
         budget.lfs_cache_bytes(),
     );
     let server = Arc::new(Server {
+        download_url: config
+            .downloads
+            .as_ref()
+            .map(|downloads| downloads.url.clone()),
         repositories: repositories.into(),
         runtime: runtime.clone(),
         cells: Some(started.client.clone()),

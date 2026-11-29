@@ -21,6 +21,7 @@ pub struct Config {
     #[serde(default)]
     pub import: ImportConfig,
     pub auth: Option<OidcConfig>,
+    pub downloads: Option<DownloadConfig>,
     pub github_actions: Option<GitHubActionsConfig>,
     pub notification_email: Option<NotificationEmailConfig>,
     #[serde(default)]
@@ -30,6 +31,13 @@ pub struct Config {
     /// keys, exactly as when it runs standalone.
     pub s3_gateway: Option<PathBuf>,
     pub s3: Option<S3Config>,
+}
+
+/// Viewer origin for the CDN-fronted logical-file download service.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DownloadConfig {
+    pub url: Url,
 }
 
 /// The S3 listener serving catalog repositories to accounts' S3 access keys.
@@ -380,6 +388,20 @@ impl Config {
         }
         if let Some(s3) = &self.s3 {
             validate_s3(s3, self)?;
+        }
+        if let Some(downloads) = &self.downloads {
+            validate_identity_url(&downloads.url, false)?;
+            if downloads.url.path() != "/"
+                || downloads.url.query().is_some()
+                || self.auth.as_ref().is_none_or(|auth| {
+                    auth.state_key_file.is_none()
+                        || auth.public_url.origin() == downloads.url.origin()
+                })
+            {
+                return Err(Error::Config(
+                    "downloads.url requires a separate HTTPS origin and auth.state_key_file",
+                ));
+            }
         }
         validate_cells(&self.cells, self.management_listen)?;
         validate_import(&self.import)?;

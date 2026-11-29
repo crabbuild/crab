@@ -32,6 +32,11 @@ state_key_file = "/run/secrets/crab-state-key"
 # Require SCIM User provisioning for this issuer before sign-in.
 # scim_token_file = "/run/secrets/crab-scim-token"
 
+# CDN-fronted logical LFS/Xet downloads; deploy/downloads/README.md owns the
+# edge gate and cache policy. The ordinary UI previews stay on this origin.
+# [downloads]
+# url = "https://DISTRIBUTION.cloudfront.net"
+
 # Serve catalog repositories to S3 clients with accounts' S3 access keys:
 # s3://<owner>/<repository>/<ref>/<path>. Requires auth.state_key_file; see
 # REFERENCE.md#serve-s3-to-accounts.

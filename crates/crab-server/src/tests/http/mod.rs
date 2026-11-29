@@ -59,6 +59,7 @@ pub(crate) fn rustfs_store(fixture: &str) -> Store {
 struct TestAuthFiles {
     state_key: Option<std::path::PathBuf>,
     scim_token: Option<std::path::PathBuf>,
+    download_url: Option<Url>,
 }
 
 type TestGitHubActions = Box<dyn FnOnce(Uuid) -> crate::api::GitHubActions + Send>;
@@ -263,6 +264,29 @@ impl Harness {
         harness
     }
 
+    pub(crate) async fn with_downloads(viewer: Url) -> Self {
+        let key = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(key.path(), [42_u8; 32]).unwrap();
+        let store = Store::new(Arc::new(object_store::memory::InMemory::new()));
+        let harness = Self::configured(
+            false,
+            false,
+            store,
+            "",
+            Some(TestAuthFiles {
+                state_key: Some(key.path().to_owned()),
+                download_url: Some(viewer),
+                ..Default::default()
+            }),
+            None,
+            None,
+            None,
+        )
+        .await;
+        harness.initialize_directory().await;
+        harness
+    }
+
     pub(crate) async fn new_unprepared(confidential: bool) -> Self {
         Self::new_with_auth(confidential, false).await
     }
@@ -426,6 +450,9 @@ impl Harness {
                 listen: std::net::SocketAddr::from(([127, 0, 0, 1], 0)),
                 url: None,
             });
+        let download_url = auth_files
+            .as_ref()
+            .and_then(|files| files.download_url.clone());
         let auth = if let Some(auth_files) = auth_files {
             let auth_config = if github {
                 crate::OidcConfig {
@@ -544,6 +571,7 @@ impl Harness {
                     4,
                 ),
             );
+            server.download_url = download_url;
             server.cells = Some(cells.client.clone());
             server.cell_test_runtime = Some(cells);
             server.cursor_key = [7; 32];

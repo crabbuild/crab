@@ -423,6 +423,38 @@ and a canonical HTTPS origin. For container deployment, use the
 [container instructions](REFERENCE.md#run-the-container), and
 [example configuration](deploy/server.example.toml).
 
+## Browser downloads
+
+Browser downloads can also use the separate [logical-file CDN deployment](deploy/downloads/README.md).
+Set `[downloads].url` after deploying its edge authorization gate. Download
+actions redirect LFS and native Crab/Xet payloads to the edge; previews and
+S3 readers retain their byte responses. The directory table shows logical sizes,
+storage badges and commit-pinned download links. This browser delivery path
+uses the existing readers and does not promote physical-storage CDN scopes.
+
+Without `[downloads]`, both formats stream directly from Crab to the browser's
+download manager. The ignored `browser_downloads_large_lfs_and_xet_without_cdn`
+qualification clicks the real directory actions against local RustFS/S3 storage,
+downloads 2 GiB + 12,345 bytes per format, checks the saved SHA-256 and filename,
+and verifies two-request range resume, HEAD metadata, invalid ranges and denied
+anonymous access. It prepares nonrepeating bytes with the native Xet publisher;
+payloads are not mocked or assembled in browser JavaScript.
+
+Run with built UI assets, `agent-browser`, Docker and the AWS CLI, using this
+checkout's external Cargo directory. Allow 16 GiB of scratch space. The runner
+starts an isolated RustFS container bound only to loopback, stores its data on
+the mounted workspace, and removes its container and payload data on exit.
+It retains `browser-origin-downloads.json` and a directory screenshot in that
+target directory on success. No cloud account or CDN is needed.
+
+```sh
+CARGO_TARGET_DIR="$HOME/Workspace/crabbuild-target/crab-your-worktree" \
+  python3 crates/crab-server/tests/qualify_browser_downloads.py
+```
+
+This local origin proof does not qualify a cloud provider, proxy timeout,
+deployed CDN, or a browser engine other than the Chromium used by the harness.
+
 ## Provider CDN qualification
 
 Build with `--features provider-cdn-qualification` to test CDN delivery for

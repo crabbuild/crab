@@ -1631,6 +1631,11 @@ Preview parsers are loaded only for the selected format and run in the signed-in
 
 Relative links stay inside the selected repository revision. Relative raster images load through the signature-checked `asset` endpoint. SVG, other local formats, and external images remain links. This prevents repository content from becoming same-origin active content or forcing signed-in browsers to contact third-party hosts.
 
+Directory rows show logical file sizes, LFS or Crab/Xet badges and download
+actions pinned to that directory page's commit. Metadata reads inspect only the
+bounded page and never hydrate pointer payloads. Packed Git metadata retains its
+existing CRC/read budgets. Directories and submodules have no download action.
+
 The file view shows the logical size of Git LFS and native Crab files.
 **Download Git LFS file** or **Download Crab file** streams the payload for the
 displayed commit. **Raw pointer**, the ordinary `/blob` endpoint, and ZIP
@@ -1641,6 +1646,8 @@ read access, a reachable full SHA-1 commit, and a valid Git LFS pointer at
 that path. The server selects the object ID and size from the verified blob
 and streams through the Git LFS transfer budget and integrity checks. The
 response supports single byte ranges and `If-Range` with the object ETag.
+`HEAD` checks Git visibility, object existence and declared size without
+reading payload bytes or taking transfer capacity; GET verifies the bytes.
 
 `GET /api/repos/{owner}/{name}/crab-content?rev=COMMIT&path_hex=PATH` requires
 the same repository access and commit identity and a native Crab pointer.
@@ -1649,6 +1656,26 @@ catalog. It retains that catalog against garbage collection during reconstructio
 and verifies the selected chunks and output length. Full reads also verify
 the file's BLAKE3 hash. This endpoint accepts single byte ranges and
 `If-Range`. `HEAD` validates Git visibility and catalog metadata.
+
+Add `download=true` to either stored-content endpoint for the browser download
+action. When `[downloads].url` is configured, the response is a non-cacheable
+307 to that separate HTTPS viewer. The encrypted ticket binds repository UUID,
+ownership epoch, exact commit/path, ETag, size and issuing session for ten minutes.
+The edge's viewer-request gate calls `HEAD /downloads/{delivery}/{uuid}/{epoch}/{commit}/{path_hex}?ticket=...`
+before every cache lookup. The origin reloads the session and current grants.
+The ticket proves the file identity validated at issuance; cache-hit admission
+does no Git or payload I/O. Cold GETs resolve the file through the same reader.
+Public tickets require current public visibility. This endpoint also serves
+GET/ranges on cold fills. Files through 50,000,000,000 bytes use the cached
+behavior; larger files use the same reader through an uncached CDN stream.
+The delivery policy is part of the authenticated path.
+Logout or access loss denies subsequent cache hits. Preview requests omit
+`download` and keep their existing same-origin transport. Without `[downloads]`,
+download actions use the existing origin reader. Successful stored downloads
+include a UTF-8 filename in `Content-Disposition`.
+See [the edge deployment and qualification contract](deploy/downloads/README.md).
+The supplied browser profile is CloudFront-specific; the physical-object Azure
+Front Door and GCP Cloud CDN profiles do not implement this browser endpoint.
 
 For recognized formats, choose **Preview** to read the stored bytes at the
 displayed commit. **Pointer** returns to the Git representation.

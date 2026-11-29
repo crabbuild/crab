@@ -70,6 +70,14 @@ jobs:
         with:
           ref: ${{ inputs.source_ref || github.sha }}
           persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '22'
+      - name: Verify browser download edge
+        run: |
+          node --test crates/crab-server/deploy/downloads/edge.test.mjs
+          node crates/crab-server/deploy/downloads/build.mjs \
+            https://git.example.invalid "$RUNNER_TEMP/download-edge"
       - name: Validate deployment profiles
         run: |
           set -euo pipefail
