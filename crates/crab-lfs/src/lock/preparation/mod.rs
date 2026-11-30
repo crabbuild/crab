@@ -316,17 +316,17 @@ impl LfsLockManager {
         let (records, next) = self.source_page(after).await?;
         let mut entries = Vec::new();
         for (path, body, _) in &records {
-            let (id, state) = match decode_record(&path, &body) {
+            let (id, state) = match decode_record(path, body) {
                 Ok(record) => (record.id, EntryState::Prepared),
                 Err(_) => {
-                    let record = self.legacy(&path, &body)?;
+                    let record = self.legacy(path, body)?;
                     (record.id, EntryState::RetirementRequired)
                 }
             };
             entries.push(Entry {
                 key: path.to_string(),
                 id,
-                source_digest: self.original_digest(&path, &body)?,
+                source_digest: self.original_digest(path, body)?,
                 state,
             });
         }
@@ -368,11 +368,7 @@ impl LfsLockManager {
             current.phase = self.initial_phase()?;
             let bytes = certificate_bytes(&current)?;
             self.store
-                .update(
-                    &self.preparation_path("inventory.json"),
-                    Bytes::from(bytes),
-                    etag,
-                )
+                .update(&self.preparation_path("inventory.json"), bytes, etag)
                 .await?;
         }
         Ok(())
@@ -542,14 +538,14 @@ impl LfsLockManager {
         }
         let intent = certificate::intent(&input)?;
         let current = self.certificate_record().await?;
-        if let Some((current, _)) = &current {
-            if input.expected_revision.checked_add(1) == Some(current.revision) {
-                return if current.intent == intent {
-                    Ok(current.clone())
-                } else {
-                    Err(Error::Changed)
-                };
-            }
+        if let Some((current, _)) = &current
+            && input.expected_revision.checked_add(1) == Some(current.revision)
+        {
+            return if current.intent == intent {
+                Ok(current.clone())
+            } else {
+                Err(Error::Changed)
+            };
         }
         let revision = current
             .as_ref()

@@ -147,7 +147,7 @@ impl LfsLockManager {
         };
         let body = encode_record(&object_path, &record)?;
 
-        match self.store.put(&object_path, Bytes::from(body)).await {
+        match self.store.put(&object_path, body).await {
             Ok(()) => {
                 debug!(path = %path, owner = %owner, "LFS lock acquired");
                 Ok(record)
@@ -160,9 +160,7 @@ impl LfsLockManager {
                 let existing = decode_record(&object_path, &existing_body)?;
                 if is_expired(&existing) || is_released(&existing) {
                     let new_body = encode_record(&object_path, &record)?;
-                    self.store
-                        .update(&object_path, Bytes::from(new_body), etag)
-                        .await?;
+                    self.store.update(&object_path, new_body, etag).await?;
                     return Ok(record);
                 }
                 if existing.authority == *authority {
@@ -219,9 +217,7 @@ impl LfsLockManager {
         let mut released = existing;
         released.released_at = Some(unix_now());
         let released_body = encode_record(&object_path, &released)?;
-        self.store
-            .update(&object_path, Bytes::from(released_body), etag)
-            .await?;
+        self.store.update(&object_path, released_body, etag).await?;
         Ok(released)
     }
 
@@ -271,9 +267,7 @@ impl LfsLockManager {
         }
         record.released_at = Some(unix_now());
         let released_body = encode_record(&object_path, &record)?;
-        self.store
-            .update(&object_path, Bytes::from(released_body), etag)
-            .await?;
+        self.store.update(&object_path, released_body, etag).await?;
         Ok(record)
     }
 
