@@ -1,3 +1,4 @@
+import type { Comment } from "@/components/discussion/conversation/model";
 import { chooseSelectOption } from "./select";
 import { conversationPage } from "./conversation";
 import { emptyReactions, fulfillIdleReads } from "./fixtures";
@@ -21,7 +22,7 @@ async function openDiscussion(page: Page) {
     can_close: true,
   };
   let issue = { ...record, title: "Keyboard discussion", state: "open" };
-  const comments = [{ ...record, body: "Original comment" }];
+  const comments: Comment[] = [{ ...record, body: "Original comment" }];
   const repositoryId = "00000000-0000-4000-8000-000000000099";
   let preference = { mode: "inherit", version: 0 };
   await page.route("**/api/**", async (route) => {
@@ -181,9 +182,10 @@ async function openDiscussion(page: Page) {
     page.getByRole("complementary", { name: "Issue navigation" }),
   ).toHaveCount(0);
   await expect(
-    page.getByRole("button", { name: "Edit comment", exact: true }),
+    page.getByRole("button", { name: "Comment #1 actions", exact: true }),
   ).toBeVisible();
   return {
+    comments,
     changeIssue: (body: string) => {
       issue = {
         ...issue,
@@ -318,8 +320,14 @@ test("comment edits restore focus and Markdown preview posts reset to Write", as
 }) => {
   await openDiscussion(page);
   const card = page.locator("#issuecomment-1");
-  const edit = card.getByRole("button", { name: "Edit comment", exact: true });
+  const edit = card.getByRole("button", {
+    name: "Comment #1 actions",
+    exact: true,
+  });
   await edit.click();
+  await page
+    .getByRole("menuitem", { name: "Edit comment", exact: true })
+    .click();
   const editComment = page.getByRole("textbox", {
     name: "Edit comment",
     exact: true,
@@ -337,6 +345,9 @@ test("comment edits restore focus and Markdown preview posts reset to Write", as
   await card.getByRole("button", { name: "Cancel edit", exact: true }).click();
   await expect(edit).toBeFocused();
   await edit.click();
+  await page
+    .getByRole("menuitem", { name: "Edit comment", exact: true })
+    .click();
   await page
     .getByRole("textbox", { name: "Edit comment", exact: true })
     .fill("Edited comment");
@@ -484,10 +495,14 @@ for (const kind of ["issue", "comment"] as const) {
     const change =
       kind === "issue" ? fixture.changeIssue : fixture.changeComment;
     const edit = page.getByRole("button", {
-      name: kind === "issue" ? "Edit issue" : "Edit comment",
+      name: kind === "issue" ? "Edit issue" : "Comment #1 actions",
       exact: true,
     });
     await edit.click();
+    if (kind === "comment")
+      await page
+        .getByRole("menuitem", { name: "Edit comment", exact: true })
+        .click();
     const form =
       kind === "issue"
         ? page.locator(".discussion-compose.panel")
@@ -579,4 +594,216 @@ test("a failed conflict read retains the draft and can be retried without publis
   await review.getByRole("button", { name: "Continue with my draft" }).click();
   await expect(draft).toHaveValue("Keep this draft through read failures");
   await expect(save).toBeEnabled();
+});
+
+test("comment header menus copy canonical content and stay reachable on desktop and mobile", async ({
+  page,
+  context,
+}) => {
+  await context.grantPermissions(["clipboard-read", "clipboard-write"]);
+  const f = await openDiscussion(page);
+  f.comments[0].body = "**Original comment**\n\nA second paragraph.";
+  await page.reload();
+  const card = page.locator("#issuecomment-1");
+  const trigger = card.getByRole("button", {
+    name: "Comment #1 actions",
+    exact: true,
+  });
+  for (const width of [1740, 375])
+    for (const theme of ["light", "dark"] as const) {
+      await page.setViewportSize({ width, height: 1000 });
+      await selectTheme(page, theme);
+      await expect(
+        card.getByRole("button", { name: "Edit comment", exact: true }),
+      ).toHaveCount(0);
+      expect(await trigger.evaluate((node) => !!node.closest("header"))).toBe(
+        true,
+      );
+      await trigger.focus();
+      await page.keyboard.press("Enter");
+      const menu = page.getByRole("menu");
+      await expect(
+        page.getByRole("menuitem", { name: "Copy link", exact: true }),
+      ).toBeFocused();
+      const bounds = (await menu.boundingBox())!;
+      expect(bounds.x).toBeGreaterThanOrEqual(0);
+      expect(bounds.x + bounds.width).toBeLessThanOrEqual(width);
+      await expectNoAccessibilityViolations(page);
+      await page.keyboard.press("Escape");
+      await expect(trigger).toBeFocused();
+      await trigger.click();
+      await page
+        .getByRole("menuitem", { name: "Copy link", exact: true })
+        .click();
+      await expect(menu).toHaveCount(0);
+      expect(await page.evaluate(() => navigator.clipboard.readText())).toBe(
+        new URL("/team/project/issues/1#issuecomment-1", page.url()).href,
+      );
+      await trigger.click();
+      await page
+        .getByRole("menuitem", { name: "Copy Markdown", exact: true })
+        .click();
+      await expect(menu).toHaveCount(0);
+      expect(await page.evaluate(() => navigator.clipboard.readText())).toBe(
+        f.comments[0].body,
+      );
+      expect(
+        await page.evaluate(() => document.documentElement.scrollWidth),
+      ).toBe(width);
+    }
+});
+
+test("clipboard failure stays actionable without claiming a successful copy", async ({
+  page,
+}) => {
+  await openDiscussion(page);
+  await page.evaluate(() => {
+    navigator.clipboard.writeText = () =>
+      Promise.reject(new DOMException("Denied", "NotAllowedError"));
+  });
+  const card = page.locator("#issuecomment-1");
+  await card.getByRole("button", { name: "Comment #1 actions" }).click();
+  await page
+    .getByRole("menuitem", { name: "Copy Markdown", exact: true })
+    .click();
+  await expect(page.getByRole("menu").getByRole("alert")).toContainText(
+    "Unable to copy",
+  );
+  await expect(card.getByRole("status")).toHaveText("");
+  await page
+    .getByRole("menuitem", { name: "Edit comment", exact: true })
+    .click();
+  await expect(
+    card.getByRole("textbox", { name: "Edit comment", exact: true }),
+  ).toBeFocused();
+});
+
+test("moderator menus hide, reveal and restore comments with native versions and focus", async ({
+  page,
+}) => {
+  const f = await openDiscussion(page);
+  let state: { version: number; reason: string | null } = {
+    version: 0,
+    reason: null,
+  };
+  await page.route(
+    (url) => url.pathname.endsWith("/issues/1/lock"),
+    (route) =>
+      route.fulfill({
+        json: {
+          version: 1,
+          locked: false,
+          reason: null,
+          can_manage: true,
+          can_post: true,
+        },
+      }),
+  );
+  await page.route(
+    (url) => url.pathname.endsWith("/comment-visibility/issues/1/comments/1"),
+    async (route) => {
+      const body = route.request().postDataJSON();
+      expect(route.request().headers()["x-crab-repository-id"]).toBe(
+        "00000000-0000-4000-8000-000000000099",
+      );
+      expect(route.request().headers()["x-csrf-token"]).toBe("test-csrf");
+      expect(body.version).toBe(state.version);
+      state = {
+        version: state.version + 1,
+        reason: body.change.kind === "hide" ? body.change.reason : null,
+      };
+      f.comments[0].minimization = {
+        version: state.version,
+        reason: state.reason as "off_topic" | null,
+      };
+      await route.fulfill({ json: state });
+    },
+  );
+  await page.reload();
+  const card = page.locator("#issuecomment-1");
+  const trigger = card.getByRole("button", { name: "Comment #1 actions" });
+  await trigger.click();
+  await page
+    .getByRole("menuitem", { name: "Hide comment", exact: true })
+    .click();
+  const dialog = page.getByRole("dialog", {
+    name: "Hide comment",
+    exact: true,
+  });
+  await chooseSelectOption(
+    dialog.getByRole("combobox", { name: "Reason" }),
+    "off_topic",
+  );
+  await dialog
+    .getByRole("button", { name: "Hide comment", exact: true })
+    .click();
+  await expect(dialog).toHaveCount(0);
+  await expect(card.getByText("Original comment", { exact: true })).toHaveCount(
+    0,
+  );
+  const show = card.getByRole("button", { name: "Show comment", exact: true });
+  await expect(show).toBeFocused();
+  await trigger.click();
+  await expect(
+    page.getByRole("menuitem", { name: "Copy Markdown", exact: true }),
+  ).toHaveCount(0);
+  await expect(
+    page.getByRole("menuitem", { name: "Edit comment", exact: true }),
+  ).toHaveCount(0);
+  await page.keyboard.press("Escape");
+  await show.click();
+  await expect(
+    card.getByText("Original comment", { exact: true }),
+  ).toBeVisible();
+  await card
+    .getByRole("button", { name: "Collapse comment", exact: true })
+    .click();
+  await trigger.click();
+  await page
+    .getByRole("menuitem", { name: "Unhide comment", exact: true })
+    .click();
+  await expect(trigger).toBeFocused();
+  await expect(
+    card.getByText("Original comment", { exact: true }),
+  ).toBeVisible();
+  expect(state).toEqual({ version: 2, reason: null });
+  await page.reload();
+  await expect(
+    card.getByText("Original comment", { exact: true }),
+  ).toBeVisible();
+  await expectNoAccessibilityViolations(page);
+});
+
+test("readers retain copy actions without edit or moderation controls", async ({
+  page,
+}) => {
+  const f = await openDiscussion(page);
+  f.comments[0].can_edit = false;
+  await page.reload();
+  const card = page.locator("#issuecomment-1");
+  await card.getByRole("button", { name: "Comment #1 actions" }).click();
+  await expect(page.getByRole("menu").getByRole("menuitem")).toHaveText([
+    "Copy link",
+    "Copy Markdown",
+  ]);
+});
+
+test("long author names wrap without displacing the comment menu", async ({
+  page,
+}) => {
+  const f = await openDiscussion(page);
+  f.comments[0].author = { name: "LongAuthor".repeat(15), profile: null };
+  await page.setViewportSize({ width: 375, height: 844 });
+  await page.reload();
+  const trigger = page
+    .locator("#issuecomment-1 header")
+    .getByRole("button", { name: "Comment #1 actions" });
+  await expect(trigger).toBeVisible();
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(
+    375,
+  );
+  await trigger.click();
+  await expect(
+    page.getByRole("menuitem", { name: "Copy link", exact: true }),
+  ).toBeVisible();
 });

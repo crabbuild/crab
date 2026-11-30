@@ -400,7 +400,9 @@ async fn embedded_browser_compares_and_removes_an_authored_comment_revision() {
             .await;
     };
     browser.run(&["wait", "--text", INITIAL]).await;
-    click("Edit comment").await;
+    browser
+        .menu_item("Comment #1 actions", "Edit comment")
+        .await;
     browser.run(&["fill", "#edit-comment-1", CURRENT]).await;
     click("Save comment").await;
     browser.run(&["wait", "--text", CURRENT]).await;
@@ -505,7 +507,9 @@ async fn embedded_browser_edits_pull_content_and_submitted_review_without_losing
     browser
         .run(&["wait", "--text", "First review summary"])
         .await;
-    click("Edit review summary").await;
+    browser
+        .menu_item("Review #1 actions", "Edit review summary")
+        .await;
     browser
         .run(&["fill", "#edit-review-1", "Revised review summary"])
         .await;

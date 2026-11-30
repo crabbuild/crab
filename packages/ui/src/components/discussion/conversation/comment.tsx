@@ -1,3 +1,4 @@
+import { CommentActions } from "./comment-actions";
 import { EditHistory } from "./edit-history";
 import { CommentVisibility } from "./comment-visibility";
 import { useConversationLock } from "./lock";
@@ -43,33 +44,64 @@ export function CommentCard({
       tabIndex={-1}
       className="discussion-card panel conversation-contribution"
     >
-      <header>
-        <strong>
-          <Author author={comment.author} showAvatar />
-        </strong>
-        <Link
-          className="muted"
-          aria-label={`Comment #${comment.number} permalink`}
-          href={`${href}#issuecomment-${comment.number}`}
-        >
-          <time dateTime={new Date(comment.created_at).toISOString()}>
-            {timestamp(comment.created_at)}
-          </time>
-        </Link>
-        {comment.has_edit_history && (
-          <EditHistory
-            repo={repo}
-            csrf={csrf}
-            target={`${target}/comments/${comment.number}`}
-          />
-        )}
-      </header>
       <CommentVisibility
         repo={repo}
         csrf={csrf}
         target={`${target}/comments/${comment.number}`}
         minimization={comment.minimization}
         onChanged={refresh}
+        actionRef={editTrigger}
+        header={(moderation, visible) => (
+          <header>
+            <div className="comment-header-meta">
+              <strong>
+                <Author author={comment.author} showAvatar />
+              </strong>
+              <Link
+                className="muted"
+                aria-label={`Comment #${comment.number} permalink`}
+                href={`${href}#issuecomment-${comment.number}`}
+              >
+                <time dateTime={new Date(comment.created_at).toISOString()}>
+                  {timestamp(comment.created_at)}
+                </time>
+              </Link>
+              {comment.has_edit_history && (
+                <EditHistory
+                  repo={repo}
+                  csrf={csrf}
+                  target={`${target}/comments/${comment.number}`}
+                />
+              )}
+            </div>
+            <CommentActions
+              href={`${href}#issuecomment-${comment.number}`}
+              body={visible ? comment.body : undefined}
+              label={`Comment #${comment.number} actions`}
+              triggerRef={editTrigger}
+              disabled={mutation.pending}
+              moderation={moderation}
+              edit={
+                visible &&
+                comment.can_edit &&
+                canPost &&
+                !repo.archived &&
+                !draft
+                  ? {
+                      label: "Edit comment",
+                      run: () => {
+                        mutation.reset();
+                        setDraft({
+                          body: comment.body,
+                          version: comment.version,
+                        });
+                      },
+                    }
+                  : undefined
+              }
+            />
+          </header>
+        )}
       >
         {draft ? (
           <form
@@ -138,19 +170,6 @@ export function CommentCard({
           </form>
         ) : (
           <>
-            {comment.can_edit && canPost && !repo.archived && !draft && (
-              <Button
-                variant="outline"
-                ref={editTrigger}
-                size="sm"
-                onClick={() => {
-                  mutation.reset();
-                  setDraft({ body: comment.body, version: comment.version });
-                }}
-              >
-                Edit comment
-              </Button>
-            )}
             <DiscussionMarkdown>{comment.body}</DiscussionMarkdown>
             <Reactions
               repo={repo}

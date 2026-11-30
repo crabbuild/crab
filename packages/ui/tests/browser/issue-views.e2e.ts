@@ -95,10 +95,28 @@ async function fixture(
         json: {
           repository_id: repo.id,
           can_bulk_edit: false,
-          items: [],
-          next: null,
+          items: [
+            {
+              kind: "issue",
+              number: 7,
+              version: 0,
+              title: url.searchParams.get("q")?.includes("label:bug")
+                ? "Bug to triage"
+                : "Preview issue",
+              state: "open",
+              state_reason: null,
+              closed_at: null,
+              created_at: 1700000000000,
+              author: { name: "Alice", profile: null },
+              labels: [],
+              assignees: [],
+              comment_count: 0,
+              reaction_count: 0,
+            },
+          ],
+          next: url.searchParams.has("before") ? null : "next-page",
           counts: { open: 0, closed: 0, merged: 0 },
-          matching: 0,
+          matching: 1,
           authored_by_me: false,
           assigned_to_me: false,
           review_requested_from_me: false,
@@ -115,131 +133,181 @@ async function fixture(
   return { writes, searches, unexpected, state: () => collection };
 }
 
+async function applySearch(page: Page, query: string) {
+  const search = page.getByRole("combobox", {
+    name: "Search issues",
+    exact: true,
+  });
+  await search.fill(query);
+  await page.getByRole("button", { name: "Search", exact: true }).click();
+  await expect(search).toHaveValue(query);
+}
+async function save(page: Page, name: string) {
+  await page.getByRole("button", { name: "Save view", exact: true }).click();
+  await page.getByLabel("View name", { exact: true }).fill(name);
+  await page
+    .getByRole("dialog")
+    .getByRole("button", { name: "Save view", exact: true })
+    .click();
+}
 for (const width of [1740, 375])
-  test(`private views save current filters, recover a lost reply, and survive reload at ${width}px`, async ({
+  test(`preview filters before saving private views on demand at ${width}px`, async ({
     page,
   }) => {
     await page.setViewportSize({ width, height: 1000 });
     const f = await fixture(page, { loseReply: true });
-    await page.goto(
-      "/team/project/issues?q=is%3Aissue+is%3Aopen+label%3Abug&sort=updated&direction=asc",
-    );
-    const heading = page.locator(".issues-heading");
-    const pinned = page.getByRole("region", { name: "Pinned issues" });
-    await expect(pinned).toBeVisible();
-    const a = await heading.boundingBox(),
-      b = await pinned.boundingBox();
-    expect(b!.y - a!.y - a!.height).toBeGreaterThanOrEqual(16);
-    const nav = page.getByRole("navigation", { name: "Issue navigation" });
-    const planning = nav.getByRole("group", { name: "Planning" });
-    await expect(planning.getByRole("link")).toHaveText([
-      "Views",
-      "Projects",
-      "Milestones",
-      "Labels",
-    ]);
-    const mentioned = new URL(
-      (await nav
-        .getByRole("link", { name: "Mentioned", exact: true })
-        .getAttribute("href")) ?? "",
-      "http://localhost",
-    );
-    expect(mentioned.searchParams.get("reason")).toBe("mention");
-    expect(mentioned.searchParams.get("kind")).toBe("issue");
-    await page.getByRole("button", { name: "Save view", exact: true }).click();
-    await expect(page.getByLabel("Issue filters", { exact: true })).toHaveValue(
-      "is:issue is:open label:bug",
-    );
-    await expectNoAccessibilityViolations(page);
-    await page.getByLabel("View name", { exact: true }).fill("Bug triage");
-    await page.getByRole("button", { name: "Save view", exact: true }).click();
-    await expect(page.getByRole("alert")).toContainText("response was lost");
-    await page.getByRole("button", { name: "Save view", exact: true }).click();
+    await page.goto("/team/project/issues/views");
     await expect(
-      page.getByRole("link", { name: "Bug triage", exact: true }),
+      page.getByRole("link", { name: "Preview issue", exact: true }),
     ).toBeVisible();
+    await expect(page.getByRole("dialog")).toHaveCount(0);
+    const query = "is:issue is:open label:bug";
+    await page
+      .getByRole("combobox", { name: "Search issues", exact: true })
+      .fill(query);
+    await expect(
+      page.getByRole("button", { name: "Save view", exact: true }),
+    ).toBeDisabled();
+    await applySearch(page, query);
+    await expect(
+      page.getByRole("link", { name: "Bug to triage", exact: true }),
+    ).toBeVisible();
+    expect(new URL(page.url()).pathname).toBe("/team/project/issues/views");
+    expect(f.writes).toEqual([]);
+    await page.getByRole("button", { name: "Sort discussions" }).click();
+    await page
+      .getByRole("menuitemradio", { name: "Updated", exact: true })
+      .click();
+    await page.getByRole("button", { name: "Sort discussions" }).click();
+    await page
+      .getByRole("menuitemradio", { name: "Oldest first", exact: true })
+      .click();
+    await page.getByRole("link", { name: "Older results →" }).click();
+    await expect
+      .poll(() => new URL(page.url()).searchParams.get("before"))
+      .toBe("next-page");
+    expect(new URL(page.url()).pathname).toBe("/team/project/issues/views");
+    await page.getByRole("link", { name: "Back to first page" }).click();
+    await save(page, "Bug triage");
+    await expect(page.getByRole("alert")).toContainText("response was lost");
+    await expect(page.getByRole("dialog")).toContainText(
+      "Sort: updated · Ascending",
+    );
+    await page
+      .getByRole("dialog")
+      .getByRole("button", { name: "Save view", exact: true })
+      .click();
+    await expect(page.getByRole("dialog")).toHaveCount(0);
+    await expect(
+      page.getByRole("combobox", { name: "Saved view", exact: true }),
+    ).toContainText("Bug triage");
     expect(f.writes[1]).toEqual(f.writes[0]);
-    expect(f.state().version).toBe(1);
+    expect(f.state()).toMatchObject({
+      version: 1,
+      items: [{ name: "Bug triage", query, sort: "updated", direction: "asc" }],
+    });
     await page.reload();
     await expect(
-      page.getByRole("link", { name: "Bug triage", exact: true }),
-    ).toBeVisible();
-    await expect(page.getByRole("form", { name: "New view" })).toHaveCount(0);
+      page.getByRole("combobox", { name: "Saved view", exact: true }),
+    ).toContainText("Bug triage");
     await expectNoAccessibilityViolations(page);
+    await applySearch(page, "is:issue is:closed");
+    await expect(
+      page.getByText("Unsaved changes", { exact: true }),
+    ).toBeVisible();
+    expect(f.writes).toHaveLength(2);
+    await page.getByRole("button", { name: "Save view", exact: true }).click();
+    await page.getByRole("button", { name: "Cancel", exact: true }).click();
+    expect(f.writes).toHaveLength(2);
+    await save(page, "Closed bugs");
+    expect(f.state().items).toHaveLength(1);
+    expect(f.state().items[0].query).toBe("is:issue is:closed");
+    await page.getByRole("button", { name: "New view", exact: true }).click();
+    await expect(
+      page.getByRole("combobox", { name: "Saved view", exact: true }),
+    ).toContainText("Unsaved view");
+    await page
+      .getByRole("combobox", { name: "Saved view", exact: true })
+      .click();
+    await page
+      .getByRole("option", { name: "Closed bugs", exact: true })
+      .click();
+    await expect(
+      page.getByRole("combobox", { name: "Search issues", exact: true }),
+    ).toHaveValue("is:issue is:closed");
+    await page.getByRole("button", { name: "Delete view Closed bugs" }).click();
+    await expect(
+      page.getByText("No saved views yet", { exact: true }),
+    ).toBeVisible();
+    expect(f.state()).toEqual({ version: 3, items: [] });
     expect(
       await page.evaluate(
         () => document.documentElement.scrollWidth <= innerWidth,
       ),
     ).toBe(true);
-    await page.getByRole("link", { name: "Bug triage", exact: true }).click();
-    await expect(
-      page.getByRole("heading", { name: "All issues", exact: true }),
-    ).toBeVisible();
-    await expect
-      .poll(() => f.searches.at(-1)?.searchParams.get("sort"))
-      .toBe("updated");
-    expect(f.searches.at(-1)?.searchParams.get("direction")).toBe("asc");
-    await nav.getByRole("link", { name: "Views", exact: true }).click();
-    await page.getByRole("button", { name: "Edit view Bug triage" }).click();
-    await page.getByLabel("View name", { exact: true }).fill("Renamed triage");
-    await page.getByRole("button", { name: "Save view", exact: true }).click();
-    await expect(
-      page.getByRole("link", { name: "Renamed triage", exact: true }),
-    ).toBeVisible();
-    await page
-      .getByRole("button", { name: "Delete view Renamed triage" })
-      .click();
-    await expect(
-      page.getByRole("heading", { name: "No views yet" }),
-    ).toBeVisible();
-    expect(f.state()).toEqual({ version: 3, items: [] });
     expect(f.unexpected).toEqual([]);
   });
+
+test("Save view from Issues retains applied filters and opens naming only on demand", async ({
+  page,
+}) => {
+  const f = await fixture(page);
+  await page.goto(
+    "/team/project/issues?q=is%3Aissue+label%3Abug&sort=updated&direction=asc",
+  );
+  const heading = page.locator(".issues-heading"),
+    pinned = page.getByRole("region", { name: "Pinned issues" });
+  await expect(pinned).toBeVisible();
+  const a = await heading.boundingBox(),
+    b = await pinned.boundingBox();
+  expect(b!.y - a!.y - a!.height).toBeGreaterThanOrEqual(16);
+  await page.getByRole("button", { name: "Save view", exact: true }).click();
+  await expect(page.getByRole("dialog")).toContainText("is:issue label:bug");
+  expect(f.writes).toEqual([]);
+  await page.getByRole("button", { name: "Cancel", exact: true }).click();
+  await expect(
+    page.getByRole("link", { name: "Bug to triage", exact: true }),
+  ).toBeVisible();
+});
 
 test("view conflicts retain the draft and cannot replace the latest account collection", async ({
   page,
 }) => {
   const f = await fixture(page, { conflict: true });
   await page.goto("/team/project/issues/views");
-  await page.getByRole("button", { name: "New view", exact: true }).click();
-  await page.getByLabel("View name", { exact: true }).fill("My draft");
-  await page.getByRole("button", { name: "Save view", exact: true }).click();
+  await save(page, "My draft");
   await expect(page.getByRole("alert")).toContainText("another session");
   await expect(page.getByLabel("View name", { exact: true })).toHaveValue(
     "My draft",
   );
   await expect(
-    page.getByRole("button", { name: "Save view", exact: true }),
+    page
+      .getByRole("dialog")
+      .getByRole("button", { name: "Save view", exact: true }),
   ).toBeDisabled();
   expect(f.state()).toEqual({ version: 0, items: [] });
 });
 
-test("private Views remain usable in dark mode on mobile", async ({ page }) => {
-  await page.setViewportSize({ width: 375, height: 844 });
-  await fixture(page);
-  await page.goto("/team/project/issues/views");
-  await selectDarkTheme(page);
-  await page.getByRole("button", { name: "New view", exact: true }).click();
-  await expectNoAccessibilityViolations(page);
-  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(
-    375,
-  );
-});
-
-test("long view names and queries wrap within the mobile list", async ({
+test("private view preview and long names remain usable in dark mode on mobile", async ({
   page,
 }) => {
   await page.setViewportSize({ width: 375, height: 844 });
   await fixture(page);
   await page.goto("/team/project/issues/views");
-  await page.getByRole("button", { name: "New view", exact: true }).click();
-  const name = "A".repeat(80);
-  await page.getByLabel("View name", { exact: true }).fill(name);
-  await page
-    .getByLabel("Issue filters", { exact: true })
-    .fill("word".repeat(60));
+  await selectDarkTheme(page);
+  await applySearch(page, "word".repeat(60));
   await page.getByRole("button", { name: "Save view", exact: true }).click();
-  await expect(page.getByRole("link", { name, exact: true })).toBeVisible();
+  await page.getByLabel("View name", { exact: true }).fill("A".repeat(80));
+  await expectNoAccessibilityViolations(page);
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(
+    375,
+  );
+  await page
+    .getByRole("dialog")
+    .getByRole("button", { name: "Save view", exact: true })
+    .click();
+  await expect(page.getByRole("dialog")).toHaveCount(0);
+  await expectNoAccessibilityViolations(page);
   expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(
     375,
   );

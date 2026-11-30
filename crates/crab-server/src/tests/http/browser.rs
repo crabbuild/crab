@@ -15,6 +15,21 @@ impl Browser {
         .await;
     }
 
+    pub(crate) async fn menu_item(&self, trigger: &str, item: &str) {
+        let label = serde_json::to_string(trigger).unwrap();
+        self.run(&["wait", &format!("button[aria-label={label}]")])
+            .await;
+        self.run(&[
+            "find", "role", "button", "click", "--name", trigger, "--exact",
+        ])
+        .await;
+        self.run(&["wait", "[role=menu]"]).await;
+        self.run(&[
+            "find", "role", "menuitem", "click", "--name", item, "--exact",
+        ])
+        .await;
+    }
+
     pub(crate) async fn choose_select(&self, trigger: &str, value: &str) {
         let value = serde_json::to_string(value).unwrap();
         let option = format!("[role=option][data-value={value}]");

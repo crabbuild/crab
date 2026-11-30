@@ -1,3 +1,5 @@
+import { CommentActions } from "@/components/discussion/conversation/comment-actions";
+import { useReturnFocus } from "@/components/discussion/hooks";
 import { Disclosure } from "@/components/ui/collapsible";
 import { EditHistory } from "@/components/discussion/conversation/edit-history";
 import {
@@ -126,6 +128,7 @@ export function ReviewThreadCard({
 }) {
   const mutation = useMutation(csrf, repo);
   const [editing, setEditing] = useState(false);
+  const editTrigger = useReturnFocus<HTMLButtonElement>(editing);
   const [editBody, setEditBody] = useState(thread.body);
   const lineLocation =
     thread.start_line === thread.end_line
@@ -214,10 +217,46 @@ export function ReviewThreadCard({
             target={target}
             minimization={thread.minimization}
             onChanged={refresh}
-          >
-            {thread.has_edit_history && (
-              <EditHistory repo={repo} csrf={csrf} target={target} />
+            actionRef={editTrigger}
+            header={(moderation, visible) => (
+              <div className="flex min-w-0 items-start gap-3">
+                <div className="comment-header-meta">
+                  <Author author={thread.author} />
+                  {thread.has_edit_history && (
+                    <EditHistory repo={repo} csrf={csrf} target={target} />
+                  )}
+                </div>
+                <CommentActions
+                  href={repoHref(repo, {
+                    view: "pulls",
+                    pull: String(pull.number),
+                    pull_tab: "files",
+                    thread: String(thread.number),
+                  })}
+                  body={visible ? thread.body : undefined}
+                  label={`Review comment #${thread.number} actions`}
+                  triggerRef={editTrigger}
+                  disabled={mutation.pending}
+                  moderation={moderation}
+                  edit={
+                    visible &&
+                    thread.can_edit &&
+                    canPost &&
+                    !repo.archived &&
+                    !editing
+                      ? {
+                          label: "Edit review comment",
+                          run: () => {
+                            setEditBody(thread.body);
+                            setEditing(true);
+                          },
+                        }
+                      : undefined
+                  }
+                />
+              </div>
             )}
+          >
             <div className="review-thread-body">
               {editing ? (
                 <form className="review-thread-edit" onSubmit={saveEdit}>
@@ -296,22 +335,6 @@ export function ReviewThreadCard({
                 )}
               </div>
             )}
-            <div className="discussion-actions review-thread-actions">
-              {thread.author.profile && <Author author={thread.author} />}
-              {thread.can_edit && canPost && !repo.archived && !editing && (
-                <Button
-                  variant="outline"
-                  size="sm"
-                  disabled={mutation.pending}
-                  onClick={() => {
-                    setEditBody(thread.body);
-                    setEditing(true);
-                  }}
-                >
-                  Edit
-                </Button>
-              )}
-            </div>
           </CommentVisibility>
           <div className="discussion-actions review-thread-actions">
             {onJumpToDiff && !thread.outdated && !thread.vanished && (

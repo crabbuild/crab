@@ -1,3 +1,5 @@
+import { CommentActions } from "@/components/discussion/conversation/comment-actions";
+import { repoHref } from "@/lib/repository-route";
 import { EditHistory } from "@/components/discussion/conversation/edit-history";
 import { CommentVisibility } from "@/components/discussion/conversation/comment-visibility";
 import { useConversationLock } from "@/components/discussion/conversation/lock";
@@ -7,7 +9,7 @@ import { Reactions } from "@/components/discussion/reactions";
 import { Editor } from "@/components/discussion/editor";
 import { Failure } from "@/components/discussion/failure";
 import { useContributionFocus } from "@/components/discussion/permalink";
-import { useSubmission } from "@/components/discussion/hooks";
+import { useSubmission, useReturnFocus } from "@/components/discussion/hooks";
 import { DiscussionMarkdown } from "@/components/discussion/markdown";
 import { useMutation } from "@/components/discussion/mutations";
 import { Button } from "@/components/ui/button";
@@ -158,6 +160,7 @@ function ReviewReplyItem({
 }) {
   const mutation = useMutation(csrf, repo);
   const [editing, setEditing] = useState(false);
+  const editTrigger = useReturnFocus<HTMLButtonElement>(editing);
   const [body, setBody] = useState(reply.body);
   const canPost = useConversationLock()?.lock?.can_post !== false;
   async function save(event: React.FormEvent) {
@@ -179,24 +182,56 @@ function ReviewReplyItem({
   }
   return (
     <div className="review-reply">
-      <strong>
-        <Author author={reply.author} />
-      </strong>
-      <span className="muted">replied {timestamp(reply.created_at)}</span>
       <CommentVisibility
         repo={repo}
         csrf={csrf}
         target={`pulls/${pull.number}/threads/${thread.number}/replies/${reply.number}`}
         minimization={reply.minimization}
         onChanged={refresh}
-      >
-        {reply.has_edit_history && (
-          <EditHistory
-            repo={repo}
-            csrf={csrf}
-            target={`pulls/${pull.number}/threads/${thread.number}/replies/${reply.number}`}
-          />
+        actionRef={editTrigger}
+        header={(moderation, visible) => (
+          <div className="flex min-w-0 items-start gap-3">
+            <div className="comment-header-meta">
+              <strong>
+                <Author author={reply.author} />
+              </strong>
+              <span className="muted">
+                replied {timestamp(reply.created_at)}
+              </span>
+              {reply.has_edit_history && (
+                <EditHistory
+                  repo={repo}
+                  csrf={csrf}
+                  target={`pulls/${pull.number}/threads/${thread.number}/replies/${reply.number}`}
+                />
+              )}
+            </div>
+            <CommentActions
+              href={repoHref(repo, {
+                view: "pulls",
+                pull: String(pull.number),
+                pull_tab: "files",
+                thread: String(thread.number),
+                reply: String(reply.number),
+              })}
+              body={visible ? reply.body : undefined}
+              label={`Reply #${reply.number} actions`}
+              triggerRef={editTrigger}
+              disabled={mutation.pending}
+              moderation={moderation}
+              edit={
+                visible &&
+                reply.can_edit &&
+                canPost &&
+                !repo.archived &&
+                !editing
+                  ? { label: "Edit reply", run: () => setEditing(true) }
+                  : undefined
+              }
+            />
+          </div>
         )}
+      >
         {editing ? (
           <form className="review-reply-edit" onSubmit={save}>
             <Editor
@@ -234,16 +269,6 @@ function ReviewReplyItem({
         ) : (
           <>
             <DiscussionMarkdown>{body}</DiscussionMarkdown>
-            {reply.can_edit && canPost && !repo.archived && (
-              <Button
-                variant="outline"
-                size="sm"
-                disabled={mutation.pending}
-                onClick={() => setEditing(true)}
-              >
-                Edit
-              </Button>
-            )}
           </>
         )}
         <Reactions

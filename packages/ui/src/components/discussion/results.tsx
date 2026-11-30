@@ -26,11 +26,13 @@ export function DiscussionResults({
   url,
   view,
   csrf,
+  href = (filters) => repoHref(repo, { view, ...filters }),
 }: {
   repo: Repository;
   url: URL;
   view: "issues" | "pulls";
   csrf: string;
+  href?: (filters: Record<string, string | undefined>) => string;
 }) {
   const [density, setDensity] = useBrowserPreference(
     "crab-discussion-density",
@@ -49,7 +51,7 @@ export function DiscussionResults({
     page.data?.repository_id,
     url.pathname + url.search,
     () => {
-      if (before) navigate(repoHref(repo, { view, ...filters }));
+      if (before) navigate(href(filters));
       else page.retry();
     },
   );
@@ -74,10 +76,7 @@ export function DiscussionResults({
   return (
     <>
       {before && (
-        <Link
-          className="discussion-page-reset"
-          href={repoHref(repo, { view, ...filters })}
-        >
+        <Link className="discussion-page-reset" href={href(filters)}>
           Back to first page
         </Link>
       )}
@@ -94,6 +93,7 @@ export function DiscussionResults({
                 checks run. The select-all button stays mounted in both modes. */}
             <DiscussionListControls
               repo={repo}
+              href={href}
               url={url}
               view={view}
               data={page.data}
@@ -156,13 +156,7 @@ export function DiscussionResults({
                 )}
                 {data.next && (
                   <div className="discussion-pagination">
-                    <Link
-                      href={repoHref(repo, {
-                        view,
-                        ...filters,
-                        before: data.next,
-                      })}
-                    >
+                    <Link href={href({ ...filters, before: data.next })}>
                       {view === "issues" ? "Older results →" : "Older pulls →"}
                     </Link>
                   </div>
