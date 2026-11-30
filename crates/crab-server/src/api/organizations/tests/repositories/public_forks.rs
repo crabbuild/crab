@@ -3,7 +3,9 @@ use crate::cells::organization::{Bootstrap, BootstrapInput};
 
 #[tokio::test(flavor = "multi_thread")]
 async fn public_forks_keep_destination_grants_and_survive_upstream_changes() {
-    let store = crab_storage::Store::new(Arc::new(object_store::memory::InMemory::new()));
+    let destination = Uuid::parse_str("00000000-0000-4000-8000-000000000001").unwrap();
+    let (store, gate) =
+        crate::git::receive::hold_policy_lease(&format!("public-forks/.crab/policy/{destination}"));
     let h = Harness::new_with_store_and_prefix(false, false, store, "public-forks").await;
     h.initialize_directory().await;
     let catalog = h.server.catalog().unwrap();
@@ -13,7 +15,7 @@ async fn public_forks_keep_destination_grants_and_survive_upstream_changes() {
         .unwrap();
     let (source_organization, _, bob_actor) =
         crate::tests::http::organizations::bootstrap(&h).await;
-    let destination = Uuid::now_v7();
+    assert!(destination < source_organization);
     let cells = h.server.cells().unwrap();
     cells
         .initialize(Address::Organization(destination))
@@ -133,7 +135,7 @@ async fn public_forks_keep_destination_grants_and_survive_upstream_changes() {
     );
     let copied: Value = repository_write(
         &h, Method::POST, &format!("/api/repos/{org_namespace}/library/fork-sync"), &bob, org_id,
-        json!({"branch":"refs/heads/feature","fork_oid":null,"upstream_oid":feature,"request_id":Uuid::now_v7()}),
+        json!({"branch":"refs/heads/feature","fork_oid":null,"upstream_oid":feature,"upstream_repository_id":source_id,"request_id":Uuid::now_v7()}),
     ).await.error_for_status().unwrap().json().await.unwrap();
     assert_eq!(copied["commit"], feature);
 
@@ -149,6 +151,44 @@ async fn public_forks_keep_destination_grants_and_survive_upstream_changes() {
     let personal_repo = &h.json(&personal_detail, &bob).await["repositories"][0];
     let personal_id: Uuid = serde_json::from_value(personal_repo["id"].clone()).unwrap();
     assert_eq!(personal_repo["can_admin"], true);
+    let personal_sync = format!("/api/repos/{personal_namespace}/library/fork-sync");
+    let personal_preview = format!("{personal_sync}?branch=refs%2Fheads%2Ffeature");
+    let before = h.json(&personal_preview, &bob).await;
+    assert_eq!(before["upstream_repository_id"], json!(source_id));
+    let frozen = json!({"branch":"refs/heads/feature","fork_oid":null,
+        "upstream_oid":feature,"upstream_repository_id":source_id,"request_id":Uuid::now_v7()});
+    for wrong_source in [Uuid::nil(), org_id] {
+        let mut changed = frozen.clone();
+        changed["upstream_repository_id"] = json!(wrong_source);
+        assert_eq!(
+            repository_write(&h, Method::POST, &personal_sync, &bob, personal_id, changed)
+                .await
+                .status(),
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            h.json(&personal_preview, &bob).await["state"],
+            "fork_missing"
+        );
+    }
+    for _ in 0..2 {
+        let replay: Value = repository_write(
+            &h,
+            Method::POST,
+            &personal_sync,
+            &bob,
+            personal_id,
+            frozen.clone(),
+        )
+        .await
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+        assert_eq!(replay["commit"], feature);
+    }
+
     let anonymous = async |path: &str| -> Value {
         h.http
             .get(format!("{}{path}", h.origin))
@@ -200,15 +240,43 @@ async fn public_forks_keep_destination_grants_and_survive_upstream_changes() {
         )
         .await
         .unwrap();
-    h.write(
-        Method::PUT,
-        &format!("/api/repositories/{source_id}/visibility"),
-        &alice,
-        json!({"version":1,"value":"private","confirmation":format!("{source_namespace}/library")}),
+    git::success(
+        local.path(),
+        &["push", remote.as_str(), "HEAD:refs/heads/reparent-race"],
     )
-    .await
-    .error_for_status()
-    .unwrap();
+    .await;
+    let race_input = json!({"branch":"refs/heads/reparent-race","fork_oid":null,
+        "upstream_oid":feature,"upstream_repository_id":source_id,"request_id":Uuid::now_v7()});
+    let org_sync = format!("/api/repos/{org_namespace}/library/fork-sync");
+    let original_fork_refs = h
+        .json(&format!("/api/repos/{org_namespace}/library/refs"), &bob)
+        .await;
+    {
+        let race = repository_write(&h, Method::POST, &org_sync, &bob, org_id, race_input);
+        tokio::pin!(race);
+        // The earlier destination scope pauses before either policy lock is held.
+        // Visibility can commit under the upstream scope before publication resumes.
+        gate.arm();
+        tokio::select! {
+            () = gate.reached() => (),
+            response = &mut race => panic!("fork sync finished before reparenting: {}", response.status()),
+        }
+        h.write(
+            Method::PUT,
+            &format!("/api/repositories/{source_id}/visibility"),
+            &alice,
+            json!({"version":1,"value":"private","confirmation":format!("{source_namespace}/library")}),
+        )
+        .await
+        .error_for_status()
+        .unwrap();
+        gate.resume();
+        assert_eq!(race.await.status(), StatusCode::NOT_FOUND);
+    }
+    let after_race = h
+        .json(&format!("/api/repos/{org_namespace}/library/refs"), &bob)
+        .await;
+    assert_eq!(after_race, original_fork_refs);
     assert!(
         catalog
             .load()
@@ -225,6 +293,31 @@ async fn public_forks_keep_destination_grants_and_survive_upstream_changes() {
     assert_eq!(
         anonymous(&personal_detail).await["repositories"][0]["forked_from"]["id"],
         json!(org_id)
+    );
+    let reparented = h.json(&personal_preview, &bob).await;
+    assert_eq!(reparented["upstream_repository_id"], json!(org_id));
+    assert_eq!(reparented["upstream_oid"], before["upstream_oid"]);
+    let refs_before = h
+        .json(
+            &format!("/api/repos/{personal_namespace}/library/refs"),
+            &bob,
+        )
+        .await;
+    // An old receipt must never be looked up under the promoted upstream's
+    // identity, even when both upstreams expose exactly the same commit.
+    assert_eq!(
+        repository_write(&h, Method::POST, &personal_sync, &bob, personal_id, frozen)
+            .await
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        h.json(
+            &format!("/api/repos/{personal_namespace}/library/refs"),
+            &bob
+        )
+        .await,
+        refs_before
     );
 
     let deletion = format!("/api/repositories/{org_id}/deletion");

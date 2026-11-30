@@ -633,7 +633,6 @@ export function RepositoryPage({
                     key={`${repo.id}:${branch.name}`}
                     repo={repo}
                     branch={branch.name}
-                    csrf={csrf}
                     onUpdated={() => {
                       setSyncedBranch(branch.name);
                       setCreatedRefs((current) =>
@@ -934,7 +933,6 @@ export function RepositoryPage({
                     repo={repo}
                     refs={data}
                     type={view === "branches" ? "branches" : "tags"}
-                    csrf={csrf}
                     onDeleteBranch={canWrite ? deleteBranch : undefined}
                     onBranchCopied={canWrite ? refs.retry : undefined}
                   />

@@ -410,27 +410,6 @@ export function startRepositoryFork(
   );
 }
 
-export async function updateForkBranch(
-  repo: Repository,
-  comparison: { branch: string; upstream_oid: string } & (
-    | { fork_oid: string; request_id?: never }
-    | { fork_oid: null; request_id: string }
-  ),
-  csrf: string,
-) {
-  const response = await fetch(endpoint(repo, "fork-sync"), {
-    method: "POST",
-    headers: {
-      Accept: "application/json",
-      "Content-Type": "application/json",
-      "X-CSRF-Token": csrf,
-      "X-Crab-Repository-Id": repo.id,
-    },
-    body: JSON.stringify(comparison),
-  });
-  return parseResponse<{ branch: string; commit: string }>(response);
-}
-
 export function resumeGitImport(
   id: string,
   token: string | undefined,

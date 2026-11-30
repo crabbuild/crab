@@ -450,6 +450,15 @@ async fn run_request(
     {
         return Err(ReceiveError::NotFound);
     }
+    // Staging can outlive a catalog change. The freshly resolved destination
+    // must still belong to the source captured by this fork command.
+    if let Publication::ForkSync { source, .. } = &input.publication
+        && !entry
+            .fork_source(server)
+            .is_some_and(|upstream| upstream.id == source.id)
+    {
+        return Err(ReceiveError::NotFound);
+    }
     let current = crate::app::membership(server, principal, &entry).await?;
     if !current.principal.can_write(entry.id) {
         return Err(ReceiveError::Forbidden);
@@ -1530,6 +1539,16 @@ async fn commit_prepared(
         || mutation.updates.iter().any(|update| {
             update.name.starts_with("refs/heads/") || update.name.starts_with("refs/tags/")
         });
+    let related = match mutation.publication {
+        Publication::ForkSync { source, .. } => Some(source.as_ref()),
+        Publication::BranchUpdate(branch) => branch.upstream.as_deref(),
+        Publication::PullRequest(pull) => pull.head_repository.as_deref(),
+        Publication::PullBranch(edit) if edit.upstream.id != entry.id => {
+            Some(edit.upstream.as_ref())
+        }
+        Publication::PullBranch(edit) => Some(edit.source.as_ref()),
+        _ => None,
+    };
     // The policy and LFS leases nest this callback. Boxing it leaves room
     // for object-store I/O on a default debug worker stack.
     let commit = |cancel| {
@@ -1540,7 +1559,18 @@ async fn commit_prepared(
             .await
         })
     };
-    if checks_ruleset_policy {
+    if checks_ruleset_policy && let Some(related) = related {
+        // Visibility, ownership and related-source authorization can change
+        // independently. Hold both actual policy owners through the final check.
+        settings::with_related_ruleset_leases(
+            server,
+            settings::RulesetScope::Repository(entry),
+            settings::RulesetScope::Repository(related),
+            cancel,
+            commit,
+        )
+        .await
+    } else if checks_ruleset_policy {
         settings::with_ruleset_lease(
             server,
             settings::RulesetScope::Repository(entry),

@@ -12,7 +12,7 @@ export interface TeamDraftCheckpoint {
   key: string;
   content: string;
 }
-const changed = "crab-team-draft-cleared";
+export const teamDraftEvent = "crab-team-drafts-changed";
 const prefix = "crab.teams.draft.v1:";
 export function teamDraftPrefix(account: string) {
   return `${prefix}${encodeURIComponent(account)}:`;
@@ -39,9 +39,15 @@ function data(value: unknown): value is Data {
 }
 export function clearTeamDraft(checkpoint: TeamDraftCheckpoint) {
   // Clear only the draft captured before this write, including after a reload.
-  if (sessionStorage.getItem(checkpoint.key) !== checkpoint.content) return;
+  if (sessionStorage.getItem(checkpoint.key) !== checkpoint.content)
+    return false;
   sessionStorage.removeItem(checkpoint.key);
-  window.dispatchEvent(new CustomEvent(changed, { detail: checkpoint }));
+  window.dispatchEvent(
+    new CustomEvent(teamDraftEvent, {
+      detail: { ...checkpoint, removed: true },
+    }),
+  );
+  return true;
 }
 export function useTeamDraft(
   account: string | null,
@@ -93,6 +99,7 @@ export function useTeamDraft(
       const serialized = content(value);
       sessionStorage.setItem(key, serialized);
       setState({ value });
+      window.dispatchEvent(new Event(teamDraftEvent));
       return { key, content: serialized };
     } catch {
       setState({
@@ -117,9 +124,10 @@ export function useTeamDraft(
   }
   useEffect(() => {
     const cleared = (event: Event) => {
-      const checkpoint: TeamDraftCheckpoint = (
-        event as CustomEvent<TeamDraftCheckpoint>
+      const checkpoint = (
+        event as CustomEvent<TeamDraftCheckpoint & { removed: boolean }>
       ).detail;
+      if (!checkpoint?.removed) return;
       setState((old) =>
         checkpoint.key === key &&
         old.value &&
@@ -128,8 +136,8 @@ export function useTeamDraft(
           : old,
       );
     };
-    window.addEventListener(changed, cleared);
-    return () => window.removeEventListener(changed, cleared);
+    window.addEventListener(teamDraftEvent, cleared);
+    return () => window.removeEventListener(teamDraftEvent, cleared);
   }, [key, account, organization, team]);
   useEffect(() => {
     if (!state.value && !state.error) return;
@@ -192,4 +200,42 @@ export function useTeamDraft(
         </Alert>
       ) : null,
   };
+}
+
+export function listTeamDrafts(account: string) {
+  const prefix = teamDraftPrefix(account);
+  return Array.from({ length: sessionStorage.length }, (_, index) =>
+    sessionStorage.key(index),
+  )
+    .filter((key): key is string => key !== null && key.startsWith(prefix))
+    .flatMap((key) => {
+      const content = sessionStorage.getItem(key);
+      if (content === null) return [];
+      let location:
+        | { organization: string; team: string | null; data: Data }
+        | undefined;
+      try {
+        const saved: unknown = JSON.parse(content);
+        const uuid = (value: unknown) =>
+          typeof value === "string" &&
+          /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(value);
+        if (
+          object(saved) &&
+          saved.format === 1 &&
+          saved.account === account &&
+          uuid(saved.organization) &&
+          (saved.team === null || uuid(saved.team)) &&
+          data(saved.data) &&
+          key === `${prefix}${saved.organization}:${saved.team ?? "new"}`
+        )
+          location = {
+            organization: String(saved.organization),
+            team: saved.team as string | null,
+            data: saved.data,
+          };
+      } catch {
+        /* Malformed records remain individually exportable. */
+      }
+      return [{ key, content, location }];
+    });
 }

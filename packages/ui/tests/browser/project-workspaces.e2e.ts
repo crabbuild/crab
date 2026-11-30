@@ -1611,3 +1611,59 @@ test("an unsupported draft stays exportable and cannot be silently overwritten",
     page.getByRole("button", { name: "Resume new project draft", exact: true }),
   ).toHaveCount(0);
 });
+
+test("root exports captured project planning properties through organization denial and malformed siblings", async ({
+  page,
+}) => {
+  await fixture(page);
+  await page.goto(`${home}/${projectId}?view=overview`);
+  await page
+    .getByRole("complementary", { name: "Project details", exact: true })
+    .getByRole("button", { name: "Edit", exact: true })
+    .click();
+  await pickDate(page, "Target date", "2026-11-20");
+  const record = await page.evaluate(
+    () =>
+      Object.entries(sessionStorage).find(([key]) =>
+        key.startsWith("crab.projects.draft.v1:"),
+      )!,
+  );
+  const captured = JSON.parse(record[1]);
+  expect(captured.data).toMatchObject({
+    kind: "properties",
+    version: 1,
+    properties: { target: "2026-11-20" },
+  });
+  const badKey = record[0].replace(/properties:new$/, "future:new");
+  const raw = '{"format":99,"body":"Retain planning notes"}';
+  await page.evaluate(({ key, raw }) => sessionStorage.setItem(key, raw), {
+    key: badKey,
+    raw,
+  });
+  await page.route("**/api/organizations/**", (route) =>
+    route.fulfill({
+      status: 403,
+      json: { error: { message: "Organization access removed" } },
+    }),
+  );
+  await page.reload();
+  const recovery = page.getByRole("region", { name: "Saved project drafts" });
+  await expect(
+    recovery.getByRole("link", { name: "Export saved draft" }),
+  ).toHaveCount(2);
+  await expect(
+    recovery.getByRole("link", { name: "Open saved draft" }),
+  ).toHaveAttribute("href", `${home}/${projectId}`);
+  await recovery
+    .locator("div")
+    .filter({ hasText: "Unreadable project draft" })
+    .getByRole("button", { name: "Discard saved draft" })
+    .click();
+  expect(
+    await page.evaluate((key) => sessionStorage.getItem(key), record[0]),
+  ).toBe(record[1]);
+  await recovery.getByRole("button", { name: "Discard saved draft" }).click();
+  expect(
+    await page.evaluate((key) => sessionStorage.getItem(key), record[0]),
+  ).toBeNull();
+});

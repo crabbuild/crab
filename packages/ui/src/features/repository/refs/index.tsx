@@ -225,14 +225,12 @@ export function RefsPage({
   repo,
   refs,
   type,
-  csrf,
   onDeleteBranch,
   onBranchCopied,
 }: {
   repo: Repository;
   refs: Refs;
   type: "branches" | "tags";
-  csrf: string;
   onDeleteBranch?: DeleteBranch;
   onBranchCopied?: () => void;
 }) {
@@ -270,7 +268,6 @@ export function RefsPage({
             repo={repo}
             upstream={repo.forked_from}
             refs={refs}
-            csrf={csrf}
             onRefresh={onBranchCopied}
           />
         )}

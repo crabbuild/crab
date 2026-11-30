@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { useRequest, type Repository } from "@/lib/api";
 import { Result } from "@/components/request/result";
@@ -27,7 +27,8 @@ export function useMutation(
   const preparedBody = useRef<{ key: string; body: string } | undefined>(
     undefined,
   );
-  useEffect(() => {
+  // Dispose during commit: transition passive cleanup can lag an old reply.
+  useLayoutEffect(() => {
     active.current = true;
     return () => {
       active.current = false;

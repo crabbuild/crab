@@ -616,6 +616,7 @@ test("a personal fork keeps its job scope across reload and resume", async ({
         branch: feature.name,
         fork_oid: null,
         upstream_oid: feature.oid,
+        upstream_repository_id: id,
         request_id: copyRequestId ?? expect.any(String),
       });
       if (!copyRequestId) {
@@ -773,7 +774,16 @@ test("a personal fork keeps its job scope across reload and resume", async ({
   await expect(copyDialog.getByRole("alert")).toHaveText(
     "Connection interrupted",
   );
-  await copy.click();
+  await copyDialog
+    .getByRole("button", { name: "Close to recover submission" })
+    .click();
+  await page
+    .getByRole("button", { name: "Retry saved fork submission" })
+    .click();
+  await expect(
+    page.getByRole("region", { name: "Saved fork submission" }),
+  ).toHaveCount(0);
+  await page.reload();
   await expect(
     page.getByRole("link", { name: "feature", exact: true }),
   ).toBeVisible();

@@ -790,7 +790,7 @@ async fn private_fork_resumes_after_missing_historical_lfs_payload_is_restored()
             .header("origin", &h.origin)
             .header("x-csrf-token", session["csrf"].as_str().unwrap())
             .header("x-crab-repository-id", fork["repositories"][0]["id"].as_str().unwrap())
-            .json(&json!({"branch":"refs/heads/feature","fork_oid":null,"upstream_oid":commit,"request_id":request_id}))
+            .json(&json!({"branch":"refs/heads/feature","fork_oid":null,"upstream_oid":commit,"upstream_repository_id":upstream["upstream_repository_id"],"request_id":request_id}))
             .send().await.unwrap()
     };
     assert_eq!(

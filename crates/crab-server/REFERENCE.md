@@ -1580,13 +1580,30 @@ update uses the fork's branch protections and rulesets, and transfers the new
 commits and their required LFS and Xet content.
 
 `GET /api/repos/{owner}/{name}/fork-sync?branch=refs/heads/main` returns the
-branch relationship and both commit IDs. When the branch only exists upstream,
-it returns `fork_missing` and a `null` fork tip. `POST` accepts `{branch,
-fork_oid, upstream_oid}` for a fast-forward. To copy a missing branch, send
-`fork_oid: null` and a new `request_id` UUID. The upstream tip and the fork’s
-expected state must still match before publication. Reuse the same request ID
-and tip to recover a lost copy response. A later deliberate copy has its own
-request ID.
+branch relationship, both commit IDs, and `upstream_repository_id` (the source
+UUID). When the branch only exists upstream, it returns `fork_missing` and a
+`null` fork tip. `POST` requires `{branch, fork_oid, upstream_oid,
+upstream_repository_id, request_id}` for both fast-forward and copy. Copying a
+missing branch uses `fork_oid: null`; every new intent requires its own nonnil
+request UUID. Reuse the exact request ID, source and tips to recover a lost reply.
+A deliberate later operation uses a fresh UUID, even with identical tips after
+a reset; historical recovery never republishes into the reset branch.
+
+The required source UUID fences the original upstream before receipt lookup or
+publication. Public-network reparenting cannot redirect a retry to a new upstream
+with identical tips. Publication holds the source and destination policy owners
+in stable UUID order and checks current lineage/grants inside those leases,
+including when staging overlaps a visibility change. Current access is checked
+before receipt recovery; a later denial does not prove an earlier request had
+no effect.
+
+The browser checkpoints the original destination/source UUIDs and exact command
+in account-scoped session storage before HTTP. **Saved fork submission** supports
+manual recovery and export after reload or access loss. Retries never rebuild the
+command from current tips; no automatic replay occurs. Storage failure blocks a
+new request, and failed acknowledgement cleanup retains the original checkpoint.
+Unreadable records remain exportable until deliberate exact-byte discard; that
+action does not undo or disprove an earlier server-side effect.
 
 Choose **Compare with upstream** on the fork's **Code** view to compare any
 fork branch with an upstream branch. The file list and diffs show changes

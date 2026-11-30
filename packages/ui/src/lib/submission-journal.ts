@@ -1,6 +1,5 @@
 interface Submission {
   account: string;
-  body: { request_id: string };
 }
 
 function object(value: unknown): value is Record<string, unknown> {
@@ -8,7 +7,7 @@ function object(value: unknown): value is Record<string, unknown> {
 }
 
 export function submissionJournal<T extends Submission>(
-  kind: "project" | "team",
+  kind: "project" | "team" | "fork",
   parse: (value: Record<string, unknown>, account: string) => T,
 ) {
   const key = (account: string) => `crab.${kind}s.submission.v1:${account}`;
@@ -61,8 +60,9 @@ export function submissionJournal<T extends Submission>(
     const saved = read(intent.account);
     if (!saved) return;
     if (
-      saved.body.request_id !== intent.body.request_id ||
-      JSON.stringify(saved) !== JSON.stringify(intent)
+      JSON.stringify(saved) !== JSON.stringify(intent) ||
+      sessionStorage.getItem(key(intent.account)) !==
+        JSON.stringify({ format: 1, intent })
     )
       throw new Error(
         "The saved submission changed. Reload to recover it before making more changes.",
@@ -76,5 +76,20 @@ export function submissionJournal<T extends Submission>(
       );
     }
   }
-  return { read, save, remove };
+  function discardRaw(account: string, content: string) {
+    // An unreadable checkpoint still belongs to its original writer. Explicit
+    // discard may remove only the exported/displayed bytes, never a newer record.
+    if (sessionStorage.getItem(key(account)) !== content)
+      throw new Error(
+        "The saved submission changed. Reload and export its latest record before discarding.",
+      );
+    sessionStorage.removeItem(key(account));
+  }
+  return {
+    discardRaw,
+    read,
+    save,
+    remove,
+    raw: (account: string) => sessionStorage.getItem(key(account)),
+  };
 }

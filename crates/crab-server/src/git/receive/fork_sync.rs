@@ -17,10 +17,16 @@ pub(crate) async fn synchronize_fork(
     server: Arc<Server>,
     principal: Principal,
     fork: Arc<Repository>,
+    upstream_repository_id: Uuid,
     update: RefUpdate,
-    request_id: Option<Uuid>,
+    request_id: Uuid,
 ) -> Result<()> {
     let source = fork.fork_source(&server).ok_or(ReceiveError::NotFound)?;
+    // Public network changes can reparent this same destination UUID. Fence the
+    // captured upstream before deriving the receipt identity or starting work.
+    if upstream_repository_id.is_nil() || source.id != upstream_repository_id {
+        return Err(ReceiveError::NotFound);
+    }
     let new = update.new.ok_or(ReceiveError::Request(
         "Fork sync requires an upstream branch tip",
     ))?;
@@ -35,10 +41,9 @@ pub(crate) async fn synchronize_fork(
         actor.subject,
     ))
     .map_err(std::io::Error::other)?;
-    if let Some(id) = request_id {
-        // An explicit later copy can recreate a branch that was deleted.
-        binding.extend_from_slice(id.as_bytes());
-    }
+    // A fresh user intent can deliberately repeat the same tips after a reset;
+    // recovery retains this nonce and resolves only its original receipt.
+    binding.extend_from_slice(request_id.as_bytes());
     let plan_id = blake3::derive_key("crab fork synchronization v1", &binding);
     let plan_id = blake3::Hash::from(plan_id).to_hex().to_string();
     if !app::membership(&server, &principal, &fork)

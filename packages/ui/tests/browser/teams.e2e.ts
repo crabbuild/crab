@@ -1108,3 +1108,113 @@ test("local operator identity can create teams and search the native listing", a
     page.getByRole("link", { name: "Platform team", exact: true }),
   ).toBeVisible();
 });
+
+for (const kind of ["create", "edit"] as const)
+  test(`root recovers an unsubmitted team ${kind} after organization access loss`, async ({
+    page,
+  }) => {
+    const state = await fixture(page);
+    await page.goto(`${root}?tab=teams`);
+    if (kind === "edit") {
+      await create(page);
+      await page.getByRole("link", { name: "Open team", exact: true }).click();
+      await page
+        .getByRole("navigation", { name: "Team", exact: true })
+        .getByRole("link", { name: "Settings", exact: true })
+        .click();
+    } else
+      await page.getByRole("button", { name: "New team", exact: true }).click();
+    await page
+      .getByLabel("Team name", { exact: true })
+      .fill("Retained team text");
+    const records = await page.evaluate(() =>
+      Object.entries(sessionStorage).filter(([key]) =>
+        key.startsWith("crab.teams.draft.v1:"),
+      ),
+    );
+    expect(records).toHaveLength(1);
+    state.revoked = true;
+    await page.reload();
+    const recovery = page.getByRole("region", { name: "Saved team drafts" });
+    await expect(
+      recovery.getByRole("link", { name: "Export saved draft" }),
+    ).toHaveAttribute(
+      "href",
+      `data:application/json;charset=utf-8,${encodeURIComponent(records[0][1])}`,
+    );
+    expect(state.writes).toHaveLength(kind === "edit" ? 1 : 0);
+    state.account = "bob";
+    await page.reload();
+    await expect(recovery).toHaveCount(0);
+    state.account = "alice";
+    await page.reload();
+    await recovery.getByRole("button", { name: "Discard saved draft" }).click();
+    expect(
+      await page.evaluate((key) => sessionStorage.getItem(key), records[0][0]),
+    ).toBeNull();
+  });
+
+test("root preserves malformed team drafts without hiding readable siblings", async ({
+  page,
+}) => {
+  const state = await fixture(page);
+  await page.goto(`${root}?tab=teams`);
+  await page.getByRole("button", { name: "New team", exact: true }).click();
+  await page.getByLabel("Team name", { exact: true }).fill("Readable sibling");
+  const record = await page.evaluate(
+    () =>
+      Object.entries(sessionStorage).find(([key]) =>
+        key.startsWith("crab.teams.draft.v1:"),
+      )!,
+  );
+  const malformedKey = record[0].replace(
+    /:new$/,
+    ":01900000-0000-7000-8000-000000000099",
+  );
+  const raw = JSON.stringify({ format: 99, draft: "Retain every byte" });
+  await page.evaluate(({ key, raw }) => sessionStorage.setItem(key, raw), {
+    key: malformedKey,
+    raw,
+  });
+  state.revoked = true;
+  await page.reload();
+  const recovery = page.getByRole("region", { name: "Saved team drafts" });
+  await expect(
+    recovery.getByRole("link", { name: "Export saved draft" }),
+  ).toHaveCount(2);
+  await expect(
+    recovery.getByRole("link", { name: "Open saved draft" }),
+  ).toHaveCount(1);
+  await recovery
+    .locator("div")
+    .filter({ hasText: "Unreadable team draft" })
+    .getByRole("button", { name: "Discard saved draft" })
+    .click();
+  expect(
+    await page.evaluate((key) => sessionStorage.getItem(key), record[0]),
+  ).toBe(record[1]);
+  await expect(
+    recovery.getByRole("link", { name: "Export saved draft" }),
+  ).toHaveCount(1);
+  await page.evaluate(() => {
+    const key = Storage.prototype.key;
+    Storage.prototype.key = () => {
+      throw new DOMException("Read denied", "SecurityError");
+    };
+    Reflect.set(window, "restoreDraftReads", () => {
+      Storage.prototype.key = key;
+    });
+    window.dispatchEvent(new Event("crab-team-drafts-changed"));
+  });
+  await expect(recovery).toContainText("Team draft storage could not be read");
+  await page.evaluate(() =>
+    (Reflect.get(window, "restoreDraftReads") as () => void)(),
+  );
+  await recovery.getByRole("button", { name: "Retry saved drafts" }).click();
+  await expect(
+    recovery.getByRole("link", { name: "Export saved draft" }),
+  ).toHaveAttribute(
+    "href",
+    `data:application/json;charset=utf-8,${encodeURIComponent(record[1])}`,
+  );
+});

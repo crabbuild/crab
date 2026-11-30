@@ -49,6 +49,28 @@ sending. Unknown outcomes retain the original request ID and fields. Import
 checkpoints exclude source tokens; recovery may require re-entering a token.
 An unavailable status does not authorize starting a different import.
 
+**Saved team drafts** and **Saved project drafts** remain available above route
+content when organization, repository, or project reads are denied. They export
+each original record independently, including unreadable formats, and discard
+only the exact displayed bytes. Saved revisions stay unchanged. Repository
+resume links resolve the original UUID from the current catalog; a replacement
+with the same name cannot receive the draft. Local drafts grant no access.
+
+Fork branch copy/update checkpoints the exact destination UUID, upstream UUID,
+branch, tips, and request ID before HTTP. Both copy and update generate one
+UUID per new intent; manual recovery reuses it. A deliberate later update after
+a branch reset receives a fresh UUID even when the captured tips match. **Saved fork submission** offers
+manual retry/export after reload, changed refs, or access loss. The server requires
+the captured upstream UUID, so fork-network reparenting cannot retarget a retry.
+A denial retains uncertain intent; it does not prove an earlier write failed.
+No credentials are saved. Storage failure prevents a new request, while failed
+acknowledgement cleanup keeps recovery available. The Copy dialog links explicitly
+to root recovery. Unreadable fork records can be exported and deliberately
+discarded only if their raw bytes still match; an earlier command may already
+have committed. Valid uncertain commands retain their original retry identity.
+These records last only in the
+current tab; closing it ends local recovery.
+
 Repository headers group Watch, Star, and Fork actions across repository pages,
 including local mode. Stars persist per account in the Repository Cell; counts
 and the current choice survive reloads. Starring does not subscribe to activity.
