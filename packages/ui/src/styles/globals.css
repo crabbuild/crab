@@ -4,6 +4,9 @@
 @import "@fontsource-variable/geist-mono";
 @import "./theme.css";
 
+@source "../../node_modules/streamdown/dist/*.js";
+@source "../../node_modules/@streamdown/code/dist/*.js";
+
 @custom-variant dark (&:is(.dark *));
 
 * {
@@ -2342,7 +2345,8 @@ main {
 .issues-page,
 .labels-page,
 .milestones-page,
-.milestone-form {
+.milestone-form,
+.merge-queue-page {
   max-width: 1136px;
   margin: 0 auto;
 }
@@ -3156,44 +3160,6 @@ main {
 .discussion-markdown > :last-child {
   margin-bottom: 0;
 }
-.discussion-markdown h1,
-.discussion-markdown h2 {
-  font-size: var(--text-2xl);
-  border-bottom: 1px solid var(--border);
-  padding-bottom: --spacing(1.5);
-  margin: --spacing(6) 0 --spacing(3.5);
-}
-.discussion-markdown h3 {
-  font-size: var(--text-lg);
-}
-.discussion-markdown pre {
-  overflow: auto;
-  padding: --spacing(4);
-  border-radius: var(--radius);
-  background: var(--muted);
-}
-.discussion-markdown code {
-  font-family: var(--font-mono);
-  font-size: var(--text-xs);
-  background: var(--muted);
-  border-radius: var(--radius-sm);
-  padding: --spacing(0.5) --spacing(1);
-}
-.discussion-markdown pre code {
-  padding: 0;
-}
-.discussion-markdown .markdown-code-block {
-  margin: --spacing(4) 0;
-  overflow: hidden;
-  border: 1px solid var(--border);
-  border-radius: var(--radius);
-}
-.discussion-markdown blockquote {
-  margin-left: 0;
-  padding-left: --spacing(4);
-  border-left: 3px solid var(--border);
-  color: var(--muted-foreground);
-}
 .discussion-markdown .markdown-alert {
   margin: --spacing(3) 0;
   padding: --spacing(2) --spacing(3);
@@ -3227,17 +3193,6 @@ main {
 .discussion-markdown summary {
   cursor: pointer;
   font-weight: 550;
-}
-.discussion-markdown table {
-  display: block;
-  max-width: 100%;
-  overflow: auto;
-  border-collapse: collapse;
-}
-.discussion-markdown td,
-.discussion-markdown th {
-  border: 1px solid var(--border);
-  padding: --spacing(1.5) --spacing(3);
 }
 .discussion-markdown .contains-task-list {
   list-style: none;

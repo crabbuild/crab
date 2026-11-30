@@ -1,10 +1,9 @@
 import { repoHref } from "@/lib/repository-route";
-import Markdown from "react-markdown";
-import remarkGfm from "remark-gfm";
+
 import { endpoint, type Repository } from "@/lib/api";
 import { Link } from "@/components/navigation/link";
 import type { CodeThemes } from "@/lib/code-theme";
-import { MarkdownCodeBlock } from "@/components/discussion/markdown-code";
+import { MarkdownRenderer } from "@/components/discussion/markdown-renderer";
 
 function encodePathComponent(value: string) {
   return Array.from(new TextEncoder().encode(value), (byte) =>
@@ -70,66 +69,59 @@ export function RepositoryMarkdown({
   codeThemes: CodeThemes;
 }) {
   return (
-    <div className={`discussion-markdown${className ? ` ${className}` : ""}`}>
-      <Markdown
-        skipHtml
-        remarkPlugins={[remarkGfm]}
-        components={{
-          pre: ({ children }) => (
-            <MarkdownCodeBlock theme={theme} codeThemes={codeThemes}>
+    <MarkdownRenderer
+      className={className}
+      appearance={{ theme, codeThemes }}
+      components={{
+        a: ({ href, children }) => {
+          const target = repositoryTarget(directory, href);
+          return target ? (
+            <Link
+              href={`${repoHref(repo, {
+                rev: revision,
+                path: target.path,
+                kind: target.kind,
+              })}${target.fragment}`}
+            >
               {children}
-            </MarkdownCodeBlock>
-          ),
-          a: ({ href, children }) => {
-            const target = repositoryTarget(directory, href);
-            return target ? (
-              <Link
-                href={`${repoHref(repo, {
-                  rev: revision,
-                  path: target.path,
-                  kind: target.kind,
-                })}${target.fragment}`}
+            </Link>
+          ) : (
+            <a href={href} rel="noreferrer">
+              {children}
+            </a>
+          );
+        },
+        img: ({ src, alt }) => {
+          const target = repositoryTarget(directory, src);
+          if (!target)
+            return (
+              <a
+                href={typeof src === "string" ? src : undefined}
+                rel="noreferrer"
               >
-                {children}
-              </Link>
-            ) : (
-              <a href={href} rel="noreferrer">
-                {children}
+                {alt || "View image"}
               </a>
             );
-          },
-          img: ({ src, alt }) => {
-            const target = repositoryTarget(directory, src);
-            if (!target)
-              return (
-                <a
-                  href={typeof src === "string" ? src : undefined}
-                  rel="noreferrer"
-                >
-                  {alt || "View image"}
-                </a>
-              );
-            const blob = endpoint(repo, "blob", {
-              rev,
-              path_hex: target.path,
-            });
-            return inlineRaster(src) ? (
-              <img
-                src={endpoint(repo, "asset", {
-                  rev,
-                  path_hex: target.path,
-                })}
-                alt={alt ?? ""}
-                loading="lazy"
-              />
-            ) : (
-              <a href={blob}>{alt || "View image"}</a>
-            );
-          },
-        }}
-      >
-        {children}
-      </Markdown>
-    </div>
+          const blob = endpoint(repo, "blob", {
+            rev,
+            path_hex: target.path,
+          });
+          return inlineRaster(src) ? (
+            <img
+              src={endpoint(repo, "asset", {
+                rev,
+                path_hex: target.path,
+              })}
+              alt={alt ?? ""}
+              loading="lazy"
+            />
+          ) : (
+            <a href={blob}>{alt || "View image"}</a>
+          );
+        },
+      }}
+    >
+      {children}
+    </MarkdownRenderer>
   );
 }
