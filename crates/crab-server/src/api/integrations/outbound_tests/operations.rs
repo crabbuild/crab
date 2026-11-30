@@ -513,9 +513,15 @@ async fn native_browser_selects_one_issue_operation_and_sees_only_its_signed_del
     }
     browser
         .choose_select(
-            "[role=combobox][aria-label='Issues operations']",
+            "[role=combobox][aria-label='Issues: changes to send']",
             "selected",
         )
+        .await;
+    browser
+        .run(&["wait", "--text", "Removed from milestone"])
+        .await;
+    browser
+        .run(&["wait", "--text", "The issue is removed from its milestone."])
         .await;
     browser
         .run(&[
@@ -524,13 +530,13 @@ async fn native_browser_selects_one_issue_operation_and_sees_only_its_signed_del
             "button",
             "click",
             "--name",
-            "Clear issues operations",
+            "Issues: clear selection",
             "--exact",
         ])
         .await;
     browser
         .run(&[
-            "find", "role", "checkbox", "click", "--name", "closed", "--exact",
+            "find", "role", "checkbox", "click", "--name", "Closed", "--exact",
         ])
         .await;
     browser
@@ -595,7 +601,7 @@ async fn native_browser_selects_one_issue_operation_and_sees_only_its_signed_del
             "--exact",
         ])
         .await;
-    browser.run(&["wait", "--text", "Issue Closed"]).await;
+    browser.run(&["wait", "--text", "Issue · Closed"]).await;
     let snapshot = browser.run(&["snapshot"]).await;
     assert!(snapshot.contains("Delivered"));
     browser.run(&["close"]).await;

@@ -19,6 +19,7 @@ export type EventType = {
   delivery_label: string;
   description: string;
   operations: string[];
+  operation_details: { id: string; label: string; description: string }[];
 };
 type EventFlags = Record<string, boolean>;
 type Operations = Record<string, string[]>;
@@ -119,13 +120,19 @@ function EventSelection({
         ))}
       </RadioGroup>
       <FieldDescription>
-        Select event families and choose all operations or specific operations
-        within each. New event types require updating your selection.
+        Choose event types, then pick which changes should send a webhook. New
+        event types require updating your selection.
       </FieldDescription>
       {selection === "custom" && (
         <div className="grid divide-y ps-6">
           {catalog.map(
-            ({ id: event, label, description, operations: available }) => (
+            ({
+              id: event,
+              label,
+              description,
+              operations: available,
+              operation_details,
+            }) => (
               <div key={event} className="grid min-w-0 gap-2 py-3 first:pt-0">
                 <label className="flex items-center gap-2 text-sm">
                   <Checkbox
@@ -146,13 +153,13 @@ function EventSelection({
                   <div className="grid min-w-0 gap-2 ps-6">
                     <FieldSelect
                       id={`${id}-${event}-operations`}
-                      aria-label={`${label} operations`}
+                      aria-label={`${label}: changes to send`}
                       className="w-full sm:w-64"
                       value={operations[event] ? "selected" : "all"}
                       disabled={pending}
                       options={[
-                        { value: "all", label: "All operations" },
-                        { value: "selected", label: "Choose operations" },
+                        { value: "all", label: "All changes" },
+                        { value: "selected", label: "Choose specific changes" },
                       ]}
                       onValueChange={(value) =>
                         value === "all"
@@ -166,7 +173,8 @@ function EventSelection({
                     {operations[event] && (
                       <FieldSet className="gap-2">
                         <FieldLegend variant="label" className="text-xs">
-                          {label} operations
+                          <span className="sr-only">{label}: </span>Send for
+                          these changes
                         </FieldLegend>
                         <div className="flex flex-wrap gap-2">
                           <Button
@@ -174,7 +182,7 @@ function EventSelection({
                             size="sm"
                             variant="outline"
                             disabled={pending}
-                            aria-label={`Select all ${label.toLowerCase()} operations`}
+                            aria-label={`${label}: select all changes`}
                             onClick={() =>
                               onOperationsChange({
                                 ...operations,
@@ -189,7 +197,7 @@ function EventSelection({
                             size="sm"
                             variant="outline"
                             disabled={pending}
-                            aria-label={`Clear ${label.toLowerCase()} operations`}
+                            aria-label={`${label}: clear selection`}
                             onClick={() =>
                               onOperationsChange({ ...operations, [event]: [] })
                             }
@@ -197,37 +205,58 @@ function EventSelection({
                             Clear selection
                           </Button>
                         </div>
-                        <div className="grid gap-2 sm:grid-cols-2">
-                          {available.map((operation) => (
+                        <FieldDescription>
+                          {operations[event].length} of {available.length}{" "}
+                          selected
+                        </FieldDescription>
+                        <div className="grid gap-x-6 gap-y-3 sm:grid-cols-2">
+                          {operation_details.map((operation) => (
                             <label
-                              key={operation}
+                              key={operation.id}
                               className="flex items-start gap-2 text-sm"
                             >
                               <Checkbox
                                 className="mt-0.5 shrink-0"
+                                aria-labelledby={`${id}-${event}-${operation.id}-label`}
+                                aria-describedby={`${id}-${event}-${operation.id}-description`}
                                 disabled={pending}
-                                checked={operations[event].includes(operation)}
+                                checked={operations[event].includes(
+                                  operation.id,
+                                )}
                                 onCheckedChange={(checked) =>
                                   onOperationsChange({
                                     ...operations,
                                     [event]:
                                       checked === true
-                                        ? [...operations[event], operation]
+                                        ? [...operations[event], operation.id]
                                         : operations[event].filter(
                                             (selected) =>
-                                              selected !== operation,
+                                              selected !== operation.id,
                                           ),
                                   })
                                 }
                               />
-                              <span>{operation.replaceAll("_", " ")}</span>
+                              <span className="grid min-w-0 gap-0.5">
+                                <span
+                                  id={`${id}-${event}-${operation.id}-label`}
+                                  className="font-medium"
+                                >
+                                  {operation.label}
+                                </span>
+                                <span
+                                  id={`${id}-${event}-${operation.id}-description`}
+                                  className="text-xs leading-relaxed text-muted-foreground"
+                                >
+                                  {operation.description}
+                                </span>
+                              </span>
                             </label>
                           ))}
                         </div>
                         {operations[event].length === 0 && (
                           <p role="status" className="text-sm text-destructive">
-                            Choose at least one operation for{" "}
-                            {label.toLowerCase()}.
+                            Select at least one change for {label.toLowerCase()}
+                            .
                           </p>
                         )}
                       </FieldSet>
