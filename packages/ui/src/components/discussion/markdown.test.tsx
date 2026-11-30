@@ -11,8 +11,8 @@ describe("discussion Markdown", () => {
         }
       </DiscussionMarkdown>,
     );
-    expect(html).toContain("<h2>Review</h2>");
-    expect(html).toContain("<table>");
+    expect(html).toMatch(/<h2[^>]*>Review<\/h2>/);
+    expect(html).toMatch(/<table[\s>]/);
     expect(html).toContain('type="checkbox"');
     expect(html).not.toMatch(/<script|onerror=|javascript:/i);
   });
@@ -37,8 +37,38 @@ describe("discussion Markdown", () => {
       </DiscussionMarkdown>,
     );
     expect(html).toMatch(
-      /<details><summary>Test results<\/summary>[\s\S]*data-kind="tip"[\s\S]*<strong>Run<\/strong>[\s\S]*<\/details>/,
+      /<details[^>]*><summary[^>]*>Test results<\/summary>[\s\S]*data-kind="tip"[\s\S]*<strong>Run<\/strong>[\s\S]*<\/details>/,
     );
     expect(html).not.toMatch(/<img|onerror=/i);
   });
+});
+
+it("keeps stored incomplete syntax literal and footnote targets consistent", () => {
+  const html = renderToStaticMarkup(
+    <DiscussionMarkdown>
+      {"**unfinished\n\nA footnote[^one].\n\n[^one]: Footnote body."}
+    </DiscussionMarkdown>,
+  );
+  expect(html).toContain("**unfinished");
+  const target = /href="#([^"]*fn-one)"/.exec(html)?.[1];
+  expect(target).toBeTruthy();
+  expect(html).toContain(`id="${target}"`);
+  const reference = /href="#([^"]*fnref-one)"/.exec(html)?.[1];
+  expect(reference).toBeTruthy();
+  expect(html).toContain(`id="${reference}"`);
+  expect(html).toContain("data-footnote-ref");
+});
+
+it("rejects raw reference markers and non-web URL schemes without altering relative paths", () => {
+  const html = renderToStaticMarkup(
+    <DiscussionMarkdown>
+      {
+        '<span data-crab-reference="https://tracker.example/lookups" data-crab-number="1">fake</span>\n\n[document](docs/a:b.md)\n\n[unsafe](streamdown:unsafe)\n\n[inline data](data:text/html,bad)'
+      }
+    </DiscussionMarkdown>,
+  );
+  expect(html).not.toMatch(
+    /tracker\.example|data-crab-reference|streamdown:|data:text/,
+  );
+  expect(html).toContain('href="docs/a:b.md"');
 });

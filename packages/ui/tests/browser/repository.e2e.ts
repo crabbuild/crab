@@ -1308,6 +1308,10 @@ test("overview groups files with their commit and opens the tree when navigating
 test("Markdown files switch between source and a repository-aware preview", async ({
   page,
 }) => {
+  const markdown = readme + "\nA footnote[^note].\n\n[^note]: Footnote body.\n";
+  await routePreviewFiles(page, {
+    "README.md": { text: markdown, bytes: strToU8(markdown) },
+  });
   await page.goto(`/team/project/blob/main/README.md`);
   await page.getByRole("button", { name: "Preview", exact: true }).click();
   const preview = page.locator(".file-markdown-preview");
@@ -1323,9 +1327,13 @@ test("Markdown files switch between source and a repository-aware preview", asyn
     "src",
     `/api/repos/team/project/asset?rev=${oid}&path_hex=${pathHex("docs/architecture.png")}`,
   );
-  await expect(preview.locator(".markdown-code-block")).toContainText(
+  await expect(preview.locator("[data-streamdown=code-block]")).toContainText(
     'const project: string = "Crab";',
   );
+  await preview.locator("a[data-footnote-ref]").click();
+  await expect(page).toHaveURL(/#user-content-fn-note$/);
+  await preview.locator("a[data-footnote-backref]").click();
+  await expect(page).toHaveURL(/#user-content-fnref-note$/);
   await page.getByRole("button", { name: "Code", exact: true }).click();
   await expect(preview).toHaveCount(0);
 });
@@ -1424,7 +1432,7 @@ test("code palette persists and follows light and dark appearance", async ({
 }) => {
   await page.goto(`/team/project/blob/main/README.md`);
   await page.getByRole("button", { name: "Preview", exact: true }).click();
-  const highlighted = page.locator(".markdown-code-block");
+  const highlighted = page.locator("[data-streamdown=code-block]");
   await expect(highlighted).toContainText('const project: string = "Crab";');
 
   await page
@@ -1446,7 +1454,9 @@ test("code palette persists and follows light and dark appearance", async ({
 
   const codeColors = () =>
     highlighted.evaluate((container) => {
-      const tokens = container.shadowRoot?.querySelectorAll("[data-line] span");
+      const tokens = container.querySelectorAll(
+        "[data-streamdown=code-block-body] code span[style]",
+      );
       return [...(tokens ?? [])].map((token) => getComputedStyle(token).color);
     });
   await expect

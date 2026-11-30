@@ -155,5 +155,111 @@ test("the toolbar inserts a fenced code block and pasting a URL links selected t
     "href",
     "https://example.com/docs",
   );
-  await expect(preview.locator(".markdown-code-block")).toBeVisible();
+  await expect(preview.locator("[data-streamdown=code-block]")).toBeVisible();
 });
+
+for (const width of [1740, 375])
+  test(`Markdown preview and posted content retain formatting at ${width}px`, async ({
+    page,
+  }) => {
+    await page.setViewportSize({ width, height: 1000 });
+    const fixture = await mockPullRequest(page);
+    const source =
+      '# Heading\n\n## Section\n\n- Alpha\n  - Nested\n- Beta\n\n1. First\n2. Second\n\n**Bold** and *emphasis* with `inline code`.\n\n| Name | Status |\n| --- | --- |\n| Item | Ready |\n\n```rust\nfn main() { println!("hello"); }\n```\n\n![External image](https://tracker.example/image.png)\n\n<script>alert(1)</script>\n\nA footnote[^note].\n\n[^note]: Footnote body.';
+    let saved: { title: string; body: string } | undefined;
+    const externalImages: string[] = [];
+    page.on("request", (request) => {
+      if (request.url().startsWith("https://tracker.example/"))
+        externalImages.push(request.url());
+    });
+    await page.route("**/api/repos/team/project/**", (route) => {
+      const path = new URL(route.request().url()).pathname;
+      if (path.endsWith("/issues") && route.request().method() === "POST") {
+        saved = route.request().postDataJSON();
+        return route.fulfill({
+          status: 201,
+          json: { ...fixture.pull(), ...saved, number: 2 },
+        });
+      }
+      if (path.endsWith("/issues/2") && saved)
+        return route.fulfill({
+          json: { ...fixture.pull(), ...saved, number: 2 },
+        });
+      return route.fallback();
+    });
+    await page.goto("/team/project/issues/new");
+    if (width < 600) await selectDarkTheme(page);
+    await page
+      .getByRole("textbox", { name: "Title", exact: true })
+      .fill("Markdown verification");
+    await page
+      .getByRole("textbox", { name: "Description", exact: true })
+      .fill(source);
+    await page.getByRole("tab", { name: "Preview", exact: true }).click();
+    const preview = page.getByRole("tabpanel", {
+      name: "Preview",
+      exact: true,
+    });
+    await expect(preview.locator("ul").first()).toHaveCSS(
+      "list-style-type",
+      "disc",
+    );
+    await expect(preview.locator("ol").first()).toHaveCSS(
+      "list-style-type",
+      "decimal",
+    );
+    await expect(preview.locator("strong")).toHaveText("Bold");
+    await expect(
+      preview.getByRole("cell", { name: "Ready", exact: true }),
+    ).toBeVisible();
+    const sizes = await preview.evaluate((el) =>
+      [...el.querySelectorAll("h1,h2")].map((h) =>
+        parseFloat(getComputedStyle(h).fontSize),
+      ),
+    );
+    expect(sizes[0]).toBeGreaterThan(sizes[1]);
+    await expect(
+      preview.locator('[data-streamdown="code-block-body"]'),
+    ).toHaveAttribute("tabindex", "0");
+    await expectNoAccessibilityViolations(page);
+    await page.screenshot({
+      path: test.info().outputPath("markdown-preview.png"),
+      fullPage: true,
+    });
+    await page
+      .getByRole("button", { name: "Create issue", exact: true })
+      .click();
+    await expect(page).toHaveURL(/\/team\/project\/issues\/2$/);
+    await page.reload();
+    const body = page.locator(".discussion-markdown").filter({
+      has: page.getByRole("heading", { name: "Heading", exact: true }),
+    });
+    await expect(body.locator("ul").first()).toHaveCSS(
+      "list-style-type",
+      "disc",
+    );
+    await expect(body.locator("ol").first()).toHaveCSS(
+      "list-style-type",
+      "decimal",
+    );
+    await expect(
+      body.locator('[data-streamdown="code-block-body"]'),
+    ).toContainText('println!("hello")');
+    await expect(body.locator("img,script")).toHaveCount(0);
+    await expect(
+      body.getByRole("link", { name: "External image", exact: true }),
+    ).toHaveAttribute("href", "https://tracker.example/image.png");
+    const reference = body.locator("a[data-footnote-ref]");
+    await expect(reference).toHaveAttribute("id", "user-content-fnref-note");
+    await reference.click();
+    await expect(page).toHaveURL(/#user-content-fn-note$/);
+    await body.locator("a[data-footnote-backref]").click();
+    await expect(page).toHaveURL(/#user-content-fnref-note$/);
+    expect(saved?.body).toBe(source);
+    expect(externalImages).toEqual([]);
+    expect(
+      await page.evaluate(
+        () => document.documentElement.scrollWidth <= innerWidth,
+      ),
+    ).toBe(true);
+  });

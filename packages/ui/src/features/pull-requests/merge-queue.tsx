@@ -57,7 +57,10 @@ export function MergeQueue({
     branches[0]?.name;
   const before = url.searchParams.get("before") ?? undefined;
   return (
-    <section className="grid gap-4" aria-labelledby="merge-queue-heading">
+    <section
+      className="merge-queue-page grid w-full gap-4"
+      aria-labelledby="merge-queue-heading"
+    >
       <Link className="w-fit text-sm" href={repoHref(repo, { view: "pulls" })}>
         ← Pull requests
       </Link>

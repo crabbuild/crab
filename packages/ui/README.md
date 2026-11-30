@@ -568,3 +568,17 @@ Notification navigation groups inbox states and management links in a sidebar on
 desktop, with wrapping navigation on smaller screens. Active filter chips sit
 with Repository and Reason controls; clearing one preserves the other filters,
 and Clear filters preserves the selected inbox state.
+
+Saved issue views offer 16 Lucide icons when naming or updating a view. The icon
+is stored with the private account view and appears in the saved-view selector.
+Existing saved views display the bookmark icon. The Saved view label, selector,
+and Only you badge align in one row on desktop; mobile groups the label and
+privacy badge above a full-width selector.
+
+Markdown previews, discussions, and repository Markdown share Streamdown 2.8.1
+with its Shiki code plugin and the selected code palette. Static mode renders
+saved source literally, including unfinished syntax. Streamdown typography
+owns lists, heading levels, tables, footnotes, and code layout. The renderer sanitizes HTML,
+keeps the supported collapsible-details and alert forms, preserves scoped issue
+references and repository-relative paths, and displays external images as links.
+The merge queue shares the centered 1136px content limit used by Issues.

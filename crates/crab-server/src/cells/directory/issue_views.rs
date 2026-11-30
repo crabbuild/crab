@@ -10,11 +10,36 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use uuid::Uuid;
 
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub(crate) enum Icon {
+    #[default]
+    Bookmark,
+    Bug,
+    CircleDot,
+    ClipboardList,
+    ListChecks,
+    Inbox,
+    Flag,
+    Star,
+    Target,
+    Rocket,
+    Lightbulb,
+    Flame,
+    Zap,
+    Calendar,
+    GitPullRequest,
+    Layers,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct View {
     pub id: Uuid,
     pub name: String,
+    // Existing account documents predate icon choices; their view stays a bookmark.
+    #[serde(default)]
+    pub icon: Icon,
     pub query: String,
     pub sort: Sort,
     pub direction: Direction,
