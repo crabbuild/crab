@@ -3,13 +3,81 @@ import { expectNoAccessibilityViolations } from "./accessibility";
 import { mockPullRequest } from "./pulls/fixture";
 import { chooseSelectOption } from "./select";
 
+const operationCopy: Record<string, readonly [string, string]> = {
+  branch: ["Branch", "A branch change is recorded."],
+  tag: ["Tag", "A tag change is recorded."],
+  opened: ["Opened", "A new issue is created."],
+  edited: ["Details edited", "The title or description changes."],
+  closed: [
+    "Closed",
+    "An open issue is closed, including by a related commit or pull request.",
+  ],
+  reopened: ["Reopened", "A closed issue is opened again."],
+  synchronize: [
+    "Commits updated",
+    "The source branch receives commits or the pull request switches source branches.",
+  ],
+  demilestoned: [
+    "Removed from milestone",
+    "The issue is removed from its milestone.",
+  ],
+  parent_assigned: [
+    "Parent issue set",
+    "This issue is placed under another issue as a sub-issue.",
+  ],
+  created: ["Created", "A new record is created."],
+  deleted: ["Deleted", "The record is deleted."],
+  submitted: ["Review submitted", "A review is published."],
+  dismissed: ["Review dismissed", "A review is explicitly dismissed."],
+  resolved: [
+    "Marked resolved",
+    "An inline review conversation is marked resolved.",
+  ],
+  unresolved: ["Reopened", "A resolved review conversation is reopened."],
+  published: [
+    "Published",
+    "The release becomes visible to repository readers.",
+  ],
+  unpublished: [
+    "Returned to draft",
+    "A published release is changed back to a draft.",
+  ],
+  error: ["Error reported", "A new commit status report indicates an error."],
+  failure: [
+    "Failure reported",
+    "A new commit status report indicates failure.",
+  ],
+  pending: [
+    "Pending reported",
+    "A new commit status report indicates work is pending.",
+  ],
+  success: [
+    "Success reported",
+    "A new commit status report indicates success.",
+  ],
+  in_progress: ["Started running", "A check starts running."],
+  completed: ["Finished", "A check finishes with a result."],
+  updated: ["Details or progress updated", "Another check update is recorded."],
+};
+
 const eventTypes = (
   [
     ["push", "Git pushes", []],
     ["create", "Branch and tag creation", ["branch", "tag"]],
     ["delete", "Branch and tag deletion", ["branch", "tag"]],
     ["pull_request", "Pull requests", ["opened", "closed", "synchronize"]],
-    ["issues", "Issues", ["opened", "edited", "closed", "reopened"]],
+    [
+      "issues",
+      "Issues",
+      [
+        "opened",
+        "edited",
+        "closed",
+        "reopened",
+        "demilestoned",
+        "parent_assigned",
+      ],
+    ],
     ["issue_comment", "Issue and pull request comments", ["created", "edited"]],
     [
       "pull_request_review",
@@ -23,7 +91,7 @@ const eventTypes = (
     ],
     [
       "pull_request_review_thread",
-      "Review threads",
+      "Review conversations",
       ["resolved", "unresolved"],
     ],
     [
@@ -31,10 +99,14 @@ const eventTypes = (
       "Releases",
       ["created", "published", "edited", "unpublished", "deleted"],
     ],
-    ["release_asset", "Release assets", ["created", "deleted"]],
-    ["label", "Labels", ["created", "edited", "deleted"]],
+    ["release_asset", "Release files", ["created", "deleted"]],
+    ["label", "Label definitions", ["created", "edited", "deleted"]],
     ["milestone", "Milestones", ["created", "edited", "closed", "opened"]],
-    ["status", "Commit statuses", ["error", "failure", "pending", "success"]],
+    [
+      "status",
+      "Commit status reports",
+      ["error", "failure", "pending", "success"],
+    ],
     [
       "check_run",
       "Check runs",
@@ -46,6 +118,11 @@ const eventTypes = (
   label,
   delivery_label: label,
   operations,
+  operation_details: operations.map((id) => ({
+    id,
+    label: operationCopy[id][0],
+    description: operationCopy[id][1],
+  })),
   description: `${label} from this repository.`,
 }));
 
@@ -326,6 +403,23 @@ test("repository admin creates, edits, rotates secret, and deletes a managed web
                     can_redeliver: false,
                     recent_attempts: [],
                   },
+                  {
+                    id: "01900000-0000-7000-8000-000000000203",
+                    event: "issues",
+                    action: "demilestoned",
+                    issue: 1,
+                    pull: null,
+                    comment: null,
+                    review: null,
+                    thread: null,
+                    head_change: null,
+                    queued_at: 1770000000000,
+                    status: "delivered",
+                    attempts: 1,
+                    version: 1,
+                    can_redeliver: false,
+                    recent_attempts: [],
+                  },
                 ]
               : [],
           },
@@ -363,7 +457,9 @@ test("repository admin creates, edits, rotates secret, and deletes a managed web
       }
       if (change.kind === "update") {
         expect(change.expected).toBe(stored?.subscription.id);
-        expect(change.operations).toEqual({ issues: ["closed", "reopened"] });
+        expect(change.operations).toEqual({
+          issues: ["closed", "reopened", "demilestoned"],
+        });
         stored = {
           url: change.url,
           subscription: change,
@@ -454,6 +550,9 @@ test("repository admin creates, edits, rotates secret, and deletes a managed web
   await expect(
     page.getByRole("region", { name: "Configured webhooks" }),
   ).toContainText("http://127.0.0.1:9090/events");
+  await expect(
+    page.getByText("Issues · Removed from milestone", { exact: true }),
+  ).toBeVisible();
   const inlineHref = await page
     .getByRole("link", { name: "Pull request #1 · Thread #7" })
     .getAttribute("href");
@@ -467,28 +566,68 @@ test("repository admin creates, edits, rotates secret, and deletes a managed web
     .getByRole("radio", { name: "Let me select individual events" })
     .check();
   await chooseSelectOption(
-    page.getByRole("combobox", { name: "Issues operations", exact: true }),
-    { label: "Choose operations" },
+    page.getByRole("combobox", {
+      name: "Issues: changes to send",
+      exact: true,
+    }),
+    { label: "Choose specific changes" },
   );
   const issueOperations = page.getByRole("group", {
-    name: "Issues operations",
+    name: "Issues: Send for these changes",
     exact: true,
   });
+  await expect(
+    issueOperations.getByRole("checkbox", {
+      name: "Parent issue set",
+      exact: true,
+    }),
+  ).toHaveAccessibleDescription(
+    "This issue is placed under another issue as a sub-issue.",
+  );
+  await expect(
+    issueOperations.getByRole("checkbox", {
+      name: "Removed from milestone",
+      exact: true,
+    }),
+  ).toHaveAccessibleDescription("The issue is removed from its milestone.");
+  await expect(
+    issueOperations.getByText("demilestoned", { exact: true }),
+  ).toHaveCount(0);
   await page
-    .getByRole("button", { name: "Clear issues operations", exact: true })
+    .getByRole("button", { name: "Issues: clear selection", exact: true })
     .click();
   await expect(
     page.getByRole("button", { name: "Save changes" }),
   ).toBeDisabled();
   await expect(page.getByRole("status")).toContainText(
-    "Choose at least one operation for issues.",
+    "Select at least one change for issues.",
   );
-  for (const operation of ["closed", "reopened"]) {
+  for (const operation of ["Closed", "Reopened", "Removed from milestone"]) {
     await issueOperations
       .getByRole("checkbox", { name: operation, exact: true })
       .check();
   }
+  await expect(
+    issueOperations.getByText("3 of 6 selected", { exact: true }),
+  ).toBeVisible();
   await expectNoAccessibilityViolations(page);
+  await page.setViewportSize({ width: 1100, height: 1000 });
+  await page
+    .getByRole("checkbox", { name: "Issues", exact: true })
+    .locator("..")
+    .locator("..")
+    .screenshot({
+      path: test.info().outputPath("readable-operations-desktop.png"),
+    });
+  await page.setViewportSize({ width: 390, height: 844 });
+  await expect(page.locator("html")).toHaveJSProperty("scrollWidth", 390);
+  await page
+    .getByRole("checkbox", { name: "Issues", exact: true })
+    .locator("..")
+    .locator("..")
+    .screenshot({
+      path: test.info().outputPath("readable-operations-mobile.png"),
+    });
   await page
     .getByRole("textbox", { name: "Payload URL" })
     .fill("http://127.0.0.1:9091/hooks");
@@ -498,14 +637,23 @@ test("repository admin creates, edits, rotates secret, and deletes a managed web
   await page.getByRole("button", { name: "Save changes" }).click();
   await expect(
     page
-      .getByRole("group", { name: "Issues operations", exact: true })
-      .getByRole("checkbox", { name: "closed", exact: true }),
+      .getByRole("group", {
+        name: "Issues: Send for these changes",
+        exact: true,
+      })
+      .getByRole("checkbox", { name: "Closed", exact: true }),
   ).toBeChecked();
   await expect(
     page
-      .getByRole("group", { name: "Issues operations", exact: true })
-      .getByRole("checkbox", { name: "opened", exact: true }),
+      .getByRole("group", {
+        name: "Issues: Send for these changes",
+        exact: true,
+      })
+      .getByRole("checkbox", { name: "Opened", exact: true }),
   ).not.toBeChecked();
+  await expect(
+    page.getByRole("region", { name: "Configured webhooks" }),
+  ).toContainText("Removed from milestone");
   await expect(
     page.getByRole("region", { name: "Configured webhooks" }),
   ).toContainText("Paused");

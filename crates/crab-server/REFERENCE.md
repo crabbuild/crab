@@ -6066,6 +6066,15 @@ reads, updates, deletes, configures, disables, and redeliveries. `POST` accepts
 `kind` of `create`, `update`, `delete`, `configure`, `disable`, `redeliver`, or
 `redeliver_failed` (with optional `since_hours` in `1..=168`).
 
+Each event type keeps its machine-readable `operations` ID list and also includes
+`operation_details`, with an `id`, readable `label`, and short `description` for
+each operation. The UI uses these labels and explanations in the change picker,
+saved selections, and delivery history. For example, `demilestoned` appears as
+**Removed from milestone**, and `synchronize` as **Commits updated**. Choose
+**Choose specific changes** to show the checklist; **All changes** accepts every
+supported operation for that event type. Subscriptions and deliveries still use
+the original operation IDs.
+
 Use the family's ID as its boolean subscription field. `push` and `pull_request`
 are required fields; other event flags default to `false`. An omitted family in
 `operations` accepts all its supported operations. An explicit entry must be a
