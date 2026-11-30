@@ -290,7 +290,7 @@ fn blob_key(value: &str) -> Result<[u8; 20]> {
         ));
     }
     let mut key = [0; 20];
-    for (byte, pair) in key.iter_mut().zip(value.as_bytes().chunks_exact(2)) {
+    for (byte, pair) in key.iter_mut().zip(value.as_bytes().as_chunks::<2>().0) {
         let digit = |b: u8| {
             if b.is_ascii_digit() {
                 b - b'0'

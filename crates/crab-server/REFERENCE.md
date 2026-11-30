@@ -1334,28 +1334,38 @@ not imported, and history reachable only from them is never fetched. Git LFS
 payloads named by imported pointer files are copied from the source's LFS batch
 API and verified by SHA-256 and size before any ref becomes visible.
 
-External imports reject native Crab pointer blobs anywhere in the imported
-history: a Git host cannot supply their backing Crab objects. Detection uses
-the blob's wire format, including pointer-shaped report or fixture files; it
-does not use the filename or Git attributes. The job reports this limitation
-explicitly, and the server log identifies the offending Git blob OID. A retry
-cannot resolve it by changing credentials or increasing capacity. Native forks
-use the source Crab repository's verified content-copy path instead.
+External imports inspect committed Git filter intent across the complete imported
+history. Ordinary pointer-shaped reports retain their exact Git bytes and an
+authenticated literal-object catalog entry. A real managed Crab pointer still
+requires verified backing content; an external Git host cannot supply that
+closure. Native forks copy and verify the captured Crab dependencies instead.
 
 An import never clones to local disk. Crab fetches one pack over Git protocol v2
 smart HTTP and streams it into a staging object under
 `.crab/http-server/v1/git-imports/staging/` while it verifies every pack frame.
 It then reads the staged pack once more to reconstruct and identify every
 object, checks the same object rules as a push, and publishes the pack with its
-deltas intact. A resumed job reuses a complete staged pack instead of fetching
-it again, and a published import deletes it. An import accepts packs up to
+deltas intact. A resumed new-format job loads its original saved snapshot before contacting
+the source, reuses a complete staged pack without rediscovering refs, and a
+published import deletes that staging pack. The immutable snapshot contains the
+complete selected branch/tag map, default branch and peeled tag targets; its
+hash/length descriptor is pinned by the leased job CAS before destination
+reservation or staging. It is limited to 100,000 refs and 32 MiB encoded bytes;
+heartbeats and status retain the existing 144 KiB job-document bound and never
+load the full map. If cached bytes are missing, a retry requests the exact saved
+OIDs under current source authority. Provider refusal, revoked access, unreachable
+old tips or missing Git/LFS/native backing objects retain the original intent
+and fail visibly. A saved snapshot does not grant historical source access.
+Stock-Git forks rebuild only these saved refs and HEAD in their isolated bare
+mirror. Initial pull mirrors use the same recovery contract; later syncs continue
+following the upstream's new refs. An import accepts packs up to
 64 GiB with at most 10 million objects of up to 256 MiB each, and holds at most
 about 1 GiB of delta bases and read windows while it reconstructs objects.
 
 | Endpoint | Contract |
 | --- | --- |
 | `POST /api/imports/git` | Starts an asynchronous import. The JSON body is `{request_id?, source, owner, name, description?, visibility?, token?, mirror?}`. `visibility` is `private` (default) or `public`. `source` is an HTTPS clone URL, GitHub `owner/repository` shorthand, or a GitHub SSH URL (fetched over HTTPS), whose host appears in `import.allowed_hosts`. Plain HTTP is accepted only for a loopback host. Tokens are sent as bearer headers over HTTPS or to a loopback host. An import keeps its token in memory only. `mirror: true` keeps the repository as a read-only pull mirror; with a `token`, the server seals it for later syncs, which requires `auth.state_key_file`. Browser requests require the session CSRF token. An exact request UUID replay returns the existing job. |
-| `GET /api/imports/git/{id}` | Reads the caller's job from object storage on any serving replica. States are `queued`, `running`, `succeeded`, `failed`, and `interrupted`. The response includes the saved `visibility`, `mirror` when set, `resumable`, and the destination link after success. |
+| `GET /api/imports/git/{id}` | Reads the caller's job from object storage on any serving replica. States are `queued`, `running`, `succeeded`, `failed`, `interrupted`, and terminal `abandoned`. A typed `recovery` reason can be `legacy_snapshot_unavailable` or `unpublished_proof_unsupported`; it never authorizes replacing the original request. The response includes the saved `visibility`, `mirror` when set, `resumable`, and the destination link after success. |
 | `POST /api/imports/git/{id}/resume` | Resumes a failed or interrupted job as the original account. Send the session CSRF token and a JSON body of `{}` or `{"token":"…"}` for a private HTTPS source. An active or completed job returns its existing status. |
 | `GET /api/repositories/{repository}/mirror` | Reads a pull mirror's upstream `source`, whether it holds a sealed token (`authenticated`), and its last sync `status`: `checked_at_ms`, `synced_at_ms`, `updated_refs`, and `error`. Requires read access. |
 | `POST /api/repositories/{repository}/mirror/sync` | Syncs the mirror now and returns the same shape. Requires write access. A failed sync returns `502` with code `mirror_sync_failed` and its reason, and leaves every ref unchanged. |
@@ -1390,6 +1400,107 @@ publication, and at the decision to expose the repository. The final decision
 is recorded in the organization Cell for the exact prepared repository and
 snapshot, after repository Cell preparation. When authority ends before that
 decision, the destination remains private until a current owner resumes it.
+
+A new import pins the complete namespace selected by its source owner. External
+native import discovery selects branches and tags; a full Crab fork preserves all
+canonical `refs/` names accepted by Git receive, including notes. A default-branch-only
+fork selects one branch. Recovery preserves that exact selection without widening
+current source access or substituting today's refs.
+
+#### Legacy imports and offline unpublished retirement
+
+Older durable jobs stored only a default branch and ref digest. They cannot
+reconstruct the original ref namespace from a pack or today's advertisement,
+even if a guessed map has a matching digest. Such jobs do not execute Git,
+re-pin a new snapshot, or reserve replacement bytes. A matching already-ready
+catalog record can reconcile its historical success read-only once the job is
+terminal or its worker lease expires. Live queued/running jobs retain their
+progress while the worker installs the local serving runtime; normal terminal
+success follows that installation. Committed-outcome recovery does not promise
+instant serving readiness on every replica, whose catalog refresh is independent.
+A pending already-committed destination is retained for separate reviewed completion;
+it is never eligible for unpublished retirement.
+
+Pending legacy status may include `legacy_publication`: `matched_snapshot`,
+`different_snapshot`, or `no_visible_refs`. These observations use canonical
+root, physical ref-head and activation records. Each root read retains its
+existing 8 MiB bound. Physical heads and referenced activation records share a
+cumulative 16 MiB body budget and at most 100,000 heads; their capture and final
+root revalidation have a 10-second deadline.
+They do not read checkpoint caches or immutable Git/native payloads, acquire
+reader admission, or repair markers. Failed or unsupported capture never becomes
+`no_visible_refs`; that observation alone also proves nothing about retirement.
+A matched publication remains pending and nonresumable, and offline inspection
+returns `ineligible` with `matched_publication`. Malformed, unstable or over-budget
+control yields typed `ref_capture_unsupported` during offline inspection; provider
+failures retain their error source.
+
+With **all serving, direct, coordinated and older writers stopped**, the
+server binary delivered in the candidate image exposes:
+
+```sh
+crab-server --config server.toml repository inspect-import-recovery \
+  --input-file inspect.json
+crab-server --config server.toml repository abandon-unpublished-import \
+  --input-file abandon.json
+```
+
+The configured storage root is the only provider selection. Inputs are bounded
+at 16 KiB and reject unknown fields; they contain no source tokens, backup URL,
+ref map or submitted human identity. Inspection input is:
+
+```json
+{"target":{"job":{"scope":{"kind":"account","digest":"ACCOUNT_JOB_SCOPE_DIGEST"},"id":"ORIGINAL_JOB_UUID"},"repository":"ORIGINAL_REPOSITORY_UUID","owner":"OWNER","name":"NAME"}}
+```
+
+The account digest is the original durable job's scope, derived from its qualified
+issuer/subject by the jobs owner. Organization jobs use
+`{"kind":"organization","id":"ORGANIZATION_UUID"}`. Select the original
+job and catalog UUID from retained storage evidence; a handle is not identity.
+Inspection returns `eligible` with observations, `ineligible` with positive
+publication/ownership evidence, or `unsupported` when proof is missing or
+ambiguous. It performs zero writes, lease acquisition, clock probes, upgrade,
+initialization or receipt repair. Observations are not a mutation capability.
+
+Execution input has the same `target`, a fresh nonnil `request_id`, exact
+`confirmation: "OWNER/NAME"`, and the inspection's values copied into
+`expected_catalog_version`, `expected_job_blake3`, `expected_root_digest`,
+`expected_inventory_blake3`, and `expected_writer_epoch`. Execution repeats
+inspection, obtains the existing exclusive repository admission, validates its
+backend lifetime before and after pure inspection, and compares the complete
+writer history and unchanged non-coordination inventory. Released read-lock
+ledgers may coexist with an absent GC domain; only the actual owned zero-writer
+initialization can transition that absence. Existing incarnations/history must
+match. Temporary coordination writes are permitted; retirement's sole product
+authority is one catalog CAS, reconciled by exact operation/input after a lost
+reply. SIGINT/SIGTERM requests cancellation and drains owned cleanup.
+
+Eligibility requires the exact unmodified pristine origin, matching job/scope/
+UUID/prefix/HEAD, no active import, and two bounded complete inventories with
+stable provider identities. It rejects any ref head across every epoch,
+transaction/marker, checkpoint/history/catalog/plan, unknown control, unreleased
+coordination or unsupported ancestry. Missing roots, LFS receipts, and an unborn
+format upgrade with only a predecessor digest are unsupported. An empty current
+ref map or expired heartbeat alone proves nothing. Do not upgrade a legacy
+pending root before this inspection; this slice accepts no backup manifest as
+an absence oracle.
+
+A successful retirement removes only the pending catalog reservation and stores
+its original record plus typed `offline_operator` event in `retired_imports`.
+Its UUID and physical prefix remain permanently reserved and non-restorable.
+Original job bytes, staging, root/ref epoch and payloads remain unchanged.
+Tombstones count toward the catalog's 10,000-record/8 MiB bound and have no
+automatic expiry or cleanup. Status/replay/resume/claim consult the catalog
+terminal authority even if the retained job still says failed/running. Delayed
+compliant publishers recheck after writer admission; this is an offline
+procedure, not online cancellation or support for mixed old executables.
+
+The browser retains the original nonsecret intent for export and links to its
+status through reload/access loss. Only an authoritative `abandoned` outcome
+permits an explicit reviewed fresh import. The fresh submission uses a distinct
+request UUID, repository UUID and physical prefix, even when the same owner/name
+is chosen. Source credentials must be re-entered. No timeout, denial or missing
+status automatically changes the original request identity.
 
 #### Read-only pull mirrors
 

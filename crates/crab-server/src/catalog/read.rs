@@ -5,7 +5,7 @@ use serde::Deserialize;
 
 use super::{
     CachedCatalog, CatalogDocument, CatalogError, CatalogStore, MAX_CATALOG_BYTES,
-    MembershipSnapshot, SCHEMA_VERSION,
+    MembershipSnapshot, SCHEMA_VERSION, stable_identity,
 };
 
 #[derive(Deserialize)]
@@ -61,7 +61,7 @@ impl CatalogStore {
         let document: CatalogDocument = serde_json::from_slice(&body)?;
         document.validate(&self.root)?;
         let document = Arc::new(document);
-        let validated = (etag.e_tag.is_some() || etag.version.is_some()).then(|| CachedCatalog {
+        let validated = stable_identity(&etag).then(|| CachedCatalog {
             document: document.clone(),
             etag: etag.clone(),
             size: body.len() as u64,

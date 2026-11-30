@@ -1,6 +1,6 @@
 mod authority;
 mod git;
-mod jobs;
+pub(crate) mod jobs;
 mod lfs;
 pub(crate) mod mirror;
 mod native;
@@ -72,26 +72,6 @@ impl ImportContext {
             admission: jobs::Admission::default(),
             importing: Arc::default(),
         }
-    }
-
-    fn begin_repository(
-        &self,
-        repository: Arc<Repository>,
-        writer: Arc<jobs::Writer>,
-        snapshot: jobs::Snapshot,
-        organization: Option<OrganizationDestination>,
-        fork: Option<Arc<ForkSource>>,
-        source_view: Option<(Uuid, crab_read::capsule_protocol::CapsuleRepositoryView)>,
-    ) -> ImportGuard {
-        self.register(InternalGit::Receive(Arc::new(ReceiveGrant {
-            route: repository_route(&repository),
-            repository,
-            writer,
-            snapshot,
-            organization,
-            fork,
-            source_view,
-        })))
     }
 
     /// Whether a stored source still normalizes to itself under the current allowlist.
@@ -271,6 +251,25 @@ pub(crate) struct ReceiveGrant {
 }
 
 impl ReceiveGrant {
+    fn new(
+        repository: Arc<Repository>,
+        writer: Arc<jobs::Writer>,
+        snapshot: jobs::Snapshot,
+        organization: Option<OrganizationDestination>,
+        fork: Option<Arc<ForkSource>>,
+        source_view: Option<(Uuid, crab_read::capsule_protocol::CapsuleRepositoryView)>,
+    ) -> Self {
+        Self {
+            route: repository_route(&repository),
+            repository,
+            writer,
+            snapshot,
+            organization,
+            fork,
+            source_view,
+        }
+    }
+
     fn accepts(&self, method: &axum::http::Method, uri: &axum::http::Uri) -> bool {
         let tail = uri.path().strip_prefix(&self.route);
         matches!(
@@ -378,7 +377,7 @@ impl Drop for ImportGuard {
 }
 
 #[derive(Debug, thiserror::Error)]
-enum ImportError {
+pub(crate) enum ImportError {
     #[error("invalid request: {0}")]
     Invalid(&'static str),
     #[error("the import service is unavailable")]
@@ -405,6 +404,10 @@ enum ImportError {
     SubmissionConflict,
     #[error("the Git source no longer matches the pinned snapshot")]
     SourceChanged,
+    #[error(
+        "the original import has no complete saved ref snapshot; offline operator recovery is required"
+    )]
+    LegacySnapshotUnavailable,
     #[error("the import destination no longer matches the reserved repository")]
     DestinationChanged,
     #[error("the import worker lost its durable lease")]
@@ -529,6 +532,11 @@ impl IntoResponse for ImportError {
                 StatusCode::CONFLICT,
                 "import_submission_conflict",
                 "This import request ID belongs to a different submission",
+            ),
+            Self::LegacySnapshotUnavailable => (
+                StatusCode::CONFLICT,
+                "legacy_snapshot_unavailable",
+                "The original import has no complete saved ref snapshot. Ask an operator to inspect offline recovery; its evidence is retained.",
             ),
             Self::SourceChanged | Self::DestinationChanged | Self::LeaseLost => (
                 StatusCode::CONFLICT,
@@ -791,7 +799,7 @@ async fn submit(
     }
     let catalog = server.catalog().ok_or(ImportError::Unavailable)?;
     account.namespace(&request.owner, request.visibility)?;
-    let jobs = account.jobs(catalog.root());
+    let jobs = account.jobs(&catalog);
     if let Some(status) = jobs.replay(id, &request).await? {
         account.check_viewer(server).await?;
         return Ok((StatusCode::ACCEPTED, Json(status)));
@@ -850,7 +858,7 @@ async fn resume(
     let id = path.id.ok_or(ImportError::NotFound)?;
     let Json(ResumeRequest { token }) =
         body.map_err(|_| ImportError::Invalid("invalid resume request"))?;
-    let jobs = account.jobs(catalog.root());
+    let jobs = account.jobs(&catalog);
     let (status, request) = jobs
         .resume_request(id, token, &context.allowed_hosts)
         .await?;
@@ -916,7 +924,7 @@ async fn status(
     let catalog = server.catalog().ok_or(ImportError::Unavailable)?;
     let account = ImportAccount::resolve(&server, &principal, path.organization).await?;
     let id = path.id.ok_or(ImportError::NotFound)?;
-    let status = account.jobs(catalog.root()).status(id).await?;
+    let status = account.jobs(&catalog).status(id).await?;
     account.check_viewer(&server).await?;
     require_job_source(&server, &account, &status).await?;
     app::account(&principal).map_err(|_| ImportError::NotFound)?;

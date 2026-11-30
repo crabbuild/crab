@@ -490,3 +490,31 @@ async fn restored_epoch_does_not_use_cached_heads_or_require_retired_activations
         (Vec::new(), BTreeSet::new())
     );
 }
+
+#[tokio::test]
+async fn bounded_diagnostics_never_read_the_derived_checkpoint_cache_payload() {
+    let (layout, root, store) = fixture(Identity::ETag, false, false).await;
+    store.replacements.lock().unwrap().clear();
+    let layout = StoreLayout::new(
+        layout.store().clone().with_target_identity([1; 32]),
+        layout.repo_prefix().to_owned(),
+    );
+    let (root, _) = checkpoint_heads(&layout, &root).await;
+    store.reads.lock().unwrap().clear();
+    assert_eq!(
+        capture_ref_heads_bounded(&layout, &root, 10, 16 * 1024)
+            .await
+            .unwrap()
+            .0
+            .len(),
+        2
+    );
+    assert!(
+        store
+            .reads
+            .lock()
+            .unwrap()
+            .keys()
+            .all(|path| path.starts_with(layout.capsule_ref_heads_prefix().as_ref()))
+    );
+}

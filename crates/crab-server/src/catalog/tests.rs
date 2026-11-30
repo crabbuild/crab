@@ -6,6 +6,7 @@ use sha2::Digest as _;
 use super::*;
 
 mod format_upgrade;
+mod import_recovery;
 mod read;
 
 fn catalog() -> CatalogStore {

@@ -588,6 +588,7 @@ pub(super) struct LfsSource<'a> {
 /// Ruleset checks and LFS payload copies run inside the same leases, after the
 /// staged history is verified and before any ref becomes visible.
 pub(super) async fn publish(
+    job: &super::jobs::Writer,
     repository: &crate::repository::Repository,
     staged: &Staged,
     path: &Path,
@@ -606,6 +607,9 @@ pub(super) async fn publish(
         LEASE_TTL,
         cancel,
         move |_holders, cancel| async move {
+            // Retirement holds the same repository admission. A delayed worker
+            // must recheck the catalog after it admits, before any origin effects.
+            job.verify().await?;
             let base = crab_write::capsule_protocol::open_root(&repository.layout).await?;
             base.record().root().require_current_format()?;
             // Peeled tag targets come from the advertisement and are verified
@@ -838,7 +842,7 @@ pub(super) async fn publish_updates(
                         let mut source_intent = source_intent;
                         source_intent
                             .complete(&mut |_| Ok(None))
-                            .map_err(|error| ImportError::Publication(error))?;
+                            .map_err(ImportError::Publication)?;
                         Ok::<_, ImportError>(source_intent)
                     })
                     .await

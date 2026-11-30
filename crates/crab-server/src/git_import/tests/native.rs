@@ -410,6 +410,200 @@ async fn import_resumes_from_its_staged_pack_once_lfs_payloads_are_available() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn cached_import_keeps_original_refs_and_peeled_tags_after_source_drift() {
+    let h = harness("native-import-source-drift").await;
+    let cookie = h.login().await;
+    let sources = tempfile::tempdir().unwrap();
+    let source = sources.path().join("source");
+    std::fs::create_dir(&source).unwrap();
+    git(&source, &["init", "--initial-branch=trunk", "."]).await;
+    let payload = b"pinned import backing object".repeat(1024);
+    let pointer = crab_git::LfsPointer {
+        oid: Sha256::digest(&payload).into(),
+        size: payload.len() as u64,
+        extensions: Vec::new(),
+    };
+    std::fs::write(source.join("asset.bin"), pointer.serialize()).unwrap();
+    git(&source, &["add", "asset.bin"]).await;
+    git(&source, &["commit", "-m", "Original snapshot"]).await;
+    git(&source, &["branch", "saved"]).await;
+    git(&source, &["tag", "-a", "v1", "-m", "Original tag"]).await;
+    let original = branches_and_tags(&source).await;
+    let peeled = git(&source, &["rev-parse", "v1^{}"]).await;
+    let host = GitHost::serve(sources.path()).await;
+    let status = start(&h, &cookie, &host.url("source")).await;
+    wait_for_state(&h, &cookie, &status, "failed").await;
+    assert_eq!(host.fetches(), 1);
+
+    // The complete original pack survives; today's names and HEAD have no
+    // authority to replace the already captured import intent.
+    commit(&source, "new.txt", "new upstream body\n", "Advance source").await;
+    git(&source, &["branch", "-D", "saved"]).await;
+    git(&source, &["tag", "-d", "v1"]).await;
+    git(&source, &["tag", "-a", "v1", "-m", "Moved tag"]).await;
+    git(&source, &["checkout", "-b", "next"]).await;
+    host.deny_advertisement();
+    host.offer_lfs(&payload);
+    let resumed = h
+        .write(
+            Method::POST,
+            &format!("{status}/resume"),
+            &cookie,
+            json!({}),
+        )
+        .await;
+    assert_eq!(resumed.status(), StatusCode::ACCEPTED);
+    wait_for_state(&h, &cookie, &status, "succeeded").await;
+    assert_eq!(
+        host.fetches(),
+        1,
+        "cached recovery must not fetch a new snapshot"
+    );
+    let repository = h
+        .server
+        .repositories
+        .get(&("team".into(), "imported".into()))
+        .unwrap();
+    let view = repository.open_ref_view().await.unwrap();
+    assert_eq!(view.head(), "refs/heads/trunk");
+    assert_eq!(view.refs(), &original);
+    let clone = tempfile::tempdir().unwrap();
+    git(
+        clone.path(),
+        &["clone", "--mirror", &clone_url(&h, &cookie).await, "."],
+    )
+    .await;
+    assert_eq!(branches_and_tags(clone.path()).await, original);
+    assert_eq!(git(clone.path(), &["rev-parse", "v1^{}"]).await, peeled);
+    git(clone.path(), &["fsck", "--strict", "--no-dangling"]).await;
+    h.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn missing_staged_pack_fetches_only_saved_oids_and_provider_refusal_keeps_the_pin() {
+    let h = harness("native-import-exact-refetch").await;
+    let cookie = h.login().await;
+    let sources = tempfile::tempdir().unwrap();
+    let source = sources.path().join("source");
+    std::fs::create_dir(&source).unwrap();
+    git(&source, &["init", "--initial-branch=trunk", "."]).await;
+    // This provider explicitly serves old OIDs reachable from its current refs.
+    git(
+        &source,
+        &["config", "uploadpack.allowReachableSHA1InWant", "true"],
+    )
+    .await;
+    let payload = b"saved-object provider retention fixture".repeat(1024);
+    let pointer = crab_git::LfsPointer {
+        oid: Sha256::digest(&payload).into(),
+        size: payload.len() as u64,
+        extensions: Vec::new(),
+    };
+    std::fs::write(source.join("asset.bin"), pointer.serialize()).unwrap();
+    git(&source, &["add", "asset.bin"]).await;
+    git(&source, &["commit", "-m", "Original import"]).await;
+    git(&source, &["branch", "saved"]).await;
+    git(&source, &["tag", "-a", "v1", "-m", "Retained original tag"]).await;
+    let expected = branches_and_tags(&source).await;
+    let host = GitHost::serve(sources.path()).await;
+    let status = start(&h, &cookie, &host.url("source")).await;
+    wait_for_state(&h, &cookie, &status, "failed").await;
+    let id = Uuid::parse_str(status.rsplit('/').next().unwrap()).unwrap();
+    let session = h.json("/api/session", &cookie).await;
+    let actor = crate::auth::Identity {
+        issuer: session["user"]["issuer"].as_str().unwrap().into(),
+        subject: session["user"]["subject"].as_str().unwrap().into(),
+        name: "Fixture".into(),
+    };
+    let catalog = h.server.catalog().unwrap();
+    let jobs = crate::git_import::jobs::Jobs::new(&catalog, &actor);
+    let key = jobs.key(id);
+    let job_before: serde_json::Value = serde_json::from_slice(
+        &catalog
+            .root()
+            .store
+            .get_with_etag_bounded(&key.path(catalog.root()), 144 * 1024)
+            .await
+            .unwrap()
+            .0,
+    )
+    .unwrap();
+    let destination = jobs.repository_id(id).unwrap();
+    let record = catalog
+        .load()
+        .await
+        .unwrap()
+        .0
+        .repositories
+        .into_iter()
+        .find(|record| record.id == destination)
+        .unwrap();
+    let layout = catalog.root().repository_layout(
+        record
+            .runtime_config(catalog.root(), "trunk")
+            .unwrap()
+            .prefix,
+    );
+    catalog
+        .root()
+        .store
+        .delete(&catalog.root().path(&format!(
+            ".crab/http-server/v1/git-imports/staging/{destination}.pack"
+        )))
+        .await
+        .unwrap();
+    commit(
+        &source,
+        "new.txt",
+        "new visible upstream\n",
+        "Advance source",
+    )
+    .await;
+    git(&source, &["branch", "-D", "saved"]).await;
+    git(&source, &["checkout", "-b", "next"]).await;
+    host.deny_advertisement();
+    host.allow_fetch(false);
+    host.offer_lfs(&payload);
+    let resume_path = format!("{status}/resume");
+    let resume = || h.write(Method::POST, &resume_path, &cookie, json!({}));
+    assert_eq!(resume().await.status(), StatusCode::ACCEPTED);
+    wait_for_state(&h, &cookie, &status, "failed").await;
+    let failed = h.json(&status, &cookie).await;
+    assert_eq!(failed["resumable"], true);
+    let current = crab_read::capsule_protocol::read_visible_refs(&layout)
+        .await
+        .unwrap();
+    assert!(
+        current.is_empty(),
+        "provider refusal must not publish replacement refs"
+    );
+    let job_after: serde_json::Value = serde_json::from_slice(
+        &catalog
+            .root()
+            .store
+            .get_with_etag_bounded(&key.path(catalog.root()), 144 * 1024)
+            .await
+            .unwrap()
+            .0,
+    )
+    .unwrap();
+    assert_eq!(job_after["snapshot"], job_before["snapshot"]);
+    host.allow_fetch(true);
+    assert_eq!(resume().await.status(), StatusCode::ACCEPTED);
+    wait_for_state(&h, &cookie, &status, "succeeded").await;
+    assert_eq!(
+        host.fetches(),
+        3,
+        "only original pack, refused saved wants, then saved wants"
+    );
+    let repository = h.server.repositories.by_id(destination).unwrap();
+    let view = repository.open_ref_view().await.unwrap();
+    assert_eq!(view.head(), "refs/heads/trunk");
+    assert_eq!(view.refs(), &expected);
+    h.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 #[ignore = "fetches public repositories from github.com"]
 async fn mirrors_public_github_repositories_with_exactly_their_branches_and_tags() {
     let h = harness("github-mirror").await;

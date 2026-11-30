@@ -36,7 +36,18 @@ export interface GitImportJob {
   name: string;
   visibility: RepositoryVisibility;
   properties?: PropertyOverrides;
-  state: "queued" | "running" | "succeeded" | "failed" | "interrupted";
+  state:
+    | "queued"
+    | "running"
+    | "succeeded"
+    | "failed"
+    | "interrupted"
+    | "abandoned";
+  recovery?: "legacy_snapshot_unavailable" | "unpublished_proof_unsupported";
+  legacy_publication?:
+    | "matched_snapshot"
+    | "different_snapshot"
+    | "no_visible_refs";
   message: string;
   resumable: boolean;
   repository?: { owner: string; name: string };

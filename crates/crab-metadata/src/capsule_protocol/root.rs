@@ -319,6 +319,29 @@ impl RepositoryRoot {
         Ok(root)
     }
 
+    /// Return whether every authority field still describes an unmodified origin.
+    ///
+    /// The caller must separately bind repository identity, HEAD and the complete
+    /// control inventory; empty current refs alone cannot prove publication absence.
+    #[must_use]
+    pub fn is_pristine_origin(&self) -> bool {
+        matches!(self.version, 1 | 2)
+            && self.ref_epoch == self.repository_id
+            && self.generation == 0
+            && self.parent_root_digest.is_none()
+            && self.latest_transaction_base_digest.is_none()
+            && self.refs.is_empty()
+            && self.peeled_refs.is_empty()
+            && self.checkpoint.is_none()
+            && self.history.is_none()
+            && self.capsule_frontier.is_empty()
+            && self.compacted_ref_transactions.is_empty()
+            && self.delta_depth == 0
+            && self.gc_fence.is_none()
+            && self.capabilities.is_empty()
+            && validate_root(self).is_ok()
+    }
+
     /// Build the next generation after applying one already validated transaction.
     pub fn advance(
         &self,
@@ -682,10 +705,6 @@ impl RepositoryRoot {
     /// The caller holds exclusive GC/writer admission. Checkpoint and history
     /// authenticate the captured state; changing the epoch retires every old
     /// ref-head record, including one written late by a paused v1 process.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "the upgrade binds the complete checkpoint and captured ref authority"
-    )]
     pub fn upgrade_ref_checkpoint(
         &self,
         parent_root_digest: &str,
@@ -1241,6 +1260,101 @@ fn corrupt(reason: impl Into<String>) -> MetadataError {
 #[expect(clippy::unwrap_used, clippy::expect_used, reason = "test assertions")]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pristine_origin_requires_every_initial_authority_field() {
+        type Change = (&'static str, fn(&mut RepositoryRoot));
+        let changes: &[Change] = &[
+            ("version", |root| root.version = 3),
+            ("repository identity", |root| {
+                root.repository_id = "2".repeat(64)
+            }),
+            ("invalid identity", |root| {
+                root.repository_id.clear();
+                root.ref_epoch.clear();
+            }),
+            ("epoch", |root| root.ref_epoch = "2".repeat(64)),
+            ("generation", |root| root.generation = 1),
+            ("parent", |root| {
+                root.parent_root_digest = Some("2".repeat(64))
+            }),
+            ("transaction base", |root| {
+                root.latest_transaction_base_digest = Some("2".repeat(64))
+            }),
+            ("refs", |root| {
+                root.refs.insert("refs/heads/main".into(), "a".repeat(40));
+            }),
+            ("peeled refs", |root| {
+                root.peeled_refs
+                    .insert("refs/tags/v1".into(), "a".repeat(40));
+            }),
+            ("HEAD", |root| root.head = "refs/tags/v1".into()),
+            ("checkpoint", |root| {
+                root.checkpoint = checkpointed_record().root().checkpoint.clone()
+            }),
+            ("history", |root| {
+                root.history = checkpointed_record().root().history.clone()
+            }),
+            ("frontier", |root| {
+                root.capsule_frontier.push(
+                    CapsulePointer::new(
+                        "2".repeat(64),
+                        2,
+                        1,
+                        1,
+                        "3".repeat(64),
+                        0,
+                        vec!["4".repeat(64)],
+                        "5".repeat(64),
+                    )
+                    .unwrap(),
+                );
+            }),
+            ("compacted positions", |root| {
+                root.compacted_ref_transactions
+                    .insert("refs/heads/main".into(), "2".repeat(64));
+            }),
+            ("depth", |root| root.delta_depth = 1),
+            ("fence", |root| {
+                root.gc_fence = Some(GcFence::new("2".repeat(64), 1).unwrap())
+            }),
+            ("capabilities", |root| {
+                root.capabilities.insert("unknown".into());
+            }),
+        ];
+        for version in [1, 2] {
+            let mut origin = RepositoryRoot::initial(&"1".repeat(64), "refs/heads/main").unwrap();
+            origin.version = version;
+            let mut alternate_head = origin.clone();
+            alternate_head.head = "refs/heads/topic".into();
+            assert!(alternate_head.is_pristine_origin());
+            let encoded = RootRecord::encode(origin.clone()).unwrap();
+            assert!(
+                RootRecord::decode(encoded.bytes().clone())
+                    .unwrap()
+                    .root()
+                    .is_pristine_origin()
+            );
+            for &(name, change) in changes {
+                let mut changed = origin.clone();
+                change(&mut changed);
+                assert!(!changed.is_pristine_origin(), "version {version}: {name}");
+            }
+        }
+    }
+
+    #[test]
+    fn pristine_origin_refuses_an_unborn_upgrade_successor() {
+        let mut original = RepositoryRoot::initial(&"1".repeat(64), "refs/heads/main").unwrap();
+        original.version = 1;
+        let record = RootRecord::encode(original).unwrap();
+        let successor = record
+            .root()
+            .upgrade_unborn(record.digest(), "2".repeat(64))
+            .unwrap();
+        assert!(record.root().is_pristine_origin());
+        assert!(!successor.is_pristine_origin());
+    }
 
     #[test]
     fn run_pointer_requires_explicit_control_suffix() {

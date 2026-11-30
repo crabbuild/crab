@@ -40,6 +40,10 @@ import {
 import { parseGitRepository } from "./source";
 import {
   readImportIntent,
+  readAbandonedImportIntent,
+  archiveAbandonedImport,
+  discardAbandonedImport,
+  clearImportIntent,
   saveImportIntent,
   type ImportIntent,
 } from "./recovery";
@@ -110,11 +114,13 @@ export function GitImport({
     try {
       return {
         value: readImportIntent(intentKey, account, fork?.id),
+        abandoned: readAbandonedImportIntent(intentKey, account, fork?.id),
         error: undefined as string | undefined,
       };
     } catch (cause) {
       return {
         value: null,
+        abandoned: null,
         error:
           cause instanceof Error
             ? cause.message
@@ -123,6 +129,9 @@ export function GitImport({
     }
   });
   const [frozen, setFrozen] = useState<ImportIntent | null>(loadedIntent.value);
+  const [abandoned, setAbandoned] = useState<ImportIntent | null>(
+    loadedIntent.abandoned,
+  );
   const [savedJob] = useState(() => {
     if (organization?.requestedJob) return organization.requestedJob;
     try {
@@ -271,6 +280,7 @@ export function GitImport({
       () => {
         void gitImportStatus(jobId, controller.signal, jobOrganization)
           .then((next) => {
+            if (controller.signal.aborted) return;
             setError(undefined);
             setJob(next);
           })
@@ -303,8 +313,13 @@ export function GitImport({
     ) {
       notifiedJob.current = job.id;
       try {
-        sessionStorage.removeItem(storageKey);
-        sessionStorage.removeItem(intentKey);
+        clearImportIntent(intentKey, account, job.id, fork?.id);
+        const selected = sessionStorage.getItem(storageKey);
+        if (
+          selected === job.id ||
+          selected === `${jobOrganization ?? "personal"}:${job.id}`
+        )
+          sessionStorage.removeItem(storageKey);
       } catch {
         // The catalog can still open the imported repository.
       }
@@ -313,25 +328,57 @@ export function GitImport({
   }, [job, onImported, storageKey]);
 
   function reset() {
+    if (!canStart) {
+      if (organizationPage) navigate(organizationPage);
+      else setOpen(false);
+      return;
+    }
+    let original: ImportIntent | null = null;
     try {
-      sessionStorage.removeItem(intentKey);
+      if (job?.state === "abandoned") {
+        original = archiveAbandonedImport(
+          intentKey,
+          account,
+          job,
+          jobOrganization,
+          fork?.id,
+        );
+        setAbandoned(original);
+      } else if (job?.state === "succeeded") {
+        clearImportIntent(intentKey, account, job.id, fork?.id);
+      } else {
+        throw new Error(
+          "The original import must be recovered or authoritatively abandoned before reviewing a new import.",
+        );
+      }
       remember("");
-    } catch {
+    } catch (cause) {
       setError(
-        "The saved import record could not be cleared. Allow site storage, then retry.",
+        cause instanceof Error
+          ? cause.message
+          : "The saved import record could not be checkpointed. Allow site storage, then retry.",
       );
       return;
     }
     if (organization?.requestedJob && organizationPage)
       navigate(organizationPage);
     setFrozen(null);
-    setSource("");
-    setOwner(defaultOwner);
-    setName(defaultName);
-    setDescription("");
-    setDefaultBranchOnly(true);
-    setVisibility("private");
-    setProperties({});
+    setSource(original?.kind === "git" ? original.body.source : "");
+    setOwner(
+      original?.kind === "git"
+        ? (original.body.owner ?? defaultOwner)
+        : defaultOwner,
+    );
+    setName(original?.body.name ?? defaultName);
+    setDescription(original?.body.description ?? "");
+    setDefaultBranchOnly(
+      original?.kind === "fork" ? original.body.default_branch_only : true,
+    );
+    setMirror(original?.kind === "git" && !!original.body.mirror);
+    setVisibility(
+      original?.kind === "git" ? original.body.visibility : "private",
+    );
+    setProperties(structuredClone(original?.body.properties ?? {}));
     setToken("");
     setNameEdited(false);
     setJob(undefined);
@@ -854,7 +901,7 @@ export function GitImport({
             </Button>
           </div>
         )}
-        {frozen && !job && (
+        {frozen && (
           <div className="git-import-feedback" role="status">
             <span>
               The original submission is retained. Retry it with the same fields
@@ -867,6 +914,59 @@ export function GitImport({
               >
                 Export import submission
               </a>
+            </Button>
+          </div>
+        )}
+        {abandoned && (
+          <div className="git-import-feedback" role="status">
+            <span>
+              The abandoned original is retained locally. Its server job and
+              data were not deleted.
+            </span>
+            <code>{abandoned.body.request_id}</code>
+            <a
+              href={
+                abandoned.organization
+                  ? `/-/organizations/${encodeURIComponent(abandoned.organization)}?tab=repositories&import=${encodeURIComponent(abandoned.body.request_id)}`
+                  : `/api/imports/git/${encodeURIComponent(abandoned.body.request_id)}`
+              }
+              target="_blank"
+              rel="noreferrer"
+            >
+              {abandoned.organization
+                ? "Original import status"
+                : "Original import status (JSON evidence)"}
+            </a>
+            <Button asChild variant="ghost">
+              <a
+                download="crab-abandoned-import.json"
+                href={`data:application/json;charset=utf-8,${encodeURIComponent(JSON.stringify(abandoned))}`}
+              >
+                Export abandoned submission
+              </a>
+            </Button>
+            <Button
+              type="button"
+              variant="ghost"
+              onClick={() => {
+                try {
+                  discardAbandonedImport(
+                    intentKey,
+                    account,
+                    abandoned,
+                    fork?.id,
+                  );
+                  setAbandoned(null);
+                } catch (cause) {
+                  setError(
+                    cause instanceof Error
+                      ? cause.message
+                      : "The retained local copy could not be discarded.",
+                  );
+                }
+              }}
+            >
+              Discard abandoned local copy
             </Button>
           </div>
         )}
@@ -905,6 +1005,12 @@ export function GitImport({
               <AlertIcon aria-hidden="true" />
             )}
             <span>{job.message}</span>
+            {job.recovery && (
+              <span>
+                This job needs offline operator inspection. Keep its original
+                submission and status link; source tokens must be re-entered.
+              </span>
+            )}
             <code>
               {jobOrganization ? (destinationName ?? job.owner) : job.owner}/
               {job.name}
@@ -925,7 +1031,10 @@ export function GitImport({
           </div>
         )}
         <div className="git-import-actions">
-          {((jobId && !job && error) || job?.resumable) && (
+          {((jobId && !job && error) ||
+            job?.resumable ||
+            job?.recovery ||
+            job?.state === "abandoned") && (
             <Button
               type="button"
               variant="outline"
@@ -967,20 +1076,25 @@ export function GitImport({
                       : "Start import"}
             </Button>
           )}
-          {(job || (organization?.requestedJob && error)) && !running && (
-            <Button
-              variant="outline"
-              type="button"
-              onClick={reset}
-              disabled={submitting}
-            >
-              {!canStart
-                ? "Back to repositories"
-                : fork
-                  ? "Start another fork"
-                  : "Start another import"}
-            </Button>
-          )}
+          {(job?.state === "succeeded" ||
+            job?.state === "abandoned" ||
+            !canStart) &&
+            !running && (
+              <Button
+                variant="outline"
+                type="button"
+                onClick={reset}
+                disabled={submitting}
+              >
+                {!canStart
+                  ? "Back to repositories"
+                  : job?.state === "abandoned"
+                    ? "Review a new import"
+                    : fork
+                      ? "Start another fork"
+                      : "Start another import"}
+              </Button>
+            )}
         </div>
       </form>
     </section>

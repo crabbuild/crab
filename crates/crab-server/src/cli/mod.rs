@@ -14,6 +14,7 @@ use tracing_subscriber::{
 
 mod assignments;
 mod ecs;
+mod import_recovery;
 mod lifecycle;
 mod repository_upgrade;
 mod setup;
@@ -247,6 +248,16 @@ enum RepositoryCommand {
         owner: String,
         #[arg(long)]
         name: String,
+    },
+    /// Inspect one failed import with every serving/direct/old writer stopped.
+    InspectImportRecovery {
+        #[arg(long)]
+        input_file: PathBuf,
+    },
+    /// Retire only a proved unpublished import; retain its job and physical data.
+    AbandonUnpublishedImport {
+        #[arg(long)]
+        input_file: PathBuf,
     },
     /// Replace a cataloged repository's membership.
     SetMembers(SetRepositoryMembers),
@@ -880,6 +891,12 @@ async fn repository(
                 )
                 .await?;
             println!("{}", serde_json::to_string_pretty(&record)?);
+        }
+        RepositoryCommand::InspectImportRecovery { input_file } => {
+            import_recovery::run(config, &input_file, import_recovery::Operation::Inspect).await?;
+        }
+        RepositoryCommand::AbandonUnpublishedImport { input_file } => {
+            import_recovery::run(config, &input_file, import_recovery::Operation::Abandon).await?;
         }
         RepositoryCommand::UpgradeFormat { owner, name } => {
             repository_upgrade::run(config, &owner, &name).await?;

@@ -4,10 +4,10 @@ Planned November 30, 2026, against ea56146fd17864f0303d2829d71c2fc6fbd2b0ea. Exi
 
 | Plan | Scope | Dependencies | Status |
 | --- | --- | --- | --- |
-| 001 | Preserve ordinary pointer-shaped Git content during import and reads | none | IN PROGRESS |
+| 001 | Preserve ordinary pointer-shaped Git content during import and reads | none | DONE at63e8004; fresh public Crab import/native workflow accepted; three-replica Linux Kubernetes basic smoke passed |
 | 002 | Persist issue/PR drafts and exact uncertain submissions | none | DONE at70fce87; native RustFS reload/access-loss/restart accepted |
 | 007 | Global Team/Project draft recovery and durable fork commands | 002 | DONE at c9601d0; native RustFS access-loss/export, lost-reply/restart and fresh-nonce accepted |
-| 009 | Pinned import snapshots and unpublished stale-import recovery | 001 | SPECIFIED; schema/API design accepted; implementation waits on 001 acceptance |
+| 009 | Pinned import snapshots and unpublished stale-import recovery | 001 | IN PROGRESS; implementation and UI checks complete; Rust regression and local runtime acceptance pending |
 | 003 | Managed organization enrollment and membership provenance | 001, 002, 007, 009 | SPECIFIED; implementation waits on import recovery acceptance |
 | 004 | Provisioning diagnostics and credential/security audit | 003 | SPECIFIED; implementation waits on003 |
 | 008 | Remaining editor/release/administrative UI recovery | 003, 004, 007 | SPECIFIED; receipt/binary contracts require reconciliation |

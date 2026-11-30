@@ -55,7 +55,7 @@ async fn repository_upgrade_shutdown_awaits_cleanup_after_cancellation() {
         cancel.cancelled().await;
         tokio::task::yield_now().await;
         drained.set(true);
-        Err(crab_server::catalog::CatalogError::FormatUpgrade(
+        Err(crab_server::catalog::CatalogError::from(
             crab_remote::checkpoint::CheckpointError::Cancelled,
         ))
     };
@@ -68,10 +68,8 @@ async fn repository_upgrade_shutdown_awaits_cleanup_after_cancellation() {
     assert!(matches!(
         result,
         Err(crab_server::Error::Catalog(
-            crab_server::catalog::CatalogError::FormatUpgrade(
-                crab_remote::checkpoint::CheckpointError::Cancelled
-            )
-        ))
+            crab_server::catalog::CatalogError::FormatUpgrade(source)
+        )) if matches!(source.as_ref(), crab_remote::checkpoint::CheckpointError::Cancelled)
     ));
 }
 
@@ -451,4 +449,47 @@ fn authenticated_repository_requires_an_admin_member() {
         ))
     ));
     assert!(identity.members(false).unwrap().is_empty());
+}
+
+#[test]
+fn repository_import_recovery_requires_only_configured_storage_and_bounded_input() {
+    for command in ["inspect-import-recovery", "abandon-unpublished-import"] {
+        let args = [
+            "crab-server",
+            "--config",
+            "server.toml",
+            "repository",
+            command,
+            "--input-file",
+            "intent.json",
+        ];
+        assert!(Arguments::try_parse_from(args).is_ok());
+        assert!(Arguments::try_parse_from(&args[..5]).is_err());
+        let mut remote = args.to_vec();
+        remote.extend(["--url", "s3://another/root"]);
+        assert!(Arguments::try_parse_from(remote).is_err());
+    }
+}
+
+#[tokio::test]
+async fn repository_import_recovery_shutdown_drains_before_returning() {
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let (send, receive) = tokio::sync::oneshot::channel();
+    let drained = std::cell::Cell::new(false);
+    let operation = async {
+        let _ = send.send(());
+        cancel.cancelled().await;
+        tokio::task::yield_now().await;
+        drained.set(true);
+        Err::<(), _>(crab_server::Error::Catalog(
+            crab_server::catalog::CatalogError::RecoveryCancelled,
+        ))
+    };
+    let result = import_recovery::drain_on_shutdown(operation, &cancel, async {
+        receive.await.unwrap();
+        Ok(())
+    })
+    .await;
+    assert!(drained.get());
+    assert!(result.is_err());
 }

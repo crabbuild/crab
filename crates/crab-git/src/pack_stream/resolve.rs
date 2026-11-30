@@ -15,6 +15,9 @@ use super::{
 use crate::delta;
 use crate::pack_locator::{PackIndexEntry, encode_pack_index_v2, encode_pack_reverse_index};
 
+type VerifiedObjectReader<'a> = dyn FnMut(&ObjectId) -> std::result::Result<Option<crate::incoming_pack::BaseObject>, BoxError>
+    + 'a;
+
 /// Random access to the same pack bytes, used for bases evicted from memory.
 pub trait EntrySource {
     /// Read exactly the pack bytes in `[start, end)`.
@@ -193,14 +196,7 @@ impl<'t> PackResolver<'t> {
         mut self,
         source: &mut dyn EntrySource,
         sink: &mut S,
-        inspect: &mut dyn FnMut(
-            &mut dyn FnMut(
-                &ObjectId,
-            ) -> std::result::Result<
-                Option<crate::incoming_pack::BaseObject>,
-                BoxError,
-            >,
-        ) -> std::result::Result<(), BoxError>,
+        inspect: &mut dyn FnMut(&mut VerifiedObjectReader<'_>) -> std::result::Result<(), BoxError>,
     ) -> Result<IndexedPack>
     where
         S: FnMut(ResolvedObject<'_>) -> std::result::Result<(), BoxError>,

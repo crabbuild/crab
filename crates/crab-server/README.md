@@ -460,8 +460,13 @@ while writers remain stopped. A current-format repository is an idempotent no-op
 Pending creation/import entries with an existing root are supported; their
 application and job state remain unchanged. A reserved import root must match its
 existing repository UUID identity contract. Missing roots fail actionably and
-are never initialized by this command. After a failed import's format upgrade,
-restart compatible servers and resume that original job through its normal UI.
+are never initialized by this command. A format upgrade alone cannot restore an
+older import's missing full ref snapshot. Unpublished legacy jobs do not execute
+Git; keep their pending root unupgraded and use the offline inspection procedure
+in [Git imports](REFERENCE.md#legacy-imports-and-offline-unpublished-retirement).
+A matching already-ready catalog outcome can still reconcile read-only. New
+full-snapshot jobs may resume through their original UI after any separately
+required format upgrade.
 The metadata/frontier bound is 2 GiB, matching repository adoption. This operation
 does not prepare collaboration schemas, start Cellar/listeners, or provide a
 rollback. Reopen traffic only with compatible binaries after every selected
@@ -858,7 +863,9 @@ workspace. A confirmed applied result clears only its matching draft; a rejected
 or cancelled submission retains it. Storage failures preserve the current form
 and expose retry actions before any new submission.
 
-Resuming an unpublished Git import into a format-1 destination requires the offline
-repository format upgrade first. The import refuses before saving a mirror token,
-staging a new pack, or copying LFS bytes. Already-published snapshot reconciliation
-remains readable and can finish its existing job without re-importing data.
+A new full-snapshot import into a format-1 destination requires the offline
+repository format upgrade before writing. It refuses before saving a mirror token,
+staging a new pack, or copying LFS bytes. An already-ready catalog outcome can
+reconcile read-only. A legacy digest-only unpublished job cannot resume Git
+execution; inspect its unchanged pending root before any format upgrade, as
+described in the offline import recovery procedure above.

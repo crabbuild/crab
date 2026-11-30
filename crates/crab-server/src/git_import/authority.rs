@@ -22,7 +22,6 @@ use crate::{
         settings::{RulesetScope, with_ruleset_lease},
     },
     server::Server,
-    storage_root::StorageRoot,
 };
 
 use super::{
@@ -103,13 +102,13 @@ impl ImportAccount {
         })
     }
 
-    pub(super) fn jobs(&self, root: &StorageRoot) -> Jobs {
+    pub(super) fn jobs(&self, catalog: &CatalogStore) -> Jobs {
         match self.organization {
-            Some(destination) => Jobs::for_organization(root, destination.id).for_viewer(
+            Some(destination) => Jobs::for_organization(catalog, destination.id).for_viewer(
                 destination.actor,
                 self.organization_role == Some(Role::Owner),
             ),
-            None => Jobs::new(root, &self.identity),
+            None => Jobs::new(catalog, &self.identity),
         }
     }
 

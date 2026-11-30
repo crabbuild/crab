@@ -1,7 +1,18 @@
+mod identity;
+mod recovery;
+pub(crate) use recovery::{LegacyPublication, legacy_publication, recovery_job};
+mod snapshot;
+use identity::lower_hex;
+pub use identity::{JobKey, JobScope};
+pub(super) use snapshot::Snapshot;
+use snapshot::StoredSnapshot;
+
 use super::{ImportError, ValidatedImport, source};
 use crate::{
-    auth::Identity, catalog::visibility::Visibility,
-    cells::organization::properties::PropertyValue, storage_root::StorageRoot,
+    auth::Identity,
+    catalog::{CatalogStore, visibility::Visibility},
+    cells::organization::properties::PropertyValue,
+    storage_root::StorageRoot,
 };
 use bytes::Bytes;
 use crab_storage::{ETag, StorageError};
@@ -70,6 +81,14 @@ pub(super) enum State {
     Succeeded,
     Failed,
     Interrupted,
+    Abandoned,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum ImportRecoveryReason {
+    LegacySnapshotUnavailable,
+    UnpublishedProofUnsupported,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -93,6 +112,10 @@ pub(super) struct Status {
     message: String,
     #[serde(default)]
     pub(super) resumable: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    recovery: Option<ImportRecoveryReason>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    legacy_publication: Option<LegacyPublication>,
     #[serde(skip_serializing_if = "Option::is_none")]
     repository: Option<Repository>,
 }
@@ -103,51 +126,58 @@ struct Repository {
     name: String,
 }
 
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct Snapshot {
-    pub(super) default_branch: String,
-    refs_digest: String,
+fn encode_bounded<T: Serialize>(value: &T, maximum: usize) -> Result<Vec<u8>, ImportError> {
+    struct Bounded {
+        bytes: Vec<u8>,
+        maximum: usize,
+        exceeded: bool,
+    }
+    impl std::io::Write for Bounded {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            if self.bytes.len().saturating_add(bytes.len()) > self.maximum {
+                self.exceeded = true;
+                return Err(std::io::Error::other(
+                    "import metadata exceeds its encoded bound",
+                ));
+            }
+            self.bytes.extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut output = Bounded {
+        bytes: Vec::new(),
+        maximum,
+        exceeded: false,
+    };
+    if let Err(error) = serde_json::to_writer(&mut output, value) {
+        if output.exceeded {
+            return Err(ImportError::Invalid(
+                "The import metadata exceeds its encoded storage limit",
+            ));
+        }
+        return Err(error.into());
+    }
+    Ok(output.bytes)
 }
 
-impl Snapshot {
-    pub(super) fn new(default_branch: String, refs: &BTreeMap<String, String>) -> Self {
-        Self {
-            default_branch,
-            refs_digest: Self::digest(refs),
-        }
-    }
-
-    pub(super) fn matches(&self, head: &str, refs: &BTreeMap<String, String>) -> bool {
-        head.strip_prefix("refs/heads/") == Some(&self.default_branch)
-            && self.refs_digest == Self::digest(refs)
-    }
-
-    pub(super) fn publication_digest(&self) -> [u8; 32] {
-        let mut hash =
-            blake3::Hasher::new_derive_key("crab organization Git import publication v1");
-        hash.update(self.default_branch.as_bytes());
-        hash.update(&[0]);
-        hash.update(self.refs_digest.as_bytes());
-        *hash.finalize().as_bytes()
-    }
-
-    fn digest(refs: &BTreeMap<String, String>) -> String {
-        let mut hash = blake3::Hasher::new_derive_key("crab git import refs v1");
-        for (name, oid) in refs {
-            // Ref names cannot contain a NUL, so each field has an exact boundary.
-            hash.update(name.as_bytes());
-            hash.update(&[0]);
-            hash.update(oid.as_bytes());
-            hash.update(&[0]);
-        }
-        hash.finalize().to_hex().to_string()
-    }
+fn legacy_capture_format() -> u32 {
+    1
+}
+fn is_legacy_capture(value: &u32) -> bool {
+    *value == 1
 }
 
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Document {
+    #[serde(
+        default = "legacy_capture_format",
+        skip_serializing_if = "is_legacy_capture"
+    )]
+    capture_format: u32,
     digest: String,
     expires_at_ms: u128,
     status: Status,
@@ -156,7 +186,7 @@ struct Document {
     #[serde(default)]
     description: Option<String>,
     #[serde(default)]
-    snapshot: Option<Snapshot>,
+    snapshot: Option<StoredSnapshot>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     creator: Option<Creator>,
 }
@@ -168,6 +198,20 @@ pub(super) struct Creator {
 }
 
 impl Document {
+    fn validate(&self) -> Result<(), ImportError> {
+        if self.status.id.is_nil() || !lower_hex(&self.digest, 64) {
+            return Err(ImportError::Invalid(
+                "The import document identity is invalid",
+            ));
+        }
+        let valid = snapshot::valid_capture(self.capture_format, self.snapshot.as_ref());
+        if !valid {
+            return Err(ImportError::Invalid(
+                "The import capture format is unsupported",
+            ));
+        }
+        Ok(())
+    }
     fn visible(mut self) -> Result<Status, ImportError> {
         if matches!(self.status.state, State::Queued | State::Running)
             && now_ms()? >= self.expires_at_ms
@@ -175,7 +219,18 @@ impl Document {
             self.status.state = State::Interrupted;
             self.status.message = "The import worker stopped reporting progress.".into();
         }
-        self.status.resumable = self.description.is_some()
+        let blocked_legacy = self.capture_format == 1
+            && matches!(self.status.state, State::Failed | State::Interrupted);
+        if blocked_legacy {
+            self.status.recovery = Some(if self.snapshot.is_some() {
+                ImportRecoveryReason::LegacySnapshotUnavailable
+            } else {
+                ImportRecoveryReason::UnpublishedProofUnsupported
+            });
+            self.status.message = "The original ref snapshot is unavailable. Ask an operator to inspect offline recovery; this job and its data are retained.".into();
+        }
+        self.status.resumable = !blocked_legacy
+            && self.description.is_some()
             && matches!(self.status.state, State::Failed | State::Interrupted);
         Ok(self.status)
     }
@@ -187,33 +242,33 @@ impl Document {
 }
 
 pub(super) struct Jobs {
+    catalog: CatalogStore,
     root: StorageRoot,
-    scope: Scope,
+    scope: JobScope,
     viewer: Option<(Uuid, bool)>,
 }
 
-enum Scope {
-    Account(blake3::Hash),
-    Organization(Uuid),
-}
-
 impl Jobs {
-    pub(super) fn new(root: &StorageRoot, actor: &crate::auth::Identity) -> Self {
+    pub(super) fn new(catalog: &CatalogStore, actor: &crate::auth::Identity) -> Self {
         let mut hash = blake3::Hasher::new_derive_key("crab git import jobs account v1");
         hash.update(actor.issuer.as_bytes());
         hash.update(&[0]);
         hash.update(actor.subject.as_bytes());
         Self {
-            root: root.clone(),
-            scope: Scope::Account(hash.finalize()),
+            root: catalog.root().clone(),
+            catalog: catalog.clone(),
+            scope: JobScope::Account {
+                digest: hash.finalize().to_hex().to_string(),
+            },
             viewer: None,
         }
     }
 
-    pub(super) fn for_organization(root: &StorageRoot, organization: Uuid) -> Self {
+    pub(super) fn for_organization(catalog: &CatalogStore, organization: Uuid) -> Self {
         Self {
-            root: root.clone(),
-            scope: Scope::Organization(organization),
+            root: catalog.root().clone(),
+            catalog: catalog.clone(),
+            scope: JobScope::Organization { id: organization },
             viewer: None,
         }
     }
@@ -223,26 +278,19 @@ impl Jobs {
         self
     }
 
-    fn path(&self, id: Uuid) -> object_store::path::Path {
-        let scope = match self.scope {
-            Scope::Account(actor) => actor.to_hex().to_string(),
-            Scope::Organization(organization) => format!("organizations/{organization}"),
-        };
-        self.root.path(&format!(
-            ".crab/http-server/v1/git-imports/{scope}/{id}.json"
-        ))
+    pub(super) fn key(&self, id: Uuid) -> JobKey {
+        JobKey {
+            scope: self.scope.clone(),
+            id,
+        }
     }
 
-    pub(super) fn repository_id(&self, id: Uuid) -> Uuid {
-        let mut hash = blake3::Hasher::new_derive_key("crab git import destination v1");
-        match self.scope {
-            Scope::Account(actor) => hash.update(actor.as_bytes()),
-            Scope::Organization(organization) => hash.update(organization.as_bytes()),
-        };
-        hash.update(id.as_bytes());
-        let mut bytes = [0; 16];
-        bytes.copy_from_slice(&hash.finalize().as_bytes()[..16]);
-        uuid::Builder::from_custom_bytes(bytes).into_uuid()
+    fn path(&self, id: Uuid) -> object_store::path::Path {
+        self.key(id).path(&self.root)
+    }
+
+    pub(super) fn repository_id(&self, id: Uuid) -> Result<Uuid, ImportError> {
+        self.key(id).repository_id()
     }
 
     async fn document(&self, id: Uuid) -> Result<Option<(Document, ETag)>, ImportError> {
@@ -254,6 +302,12 @@ impl Jobs {
         {
             Ok((body, etag)) => {
                 let document: Document = serde_json::from_slice(&body)?;
+                document.validate()?;
+                if document.status.id != id {
+                    return Err(ImportError::Invalid(
+                        "The import document belongs to another job",
+                    ));
+                }
                 if let Some((actor, false)) = self.viewer
                     && !document
                         .creator
@@ -285,11 +339,8 @@ impl Jobs {
     }
 
     pub(super) async fn status(&self, id: Uuid) -> Result<Status, ImportError> {
-        self.document(id)
-            .await?
-            .ok_or(ImportError::NotFound)?
-            .0
-            .visible()
+        let (document, _) = self.document(id).await?.ok_or(ImportError::NotFound)?;
+        self.projected(document).await
     }
 
     pub(super) async fn replay(
@@ -303,7 +354,7 @@ impl Jobs {
         if document.digest != digest(request)? {
             return Err(ImportError::SubmissionConflict);
         }
-        Ok(Some(document.visible()?))
+        Ok(Some(self.projected(document).await?))
     }
 
     pub(super) async fn resume_request(
@@ -313,7 +364,7 @@ impl Jobs {
         allowed_hosts: &[String],
     ) -> Result<(Status, Option<ValidatedImport>), ImportError> {
         let (document, _) = self.document(id).await?.ok_or(ImportError::NotFound)?;
-        let status = document.clone().visible()?;
+        let status = self.projected(document.clone()).await?;
         if !status.resumable {
             return Ok((status, None));
         }
@@ -364,7 +415,7 @@ impl Jobs {
         if document.digest != digest(request)? {
             return Err(ImportError::SubmissionConflict);
         }
-        if !document.clone().visible()?.resumable {
+        if !self.projected(document.clone()).await?.resumable {
             return Ok(None);
         }
         document.lease = Uuid::now_v7();
@@ -375,11 +426,16 @@ impl Jobs {
         match self
             .root
             .store
-            .update(&path, Bytes::from(serde_json::to_vec(&document)?), etag)
+            .update(
+                &path,
+                Bytes::from(encode_bounded(&document, MAX_JOB_BYTES as usize)?),
+                etag,
+            )
             .await
         {
             Ok(etag) => Ok(Some(Writer::new(
-                self.root.store.clone(),
+                self.catalog.clone(),
+                self.key(id),
                 path,
                 document,
                 etag,
@@ -395,6 +451,13 @@ impl Jobs {
         request: &ValidatedImport,
         member_identity: Option<Identity>,
     ) -> Result<Option<Writer>, ImportError> {
+        self.catalog
+            .require_unretired(
+                self.repository_id(id)?,
+                &format!("git-imports/{}", self.repository_id(id)?),
+            )
+            .await
+            .map_err(ImportError::Catalog)?;
         let status = Status {
             id,
             source: request.source.clone(),
@@ -408,9 +471,12 @@ impl Jobs {
             state: State::Queued,
             message: "Queued for import".into(),
             resumable: false,
+            recovery: None,
+            legacy_publication: None,
             repository: None,
         };
         let document = Document {
+            capture_format: 2,
             digest: digest(request)?,
             expires_at_ms: now_ms()? + LEASE.as_millis(),
             status,
@@ -424,16 +490,19 @@ impl Jobs {
         };
         let path = self.path(id);
         let store = self.root.store.clone();
-        let body = serde_json::to_vec(&document)?;
         // Leave space for the terminal message and projected repository address.
-        if body.len() as u64 > MAX_JOB_BYTES - 1024 {
-            return Err(ImportError::Invalid("The Git import request is too large"));
-        }
+        let body = encode_bounded(&document, (MAX_JOB_BYTES - 1024) as usize)?;
         match store
             .create_strict_with_etag(&path, Bytes::from(body))
             .await
         {
-            Ok(etag) => Ok(Some(Writer::new(store, path, document, etag))),
+            Ok(etag) => Ok(Some(Writer::new(
+                self.catalog.clone(),
+                self.key(id),
+                path,
+                document,
+                etag,
+            ))),
             Err(StorageError::StateConflict { .. }) => Ok(None),
             Err(error) => Err(error.into()),
         }
@@ -441,6 +510,9 @@ impl Jobs {
 }
 
 pub(super) struct Writer {
+    catalog: CatalogStore,
+    root: StorageRoot,
+    key: JobKey,
     store: crab_storage::Store,
     path: object_store::path::Path,
     lease: Uuid,
@@ -449,13 +521,18 @@ pub(super) struct Writer {
 
 impl Writer {
     fn new(
-        store: crab_storage::Store,
+        catalog: CatalogStore,
+        key: JobKey,
         path: object_store::path::Path,
         document: Document,
         etag: ETag,
     ) -> Self {
+        let root = catalog.root().clone();
         Self {
-            store,
+            store: root.store.clone(),
+            root,
+            catalog,
+            key,
             path,
             lease: document.lease,
             document: tokio::sync::Mutex::new((document, etag)),
@@ -466,35 +543,37 @@ impl Writer {
         self.document.lock().await.0.status.clone()
     }
 
-    pub(super) async fn snapshot(&self) -> Option<Snapshot> {
-        self.document.lock().await.0.snapshot.clone()
+    pub(super) async fn require_full_capture(&self) -> Result<(), ImportError> {
+        if self.document.lock().await.0.capture_format != 2 {
+            return Err(ImportError::LegacySnapshotUnavailable);
+        }
+        Ok(())
     }
 
     pub(super) async fn creator(&self) -> Option<Creator> {
         self.document.lock().await.0.creator.clone()
     }
 
-    pub(super) async fn pin(&self, snapshot: &Snapshot) -> Result<(), ImportError> {
-        let mut stored = self.document.lock().await;
-        if let Some(current) = &stored.0.snapshot {
-            return if current == snapshot {
-                Ok(())
-            } else {
-                Err(ImportError::SourceChanged)
-            };
-        }
-        let mut document = stored.0.clone();
-        document.snapshot = Some(snapshot.clone());
-        self.persist(&mut stored, document).await
+    async fn verify_retirement(&self) -> Result<(), ImportError> {
+        let destination = self.key.repository_id()?;
+        self.catalog
+            .require_unretired(destination, &format!("git-imports/{destination}"))
+            .await
+            .map_err(ImportError::Catalog)
     }
 
     pub(super) async fn verify(&self) -> Result<(), ImportError> {
+        self.verify_retirement().await?;
         let (body, _) = self
             .store
             .get_with_etag_bounded(&self.path, MAX_JOB_BYTES)
             .await?;
         let document: Document = serde_json::from_slice(&body)?;
-        if document.lease != self.lease || !document.active()? {
+        document.validate()?;
+        if document.status.id != self.key.id
+            || document.lease != self.lease
+            || !document.active()?
+        {
             return Err(ImportError::LeaseLost);
         }
         Ok(())
@@ -525,17 +604,13 @@ impl Writer {
         stored: &mut (Document, ETag),
         mut document: Document,
     ) -> Result<(), ImportError> {
+        self.verify_retirement().await?;
         if !stored.0.active()? {
             return Err(ImportError::LeaseLost);
         }
         document.expires_at_ms = now_ms()? + LEASE.as_millis();
-        let body = serde_json::to_vec(&document)?;
-        // The durable status reader must always be able to read the lease.
-        if body.len() as u64 > MAX_JOB_BYTES {
-            return Err(ImportError::Invalid(
-                "The Git import metadata exceeds the storage limit",
-            ));
-        }
+        // Heartbeat writes obey the same hard limit before allocation grows.
+        let body = encode_bounded(&document, MAX_JOB_BYTES as usize)?;
         // A replaced worker cannot overwrite a newer claim or its result.
         match self
             .store
@@ -592,98 +667,4 @@ fn digest(request: &ValidatedImport) -> Result<String, ImportError> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::auth::Identity;
-    use crab_storage::Store;
-    use serde_json::json;
-
-    #[tokio::test]
-    async fn durable_import_jobs_replay_across_instances_and_expire_without_a_worker() {
-        let root = StorageRoot::memory(
-            Store::new(Arc::new(object_store::memory::InMemory::new())),
-            "import-status",
-        );
-        let identity = |subject: &str| Identity {
-            issuer: "issuer".into(),
-            subject: subject.into(),
-            name: subject.into(),
-        };
-        let jobs = Jobs::new(&root, &identity("alice"));
-        let second = Jobs::new(&root, &identity("alice"));
-        let other = Jobs::new(&root, &identity("bob"));
-        let import = ValidatedImport {
-            fork_source: None,
-            default_branch_only: false,
-            mirror: false,
-            source: "https://example.com/repo.git".into(),
-            owner: "example".into(),
-            name: "repo".into(),
-            description: "description".into(),
-            visibility: Visibility::Public,
-            properties: [(Uuid::now_v7(), PropertyValue::Boolean(false))].into(),
-            token: Some("fixture-secret".into()),
-        };
-        let id = Uuid::now_v7();
-        let writer = jobs.create(id, &import, None).await.unwrap().unwrap();
-        assert!(second.create(id, &import, None).await.unwrap().is_none());
-        assert!(matches!(other.status(id).await, Err(ImportError::NotFound)));
-        assert_eq!(
-            serde_json::to_value(second.status(id).await.unwrap()).unwrap()["state"],
-            "queued"
-        );
-        writer.update(State::Running, "Copying").await.unwrap();
-        let (saved, _) = root
-            .store
-            .get_with_etag_bounded(&jobs.path(id), MAX_JOB_BYTES)
-            .await
-            .unwrap();
-        assert!(!String::from_utf8_lossy(&saved).contains("fixture-secret"));
-
-        second.expire(id).await;
-        let interrupted = second.replay(id, &import).await.unwrap().unwrap();
-        assert_eq!(
-            serde_json::to_value(interrupted).unwrap()["state"],
-            "interrupted"
-        );
-        let mut changed = import.clone();
-        changed.visibility = Visibility::Private;
-        assert!(matches!(
-            second.replay(id, &changed).await,
-            Err(ImportError::SubmissionConflict)
-        ));
-        let (_, resumed) = second
-            .resume_request(id, Some("fresh-token".into()), &["example.com".into()])
-            .await
-            .unwrap();
-        let resumed = resumed.unwrap();
-        assert_eq!(resumed.visibility, Visibility::Public);
-        assert_eq!(resumed.properties, import.properties);
-        assert!(second.create(id, &import, None).await.unwrap().is_none());
-
-        let (left, right) = tokio::join!(jobs.claim(id, &import), second.claim(id, &import));
-        let left = left.unwrap();
-        let right = right.unwrap();
-        assert_ne!(left.is_some(), right.is_some());
-        let replacement = left.or(right).unwrap();
-        assert!(matches!(writer.verify().await, Err(ImportError::LeaseLost)));
-        assert!(matches!(
-            writer.heartbeat().await,
-            Err(ImportError::LeaseLost)
-        ));
-        assert!(matches!(
-            writer
-                .update(State::Succeeded, "Stale worker completed")
-                .await,
-            Err(ImportError::LeaseLost)
-        ));
-        replacement
-            .update(State::Succeeded, "Import complete")
-            .await
-            .unwrap();
-        assert_eq!(
-            serde_json::to_value(second.status(id).await.unwrap()).unwrap()["repository"],
-            json!({"owner":"example","name":"repo"})
-        );
-    }
-}
+pub(crate) mod tests;

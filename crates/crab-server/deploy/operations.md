@@ -317,3 +317,35 @@ proof, complete-root restore, provider identity and fault behavior, measured
 scale/resource envelopes, and upgrade/rollback proof. Preserve raw evidence and
 bind it to source, image, SDK version, provider, and configuration. A smoke
 receipt alone cannot open the release publication gate.
+
+
+## Retire a proved unpublished import offline
+
+Follow the complete writer-drain and full-root backup procedure above before
+using `repository inspect-import-recovery` or `repository
+abandon-unpublished-import`. The candidate's delivered server binary contains
+both commands; they use the same configured root and require no separate CLI
+artifact or private HTTP mutation. Their bounded input/output contract is in
+[Git imports](../REFERENCE.md#legacy-imports-and-offline-unpublished-retirement).
+
+Keep a legacy pending Git root unupgraded until inspection. A successor root
+whose predecessor/control history cannot be proved is unsupported; a copied
+backup JSON manifest does not change that result. Never delete/reset a job,
+staging object, root or reservation manually to release the name. Refusal keeps
+all original evidence for a separately reviewed recovery.
+
+Preserve the inspection, exact execution input/receipt, executable/source identity
+and pre-operation backup. The mutation may initialize/renew/release canonical
+coordination state; its only product authority is one catalog retirement CAS.
+It preserves the original job/root/ref epoch/payload bytes. Keep compatible
+readers only when restarting; older deny-unknown readers cannot consume a
+nonempty retirement catalog. Tombstones and original job/data belong in the
+same full-root retention and capacity accounting, without automatic expiry.
+A physical restore to an earlier recovery point can discard later retirement
+facts just as it can discard other later writes; record that RPO decision.
+
+After restart, verify the original job reports terminal `abandoned`, cannot
+resume or reclaim its UUID/prefix, and remains exportable in the browser. A
+human then explicitly reviews/submits a new import; matching the old name does
+not reuse its physical identity. This procedure does not promise online
+cancellation of an arbitrary paused physical write or an old executable.

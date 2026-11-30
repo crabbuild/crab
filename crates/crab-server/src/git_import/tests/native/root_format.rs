@@ -126,9 +126,9 @@ async fn pending_tagged_root_refuses_import_before_pack_lfs_or_mirror_credential
     let token = "synthetic-import-fixture-token";
     host.require_token(token);
     let catalog = h.server.catalog().unwrap();
-    let jobs = jobs::Jobs::new(catalog.root(), &account.identity);
+    let jobs = jobs::Jobs::new(&catalog, &account.identity);
     let id = Uuid::now_v7();
-    let repository_id = jobs.repository_id(id);
+    let repository_id = jobs.repository_id(id).unwrap();
     let request = ValidatedImport {
         fork_source: None,
         default_branch_only: false,
@@ -142,7 +142,14 @@ async fn pending_tagged_root_refuses_import_before_pack_lfs_or_mirror_credential
         token: Some(token.into()),
     };
     let job = Arc::new(jobs.create(id, &request, None).await.unwrap().unwrap());
-    let snapshot = jobs::Snapshot::new("main".into(), &expected);
+    let snapshot = job
+        .capture(&crate::git_import::native::Discovered {
+            head: "main".into(),
+            refs: expected.clone(),
+            peeled: Default::default(),
+        })
+        .await
+        .unwrap();
     job.pin(&snapshot).await.unwrap();
     let record = catalog
         .reserve_git_import(

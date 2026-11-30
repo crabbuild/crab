@@ -41,6 +41,7 @@ struct ChangingHeads {
     reads: Mutex<BTreeMap<String, usize>>,
     lists: AtomicUsize,
     always_changing: bool,
+    dishonest_get: AtomicUsize,
     burst: Mutex<Option<WriteBurst>>,
 }
 
@@ -81,6 +82,11 @@ impl ObjectStore for ChangingHeads {
             .entry(path.to_string())
             .or_default() += 1;
         let mut result = self.inner.get_opts(path, options).await?;
+        match self.dishonest_get.load(Ordering::SeqCst) {
+            1 => result.meta.size += 1,
+            2 => result.meta.size = result.meta.size.saturating_sub(1),
+            _ => {}
+        }
         if matches!(self.identity, Identity::WeakETag) {
             result.meta.e_tag = result.meta.e_tag.map(|tag| format!("W/{tag}"));
         }
@@ -218,6 +224,7 @@ async fn fixture(
         reads: Mutex::new(BTreeMap::new()),
         lists: AtomicUsize::new(0),
         always_changing,
+        dishonest_get: AtomicUsize::new(0),
         burst: Mutex::new(None),
     });
     let layout = StoreLayout::new(
@@ -414,4 +421,76 @@ async fn ref_capture_rechecks_activation_when_a_prepared_head_is_reused() {
     let reads = store.reads.lock().unwrap();
     assert_eq!(reads[&head_path.to_string()], 1);
     assert_eq!(reads[&record_path.to_string()], 2);
+}
+
+#[tokio::test]
+async fn bounded_ref_capture_rejects_count_bytes_and_dishonest_get_before_trusting_a_view() {
+    for mode in 0..4 {
+        let (layout, root, store) = fixture(Identity::ETag, false, false).await;
+        store.replacements.lock().unwrap().clear();
+        let (heads, bytes) = match mode {
+            0 => (1, 16 * 1024),
+            1 => (10, 1),
+            2 => {
+                store.dishonest_get.store(1, Ordering::SeqCst);
+                (10, 16 * 1024)
+            }
+            _ => {
+                store.dishonest_get.store(2, Ordering::SeqCst);
+                (10, 16 * 1024)
+            }
+        };
+        assert!(
+            capture_ref_heads_bounded(&layout, &root, heads, bytes)
+                .await
+                .is_err(),
+            "mode {mode}"
+        );
+        if mode == 0 {
+            assert!(store.reads.lock().unwrap().is_empty());
+        }
+    }
+}
+
+#[tokio::test]
+async fn bounded_ref_capture_accounts_for_activation_bodies_in_the_same_budget() {
+    let (layout, root, store, _, _) = prepared_head_fixture().await;
+    store.replacements.lock().unwrap().clear();
+    let heads = store
+        .inner
+        .list(Some(&layout.capsule_ref_heads_prefix()))
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    let budget = heads.iter().map(|meta| meta.size).sum::<u64>();
+    assert!(
+        capture_ref_heads_bounded(&layout, &root, 10, budget)
+            .await
+            .is_err()
+    );
+    assert!(
+        capture_ref_heads_bounded(&layout, &root, 10, budget + 16 * 1024)
+            .await
+            .is_ok()
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn bounded_ref_capture_keeps_stability_validation_and_list_optional_tokens() {
+    let (layout, root, store) = fixture(Identity::Absent, false, false).await;
+    store.replacements.lock().unwrap().clear();
+    assert_eq!(
+        capture_ref_heads_bounded(&layout, &root, 10, 16 * 1024)
+            .await
+            .unwrap()
+            .0
+            .len(),
+        2
+    );
+    let (layout, root, _) = fixture(Identity::ETag, false, true).await;
+    assert!(
+        capture_ref_heads_bounded(&layout, &root, 10, 1024 * 1024)
+            .await
+            .is_err()
+    );
 }

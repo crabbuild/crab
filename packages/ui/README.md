@@ -49,6 +49,26 @@ sending. Unknown outcomes retain the original request ID and fields. Import
 checkpoints exclude source tokens; recovery may require re-entering a token.
 An unavailable status does not authorize starting a different import.
 
+Legacy digest-only imports expose a typed blocked recovery reason and keep the
+original request export and status link. They require offline operator inspection;
+a Git-format upgrade cannot recreate a missing original ref map. Only an
+authoritative `abandoned` job permits **Review a new import**. That explicit action
+preserves one abandoned nonsecret submission in the existing recovery envelope,
+then opens an editable fresh form. Submit allocates a distinct UUID. A timeout,
+denial or unknown status never replaces the original intent.
+
+The format-2 local envelope has one current slot and one abandoned slot, bounded
+together at 288 KiB. The exact format-1 request value from existing preview user
+data is decoded read-only and wrapped only by an explicit save/archive action;
+its body/account/organization/source UUID stay unchanged. Unknown or malformed
+raw data remains exportable and blocks writes. Exact acknowledgements clear only
+the matching current UUID, preserving the abandoned original and any newer
+request. A second archive requires explicit export or discard of the existing
+LOCAL copy; neither action deletes its server job, root or payloads. Source tokens
+are never persisted/exported and must be re-entered. Organization links use the
+existing import-status deep link; personal archived links expose authenticated
+JSON status evidence, not a separate UI job page.
+
 **Saved team drafts** and **Saved project drafts** remain available above route
 content when organization, repository, or project reads are denied. They export
 each original record independently, including unreadable formats, and discard

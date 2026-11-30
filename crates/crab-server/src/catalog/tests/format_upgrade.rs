@@ -122,9 +122,7 @@ async fn offline_format_upgrade_rejects_missing_addresses_and_cancelled_targets_
         catalog
             .upgrade_repository_format("team", "project", &cancel)
             .await,
-        Err(CatalogError::FormatUpgrade(
-            crab_remote::checkpoint::CheckpointError::Cancelled
-        ))
+        Err(CatalogError::FormatUpgrade(source)) if matches!(source.as_ref(), crab_remote::checkpoint::CheckpointError::Cancelled)
     ));
     assert_eq!(
         crab_metadata::capsule_protocol::load_root(&layout)

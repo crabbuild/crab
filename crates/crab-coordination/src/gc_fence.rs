@@ -19,6 +19,7 @@ use crate::push_lock::{
     store_error, update,
 };
 
+mod inspection;
 #[cfg(test)]
 mod renewal_tests;
 mod state;
@@ -27,6 +28,7 @@ mod sweep;
 mod tests;
 mod upgrade;
 mod writer;
+pub use inspection::{CoordinationHolderKind, DomainInspection, inspect_domain};
 use state::*;
 pub use upgrade::upgrade_gc_fence;
 

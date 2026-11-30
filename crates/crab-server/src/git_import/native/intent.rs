@@ -72,18 +72,18 @@ impl<G> SourceIntent<G> {
 impl<G: Admit> Admit for SourceIntent<G> {
     fn admit(&mut self, oid: ObjectId, kind: Kind, data: &[u8]) -> Result<(), SinkError> {
         self.graph.admit(oid, kind, data)?;
-        if kind == Kind::Blob && matches!(crab_git::classify(data), PointerKind::Crab(_)) {
-            if self
+        if kind == Kind::Blob
+            && matches!(crab_git::classify(data), PointerKind::Crab(_))
+            && self
                 .candidates
                 .insert(oid, data.len() as u64)
                 .is_some_and(|size| size != data.len() as u64)
-            {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    "literal Git blob length differs from authenticated catalog",
-                )
-                .into());
-            }
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "literal Git blob length differs from authenticated catalog",
+            )
+            .into());
         }
         Ok(())
     }

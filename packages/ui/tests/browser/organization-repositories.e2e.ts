@@ -981,3 +981,195 @@ for (const visibility of ["private", "public"] as const) {
     page,
   }) => chooseOrganizationFork(page, visibility));
 }
+
+test("legacy import keeps its exact evidence through offline retirement and explicit replacement", async ({
+  page,
+}) => {
+  const organization = "01900000-0000-7000-8000-000000000080";
+  const actor = "01900000-0000-7000-8000-000000000081";
+  const owner = "retained-imports";
+  const orgApi = `/api/organizations/${organization}`;
+  const orgPage = `/-/organizations/${organization}?tab=repositories`;
+  const imports = `${orgApi}/repositories/imports/git`;
+  const source = "https://github.com/example/widgets.git";
+  const submitted: {
+    request_id: string;
+    source: string;
+    name: string;
+    visibility: string;
+    token?: string;
+  }[] = [];
+  let retired = false;
+  let allowed = true;
+  await page.route("**/api/**", (route) => {
+    const request = route.request();
+    const { pathname } = new URL(request.url());
+    if (pathname === "/api/session")
+      return route.fulfill({
+        json: {
+          authenticated: true,
+          csrf: "fixture-csrf",
+          mode: "oidc",
+          user: { issuer: "https://id.example", subject: actor, name: "Alice" },
+        },
+      });
+    if (pathname === orgApi)
+      return route.fulfill({
+        json: {
+          organization: {
+            id: organization,
+            handle: owner,
+            name: "Retained Imports",
+            description: "",
+            version: 1,
+          },
+          actor,
+          role: "owner",
+          can_create: true,
+        },
+      });
+    if (pathname === `${orgApi}/repositories/creation`)
+      return route.fulfill({
+        json: { visibilities: ["private"], properties: [] },
+      });
+    if (pathname === "/api/repos")
+      return route.fulfill({ json: { repositories: [], next: null } });
+    if (pathname === imports && request.method() === "POST") {
+      const body = request.postDataJSON();
+      expect(body.source).toBe(source);
+      expect(body.name).toBe("widgets");
+      submitted.push(body);
+      const replacement = submitted.length > 1;
+      return route.fulfill({
+        status: 202,
+        json: {
+          id: body.request_id,
+          source,
+          owner,
+          name: "widgets",
+          visibility: "private",
+          state: replacement ? "interrupted" : "failed",
+          resumable: replacement,
+          ...(replacement ? {} : { recovery: "legacy_snapshot_unavailable" }),
+          message: replacement
+            ? "Replacement retained"
+            : "Legacy snapshot unavailable; original evidence retained",
+        },
+      });
+    }
+    const original = submitted[0];
+    if (original && pathname === `${imports}/${original.request_id}`) {
+      if (!allowed)
+        return route.fulfill({
+          status: 404,
+          json: { error: { message: "Import job not found" } },
+        });
+      return route.fulfill({
+        json: {
+          id: original.request_id,
+          source,
+          owner,
+          name: "widgets",
+          visibility: "private",
+          state: retired ? "abandoned" : "failed",
+          resumable: false,
+          ...(retired ? {} : { recovery: "legacy_snapshot_unavailable" }),
+          message: retired
+            ? "Offline operator retired this unpublished reservation"
+            : "Legacy snapshot unavailable; original evidence retained",
+        },
+      });
+    }
+    const replacement = submitted[1];
+    if (replacement && pathname === `${imports}/${replacement.request_id}`)
+      return route.fulfill({
+        json: {
+          id: replacement.request_id,
+          source,
+          owner,
+          name: "widgets",
+          visibility: "private",
+          state: "interrupted",
+          resumable: true,
+          message: "Replacement retained",
+        },
+      });
+    if (pathname.startsWith(imports) && pathname.endsWith("/resume"))
+      throw new Error(
+        "Legacy/abandoned jobs must never be resumed by the browser",
+      );
+    return route.fulfill({
+      status: 404,
+      json: { error: { message: "Fixture route unavailable" } },
+    });
+  });
+  await page.goto(orgPage);
+  await page.getByRole("button", { name: "Import from Git" }).click();
+  await page.getByLabel("Git source").fill(source);
+  await page.getByLabel("Source token").fill("initial-source-secret");
+  await page.getByRole("button", { name: "Start import", exact: true }).click();
+  await expect(
+    page.getByText("Legacy snapshot unavailable; original evidence retained"),
+  ).toBeVisible();
+  await expect(page.getByRole("button", { name: "Resume import" })).toHaveCount(
+    0,
+  );
+  await expect(
+    page.getByRole("button", { name: "Start another import" }),
+  ).toHaveCount(0);
+  const originalId = submitted[0]!.request_id;
+  const originalExport = await page
+    .getByRole("link", { name: "Export import submission", exact: true })
+    .getAttribute("href");
+  expect(originalExport).not.toContain("initial-source-secret");
+  allowed = false;
+  await page.reload();
+  await expect(page.getByRole("alert")).toContainText("Import job not found");
+  await expect(
+    page.getByRole("link", { name: "Export import submission", exact: true }),
+  ).toHaveAttribute("href", originalExport!);
+  await expect(
+    page.getByRole("button", { name: "Review a new import" }),
+  ).toHaveCount(0);
+  expect(submitted).toHaveLength(1);
+  allowed = true;
+  retired = true;
+  await page.getByRole("button", { name: "Check import status" }).click();
+  await expect(
+    page.getByRole("button", { name: "Review a new import" }),
+  ).toBeVisible();
+  await page.getByRole("button", { name: "Review a new import" }).click();
+  await expect(page.getByLabel("Source token")).toHaveValue("");
+  await expect(
+    page.getByRole("link", { name: "Export abandoned submission" }),
+  ).toHaveAttribute("href", originalExport!);
+  await expect(
+    page.getByRole("link", { name: "Original import status" }),
+  ).toHaveAttribute("href", `${orgPage}&import=${originalId}`);
+  await page.reload();
+  await page.getByRole("button", { name: "Import from Git" }).click();
+  await expect(
+    page.getByRole("link", { name: "Export abandoned submission" }),
+  ).toHaveAttribute("href", originalExport!);
+  expect(submitted).toHaveLength(1);
+  await page.getByLabel("Git source").fill(source);
+  await page.getByLabel("Repository name").fill("widgets");
+  await page.getByLabel("Source token").fill("fresh-source-secret");
+  await page.getByRole("button", { name: "Start import", exact: true }).click();
+  await expect(
+    page.getByText("Replacement retained", { exact: true }),
+  ).toBeVisible();
+  expect(submitted).toHaveLength(2);
+  expect(submitted[1]!.request_id).not.toBe(originalId);
+  expect(submitted[1]!.token).toBe("fresh-source-secret");
+  await page.reload();
+  await expect(
+    page.getByText("Replacement retained", { exact: true }),
+  ).toBeVisible();
+  await expect(
+    page.getByRole("link", { name: "Export abandoned submission" }),
+  ).toHaveAttribute("href", originalExport!);
+  await expect(page.getByLabel("Source token")).toHaveValue("");
+  expect(submitted).toHaveLength(2);
+  await expectNoAccessibilityViolations(page);
+});

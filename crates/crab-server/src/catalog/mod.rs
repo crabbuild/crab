@@ -4,6 +4,7 @@ pub(crate) mod collaborators;
 pub(crate) mod deletion;
 pub(crate) mod description;
 pub(crate) mod forking;
+pub mod import_recovery;
 pub(crate) mod membership_changes;
 pub(crate) mod outside_removal;
 mod read;
@@ -27,6 +28,17 @@ use crate::{
     storage_root::{POLICY_LEASE_RESOURCE, POLICY_LEASE_TTL, StorageRoot},
 };
 
+fn stable_identity(value: &ETag) -> bool {
+    value
+        .e_tag
+        .as_deref()
+        .is_some_and(|s| !s.is_empty() && !s.starts_with("W/"))
+        || value
+            .version
+            .as_deref()
+            .is_some_and(|s| !s.is_empty() && s != "null")
+}
+
 const SCHEMA_VERSION: u32 = 3;
 const MAX_CATALOG_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_REPOSITORIES: usize = 10_000;
@@ -36,6 +48,12 @@ const MEMBERSHIP_AUDIT_RELATIVE_PREFIX: &str = ".crab/http-server/v1/audit/membe
 
 #[derive(Debug, thiserror::Error)]
 pub enum CatalogError {
+    #[error("offline import recovery was cancelled")]
+    RecoveryCancelled,
+    #[error("offline import coordination inspection failed")]
+    RecoveryCoordination(#[source] crab_coordination::CoordinationError),
+    #[error("durable import recovery evidence could not be read")]
+    ImportJob(#[source] Box<dyn std::error::Error + Send + Sync>),
     #[error("repository catalog storage failed")]
     Storage(#[from] StorageError),
     #[error("repository catalog encoding failed")]
@@ -55,13 +73,19 @@ pub enum CatalogError {
     #[error("repository content validation failed")]
     Read(#[from] crab_read::ReadError),
     #[error("repository format upgrade failed")]
-    FormatUpgrade(#[from] crab_remote::checkpoint::CheckpointError),
+    FormatUpgrade(#[source] Box<crab_remote::checkpoint::CheckpointError>),
     #[error(
         "repository has no existing Git root; restore it or resume repository creation/import before retrying"
     )]
     UpgradeRootMissing(#[source] StorageError),
     #[error("organization access publication lease failed")]
     AccessLease(#[source] crab_remote::publication::Error),
+}
+
+impl From<crab_remote::checkpoint::CheckpointError> for CatalogError {
+    fn from(source: crab_remote::checkpoint::CheckpointError) -> Self {
+        Self::FormatUpgrade(Box::new(source))
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -185,6 +209,8 @@ pub struct CatalogDocument {
     pub repositories: Vec<CatalogRecord>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) deleted_repositories: Vec<deletion::DeletedRepository>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) retired_imports: Vec<import_recovery::RetiredImport>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub membership_audit_head: Option<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -318,6 +344,7 @@ impl Default for CatalogDocument {
             version: 0,
             repositories: Vec::new(),
             deleted_repositories: Vec::new(),
+            retired_imports: Vec::new(),
             membership_audit_head: None,
             organization_audit_heads: BTreeMap::new(),
             pending_membership_audit: None,
@@ -353,7 +380,10 @@ impl CatalogDocument {
 
     fn validate(&self, root: &StorageRoot) -> Result<(), CatalogError> {
         if self.schema_version != SCHEMA_VERSION
-            || self.repositories.len() + self.deleted_repositories.len() > MAX_REPOSITORIES
+            || self.repositories.len()
+                + self.deleted_repositories.len()
+                + self.retired_imports.len()
+                > MAX_REPOSITORIES
             || self
                 .pending_membership_changes
                 .iter()
@@ -499,6 +529,7 @@ impl CatalogDocument {
         self.validate_renames(&mut names)?;
         self.validate_transfers()?;
         self.validate_deletions(root, &records, &mut prefixes)?;
+        self.validate_retired_imports(root, &mut prefixes)?;
         Ok(())
     }
 
@@ -1260,6 +1291,8 @@ impl CatalogStore {
         default_branch: &str,
         require_identity: bool,
     ) -> Result<(), CatalogError> {
+        self.require_unretired(record.id, &record.prefix).await?;
+
         let runtime = record.runtime_config(&self.root, default_branch)?;
         crate::config::validate_repository(&runtime)
             .map_err(|_| CatalogError::Invalid("repository record failed validation"))?;
@@ -1318,6 +1351,7 @@ impl CatalogStore {
             transfer: None,
             mirror: None,
         };
+        self.require_unretired(record.id, &record.prefix).await?;
         let runtime = record.runtime_config(&self.root, "main")?;
         crate::config::validate_repository(&runtime)
             .map_err(|_| CatalogError::Invalid("repository record failed validation"))?;
@@ -1626,6 +1660,13 @@ impl CatalogStore {
         pending: RepositoryApplicationState,
     ) -> Result<bool, CatalogError> {
         let (document, _) = self.load().await?;
+        if document
+            .retired_imports
+            .iter()
+            .any(|entry| entry.repository.id == repository)
+        {
+            return Err(CatalogError::Conflict);
+        }
         let state = document
             .repositories
             .iter()
@@ -1658,6 +1699,13 @@ impl CatalogStore {
     ) -> Result<CatalogRecord, CatalogError> {
         for _ in 0..MAX_CAS_ATTEMPTS {
             let (mut document, etag) = self.load_for_mutation().await?;
+            if document
+                .retired_imports
+                .iter()
+                .any(|entry| entry.repository.id == repository)
+            {
+                return Err(CatalogError::Conflict);
+            }
             let record = document
                 .repositories
                 .iter_mut()
@@ -1791,6 +1839,9 @@ impl CatalogStore {
                 .any(|existing| existing.id == record.id || existing.prefix == record.prefix)
                 || document.deleted_repositories.iter().any(|deleted| {
                     deleted.repository.id == record.id || deleted.repository.prefix == record.prefix
+                })
+                || document.retired_imports.iter().any(|retired| {
+                    retired.repository.id == record.id || retired.repository.prefix == record.prefix
                 })
             {
                 return Err(CatalogError::Conflict);

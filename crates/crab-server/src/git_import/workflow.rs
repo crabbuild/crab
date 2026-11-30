@@ -6,7 +6,7 @@ use uuid::Uuid;
 
 use super::{
     FetchGrant, ForkSource, ImportAccount, ImportContext, ImportError, InternalGit,
-    OrganizationDestination,
+    OrganizationDestination, ReceiveGrant,
     git::{configure_git, default_branch, mirror_refs, mirror_size, push_mirror, run_git},
     jobs, native,
     remote::Remote,
@@ -46,7 +46,7 @@ pub(super) async fn run_import(
             job.update(jobs::State::Running, "Checking import progress")
                 .await?;
             let catalog = server.catalog().ok_or(ImportError::Unavailable)?;
-            let repository_id = account.jobs(catalog.root()).repository_id(id);
+            let repository_id = account.jobs(&catalog).repository_id(id)?;
             import_repository(
                 &server,
                 &context,
@@ -103,6 +103,9 @@ pub(super) async fn run_import(
                     "The import did not finish. Resume this job to continue."
                 }
                 ImportError::Busy => "Import storage is busy; retry shortly",
+                ImportError::LegacySnapshotUnavailable => {
+                    "The original ref snapshot is unavailable. Ask an operator to inspect offline recovery; the original job is retained."
+                }
                 ImportError::SourceChanged => {
                     "The source refs changed. Restore the original source snapshot before resuming."
                 }
@@ -185,8 +188,9 @@ pub(super) async fn import_repository(
         }
         let snapshot = job
             .snapshot()
-            .await
+            .await?
             .ok_or(ImportError::DestinationChanged)?;
+        job.require_full_capture().await?;
         if let Some(owner) = organization {
             owner
                 .initialize_properties(server, job, record.id, &request.properties)
@@ -212,9 +216,38 @@ pub(super) async fn import_repository(
             .await;
         }
         if !view.refs().is_empty()
-            || view.head().strip_prefix("refs/heads/") != Some(&snapshot.default_branch)
+            || view.head().strip_prefix("refs/heads/") != Some(snapshot.default_branch())
         {
             return Err(ImportError::DestinationChanged);
+        }
+    }
+    job.require_full_capture().await?;
+    if job.snapshot().await?.is_none() {
+        // A new-format pre-pin crash may capture once only if no durable
+        // destination or Git staging exists. A partial prior attempt is not a new intent.
+        let root = catalog.root();
+        let prefix = root
+            .repository_prefix(&format!("git-imports/{id}"))
+            .map_err(ImportError::Setup)?;
+        if document
+            .repositories
+            .iter()
+            .any(|record| record.id == id || record.prefix == format!("git-imports/{id}"))
+            || root
+                .store
+                .list_prefix_bounded(&object_store::path::Path::from(format!("{prefix}/")), 1)
+                .await?
+                .is_none_or(|keys| !keys.is_empty())
+        {
+            return Err(ImportError::DestinationChanged);
+        }
+        let staging = root.path(&format!(
+            ".crab/http-server/v1/git-imports/staging/{id}.pack"
+        ));
+        match root.store.head(&staging).await {
+            Ok(_) => return Err(ImportError::DestinationChanged),
+            Err(crab_storage::StorageError::NotFound { .. }) => {}
+            Err(error) => return Err(error.into()),
         }
     }
     if request.fork_source.is_none() {
@@ -302,16 +335,29 @@ pub(super) async fn import_repository(
                 None => (request.source.as_str(), None),
             };
             let key = key.as_ref().map(|value| value.as_str());
-            let mut clone = Command::new("git");
-            clone.args(["clone", "--quiet"]);
-            if request.default_branch_only {
-                clone.args(["--bare", "--single-branch", "--no-tags"]);
+            let saved = job.snapshot().await?;
+            if let Some(snapshot) = &saved {
+                super::git::fetch_snapshot(
+                    &mirror,
+                    source,
+                    &snapshot.discovered()?,
+                    request.token.as_deref(),
+                    key,
+                    cancellation,
+                )
+                .await?;
             } else {
-                clone.arg("--mirror");
+                let mut clone = Command::new("git");
+                clone.args(["clone", "--quiet"]);
+                if request.default_branch_only {
+                    clone.args(["--bare", "--single-branch", "--no-tags"]);
+                } else {
+                    clone.arg("--mirror");
+                }
+                clone.arg("--").arg(source).arg(&mirror);
+                configure_git(&mut clone, request.token.as_deref(), key);
+                run_git(clone, cancellation, key.or(request.token.as_deref()), None).await?;
             }
-            clone.arg("--").arg(source).arg(&mirror);
-            configure_git(&mut clone, request.token.as_deref(), key);
-            run_git(clone, cancellation, key.or(request.token.as_deref())).await?;
             let source_view = fork_source.as_ref().map(|(_, _, view)| view.clone());
             drop(fork_source);
 
@@ -346,8 +392,20 @@ pub(super) async fn import_repository(
                     "The default-branch clone contains extra refs".into(),
                 ));
             }
-            let snapshot = jobs::Snapshot::new(branch, &refs);
-            job.pin(&snapshot).await?;
+            let discovered = native::Discovered {
+                head: branch,
+                refs,
+                peeled: super::git::mirror_peeled(&mirror, cancellation).await?,
+            };
+            let snapshot = match saved {
+                Some(snapshot) => snapshot,
+                None => {
+                    let snapshot = job.capture(&discovered).await?;
+                    job.pin(&snapshot).await?;
+                    snapshot
+                }
+            };
+            let refs = &discovered.refs;
             job.update(jobs::State::Running, "Preparing Crab repository")
                 .await?;
             let record = reserve_destination(
@@ -384,18 +442,15 @@ pub(super) async fn import_repository(
                 &format!("{publication} ({} refs)", refs.len()),
             )
             .await?;
-            publish_snapshot(
-                context,
-                job,
-                snapshot.clone(),
+            let receive = ReceiveGrant::new(
                 repository,
-                &mirror,
-                cancellation,
+                Arc::clone(job),
+                snapshot.clone(),
                 organization,
                 fork.clone(),
                 source_view,
-            )
-            .await?;
+            );
+            publish_snapshot(context, receive, &mirror, cancellation).await?;
             finish_destination(
                 server,
                 &catalog,
@@ -428,9 +483,16 @@ async fn import_source(
     let organization = account.organization;
     job.update(jobs::State::Running, "Reading Git refs").await?;
     let remote = Remote::new(&request.source, request.token.as_deref())?;
-    let discovered = native::discover(&remote).await?;
-    let snapshot = jobs::Snapshot::new(discovered.head.clone(), &discovered.refs);
-    job.pin(&snapshot).await?;
+    let snapshot = match job.snapshot().await? {
+        Some(snapshot) => snapshot,
+        None => {
+            let discovered = native::discover(&remote).await?;
+            let snapshot = job.capture(&discovered).await?;
+            job.pin(&snapshot).await?;
+            snapshot
+        }
+    };
+    let discovered = snapshot.discovered()?;
     job.update(jobs::State::Running, "Preparing Crab repository")
         .await?;
     let record = reserve_destination(
@@ -496,6 +558,7 @@ async fn import_source(
         .await?;
     let rules = ImportRules::load(server, &repository, organization, None).await?;
     native::publish(
+        job,
         &repository,
         &staged,
         &staging,
@@ -523,7 +586,7 @@ pub(super) async fn open_destination(
         return Err(ImportError::DestinationChanged);
     }
     catalog
-        .initialize_git(record, &snapshot.default_branch, true)
+        .initialize_git(record, snapshot.default_branch(), true)
         .await
         .map_err(ImportError::Catalog)?;
     crate::repository::catalog::materialize_record(catalog, record)
@@ -534,24 +597,14 @@ pub(super) async fn open_destination(
 
 pub(super) async fn publish_snapshot(
     context: &ImportContext,
-    job: &Arc<jobs::Writer>,
-    snapshot: jobs::Snapshot,
-    repository: Arc<Repository>,
+    receive: ReceiveGrant,
     mirror: &Path,
     cancellation: &CancellationToken,
-    organization: Option<OrganizationDestination>,
-    fork: Option<Arc<ForkSource>>,
-    source_view: Option<(Uuid, crab_read::capsule_protocol::CapsuleRepositoryView)>,
 ) -> Result<(), ImportError> {
-    job.verify().await?;
-    let grant = context.begin_repository(
-        Arc::clone(&repository),
-        Arc::clone(job),
-        snapshot.clone(),
-        organization,
-        fork,
-        source_view,
-    );
+    receive.writer.verify().await?;
+    let repository = Arc::clone(&receive.repository);
+    let snapshot = receive.snapshot.clone();
+    let grant = context.register(InternalGit::Receive(Arc::new(receive)));
     let destination = context.destination_url(&repository.config.owner, &repository.config.name);
     let pushed = push_mirror(
         mirror,

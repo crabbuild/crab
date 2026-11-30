@@ -813,10 +813,14 @@ fn lease_expired(payload: &PushLockPayload, last_modified: i64, backend_now: i64
         .is_some_and(|expires| expires <= backend_now)
 }
 
+pub(crate) fn backend_clock_path(anchor: &Path) -> Path {
+    Path::from(format!("{}/clock", anchor.as_ref()))
+}
+
 pub(crate) async fn backend_unix_time(store: &Arc<dyn ObjectStore>, anchor: &Path) -> Result<i64> {
     // One reusable clock object supplies backend time without leaking a key
     // for every blocked contender when cleanup fails.
-    let probe = Path::from(format!("{}/clock", anchor.as_ref()));
+    let probe = backend_clock_path(anchor);
     store
         .put(&probe, Bytes::new().into())
         .await
