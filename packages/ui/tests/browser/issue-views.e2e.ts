@@ -225,3 +225,22 @@ test("private Views remain usable in dark mode on mobile", async ({ page }) => {
     375,
   );
 });
+
+test("long view names and queries wrap within the mobile list", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 375, height: 844 });
+  await fixture(page);
+  await page.goto("/team/project/issues/views");
+  await page.getByRole("button", { name: "New view", exact: true }).click();
+  const name = "A".repeat(80);
+  await page.getByLabel("View name", { exact: true }).fill(name);
+  await page
+    .getByLabel("Issue filters", { exact: true })
+    .fill("word".repeat(60));
+  await page.getByRole("button", { name: "Save view", exact: true }).click();
+  await expect(page.getByRole("link", { name, exact: true })).toBeVisible();
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(
+    375,
+  );
+});

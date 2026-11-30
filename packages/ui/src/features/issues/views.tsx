@@ -284,7 +284,7 @@ export function IssueViews({
                         className="size-4 shrink-0"
                         aria-hidden="true"
                       />
-                      <span className="break-words">{view.name}</span>
+                      <span className="min-w-0 break-words">{view.name}</span>
                     </Link>
                     <p className="mt-1 mb-0 break-words text-sm text-muted-foreground">
                       {view.query}
