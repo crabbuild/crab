@@ -14,7 +14,16 @@ account/resource authority, explicit retained preparation and platform
 GitHub/OIDC connection login/linking are implemented. Tenant-owned login,
 scoped SCIM, credential approvals and managed service delivery remain later work.
 
-Native05 passed **925 cases with zero failures and 60 ignored across 985 unique
+Latest merge checkpoint incorporates `crab-v2` at `3add2824d122`: 71 UI browser
+cases and 25 units passed with full UI typecheck/format/build; 244 selected native
+cases and the tenant CLI parser passed; seven embedded journeys passed across
+the merged candidate and its three-test-only browser-driver successor. The normal
+server/CLI/LFS build passed in 267.609s. Failed initial selector receipts remain
+recorded. See the [merged qualification](crab-server-identity-progress.md#merged-crab-v2-qualification)
+for source/binary scopes; this does not close the baseline lint or enterprise
+gates. The following Native05/LFS counts are historical, not current coverage.
+
+Historical Native05 passed **925 cases with zero failures and 60 ignored across 985 unique
 selections**, including all seven actual embedded-browser journeys: member
 editor, private issue views, fresh-OIDC/GitHub linking and same-account write,
 organization invitation/consent/removal, Project conflict/exact retry/history,
@@ -27,7 +36,7 @@ enterprise deployment qualification.
 
 The separate integrated UI receipt passed full typecheck, formatting, **25 units**,
 production build and **58 mocked-HTTP Playwright cases**; its **896 source/bundle
-inputs** still match this native candidate. Server Clippy06 completed in
+inputs** matched that historical native candidate. Server Clippy06 completed in
 **170.006s**, exit **101**, with zero related source-located findings; its full
 gate **failed** on four unchanged baseline findings (five emissions). Two
 unlocated `rust-objcopy` SIGABRT strip warnings are reported separately. The CLI

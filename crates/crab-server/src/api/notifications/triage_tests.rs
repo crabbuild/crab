@@ -363,11 +363,10 @@ async fn native_browser_saves_completes_and_restores_an_inbox_conversation() {
         ])
         .await;
     browser
-        .run(&[
-            "select",
-            "select[aria-label='Bulk notification action']",
+        .choose_select(
+            "button[role=combobox][aria-label='Bulk notification action']",
             "done",
-        ])
+        )
         .await;
     click("button", "Apply to selected").await;
     browser

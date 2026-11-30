@@ -8,6 +8,51 @@ Execution: [phased plan](crab-server-identity-plan.md).
 Current working tree: **implementation in progress; not deployable or qualified
 for enterprise support**.
 
+## Merged crab-v2 qualification
+
+Integrated `origin/crab-v2` at `3add2824d122f106ff98cbefb37187cd95989f7a`.
+The merge preserves the updated Views/comment/notification UI and all private
+account-scoped request loaders. The merged candidate is `7b3e6bdd10c`, followed
+by three browser-driver corrections confined to `cfg(test)` modules. No product
+Rust, provider, UI, dependency or generated-contract behavior changed in those
+corrections; all original authorization/privacy/native-state assertions remain.
+
+Source-pinned results:
+
+- UI: **71 browser cases, zero failures/skips/flaky cases**, **25 unit cases**,
+  full typecheck/format and production build. All **490 source and 411 embedded
+  asset inputs** stayed unchanged.
+- Native: combined library/CLI test build **433.903s**, then **244 library cases,
+  zero failures**, plus the tenant CLI parser. Nine browser cases were explicitly
+  ignored by this finite selection. All **6,148 inputs** stayed unchanged.
+- Seven separately selected embedded-browser journeys: four passed on the merged
+  binary (private Views, both edit-history cases, fresh OIDC → GitHub linking and
+  same-account native write). Three initially failed stale browser-driver
+  selectors/readiness. The successor rebuilt the test binary in **231.956s**;
+  comment moderation (**8.418s**), saved notification filters (**24.269s**) and
+  notification triage (**7.618s**) all passed. Canonical browser contracts passed
+  again. The initial failures remain recorded; counts are not one changed-binary
+  run and the other ignored journeys were not executed by this packet.
+- Normal combined server/CLI/LFS build: **267.609s**, then both binary help commands
+  and tenant qualification command help passed. Production source/assets match
+  the native candidate; the successor differs only in the three test modules.
+
+Receipt owners: `phase3-base-ui-qualification-02`,
+`phase3-base-native-qualification-01`, `phase3-base-browser-qualification-01`,
+`phase3-base-selector-qualification-02`, `phase3-base-product-build-01`.
+Merged library executable:
+`7c72ad99d1b75131834e2aa3107457bf9e32e3e25fc81b29bab36f3bed39f352`;
+test-only successor:
+`bd2f8725f21c5861d9aacfa084a87a2b7c9bee9dcf870e3da20d59a9d3315b77`.
+Normal server:
+`1f03bfbe0a3bf3df28405630fee9b79a6b187c88f9449e66a394901134ff899f`;
+CLI:
+`737e79b88a38fa32000d87ebdfc9ef5e10c7c140341e7ff3e7e291bca08d9317`.
+
+The server-wide baseline lint failure below remains open; this merge packet does
+not claim a fresh lint pass. Required tenant SSO, credential/worker enforcement,
+scoped SCIM and enterprise release qualification remain separate work.
+
 ## Tenant-owned connection qualification packet
 
 The source-pinned combined successor passed: **236 library cases, zero failed**,

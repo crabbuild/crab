@@ -305,7 +305,21 @@ async fn embedded_browser_hides_reveals_and_restores_an_issue_comment() {
     browser.run(&["reload"]).await;
     click("Show comment").await;
     browser.run(&["wait", "--text", BODY]).await;
-    click("Comment #1 actions").await;
+    browser
+        .run(&["wait", "button[aria-label='Comment #1 actions']"])
+        .await;
+    browser
+        .run(&[
+            "find",
+            "role",
+            "button",
+            "click",
+            "--name",
+            "Comment #1 actions",
+            "--exact",
+        ])
+        .await;
+    browser.run(&["wait", "[role=menu]"]).await;
     assert!(!browser.run(&["snapshot"]).await.contains("Unhide comment"));
     browser.run(&["press", "Escape"]).await;
 
