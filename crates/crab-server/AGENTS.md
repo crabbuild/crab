@@ -456,6 +456,10 @@ durable membership afterward. `api/issues/view.rs` owns issue/comment JSON
 presentation. Issue content edit admission separates author or Moderate
 authority from Triage state changes. The native transaction attributes edits
 to the current editor while preserving the original author.
+`cells/directory/issue_views.rs` owns account-private issue searches keyed by
+account and repository UUID, with collection versions retained after deletion.
+`api/issues/views/` derives both scopes from authentication/current repository
+access; read membership permits saving a private view.
 `cells/directory/saved_replies.rs` owns account-private versioned snippets.
 Its HTTP handlers derive the account from the browser session.
 `cells/repository/collaboration/attachments.rs` owns draft reservations,

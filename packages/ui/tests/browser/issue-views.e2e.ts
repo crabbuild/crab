@@ -1,0 +1,227 @@
+import { expect, test, type Page } from "@playwright/test";
+import { fulfillIdleReads } from "./fixtures";
+import {
+  expectNoAccessibilityViolations,
+  selectDarkTheme,
+} from "./accessibility";
+
+type View = {
+  id: string;
+  name: string;
+  query: string;
+  sort: string;
+  direction: string;
+};
+type Collection = { version: number; items: View[] };
+async function fixture(
+  page: Page,
+  options?: { loseReply?: boolean; conflict?: boolean },
+) {
+  let collection: Collection = { version: 0, items: [] };
+  let loseReply = options?.loseReply ?? false;
+  const writes: Collection[] = [];
+  const searches: URL[] = [];
+  const unexpected: string[] = [];
+  const repo = {
+    id: "00000000-0000-4000-8000-000000000099",
+    owner: "team",
+    name: "project",
+    description: "",
+    access: "write",
+    can_admin: true,
+    can_maintain: true,
+    archived: false,
+    archive_version: 0,
+    protection_version: 0,
+    protected_branches: [],
+  };
+  await page.route("**/api/**", async (route) => {
+    if (await fulfillIdleReads(route)) return;
+    const url = new URL(route.request().url());
+    const path = url.pathname;
+    if (path === "/api/session")
+      return route.fulfill({
+        json: { authenticated: true, mode: "local", user: null, csrf: null },
+      });
+    if (path === "/api/repos")
+      return route.fulfill({ json: { repositories: [repo] } });
+    if (path.endsWith("/issue-views")) {
+      if (route.request().method() === "GET")
+        return route.fulfill({ json: collection });
+      const body = route.request().postDataJSON() as Collection;
+      expect(route.request().headers()["x-crab-repository-id"]).toBe(repo.id);
+      writes.push(body);
+      if (options?.conflict)
+        return route.fulfill({
+          status: 409,
+          json: {
+            error: {
+              code: "conflict",
+              message: "Views changed in another session",
+            },
+          },
+        });
+      if (JSON.stringify(collection.items) !== JSON.stringify(body.items)) {
+        expect(body.version).toBe(collection.version);
+        collection = { version: body.version + 1, items: body.items };
+      }
+      if (loseReply) {
+        loseReply = false;
+        return route.abort("connectionreset");
+      }
+      return route.fulfill({ json: collection });
+    }
+    if (path.endsWith("/issues/pins"))
+      return route.fulfill({
+        json: {
+          version: 0,
+          items: [
+            {
+              number: 1,
+              title: "Pinned issue",
+              state: "open",
+              state_reason: null,
+              author: { name: "Alice", profile: null },
+              created_at: 1700000000000,
+              comment_count: 0,
+            },
+          ],
+          can_manage: false,
+        },
+      });
+    if (path.endsWith("/issues")) {
+      searches.push(url);
+      return route.fulfill({
+        json: {
+          repository_id: repo.id,
+          can_bulk_edit: false,
+          items: [],
+          next: null,
+          counts: { open: 0, closed: 0, merged: 0 },
+          matching: 0,
+          authored_by_me: false,
+          assigned_to_me: false,
+          review_requested_from_me: false,
+          navigation: { kind: "results" },
+        },
+      });
+    }
+    unexpected.push(path);
+    return route.fulfill({
+      status: 404,
+      json: { error: { message: `Unexpected ${path}` } },
+    });
+  });
+  return { writes, searches, unexpected, state: () => collection };
+}
+
+for (const width of [1740, 375])
+  test(`private views save current filters, recover a lost reply, and survive reload at ${width}px`, async ({
+    page,
+  }) => {
+    await page.setViewportSize({ width, height: 1000 });
+    const f = await fixture(page, { loseReply: true });
+    await page.goto(
+      "/team/project/issues?q=is%3Aissue+is%3Aopen+label%3Abug&sort=updated&direction=asc",
+    );
+    const heading = page.locator(".issues-heading");
+    const pinned = page.getByRole("region", { name: "Pinned issues" });
+    await expect(pinned).toBeVisible();
+    const a = await heading.boundingBox(),
+      b = await pinned.boundingBox();
+    expect(b!.y - a!.y - a!.height).toBeGreaterThanOrEqual(16);
+    const nav = page.getByRole("navigation", { name: "Issue navigation" });
+    const planning = nav.getByRole("group", { name: "Planning" });
+    await expect(planning.getByRole("link")).toHaveText([
+      "Views",
+      "Projects",
+      "Milestones",
+      "Labels",
+    ]);
+    const mentioned = new URL(
+      (await nav
+        .getByRole("link", { name: "Mentioned", exact: true })
+        .getAttribute("href")) ?? "",
+      "http://localhost",
+    );
+    expect(mentioned.searchParams.get("reason")).toBe("mention");
+    expect(mentioned.searchParams.get("kind")).toBe("issue");
+    await page.getByRole("button", { name: "Save view", exact: true }).click();
+    await expect(page.getByLabel("Issue filters", { exact: true })).toHaveValue(
+      "is:issue is:open label:bug",
+    );
+    await expectNoAccessibilityViolations(page);
+    await page.getByLabel("View name", { exact: true }).fill("Bug triage");
+    await page.getByRole("button", { name: "Save view", exact: true }).click();
+    await expect(page.getByRole("alert")).toContainText("response was lost");
+    await page.getByRole("button", { name: "Save view", exact: true }).click();
+    await expect(
+      page.getByRole("link", { name: "Bug triage", exact: true }),
+    ).toBeVisible();
+    expect(f.writes[1]).toEqual(f.writes[0]);
+    expect(f.state().version).toBe(1);
+    await page.reload();
+    await expect(
+      page.getByRole("link", { name: "Bug triage", exact: true }),
+    ).toBeVisible();
+    await expect(page.getByRole("form", { name: "New view" })).toHaveCount(0);
+    await expectNoAccessibilityViolations(page);
+    expect(
+      await page.evaluate(
+        () => document.documentElement.scrollWidth <= innerWidth,
+      ),
+    ).toBe(true);
+    await page.getByRole("link", { name: "Bug triage", exact: true }).click();
+    await expect(
+      page.getByRole("heading", { name: "All issues", exact: true }),
+    ).toBeVisible();
+    await expect
+      .poll(() => f.searches.at(-1)?.searchParams.get("sort"))
+      .toBe("updated");
+    expect(f.searches.at(-1)?.searchParams.get("direction")).toBe("asc");
+    await nav.getByRole("link", { name: "Views", exact: true }).click();
+    await page.getByRole("button", { name: "Edit view Bug triage" }).click();
+    await page.getByLabel("View name", { exact: true }).fill("Renamed triage");
+    await page.getByRole("button", { name: "Save view", exact: true }).click();
+    await expect(
+      page.getByRole("link", { name: "Renamed triage", exact: true }),
+    ).toBeVisible();
+    await page
+      .getByRole("button", { name: "Delete view Renamed triage" })
+      .click();
+    await expect(
+      page.getByRole("heading", { name: "No views yet" }),
+    ).toBeVisible();
+    expect(f.state()).toEqual({ version: 3, items: [] });
+    expect(f.unexpected).toEqual([]);
+  });
+
+test("view conflicts retain the draft and cannot replace the latest account collection", async ({
+  page,
+}) => {
+  const f = await fixture(page, { conflict: true });
+  await page.goto("/team/project/issues/views");
+  await page.getByRole("button", { name: "New view", exact: true }).click();
+  await page.getByLabel("View name", { exact: true }).fill("My draft");
+  await page.getByRole("button", { name: "Save view", exact: true }).click();
+  await expect(page.getByRole("alert")).toContainText("another session");
+  await expect(page.getByLabel("View name", { exact: true })).toHaveValue(
+    "My draft",
+  );
+  await expect(
+    page.getByRole("button", { name: "Save view", exact: true }),
+  ).toBeDisabled();
+  expect(f.state()).toEqual({ version: 0, items: [] });
+});
+
+test("private Views remain usable in dark mode on mobile", async ({ page }) => {
+  await page.setViewportSize({ width: 375, height: 844 });
+  await fixture(page);
+  await page.goto("/team/project/issues/views");
+  await selectDarkTheme(page);
+  await page.getByRole("button", { name: "New view", exact: true }).click();
+  await expectNoAccessibilityViolations(page);
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(
+    375,
+  );
+});

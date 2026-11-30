@@ -34,9 +34,14 @@ mod pins;
 mod templates;
 pub(in crate::api) mod transferred;
 pub(super) mod view;
+mod views;
 
 pub(super) fn routes(server: Arc<Server>) -> Router<Arc<Server>> {
     Router::new()
+        .route(
+            "/api/repos/{owner}/{name}/issue-views",
+            get(views::list).put(views::replace),
+        )
         .route(
             "/api/repos/{owner}/{name}/issues/templates",
             get(templates::list),
