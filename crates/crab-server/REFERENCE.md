@@ -4010,7 +4010,8 @@ involvement predicates remain open.
 current qualified account and immutable repository UUID. Each item contains
 `{id, name, query, sort, direction}`. `PUT` replaces that collection with the
 expected `version`; an exact retry recovers a completed write, and a stale
-change returns `409`. Deleting the last view retains the collection version so
+change returns `409`. JSON schema mismatches return `422`; invalid names,
+queries or collection limits return `400`. Deleting the last view retains the collection version so
 an older request cannot recreate it.
 
 A signed-in repository reader may save up to 24 views per repository, without

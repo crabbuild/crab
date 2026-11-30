@@ -46,10 +46,10 @@ async function fixture(
     if (path === "/api/repos")
       return route.fulfill({ json: { repositories: [repo] } });
     if (path.endsWith("/issue-views")) {
+      expect(route.request().headers()["x-crab-repository-id"]).toBe(repo.id);
       if (route.request().method() === "GET")
         return route.fulfill({ json: collection });
       const body = route.request().postDataJSON() as Collection;
-      expect(route.request().headers()["x-crab-repository-id"]).toBe(repo.id);
       writes.push(body);
       if (options?.conflict)
         return route.fulfill({

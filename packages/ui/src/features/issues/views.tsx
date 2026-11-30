@@ -36,10 +36,7 @@ export function IssueViews({
   url: URL;
 }) {
   const path = endpoint(repo, "issue-views");
-  const resource = useRequest<Collection>(
-    account ? path : null,
-    `${account}:${repo.id}`,
-  );
+  const resource = useRequest<Collection>(account ? path : null, repo.id);
   const mutation = useMutation(csrf, repo);
   const [saved, setSaved] = useState<Collection>();
   const [editor, setEditor] = useState<Editor>();
