@@ -321,16 +321,18 @@ jobs:
           mkdir -p "$proof"
           git rev-parse HEAD > "$proof/source-commit.txt"
           agent-browser --version > "$proof/browser-version.txt"
-          identity_test=api::members::tests::team_access_browser::account_member_browser_changes_commit_and_control_another_users_native_writes
-          auth_test_status=0
-          cargo test -p crab-server --locked --lib --message-format=json \
-            "$identity_test" -- --ignored --exact --nocapture \
-            2>&1 | tee "$proof/member-editor.log" || auth_test_status="$?"
-          python3 - "$proof" "$auth_test_status" "$identity_test" <<'PY'
+          auth_suite_status=0
+          while read -r case identity_test; do
+            auth_test_status=0
+            cargo test -p crab-server --locked --lib --message-format=json \
+              "$identity_test" -- --ignored --exact --test-threads=1 --nocapture \
+              2>&1 | tee "$proof/$case.log" || auth_test_status="$?"
+            python3 - "$proof" "$auth_test_status" "$case" "$identity_test" <<'PYTEST' || auth_suite_status=1
           import hashlib, json, pathlib, re, sys
-          proof = pathlib.Path(sys.argv[1])
-          output = (proof / "member-editor.log").read_text()
-          artifacts = []
+          proof, case, test = pathlib.Path(sys.argv[1]), sys.argv[3], sys.argv[4]
+          log = proof / f"{case}.log"
+          output = log.read_text()
+          artifacts = set()
           for line in output.splitlines():
               try:
                   message = json.loads(line)
@@ -340,21 +342,46 @@ jobs:
                   and message.get("target", {}).get("name") == "crab_server"
                   and message.get("profile", {}).get("test")
                   and message.get("executable")):
-                  artifacts.append(message["executable"])
+                  artifacts.add(message["executable"])
           digest = None
           if len(artifacts) == 1:
-              with pathlib.Path(artifacts[0]).open("rb") as binary:
+              with pathlib.Path(next(iter(artifacts))).open("rb") as binary:
                   digest = hashlib.file_digest(binary, "sha256").hexdigest()
-          # A moved ignored test must fail instead of selecting zero tests.
-          passed = bool(digest and int(sys.argv[2]) == 0 and re.search(
-              r"test result: ok\. 1 passed; 0 failed; 0 ignored;", output))
+          # Exact filters can succeed with zero selected tests after a test moves.
+          summaries = re.findall(
+              r"test result: (ok|FAILED)\. (\d+) passed; (\d+) failed; (\d+) ignored;", output)
+          passed = bool(digest and int(sys.argv[2]) == 0
+                        and summaries == [("ok", "1", "0", "0")])
           receipt = {"source_commit": (proof / "source-commit.txt").read_text().strip(),
                      "browser_version": (proof / "browser-version.txt").read_text().strip(),
-                     "test": sys.argv[3], "executable_sha256": digest,
+                     "test": test, "executable_sha256": digest,
+                     "log_sha256": hashlib.sha256(log.read_bytes()).hexdigest(),
                      "command_exit_code": int(sys.argv[2]), "passed": passed}
-          (proof / "receipt.json").write_text(json.dumps(receipt, indent=2) + "\n")
+          (proof / f"{case}.receipt.json").write_text(json.dumps(receipt, indent=2) + "\n")
           sys.exit(0 if passed else 1)
-          PY
+          PYTEST
+          done <<'TESTS'
+          member-editor api::members::tests::team_access_browser::account_member_browser_changes_commit_and_control_another_users_native_writes
+          private-issue-views api::issues::views::tests::native_browser_issue_views_sync_privately_and_reject_concurrent_edits
+          fresh-oidc-github-link auth::identity_links::browser_tests::browser_links_github_after_fresh_oidc_and_keeps_account_profile_and_repository_writes
+          organization-consent api::organizations::tests::browser::native_browser_invitation_consent_and_removed_member_privacy
+          project-account-recovery api::organizations::projects::tests::native_browser_concurrent_project_edits_preserve_account_drafts_and_history
+          team-access api::members::tests::team_access_browser::organization_owner_grants_and_revokes_a_team_members_repository_access_in_the_browser
+          repository-transfer api::repository_transfer::tests::native_browser_accepts_a_repository_transfer_from_another_account
+          TESTS
+          python3 - "$proof" member-editor private-issue-views fresh-oidc-github-link organization-consent project-account-recovery team-access repository-transfer "$auth_suite_status" <<'PYSUITE'
+          import json, pathlib, sys
+          proof = pathlib.Path(sys.argv[1])
+          receipts = [json.loads((proof / f"{case}.receipt.json").read_text())
+                      for case in sys.argv[2:-1]]
+          passed = (len(receipts) == 7 and all(item["passed"] for item in receipts)
+                    and len({item["executable_sha256"] for item in receipts}) == 1)
+          receipt = {"source_commit": (proof / "source-commit.txt").read_text().strip(),
+                     "browser_version": (proof / "browser-version.txt").read_text().strip(),
+                     "tests": receipts, "passed": passed}
+          (proof / "receipt.json").write_text(json.dumps(receipt, indent=2) + "\n")
+          sys.exit(0 if passed and int(sys.argv[-1]) == 0 else 1)
+          PYSUITE
 
       - name: Retain native identity browser evidence
         if: always()

@@ -4,7 +4,7 @@ pub(crate) mod dto;
 mod requests;
 mod storage;
 pub(in crate::auth) mod validation;
-use super::{AuthError, Principal, account_credentials::manager};
+use super::{AuthError, IdentitySource, Principal, account_credentials::manager};
 use crate::{
     AuthProvider,
     cells::{
@@ -78,9 +78,15 @@ async fn list(
     if query.after.is_some_and(|id| id.is_nil()) {
         return Err(AuthError::Invalid);
     }
-    let (_, issuer) = manager(&server, &principal).await?;
+    let (auth, issuer) = manager(&server, &principal).await?;
     let session = principal.user_session().ok_or(AuthError::Invalid)?;
     let cells = server.cells().ok_or(crate::cells::Error::Unavailable)?;
+    let progress = cells
+        .query::<identities::preparation::Status>(Address::Directory, None, ())
+        .await?
+        .output
+        .ok_or(AuthError::PreparationRequired)?;
+    auth.state.original_namespace(&progress).await?;
     let page = cells
         .query::<identities::ListAccountBindings>(
             Address::Directory,
@@ -114,13 +120,23 @@ async fn list(
         let draft = draft.output.ok_or(crate::cells::Error::Invalid(
             "Platform identity has no connection draft",
         ))?;
-        // A changed issuer does not retarget a fixed identity reservation.
-        // Runtime availability alone cannot make that old method usable.
-        let active = binding.active
-            && runtime.output.as_ref().is_some_and(|runtime| {
-                runtime.owner == Owner::Platform
-                    && runtime.evidence.client.issuer() == binding.identity.identity.issuer
-            });
+        // A fixed reservation needs both its current connection and qualified
+        // provisioning policy; runtime activation alone cannot make it usable.
+        let active = match runtime.output.as_ref() {
+            Some(runtime)
+                if binding.active
+                    && runtime.owner == Owner::Platform
+                    && runtime.evidence.client.issuer() == binding.identity.identity.issuer =>
+            {
+                let source = IdentitySource::for_connection(runtime, &progress)?;
+                match context::provisioning(&auth.state, &source, &binding.identity).await {
+                    Ok(_) => true,
+                    Err(AuthError::Suspended) => false,
+                    Err(error) => return Err(error),
+                }
+            }
+            _ => false,
+        };
         let client = runtime
             .output
             .as_ref()

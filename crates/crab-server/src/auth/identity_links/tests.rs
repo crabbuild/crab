@@ -326,3 +326,196 @@ async fn replacing_an_independent_issuer_never_makes_its_old_fixed_method_a_usab
     task.abort();
     let _ = task.await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn original_scim_deactivation_changes_method_eligibility_without_retiring_an_independent_parent()
+ {
+    use crate::tests::http::{TEST_SCIM_TOKEN, credential_authority::independent_connection};
+    let h = Harness::scim().await;
+    let user = h
+        .http
+        .post(format!("{}/scim/v2/Users", h.origin))
+        .bearer_auth(TEST_SCIM_TOKEN)
+        .header(header::CONTENT_TYPE, "application/scim+json")
+        .json(&json!({
+            "schemas":["urn:ietf:params:scim:schemas:core:2.0:User"],
+            "externalId":"alice-id", "userName":"alice@example.test"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    let original_cookie = h.login().await;
+    let account = h.account_id("alice-id").await;
+    let auth = h.server.auth.as_ref().unwrap();
+    let identity = auth.original_identity("alice-id").await.unwrap();
+    let cells = h.server.cells().unwrap();
+    let binding = cells
+        .query::<identities::LookupIdentity>(Address::Directory, None, identity.clone())
+        .await
+        .unwrap()
+        .output
+        .unwrap();
+    let headers =
+        axum::http::HeaderMap::from_iter([(header::COOKIE, original_cookie.parse().unwrap())]);
+    let original_principal = auth.principal(&headers).await.unwrap();
+    let connection = independent_connection(
+        &h,
+        account,
+        &original_principal.user_session().unwrap().identity,
+    )
+    .await;
+    let cookie = h.login_connection(connection).await;
+    assert_eq!(
+        h.json("/api/session", &cookie).await["account"],
+        json!(account)
+    );
+    let row = |page: &Value| {
+        page["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["id"] == json!(binding.id))
+            .unwrap()
+            .clone()
+    };
+    assert_eq!(
+        row(&h.json(PATH, &cookie).await)["connection"]["active"],
+        true
+    );
+    let resource = format!(
+        "{}/scim/v2/Users/{}",
+        h.origin,
+        user["id"].as_str().unwrap()
+    );
+    for active in [false, true] {
+        let changed = h
+            .http
+            .patch(&resource)
+            .bearer_auth(TEST_SCIM_TOKEN)
+            .header(header::CONTENT_TYPE, "application/scim+json")
+            .json(&json!({
+                "schemas":["urn:ietf:params:scim:api:messages:2.0:PatchOp"],
+                "Operations":[{"op":"replace","path":"active","value":active}]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(changed.status(), StatusCode::OK);
+        let before = cells
+            .query::<GetDirectoryRevision>(Address::Directory, None, ())
+            .await
+            .unwrap()
+            .output;
+        let page = h.json(PATH, &cookie).await;
+        let original = row(&page);
+        assert_eq!(original["active"], true);
+        assert_eq!(original["connection"]["active"], active);
+        let sources: Vec<_> = page["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|identity| {
+                identity["active"] == true
+                    && identity["connection"]["active"] == true
+                    && identity["connection"]["protocol"] == "oidc"
+            })
+            .map(|identity| identity["id"].clone())
+            .collect();
+        assert_eq!(sources.contains(&json!(binding.id)), active);
+        if !active {
+            let request = Uuid::now_v7();
+            let refused = h
+                .write(
+                    Method::POST,
+                    PATH,
+                    &cookie,
+                    json!({
+                        "request_id": request,
+                        "source_binding": binding.id,
+                        "target_connection": connection,
+                    }),
+                )
+                .await;
+            assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+            assert_eq!(
+                refused.json::<Value>().await.unwrap()["error"]["code"],
+                "account_suspended"
+            );
+            let state = crate::auth::OAuthState::for_locator(
+                storage::locator(auth, account, request).unwrap(),
+            );
+            assert!(storage::read(auth, state.key()).await.unwrap().is_none());
+        }
+        assert_eq!(
+            cells
+                .query::<identities::LookupIdentity>(Address::Directory, None, identity.clone())
+                .await
+                .unwrap()
+                .output,
+            Some(binding.clone())
+        );
+        assert_eq!(
+            cells
+                .query::<GetDirectoryRevision>(Address::Directory, None, ())
+                .await
+                .unwrap()
+                .output,
+            before
+        );
+        assert_eq!(h.json("/api/session", &cookie).await["authenticated"], true);
+        assert!(!auth.account_state(account).await.unwrap().suspended);
+    }
+    assert_eq!(
+        h.json("/api/session", &original_cookie).await["authenticated"],
+        false
+    );
+
+    // An unreadable original policy must fail the list, never become an
+    // unavailable identity choice while this independent session stays valid.
+    let path = auth
+        .state
+        .provisioning_path(&identity.identity.issuer, &identity.identity.subject);
+    let (body, version) = auth
+        .state
+        .store
+        .get_with_etag_bounded(&path, 1024)
+        .await
+        .unwrap();
+    let unreadable = auth
+        .state
+        .store
+        .update(&path, bytes::Bytes::from_static(b"{"), version)
+        .await
+        .unwrap();
+    let refused = h
+        .http
+        .get(format!("{}{PATH}", h.origin))
+        .header(header::COOKIE, &cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(refused.status(), StatusCode::BAD_GATEWAY);
+    assert_eq!(
+        refused.json::<Value>().await.unwrap()["error"]["code"],
+        "identity_unavailable"
+    );
+    auth.state
+        .store
+        .update(&path, body, unreadable)
+        .await
+        .unwrap();
+    let state = auth.account_state(account).await.unwrap();
+    auth.set_account_suspended(account, state.revision, true)
+        .await
+        .unwrap();
+    assert_eq!(
+        h.json("/api/session", &cookie).await["authenticated"],
+        false
+    );
+    h.close().await;
+}

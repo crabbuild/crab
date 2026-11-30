@@ -1831,7 +1831,17 @@ async fn native_browser_invitation_consent_and_removed_member_privacy() {
     let root = format!("{}/-/organizations/{id}", h.origin);
     owner.run(&["open", &root]).await;
     owner.sign_in().await;
-    owner.run(&["wait", "--text", "Organization members"]).await;
+    owner
+        .run(&[
+            "find", "role", "link", "click", "--name", "People", "--exact",
+        ])
+        .await;
+    owner
+        .run(&["wait", "input[aria-label='Find a member']"])
+        .await;
+    owner
+        .run(&["wait", "ul[aria-label='Organization members']"])
+        .await;
     *h.provider.mode.lock().await = "member".into();
     invitee
         .run(&["open", &format!("{}/-/profile", h.origin)])
@@ -1960,7 +1970,15 @@ async fn native_browser_invitation_consent_and_removed_member_privacy() {
         ])
         .await;
     invitee
-        .run(&["wait", "--text", "Organization members"])
+        .run(&[
+            "find", "role", "link", "click", "--name", "People", "--exact",
+        ])
+        .await;
+    invitee
+        .run(&["wait", "input[aria-label='Find a member']"])
+        .await;
+    invitee
+        .run(&["wait", "ul[aria-label='Organization members']"])
         .await;
     invitee.run(&["wait", "--text", "Bob via browser"]).await;
     let after = cells

@@ -76,19 +76,47 @@ still have SHA-256
 The new embedding and native execution remain required; these UI results do not
 qualify live providers.
 
-The next gate rebuilds the combined native executable after the corrected UI
-bundle. It must run lifecycle, account/tenant availability, all auth/provider/link
-and SCIM-source tests, retained catalog/actor/import/email/watch/LFS conversion,
-review/queue/search/release ownership, Project retry and canonical contracts
-alongside the affected HTTP consumers. Five explicit embedded browser journeys cover member grant/write/revoke,
-private issue-view persistence/isolation, fresh-OIDC-to-GitHub linking followed
-by GitHub sign-in to the same account/profile/grant and an actual repository
-write, organization invitation/consent/removal, and native Project conflict,
-account isolation and exact retry/history. Current-source native execution,
-those browser journeys and the final normal product build remain pending.
-Earlier binaries do not qualify this checkpoint. Seeded durable interruption
-cases and the actor suite's real restart/lost-reply proof do not establish an
-exhaustive process-kill-at-every-boundary matrix.
+The second final-artifact run froze `4a15d5a5b77` and all **6,134** source and
+embedded inputs. Combined library test construction passed in **288.734s** and
+the server executable test build in **191.318s**. It recorded **919 passed,
+three failed and 62 ignored** across **984 unique selected cases**. The server
+test executable SHA-256 is
+`b6dea170fe60dbb8e9f8dec2f0ba40797d865c84abb10057b6ac0ee8971258ea`.
+Canonical contract matching and the lifecycle, tenant, retained actor/import,
+review/queue/search, notification/email/watch, shared LFS and CLI lanes passed.
+Four native browser journeys passed: member grant/write/revoke, private issue
+views, fresh-OIDC-to-GitHub linking/sign-in with the same account/profile/grant
+and a real native write, and Project conflict/account isolation/exact retry and
+history. The linking case took 9.807s; the Project case took 6.866s.
+
+The remaining assertions concern the bare account catalog's existing 401,
+the removed global `managed` response field, and an organization browser fixture
+that opens the overview but expects the People page. Source corrections retain
+the catalog denial and separate qualified SCIM lifecycle from the UUID-wide
+operator hold. The browser fixture must navigate the actual People interface;
+its invitation, native membership and removed-member privacy assertions remain
+required. The normal product build was correctly skipped while these cases
+failed.
+
+A separate source review found that the account identity list could advertise
+an original-client method as available after SCIM deactivation. Actual login and
+link requests already denied it. The correction reuses the existing qualified
+provisioning check for listing, performs no provider request, and propagates
+authority/storage failures. Its new HTTP/native regression covers deactivation,
+reactivation, the independent parent session, unchanged bindings and corrupt
+policy refusal. This successor still requires execution.
+
+The next combined gate rebuilds the current artifact, runs its canonical Rust
+exporter and repeats all selected native owners. Seven sequential embedded
+browser journeys add team grant/revocation and cross-account repository transfer
+to the five above. Independent ordinary test processes use isolated storage,
+temporary roots and ephemeral listeners; builds and browsers remain sequential.
+The persistent CI browser gate requires all seven exact tests and retains
+per-case log/binary hashes. Current-source execution and the final normal
+server/CLI/LFS build remain pending. Earlier binaries do not qualify this
+successor. Seeded durable interruption cases and the actor suite's real
+restart/lost-reply proof do not establish an exhaustive process-kill matrix at
+every durable boundary.
 
 Tenant SSO/assurance, tenant credential approvals, scoped SCIM, self-hosted
 operational delivery, managed administration/isolation and release qualification

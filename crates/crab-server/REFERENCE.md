@@ -2929,8 +2929,11 @@ browser contracts; the native operator mapping command is not verified linking.
 `GET /api/account/identities` lists the current interactive Platform browser
 account's redacted methods. Pages scan at most 50 bindings and preserve `next`
 when filtering Tenant identities. A method's `connection.active` means its fixed
-binding matches a currently tested runtime; issuer replacement does not retarget
-the old reservation. PAT, S3, Git, Local and Tenant credentials cannot manage links.
+binding is active, matches a currently tested runtime, and its qualified
+provisioning policy permits sign-in. Original-client SCIM deactivation makes only
+that method unavailable; issuer replacement does not retarget its reservation.
+Listing performs no provider network request and earns no authentication proof.
+PAT, S3, Git, Local and Tenant credentials cannot manage links.
 
 `POST /api/account/identities` accepts `{request_id,source_binding,target_connection}`
 with canonical Origin and the initiating session's CSRF. Keep that exact request
@@ -3144,14 +3147,15 @@ and cannot run the organization authorization read.
 Open the organization’s **People** page and select **View repository access**
 for a current member. Organization owners can see the member's highest
 configured role from direct grants, active teams, and organization ownership.
-Fork rows identify the source of the grants. The view shows separately when
-sign-in and user Git credentials are blocked, and when the identity provider
-manages the account. Where a signed SSO claim could add access,
-the row shows the highest configured SSO role. Git credentials can have a
-lower scope than the account's role.
+Fork rows identify the source of the grants. The view reports the UUID-wide
+operator suspension that blocks the account across all sign-in connections.
+Provisioning and identity-provider deactivation belong to their qualified
+connection and are separate from this account status. Where a signed SSO claim
+could add access, the row shows the highest configured SSO role. Git credentials
+can have a lower scope than the account's role.
 
 `GET /api/organizations/{id}/members/{actor}/repository-access` returns
-`{account, managed, items, next}`. Pass its opaque `next` as `after` to continue.
+`{account, items, next}`. Pass its opaque `next` as `after` to continue.
 `limit` accepts 1–50 and defaults to 30. The continuation binds the requesting
 owner, inspected member, catalog revision, current teams and account
 suspension version. Reload from the first page after a change. The response

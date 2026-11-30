@@ -13,13 +13,17 @@ login/linking are implemented in the current source. Required qualification is
 still open; neither Phase 1 completion nor enterprise support is established.
 Tenant-owned login, scoped SCIM and managed service delivery remain later work.
 
-The bootstrap test build and canonical Rust contract export passed. The first
-complete combined run recorded 906 passing, 13 failing and 64 ignored cases;
-its member-editor and private issue-view native browser journeys passed.
-Successors correct browser denial handling, explicit fixture prerequisites and
-session-bound read ownership. The integrated UI successor passed 58 focused
-mocked-HTTP browser cases, 25 units, typecheck, formatting and its production
-build. Combined native and embedded-browser qualification remains open. Keep executable receipts in the
+The bootstrap test build and canonical Rust contract export passed. The latest
+combined run at `4a15d5a5b77` recorded 919 passing, three failing and 62 ignored
+cases across 984 unique selections. Four native browser journeys passed,
+including fresh-OIDC-to-GitHub linking/sign-in/native write and Project exact
+retry/history. Remaining fixture corrections preserve catalog denial, the
+qualified SCIM contract and actual organization navigation. A separate correction
+makes the own-identity list honor the same qualified SCIM eligibility as login.
+The integrated UI successor passed 58 focused mocked-HTTP browser cases, 25 units,
+typecheck, formatting and its production build. The next native gate requires
+seven browser journeys, fresh canonical export and the normal product build.
+Combined qualification remains open. Keep executable receipts in the
 [delivery evidence](crab-server-identity-progress.md), separate from implementation
 and planned acceptance below.
 
