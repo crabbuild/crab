@@ -10,6 +10,126 @@ for enterprise support**.
 
 ## Latest source and qualification
 
+**Native05 finite local qualification passed** on
+`85d86bab1a8846d47c1168b16b1e362b2459a35f`: **925 passed, zero failed and
+60 ignored across 985 unique selections**. All seven required embedded browser
+journeys passed. The normal combined `crab-server`, `crab-lfs` and `crab` product
+build passed in **256.691s**, followed by both normal binary help checks. All
+**6,134** captured source/configuration/embedded inputs stayed unchanged. This
+qualifies this finite local candidate, not a supported enterprise deployment or
+completion of every phased acceptance requirement. The subsequent two-file
+mechanically equivalent LFS cleanup at `1ddabcd0d1f` passed strict LFS lint and
+106 fresh affected tests; its separate scope is recorded below. The full server
+lint gate remains failed on documented baseline findings, with tool warnings
+reported separately.
+
+The implemented boundary is stable Directory account ownership plus one native
+platform GitHub/OIDC connection runtime: private actual test/activate/disable,
+revision-bound callbacks, qualified sessions/credentials/logout, explicit verified
+linking and source-qualified retained preparation. Linking requires freshly
+signed OIDC authentication through an existing usable same-account method before
+target identity possession. GitHub-only accounts require audited operator
+recovery; equal email, issuer or subject never links accounts. Tenant-owned
+runtime activation remains gated.
+
+The seven browser journeys use the built embedded application, controlled local
+providers and real native state:
+
+| Journey | Actual durable and visible result |
+| --- | --- |
+| Account member editor | Grant/write/revoke controls another account's native repository writes |
+| Private issue views | Saved views persist privately; concurrent edits and another account's access are refused |
+| Fresh OIDC → GitHub | Link with fresh signed OIDC proof, sign in through GitHub to the same UUID/profile/grant, then write and reload a native repository label |
+| Organization consent | Create an invitation, accept visibly, verify native membership, remove it and refuse private organization metadata while retaining closed-offer history |
+| Projects | Concurrent edits preserve account drafts, conflict handling, exact retry and native history |
+| Team access | Save Admin, downgrade to Write and revoke; preserve the existing writer Security view while denying administration and proving actual native write/denial |
+| Repository transfer | Another account accepts the transfer through the browser and the native ownership result is verified |
+
+The Team/organization navigation and accessible-control corrections are fixture
+changes, not wider authorization policy. The own-identity list also passed its
+qualified original-SCIM deactivation/reactivation regression: unusable methods
+are not offered as source proof, existing bindings remain fixed and an independent
+parent session is not retired by another connection's provisioning change.
+
+Fresh combined library test construction passed in **273.023s**; the server CLI
+test build passed in **1.295s**. The newly pinned server test executable ran the
+exact canonical Rust exporter in **0.031s** and reproduced browser declarations
+byte for byte. No declarations were hand edited. Artifact SHA-256 values:
+
+| Artifact | SHA-256 |
+| --- | --- |
+| Server library test executable | `a6c7411cce717afd946cdf59bb110f040550d65454900a719a92152080c5623e` |
+| Canonical browser contracts | `fd6fa914224f0683691a6c43ff7e215b8a42c47cd4e319278db5689a8c36302b` |
+| Normal server executable | `ad423c644d8d2f454d990e3fa751939bc482edeec86798e2c3618c294c991a31` |
+| Normal CLI executable | `66befc1a66acf2cc0e635c485cfb1a0d27e7806914ea7bafe5575810a6e10a7c` |
+
+Receipt owner: `phase2-final-native-qualification-05/receipt.json`, with per-case
+logs, fresh canonical export, executable hashes and normal product/help results.
+The canonical exporter is a prerequisite outside the 985 selected-case count;
+the 60 ignored selections do not count as executed qualification.
+
+The separate actual-checkout UI receipt passed full typecheck, formatting,
+**25 focused units**, a production build in **15.951s**, and **58/58 isolated
+mocked-HTTP Playwright cases** in **118.131s**. Its **488 source/config/contract/SVG
+inputs and 408 final assets** still match the native candidate. Those 896 inputs
+are unchanged; the seven embedded native journeys provide separate real
+provider-fixture/storage wiring proof. Session/read generation resets reject
+old authorized responses while preserving account-bound Project/Team recovery.
+The bootstrap executable was not used for these end-to-end journeys.
+
+### Lint and the mechanical LFS successor
+
+Server Clippy06 at `85d86bab1a8846d47c1168b16b1e362b2459a35f` completed in
+**170.006s**, exit **101**, with all 6,134 inputs unchanged. It reported **zero
+related source-located diagnostics** and five emissions for four unchanged
+baseline findings: the S3 write enum size, a download-test path borrow, shutdown
+test-item ordering and the shutdown `double_must_use` expansion. Exact source and
+build-configuration comparison is recorded in
+`phase2-server-clippy-06/classification.json`. The full server gate **failed**.
+
+Two additional unlocated compiler warnings reported `rust-objcopy` debug-info
+stripping aborted with SIGABRT, one each for `crab-s3-gateway` and `crab-server`.
+Both remain in the raw receipt and are reported separately from source findings.
+No new dependency override or lint suppression was added. The existing CLI CI
+correctness/suspicious lint gate **passed in 149.794s**.
+
+The initial strict LFS run emitted 12 related mechanical diagnostics. The
+successor `1ddabcd0d1fcc5cff5e95c60ae86d000bfcf3748` changes only
+`crates/crab-lfs/src/lock/mod.rs` and `lock/preparation/mod.rs`: remove redundant
+borrows, remove reflexive `Bytes::from(Bytes)` conversions and express the same
+short-circuit certificate retry condition as a let-chain. Immutable models,
+codecs, interfaces, storage keys, CAS ordering and behavior are unchanged.
+Strict all-target LFS Clippy **passed in 2.614s** on those exact after hashes.
+
+The fresh combined library test build passed in **311.036s**; its executables
+then passed **106 affected cases, zero
+failed and zero ignored**, with all 6,134 successor inputs unchanged: shared LFS
+18, CLI lock/publication/push 34, direct CLI cache/adapter 20 and server 34.
+The successor server test executable SHA-256 is
+`c97203087cff6bdab6583d97920daf11f357c937cf729529b8e52310a2242762`.
+Receipt: `phase2-lfs-successor-qualification-01/receipt.json`; equivalence proof:
+`phase2-lfs-clippy-cleanup-staging/evidence.json`.
+
+The **925 cases, seven browsers and normal product/help proof remain tied to
+Native05 at `85d86bab1a8846d47c1168b16b1e362b2459a35f`**. The 106-case fresh
+successor scope qualifies the exact two-file cleanup; it is not a full rerun and
+its count must not be added to 925 as unique coverage. Auth, UI, schema and
+configuration did not change. Keep the PR draft for review of the documented
+failed baseline server lint gate and remaining enterprise acceptance gates.
+
+These finite tests and real restart/lost-reply cases do not establish an
+exhaustive process-kill-at-every-durable-boundary matrix. No live GitHub/Okta
+deployment has been supplied. Tenant-required SSO/assurance and credential
+approvals, tenant-scoped SCIM enrollment/team lifecycle, self-hosted operation,
+managed administration/isolation and release-artifact qualification remain open
+in Phases 3–7. Original-source SCIM handling is not scoped SCIM delivery.
+Current subject-wide OIDC backchannel logout remains a documented `sub`/`exp`
+subset; SID-selective and actual Okta delivery need separate qualification.
+
+## Historical snapshot receipts
+
+### Phase 2 bootstrap and Native01–04 (superseded snapshots)
+
 The integrated base is `crab-v2` at `298bf8907a5`. The connection-aware
 implementation checkpoint is `e82aadeb3fa`. It includes native platform
 GitHub/OIDC test/activate/disable, revision-bound callbacks, qualified
@@ -161,7 +281,6 @@ delivery require separate qualification. No live GitHub/Okta deployment has been
 supplied. Keep the PR draft; these local receipts do not establish enterprise or
 managed-service support.
 
-## Historical snapshot receipts
 
 ### Native04 and pre-bootstrap snapshot
 
@@ -603,8 +722,8 @@ row does not close later rows or establish enterprise support.
 
 | Priority | Remaining work | Completion evidence |
 | --- | --- | --- |
-| 1: qualify the combined source | Native04 and supplemental results are recorded above. Compile the new runtime, generate canonical contracts, rebuild UI and execute all affected native/protocol/browser cases, including the shipped logout correction | Exact source/artifact receipts; native catalog/member/lifecycle/transfer/import tests; real member-editor save, durable reload and another user's native write/denial |
-| 2: close account cutover qualification | Account-owned resource, notification/watch, shared-lock and browser-draft implementations are present. Qualify their newer combined source, retained preparation and interrupted recovery; verify private-read isolation and tagged logout replay preservation | Fresh and retained installs preserve account/resource UUIDs and historical attribution; interrupted preparation resumes; incomplete or ambiguous inventory keeps serving closed |
+| 1: finish current-source review gates | Native05 finite tests, fresh canonical export, seven embedded browsers and normal product/help checks passed. Record and review current-source Clippy06 and persistent CI results | Exact source/artifact receipts; no related lint failures or unreviewed regressions; CI executes the same required browser identities |
+| 2: broaden retained cutover fault proof | Native05 covers account-owned resources, notifications/watch, shared locks, drafts, private-read isolation and retained preparation. Complete the exhaustive process-kill/recovery acceptance matrix and deployment-scale inventory qualification | Fresh and retained installs preserve account/resource UUIDs and historical attribution; every required interruption resumes; incomplete or ambiguous inventory keeps serving closed |
 | 3: activate connection-aware authentication | One runtime login path for platform GitHub OAuth and tenant Okta/generic OIDC, revision-bound flows, explicit verified linking, connection activation/disable and session trust scope | Controlled-provider protocol tests plus real GitHub/Okta callbacks, key rotation and restart; colliding subjects/email and callback substitutions cannot merge or swap authority |
 | 4: finish tenant policy on every path | Required SSO and freshness, organization administration, discovery and delivery, PAT/S3 tenant approvals, narrow Git credentials, deploy/automation policy and execution-time worker checks | Browser, GitHub API, Git/LFS, SigV4 S3 and delayed workers obey the same tenant restriction; A's revocation leaves B usable; reactivation cannot revive retired approvals |
 | 5: replace global provisioning with scoped SCIM | Tenant/connection-bound credentials, explicit OIDC/provisioning mapping, enrollment and managed teams, durable deactivation fences and resumable reconciliation | Okta assignment, PUT/PATCH, Group Push, deactivation/reactivation and retry after crash; guessed IDs/paths and colliding external IDs cannot cross tenants |

@@ -1,36 +1,48 @@
 # Crab server identity implementation plan
 
-Status: Phase 0/1 and implemented Phase 2 platform runtime under qualification; later phases pending. Date: 2026-11-30. See the [delivery evidence](crab-server-identity-progress.md)
-for implemented boundaries, receipts and open gates.
+Status: account authority and Phase 2 platform runtime implemented; finite local
+qualification passed; enterprise phases and broader acceptance remain open.
+Date: 2026-11-30. See the [delivery evidence](crab-server-identity-progress.md).
 Design baseline: `origin/crab-v2` at `e72221ba78aaf07b940817321bcc16788fa73cac`.
-Initial Phase 2 implementation checkpoint: `e82aadeb3fa9def38ac513db7698f1bc9564d982`.
+Native05 runtime candidate: `85d86bab1a8846d47c1168b16b1e362b2459a35f`.
+Mechanical LFS successor: `1ddabcd0d1fcc5cff5e95c60ae86d000bfcf3748`.
 Contract: [authentication and authorization design](crab-server-identity.md).
 
-This plan defines delivery of self-hosted enterprise identity and managed
-multi-tenant identity through one product path. Native Tenant administration,
-stable account/resource authority, explicit preparation and platform connection
-login/linking are implemented in the current source. Required qualification is
-still open; neither Phase 1 completion nor enterprise support is established.
-Tenant-owned login, scoped SCIM and managed service delivery remain later work.
+This plan delivers self-hosted enterprise identity and managed multi-tenant
+identity through one product path. Native Tenant administration, stable
+account/resource authority, explicit retained preparation and platform
+GitHub/OIDC connection login/linking are implemented. Tenant-owned login,
+scoped SCIM, credential approvals and managed service delivery remain later work.
 
-The bootstrap test build and canonical Rust contract export passed. The latest
-combined run at `ddb0d2d468d` recorded 923 passing, two failing and 60 ignored
-cases across 985 unique selections. All 918 executed ordinary cases passed,
-including 180 auth cases. Five native browser journeys passed, including fresh
-OIDC proof with GitHub linking/sign-in/native write, Project exact retry/history and
-cross-account repository transfer. Remaining browser corrections wait for the
-actual organization page and operate the current accessible team-role combobox.
-The own-identity list's qualified SCIM eligibility regression passed.
-The next browser-first preflight passed six journeys; its remaining Team
-assertion used an obsolete Settings-link expectation. The correction proves
-the existing writer Security view, real Write access and denied administration
-without changing policy. Its full combined rerun remains required.
-The integrated UI successor passed 58 focused mocked-HTTP browser cases, 25 units,
-typecheck, formatting and its production build. The next native gate requires
-seven browser journeys, fresh canonical export and the normal product build.
-Combined qualification remains open. Keep executable receipts in the
-[delivery evidence](crab-server-identity-progress.md), separate from implementation
-and planned acceptance below.
+Native05 passed **925 cases with zero failures and 60 ignored across 985 unique
+selections**, including all seven actual embedded-browser journeys: member
+editor, private issue views, fresh-OIDC/GitHub linking and same-account write,
+organization invitation/consent/removal, Project conflict/exact retry/history,
+team Admin/Write/revocation, and cross-account repository transfer. Fresh canonical
+Rust export reproduced the browser contracts. The normal combined server/CLI/LFS
+build passed in **256.691s**, then both normal binary help commands passed.
+All **6,134 source and embedded inputs** stayed unchanged. This is finite local
+proof using controlled providers and real native state, not live GitHub/Okta or
+enterprise deployment qualification.
+
+The separate integrated UI receipt passed full typecheck, formatting, **25 units**,
+production build and **58 mocked-HTTP Playwright cases**; its **896 source/bundle
+inputs** still match this native candidate. Server Clippy06 completed in
+**170.006s**, exit **101**, with zero related source-located findings; its full
+gate **failed** on four unchanged baseline findings (five emissions). Two
+unlocated `rust-objcopy` SIGABRT strip warnings are reported separately. The CLI
+existing CI correctness/suspicious lint gate passed in **149.794s**.
+
+The subsequent two-file LFS cleanup preserves immutable models, codecs,
+interfaces and behavior. Strict all-target LFS lint passed in **2.614s**; fresh
+combined library executables passed **106 affected tests with zero failures or
+ignored cases**. These scoped tests qualify the cleanup at `1ddabcd0d1f`; the
+925-case/seven-browser/product proof remains at `85d86bab1a8`. Do not sum the
+counts or describe them as one changed-binary run. Auth/UI/schema/config did not
+change. Keep the PR draft for review of the baseline lint failure. Exhaustive
+interruption testing, Phases 3–7 and self-hosted/managed release matrices remain
+open; these results do not close every Phase 1/2 criterion. Historical failures
+and all receipts remain in the [delivery evidence](crab-server-identity-progress.md).
 
 ## Execution rules
 
@@ -107,8 +119,8 @@ and protocol work, but do not mark the associated support gate complete.
 ## Phase 1: account authority and tenant ownership
 
 The source implements the work below, including canonical resource actors,
-private preparation and aggregate admission. Acceptance still requires execution
-on the current combined artifact. Native actor preparation includes real runtime
+private preparation and aggregate admission. Native05 passed the finite combined
+gate; broader enterprise acceptance remains open. Native actor preparation includes real runtime
 restart and lost-reply recovery; seeded interruption cases in other owners do
 not establish an exhaustive process-kill matrix at every durable boundary.
 
@@ -198,13 +210,14 @@ Phase 5 supplies canonical-owner-preserving migration across all affected domain
 Qualification must include existing-UUID preparation, verified-link ownership
 continuity, cross-account denial, self-review refusal, attachment/edit-history
 ownership, interrupted preparation and exact submission replay. These cases and
-the current finite runner are authored across native/private HTTP/browser owners;
-their final combined execution remains open. The runner includes retained catalog
+the current finite runner are authored across native/private HTTP/browser owners.
+Native05 passed its selected combined scope; broader acceptance remains separate.
+The runner includes retained catalog
 conversion, account author/reviewer search and release-asset reservation cases,
 not only catalog/import happy paths.
 
-Repository Project retry ownership is implemented, pending current combined
-qualification. HTTP supplies `RepositoryActor`; the native submission digest
+Repository Project retry ownership is implemented and included in the successful
+Native05 finite qualification. HTTP supplies `RepositoryActor`; the native submission digest
 preserves the account-v2 `AccountAuthority` representation for its account UUID
 or local authority and immutable command. Provider issuer/subject/name remain
 attribution and cannot claim a different account's submission.
@@ -218,8 +231,9 @@ an uncertain older submission. Retain original browser bytes; reconcile its
 visible result during the drained upgrade and require an explicit reviewed new
 intent if necessary. This reservation boundary does not adopt unknown historical
 author/mutation receipts or establish completion of the wider cutover. Verified
-identity linking has its separate implemented proof/recovery owner and still
-requires current combined qualification.
+identity linking has its separate proof/recovery owner and passed Native05's
+finite protocol, native and browser qualification. Live-provider and release
+acceptance remain open.
 
 ### Shared LFS lock ownership packet
 
@@ -231,7 +245,8 @@ publication paths compared the authenticated subject; the direct-storage CLI
 derived its label from Git email/name through its separate lock manager. Neither
 retained record identifies which writer produced that string. Current code uses
 one shared typed lock codec and explicit retirement/certification across server
-and CLI consumers. Its implemented contract, still under qualification, is:
+and CLI consumers. Native05 and the fresh affected-consumer successor exercised
+the implemented contract below; deployment qualification remains separate:
 
 - Bind hosted human lock ownership and publication checks to the stable account
   authority, with explicit local/service cases; display labels cannot supply it.
