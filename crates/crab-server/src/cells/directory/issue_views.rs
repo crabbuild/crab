@@ -262,6 +262,7 @@ mod tests {
         let original = View {
             id: Uuid::now_v7(),
             name: "First account view".into(),
+            icon: Icon::Bookmark,
             query: "is:issue is:open".into(),
             sort: Sort::Updated,
             direction: Direction::Desc,
