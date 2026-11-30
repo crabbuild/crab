@@ -74,3 +74,70 @@ test("Security settings recover a stale history page on mobile", async ({
     390,
   );
 });
+
+for (const access of ["admin", "maintain", "read"] as const)
+  test(`repository settings retain ${access} navigation with consistent decorative icons`, async ({
+    page,
+  }) => {
+    await mockPullRequest(page);
+    await page.route(
+      (url) => url.pathname === "/api/repos",
+      (route) =>
+        route.fulfill({
+          json: {
+            repositories: [
+              {
+                id: "00000000-0000-4000-8000-000000000099",
+                owner: "team",
+                name: "project",
+                description: "",
+                access,
+                can_admin: access === "admin",
+                can_maintain: access !== "read",
+                archived: false,
+                archive_version: 0,
+                protection_version: 0,
+                protected_branches: [],
+              },
+            ],
+          },
+        }),
+    );
+    await page.goto("/team/project/settings/security");
+    const nav = page.getByRole("navigation", {
+      name: "Repository settings",
+      exact: true,
+    });
+    const expected =
+      access === "admin"
+        ? [
+            "General",
+            "Security",
+            "Branches",
+            "Rulesets",
+            "Members",
+            "Integrations",
+            "Webhooks",
+            "Team mentions",
+          ]
+        : access === "maintain"
+          ? ["General", "Security"]
+          : ["Security"];
+    await expect(nav.getByRole("link")).toHaveText(expected);
+    for (const width of [1740, 375]) {
+      await page.setViewportSize({ width, height: 1000 });
+      const icons = await nav.locator("a > svg").evaluateAll((nodes) =>
+        nodes.map((node) => ({
+          width: node.getBoundingClientRect().width,
+          height: node.getBoundingClientRect().height,
+          hidden: node.getAttribute("aria-hidden"),
+        })),
+      );
+      expect(icons).toEqual(
+        expected.map(() => ({ width: 16, height: 16, hidden: "true" })),
+      );
+      expect(
+        await page.evaluate(() => document.documentElement.scrollWidth),
+      ).toBe(width);
+    }
+  });

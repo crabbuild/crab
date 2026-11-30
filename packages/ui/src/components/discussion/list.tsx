@@ -89,6 +89,10 @@ const reactionSorts = [
   ["eyes", "👀 reactions"],
 ] as const;
 
+export const discussionSortOptions = [...sorts, ...reactionSorts].map(
+  ([value, label]) => ({ value, label }),
+);
+
 // Search, state, sort, and pagination share one URL. A changed filter starts at
 // the first page because the native cursor belongs to its original query.
 export function discussionQuery(url: URL, view: "issues" | "pulls") {
@@ -163,9 +167,9 @@ export function DiscussionListControls({
   const cannotChangeState =
     navigation?.kind === "state" &&
     (navigation.open === null || navigation.closed === null);
-  const sortLabel = [...sorts, ...reactionSorts].find(
-    ([key]) => key === filters.sort,
-  )?.[1];
+  const sortLabel = discussionSortOptions.find(
+    ({ value }) => value === filters.sort,
+  )?.label;
   const reactionSelected = reactionSorts.some(([key]) => key === filters.sort);
   const query = discussionQuery(url, view);
   const change = (values: Partial<typeof filters>) =>

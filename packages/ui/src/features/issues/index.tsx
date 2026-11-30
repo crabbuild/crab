@@ -13,10 +13,12 @@ export function Issues({
   repo,
   url,
   csrf,
+  account,
 }: {
   repo: Repository;
   url: URL;
   csrf: string;
+  account: string | null;
 }) {
   const issue = repositoryRoute(url)?.issue;
   if (issue === "new")
@@ -56,5 +58,5 @@ export function Issues({
       </ConversationLockProvider>
     );
   }
-  return <IssueList repo={repo} url={url} csrf={csrf} />;
+  return <IssueList repo={repo} url={url} csrf={csrf} account={account} />;
 }

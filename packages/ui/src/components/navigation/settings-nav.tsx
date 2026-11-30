@@ -54,6 +54,7 @@ export function SettingsNav<T extends string>({
                   />
                 )}
                 <Icon
+                  aria-hidden="true"
                   size={16}
                   className="size-4 shrink-0 text-muted-foreground"
                 />

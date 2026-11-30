@@ -33,6 +33,11 @@ describe("GitHub repository addresses", () => {
   });
   it.each([
     [
+      { view: "issue-views" },
+      "/team/repo.name/issues/views",
+      { view: "issue-views" },
+    ],
+    [
       { view: "settings", section: "security", branch: "refs/heads/main" },
       "/team/repo.name/settings/security?branch=refs%2Fheads%2Fmain",
       { view: "settings", section: "security" },
