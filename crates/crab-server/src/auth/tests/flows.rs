@@ -504,3 +504,55 @@ async fn a_renewed_stage_rejects_the_old_state_on_the_same_connection_without_co
     );
     f.close().await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn retired_flow_envelopes_cannot_release_a_nonce_or_change_stored_bytes() {
+    let f = Fixture::new(Store::new(Arc::new(object_store::memory::InMemory::new()))).await;
+    for format in 1..crate::auth::state::flows::FLOW_FORMAT {
+        let flow = OAuthState::new();
+        pending(&f.auth, &f, &flow).await;
+        let path = f.auth.state.path("connection-flows", &flow.key());
+        let (body, etag) = f
+            .auth
+            .state
+            .store
+            .get_with_etag_bounded(&path, 256 * 1024)
+            .await
+            .unwrap();
+        let mut value: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        value["format"] = serde_json::json!(format);
+        let retired = bytes::Bytes::from(serde_json::to_vec(&value).unwrap());
+        f.auth
+            .state
+            .store
+            .update(&path, retired.clone(), etag)
+            .await
+            .unwrap();
+        assert!(
+            matches!(
+                f.auth
+                    .take_flow(
+                        &flow,
+                        f.snapshot.connection,
+                        &f.snapshot.evidence.callback,
+                        None,
+                        None,
+                    )
+                    .await,
+                Err(AuthError::Invalid)
+            ),
+            "format {format}"
+        );
+        assert_eq!(
+            f.auth
+                .state
+                .store
+                .get_with_etag_bounded(&path, 256 * 1024)
+                .await
+                .unwrap()
+                .0,
+            retired
+        );
+    }
+    f.close().await;
+}

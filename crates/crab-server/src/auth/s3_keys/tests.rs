@@ -1,7 +1,7 @@
 mod contexts;
 
 use super::*;
-use crate::tests::http::Harness;
+use crate::{auth::PersonalCredential, tests::http::Harness};
 use axum::http::{HeaderMap, header};
 
 #[tokio::test]
@@ -39,6 +39,24 @@ async fn browser_issued_credentials_keep_their_own_lifetime_ownership_and_revoca
         (created.secret_access_key.clone(), Some(account))
     );
     let id = parse_access_key_id(&created.summary.access_key_id).unwrap();
+    let credential = Some(PersonalCredential::S3Key { id });
+    assert_eq!(verified.personal_credential(), credential);
+    assert!(verified.is_user());
+    assert_eq!(principal.personal_credential(), None);
+    let origin = Uuid::now_v7();
+    let mut reader = verified.clone();
+    reader.allow_public_reads();
+    let reader = reader.with_public_visibility(origin, true);
+    assert_eq!(reader.clone().personal_credential(), credential);
+    assert_eq!(
+        reader
+            .related_catalog(origin)
+            .unwrap()
+            .personal_credential(),
+        credential
+    );
+    assert_eq!(reader.public_only().personal_credential(), None);
+
     assert_eq!(
         auth.state
             .list_credentials::<StoredKey>(account)
@@ -46,6 +64,48 @@ async fn browser_issued_credentials_keep_their_own_lifetime_ownership_and_revoca
             .unwrap()
             .len(),
         1
+    );
+    let second = auth
+        .create_s3_key(
+            &issuer,
+            CreateRequest {
+                name: "independent credential".into(),
+                scope: Scope::Write,
+                expires_in_days: Some(90),
+            },
+        )
+        .await
+        .unwrap();
+    let second_id = parse_access_key_id(&second.summary.access_key_id).unwrap();
+    assert_ne!(second_id, id);
+    let (_, second_verified) = auth
+        .s3_credential(&second.summary.access_key_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(second_verified.account_id(), Some(account));
+    assert_eq!(
+        second_verified.personal_credential(),
+        Some(PersonalCredential::S3Key { id: second_id })
+    );
+    auth.state
+        .revoke_credential::<StoredKey>(account, second_id)
+        .await
+        .unwrap();
+    assert!(
+        auth.s3_credential(&second.summary.access_key_id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        auth.s3_credential(&created.summary.access_key_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .1
+            .personal_credential(),
+        credential
     );
     let other = Uuid::now_v7();
     assert!(

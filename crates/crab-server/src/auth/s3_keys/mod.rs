@@ -42,6 +42,7 @@ pub(crate) enum Scope {
 
 /// A verified S3 access key acting for one account.
 pub(crate) struct S3Key {
+    id: Uuid,
     account: Uuid,
     identity: Identity,
     scope: Scope,
@@ -50,6 +51,10 @@ pub(crate) struct S3Key {
 }
 
 impl S3Key {
+    pub(super) fn id(&self) -> Uuid {
+        self.id
+    }
+
     pub(super) fn identity_context(&self) -> &IdentityContext {
         &self.context
     }
@@ -182,6 +187,7 @@ impl Authentication {
         };
         let secret = secret(derivation, &record);
         let key = S3Key {
+            id: record.id,
             account: record.account,
             identity: Identity {
                 issuer: record.issuer,

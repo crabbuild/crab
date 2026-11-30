@@ -5,15 +5,28 @@ use crate::{
         directory::connections::{
             ClaimConnection, ClaimOutcome, ConnectionClaim, GetConnectionOwner, Owner,
         },
-        tenant::connections::{ChangeDraft, DraftKey, GetDraft, SetDraft},
+        tenant::connections::{ChangeDraft, DraftKey, GetDraft, SetDraft, qualification},
     },
 };
 
 pub(super) fn routes() -> Router<Arc<Server>> {
-    Router::new().route(
-        "/internal/tenants/{id}/connections/{connection}",
-        get(read).put(write),
-    )
+    Router::new()
+        .route(
+            "/internal/tenants/{id}/connections/{connection}",
+            get(read).put(write),
+        )
+        .route(
+            "/internal/tenants/{id}/connections/{connection}/test",
+            post(test_connection),
+        )
+        .route(
+            "/internal/tenants/{id}/connections/{connection}/qualification",
+            get(qualification_status),
+        )
+        .route(
+            "/internal/tenants/{id}/connections/{connection}/tests/{test}",
+            get(test_receipt),
+        )
 }
 
 #[derive(Deserialize)]
@@ -116,6 +129,98 @@ async fn read(
             .await,
     )?
     .ok_or(Error::NotFound)?;
+    verify_owner(&cells, id, connection).await?;
+    Ok(Json(draft))
+}
+
+async fn test_connection(
+    State(server): State<Arc<Server>>,
+    Path((id, connection)): Path<(Uuid, Uuid)>,
+    Json(input): Json<crate::auth::connections::management::StartTest>,
+) -> Result<Json<crate::auth::connections::management::StartedTest>> {
+    let _permit = super::super::admit(&server)?;
+    // Return native authorization errors before provider IO; the captured
+    // operator version is rechecked again when publishing and completing flow.
+    let cells = server.cells().ok_or(Error::CellUnavailable)?;
+    app::query_output(
+        cells
+            .query::<qualification::GetTestCandidate>(
+                Address::Tenant(id),
+                None,
+                DraftKey {
+                    actor: input.actor,
+                    connection,
+                },
+            )
+            .await,
+    )?
+    .ok_or(Error::NotFound)?;
+    let auth = server.auth.as_ref().ok_or(Error::NotFound)?;
+    auth.start_tenant_connection_test(id, connection, input)
+        .await
+        .map(Json)
+        .map_err(|source| Error::IdentityAuthority(Box::new(source)))
+}
+
+async fn qualification_status(
+    State(server): State<Arc<Server>>,
+    Path((id, connection)): Path<(Uuid, Uuid)>,
+    Query(input): Query<Caller>,
+) -> Result<Json<qualification::Status>> {
+    let cells = server.cells().ok_or(Error::CellUnavailable)?;
+    let status = app::query_output(
+        cells
+            .query::<qualification::GetStatus>(
+                Address::Tenant(id),
+                None,
+                DraftKey {
+                    actor: input.actor,
+                    connection,
+                },
+            )
+            .await,
+    )?
+    .ok_or(Error::NotFound)?;
+    verify_owner(&cells, id, connection).await?;
+    Ok(Json(status))
+}
+
+async fn test_receipt(
+    State(server): State<Arc<Server>>,
+    Path((id, connection, test)): Path<(Uuid, Uuid, Uuid)>,
+    Query(input): Query<Caller>,
+) -> Result<Json<Value>> {
+    let cells = server.cells().ok_or(Error::CellUnavailable)?;
+    let receipt = app::query_output(
+        cells
+            .query::<qualification::GetTestReceipt>(
+                Address::Tenant(id),
+                None,
+                qualification::TestKey {
+                    actor: input.actor,
+                    connection,
+                    test,
+                },
+            )
+            .await,
+    )?
+    .ok_or(Error::NotFound)?;
+    verify_owner(&cells, id, connection).await?;
+    // Private evidence never needs the IdP subject, secret path or keyed
+    // verification witness. Keep the operator's earned revision and audit facts.
+    Ok(Json(json!({
+        "id": receipt.id,
+        "tenant": receipt.tenant,
+        "connection": receipt.draft.id,
+        "draft_version": receipt.draft.version,
+        "actor": receipt.actor,
+        "reason": receipt.reason,
+        "created_at_ms": receipt.created_at_ms,
+        "status": receipt.status,
+    })))
+}
+
+async fn verify_owner(cells: &crate::cells::CellClient, id: Uuid, connection: Uuid) -> Result<()> {
     let owner = app::query_output(
         cells
             .query::<GetConnectionOwner>(Address::Directory, None, connection)
@@ -126,5 +231,5 @@ async fn read(
             "Connection draft and Directory ownership disagree",
         ));
     }
-    Ok(Json(draft))
+    Ok(())
 }

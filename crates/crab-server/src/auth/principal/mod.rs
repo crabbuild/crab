@@ -1,7 +1,7 @@
 use std::sync::Arc;
 use uuid::Uuid;
 
-use super::{AccountAuthority, GitToken, Identity, Session};
+use super::{AccountAuthority, GitToken, Identity, PersonalCredential, Session};
 use crate::{RepositoryAccess, RepositoryConfig, RepositoryGroup, RepositoryMember};
 
 pub(super) fn group_access(
@@ -104,6 +104,19 @@ impl Principal {
     pub(crate) fn personal_token(&self) -> Option<&super::personal_tokens::PersonalToken> {
         match &self.credential {
             Credential::Token(token) if token.active() => Some(token),
+            _ => None,
+        }
+    }
+
+    /// The personal credential that authenticated this request.
+    ///
+    /// This names its validated record; it supplies no resource or tenant grant.
+    pub(crate) fn personal_credential(&self) -> Option<PersonalCredential> {
+        match &self.credential {
+            Credential::Token(token) if token.active() => {
+                Some(PersonalCredential::PersonalToken { id: token.id() })
+            }
+            Credential::S3(key) if key.active() => Some(PersonalCredential::S3Key { id: key.id() }),
             _ => None,
         }
     }
@@ -331,9 +344,7 @@ impl Principal {
     /// Whether a human account is acting, through a browser session or one
     /// of its own personal access tokens or S3 access keys.
     pub(crate) fn is_user(&self) -> bool {
-        self.user_session().is_some()
-            || self.personal_token().is_some()
-            || matches!(&self.credential, Credential::S3(key) if key.active())
+        self.user_session().is_some() || self.personal_credential().is_some()
     }
     pub(crate) fn is_git(&self) -> bool {
         matches!(

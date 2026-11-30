@@ -19,7 +19,7 @@ use super::StoredFlow;
 pub(crate) use context::BindingContext;
 pub(crate) use context::{
     AuthenticationEvidence, ConnectionContext, FlowPurpose, IdentityContext, IdentitySource,
-    SessionContext, SignInContext, TestFlowContext,
+    SessionContext, SignInContext, TenantTestFlowContext, TestFlowContext,
 };
 pub(crate) use markers::GroupEvidence;
 

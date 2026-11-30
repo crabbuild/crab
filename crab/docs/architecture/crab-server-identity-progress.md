@@ -8,7 +8,108 @@ Execution: [phased plan](crab-server-identity-plan.md).
 Current working tree: **implementation in progress; not deployable or qualified
 for enterprise support**.
 
-## Latest source and qualification
+## Tenant-owned connection qualification packet
+
+The source-pinned combined successor passed: **236 library cases, zero failed**,
+plus the server CLI parser regression. The library/CLI test build passed in
+**406.904s**. All **6,143 source/configuration/embedded inputs** stayed unchanged.
+Four browser cases were explicitly ignored by that finite selection; one was
+then run separately and passed: fresh OIDC → GitHub linking → same-account GitHub
+sign-in → visible native label write/reload (**11.469s**). The other three were
+not executed by this packet. Canonical browser declarations matched the Rust
+exporter without editing generated files.
+
+The initial corrected compiler snapshot completed 226 passing cases, two failed
+preexisting fixture preconditions and four ignored cases. Both failures are
+preserved in their receipts; the successor corrects the preconditions and passes
+both with all authorization assertions retained or strengthened.
+
+Receipt owners: `phase3-combined-qualification-03/receipt.json` and
+`phase3-browser-qualification-01/receipt.json`. The library test executable is
+`f72fcbd151db27df020075c6abab938d407b54eb1e3783992f1d429b1273d0ee`;
+CLI test executable:
+`f990a40da1a4baf38dcfb34ad427bcbdde9bd8474e3604b9360da0a097abce01`.
+These results are distinct from the historical Phase 1/2 baseline below; their
+case counts must not be summed as unique coverage.
+
+Server-scoped all-target Clippy completed in **201.951s**, exit **101**. It
+reported zero new source findings and the same four baseline findings in S3
+writes, a large-download test and shutdown/runtime code. Their diagnostic owner
+regions match `crab-v2`; relevant build/content contracts are unchanged. The
+initial dependency-inclusive lint attempt also failed on unchanged shared
+storage `double_must_use` attributes before reaching server lint. Both failures
+are retained; no suppression or dependency override was added. Two unlocated
+`rust-objcopy` debug-stripping SIGABRT warnings remain separately reported.
+The full lint gate is **not green**. Classification:
+`phase3-server-clippy-02/classification.json`.
+
+Tenant-owned OIDC drafts can earn an immutable native
+qualification receipt through the private test API and a real browser callback.
+This packet does not enable tenant runtime login, tenant activation, required SSO,
+credential approval or tenant-scoped SCIM.
+
+The Tenant owns the qualification revision, captured administrator version and
+incarnation, immutable earned receipt and audit event. Configuration changes
+invalidate the current test; name-only changes preserve client qualification but
+fence a pending test's captured draft revision. Exact historical test retries do
+not restore the current pointer. Current administrator authority is checked before
+native transport receipt replay, so removal and reapproval cannot revive an old
+captured capability. Directory retains the immutable connection UUID owner.
+
+The provider test capability returns only bounded configuration evidence. Normal
+login and linking provider resolution remain Platform-only. Tenant discovery,
+authorization, token and JWKS URLs must resolve to public HTTPS unicast; server requests
+pin the qualified DNS answers, disable proxies and redirects, and enforce existing
+request/response budgets. Validated HTTP-loopback installations permit only
+loopback development provider endpoints. Platform-managed private HTTPS provider
+registrations retain their existing installation-trusted behavior.
+
+Private mTLS management commands:
+
+- `crab-server tenants test-connection`: tenant, connection and bounded input file with
+  `actor`, `expected_version`, `expected_draft_version`, `reason`; returns the
+  one-use public browser begin URL and test UUID.
+- `crab-server tenants connection-status`: current administrator plus exact tenant and
+  connection; returns redacted qualification status.
+- `crab-server tenants connection-test`: current administrator, exact tenant,
+  connection and test; returns the earned revision and audit facts, without
+  subjects, secret paths or verification witnesses.
+
+HTTP equivalents are POST
+`/internal/tenants/{tenant}/connections/{connection}/test`, GET the sibling
+`/qualification?actor={account}` and GET
+`/tests/{test}?actor={account}`. The shared public test-begin/callback routes
+capture purpose and exact owner in durable state; they cannot create accounts,
+identity bindings, sessions, organization memberships or repository grants.
+
+After an interrupted callback completion, inspect the exact test UUID receipt and
+current qualification status. Native receipt replay preserves committed results;
+an uncommitted post-exchange write is not durably resumable by this HTTP flow.
+Begin a new test when necessary; never replay a consumed OAuth code. Concurrent
+old and new attempts still compete through the same native qualification CAS.
+
+Flow envelopes advance from format 5 to 6. Drain in-flight authentication attempts
+and deploy a uniform writer cohort; users restart sign-in/link/test attempts.
+Older flow objects are refused without rewriting or deleting them. Session, PAT,
+S3 credential and native runtime formats are unchanged. This is an authentication
+attempt boundary, not a migration of established accounts or grants.
+
+The fixture corrections preserve product behavior: Git discovery supplies the
+required protocol-v2 header before and after connection retirement; the operator
+case proves durable member removal through a cold catalog read, accepts the
+intentional exclusion of an unpublished repository, and verifies actual native
+test-receipt attribution to the seeded operator. No authorization expectation or
+production readiness rule is relaxed.
+
+The same successor retains each verified PAT/S3 key's already-validated record
+UUID through `PersonalCredential` and `Principal`. Human classification consumes
+that typed family/UUID accessor while preserving the previous active checks.
+Per-tenant approval can distinguish keys belonging to the same account; this
+packet does not grant that approval. Stored credential formats, lifetime ceilings,
+account authorship and reconstructed worker authority are unchanged. Tests cover
+independent credentials/revocation, derived reads and malformed record IDs.
+
+## Phase 1/2 qualification baseline
 
 **Native05 finite local qualification passed** on
 `85d86bab1a8846d47c1168b16b1e362b2459a35f`: **925 passed, zero failed and

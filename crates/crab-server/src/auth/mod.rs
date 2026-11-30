@@ -34,7 +34,8 @@ use http::{begin_test, callback, connection_choices, login, logout, session};
 pub(crate) use state::BindingContext;
 pub(crate) use state::{
     AuthenticationEvidence, ConnectionContext, FlowPurpose, GroupEvidence, IdentityContext,
-    IdentitySource, OAuthState, SessionContext, SignInContext, TestFlowContext,
+    IdentitySource, OAuthState, SessionContext, SignInContext, TenantTestFlowContext,
+    TestFlowContext,
 };
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -290,6 +291,13 @@ impl GitToken {
     fn active(&self) -> bool {
         self.session.active() && !self.revoked.load(Ordering::Acquire)
     }
+}
+
+/// The verified record naming a personal credential, scoped by its family.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PersonalCredential {
+    PersonalToken { id: uuid::Uuid },
+    S3Key { id: uuid::Uuid },
 }
 
 mod principal;

@@ -1,7 +1,7 @@
 mod contexts;
 
 use super::*;
-use crate::tests::http::Harness;
+use crate::{auth::PersonalCredential, tests::http::Harness};
 use axum::http::{HeaderMap, header};
 
 #[tokio::test]
@@ -29,15 +29,33 @@ async fn browser_issued_credentials_keep_their_own_lifetime_ownership_and_revoca
         created.summary.expires_at - created.summary.created_at,
         90 * 86400
     );
-    assert_eq!(
-        auth.verify_personal_token(&created.token)
-            .await
-            .unwrap()
-            .unwrap()
-            .account_id(),
-        Some(account)
-    );
+    let verified = auth
+        .verify_personal_token(&created.token)
+        .await
+        .unwrap()
+        .unwrap();
     let id = created.summary.id;
+    let credential = Some(PersonalCredential::PersonalToken { id });
+    assert_eq!(verified.account_id(), Some(account));
+    assert_eq!(verified.personal_credential(), credential);
+    assert!(verified.is_user());
+    assert_eq!(principal.personal_credential(), None);
+    let origin = Uuid::now_v7();
+    let worker = Principal::auto_merge(origin, account, verified.identity().unwrap());
+    assert_eq!(worker.personal_credential(), None);
+    assert!(!worker.is_user());
+    let mut reader = verified.clone();
+    reader.allow_public_reads();
+    let reader = reader.with_public_visibility(origin, true);
+    assert_eq!(reader.clone().personal_credential(), credential);
+    assert_eq!(
+        reader
+            .related_catalog(origin)
+            .unwrap()
+            .personal_credential(),
+        credential
+    );
+    assert_eq!(reader.public_only().personal_credential(), None);
     assert_eq!(
         auth.state
             .list_credentials::<StoredToken>(account)
@@ -45,6 +63,48 @@ async fn browser_issued_credentials_keep_their_own_lifetime_ownership_and_revoca
             .unwrap()
             .len(),
         1
+    );
+    let second = auth
+        .create_personal_token(
+            &issuer,
+            CreateRequest {
+                name: "independent credential".into(),
+                scopes: vec!["repo".into()],
+                expires_in_days: Some(90),
+            },
+        )
+        .await
+        .unwrap();
+    assert_ne!(second.summary.id, id);
+    let second_verified = auth
+        .verify_personal_token(&second.token)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(second_verified.account_id(), Some(account));
+    assert_eq!(
+        second_verified.personal_credential(),
+        Some(PersonalCredential::PersonalToken {
+            id: second.summary.id
+        })
+    );
+    auth.state
+        .revoke_credential::<StoredToken>(account, second.summary.id)
+        .await
+        .unwrap();
+    assert!(
+        auth.verify_personal_token(&second.token)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        auth.verify_personal_token(&created.token)
+            .await
+            .unwrap()
+            .unwrap()
+            .personal_credential(),
+        credential
     );
     let other = Uuid::now_v7();
     assert!(

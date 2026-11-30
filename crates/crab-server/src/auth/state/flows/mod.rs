@@ -2,7 +2,7 @@ use super::*;
 use crate::auth::FlowPhase;
 use openidconnect::{Nonce, PkceCodeVerifier};
 
-pub(in crate::auth) const FLOW_FORMAT: u8 = 5;
+pub(in crate::auth) const FLOW_FORMAT: u8 = 6;
 pub(in crate::auth) const FLOW_KIND: &str = "connection-flows";
 pub(in crate::auth) const FLOW_BYTES: u64 = 256 * 1024;
 
@@ -65,7 +65,9 @@ impl Authentication {
             state: state.clone(),
             phase: match &flow.purpose {
                 FlowPurpose::SignIn(_) => FlowPhase::AwaitingProvider,
-                FlowPurpose::TestConnection(_) => FlowPhase::AwaitingBrowser,
+                FlowPurpose::TestConnection(_) | FlowPurpose::TestTenantConnection(_) => {
+                    FlowPhase::AwaitingBrowser
+                }
                 FlowPurpose::LinkIdentity(_) => FlowPhase::AwaitingProvider,
             },
             provider: flow.provider,
@@ -156,7 +158,7 @@ impl Authentication {
         let next_phase = match transition {
             FlowTransition::BindBrowser => {
                 if record.phase != FlowPhase::AwaitingBrowser
-                    || !matches!(&record.purpose, FlowPurpose::TestConnection(_))
+                    || record.purpose.connection_test_owner().is_none()
                 {
                     return Err(AuthError::Invalid);
                 }

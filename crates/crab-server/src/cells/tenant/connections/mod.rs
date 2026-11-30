@@ -1,6 +1,8 @@
 use super::*;
 use crate::auth::connections::{ClientConfig, Draft, validate_draft};
 
+pub(crate) mod qualification;
+
 const DRAFTS: &str = "tenant/v1/connection-drafts/";
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -20,6 +22,18 @@ pub(crate) struct DraftKey {
     pub connection: Uuid,
 }
 
+fn draft(context: &Transaction<'_>, connection: Uuid) -> Result<Option<Draft>> {
+    valid_actor(connection)?;
+    let draft: Option<Draft> = context.document(&format!("{DRAFTS}{connection}"))?;
+    if let Some(draft) = &draft {
+        if draft.id != connection || !(1..=MAX_VERSION).contains(&draft.version) {
+            return Err(Error::Invalid("Tenant connection draft is malformed"));
+        }
+        validate_draft(&draft.name, &draft.client).map_err(Error::Invalid)?;
+    }
+    Ok(draft)
+}
+
 pub(crate) struct GetDraft;
 impl Read for GetDraft {
     const CLASS: &'static str = super::CLASS;
@@ -27,8 +41,7 @@ impl Read for GetDraft {
     type Input = DraftKey;
     type Output = Option<Draft>;
     fn execute(context: &mut Transaction<'_>, input: Self::Input) -> Result<Self::Output> {
-        valid_actor(input.connection)?;
-        context.document(&format!("{DRAFTS}{}", input.connection))
+        draft(context, input.connection)
     }
 }
 
@@ -50,7 +63,7 @@ impl Mutation for SetDraft {
         }
         validate_draft(&input.name, &input.client).map_err(Error::Invalid)?;
         let key = format!("{DRAFTS}{}", input.connection);
-        let previous = context.document::<Draft>(&key)?;
+        let previous = draft(context, input.connection)?;
         let version = previous.as_ref().map_or(0, |draft| draft.version);
         if input.expected_version != version {
             return Ok(MutationResult::Rejected(Change::Conflict));
@@ -61,11 +74,11 @@ impl Mutation for SetDraft {
                 .validate_replacement(&previous.client)
                 .map_err(Error::Invalid)?;
         }
-        if let Some(previous) = previous
+        if let Some(previous) = &previous
             && previous.name == input.name
             && previous.client == input.client
         {
-            return Ok(MutationResult::Success(Change::Applied(previous)));
+            return Ok(MutationResult::Success(Change::Applied(previous.clone())));
         }
         if version == MAX_VERSION {
             return Err(Error::Invalid(
@@ -78,6 +91,12 @@ impl Mutation for SetDraft {
             client: input.client,
             version: version + 1,
         };
+        if previous
+            .as_ref()
+            .is_none_or(|previous| previous.client != draft.client)
+        {
+            qualification::configuration_changed(context, draft.id)?;
+        }
         context.put_document(&key, &draft)?;
         advance(
             context,

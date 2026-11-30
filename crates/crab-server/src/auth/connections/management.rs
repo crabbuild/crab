@@ -1,9 +1,9 @@
-use super::provider::{self, ProviderSnapshot};
+use super::provider::{self, ProviderSnapshot, ResolvedConnectionTest};
 use crate::{
     app,
     auth::{
-        AuthError, Authentication, FLOW_LIFETIME, Flow, FlowPurpose, OAuthState, TestFlowContext,
-        now_epoch,
+        AuthError, Authentication, FLOW_LIFETIME, Flow, FlowPurpose, OAuthState,
+        TenantTestFlowContext, TestFlowContext, now_epoch,
     },
     cells::{
         Address,
@@ -53,7 +53,7 @@ impl Authentication {
         {
             return Err(AuthError::AccountChanged);
         }
-        let selected = provider::resolve_candidate(
+        let selected = provider::resolve_connection_test(
             connection,
             Owner::Platform,
             &candidate.draft.client,
@@ -61,24 +61,101 @@ impl Authentication {
             &self.cursor_key(),
         )
         .await?;
-        let state = OAuthState::new();
-        let nonce = Nonce::new_random();
-        let (_, verifier) = PkceCodeChallenge::new_random_sha256();
-        let test = Uuid::now_v7();
-        let flow = Flow {
-            provider: selected.snapshot().clone(),
-            purpose: FlowPurpose::TestConnection(TestFlowContext {
+        self.publish_test_flow(
+            &selected,
+            FlowPurpose::TestConnection(TestFlowContext {
                 candidate,
-                test,
+                test: Uuid::now_v7(),
                 operator: input.actor,
                 reason: input.reason,
             }),
-            nonce,
-            verifier,
+        )
+        .await
+    }
+
+    pub(crate) async fn start_tenant_connection_test(
+        &self,
+        tenant: Uuid,
+        connection: Uuid,
+        input: StartTest,
+    ) -> Result<StartedTest, AuthError> {
+        use crate::cells::{directory::connections::GetConnectionOwner, tenant::connections};
+        let _permit = self.admission.try_acquire().map_err(|_| AuthError::Busy)?;
+        if tenant.is_nil()
+            || connection.is_nil()
+            || input.actor.is_nil()
+            || !crate::catalog::identity::valid_reason(&input.reason)
+        {
+            return Err(AuthError::Invalid);
+        }
+        let (candidate, owner) = tokio::try_join!(
+            self.state
+                .cells
+                .query::<connections::qualification::GetTestCandidate>(
+                    Address::Tenant(tenant),
+                    None,
+                    connections::DraftKey {
+                        actor: input.actor,
+                        connection
+                    },
+                ),
+            self.state
+                .cells
+                .query::<GetConnectionOwner>(Address::Directory, None, connection),
+        )?;
+        let candidate = candidate.output.ok_or(AuthError::Disabled)?;
+        if candidate.tenant != tenant || owner.output != Some(Owner::Tenant { tenant }) {
+            return Err(AuthError::Invalid);
+        }
+        if candidate.qualification_version != input.expected_version
+            || candidate.draft.version != input.expected_draft_version
+        {
+            return Err(AuthError::AccountChanged);
+        }
+        let selected = provider::resolve_connection_test(
+            connection,
+            Owner::Tenant { tenant },
+            &candidate.draft.client,
+            &self.config.public_url,
+            &self.cursor_key(),
+        )
+        .await?;
+        self.publish_test_flow(
+            &selected,
+            FlowPurpose::TestTenantConnection(TenantTestFlowContext {
+                candidate,
+                test: Uuid::now_v7(),
+                operator: input.actor,
+                reason: input.reason,
+            }),
+        )
+        .await
+    }
+
+    async fn publish_test_flow(
+        &self,
+        selected: &ResolvedConnectionTest,
+        purpose: FlowPurpose,
+    ) -> Result<StartedTest, AuthError> {
+        let test = match &purpose {
+            FlowPurpose::TestConnection(test) => test.test,
+            FlowPurpose::TestTenantConnection(test) => test.test,
+            _ => return Err(AuthError::Invalid),
+        };
+        let provider = selected.snapshot().clone();
+        let connection = provider.connection;
+        let state = OAuthState::new();
+        let flow = Flow {
+            provider,
+            purpose,
+            nonce: Nonce::new_random(),
+            verifier: PkceCodeChallenge::new_random_sha256().1,
             expires_at: now_epoch()?
                 .checked_add(FLOW_LIFETIME.as_secs())
                 .ok_or(AuthError::Invalid)?,
         };
+        // Publication repeats native owner, draft and operator checks after
+        // provider IO; a replaced or revoked candidate cannot become a flow.
         self.store_flow(&state, flow).await?;
         let mut destination = self
             .config

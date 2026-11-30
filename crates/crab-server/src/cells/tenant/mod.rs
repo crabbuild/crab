@@ -95,6 +95,13 @@ pub(crate) enum Action {
         connection: Uuid,
         version: u64,
     },
+    ConnectionTested {
+        connection: Uuid,
+        test: Uuid,
+        version: u64,
+        draft_version: u64,
+        reason: String,
+    },
     AvailabilityChanged {
         previous: Option<availability::Availability>,
         current: availability::Availability,
@@ -436,14 +443,21 @@ pub(in crate::cells) fn authorize(
     let known = matches!(
         (operation, mutation),
         (
-            Bootstrap::ID | SetAccount::ID | connections::SetDraft::ID | availability::Set::ID,
+            Bootstrap::ID
+                | SetAccount::ID
+                | connections::SetDraft::ID
+                | availability::Set::ID
+                | connections::qualification::RecordTest::ID,
             true
         ) | (
             Get::ID
                 | GetAccount::ID
                 | GetEligibility::ID
                 | ListAudit::ID
-                | connections::GetDraft::ID,
+                | connections::GetDraft::ID
+                | connections::qualification::GetTestCandidate::ID
+                | connections::qualification::GetStatus::ID
+                | connections::qualification::GetTestReceipt::ID,
             false
         ) | (availability::Get::ID, false)
     );
@@ -479,6 +493,9 @@ pub(in crate::cells) fn authorize(
     {
         return Err(Error::AccessDenied);
     }
+    if mutation && operation == connections::qualification::RecordTest::ID {
+        connections::qualification::authorize(context, input)?;
+    }
     Ok(())
 }
 
@@ -491,6 +508,15 @@ pub(in crate::cells) fn dispatch_read(
     input: Value,
 ) -> Result<Value> {
     match operation {
+        connections::qualification::GetTestCandidate::ID => {
+            invoke_read::<connections::qualification::GetTestCandidate>(context, input)
+        }
+        connections::qualification::GetStatus::ID => {
+            invoke_read::<connections::qualification::GetStatus>(context, input)
+        }
+        connections::qualification::GetTestReceipt::ID => {
+            invoke_read::<connections::qualification::GetTestReceipt>(context, input)
+        }
         connections::GetDraft::ID => invoke_read::<connections::GetDraft>(context, input),
         Get::ID => invoke_read::<Get>(context, input),
         GetAccount::ID => invoke_read::<GetAccount>(context, input),
@@ -511,6 +537,9 @@ pub(in crate::cells) fn dispatch_mutation(
         #[cfg(test)]
         availability::tests::SeedRetained::ID => {
             invoke_mutation::<availability::tests::SeedRetained>(context, input)
+        }
+        connections::qualification::RecordTest::ID => {
+            invoke_mutation::<connections::qualification::RecordTest>(context, input)
         }
         connections::SetDraft::ID => invoke_mutation::<connections::SetDraft>(context, input),
         Bootstrap::ID => invoke_mutation::<Bootstrap>(context, input),

@@ -32,6 +32,10 @@ use uuid::Uuid;
 
 pub(crate) mod choices;
 mod connection_routes;
+mod connection_tests;
+#[cfg(test)]
+mod tenant_qualification_tests;
+pub(crate) use connection_tests::begin_test;
 mod email;
 pub(crate) use connection_routes::choices as connection_choices;
 use email::bind_email;
@@ -164,51 +168,6 @@ async fn start_login(
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct TestQuery {
-    state: String,
-}
-
-pub(crate) async fn begin_test(
-    State(server): State<Arc<Server>>,
-    Path(connection): Path<Uuid>,
-    Query(query): Query<TestQuery>,
-) -> Result<Response, AuthError> {
-    let auth = server.auth.as_ref().ok_or(AuthError::Disabled)?;
-    let _permit = auth.admission.try_acquire().map_err(|_| AuthError::Busy)?;
-    if query.state.is_empty() || query.state.len() > 128 {
-        return Err(AuthError::Invalid);
-    }
-    let state = OAuthState::parse(&query.state)?;
-    let callback = callback_url(auth, connection)?;
-    let flow = auth.begin_test_flow(&state, connection, &callback).await?;
-    let selected =
-        provider::resume_test(&flow.provider, &auth.config.public_url, &auth.cursor_key()).await?;
-    let challenge = PkceCodeChallenge::from_code_verifier_sha256(&flow.verifier);
-    let destination = selected.begin(
-        &state.csrf_token(),
-        &flow.nonce,
-        &challenge,
-        BeginOptions::default(),
-    )?;
-    let remaining = flow
-        .expires_at
-        .checked_sub(now_epoch()?)
-        .filter(|s| *s > 0)
-        .ok_or(AuthError::Invalid)?;
-    // The public origin binds the operator's one-use test flow to this browser;
-    // the private management hostname cannot set its __Host cookie.
-    Ok((
-        [(
-            header::SET_COOKIE,
-            auth.cookie(true, state.secret(), Duration::from_secs(remaining))?,
-        )],
-        Redirect::to(destination.as_str()),
-    )
-        .into_response())
-}
-
-#[derive(Deserialize)]
 pub(crate) struct CallbackQuery {
     code: Option<String>,
     state: Option<String>,
@@ -264,61 +223,25 @@ async fn finish_callback(
         return Err(AuthError::Invalid);
     }
     let code = query.code.ok_or(AuthError::Invalid)?;
+    if flow.purpose.connection_test_owner().is_some() {
+        return connection_tests::finish(auth, flow, &code).await;
+    }
     let selected =
         provider::resume_test(&flow.provider, &auth.config.public_url, &auth.cursor_key()).await?;
-    // Protocol tests request authentication only. Fetching GitHub email here
-    // would require a user:email scope that this test flow never requested.
-    let notification_email =
-        server.email.is_some() && matches!(&flow.purpose, FlowPurpose::SignIn(_));
     let verified = selected
-        .finish(&code, &flow.nonce, flow.verifier, notification_email)
+        .finish(&code, &flow.nonce, flow.verifier, server.email.is_some())
         .await?;
-    // Recheck current native authority after the exchange as well as before it.
-    // No verified response can publish a session/test for a stopped revision.
     auth.state
         .validate_flow_context(&flow.purpose, &flow.provider)
         .await?;
-    match flow.purpose {
-        FlowPurpose::SignIn(sign_in) => {
-            let snapshot = runtime(auth, connection).await?;
-            if sign_in.connection != super::ConnectionContext::new(&snapshot)? {
-                return Err(AuthError::Invalid);
-            }
-            establish_session(&server, &headers, sign_in, snapshot, verified).await
-        }
-        // Linking must never enter normal enrollment/session establishment.
-        FlowPurpose::LinkIdentity(_) => Err(AuthError::Invalid),
-        FlowPurpose::TestConnection(test) => {
-            let evidence = selected.test_evidence(&verified)?;
-            let mutation =
-                app::mutation_identity().map_err(|e| AuthError::Authority(Box::new(e)))?;
-            let outcome = auth
-                .state
-                .cells
-                .command::<lifecycle::RecordTest>(
-                    Address::Directory,
-                    mutation,
-                    lifecycle::RecordTestInput {
-                        actor: test.operator,
-                        connection,
-                        expected_version: test.candidate.lifecycle_version,
-                        expected_draft_version: test.candidate.draft.version,
-                        test: test.test,
-                        evidence,
-                        reason: test.reason,
-                    },
-                )
-                .await?
-                .output;
-            match outcome {
-                lifecycle::Outcome::Applied(_) => Ok((
-                    [(header::SET_COOKIE, auth.cookie(true, "", Duration::ZERO)?)],
-                    "Connection test succeeded. Return to server administration to activate this connection.",
-                ).into_response()),
-                _ => Err(AuthError::AccountChanged),
-            }
-        }
+    let FlowPurpose::SignIn(sign_in) = flow.purpose else {
+        return Err(AuthError::Invalid);
+    };
+    let snapshot = runtime(auth, connection).await?;
+    if sign_in.connection != super::ConnectionContext::new(&snapshot)? {
+        return Err(AuthError::Invalid);
     }
+    establish_session(&server, &headers, sign_in, snapshot, verified).await
 }
 
 async fn establish_session(

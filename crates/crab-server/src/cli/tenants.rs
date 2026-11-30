@@ -34,6 +34,35 @@ pub(super) enum Command {
         #[arg(long)]
         actor: Uuid,
     },
+    /// Start browser OIDC qualification for this draft; sign-in remains disabled.
+    TestConnection {
+        #[arg(long)]
+        tenant: Uuid,
+        #[arg(long)]
+        connection: Uuid,
+        #[arg(long)]
+        input_file: PathBuf,
+    },
+    /// Read redacted qualification status as a current tenant administrator.
+    ConnectionStatus {
+        #[arg(long)]
+        tenant: Uuid,
+        #[arg(long)]
+        connection: Uuid,
+        #[arg(long)]
+        actor: Uuid,
+    },
+    /// Read one redacted earned test receipt as a current tenant administrator.
+    ConnectionTest {
+        #[arg(long)]
+        tenant: Uuid,
+        #[arg(long)]
+        connection: Uuid,
+        #[arg(long)]
+        actor: Uuid,
+        #[arg(long)]
+        test: Uuid,
+    },
     /// Permanently bind an existing organization to a tenant as an owner and administrator.
     BindOrganization {
         #[arg(long)]
@@ -117,6 +146,39 @@ pub(super) async fn run(config: &Config, command: Command) -> Result<()> {
             management_body(
                 config,
                 &format!("/internal/tenants/{tenant}/connections/{connection}?actor={actor}"),
+            )
+            .await?
+        }
+        Command::TestConnection {
+            tenant,
+            connection,
+            input_file,
+        } => {
+            let path = format!("/internal/tenants/{tenant}/connections/{connection}/test");
+            write(config, reqwest::Method::POST, &path, &input_file).await?
+        }
+        Command::ConnectionStatus {
+            tenant,
+            connection,
+            actor,
+        } => management_body(
+            config,
+            &format!(
+                "/internal/tenants/{tenant}/connections/{connection}/qualification?actor={actor}"
+            ),
+        )
+        .await?,
+        Command::ConnectionTest {
+            tenant,
+            connection,
+            actor,
+            test,
+        } => {
+            management_body(
+                config,
+                &format!(
+                    "/internal/tenants/{tenant}/connections/{connection}/tests/{test}?actor={actor}"
+                ),
             )
             .await?
         }
@@ -210,4 +272,93 @@ async fn write(
         .await
         .map_err(|source| crab_server::Error::Healthcheck { source })?
         .to_vec())
+}
+
+#[cfg(test)]
+#[test]
+fn tenant_connection_qualification_commands_require_explicit_scope() {
+    use clap::Parser;
+
+    let tenant = Uuid::now_v7();
+    let connection = Uuid::now_v7();
+    let actor = Uuid::now_v7();
+    let test = Uuid::now_v7();
+    for (command, arguments) in [
+        (
+            "test-connection",
+            vec!["--input-file".into(), "test.json".into()],
+        ),
+        (
+            "connection-status",
+            vec!["--actor".into(), actor.to_string()],
+        ),
+        (
+            "connection-test",
+            vec![
+                "--actor".into(),
+                actor.to_string(),
+                "--test".into(),
+                test.to_string(),
+            ],
+        ),
+    ] {
+        let mut input = vec![
+            "crab-server".into(),
+            "--config".into(),
+            "server.toml".into(),
+            "tenants".into(),
+            command.into(),
+            "--tenant".into(),
+            tenant.to_string(),
+            "--connection".into(),
+            connection.to_string(),
+        ];
+        assert!(super::Arguments::try_parse_from(&input).is_err());
+        input.extend(arguments);
+        let parsed = super::Arguments::try_parse_from(input).unwrap();
+        let Some(super::Command::Tenants { command }) = parsed.command else {
+            panic!("tenant command was not selected");
+        };
+        match command {
+            Command::TestConnection {
+                tenant: actual_tenant,
+                connection: actual_connection,
+                input_file,
+            } => assert_eq!(
+                (actual_tenant, actual_connection, input_file),
+                (tenant, connection, PathBuf::from("test.json"))
+            ),
+            Command::ConnectionStatus {
+                tenant: actual_tenant,
+                connection: actual_connection,
+                actor: actual_actor,
+            } => assert_eq!(
+                (actual_tenant, actual_connection, actual_actor),
+                (tenant, connection, actor)
+            ),
+            Command::ConnectionTest {
+                tenant: actual_tenant,
+                connection: actual_connection,
+                actor: actual_actor,
+                test: actual_test,
+            } => assert_eq!(
+                (actual_tenant, actual_connection, actual_actor, actual_test),
+                (tenant, connection, actor, test)
+            ),
+            _ => panic!("unexpected tenant command"),
+        }
+    }
+    assert_eq!(
+        super::Arguments::try_parse_from([
+            "crab-server",
+            "--config",
+            "server.toml",
+            "tenants",
+            "activate-connection",
+        ])
+        .err()
+        .unwrap()
+        .kind(),
+        clap::error::ErrorKind::InvalidSubcommand
+    );
 }

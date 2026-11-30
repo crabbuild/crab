@@ -136,11 +136,32 @@ pub(crate) struct TestFlowContext {
     pub reason: String,
 }
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct TenantTestFlowContext {
+    pub candidate: crate::cells::tenant::connections::qualification::TestCandidate,
+    pub test: Uuid,
+    pub operator: Uuid,
+    pub reason: String,
+}
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(tag = "purpose", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum FlowPurpose {
     SignIn(SignInContext),
     TestConnection(TestFlowContext),
+    TestTenantConnection(TenantTestFlowContext),
     LinkIdentity(Box<crate::auth::identity_links::context::LinkContext>),
+}
+
+impl FlowPurpose {
+    pub(in crate::auth) fn connection_test_owner(&self) -> Option<Owner> {
+        match self {
+            Self::TestConnection(_) => Some(Owner::Platform),
+            Self::TestTenantConnection(test) => Some(Owner::Tenant {
+                tenant: test.candidate.tenant,
+            }),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -428,10 +449,14 @@ impl AuthState {
         purpose: &FlowPurpose,
         selected: &ProviderSnapshot,
     ) -> Result<(), AuthError> {
-        selected.validate().map_err(|_| AuthError::Invalid)?;
-        if selected.owner != Owner::Platform
-            || selected.callback != self.callback(selected.connection)?
-        {
+        if let Some(owner) = purpose.connection_test_owner() {
+            selected
+                .validate_connection_test(owner)
+                .map_err(|_| AuthError::Invalid)?;
+        } else {
+            selected.validate().map_err(|_| AuthError::Invalid)?;
+        }
+        if selected.callback != self.callback(selected.connection)? {
             return Err(AuthError::Invalid);
         }
         match purpose {
@@ -476,6 +501,54 @@ impl AuthState {
                 );
                 if current?.output.as_ref() != Some(&test.candidate)
                     || operator?.output.as_slice() != [true]
+                {
+                    return Err(AuthError::Invalid);
+                }
+                Ok(())
+            }
+            FlowPurpose::TestTenantConnection(test) => {
+                use crate::cells::{
+                    directory::connections::GetConnectionOwner, tenant::connections,
+                };
+                let candidate = &test.candidate;
+                if test.test.is_nil()
+                    || test.operator.is_nil()
+                    || candidate.tenant.is_nil()
+                    || candidate.operator_version == 0
+                    || candidate.operator_incarnation == 0
+                    || !crate::catalog::identity::valid_reason(&test.reason)
+                    || selected.connection != candidate.draft.id
+                    || selected.client != candidate.draft.client
+                {
+                    return Err(AuthError::Invalid);
+                }
+                let (current, owner, operator) = tokio::try_join!(
+                    self.cells
+                        .query::<connections::qualification::GetTestCandidate>(
+                            Address::Tenant(candidate.tenant),
+                            None,
+                            connections::DraftKey {
+                                actor: test.operator,
+                                connection: selected.connection,
+                            },
+                        ),
+                    self.cells.query::<GetConnectionOwner>(
+                        Address::Directory,
+                        None,
+                        selected.connection,
+                    ),
+                    self.cells.query::<AccountsExist>(
+                        Address::Directory,
+                        None,
+                        vec![test.operator],
+                    ),
+                )?;
+                if current.output.as_ref() != Some(candidate)
+                    || owner.output
+                        != Some(Owner::Tenant {
+                            tenant: candidate.tenant,
+                        })
+                    || operator.output.as_slice() != [true]
                 {
                     return Err(AuthError::Invalid);
                 }

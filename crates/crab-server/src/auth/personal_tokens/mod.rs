@@ -77,6 +77,7 @@ impl Scope {
 
 /// A verified token bound to one account and request.
 pub(crate) struct PersonalToken {
+    id: Uuid,
     account: Uuid,
     identity: Identity,
     scopes: BTreeSet<Scope>,
@@ -85,6 +86,10 @@ pub(crate) struct PersonalToken {
 }
 
 impl PersonalToken {
+    pub(super) fn id(&self) -> Uuid {
+        self.id
+    }
+
     pub(super) fn identity_context(&self) -> &IdentityContext {
         &self.context
     }
@@ -215,6 +220,7 @@ impl Authentication {
             return Ok(None);
         }
         let token = PersonalToken {
+            id: record.id,
             account: record.account,
             identity: Identity {
                 issuer: record.issuer,

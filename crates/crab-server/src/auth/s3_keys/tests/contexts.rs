@@ -118,6 +118,9 @@ async fn malformed_or_unqualified_records_refuse_without_reinterpreting_legacy_c
     let saved: Value = serde_json::from_slice(&original).unwrap();
     for change in [
         "format",
+        "id",
+        "missing_id",
+        "expired",
         "missing_context",
         "connection",
         "binding",
@@ -130,6 +133,11 @@ async fn malformed_or_unqualified_records_refuse_without_reinterpreting_legacy_c
         let mut invalid = saved.clone();
         match change {
             "format" => invalid["format"] = json!(3),
+            "id" => invalid["id"] = json!(Uuid::now_v7()),
+            "missing_id" => {
+                invalid.as_object_mut().unwrap().remove("id");
+            }
+            "expired" => invalid["expires_at"] = json!(now_epoch().unwrap() - 1),
             "missing_context" => {
                 invalid.as_object_mut().unwrap().remove("context");
             }

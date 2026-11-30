@@ -124,6 +124,7 @@ async fn stopping_an_active_connection_denies_its_browser_session_pat_and_pendin
         assert_eq!(
             h.http
                 .get(&url)
+                .header("git-protocol", "version=2")
                 .basic_auth("crab", token["token"].as_str())
                 .send()
                 .await
@@ -141,6 +142,7 @@ async fn stopping_an_active_connection_denies_its_browser_session_pat_and_pendin
         assert_eq!(
             h.http
                 .get(&url)
+                .header("git-protocol", "version=2")
                 .basic_auth("crab", token["token"].as_str())
                 .send()
                 .await
@@ -429,16 +431,55 @@ async fn a_later_connection_test_uses_the_seeded_operator_after_repository_membe
     let actor = h.operator();
     let client = h.initial_connection().await.evidence.client;
     let catalog = h.server.catalog().unwrap();
-    catalog
+    let previous = catalog.membership("team", "private").await.unwrap();
+    assert!(
+        previous
+            .members
+            .iter()
+            .any(|member| member.account == actor)
+    );
+    let updated = catalog
         .set_members("team", "private", vec![], false)
         .await
         .unwrap();
-    h.server
-        .install_catalog(catalog.load().await.unwrap().0)
+    assert_eq!(updated.id, previous.repository_id);
+    let (document, _) = crate::catalog::CatalogStore::new(catalog.root().clone())
+        .load()
         .await
         .unwrap();
-    assert!(h.server.repositories.values()[0].config.members.is_empty());
+    let retained = document
+        .repositories
+        .iter()
+        .find(|record| record.id == updated.id)
+        .unwrap();
+    assert_eq!(
+        (retained.owner.as_str(), retained.name.as_str()),
+        ("team", "private")
+    );
+    assert!(retained.members.is_empty());
+    assert_eq!(
+        retained.application,
+        crate::catalog::RepositoryApplicationState::EmptyCellPending
+    );
+    h.server.install_catalog(document).await.unwrap();
+    assert!(h.server.repositories.by_id(updated.id).is_none());
     let runtime = h.configure_connection(client).await;
+    let receipt = h
+        .server
+        .cells()
+        .unwrap()
+        .query::<crate::cells::directory::connections::platform::lifecycle::GetTestReceipt>(
+            Address::Directory,
+            None,
+            crate::cells::directory::connections::platform::lifecycle::TestKey {
+                connection: runtime.connection,
+                test: runtime.test,
+            },
+        )
+        .await
+        .unwrap()
+        .output;
+    assert_eq!(receipt.actor, actor);
     assert_eq!(h.operator(), actor);
     assert_ne!(runtime.connection, h.initial_connection().await.connection);
     h.close().await;
