@@ -1,6 +1,6 @@
 use super::{
-    CLASS, Error, IdentityKey, LookupAccounts, MAX_VERSION, Mutation, MutationResult, Read, Result,
-    Transaction, accounts, advance,
+    CLASS, Error, MAX_VERSION, Mutation, MutationResult, Read, Result, Transaction, accounts,
+    advance,
 };
 use crate::cells::repository::search::{
     Query,
@@ -60,27 +60,21 @@ impl Update {
 
 #[derive(Deserialize, Serialize)]
 pub(crate) struct Scope {
-    pub identity: IdentityKey,
+    pub account: Uuid,
     pub repository: Uuid,
 }
 fn key(actor: Uuid, repository: Uuid) -> String {
     format!("issue-views/v1/{actor}/{repository}")
 }
-fn actor(context: &mut Transaction<'_>, identity: &IdentityKey) -> Result<Option<Uuid>> {
-    Ok(LookupAccounts::execute(context, vec![identity.clone()])?
-        .into_iter()
-        .next()
-        .flatten())
-}
 fn load(context: &mut Transaction<'_>, scope: &Scope) -> Result<Collection> {
+    // Require the captured account before even an empty/exact retry. Provider
+    // claims cannot adopt another UUID's retained collection or enroll on read.
+    accounts::require(context, scope.account)?;
     if scope.repository.is_nil() {
         return Err(Error::Invalid("Issue view repository is invalid"));
     }
-    let Some(actor) = actor(context, &scope.identity)? else {
-        return Ok(Collection::default());
-    };
     Ok(context
-        .document(&key(actor, scope.repository))?
+        .document(&key(scope.account, scope.repository))?
         .unwrap_or_default())
 }
 
@@ -130,15 +124,197 @@ impl Mutation for ReplaceViews {
             .checked_add(1)
             .filter(|v| *v <= MAX_VERSION)
             .ok_or(Error::Invalid("Issue view version limit reached"))?;
-        let (actor, _) = accounts::ensure(context, &input.scope.identity)?;
         let saved = Collection {
             version,
             items: input.update.items,
         };
         // Bounded names and the search language's 256-character query limit keep
         // all 24 views within the native 128 KiB document budget.
-        context.put_document(&key(actor, input.scope.repository), &saved)?;
+        context.put_document(&key(input.scope.account, input.scope.repository), &saved)?;
         advance(context)?;
         Ok(MutationResult::Success(Outcome::Saved(saved)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        cells::{
+            Address,
+            directory::{AccountsExist, GetDirectoryRevision, IdentityKey, RegisterAccounts},
+        },
+        tests::server as fixtures,
+    };
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn unknown_accounts_cannot_read_or_replay_empty_views_and_never_enroll() {
+        let server = fixtures::fixture().await;
+        let client = server.cells().unwrap();
+        client.initialize(Address::Directory).await.unwrap();
+        let repository = Uuid::now_v7();
+        let unknown = Uuid::now_v7();
+        for account in [Uuid::nil(), unknown] {
+            assert!(matches!(
+                client
+                    .query::<ListViews>(
+                        Address::Directory,
+                        None,
+                        Scope {
+                            account,
+                            repository
+                        },
+                    )
+                    .await,
+                Err(Error::Invalid(_))
+            ));
+            // Version zero + empty items is already an exact retry of the
+            // default collection; it must still require a registered owner.
+            assert!(matches!(
+                client
+                    .command::<ReplaceViews>(
+                        Address::Directory,
+                        crate::app::mutation_identity().unwrap(),
+                        Input {
+                            scope: Scope {
+                                account,
+                                repository
+                            },
+                            update: Update {
+                                version: 0,
+                                items: vec![]
+                            },
+                        },
+                    )
+                    .await,
+                Err(Error::Invalid(_))
+            ));
+        }
+        assert_eq!(
+            client
+                .query::<AccountsExist>(Address::Directory, None, vec![unknown])
+                .await
+                .unwrap()
+                .output,
+            vec![false]
+        );
+        assert_eq!(
+            client
+                .query::<GetDirectoryRevision>(Address::Directory, None, ())
+                .await
+                .unwrap()
+                .output,
+            0
+        );
+        fixtures::close(&server).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn registered_accounts_keep_independent_view_collections_and_retry_versions() {
+        let server = fixtures::fixture().await;
+        let client = server.cells().unwrap();
+        client.initialize(Address::Directory).await.unwrap();
+        let accounts = client
+            .command::<RegisterAccounts>(
+                Address::Directory,
+                crate::app::mutation_identity().unwrap(),
+                vec![
+                    IdentityKey {
+                        issuer: "https://one.test".into(),
+                        subject: "same-subject".into(),
+                    },
+                    IdentityKey {
+                        issuer: "https://two.test".into(),
+                        subject: "same-subject".into(),
+                    },
+                ],
+            )
+            .await
+            .unwrap()
+            .output;
+        assert_ne!(accounts[0], accounts[1]);
+        let repository = Uuid::now_v7();
+        let original = View {
+            id: Uuid::now_v7(),
+            name: "First account view".into(),
+            query: "is:issue is:open".into(),
+            sort: Sort::Updated,
+            direction: Direction::Desc,
+        };
+        for _ in 0..2 {
+            let Outcome::Saved(saved) = client
+                .command::<ReplaceViews>(
+                    Address::Directory,
+                    crate::app::mutation_identity().unwrap(),
+                    Input {
+                        scope: Scope {
+                            account: accounts[0],
+                            repository,
+                        },
+                        update: Update {
+                            version: 0,
+                            items: vec![original.clone()],
+                        },
+                    },
+                )
+                .await
+                .unwrap()
+                .output
+            else {
+                panic!("view was not saved");
+            };
+            assert_eq!((saved.version, saved.items), (1, vec![original.clone()]));
+        }
+        let other = client
+            .query::<ListViews>(
+                Address::Directory,
+                None,
+                Scope {
+                    account: accounts[1],
+                    repository,
+                },
+            )
+            .await
+            .unwrap()
+            .output;
+        assert_eq!((other.version, other.items), (0, vec![]));
+        let mut separate = original.clone();
+        separate.name = "Second account view".into();
+        let Outcome::Saved(saved) = client
+            .command::<ReplaceViews>(
+                Address::Directory,
+                crate::app::mutation_identity().unwrap(),
+                Input {
+                    scope: Scope {
+                        account: accounts[1],
+                        repository,
+                    },
+                    update: Update {
+                        version: 0,
+                        items: vec![separate.clone()],
+                    },
+                },
+            )
+            .await
+            .unwrap()
+            .output
+        else {
+            panic!("second account view was not saved");
+        };
+        assert_eq!((saved.version, saved.items), (1, vec![separate]));
+        let first = client
+            .query::<ListViews>(
+                Address::Directory,
+                None,
+                Scope {
+                    account: accounts[0],
+                    repository,
+                },
+            )
+            .await
+            .unwrap()
+            .output;
+        assert_eq!((first.version, first.items), (1, vec![original]));
+        fixtures::close(&server).await;
     }
 }

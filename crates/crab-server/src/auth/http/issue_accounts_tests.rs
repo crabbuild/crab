@@ -142,6 +142,13 @@ async fn issue_and_comment_http_self_permissions_follow_accounts_and_preserve_hi
     assert_eq!(changed["author"], comment["author"]);
     let history_path = format!("{issue_path}/activity");
     let history = h.json(&history_path, &original).await;
+    // Reaction revisions order the whole Cell, so later authorized comment
+    // writes advance the issue view too. Compare complete current snapshots
+    // across denied edits, including that revision and immutable attribution.
+    let issue_before = h.json(&issue_path, &original).await;
+    let comment_before = h.json(&comment_path, &original).await;
+    assert_eq!(issue_before["version"], updated["version"]);
+    assert_eq!(comment_before["version"], changed["version"]);
     assert_eq!(
         h.write(
             Method::PATCH,
@@ -164,8 +171,8 @@ async fn issue_and_comment_http_self_permissions_follow_accounts_and_preserve_hi
         .status(),
         StatusCode::FORBIDDEN
     );
-    assert_eq!(h.json(&issue_path, &original).await, updated);
-    assert_eq!(h.json(&comment_path, &original).await, changed);
+    assert_eq!(h.json(&issue_path, &original).await, issue_before);
+    assert_eq!(h.json(&comment_path, &original).await, comment_before);
     assert_eq!(h.json(&history_path, &original).await, history);
     assert_eq!(
         h.json(&comments_path, &original).await["items"]
@@ -173,6 +180,136 @@ async fn issue_and_comment_http_self_permissions_follow_accounts_and_preserve_hi
             .unwrap()
             .len(),
         1
+    );
+    h.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn private_issue_views_follow_account_aliases_and_never_enroll_provider_claims() {
+    use crate::cells::{
+        Address,
+        directory::{IdentityKey, LookupAccounts},
+    };
+
+    let h = Harness::new(false).await;
+    let original = h.login().await;
+    let auth = h.server.auth.as_ref().unwrap();
+    let mut headers = HeaderMap::new();
+    headers.insert(header::COOKIE, original.parse().unwrap());
+    let principal = auth.principal(&headers).await;
+    let account = principal.account_id().unwrap();
+    let identity = principal.identity().unwrap();
+    let other_account = h.account_id("bob-id").await;
+    assert_ne!(account, other_account);
+    h.set_participant_access(&[account, other_account], RepositoryAccess::Read)
+        .await;
+    let alias_identity = Identity {
+        issuer: identity.issuer.clone(),
+        subject: "approved-issue-view-alias".into(),
+        name: "Alias display".into(),
+    };
+    let alias_key = IdentityKey {
+        issuer: alias_identity.issuer.clone(),
+        subject: alias_identity.subject.clone(),
+    };
+    let cells = h.server.cells().unwrap();
+    assert_eq!(
+        cells
+            .query::<LookupAccounts>(Address::Directory, None, vec![alias_key.clone()])
+            .await
+            .unwrap()
+            .output,
+        vec![None]
+    );
+    // Controlled durable aliases isolate UUID ownership; this is not proof of
+    // provider linking and must not create a Directory origin while saving views.
+    let alias = stored_session(&h, "issue-view-account-alias", account, alias_identity).await;
+    let other = stored_session(
+        &h,
+        "issue-view-colliding-provenance",
+        other_account,
+        identity,
+    )
+    .await;
+    let route = "/api/repos/team/private/issue-views";
+    let item = json!({"id":Uuid::now_v7(),"name":"Account-owned view","query":"is:issue is:open","sort":"updated","direction":"desc"});
+    let create = json!({"version":0,"items":[item]});
+    let saved: Value = h
+        .write(Method::PUT, route, &original, create.clone())
+        .await
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(saved, json!({"version":1,"items":[item]}));
+    assert_eq!(h.json(route, &alias).await, saved);
+    assert_eq!(
+        h.write(Method::PUT, route, &alias, create)
+            .await
+            .error_for_status()
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap(),
+        saved
+    );
+    assert_eq!(h.json(route, &other).await, json!({"version":0,"items":[]}));
+    let mut other_item = item.clone();
+    other_item["name"] = json!("Other account's view");
+    let separate: Value = h
+        .write(
+            Method::PUT,
+            route,
+            &other,
+            json!({"version":0,"items":[other_item]}),
+        )
+        .await
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(separate, json!({"version":1,"items":[other_item]}));
+    assert_eq!(h.json(route, &original).await, saved);
+    let mut edited = item.clone();
+    edited["name"] = json!("Alias visible view effect");
+    let changed: Value = h
+        .write(
+            Method::PUT,
+            route,
+            &alias,
+            json!({"version":1,"items":[edited]}),
+        )
+        .await
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(changed, json!({"version":2,"items":[edited]}));
+    assert_eq!(h.json(route, &original).await, changed);
+    assert_eq!(h.json(route, &other).await, separate);
+    assert_eq!(
+        h.write(
+            Method::PUT,
+            route,
+            &other,
+            json!({"version":changed["version"],"items":[edited]})
+        )
+        .await
+        .status(),
+        StatusCode::CONFLICT
+    );
+    assert_eq!(h.json(route, &original).await, changed);
+    assert_eq!(h.json(route, &other).await, separate);
+    assert_eq!(
+        cells
+            .query::<LookupAccounts>(Address::Directory, None, vec![alias_key])
+            .await
+            .unwrap()
+            .output,
+        vec![None]
     );
     h.close().await;
 }

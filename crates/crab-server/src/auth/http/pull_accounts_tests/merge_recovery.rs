@@ -11,7 +11,7 @@ use crate::{
 const PULL: &str = "/api/repos/team/private/pulls/1";
 
 async fn writable_fixture() -> Fixture {
-    let f = Fixture::new().await;
+    let mut f = Fixture::new().await;
     let repo =
         f.h.server
             .repositories
@@ -27,6 +27,33 @@ async fn writable_fixture() -> Fixture {
         .set_members("team", "private", members, true)
         .await
         .unwrap();
+    // Merge admission checks the configured review and CI policy before it
+    // reserves pending work. Satisfy it before testing publication throttling.
+    write(
+        &f.h,
+        &f.other,
+        Method::POST,
+        &format!("{PULL}/reviews"),
+        json!({"request_id":Uuid::now_v7(),"state":"approved",
+            "body":"Approve the recovery fixture", "commit_oid":f.pull["head_oid"]}),
+    )
+    .await;
+    for check in f.pull["merge_requirements"]["checks"].as_array().unwrap() {
+        write(
+            &f.h,
+            &f.original,
+            Method::POST,
+            "/api/repos/team/private/check-runs",
+            json!({"request_id":Uuid::now_v7(),"head_sha":f.pull["head_oid"],
+                "name":check["context"],"status":"completed","conclusion":"success",
+                "details_url":null,"output":{"title":"Passed",
+                    "summary":"Recovery fixture CI passed","text":null}}),
+        )
+        .await;
+    }
+    // A decision advances the pull's version; reserve against the current CAS.
+    f.pull = f.h.json(PULL, &f.original).await;
+    assert_eq!(f.pull["can_merge"], true, "{}", f.pull);
     f
 }
 
@@ -57,7 +84,9 @@ async fn pending(
             input.clone(),
         )
         .await;
-    assert_eq!(result.status(), StatusCode::TOO_MANY_REQUESTS);
+    let status = result.status();
+    let body: Value = result.json().await.unwrap();
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{body}");
     drop(busy);
     let saved = cell
         .client

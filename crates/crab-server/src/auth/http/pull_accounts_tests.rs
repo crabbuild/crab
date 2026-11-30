@@ -169,6 +169,15 @@ async fn pull_contribution_permissions_and_receipts_keep_native_account_authorit
     let activity = format!("{path}/activity");
     let before = f.h.json(&activity, &f.original).await;
     let pull_before = f.h.json(path, &f.original).await;
+    // Later authorized contributions advance the Cell-wide reaction revision.
+    // Capture every complete view before any denial, then compare them after
+    // all denials so cross-target side effects cannot become the baseline.
+    let mut contributions_before = Vec::new();
+    for (detail, changed) in &visible {
+        let before = f.h.json(detail, &f.original).await;
+        assert_eq!(before["version"], changed["version"]);
+        contributions_before.push((detail.clone(), before));
+    }
     assert_eq!(
         f.h.write(
             Method::PATCH,
@@ -192,7 +201,9 @@ async fn pull_contribution_permissions_and_receipts_keep_native_account_authorit
             .status(),
             StatusCode::FORBIDDEN
         );
-        assert_eq!(f.h.json(&detail, &f.original).await, changed);
+    }
+    for (detail, before) in contributions_before {
+        assert_eq!(f.h.json(&detail, &f.original).await, before);
     }
     assert_eq!(f.h.json(path, &f.original).await, pull_before);
     assert_eq!(f.h.json(&activity, &f.original).await, before);
