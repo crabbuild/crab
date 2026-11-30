@@ -151,13 +151,18 @@ async fn public_stars_and_watches_require_a_session_and_survive_archive() {
         "library"
     );
     let visibility = format!("/api/repositories/{id}/visibility");
-    write(
+    // Public creation publishes its first visibility revision before serving.
+    let visibility_state = h.json(&visibility, &alice).await;
+    let private_setting: Value = write(
         &alice,
         &visibility,
-        json!({"value":"private","version":0,"confirmation":"alice/library"}),
+        json!({"value":"private","version":visibility_state["setting"]["version"],"confirmation":"alice/library"}),
     )
     .await
     .error_for_status()
+    .unwrap()
+    .json()
+    .await
     .unwrap();
     assert_eq!(
         h.json("/api/notifications", &outsider).await["items"],
@@ -170,7 +175,7 @@ async fn public_stars_and_watches_require_a_session_and_survive_archive() {
     write(
         &alice,
         &visibility,
-        json!({"value":"public","version":1,"confirmation":"alice/library"}),
+        json!({"value":"public","version":private_setting["version"],"confirmation":"alice/library"}),
     )
     .await
     .error_for_status()
@@ -179,7 +184,7 @@ async fn public_stars_and_watches_require_a_session_and_survive_archive() {
         write(
             &alice,
             "/api/repos/alice/library/settings/archive",
-            json!({"archived":true,"version":0})
+            json!({"archived":true,"expected_version":0,"repository":"alice/library"})
         )
         .await
         .status(),
@@ -210,6 +215,12 @@ async fn local_session_can_star_without_a_browser_profile() {
 #[ignore = "requires agent-browser and built embedded UI; isolated real OIDC and native Cells"]
 async fn embedded_browser_stars_watches_and_opens_security_settings() {
     let h = Harness::new(false).await;
+    h.server
+        .catalog()
+        .unwrap()
+        .mark_cell_ready(h.server.repositories.values()[0].id)
+        .await
+        .unwrap();
     let alice = h.login().await;
     let browser = Browser::new("repository-actions");
     browser
@@ -265,9 +276,15 @@ async fn embedded_browser_stars_watches_and_opens_security_settings() {
         "issues"
     );
     browser
+        .run(&["wait", "a[href='/team/private/settings']"])
+        .await;
+    browser
         .run(&[
             "find", "role", "link", "click", "--name", "Settings", "--exact",
         ])
+        .await;
+    browser
+        .run(&["wait", "a[href='/team/private/settings/security']"])
         .await;
     browser
         .run(&[

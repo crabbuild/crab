@@ -762,6 +762,17 @@ async fn scopes_roles_and_account_state_bound_every_token() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn github_repository_star_fields_follow_native_preferences() {
     let h = rooted().await;
+    // REST details include Git refs. Publish and install the seeded repository
+    // through the same catalog materializer used by repository creation.
+    let catalog = h.server.catalog().unwrap();
+    catalog
+        .mark_cell_ready(h.server.repositories.values()[0].id)
+        .await
+        .unwrap();
+    h.server
+        .install_catalog(catalog.load().await.unwrap().0)
+        .await
+        .unwrap();
     let (cookie, token) = alice(&h).await;
     h.write(
         Method::PUT,
@@ -777,13 +788,10 @@ async fn github_repository_star_fields_follow_native_preferences() {
         repository["repository"],
         json!({"stargazerCount":1,"viewerHasStarred":true})
     );
-    let repository: Value = rest(&h, &token, Method::GET, "/repos/team/private", None)
-        .await
-        .error_for_status()
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+    let response = rest(&h, &token, Method::GET, "/repos/team/private", None).await;
+    let status = response.status();
+    let repository: Value = response.json().await.unwrap();
+    assert_eq!(status, StatusCode::OK, "{repository}");
     assert_eq!(repository["stargazers_count"], 1);
     assert_eq!(repository["watchers_count"], 1);
     h.close().await;

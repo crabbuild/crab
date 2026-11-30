@@ -403,11 +403,16 @@ async fn native_browser_opens_scan_history_from_repository_security() {
         .await;
     browser.sign_in().await;
     browser
+        .run(&["wait", "a[href='/team/private/settings']"])
+        .await;
+    browser
         .run(&[
             "find", "role", "link", "click", "--name", "Settings", "--exact",
         ])
         .await;
-    browser.run(&["wait", "--text", "Security"]).await;
+    browser
+        .run(&["wait", "a[href='/team/private/settings/security']"])
+        .await;
     browser
         .run(&[
             "find", "role", "link", "click", "--name", "Security", "--exact",
