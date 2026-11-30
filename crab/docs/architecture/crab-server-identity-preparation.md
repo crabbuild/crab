@@ -347,8 +347,9 @@ registrations under a drained reviewed recovery; do not rewrite reservations.
 Current/late SSO admission and logout freshly verify Directory ownership using
 the exact stored app key. This adds a namespace/admission requirement, without
 changing stored SSO proofs, OAuth flow format 7 or session/credential format 4.
-The implemented registry and distinct-app controlled-provider tests still require
-execution and live deployment qualification before managed isolation claims. A valid signed
+The registry and distinct-app controlled-provider cases have finite local
+execution receipts in the [delivery evidence](crab-server-identity-progress.md#personal-credential-enforcement-closeout).
+Live deployment qualification remains required before managed isolation claims. A valid signed
 logout token with several audiences explicitly targets each named RP app; it is
 accepted at each named app. Uniqueness prevents accidental same-app aliases, not
 arbitrary multi-target statements by an issuer trusted for those apps. Qualify

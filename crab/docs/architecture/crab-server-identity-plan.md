@@ -1,7 +1,7 @@
 # Crab server identity implementation plan
 
-Status: account authority and Phase 2 platform runtime implemented; finite local
-qualification passed; enterprise phases and broader acceptance remain open.
+Status: account authority, platform multi-provider login and the Tenant SSO /
+personal-credential cohort locally qualified; enterprise delivery remains open.
 Date: 2026-11-30. See the [delivery evidence](crab-server-identity-progress.md).
 Design baseline: `origin/crab-v2` at `e72221ba78aaf07b940817321bcc16788fa73cac`.
 Native05 runtime candidate: `85d86bab1a8846d47c1168b16b1e362b2459a35f`.
@@ -14,13 +14,23 @@ account/resource authority, explicit retained preparation and platform
 GitHub/OIDC connection login/linking are implemented. Tenant OIDC adds approved
 runtime policy, parent-bound SSO proof, source logout and explicit confirmation
 UI. The current closeout adds immutable OIDC application ownership and explicit
-PAT/S3 approvals enforced at resource admission and late checks; integrated
-qualification remains pending. Required browser SSO, Tenant-origin Platform
+PAT/S3 approvals enforced at resource admission and late checks; finite local
+native, browser and product qualification has passed. Required browser SSO, Tenant-origin Platform
 login, service/worker Tenant policy, scoped SCIM and managed service delivery
 remain later work. See the latest closeout in the delivery evidence before using
 historical counts below.
 
-Latest merge checkpoint incorporates `crab-v2` at `3add2824d122`: 71 UI browser
+Latest closeout integrates `crab-v2` at `4cdc4618d6cf`. Source `a5cf75377bac`
+passed 180 native cases, three CLI parsers and four embedded-browser journeys;
+normal combined server/CLI/LFS compilation passed in 256.240s. The merged UI
+passed typecheck/format/build and 30 units; its 158/159 browser run's stale
+navigation expectation was corrected, then the exact journey and four Security
+settings cases passed. Full Clippy still fails on four unchanged baseline
+findings, with zero related findings. See the
+[closeout receipts](crab-server-identity-progress.md#personal-credential-enforcement-closeout)
+for failed attempts, precise source scopes and open live/enterprise gates.
+
+Earlier merge checkpoint incorporates `crab-v2` at `3add2824d122`: 71 UI browser
 cases and 25 units passed with full UI typecheck/format/build; 244 selected native
 cases and the tenant CLI parser passed; seven embedded journeys passed across
 the merged candidate and its three-test-only browser-driver successor. The normal
@@ -448,8 +458,9 @@ a browser required mode from policy presence. Personal-family admission requires
 both an existing resource grant and current explicit approval; exact selected
 references survive related/delegated calls, and late checks cannot adopt a newer
 approval. Org reads remain independent from repository access. These additions
-still need the combined native Git/SigV4 execution receipt. Service and queued
-work below must gain their own policy before required enforcement can be enabled.
+have controlled native Git/SigV4 execution receipts in the closeout above. Personal
+approval account UI and live provider/release proof remain open. Service and
+queued work below must gain their own policy before required enforcement can be enabled.
 
 ### Work packets
 

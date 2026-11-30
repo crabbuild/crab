@@ -5,10 +5,10 @@ Design baseline: `e72221ba78aaf07b940817321bcc16788fa73cac` on `crab-v2`.
 Contract: [identity design](crab-server-identity.md).
 Execution: [phased plan](crab-server-identity-plan.md).
 
-Current working tree: **implementation in progress; not deployable or qualified
-for enterprise support**.
+Current checkpoint: **finite local qualification passed; enterprise delivery
+and support qualification remain in progress**.
 
-## Personal credential enforcement closeout (qualification pending)
+## Personal credential enforcement closeout
 
 The current source adds immutable Directory ownership of each exact OIDC issuer
 and client ID. Platform activation and earned Tenant approval reserve that owner;
@@ -39,55 +39,92 @@ choices, parent-bound SSO confirmation, exact retry, current status and removal.
 Current-session inspection atomically projects request and revocation metadata
 without changing the stored authorization reference or existing session formats.
 
-Current-source UI qualification passed: **86 mocked-HTTP browser cases**, **25
-units**, typecheck, formatting and production build. All **492 UI source and 411
-embedded asset inputs** stayed unchanged. Canonical Rust contract export passed;
-contract SHA256 is `c4b8a5889c28c81d4f7ecbeb6bd1224872187b20d18ae329bc6d5357c818fcc7`.
-Receipt owners: `phase3-tenant-sso-ui-qualification-01` and
-`phase3-app-personal-contract-export-01`. These predate the latest upstream UI
-integration and are not its qualification.
+The branch integrates `crab-v2` at `4cdc4618d6cf2457a7ab4b61106770037e205ede`.
+Both conflicting private-view tests are retained. The qualified successor source
+is `a5cf75377bac5fdc562a78924dac3dceec83b756`; the following update changes only
+the evidence, plan and operator guide.
 
-The first assembled native preflight passed **365/369** selected cases. Four
-fixture failures exposed incorrect per-app token audiences, a count that included
-a legitimate intervening login, stale expected current-session metadata and a
-shared registration in an isolation fixture. Corrections preserve the refusal,
-replay, ownership and native-effect assertions. Original failure receipts remain.
-Later combined compilation found an owned-server closure capture and then a
-missing test import; both are corrected. The failed builds preserved all **6,229
-inputs**. Combined native, embedded-browser, normal product and lint qualification
-remain pending the integrated successor. Do not count authored tests as passes.
+Source-pinned final receipts:
 
-The branch then integrated `crab-v2` at `4cdc4618d6cf2457a7ab4b61106770037e205ede`.
-Both conflicting private-view tests are retained. The merged UI passed typecheck,
-format, **30 units** and production build. Its expanded **159-case** browser run
-passed **158**; one stale navigation expectation still named the retired top-level
-Security tab. The corrected exact journey and all four existing Security settings
-cases passed in **12.739s**; route contracts and changed-file formatting passed.
-Only that test file differs from the broad UI run; all embedded assets are
-unchanged. Receipt owners: `phase3-auth-closeout-ui-01` and
-`phase3-auth-closeout-ui-followup-01`. No claim of one all-green 159-case run.
+- Combined library/CLI test compilation passed in **270.035s** with all **6,228
+  inputs** unchanged. The successor passed **180 selected native cases**, zero
+  failures, plus **all three Tenant CLI parsers**. This includes every prior
+  failure, canonical browser contracts, exact multi-tenant approval/revocation,
+  Git/SigV4 use, independent organization-read ceilings, real transport-expiry
+  recovery and receive fault/restart proof. Thirty-nine external/manual/browser
+  cases were explicitly ignored by this finite selection.
+- Four separately executed embedded-browser journeys passed on the same binary:
+  Tenant SSO confirmation/current-proof reload/exact removal (**11.747s**), fresh
+  OIDC→GitHub linking and native write (**12.272s**), private view persistence
+  (**14.935s**) and member grant/write/revocation (**9.207s**). These use controlled
+  providers and real native state. They do not execute every ignored journey.
+- The merged UI passed typecheck, formatting, **30 units** and production build.
+  Its expanded **159-case** mocked-HTTP browser run passed **158**; one obsolete
+  expectation still named the retired top-level Security tab. After correcting
+  that test, the exact journey and all four existing Security settings cases
+  passed in **12.739s**, plus **57 route-contract units** and changed-file format.
+  Only that test file differs from the broad run; production source and all
+  **410 embedded assets** are unchanged. The broad run froze **492 UI source
+  inputs**. This is not one all-green 159-case run. The earlier 86-case/25-unit
+  pre-merge receipt remains a separate historical cohort.
+- Normal combined server/CLI/LFS build passed in **256.240s** with all **6,228
+  inputs** unchanged. Both binary help paths, Tenant qualification/SSO commands
+  and all five personal-credential administration help paths passed. Service
+  metadata is bound to the qualified source revision.
+- Server-only all-target Clippy completed in **215.339s**, exit **101**: zero
+  related findings, four unchanged baseline findings/five emissions. Exact
+  diagnostic owner regions match `4cdc4618d6cf`. Full lint remains failed; no
+  suppression, dependency override or baseline file change was introduced.
+  Existing unlocated `rust-objcopy` debug-stripping warnings remain recorded.
 
-Combined library/CLI test compilation passed in **600.788s** on `837bdcd5917`,
-with all **6,228 inputs** unchanged. Its **552-case** native selection passed
-**544**, failed **8**, and all three Tenant CLI parsers passed. Corrections retain
-all authority assertions: raw advertisement requests must send Git protocol v2;
-private view inputs now explicitly include the upstream bookmark icon; test
-organization handles use full UUIDs and assert successful Directory claims;
-the receive fault wrapper forwards its exact prepared origin's target/bucket
-identity. The wrapper must not invent a certificate or bypass the LFS check.
-Four test-only lint emissions are corrected without suppressions. The new Tenant
-SSO browser driver initially stopped before login because its session label made
-the tool's Unix socket path too long; its label is shortened. Three sibling
-embedded journeys passed on this executable: OIDC→GitHub linking/native write,
-private views and account-member grant/write/revocation. The failed receipts are
-retained; corrected native/browser and normal product qualification are pending.
-Receipt owners: `phase3-auth-closeout-build-04`, `phase3-auth-closeout-native-01`,
-`phase3-auth-closeout-browser-01` and `phase3-auth-closeout-clippy-01`.
+Receipt owners: `phase3-auth-closeout-build-05`,
+`phase3-auth-closeout-native-02`, `phase3-auth-closeout-browser-02`,
+`phase3-auth-closeout-ui-01`, `phase3-auth-closeout-ui-followup-01`,
+`phase3-auth-closeout-product-01` and
+`phase3-auth-closeout-clippy-02/classification.json`.
+Test executable:
+`e0273f68ee718fb6a73310d81fcf773a70b7be4d13dc20527767d8c72b24c9ff`.
+Normal server:
+`540808de869faebe0bf77097b0d958dcbeb64ead3f8056e0a2c1ef380d475c76`.
+Normal CLI:
+`681c8e30554ea6a52201420dcf5ef4213a2b9f1b4b7a470ea711ea8419cc69a0`.
+Canonical contract export and the final native contract check agree on
+`c4b8a5889c28c81d4f7ecbeb6bd1224872187b20d18ae329bc6d5357c818fcc7`.
 
-Required browser SSO, Tenant-origin Platform login, service/worker Tenant policy,
-scoped SCIM, complete retained-state interruption proof and self-hosted/managed
-release qualification remain open. No isolated live GitHub/Okta deployment has
-been supplied. This checkpoint is not an enterprise support claim.
+Failed attempts remain part of the record. The first assembled native preflight
+passed **365/369**; its four fixture corrections retain audience, no-exchange,
+projection and distinct-app isolation assertions. Initial closeout builds found
+an owned-server closure capture and a missing test import; both are corrected.
+The merged build was stopped after read-only review found a branch-only View
+literal missing the upstream icon. That interruption is not compiler proof.
+
+The subsequent **600.788s** build on `837bdcd5917` passed with **6,228 unchanged
+inputs**. Its **552-case** native selection passed **544**, failed **8**, and all
+three CLI parsers passed. Corrections preserve the original assertions: raw Git
+advertisements require protocol v2; view fixtures explicitly include the upstream
+bookmark icon; organization fixture handles use the whole UUID rather than
+colliding UUIDv7 timestamp prefixes and assert successful Directory claims; the
+fault transport forwards the exact already-prepared origin target/bucket. It
+neither invents an LFS certificate nor weakens that source boundary. Four
+test-only lint emissions were corrected. The new Tenant SSO browser driver
+initially stopped before login because its session label exceeded the tool's
+Unix socket limit; only the label was shortened. Three sibling journeys passed
+on that earlier executable. The successor changes thirteen test/evidence paths;
+product Rust/UI source and embedded assets are unchanged. Counts from these
+cohorts are not summed as one current-binary run.
+
+Failed receipt owners: `phase3-app-personal-backend-preflight-01`,
+`phase3-auth-closeout-build-01` through `-03`,
+`phase3-auth-closeout-native-01`, `phase3-auth-closeout-browser-01` and
+`phase3-auth-closeout-clippy-01`. The pre-merge UI/export owners remain
+`phase3-tenant-sso-ui-qualification-01` and
+`phase3-app-personal-contract-export-01`.
+
+Required browser SSO, Tenant-origin Platform login, personal approval account UI,
+service/worker Tenant policy, scoped SCIM, complete retained-state interruption
+proof and self-hosted/managed release qualification remain open. No isolated
+live GitHub/Okta deployment has been supplied. This checkpoint is not an
+enterprise support claim.
 
 ## Tenant SSO policy and parent-bound proof packet
 
