@@ -67,9 +67,12 @@ and migration limitations.
    change. Reconciliation applies managed state through the same account
    revision authority while preserving independent operator holds.
    `auth/scim/groups/` owns the durable group roster and link intent.
-   `cells/organization/teams/sync.rs` versions and projects membership into the
-   ordinary roster, checking the current owner on link changes and fencing
-   delayed refreshes by link generation and group revision.
+   `cells/organization/teams/sync.rs` owns the typed projection input and status.
+   `cells/organization/membership/` owns prepared manual/managed sources, holds,
+   bounded Check/Finalize frames and permanent input/decision-digest receipts.
+   `server/organization_membership/` serializes product projection and recovery
+   through the same catalog journal. The current SCIM sender remains sync-only;
+   explicit issuer preparation, consent fences, fair continuation and UI are open.
 5. `crates/crab-server/src/git/receive/mod.rs` — `receive / publish_objects`: bounded native receive and publication orchestration.
 
 Trace one path: `crates/crab-server/src/main.rs` → `src/cli/mod.rs` → `serve` in
@@ -185,10 +188,18 @@ against both revisions. `catalog/outside_removal.rs` commits revocations across
 live and deleted repositories and their audit receipt in one CAS. Membership
 changes, invitation decisions, and ref publication share the organization
 policy lease with this write.
-`catalog/membership_changes.rs` commits departure grant edits and their recovery
-record together. `api/organizations/membership_changes.rs` finalizes the exact
-member incarnation under the organization policy lease. Owners remove or convert
-members. A member may remove only themselves (`Departure::is_self_removal`) and
+`catalog/membership_changes/` commits departure grant edits and their recovery
+record together. `server/organization_membership/` owns canonical human and managed
+Check → catalog Prepare → native Finalize → Finish under the organization policy
+lease; `api/organizations/membership_changes.rs` is HTTP composition. Require native
+source readiness, recover the pending record, then admit new work. Managed ACL/fork
+cleanup selects only actual active-to-inactive people, never desired=false or raw
+roster cleanup. Check Applied without pending returns saved progress with no new
+catalog effects. Record Directory discovery candidates before new enrollment.
+Native source preparation alone backfills in bounded frames, then settles frozen
+old human journals under the same lease. Report overall admission only after Ready
+and Finish; no serving defaults, DDL or fabricated historical owner consent.
+Owners remove or convert members. A member may remove only themselves (`Departure::is_self_removal`) and
 read only their own member record. Rejoining consumes the
 archived grants after exact invitation consent. Compare repository ownership
 epochs and preserve newer direct grants. Team commands and provider projection
@@ -341,6 +352,11 @@ repository authorization. The public view omits provider identity and claims.
 immutable Organization events and catalog membership events. `catalog/audit.rs`
 records event-time scope and chain links in the catalog CAS outbox. Never
 infer a historical organization from a repository's current placement.
+Human immutable audit wire stays exact. Managed access events and retired forks
+use the strict provisioning initiator; API mapping performs no human Directory
+lookup and does not mark automation as an offline operator. Native owner consent
+and automatic projection events remain distinct. Browser source labeling and
+full managed SCIM qualification are unfinished.
 `api/catalog.rs` composes personal and organization repository creation using
 the durable catalog reservation and shared Git and Cell initializer.
 `cells/organization/repositories.rs` records owner-authorized submissions.

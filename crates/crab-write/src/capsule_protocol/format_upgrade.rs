@@ -7,10 +7,6 @@ use super::*;
 /// The caller holds exclusive repository writer admission through completion.
 /// The new epoch fences late v1 ref-head writes; old immutable data and history
 /// remain readable by this writer and are not rewritten in place.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "upgrade binds the captured checkpoint and exact ref frontier"
-)]
 pub async fn publish_format_upgrade_checkpoint(
     router: &StoreLayout<Store>,
     base: RootSnapshot,

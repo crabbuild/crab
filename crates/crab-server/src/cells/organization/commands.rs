@@ -87,6 +87,7 @@ impl Mutation for Bootstrap {
             return Ok(MutationResult::Success(ChangeOutcome::Applied(value)));
         }
         teams::initialize(context)?;
+        membership::initialize(context)?;
         super::projects::initialize(context)?;
         context.query("INSERT INTO organization_details(singleton, name, description, created_at_ms, updated_at_ms) VALUES (1, ?, ?, ?, ?)", &[SqlValue::Text(input.name), SqlValue::Text(input.description), SqlValue::Integer(context.now_ms()), SqlValue::Integer(context.now_ms())])?;
         context.put_document(
@@ -116,6 +117,15 @@ impl Mutation for Bootstrap {
                 version: 1,
             },
             None,
+        )?;
+        membership::human_change(
+            context,
+            &Member {
+                actor: input.actor,
+                role: Role::Owner,
+                active: true,
+                version: 1,
+            },
         )?;
         advance(context, input.actor, Action::Created)?;
         let value =
@@ -253,6 +263,7 @@ fn selected_members(
         ));
     }
     teams::ensure_ready(context)?;
+    membership::ensure_ready(context)?;
     let mut selected = Vec::with_capacity(input.members.len());
     for requested in &input.members {
         let Some(saved) = member(context, requested.actor)? else {
@@ -377,6 +388,7 @@ fn change_member(
     input: MemberChange,
 ) -> Result<MutationResult<ChangeOutcome<Member>>> {
     teams::ensure_ready(context)?;
+    membership::ensure_ready(context)?;
     actor(input.member)?;
     let Some(old) = member(context, input.member)?.filter(|member| member.active) else {
         return Ok(MutationResult::Rejected(ChangeOutcome::NotFound));
@@ -386,7 +398,7 @@ fn change_member(
     }
     let role = input.role.unwrap_or(old.role);
     let active = input.role.is_some();
-    if old.active == active && old.role == role {
+    if old.active == active && old.role == role && membership::manual(context, &old)? {
         return Ok(MutationResult::Success(ChangeOutcome::Applied(old)));
     }
     if old.role == Role::Owner && (!active || role != Role::Owner) {
@@ -441,6 +453,15 @@ fn apply_member(
             version,
         },
         Some(old.active),
+    )?;
+    membership::human_change(
+        context,
+        &Member {
+            actor: old.actor,
+            role,
+            active,
+            version,
+        },
     )?;
     advance(
         context,

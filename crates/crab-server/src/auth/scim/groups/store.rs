@@ -7,13 +7,12 @@ use serde::{Deserialize, Serialize};
 
 use super::*;
 use crate::{
-    app,
     cells::{
         Address,
         directory::{IdentityKey, LookupAccounts},
-        organization::teams::sync::{Binding, SyncAction, SyncGroup, SyncInput, SyncOutcome},
+        organization::teams::sync::{Binding, SyncAction, SyncInput, SyncOutcome},
     },
-    repository::settings::{RulesetScope, with_ruleset_lease},
+    server::organization_membership::project,
 };
 
 const MAX_DIRECTORY: usize = 8 * 1024 * 1024;
@@ -240,47 +239,40 @@ impl<'a> Groups<'a> {
         action: SyncAction,
         members: Vec<Uuid>,
     ) -> Result<SyncOutcome> {
-        let cells = self.server.cells().ok_or_else(Error::busy)?;
-        let input = SyncInput {
+        let mut input = SyncInput {
             team: link.target.team,
             binding: Binding {
                 group: group.id,
                 generation: link.generation,
-                revision: group.revision,
+                revision: if matches!(action, SyncAction::Unlink { .. }) {
+                    group.revision.checked_add(1).ok_or_else(Error::busy)?
+                } else {
+                    group.revision
+                },
                 name: group.name.clone(),
+                enrollment: crate::cells::organization::membership::Enrollment::ExistingMembers,
             },
             members,
             action,
+            after: None,
         };
         let organization = link.target.organization;
-        let worker = Arc::clone(self.server);
-        self.server
-            .receives
-            .spawn(async move {
-                with_ruleset_lease(
-                    &worker,
-                    RulesetScope::Organization(organization),
-                    &worker.cancellation,
-                    |cancel| async move {
-                        if cancel.is_cancelled() {
-                            return Err(app::Error::MergeBusy);
-                        }
-                        app::command_output(
-                            cells
-                                .command::<SyncGroup>(
-                                    Address::Organization(organization),
-                                    app::mutation_identity()?,
-                                    input,
-                                )
-                                .await,
-                        )
-                    },
-                )
-                .await
-            })
+        loop {
+            let progress = project(
+                self.server,
+                organization,
+                self.auth.issuer().into(),
+                input.clone(),
+            )
             .await
-            .map_err(Error::unavailable)?
-            .map_err(Error::unavailable)
+            .map_err(Error::unavailable)?;
+            match progress.next {
+                Some(after) if progress.outcome == SyncOutcome::Applied => {
+                    input.after = Some(after)
+                }
+                _ => return Ok(progress.outcome),
+            }
+        }
     }
 
     pub(super) async fn list(&self) -> Result<BTreeMap<Uuid, Group>> {

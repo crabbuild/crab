@@ -84,8 +84,7 @@ pub(super) async fn refresh_catalog(server: Arc<Server>) {
             tracing::warn!(error = ?error, "membership audit flush failed");
         }
         for &organization in document.pending_membership_changes.keys() {
-            if let Err(error) =
-                crate::api::recover_organization_membership_change(&server, organization).await
+            if let Err(error) = super::organization_membership::recover(&server, organization).await
             {
                 tracing::warn!(%organization, %error, "Organization membership recovery will retry");
             }

@@ -600,5 +600,9 @@ async fn visible_search_and_scoped_cursors_cover_all_native_pages() {
 
 mod cancellation;
 mod hierarchy_requests;
+mod managed;
+pub(in crate::cells::organization) use managed::{
+    FailedSourceStep, MaximumTeamVersion, WithoutSources,
+};
 mod preparation;
 pub(in crate::cells::organization) use preparation::{FailedStep, WithoutTeams};

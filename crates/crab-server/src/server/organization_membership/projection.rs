@@ -1,0 +1,124 @@
+use super::*;
+use crate::{
+    catalog::membership_changes::{ManagedProjectionDecision, ProvisioningInitiator},
+    cells::organization::teams::sync::{SyncInput, SyncOutcome},
+};
+use std::collections::BTreeMap;
+
+pub(crate) async fn project(
+    server: &Arc<Server>,
+    organization: Uuid,
+    issuer: String,
+    input: SyncInput,
+) -> Result<membership::Progress> {
+    let worker = Arc::clone(server);
+    with_policy(server, organization, move |cancel| async move {
+        let cells = worker.cells().ok_or(Error::CellUnavailable)?;
+        let decision = match app::query_output(
+            cells
+                .query::<membership::Check>(target(organization)?, None, input)
+                .await,
+        )? {
+            // Permanent native progress is sufficient after Finish. A later
+            // replay must not prepare another ACL edit against newer grants.
+            membership::CheckOutcome::Applied(progress) => return Ok(progress),
+            membership::CheckOutcome::Ready(decision) => decision,
+            membership::CheckOutcome::Stale => {
+                return Ok(membership::Progress {
+                    outcome: SyncOutcome::Stale,
+                    next: None,
+                });
+            }
+            membership::CheckOutcome::Missing => {
+                return Ok(membership::Progress {
+                    outcome: SyncOutcome::Missing,
+                    next: None,
+                });
+            }
+        };
+        // Discovery is durable before membership becomes authoritative. The
+        // Directory candidate grants nothing until the Organization confirms it.
+        for person in decision.people.iter().filter(|person| {
+            person.after.as_ref().is_some_and(|value| value.active)
+                && person.before.as_ref().is_none_or(|value| !value.active)
+        }) {
+            record_candidate(&cells, organization, person.actor).await?;
+        }
+        let actors: Vec<_> = decision.departing().map(|person| person.actor).collect();
+        let mut identities = BTreeMap::new();
+        if !actors.is_empty() {
+            let resolved = app::query_output(
+                cells
+                    .query::<LookupIdentities>(Address::Directory, None, actors.clone())
+                    .await,
+            )?;
+            if resolved.len() != actors.len() {
+                return Err(Error::CellContract(
+                    "Managed departure identity lookup returned an invalid result count",
+                ));
+            }
+            for (actor, identity) in actors.into_iter().zip(resolved) {
+                identities.insert(
+                    actor,
+                    identity.ok_or(Error::CellContract(
+                        "Managed organization member has no Directory identity",
+                    ))?,
+                );
+            }
+        }
+        let managed = ManagedProjectionDecision {
+            initiator: ProvisioningInitiator {
+                issuer,
+                group: decision.input.binding.group,
+                generation: decision.input.binding.generation,
+                projection_revision: decision.input.binding.revision,
+            },
+            decision: *decision,
+            identities,
+        };
+        let catalog = worker.catalog().ok_or(Error::NotFound)?;
+        let (document, _) = catalog.load().await.map_err(app::repository_access_error)?;
+        if cancel.is_cancelled() {
+            return Err(Error::MergeBusy);
+        }
+        catalog
+            .prepare_managed_projection(organization, document.version, managed.clone(), &cancel)
+            .await
+            .map_err(app::repository_access_error)?;
+        if cancel.is_cancelled() {
+            return Err(Error::MergeBusy);
+        }
+        finish(&worker, organization, &managed).await
+    })
+    .await
+}
+
+pub(super) async fn finish(
+    server: &Server,
+    organization: Uuid,
+    managed: &ManagedProjectionDecision,
+) -> Result<membership::Progress> {
+    let cells = server.cells().ok_or(Error::CellUnavailable)?;
+    let progress = app::command_output(
+        cells
+            .command::<membership::Finalize>(
+                target(organization)?,
+                app::mutation_identity()?,
+                managed.decision.clone(),
+            )
+            .await,
+    )?;
+    // The catalog checkpoint already admitted this exact authority decision.
+    // Later account fencing cannot strand it or replace its frozen membership.
+    server
+        .catalog()
+        .ok_or(Error::NotFound)?
+        .finish_membership_change(
+            organization,
+            &Pending::ManagedProjection(Box::new(managed.clone())),
+            false,
+        )
+        .await
+        .map_err(app::repository_access_error)?;
+    Ok(progress)
+}

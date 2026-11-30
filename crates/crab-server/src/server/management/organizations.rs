@@ -37,6 +37,10 @@ pub(super) fn routes() -> Router<Arc<Server>> {
             get(team_state).post(prepare_teams),
         )
         .route(
+            "/internal/organizations/{id}/membership",
+            get(membership_state).post(prepare_membership),
+        )
+        .route(
             "/internal/organizations/{id}/projects",
             get(project_state).post(prepare_projects),
         )
@@ -301,4 +305,25 @@ async fn prepare_teams(
             .await,
     )?;
     Ok(Json(state))
+}
+
+async fn membership_state(
+    State(server): State<Arc<Server>>,
+    Path(id): Path<Uuid>,
+    Query(input): Query<Caller>,
+) -> Result<Json<crate::OrganizationMembershipStatus>> {
+    Ok(Json(
+        crate::server::organization_membership::preparation_status(&server, id, input.actor)
+            .await?,
+    ))
+}
+async fn prepare_membership(
+    State(server): State<Arc<Server>>,
+    Path(id): Path<Uuid>,
+    Json(input): Json<organization::membership::PrepareInput>,
+) -> Result<Json<crate::OrganizationMembershipStatus>> {
+    let _permit = super::admit(&server)?;
+    Ok(Json(
+        crate::server::organization_membership::prepare(&server, id, input).await?,
+    ))
 }

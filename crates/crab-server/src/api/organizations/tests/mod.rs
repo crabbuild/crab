@@ -14,6 +14,7 @@ mod automation;
 mod codeowners;
 mod creation;
 mod issue_types;
+mod managed_projection;
 mod offboarding;
 mod repositories;
 mod repository_access;

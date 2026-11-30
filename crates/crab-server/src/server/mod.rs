@@ -23,6 +23,7 @@ pub(crate) mod email;
 pub(crate) mod http;
 pub(crate) mod management;
 pub(crate) mod mentions;
+pub(crate) mod organization_membership;
 pub(crate) mod repository_route;
 pub(crate) mod storage;
 pub(crate) mod webhooks;

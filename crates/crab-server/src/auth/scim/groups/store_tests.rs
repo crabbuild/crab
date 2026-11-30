@@ -142,6 +142,13 @@ async fn exercise_group_sync() -> (Harness, Uuid) {
         assert_eq!(roster["items"].as_array().unwrap().len(), 1);
         assert_eq!(roster["items"][0]["actor"], json!(bob_actor));
     }
+    let directory = Groups::new(&h.server).unwrap();
+    let linked = directory.load().await.unwrap().0;
+    let generations: BTreeMap<_, _> = linked.groups[&group]
+        .links
+        .iter()
+        .map(|link| (link.target.team, link.generation))
+        .collect();
     assert_eq!(
         h.write(Method::POST, &commands, &alice, json!({
             "request_id":Uuid::now_v7(),"command":{"kind":"member","team":team,"member":bob_actor,"version":1,"role":"maintainer"},
@@ -230,7 +237,6 @@ async fn exercise_group_sync() -> (Harness, Uuid) {
     .error_for_status()
     .unwrap();
     assert_eq!(git_access().await, StatusCode::OK);
-    let directory = Groups::new(&h.server).unwrap();
     let (mut pending, cas) = directory.load().await.unwrap();
     let entry = pending.groups.get_mut(&group).unwrap();
     entry.members.remove(&bob_id);
@@ -293,29 +299,51 @@ async fn exercise_group_sync() -> (Harness, Uuid) {
     );
     let history = h.json(&audit, &alice).await;
     let events = history["items"].as_array().unwrap();
-    assert_eq!(events.len(), 11);
-    let primary = events
-        .iter()
-        .filter(|event| event["team"] == json!(team))
-        .rev();
-    let expected = [
-        ("Linked", 1, 1, 1, Some(alice_actor)),
-        ("Synchronized", 2, 0, 1, None),
-        ("Synchronized", 3, 1, 0, None),
-        ("Synchronized", 4, 1, 1, None),
-        ("Synchronized", 5, 0, 1, None),
-        ("Unlinked", 5, 0, 0, Some(alice_actor)),
-    ];
-    assert_eq!(primary.clone().count(), expected.len());
-    for (event, (change, revision, updated, removed, actor)) in primary.zip(expected) {
-        assert_eq!(event["actor"], json!(actor));
-        assert_eq!(event["operator"], json!(actor.is_none()));
-        assert_eq!(
-            event["detail"],
-            format!(
-                "{change} · Group {group} · Revision {revision} · {updated} added or updated · {removed} removed"
-            )
-        );
+    assert_eq!(events.len(), 14);
+    for (target, projections, consents) in [(team, 6, 2), (auxiliary, 5, 1)] {
+        let generation = generations[&target];
+        let selected: Vec<_> = events
+            .iter()
+            .filter(|event| event["team"] == json!(target))
+            .rev()
+            .collect();
+        let automatic: Vec<_> = selected
+            .iter()
+            .filter(|event| event["actor"].is_null())
+            .collect();
+        let consent: Vec<_> = selected
+            .iter()
+            .filter(|event| !event["actor"].is_null())
+            .collect();
+        assert_eq!(selected.len(), projections + consents);
+        assert_eq!(automatic.len(), projections);
+        assert_eq!(consent.len(), consents);
+        let expected = [
+            (1, 1, 1, 2),
+            (2, 0, 1, 1),
+            (3, 1, 0, 1),
+            (4, 1, 1, 2),
+            (5, 0, 1, 2),
+            (6, 0, 0, 0),
+        ];
+        for (event, (revision, updated, removed, sources)) in automatic.into_iter().zip(expected) {
+            assert_eq!(event["operator"], false);
+            assert_eq!(event["actor_profile"], Value::Null);
+            assert_eq!(
+                event["detail"],
+                format!(
+                    "Provisioning {group} / {generation} revision {revision}: 0 enrolled, 0 retired, {updated} roster updates, {removed} roster removals, {sources} source changes; complete=true"
+                )
+            );
+        }
+        for (event, action) in consent.into_iter().zip(["Linked", "Unlinked"]) {
+            assert_eq!(event["actor"], json!(alice_actor));
+            assert_eq!(event["operator"], false);
+            assert_eq!(
+                event["detail"],
+                format!("{action} group {group} / {generation}, consent ExistingMembers")
+            );
+        }
     }
     let export: Value = request(&format!("{audit}&export=json"), &alice)
         .send()

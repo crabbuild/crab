@@ -235,8 +235,8 @@ organization/revision-bound cursors. Public profile enrichment is bounded and
 followed by a current organization permission check.
 
 Owners edit/remove active memberships; the final owner cannot be removed or
-demoted. Removed memberships retain their versions. Subsequent membership is
-created only by accepting a versioned invitation. The authenticated recipient
+demoted. Removed memberships retain their versions. Public membership enrollment
+currently requires accepting a versioned invitation. The authenticated recipient
 alone can accept/decline; cancellation or offer edits invalidate old decisions.
 Pending offers expire at seven days. Edits preserve the original sender and
 deadline. An explicit retry after expiry or cancellation records the owner
@@ -285,8 +285,9 @@ Preparation installs the feature relations and indexes membership incarnations
 in frames of eight. Progress is versioned, restartable and transactionally rolled
 back on failure. Existing membership versions, organization metadata and old
 receipts are preserved. Serving never installs upgrade DDL. Fresh organization
-member changes and invitation acceptance fail closed until preparation completes;
-ordinary organization reads and invitation declines remain available.
+member changes and invitation acceptance fail closed until team preparation completes.
+Membership-source preparation below additionally gates all new membership,
+invitation and team effects; organization/member metadata reads remain available.
 
 All current organization members see visible (`closed`) teams. Secret teams are
 visible only to their current direct members and organization owners. Owners and
@@ -340,6 +341,59 @@ Direct team membership governs administration and approval of proposed moves.
 Team-backed review requests use the current grants and membership epochs.
 Atomic ordering between team removals and repository publication remains
 separate work.
+
+### Membership source preparation
+
+The development source owner is `cells/organization/membership/`. It records manual
+membership at the current incarnation, managed group generations, and explicit
+human removal holds. Projection decisions cover at most 50 actors from bounded
+source and raw-roster pages; a provider roster contains at most 1,000 accounts.
+Permanent receipts bind the captured input and entire frozen decision. Managed
+retirement removes organization membership only after its last effective source
+ends; manual members and owners survive. Explicit human removal holds block
+automatic re-enrollment, including through a new group generation. Eligible
+re-enrollment creates a fresh incarnation without restoring archived grants,
+forks or old team edges.
+
+Fresh bootstrap prepares sources. Existing schema-3 organizations keep their UUID
+and require explicit preparation after team preparation. Stop old writers and
+coordinate all peers; native preparation alone does not prepare the issuer's old
+SCIM pending intents or authorize a managed-enrollment rollout.
+
+```sh
+crab-server --config server.toml cells organization-membership-status \
+  --organization ORGANIZATION_UUID --actor CURRENT_OWNER_ACTOR_UUID
+crab-server --config server.toml cells prepare-organization-membership \
+  --organization ORGANIZATION_UUID --actor CURRENT_OWNER_ACTOR_UUID
+```
+
+The private mTLS `GET /internal/organizations/{id}/membership?actor=OWNER_UUID`
+returns `{native, admitted}`. `native.state` is `missing`, `building` or `ready`.
+The corresponding POST takes `{actor, step:{action:"begin"}}` or
+`{actor, step:{action:"step", version}}`. The CLI resumes versioned frames of eight.
+Backfill preserves active manual incarnations, inactive human removal versions,
+and old sync-only bindings, including terminal history for deleted bound teams.
+Serving never installs these relations implicitly.
+
+`server/organization_membership/` holds the organization policy lease through
+readiness, exact pending recovery and new work. Preparation alone may backfill
+beside an existing frozen human departure/rejoin. Its last frame keeps that lease
+through native Ready, canonical human recovery and catalog Finish. `admitted:true`
+requires both native Ready and no pending journal; Ready alone is not success.
+
+`catalog/membership_changes/` atomically checkpoints each managed decision with
+only its actual active-to-inactive direct-grant and personal-fork edits. Native
+Finalize is the membership authority commit; prepared, unacknowledged work can
+retain old read access. After Finalize, current membership/epoch checks deny
+membership-derived access even if Finish stalls. Exact completed replay returns native progress without
+editing newer grants or producing another audit. Provisioning access events and
+fork tombstones retain a typed source, never a fabricated human or operator.
+
+This foundation has native/catalog/HTTP integration regression proof. Fair issuer
+continuation independent of IdP retries, captured first-consent account/owner
+fences, legacy issuer-intent preparation, UI enrollment/status/recovery, and full
+RustFS/Kubernetes/IdP qualification remain open. The SCIM sender currently selects
+`existing_members`; the internal `enroll_members` contract is not a public rollout.
 
 ## Repository collaboration
 

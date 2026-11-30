@@ -169,6 +169,7 @@ impl Mutation for Invite {
         context: &mut Transaction<'_>,
         input: Self::Input,
     ) -> Result<MutationResult<Self::Output>> {
+        membership::ensure_ready(context)?;
         let old = invitation(context, input.recipient)?;
         if old.as_ref().map_or(0, |value| value.version) != input.version {
             return Ok(MutationResult::Rejected(ChangeOutcome::Conflict));
@@ -270,6 +271,7 @@ impl Mutation for CancelInvitation {
         context: &mut Transaction<'_>,
         input: Self::Input,
     ) -> Result<MutationResult<Self::Output>> {
+        membership::ensure_ready(context)?;
         let Some(mut value) = invitation(context, input.recipient)? else {
             return Ok(MutationResult::Rejected(ChangeOutcome::NotFound));
         };
@@ -300,6 +302,7 @@ impl Mutation for DecideInvitation {
         context: &mut Transaction<'_>,
         input: Self::Input,
     ) -> Result<MutationResult<Self::Output>> {
+        membership::ensure_ready(context)?;
         let Some(mut value) = invitation(context, input.actor)? else {
             return Ok(MutationResult::Rejected(ChangeOutcome::NotFound));
         };
@@ -341,6 +344,15 @@ impl Mutation for DecideInvitation {
                     version,
                 },
                 Some(false),
+            )?;
+            membership::human_change(
+                context,
+                &Member {
+                    actor: input.actor,
+                    role: value.role,
+                    active: true,
+                    version,
+                },
             )?;
             if let Some(epoch) = restore {
                 teams::restore_memberships(context, input.actor, epoch, version)?;

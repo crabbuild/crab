@@ -157,6 +157,9 @@ impl Mutation for Change {
                 MutationResult::Rejected(old)
             });
         }
+        // Known receipts and cancellation grant no authority. New team effects
+        // wait for source backfill so a delayed private transport cannot race it.
+        super::super::membership::ensure_ready(context)?;
         if let Command::Create {
             name, description, ..
         }
@@ -367,6 +370,11 @@ fn delete(
         && record(context)?.map(|org| org.version) != hierarchy_version
     {
         return Ok(Outcome::Conflict);
+    }
+    if super::super::membership::has_bound_subtree(context, id)? {
+        return Err(Error::Invalid(
+            "Unlink identity provider groups before deleting this team subtree",
+        ));
     }
     // Tombstones preserve references and original submissions. A new team with
     // the same name has a different UUID and cannot inherit these memberships.

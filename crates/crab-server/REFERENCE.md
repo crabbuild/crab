@@ -110,6 +110,12 @@ CARGO_TARGET_DIR="$HOME/Workspace/crabbuild-target/crab-server-dev" \
   cargo build -p crab-server --release --locked
 ```
 
+Qualification builds require a clean committed checkout and `GIT_SHA` set to its
+full commit ID; an unset value reports `unknown`. Build the UI first, freeze build
+inputs through Cargo, use the default toolchain with `--locked -j2` and the
+checkout's unique volume target, then verify the actual binary's runtime revision,
+UI and SDK metadata. A compile or fixture test is not provider qualification.
+
 ### Configure one storage root
 
 The process configuration selects listeners, one physical storage root, and
@@ -2794,6 +2800,38 @@ member. After accepting an invitation, resync the group to grant team access.
 Unlink managed teams before moving the deployment to a different OIDC issuer.
 Live provider qualification and automatic organization invitations remain
 open. [GitHub team sync](https://docs.github.com/en/enterprise-cloud@latest/admin/managing-iam/provisioning-user-accounts-with-scim/managing-team-memberships-with-identity-provider-groups)
+
+### Membership source foundation (development)
+
+The native and catalog foundation now distinguishes manual membership, managed
+generations, and explicit removal holds. It journals bounded projection frames,
+recovers their exact native decisions, and attributes direct-grant/fork retirement
+to the provisioning source. Current explicit outside grants survive first enrollment;
+manual members, owners and members with another source survive source retirement.
+Human removal holds block automatic re-enrollment. Eligible managed re-enrollment
+never restores archived prior-incarnation access.
+
+This does not enable SCIM organization enrollment: the public team-link path still
+selects existing members. Explicit owner consent with captured incarnation/account
+fences, legacy issuer-intent preparation, fair restart continuation without an IdP
+retry, and enrollment/status/draft UI remain unfinished. Native/catalog/HTTP fixture
+checks passed; this foundation has not completed RustFS/Kubernetes/IdP qualification.
+
+Private source preparation is available through:
+
+```sh
+crab-server --config server.toml cells organization-membership-status \
+  --organization ORGANIZATION_UUID --actor CURRENT_OWNER_ACTOR_UUID
+crab-server --config server.toml cells prepare-organization-membership \
+  --organization ORGANIZATION_UUID --actor CURRENT_OWNER_ACTOR_UUID
+```
+
+Prepare teams first and coordinate peers with all old writers stopped. The returned
+`native` state describes backfill; `admitted` is true only after native Ready and
+exact pending catalog recovery both finish. Existing frozen human departures and
+accepted rejoin operations survive preparation. These commands do not prepare the
+issuer's legacy pending group intents or complete the managed-enrollment rollout.
+See [the native preparation contract](CELLAR.md#membership-source-preparation).
 
 ## Git HTTP reads
 
@@ -7079,10 +7117,13 @@ names reflect the event's own organization at the time it was recorded.
 Filter by **Identity provider group sync** to see committed SCIM team links,
 roster synchronizations, and unlinks. Events identify the team, Crab SCIM group
 ID, group revision, and counts of roster entries added or updated and removed.
-Link and unlink events identify the organization owner. Automatic roster
-synchronization is attributed to SCIM. Replaying an already committed group
-revision does not append another event. Upgrade all serving replicas before
-recording the new event type.
+Owner consent events identify the human who links or completes unlinking.
+Automatic projection events have no human actor and `operator:false`; their
+JSON/export details identify group, generation, revision and actual changes.
+Catalog access-retirement events separately report direct grants and personal
+forks with provisioning attribution. The browser's automatic-source label remains
+unfinished. Replaying an already committed frame does not append another event.
+Upgrade all serving replicas before recording the new event type.
 
 `GET /api/organizations/{id}/audit-log` accepts an exact `action` (for
 example `team_group_sync`), actor and affected `account` UUIDs,

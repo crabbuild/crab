@@ -1,3 +1,8 @@
+mod grants;
+mod managed;
+use grants::SelectedGrants;
+pub(crate) use managed::{ManagedProjectionDecision, MembershipInitiator, ProvisioningInitiator};
+
 use std::{
     collections::{BTreeMap, BTreeSet},
     time::{SystemTime, UNIX_EPOCH},
@@ -31,13 +36,15 @@ const ARCHIVE_SECONDS: u64 = 98 * 24 * 60 * 60;
     deny_unknown_fields
 )]
 pub(crate) enum Pending {
+    ManagedProjection(Box<ManagedProjectionDecision>),
     Departure(Departure),
     Rejoin(Rejoin),
 }
 
 impl Pending {
-    pub(super) fn valid(&self) -> bool {
+    pub(super) fn valid(&self, organization: Uuid) -> bool {
         match self {
+            Self::ManagedProjection(value) => value.valid(organization),
             Self::Departure(value) => value.valid(),
             Self::Rejoin(value) => {
                 !value.recipient.is_nil()
@@ -150,6 +157,26 @@ impl CatalogDocument {
             .get(&actor)
     }
 
+    fn extend_departure_archives(
+        &mut self,
+        organization: Uuid,
+        removed: impl Iterator<Item = (Uuid, u64)>,
+    ) -> Result<(), CatalogError> {
+        // Finish may recover long after Prepare. Keep the native reinstatement
+        // window without restoring anything for managed re-enrollment.
+        if let Some(people) = self.former_repository_grants.get_mut(&organization) {
+            let prune_after = now()?.saturating_add(ARCHIVE_SECONDS);
+            for (actor, version) in removed {
+                if let Some(archive) = people.get_mut(&actor)
+                    && archive.matches(version)
+                {
+                    archive.prune_after = prune_after;
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn record_access_change(
         &mut self,
         organization: Uuid,
@@ -194,142 +221,26 @@ impl CatalogStore {
         }
 
         let previous = document.organization_membership_digest(input.organization)?;
-        let mut change = OutsideGrantChange {
-            collaborators: input.members.len(),
-            repositories: 0,
-            grants: 0,
-        };
-        let mut archives = BTreeMap::new();
-        let conversion = input.decision.mode == DepartureMode::Convert;
-        let prune_after = now()?.saturating_add(ARCHIVE_SECONDS);
-        for repo in document
-            .repositories
-            .iter_mut()
-            .chain(
-                document
-                    .deleted_repositories
-                    .iter_mut()
-                    .filter(|_| !conversion)
-                    .map(|entry| &mut entry.repository),
-            )
-            .filter(|repo| {
-                repo.holds_organization_grants(input.organization)
-                    || (repo.organization_id() == Some(input.organization)
-                        && repo.fork_creator.is_some())
+        let selected = input
+            .decision
+            .members
+            .iter()
+            .zip(input.members)
+            .map(|(member, grants)| SelectedGrants {
+                actor: member.actor,
+                removed_version: member.version + 1,
+                grants,
             })
-        {
-            let mut changed = 0;
-            for (requested, member) in input.decision.members.iter().zip(&input.members) {
-                let Some(identity) = &member.identity else {
-                    continue;
-                };
-                if repo.fork_creator.as_ref() == Some(identity) {
-                    repo.fork_creator = None;
-                    changed += 1;
-                    continue;
-                }
-                let subject = &identity.subject;
-                let direct = repo
-                    .members
-                    .iter()
-                    .position(|entry| &entry.subject == subject);
-                if !conversion {
-                    if let Some(index) = direct {
-                        let archived = archives.entry(requested.actor).or_insert_with(|| {
-                            FormerGrants::new(requested.version + 1, prune_after)
-                        });
-                        archived.grants.insert(
-                            repo.id,
-                            ArchivedGrant {
-                                ownership_epoch: repo.ownership_epoch,
-                                member: repo.members.remove(index),
-                            },
-                        );
-                        changed += 1;
-                    }
-                    continue;
-                }
-                let Some(access) = repo
-                    .organization
-                    .iter()
-                    .flat_map(|org| &org.teams)
-                    .filter(|grant| member.teams.contains(&grant.team))
-                    .map(|grant| grant.access)
-                    .max()
-                else {
-                    continue;
-                };
-                if let Some(index) = direct {
-                    let old = &mut repo.members[index];
-                    if old.access < access {
-                        old.access = access;
-                        changed += 1;
-                    }
-                } else {
-                    insert_member(
-                        repo,
-                        RepositoryMember {
-                            subject: subject.clone(),
-                            name: member.name.clone(),
-                            access,
-                        },
-                        requested.actor,
-                    )?;
-                    changed += 1;
-                }
-            }
-            change.grants += changed;
-            change.repositories += usize::from(changed > 0);
-        }
-
-        let current = now()?;
-        if !conversion {
-            for (requested, member) in input.decision.members.iter().zip(&input.members) {
-                if let Some(identity) = &member.identity {
-                    let forks = document.retire_personal_forks(
-                        input.organization,
-                        identity,
-                        &input.actor,
-                        current.saturating_mul(1_000),
-                    )?;
-                    if !forks.is_empty() {
-                        archives
-                            .entry(requested.actor)
-                            .or_insert_with(|| {
-                                FormerGrants::new(requested.version + 1, prune_after)
-                            })
-                            .forks = forks;
-                    }
-                }
-            }
-        }
-        document
-            .former_repository_grants
-            .retain(|organization, people| {
-                if document
-                    .pending_membership_changes
-                    .contains_key(organization)
-                {
-                    return true;
-                }
-                people.retain(|actor, archived| {
-                    archived.prune_after > current
-                        && (*organization != input.organization
-                            || !input
-                                .decision
-                                .members
-                                .iter()
-                                .any(|member| member.actor == *actor))
-                });
-                !people.is_empty()
-            });
-        if !archives.is_empty() {
-            document
-                .former_repository_grants
-                .entry(input.organization)
-                .or_default()
-                .extend(archives);
-        }
+            .collect::<Vec<_>>();
+        let conversion = input.decision.mode == DepartureMode::Convert;
+        let impact = document.prepare_departure_grants(
+            input.organization,
+            &selected,
+            input.decision.mode,
+            &MembershipInitiator::Human(input.actor.clone()),
+            now()?,
+        )?;
+        let change = impact.change;
         // The journal and access edits commit together. Recovery repeats
         // only the version-bound native member departure.
         document
@@ -370,7 +281,7 @@ impl CatalogStore {
         let member_version = decision.member_version;
         let expected = Pending::Rejoin(decision);
         let (mut document, etag) = self.load_for_mutation().await?;
-        if !expected.valid()
+        if !expected.valid(organization)
             || document
                 .former_grants(organization, recipient)
                 .is_none_or(|former| !former.matches(member_version))
@@ -407,18 +318,24 @@ impl CatalogStore {
             let mut forks_restored = false;
             match expected {
                 Pending::Departure(departure) => {
-                    // A recovered departure may finish long after the first CAS.
-                    // Give its archive the full native reinstatement window.
-                    if let Some(people) = document.former_repository_grants.get_mut(&organization) {
-                        let prune_after = now()?.saturating_add(ARCHIVE_SECONDS);
-                        for selected in &departure.members {
-                            if let Some(archive) = people.get_mut(&selected.actor)
-                                && archive.matches(selected.version + 1)
-                            {
-                                archive.prune_after = prune_after;
-                            }
-                        }
-                    }
+                    document.extend_departure_archives(
+                        organization,
+                        departure
+                            .members
+                            .iter()
+                            .map(|person| (person.actor, person.version + 1)),
+                    )?;
+                }
+                Pending::ManagedProjection(managed) => {
+                    document.extend_departure_archives(
+                        organization,
+                        managed.decision.departing().filter_map(|person| {
+                            person
+                                .after
+                                .as_ref()
+                                .map(|member| (person.actor, member.version))
+                        }),
+                    )?;
                 }
                 Pending::Rejoin(decision) if accepted => {
                     forks_restored = apply_rejoin(&mut document, organization, decision)?;

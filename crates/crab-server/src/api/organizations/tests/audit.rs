@@ -1,5 +1,5 @@
 use super::{repository_access::AccessFixture, *};
-use crate::tests::http::browser::Browser;
+use crate::{cells::organization::ChangeOutcome, tests::http::browser::Browser};
 
 #[tokio::test(flavor = "multi_thread")]
 async fn organization_audit_filters_and_exports_committed_events_for_owners() {

@@ -387,7 +387,9 @@ impl CatalogDocument {
             || self
                 .pending_membership_changes
                 .iter()
-                .any(|(organization, pending)| organization.is_nil() || !pending.valid())
+                .any(|(organization, pending)| {
+                    organization.is_nil() || !pending.valid(*organization)
+                })
             || self
                 .former_repository_grants
                 .iter()

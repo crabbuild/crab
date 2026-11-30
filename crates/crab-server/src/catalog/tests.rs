@@ -7,6 +7,7 @@ use super::*;
 
 mod format_upgrade;
 mod import_recovery;
+mod managed_projection;
 mod read;
 
 fn catalog() -> CatalogStore {

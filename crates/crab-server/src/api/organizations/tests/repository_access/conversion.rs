@@ -335,7 +335,7 @@ async fn recovery_clears_an_already_finalized_conversion_exactly_once() {
     );
 
     for _ in 0..2 {
-        crate::api::recover_organization_membership_change(&f.h.server, f.organization)
+        crate::server::organization_membership::recover(&f.h.server, f.organization)
             .await
             .unwrap();
     }

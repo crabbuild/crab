@@ -1,3 +1,4 @@
+use super::membership_changes::{MembershipInitiator, ProvisioningInitiator};
 use super::{
     CatalogDocument, CatalogError, CatalogRecord, CatalogStore, MAX_REPOSITORIES,
     MEMBERSHIP_AUDIT_RELATIVE_PREFIX, MembershipActor, MembershipAuditEvent, valid_actor,
@@ -5,6 +6,8 @@ use super::{
 };
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
+
+pub(super) const MAX_AUDIT_BYTES: usize = 512 * 1024;
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -202,11 +205,63 @@ pub(crate) struct OutsideRemovalAudit {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+/// Catalog-coupled access effects attributed to one frozen provisioning frame.
+pub(crate) struct ManagedAccessAudit {
+    pub(super) position: Position,
+    pub(super) previous: Option<String>,
+    pub(super) organization: Uuid,
+    pub(super) previous_organization: Option<Position>,
+    pub(super) initiator: ProvisioningInitiator,
+    pub(super) occurred_at: u64,
+    pub(super) before: String,
+    pub(super) after: String,
+    pub(super) outside_grants: OutsideGrantChange,
+    pub(super) retired_forks: Vec<Uuid>,
+}
+impl ManagedAccessAudit {
+    fn valid(&self) -> bool {
+        self.position.valid(u64::MAX)
+            && !self.organization.is_nil()
+            && self.initiator.valid()
+            && self.occurred_at > 0
+            && self.occurred_at <= 9_007_199_254_740
+            && valid_digest(&self.before)
+            && valid_digest(&self.after)
+            && (self.before != self.after || !self.retired_forks.is_empty())
+            && (1..=crate::cells::organization::MAX_DEPARTURE_MEMBERS)
+                .contains(&self.outside_grants.collaborators)
+            && self.outside_grants.repositories <= MAX_REPOSITORIES
+            && self.outside_grants.grants >= self.outside_grants.repositories
+            && self.retired_forks.len() <= MAX_REPOSITORIES
+            && self.retired_forks.iter().all(|id| !id.is_nil())
+            && self.retired_forks.windows(2).all(|pair| pair[0] < pair[1])
+            && self
+                .previous_organization
+                .is_none_or(|previous| previous.valid(self.position.revision.saturating_sub(1)))
+            && serde_json::to_vec(self).is_ok_and(|bytes| bytes.len() <= MAX_AUDIT_BYTES)
+    }
+
+    fn validate_catalog(&self, document: &CatalogDocument) -> Result<bool, CatalogError> {
+        let initiator = MembershipInitiator::Provisioning(self.initiator.clone());
+        Ok(
+            document.organization_membership_digest(self.organization)? == self.after
+                && self.retired_forks.iter().all(|id| {
+                    document
+                        .deleted_repository(*id)
+                        .is_some_and(|entry| entry.retired_by(self.organization, &initiator))
+                }),
+        )
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(untagged)]
 pub(crate) enum AccessAudit {
     // Existing immutable repository audit objects retain their original wire shape.
     Repository(MembershipAuditEvent),
     OutsideRemoval(OutsideRemovalAudit),
+    ManagedProjection(ManagedAccessAudit),
 }
 
 impl From<MembershipAuditEvent> for AccessAudit {
@@ -215,11 +270,18 @@ impl From<MembershipAuditEvent> for AccessAudit {
     }
 }
 
+impl From<ManagedAccessAudit> for AccessAudit {
+    fn from(value: ManagedAccessAudit) -> Self {
+        Self::ManagedProjection(value)
+    }
+}
+
 impl AccessAudit {
     pub(super) fn position(&self) -> Position {
         match self {
             Self::Repository(event) => event.position(),
             Self::OutsideRemoval(event) => event.position,
+            Self::ManagedProjection(event) => event.position,
         }
     }
 
@@ -227,12 +289,17 @@ impl AccessAudit {
         match self {
             Self::Repository(event) => event.previous.as_deref(),
             Self::OutsideRemoval(event) => event.previous.as_deref(),
+            Self::ManagedProjection(event) => event.previous.as_deref(),
         }
     }
 
     pub(super) fn organizations(&self) -> impl Iterator<Item = (Uuid, Option<Position>)> + '_ {
         let (scopes, outside) = match self {
             Self::Repository(event) => (event.organizations.as_slice(), None),
+            Self::ManagedProjection(event) => (
+                &[][..],
+                Some((event.organization, event.previous_organization)),
+            ),
             Self::OutsideRemoval(event) => (
                 &[][..],
                 Some((event.organization, event.previous_organization)),
@@ -247,6 +314,7 @@ impl AccessAudit {
     pub(super) fn valid(&self) -> bool {
         match self {
             Self::Repository(event) => event.valid(),
+            Self::ManagedProjection(event) => event.valid(),
             Self::OutsideRemoval(event) => {
                 event.position.valid(u64::MAX)
                     && !event.organization.is_nil()
@@ -273,6 +341,7 @@ impl AccessAudit {
     pub(super) fn validate_catalog(&self, document: &CatalogDocument) -> Result<(), CatalogError> {
         let matches = match self {
             Self::Repository(event) => event.digest(document)? == event.new_members_digest,
+            Self::ManagedProjection(event) => event.validate_catalog(document)?,
             Self::OutsideRemoval(event) => {
                 super::outside_removal::audit_digest(
                     document,
@@ -303,6 +372,12 @@ impl CatalogDocument {
                         .get(&scope.organization)
                         .copied();
                 }
+            }
+            AccessAudit::ManagedProjection(event) => {
+                event.previous_organization = self
+                    .organization_audit_heads
+                    .get(&event.organization)
+                    .copied();
             }
             AccessAudit::OutsideRemoval(event) => {
                 event.previous_organization = self
@@ -339,7 +414,8 @@ pub(crate) struct Entry {
     pub(crate) action: Action,
     pub(crate) repository: Option<(Uuid, String)>,
     pub(crate) outside_grants: Option<OutsideGrantChange>,
-    pub(crate) actor: MembershipActor,
+    pub(crate) initiator: MembershipInitiator,
+    pub(crate) retired_forks: usize,
     pub(crate) occurred_at_ms: u64,
 }
 
@@ -364,7 +440,7 @@ impl CatalogStore {
             let (body, _) = self
                 .root
                 .store
-                .get_with_etag_bounded(&self.root.path(&position.path()), 512 * 1024)
+                .get_with_etag_bounded(&self.root.path(&position.path()), MAX_AUDIT_BYTES as u64)
                 .await?;
             serde_json::from_slice::<AccessAudit>(&body)?
         };
@@ -395,7 +471,8 @@ impl CatalogStore {
                     action: scope.action,
                     repository: event.repository_id.zip(scope.name),
                     outside_grants: event.outside_grants,
-                    actor: event.actor,
+                    initiator: MembershipInitiator::Human(event.actor),
+                    retired_forks: 0,
                     occurred_at_ms: event.occurred_at * 1000,
                 })
             }
@@ -409,9 +486,22 @@ impl CatalogStore {
                     grants: event.grants,
                     repositories: event.repositories.len(),
                 }),
-                actor: event.actor,
+                initiator: MembershipInitiator::Human(event.actor),
+                retired_forks: 0,
                 occurred_at_ms: event.occurred_at * 1000,
             }),
+            AccessAudit::ManagedProjection(event) if event.organization == organization => {
+                Ok(Entry {
+                    position,
+                    previous: event.previous_organization,
+                    action: Action::MemberGrantsRevoked,
+                    repository: None,
+                    outside_grants: Some(event.outside_grants),
+                    initiator: MembershipInitiator::Provisioning(event.initiator),
+                    retired_forks: event.retired_forks.len(),
+                    occurred_at_ms: event.occurred_at * 1000,
+                })
+            }
             _ => Err(CatalogError::Invalid("organization audit scope is invalid")),
         }
     }

@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::{
-    catalog::audit,
+    catalog::{audit, membership_changes::MembershipInitiator},
     cells::{
         directory::{ActorSummary, IdentityKey},
         organization,
@@ -213,6 +213,39 @@ impl From<organization::Event> for RawEvent {
                 event.team = Some(team);
                 AuditAction::TeamEdited
             }
+            Action::TeamGroupConsent {
+                team,
+                group,
+                generation,
+                enrollment,
+                linked,
+            } => {
+                event.team = Some(team);
+                event.detail = Some(format!(
+                    "{} group {group} / {generation}, consent {enrollment:?}",
+                    if linked { "Linked" } else { "Unlinked" }
+                ));
+                AuditAction::TeamGroupSync
+            }
+            Action::ManagedProjection {
+                team,
+                group,
+                generation,
+                revision,
+                joined,
+                departed,
+                updated,
+                removed,
+                complete,
+                sources_changed,
+            } => {
+                event.operator = false;
+                event.team = Some(team);
+                event.detail = Some(format!(
+                    "Provisioning {group} / {generation} revision {revision}: {joined} enrolled, {departed} retired, {updated} roster updates, {removed} roster removals, {sources_changed} source changes; complete={complete}"
+                ));
+                AuditAction::TeamGroupSync
+            }
             Action::TeamGroupSync {
                 team,
                 group,
@@ -300,12 +333,68 @@ impl From<audit::Entry> for RawEvent {
                 AuditAction::OrganizationMembership
             }
         };
-        let operator = entry.actor.issuer == "urn:crab:local";
+        let mut detail = entry.outside_grants.map(
+            |audit::OutsideGrantChange {
+                 collaborators,
+                 grants,
+                 repositories,
+             }| {
+                let description = match entry.action {
+                    audit::Action::MemberGrantsRevoked => Some("Direct grants revoked"),
+                    audit::Action::MemberGrantsRestored => Some("Direct grants restored"),
+                    _ => None,
+                };
+                if let Some(description) = description {
+                    return format!(
+                        "{description} · {grants} grants · {repositories} repositories"
+                    );
+                }
+                let people = if collaborators == 1 {
+                    "collaborator"
+                } else {
+                    "collaborators"
+                };
+                let grant = if grants == 1 { "grant" } else { "grants" };
+                let repo = if repositories == 1 {
+                    "repository"
+                } else {
+                    "repositories"
+                };
+                format!(
+                    "{collaborators} {people} · {grants} direct {grant} · {repositories} {repo}"
+                )
+            },
+        );
+        let (identity, operator) = match entry.initiator {
+            MembershipInitiator::Human(actor) => {
+                let operator = actor.issuer == "urn:crab:local";
+                (
+                    (!operator).then_some(IdentityKey {
+                        issuer: actor.issuer,
+                        subject: actor.subject,
+                    }),
+                    operator,
+                )
+            }
+            MembershipInitiator::Provisioning(source) => {
+                // Provisioning is a durable source fact, not a Directory account
+                // or offline operator. Never resolve its issuer as a human actor.
+                let source = format!(
+                    "Provisioning group {} / {} revision {} · {} personal forks retired",
+                    source.group,
+                    source.generation,
+                    source.projection_revision,
+                    entry.retired_forks
+                );
+                detail = Some(match detail {
+                    Some(impact) => format!("{source} · {impact}"),
+                    None => source,
+                });
+                (None, false)
+            }
+        };
         Self {
-            identity: (!operator).then_some(IdentityKey {
-                issuer: entry.actor.issuer,
-                subject: entry.actor.subject,
-            }),
+            identity,
             event: AuditEvent {
                 id: format!("repository:{}", entry.position.id),
                 occurred_at_ms: entry.occurred_at_ms,
@@ -319,31 +408,83 @@ impl From<audit::Entry> for RawEvent {
                 repository: entry
                     .repository
                     .map(|(id, name)| AuditRepository { id, name }),
-                detail: entry.outside_grants.map(|audit::OutsideGrantChange { collaborators, grants, repositories }| {
-                    let description = match entry.action {
-                        audit::Action::MemberGrantsRevoked => Some("Direct grants revoked"),
-                        audit::Action::MemberGrantsRestored => Some("Direct grants restored"),
-                        _ => None,
-                    };
-                    if let Some(description) = description {
-                        return format!("{description} · {grants} grants · {repositories} repositories");
-                    }
-                    let people = if collaborators == 1 {
-                        "collaborator"
-                    } else {
-                        "collaborators"
-                    };
-                    let grant = if grants == 1 { "grant" } else { "grants" };
-                    let repo = if repositories == 1 {
-                        "repository"
-                    } else {
-                        "repositories"
-                    };
-                    format!(
-                        "{collaborators} {people} · {grants} direct {grant} · {repositories} {repo}"
-                    )
-                }),
+                detail,
             },
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::catalog::{MembershipActor, membership_changes::ProvisioningInitiator};
+
+    #[test]
+    fn provisioning_fork_only_audit_has_source_facts_without_human_or_operator_identity() {
+        let source = ProvisioningInitiator {
+            issuer: "https://private-issuer.fixture.invalid".into(),
+            group: Uuid::now_v7(),
+            generation: Uuid::now_v7(),
+            projection_revision: 7,
+        };
+        let raw = RawEvent::from(audit::Entry {
+            position: audit::Position {
+                revision: 12,
+                id: Uuid::now_v7(),
+            },
+            previous: None,
+            action: audit::Action::MemberGrantsRevoked,
+            repository: None,
+            outside_grants: Some(audit::OutsideGrantChange {
+                collaborators: 1,
+                repositories: 0,
+                grants: 0,
+            }),
+            initiator: MembershipInitiator::Provisioning(source.clone()),
+            retired_forks: 1,
+            occurred_at_ms: 1,
+        });
+        let expected = format!(
+            "Provisioning group {} / {} revision 7 · 1 personal forks retired · Direct grants revoked · 0 grants · 0 repositories",
+            source.group, source.generation
+        );
+        assert!(raw.identity.is_none() && raw.event.actor.is_none() && !raw.event.operator);
+        assert_eq!(raw.event.action, AuditAction::OrganizationMembership);
+        assert_eq!(raw.event.detail.as_deref(), Some(expected.as_str()));
+        assert!(
+            !serde_json::to_string(&raw.event)
+                .unwrap()
+                .contains(&source.issuer)
+        );
+    }
+
+    #[test]
+    fn human_catalog_audit_keeps_existing_account_and_offline_operator_attribution() {
+        for issuer in ["https://issuer.fixture.invalid", "urn:crab:local"] {
+            let raw = RawEvent::from(audit::Entry {
+                position: audit::Position {
+                    revision: 1,
+                    id: Uuid::now_v7(),
+                },
+                previous: None,
+                action: audit::Action::AccessChanged,
+                repository: None,
+                outside_grants: None,
+                initiator: MembershipInitiator::Human(MembershipActor {
+                    issuer: issuer.into(),
+                    subject: "owner".into(),
+                }),
+                retired_forks: 0,
+                occurred_at_ms: 1,
+            });
+            assert_eq!(raw.event.operator, issuer == "urn:crab:local");
+            assert_eq!(
+                raw.identity,
+                (issuer != "urn:crab:local").then(|| IdentityKey {
+                    issuer: issuer.into(),
+                    subject: "owner".into()
+                })
+            );
         }
     }
 }

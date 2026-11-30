@@ -95,6 +95,15 @@ Authenticated repository administrators manage the complete member list in
 **Settings → Members** or through the conditional CLI replacement command.
 Both paths commit the same catalog revision and durable membership audit event.
 
+The development membership-source foundation separates manual membership from
+managed generations and removal holds. Native projection frames and the catalog
+journal recover exact admitted changes, including fork and direct-grant retirement.
+The public SCIM team-link flow still synchronizes existing members only. Owner
+consent/enrollment UI, explicit issuer preparation, fair durable roster continuation,
+and provider-backed qualification remain unfinished; this is not a completed
+managed-enrollment release. See [source preparation](CELLAR.md#membership-source-preparation)
+and [current limits](REFERENCE.md#membership-source-foundation-development).
+
 OIDC providers can also revoke an identity's Crab browser sessions and derived
 Git tokens through the documented back-channel logout endpoint. GitHub OAuth
 uses the same server-side browser session contract but does not provide signed

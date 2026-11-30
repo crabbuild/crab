@@ -1,6 +1,6 @@
 use super::*;
 use crate::cells::{
-    directory::organizations::{Candidate, Candidates, Query as CandidateQuery, RecordCandidate},
+    directory::organizations::{Candidate, Candidates, Query as CandidateQuery},
     organization::discovery::{GetLanding, Landing},
 };
 use futures_util::{StreamExt, TryStreamExt, stream};
@@ -101,23 +101,4 @@ pub(super) async fn list(
         .await?;
     app::account(&principal)?;
     Ok(Json(json!({"items": entries, "next": candidates.next})))
-}
-
-pub(super) async fn record_candidate(
-    cells: &CellClient,
-    organization: Uuid,
-    actor: Uuid,
-) -> Result<()> {
-    app::command_output(
-        cells
-            .command::<RecordCandidate>(
-                Address::Directory,
-                app::mutation_identity()?,
-                Candidate {
-                    actor,
-                    organization,
-                },
-            )
-            .await,
-    )
 }

@@ -160,6 +160,20 @@ enum CellsCommand {
         #[arg(long)]
         actor: uuid::Uuid,
     },
+    /// Inspect native membership preparation and canonical journal admission.
+    OrganizationMembershipStatus {
+        #[arg(long)]
+        organization: uuid::Uuid,
+        #[arg(long)]
+        actor: uuid::Uuid,
+    },
+    /// Prepare manual and managed source authority in bounded native frames.
+    PrepareOrganizationMembership {
+        #[arg(long)]
+        organization: uuid::Uuid,
+        #[arg(long)]
+        actor: uuid::Uuid,
+    },
     /// Prepare shared projects for an existing organization using its current owner.
     PrepareOrganizationProjects {
         #[arg(long)]
@@ -474,6 +488,20 @@ async fn cells(config: &crab_server::Config, command: CellsCommand) -> crab_serv
             organization,
             actor,
         } => teams::prepare(config, organization, actor).await?,
+        CellsCommand::OrganizationMembershipStatus {
+            organization,
+            actor,
+        } => {
+            management_body(
+                config,
+                &format!("/internal/organizations/{organization}/membership?actor={actor}"),
+            )
+            .await?
+        }
+        CellsCommand::PrepareOrganizationMembership {
+            organization,
+            actor,
+        } => teams::prepare_membership(config, organization, actor).await?,
         CellsCommand::PrepareOrganizationProjects {
             organization,
             actor,

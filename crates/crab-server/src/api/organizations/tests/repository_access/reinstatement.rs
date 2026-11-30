@@ -1,7 +1,9 @@
 use super::*;
 use crate::{
     catalog::{MembershipActor, membership_changes::Rejoin},
-    cells::organization::{ChangeOutcome, DecideInvitation, Decision},
+    cells::organization::{
+        CancelInvitation, ChangeOutcome, DecideInvitation, Decision, InvitationKey,
+    },
 };
 
 #[tokio::test(flavor = "multi_thread")]
@@ -261,7 +263,7 @@ async fn reinstatement_restores_eligible_team_and_direct_grants_only_after_accep
 
 #[tokio::test(flavor = "multi_thread")]
 async fn recovery_only_restores_grants_for_the_exact_accepted_invitation() {
-    for accept in [true, false] {
+    for (accept, http_cancel) in [(true, false), (false, false), (true, true)] {
         let f = AccessFixture::new().await;
         let membership = format!("{}/members/{}", f.org, f.member);
         f.h.write(Method::DELETE, &membership, &f.alice, json!({"version":1}))
@@ -301,8 +303,21 @@ async fn recovery_only_restores_grants_for_the_exact_accepted_invitation() {
         let acl = format!("{}/members", f.repository);
         let before = f.h.json(&acl, &f.alice).await;
         assert_eq!(before["members"], json!([]));
-        if accept {
-            let cells = f.h.server.cells().unwrap();
+        let cells = f.h.server.cells().unwrap();
+        if http_cancel {
+            // New HTTP cancellation settles the captured acceptance first;
+            // it cannot cancel an invitation behind its durable rejoin intent.
+            assert_eq!(
+                f.h.write(Method::DELETE, &offer, &f.alice, json!({"version":3}))
+                    .await
+                    .status(),
+                StatusCode::CONFLICT
+            );
+            assert_eq!(
+                f.h.json(&offer, &f.alice).await["invitation"]["state"],
+                "accepted"
+            );
+        } else if accept {
             let applied = cells
                 .command::<DecideInvitation>(
                     crate::cells::Address::Organization(f.organization),
@@ -318,13 +333,25 @@ async fn recovery_only_restores_grants_for_the_exact_accepted_invitation() {
                 .output;
             assert!(matches!(applied, ChangeOutcome::Applied(_)));
         } else {
-            f.h.write(Method::DELETE, &offer, &f.alice, json!({"version":3}))
+            // Older cancellation bypassed the membership journal. Reproduce
+            // that historical native state without bypassing today's HTTP guard.
+            let applied = cells
+                .command::<CancelInvitation>(
+                    crate::cells::Address::Organization(f.organization),
+                    crate::app::mutation_identity().unwrap(),
+                    InvitationKey {
+                        actor: f.owner_id,
+                        recipient: f.member,
+                        version: 3,
+                    },
+                )
                 .await
-                .error_for_status()
-                .unwrap();
+                .unwrap()
+                .output;
+            assert!(matches!(applied, ChangeOutcome::Applied(_)));
         }
         for _ in 0..2 {
-            crate::api::recover_organization_membership_change(&f.h.server, f.organization)
+            crate::server::organization_membership::recover(&f.h.server, f.organization)
                 .await
                 .unwrap();
         }

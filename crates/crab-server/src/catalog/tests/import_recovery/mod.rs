@@ -897,3 +897,34 @@ async fn recovery_inventory_stops_at_encoded_metadata_and_key_bounds_before_late
         assert!(recorded.writes.lock().unwrap().is_empty());
     }
 }
+
+#[tokio::test]
+async fn managed_membership_journal_preserves_permanent_import_retirement() {
+    let (catalog, recorded, target) = pending(2).await;
+    let record = catalog.load().await.unwrap().0.repositories[0].clone();
+    let ImportRecoveryInspection::Eligible { observation } = inspection(&catalog, &target).await
+    else {
+        panic!("pristine origin missing")
+    };
+    let input = abandon(&target, observation);
+    let receipt = catalog
+        .abandon_unpublished_import(input.clone(), &CancellationToken::new())
+        .await
+        .unwrap();
+    let before = serde_json::to_vec(&catalog.load().await.unwrap().0.retired_imports).unwrap();
+    super::managed_projection::managed_roundtrip(&catalog).await;
+    assert_eq!(
+        serde_json::to_vec(&catalog.load().await.unwrap().0.retired_imports).unwrap(),
+        before
+    );
+    recorded.writes.lock().unwrap().clear();
+    assert_eq!(
+        catalog
+            .abandon_unpublished_import(input, &CancellationToken::new())
+            .await
+            .unwrap(),
+        receipt
+    );
+    assert!(catalog.initialize_git(&record, "main", true).await.is_err());
+    assert!(recorded.writes.lock().unwrap().is_empty());
+}

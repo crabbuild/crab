@@ -30,3 +30,41 @@ pub(super) async fn prepare(config: &Config, organization: Uuid, actor: Uuid) ->
         .to_vec();
     }
 }
+
+pub(super) async fn prepare_membership(
+    config: &Config,
+    organization: Uuid,
+    actor: Uuid,
+) -> Result<Vec<u8>> {
+    let path = format!("/internal/organizations/{organization}/membership");
+    let mut body = management_body(config, &format!("{path}?actor={actor}")).await?;
+    loop {
+        let status: crab_server::OrganizationMembershipStatus = serde_json::from_slice(&body)?;
+        if status.admitted {
+            return Ok(body);
+        }
+        let step = match status.native {
+            crab_server::OrganizationMembershipState::Missing
+            | crab_server::OrganizationMembershipState::Ready => {
+                serde_json::json!({"action":"begin"})
+            }
+            crab_server::OrganizationMembershipState::Building {
+                processed, version, ..
+            } => {
+                eprintln!("Prepared {processed} membership source records, frame {version}");
+                serde_json::json!({"action":"step","version":version})
+            }
+        };
+        body = management_request(
+            config,
+            reqwest::Method::POST,
+            &path,
+            Some(&serde_json::json!({"actor":actor,"step":step})),
+        )
+        .await?
+        .bytes()
+        .await
+        .map_err(|source| crab_server::Error::Healthcheck { source })?
+        .to_vec();
+    }
+}

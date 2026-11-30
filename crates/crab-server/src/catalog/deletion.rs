@@ -3,9 +3,10 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use super::membership_changes::MembershipInitiator;
 use super::{
     CatalogDocument, CatalogError, CatalogRecord, CatalogStore, MembershipActor,
-    MembershipAuditEvent, RepositoryApplicationState, StorageRoot, audit, valid_actor,
+    MembershipAuditEvent, RepositoryApplicationState, StorageRoot, audit,
 };
 
 pub(crate) const RESTORE_WINDOW_MS: u64 = 90 * 24 * 60 * 60 * 1_000;
@@ -17,7 +18,7 @@ pub(crate) struct DeletedRepository {
     pub operation: Uuid,
     pub root: Uuid,
     pub deleted_at_ms: u64,
-    actor: MembershipActor,
+    actor: MembershipInitiator,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(crate) retired_for_removal: bool,
 }
@@ -29,11 +30,18 @@ impl DeletedRepository {
             && now < self.deleted_at_ms.saturating_add(RESTORE_WINDOW_MS)
     }
 
+    pub(super) fn retired_by(&self, organization: Uuid, initiator: &MembershipInitiator) -> bool {
+        self.retired_for_removal
+            && self.repository.organization_id() == Some(organization)
+            && self.root == self.repository.id
+            && &self.actor == initiator
+    }
+
     pub(crate) fn same_deletion(&self, operation: Uuid, actor: &MembershipActor) -> bool {
         !self.retired_for_removal
             && self.operation == operation
             && self.root == self.repository.id
-            && &self.actor == actor
+            && self.actor == MembershipInitiator::Human(actor.clone())
     }
 }
 
@@ -83,7 +91,9 @@ impl CatalogDocument {
                 || active.contains_key(&record.id)
                 || !prefixes.insert(record.prefix.clone())
                 || entry.operation.is_nil()
-                || !valid_actor(&entry.actor)
+                || !entry.actor.valid()
+                || (matches!(&entry.actor, MembershipInitiator::Provisioning(_))
+                    && !entry.retired_for_removal)
                 || entry.deleted_at_ms == 0
                 || entry.deleted_at_ms > 9_007_199_254_740_991
                 || record.placement_generation == 0
@@ -124,7 +134,7 @@ impl CatalogDocument {
         &mut self,
         organization: Uuid,
         owner: &MembershipActor,
-        by: &MembershipActor,
+        by: &MembershipInitiator,
         now_ms: u64,
     ) -> Result<BTreeMap<Uuid, u32>, CatalogError> {
         let mut retired = BTreeMap::new();
@@ -293,7 +303,7 @@ impl CatalogStore {
                 operation: input.operation,
                 root: input.repository,
                 deleted_at_ms: input.now,
-                actor: input.actor.clone(),
+                actor: MembershipInitiator::Human(input.actor.clone()),
                 retired_for_removal: false,
             });
         }
