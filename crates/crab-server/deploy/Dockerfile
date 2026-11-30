@@ -5,7 +5,7 @@ FROM node:22.23.2-bookworm-slim@sha256:83f487e0a63425e5b4d146fb5e5be574bcbe1b7b8
 WORKDIR /build
 COPY packages/ui/.npmrc packages/ui/package.json packages/ui/package-lock.json packages/ui/
 RUN npm ci --prefix packages/ui
-COPY packages/ui/index.html packages/ui/tsconfig.json packages/ui/vite.config.ts packages/ui/
+COPY packages/ui/index.html packages/ui/tsconfig.json packages/ui/vite.config.ts packages/ui/build-manifest.ts packages/ui/
 COPY packages/web/crab.optimized.svg packages/web/crab.optimized.svg
 COPY packages/ui/src/ packages/ui/src/
 RUN npm run build --prefix packages/ui
@@ -18,9 +18,18 @@ COPY vendor/nfs3_server/ vendor/nfs3_server/
 COPY crab/ crab/
 COPY crates/ crates/
 COPY packages/desktop/agent/ packages/desktop/agent/
+COPY packages/ui/.npmrc packages/ui/package.json packages/ui/package-lock.json packages/ui/index.html packages/ui/tsconfig.json packages/ui/vite.config.ts packages/ui/build-manifest.ts packages/ui/
+COPY packages/ui/src/ packages/ui/src/
+COPY packages/web/crab.optimized.svg packages/web/crab.optimized.svg
 COPY --from=frontend /build/packages/ui/dist/ packages/ui/dist/
 ARG GIT_SHA=unknown
-RUN GIT_SHA="$GIT_SHA" cargo build --release --locked -p crab-server --features provider-cdn
+ARG TARGETARCH
+# Separate compiler processes exceed small builders' memory when pipelined.
+# Private caches preserve dependencies without sharing concurrent Cargo writers.
+RUN --mount=type=cache,id=crab-server-registry,target=/usr/local/cargo/registry,sharing=private \
+    --mount=type=cache,id=crab-server-rust-1.97-${TARGETARCH},target=/build/target,sharing=private \
+    GIT_SHA="$GIT_SHA" cargo build --release --locked --jobs 1 -p crab-server --features provider-cdn \
+    && install -D target/release/crab-server /out/crab-server
 
 FROM caddy:2.11.9-builder-alpine@sha256:646fee578e680989ca5c7fd1ce6f1de574d19fd71ef2221810cc0510a9f40c86 AS proxy
 
@@ -50,7 +59,7 @@ RUN apt-get update \
     && printf 'crab:x:10001:10001:Crab server:/var/lib/crab:/bin/false\n' >> /etc/passwd \
     && install -d -o 10001 -g 10001 /etc/crab /var/lib/crab /var/lib/crab/tmp /var/lib/crab/cells /var/lib/crab/server
 
-COPY --from=builder /build/target/release/crab-server /usr/local/bin/crab-server
+COPY --from=builder /out/crab-server /usr/local/bin/crab-server
 COPY --from=builder /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
 COPY --from=proxy /usr/bin/caddy /usr/local/bin/caddy
 COPY crates/crab-server/deploy/compose.Caddyfile /etc/crab/container.Caddyfile

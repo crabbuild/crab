@@ -823,6 +823,7 @@ test("unproven denials retain the draft until atomic cancellation confirms it", 
     page.getByText("Team submission needs confirmation", { exact: true }),
   ).toBeVisible();
   await expect(page.getByLabel("Team name", { exact: true })).toBeDisabled();
+  await page.reload();
   await page
     .getByRole("button", { name: "Cancel or recover submission", exact: true })
     .click();
@@ -832,6 +833,205 @@ test("unproven denials retain the draft until atomic cancellation confirms it", 
   await expect(page.getByLabel("Team name", { exact: true })).toBeEnabled();
   expect(state.writes[1].body).toEqual(state.writes[0].body);
   expect(state.teams).toHaveLength(0);
+});
+
+test("an applied team submission survives reload without exposing it to another account", async ({
+  page,
+}) => {
+  const state = await fixture(page);
+  await page.goto(`${root}?tab=teams`);
+  state.lost = true;
+  await create(page, "Reload recovery");
+  await expect(
+    page.getByText("Team submission needs confirmation", { exact: true }),
+  ).toBeVisible();
+  const original = structuredClone(state.writes[0]);
+  state.account = "bob";
+  await page.reload();
+  await expect(
+    page.getByRole("button", {
+      name: "Retry original submission",
+      exact: true,
+    }),
+  ).toHaveCount(0);
+  await expect(
+    page.getByText("Original submission", { exact: true }),
+  ).toHaveCount(0);
+  expect(state.writes).toHaveLength(1);
+  await expect(page.getByLabel("Team name", { exact: true })).toHaveCount(0);
+  state.account = "alice";
+  await page.reload();
+  await page
+    .getByRole("button", { name: "Retry original submission", exact: true })
+    .click();
+  await expect(
+    page.getByRole("status", { name: "Team submission result" }),
+  ).toContainText("Create team completed.");
+  expect(state.writes[1]).toEqual(original);
+  expect(state.teams).toHaveLength(1);
+  await page.reload();
+  await expect(
+    page.getByRole("button", {
+      name: "Retry original submission",
+      exact: true,
+    }),
+  ).toHaveCount(0);
+});
+
+test("unsubmitted team drafts restore only for their account and keep stale edit revisions", async ({
+  page,
+}) => {
+  const state = await fixture(page);
+  await page.goto(`${root}?tab=teams`);
+  await page.getByRole("button", { name: "New team", exact: true }).click();
+  await page
+    .getByLabel("Team name", { exact: true })
+    .fill("Unsubmitted platform");
+  await page
+    .getByLabel("Description", { exact: true })
+    .fill("Private planning text");
+  await chooseSelectOption(
+    page.getByRole("combobox", { name: "Team visibility" }),
+    "closed",
+  );
+  state.account = "bob";
+  await page.reload();
+  await expect(page.getByLabel("Team name", { exact: true })).toHaveCount(0);
+  state.account = "alice";
+  await page.reload();
+  await expect(page.getByLabel("Team name", { exact: true })).toHaveValue(
+    "Unsubmitted platform",
+  );
+  await expect(page.getByLabel("Description", { exact: true })).toHaveValue(
+    "Private planning text",
+  );
+  await page.getByRole("button", { name: "Create team", exact: true }).click();
+  await page.getByRole("link", { name: "Open team", exact: true }).click();
+  await page
+    .getByRole("navigation", { name: "Team", exact: true })
+    .getByRole("link", { name: "Settings", exact: true })
+    .click();
+  await page.getByLabel("Team name", { exact: true }).fill("Original edit");
+  const oldVersion = state.teams[0].team.version;
+  state.teams[0].team.name = "A teammate's edit";
+  state.teams[0].team.version += 1;
+  await page.reload();
+  await expect(page.getByLabel("Team name", { exact: true })).toHaveValue(
+    "Original edit",
+  );
+  await expect(
+    page.getByRole("button", { name: "Save team changes", exact: true }),
+  ).toBeDisabled();
+  expect(state.writes).toHaveLength(1);
+  await page
+    .getByRole("button", { name: "Continue with my draft", exact: true })
+    .click();
+  await page
+    .getByRole("button", { name: "Save team changes", exact: true })
+    .click();
+  await expect(
+    page.getByRole("status", { name: "Team submission result" }),
+  ).toContainText("Update team completed.");
+  expect(state.writes[1].body.command).toMatchObject({
+    kind: "edit",
+    name: "Original edit",
+    version: oldVersion + 1,
+  });
+  await page.reload();
+  await expect(
+    page.getByRole("link", { name: "Export team draft", exact: true }),
+  ).toHaveCount(0);
+  await page
+    .getByLabel("Team name", { exact: true })
+    .fill("Discarded local edit");
+  state.teams[0].team.name = "Current shared team";
+  state.teams[0].team.version += 1;
+  await page.reload();
+  await page
+    .getByRole("button", { name: "Use saved team", exact: true })
+    .click();
+  await page.reload();
+  await expect(page.getByLabel("Team name", { exact: true })).toHaveValue(
+    "Current shared team",
+  );
+  await expect(
+    page.getByRole("link", { name: "Export team draft", exact: true }),
+  ).toHaveCount(0);
+  expect(state.writes).toHaveLength(2);
+});
+
+test("an unsupported team draft stays exportable until explicitly discarded", async ({
+  page,
+}) => {
+  const state = await fixture(page);
+  const account = JSON.stringify(["https://identity.example", "alice"]);
+  const key = `crab.teams.draft.v1:${encodeURIComponent(account)}:${id}:new`;
+  const raw = JSON.stringify({ format: 99, private_text: "Retain this text" });
+  await page.addInitScript(({ key, raw }) => sessionStorage.setItem(key, raw), {
+    key,
+    raw,
+  });
+  await page.goto(`${root}?tab=teams`);
+  await expect(
+    page.getByText("Team draft recovery is blocked", { exact: true }),
+  ).toBeVisible();
+  await expect(
+    page.getByRole("link", { name: "Export team draft", exact: true }),
+  ).toHaveAttribute(
+    "href",
+    `data:application/json;charset=utf-8,${encodeURIComponent(raw)}`,
+  );
+  await expect(
+    page.getByRole("button", { name: "New team", exact: true }),
+  ).toBeDisabled();
+  expect(await page.evaluate((key) => sessionStorage.getItem(key), key)).toBe(
+    raw,
+  );
+  await page
+    .getByRole("button", { name: "Discard team draft", exact: true })
+    .click();
+  await expect(
+    page.getByRole("button", { name: "New team", exact: true }),
+  ).toBeEnabled();
+  expect(state.writes).toHaveLength(0);
+});
+
+test("team checkpoint failure retains the form and prevents an untracked write", async ({
+  page,
+}) => {
+  const state = await fixture(page);
+  await page.addInitScript(() => {
+    const setItem = Storage.prototype.setItem;
+    let full = true;
+    window.addEventListener("qualification-storage-available", () => {
+      full = false;
+    });
+    Storage.prototype.setItem = function (key: string, value: string) {
+      if (full && key.startsWith("crab.teams.submission."))
+        throw new DOMException("Storage full", "QuotaExceededError");
+      setItem.call(this, key, value);
+    };
+  });
+  await page.goto(`${root}?tab=teams`);
+  await create(page, "Unsent team");
+  await expect(
+    page.getByText("Team recovery is blocked", { exact: true }),
+  ).toBeVisible();
+  await expect(page.getByLabel("Team name", { exact: true })).toHaveValue(
+    "Unsent team",
+  );
+  expect(state.writes).toHaveLength(0);
+  await page.evaluate(() =>
+    window.dispatchEvent(new Event("qualification-storage-available")),
+  );
+  await page
+    .getByRole("button", { name: "Retry recovery storage", exact: true })
+    .click();
+  await page.getByRole("button", { name: "Create team", exact: true }).click();
+  await expect(
+    page.getByRole("status", { name: "Team submission result" }),
+  ).toContainText("Create team completed.");
+  expect(state.writes).toHaveLength(1);
 });
 
 test("a different signed-in account cannot inspect or retarget an uncertain submission", async ({
@@ -844,6 +1044,9 @@ test("a different signed-in account cannot inspect or retarget an uncertain subm
   await expect(
     page.getByText("Team submission needs confirmation", { exact: true }),
   ).toBeVisible();
+  // Bob maintains this team but is an organization member, so Alice's owner
+  // controls must disappear when the session changes without navigation.
+  state.bobTeams.add(state.teams[0].team.id);
   state.account = "bob";
   await page.evaluate(() =>
     window.dispatchEvent(new Event("crab-session-expired")),
@@ -854,6 +1057,14 @@ test("a different signed-in account cannot inspect or retarget an uncertain subm
       { exact: false },
     ),
   ).toBeVisible();
+  await expect(
+    page.getByRole("searchbox", { name: "Find a team", exact: true }),
+  ).toBeVisible();
+  await expect(
+    page
+      .getByRole("navigation", { name: "Organization", exact: true })
+      .getByRole("link", { name: "Settings", exact: true }),
+  ).toHaveCount(0);
   await expect(
     page.getByRole("button", {
       name: "Retry original submission",

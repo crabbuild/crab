@@ -26,6 +26,7 @@ packages/*
 !packages/ui/index.html
 !packages/ui/tsconfig.json
 !packages/ui/vite.config.ts
+!packages/ui/build-manifest.ts
 !packages/ui/src/
 !packages/ui/src/**
 !packages/workflow-results/

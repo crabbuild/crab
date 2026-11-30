@@ -105,9 +105,14 @@ it("coalesces concurrent repository reads without coupling abort signals", async
   const firstUrl = "/api/repos/team/repo.name/tree?limit=200&path_hex=";
   const secondUrl = "/api/repos/team/repo.name/tree?path_hex=&limit=100";
 
-  const first = request(firstUrl, firstController.signal);
+  const first = request(firstUrl, firstController.signal, undefined, "alice");
   firstController.abort();
-  const second = request(secondUrl, secondController.signal);
+  const second = request(
+    secondUrl,
+    secondController.signal,
+    undefined,
+    "alice",
+  );
 
   expect(fetchMock).toHaveBeenCalledOnce();
   resolveResponse(new Response(JSON.stringify({ items: [] })));
@@ -128,4 +133,39 @@ it("coalesces concurrent repository reads without coupling abort signals", async
     ),
   ]);
   expect(fetchMock).toHaveBeenCalledTimes(3);
+});
+
+it("does not coalesce an account's private read with another account's in-flight response", async () => {
+  const responses: ((response: Response) => void)[] = [];
+  const fetchMock = vi.fn(
+    () => new Promise<Response>((resolve) => responses.push(resolve)),
+  );
+  vi.stubGlobal("fetch", fetchMock);
+  const url = "/api/organizations/private-account-switch";
+  const alice = request(url, new AbortController().signal, undefined, "alice");
+  const bob = request(url, new AbortController().signal, undefined, "bob");
+  expect(fetchMock).toHaveBeenCalledTimes(2);
+  responses[0](new Response(JSON.stringify({ actor: "alice", role: "owner" })));
+  responses[1](new Response(JSON.stringify({ actor: "bob", role: "member" })));
+  await expect(alice).resolves.toMatchObject({
+    data: { actor: "alice", role: "owner" },
+  });
+  await expect(bob).resolves.toMatchObject({
+    data: { actor: "bob", role: "member" },
+  });
+});
+
+it("keeps unbound imperative reads independent across credential changes", async () => {
+  const responses: ((response: Response) => void)[] = [];
+  const fetchMock = vi.fn(
+    () => new Promise<Response>((resolve) => responses.push(resolve)),
+  );
+  vi.stubGlobal("fetch", fetchMock);
+  const first = request("/api/private", new AbortController().signal);
+  const second = request("/api/private", new AbortController().signal);
+  expect(fetchMock).toHaveBeenCalledTimes(2);
+  responses[0](new Response(JSON.stringify({ actor: "alice" })));
+  responses[1](new Response(JSON.stringify({ actor: "bob" })));
+  await expect(first).resolves.toMatchObject({ data: { actor: "alice" } });
+  await expect(second).resolves.toMatchObject({ data: { actor: "bob" } });
 });

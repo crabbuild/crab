@@ -1,4 +1,7 @@
-@import "tailwindcss";
+/* Keep generated utilities inside the inputs verified before server embedding. */
+@import "tailwindcss" source(none);
+@source "..";
+@source "../../index.html";
 @import "tw-animate-css";
 @import "@fontsource-variable/geist";
 @import "@fontsource-variable/geist-mono";

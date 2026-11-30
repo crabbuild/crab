@@ -1,8 +1,9 @@
 import { defineConfig } from "vite";
 import { fileURLToPath } from "node:url";
 import tailwindcss from "@tailwindcss/vite";
+import { buildManifest } from "./build-manifest";
 export default defineConfig({
-  plugins: [tailwindcss()],
+  plugins: [tailwindcss(), buildManifest()],
   resolve: {
     alias: { "@": fileURLToPath(new URL("./src", import.meta.url)) },
   },

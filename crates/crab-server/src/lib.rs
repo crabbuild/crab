@@ -23,6 +23,9 @@ mod storage_root;
 #[cfg(test)]
 mod tests;
 mod transfer_admission;
+#[cfg(test)]
+#[path = "../build/ui_assets.rs"]
+mod ui_build_tests;
 
 pub use cells::directory::DirectoryState;
 pub use cells::organization::teams::OrganizationTeamState;

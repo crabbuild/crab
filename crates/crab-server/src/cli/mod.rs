@@ -528,9 +528,16 @@ async fn cells(config: &crab_server::Config, command: CellsCommand) -> crab_serv
         CellsCommand::RebuildSearch { owner, name } => {
             rebuild_search(config, &owner, &name).await?
         }
-        CellsCommand::Runtime => {
-            serde_json::to_vec(&serde_json::json!({"runtime": "cellar", "version": "0.1.2"}))?
-        }
+        CellsCommand::Runtime => serde_json::to_vec(&serde_json::json!({
+            "runtime": "cellar", "version": "0.1.2",
+            "build": {
+                "source_revision": env!("CRAB_SERVICE_SOURCE_SHA"),
+                "target": env!("CRAB_SERVICE_TARGET"),
+                "profile": env!("CRAB_SERVICE_PROFILE"),
+                "features": env!("CRAB_SERVICE_FEATURES"),
+                "ui_manifest_sha256": env!("CRAB_UI_MANIFEST_SHA256"),
+            }
+        }))?,
     };
     let mut stdout = std::io::stdout().lock();
     stdout.write_all(&bytes)?;

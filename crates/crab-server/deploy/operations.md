@@ -27,6 +27,20 @@ bounds Crab staging admission. Put the Cellar cache on a filesystem with an
 appropriate quota; the SDK does not share Crab's staging reservation budget.
 Keep recovery files until the native node has completed shutdown.
 
+## Build one candidate
+
+The Dockerfile serializes Rust compiler processes to avoid overlapping the
+large Cellar and server compilation heaps. Registry and architecture-specific
+target caches persist on the builder, with private mounts for concurrent
+writers. A missing cache rebuilds the same locked source; it does not change
+the release profile or runtime features. The final image copies the completed
+binary out of the cache before packaging it with its embedded UI.
+
+These cache mounts are local to the builder and are not included in Docker's
+exported layer cache. A fresh CI runner still performs a cold compilation;
+the image job allows three hours for that work. Size builder memory and swap
+separately from the service's runtime resource limits.
+
 ## Run preflight checks
 
 Before starting a deployment:
@@ -194,8 +208,13 @@ proof, but is not an independent failure-domain backup. Online consistent backup
 zero-downtime version transitions and cross-provider restore require their own
 qualified protocols; this procedure does not promise them.
 
-The isolated process harness exercises SIGKILL, complete-root SHA-256/metadata
-copy verification and restoration into an empty cache. Install its pinned tools
+The isolated process harness exercises SIGKILL, an object-store outage with
+native lease-expiry fencing, complete-root SHA-256/metadata copy verification
+and restoration into an empty cache. It selects object durability explicitly;
+a mutation during the outage must not acknowledge success. After storage returns,
+the exact uncertain submission must recover without duplication. This is a
+single-process storage partition, not a peer/zone partition or cloud-provider proof.
+Install its pinned tools
 in a disposable virtual environment, then run:
 
 ```sh
@@ -208,7 +227,15 @@ python crates/crab-server/tests/qualify_cellar_process.py \
 
 This creates and destroys only its own local RustFS resources. The receipt
 records actual copied bytes/objects, application/ref comparisons and elapsed
-offline copy/restore time. It qualifies the tested image's recovery mechanics,
+offline copy/restore time. It separately records termination-to-verified-read,
+partition process-stop and application recovery times so large-file verification
+is not mistaken for service recovery time. Those observations do not establish
+an RTO/RPO until accepted against the declared workload and deployment objectives.
+The receipt includes the compiled UI manifest hash, source/runtime build identity,
+pinned RustFS image, harness hash and selected binary/image identity. All container
+commands use the resolved image ID; changing a temporary tag cannot switch the
+tested image between restarts. A binary changing during qualification fails the run.
+It qualifies the tested image's recovery mechanics,
 not compatibility with a different runtime or application version. Production
 upgrade qualification must exercise the exact previous/candidate version pair.
 
@@ -262,6 +289,10 @@ ID/manifest, platform, runtime and harness hash to actual cross-pod submission
 replay, container SIGKILL, large-file clones/ranges and full-root restoration
 into replacement pods with empty caches. CI consumes the process-qualified
 image artifact and runs this drill with a 3 GiB file unless a size is selected.
+Each initial/restored peer must report the same compiled runtime and UI identity.
+The receipt also records the complete chart source hash and the observed
+crash/restore intervals through a verified application read. Chart source identity
+does not replace an OCI chart digest or exact previous/candidate upgrade evidence.
 
 All three local nodes share one machine and the zone labels are synthetic.
 The object-store fixture uses its own namespaced directory in the Kind worker's

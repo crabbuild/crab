@@ -3,6 +3,8 @@ use std::path::Path;
 
 #[path = "../build/service_metadata.rs"]
 mod service_metadata;
+#[path = "build/ui_assets.rs"]
+mod ui_assets;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     service_metadata::emit("../build/service_metadata.rs")?;
@@ -12,7 +14,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if !root.join("index.html").is_file() {
         return Err("build the React application first: npm ci --prefix packages/ui && npm run build --prefix packages/ui".into());
     }
+    if std::fs::symlink_metadata(&root)?.file_type().is_symlink() {
+        return Err("frontend output directory cannot be a symlink".into());
+    }
     let root = root.canonicalize()?;
+    let workspace = Path::new(&manifest).join("../..").canonicalize()?;
+    let identity = ui_assets::verify(&workspace, &root)?;
+    println!("cargo:rustc-env=CRAB_UI_MANIFEST_SHA256={identity}");
     let mut pending = vec![root.clone()];
     let mut files = Vec::new();
     while let Some(path) = pending.pop() {
@@ -32,6 +40,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     files.sort();
     let mut generated = String::from("pub(crate) const ASSETS: &[(&str, &[u8])] = &[\n");
     for path in files {
+        if path == root.join(ui_assets::MANIFEST) {
+            continue;
+        }
         let relative = path
             .strip_prefix(&root)?
             .to_string_lossy()

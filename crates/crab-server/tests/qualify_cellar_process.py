@@ -30,7 +30,7 @@ parser.add_argument("--artifacts", required=True, type=pathlib.Path)
 parser.add_argument("--large-file-bytes", type=int, default=0,
                     help="Also qualify a stock Git LFS object of this exact size")
 parser.add_argument("--recovery", action="store_true",
-                    help="Also qualify SIGKILL and a version-selected full-root restore; requires boto3")
+                    help="Also qualify SIGKILL, storage-partition fencing and a version-selected full-root restore; requires boto3")
 args = parser.parse_args()
 if args.recovery:
     import boto3
@@ -46,12 +46,24 @@ if args.large_file_bytes:
     if shutil.disk_usage(run).free < required:
         parser.error(f"large-file qualification requires at least {required} free bytes")
 binary = args.binary.resolve() if args.binary else None
+image_id = subprocess.check_output(["docker", "image", "inspect", args.image, "--format", "{{.Id}}"], text=True).strip() if args.image else None
 object_store_image = "ghcr.io/rustfs/rustfs:1.0.0-glibc@sha256:bffcab0c9d647aab0055d1c69d340b202d0909966b385932d4ead1aeb7602858"
 name = "crab-cellar-process-" + uuid.uuid4().hex[:8]
 storage_volume = name + "-data"
 server = None
 large_file = None
 recovery = None
+partition = None
+
+def file_sha256(path):
+    digest = hashlib.sha256()
+    with path.open("rb") as source:
+        for block in iter(lambda: source.read(1024 * 1024), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+binary_sha256 = file_sha256(binary) if binary else None
+harness_sha256 = file_sha256(pathlib.Path(__file__))
 storage_url = "s3://crab-cellar-test/repositories"
 with open(run / "commands.log", "w") as log:
 
@@ -144,10 +156,14 @@ with open(run / "commands.log", "w") as log:
                 executable.extend(["--env", variable])
             if long_running:
                 executable.extend(["--name", name + "-server"])
-            executable.append(args.image)
+            # Pin every admin process and replacement to the same local image,
+            # even if another build changes the caller's temporary tag.
+            executable.append(image_id)
         return executable + ["--config", str(run / "server.toml"), *arguments]
 
     def start():
+        if binary:
+            assert file_sha256(binary) == binary_sha256, "The selected server binary changed during qualification"
         return subprocess.Popen(
             server_command("serve", long_running=True),
             env=env,
@@ -318,6 +334,7 @@ with open(run / "commands.log", "w") as log:
     [storage]
     url = "{storage_url}"
     [cells]
+    durability = "object"
     data_dir = "{run}/cells"
     local_disk_limit_bytes = 34359738368
     peer_advertise = "https://127.0.0.1:{private}"
@@ -362,9 +379,14 @@ with open(run / "commands.log", "w") as log:
         organization_before = request(organization_root)
         assert organization_before["role"] == "owner"
         assert organization_before["actor"] == organization_created["owner"]
-        assert organization_created["url"] == "/-/organizations/" + organization_id
+        organization_handle = organization_before["organization"]["handle"]
+        assert organization_created["organization"]["id"] == organization_id
+        assert organization_created["url"] == "/" + organization_handle
+        handle_path = "/api/organizations/by-handle/" + urllib.parse.quote(organization_handle, safe="")
+        assert request(handle_path) == organization_before
+        assert b'id="root"' in request(organization_created["url"], raw=True)
         assert json.loads(subprocess.check_output(organization_command, env=env, text=True)) == organization_created
-        organization_before["organization"] = request(organization_root, {"version": organization_before["organization"]["version"], "name": "Qualification organization renamed", "description": "Persisted across process restart"}, method="PATCH")
+        organization_before["organization"] = request(organization_root, {"version": organization_before["organization"]["version"], "handle": organization_handle, "name": "Qualification organization renamed", "description": "Persisted across process restart"}, method="PATCH")
         organization_members = request(organization_root + "/members")
         assert len(organization_members["items"]) == 1
         assert organization_members["items"][0]["profile"] is None
@@ -666,7 +688,9 @@ with open(run / "commands.log", "w") as log:
         selected_runtime = json.loads(subprocess.check_output(
             server_command("cells", "runtime"), text=True, env=env
         ))
-        assert selected_runtime == {key: runtime[key] for key in ("runtime", "version")}
+        assert {key: selected_runtime[key] for key in ("runtime", "version")} == {key: runtime[key] for key in ("runtime", "version")}
+        build = selected_runtime["build"]
+        assert len(build["ui_manifest_sha256"]) == 64
         follow_up = request("/api/repos/team/project/labels", {
             "request_id": str(uuid.uuid4()), "name": "Follow up", "color": "008672", "description": "Complete filter workflow",
         })
@@ -814,9 +838,12 @@ with open(run / "commands.log", "w") as log:
             assert request(asset_path, raw=True) == payload
 
         # The same assertions cover graceful and abrupt process replacement.
+        restart_started = time.monotonic()
         forced_status = crash() if args.recovery else stop()
         server = start()
         wait()
+        assert request(pins_path) == pins_saved
+        restart_verified_seconds = time.monotonic() - restart_started
         assert request(audit_path) == audit_history
         if large_file:
             large_files.verify(cmd, run, origin, large_file, "restart", env)
@@ -840,6 +867,42 @@ with open(run / "commands.log", "w") as log:
             assert {key: value[key] for key in saved} == saved
             assert request(path + "/milestone")["milestone"]["number"] == milestone["number"]
         if args.recovery:
+            # Isolate the only storage service without stopping the writer.
+            # No mutation may acknowledge without object durability; the pinned
+            # runtime must fence itself when it cannot renew its node lease.
+            partition_body = {"request_id": str(uuid.uuid4()), "title": "Storage partition submission", "body": "Recover the exact uncertain write"}
+            log_offset = (run / "server.log").stat().st_size
+            partition_started = time.monotonic()
+            cmd(["docker", "pause", name])
+            try:
+                try:
+                    request("/api/repos/team/project/issues", partition_body)
+                except urllib.error.HTTPError as error:
+                    assert error.code in (500, 502, 503, 504), error.code
+                except (urllib.error.URLError, TimeoutError, ConnectionError):
+                    pass
+                else:
+                    raise AssertionError("A partitioned object-durable mutation acknowledged success")
+                partition_status = server.wait(timeout=140)
+                server = None
+                assert partition_status != 0, "Storage partition must not look like a clean stop"
+                fence_seconds = time.monotonic() - partition_started
+                with (run / "server.log").open("rb") as server_log:
+                    server_log.seek(log_offset)
+                    assert b"node_lease_watchdog_fence" in server_log.read(), "Missing native lease-expiry fencing evidence"
+            finally:
+                cmd(["docker", "unpause", name])
+            partition_recovery_started = time.monotonic()
+            server = start()
+            wait()
+            partition_issue = request("/api/repos/team/project/issues", partition_body)
+            assert request("/api/repos/team/project/issues", partition_body)["number"] == partition_issue["number"]
+            assert request(pins_path) == pins_saved
+            partition = {"fault": "object_store_unreachable", "provider": "rustfs",
+                         "mutation_success_withheld": True, "native_lease_expiry_fence": True,
+                         "exit_status": partition_status, "process_stopped_seconds": fence_seconds,
+                         "application_recovered_seconds": time.monotonic() - partition_recovery_started,
+                         "exact_submission_replay": True, "acknowledged_state_preserved": True}
             paths = ["/api/profile", organization_root, organization_root + "/members", audit_path,
                      "/api/repos/team/project/issues", "/api/repos/team/project/pulls", pins_path, release_path]
             saved = {path: request(path) for path in paths}
@@ -871,6 +934,7 @@ with open(run / "commands.log", "w") as log:
             server = start()
             wait()
             assert {path: request(path) for path in paths} == saved, "Restored application state differs"
+            restored_application_seconds = time.monotonic() - started
             assert subprocess.check_output(["git", "ls-remote", remote], env=env, text=True) == refs
             restored_git = run / "restored-project"
             cmd(["git", "clone", remote, restored_git], env=env)
@@ -892,6 +956,7 @@ with open(run / "commands.log", "w") as log:
                 "git_clone_verified": True,
                 "release_asset_verified": True,
                 "offline_copy_and_restore_seconds": time.monotonic() - started,
+                "application_available_and_verified_seconds": restored_application_seconds,
             }
             if large_file:
                 recovery["large_file_verified"] = True
@@ -915,11 +980,21 @@ with open(run / "commands.log", "w") as log:
             env=env,
         ).strip()
         assert int(count) > 0
+        assert file_sha256(pathlib.Path(__file__)) == harness_sha256, "The qualification harness changed during execution"
+        if binary:
+            assert file_sha256(binary) == binary_sha256, "The selected server binary changed during qualification"
         report = {
             "schema": 1,
             "runtime": "cellar",
             "version": runtime["version"],
             "image_ref": args.image,
+            "image_id": image_id,
+            "binary_sha256": binary_sha256,
+            "harness_sha256": harness_sha256,
+            "build": build,
+            "provider": {"name": "rustfs", "image": object_store_image, "synthetic_credentials": True},
+            "durability": "object",
+            "process_restart_application_verified_seconds": restart_verified_seconds,
             "repository_creation": True,
             "repository_identity_precondition": True,
             "issue_replay": True,
@@ -984,6 +1059,7 @@ with open(run / "commands.log", "w") as log:
             }
         if recovery:
             report["recovery"] = recovery
+            report["storage_partition"] = partition
             cleanup_backup()
         (run / "receipt.json").write_text(json.dumps(report, indent=2))
         print(json.dumps(report))

@@ -175,6 +175,44 @@ async fn imports_exactly_the_sources_branches_and_tags_over_smart_http() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn external_import_explains_pointer_shaped_reports_without_publishing_refs() {
+    let h = harness("native-import-pointer-report").await;
+    let cookie = h.login().await;
+    let sources = tempfile::tempdir().unwrap();
+    let source = sources.path().join("source");
+    std::fs::create_dir(&source).unwrap();
+    git(&source, &["init", "--initial-branch=main", "."]).await;
+    let body = format!(
+        "version https://crab.build/spec/v1\nfile-hash {}\nsize 1024\n",
+        "07".repeat(32)
+    );
+    commit(
+        &source,
+        "pointer-report.txt",
+        &body,
+        "Record pointer output",
+    )
+    .await;
+    let host = GitHost::serve(sources.path()).await;
+    let status = start(&h, &cookie, &host.url("source")).await;
+    wait_for_state(&h, &cookie, &status, "failed").await;
+    let failed = h.json(&status, &cookie).await;
+    assert_eq!(
+        failed["message"],
+        "The source history contains Crab pointer files. External Git imports cannot copy their backing content; pointer-shaped reports and fixtures are also treated as pointers."
+    );
+    assert!(
+        !h.json("/api/repos", &cookie).await["repositories"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|repository| repository["name"] == "imported"),
+        "a pointer report must not bypass payload verification"
+    );
+    h.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn import_resumes_from_its_staged_pack_once_lfs_payloads_are_available() {
     let h = harness("native-import-lfs").await;
     let cookie = h.login().await;

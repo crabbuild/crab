@@ -100,6 +100,8 @@ async function fixture(page: Page) {
       });
     if (path === "/api/repos")
       return route.fulfill({ json: { repositories: [] } });
+    if (method === "GET" && /^\/api\/repos\/[^/]+\/[^/]+\/star$/.test(path))
+      return route.fulfill({ json: { count: 0, starred: false, version: 0 } });
     if (method !== "GET") {
       expect(request.headers()["x-csrf-token"]).toBe("csrf");
       state.writes.push(request.postDataJSON());

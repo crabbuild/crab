@@ -1,6 +1,7 @@
 import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
 import { App } from "@/app";
+import { TooltipProvider } from "@/components/ui/tooltip";
 import { AppErrorBoundary } from "@/app/error-boundary";
 import "./styles/globals.css";
 
@@ -9,7 +10,9 @@ if (root)
   createRoot(root).render(
     <StrictMode>
       <AppErrorBoundary>
-        <App />
+        <TooltipProvider>
+          <App />
+        </TooltipProvider>
       </AppErrorBoundary>
     </StrictMode>,
   );

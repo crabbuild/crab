@@ -2,11 +2,15 @@ import type { BranchProtection } from "@/lib/contracts";
 import type { PropertyOverrides } from "@/features/organizations/property-fields";
 import {
   useCallback,
+  createContext,
+  useContext,
   useEffect,
   useEffectEvent,
   useState,
   useSyncExternalStore,
 } from "react";
+
+export const RequestIdentity = createContext<string | null>(null);
 
 export type RepositoryVisibility = "private" | "public";
 
@@ -179,7 +183,7 @@ type InFlightRequest = {
   abortScheduled: boolean;
 };
 
-const inFlightRequests = new Map<string, InFlightRequest>();
+const inFlightRequests = new Map<string | symbol, InFlightRequest>();
 
 function requestKey(url: string) {
   try {
@@ -256,6 +260,7 @@ export async function request<T>(
   url: string,
   signal: AbortSignal,
   repositoryId?: string,
+  identity?: string | null,
 ): Promise<{ data: T; timing: Timing }> {
   if (signal.aborted) return Promise.reject(abortReason(signal));
   // Stable cross-repository links carry their UUID through the server
@@ -269,9 +274,14 @@ export async function request<T>(
     (owner && name && url.startsWith(`/api/repos/${owner}/${name}/`)
       ? expected
       : null);
-  const key = requested
-    ? JSON.stringify([requestKey(url), requested])
-    : requestKey(url);
+  // A response started under another account cannot satisfy a new account's
+  // read, even when the URL and stable repository UUID are identical.
+  // Imperative callers without an account binding cannot prove that two
+  // requests share credentials. Keep those reads independent.
+  const key =
+    identity === undefined
+      ? Symbol()
+      : JSON.stringify([requestKey(url), requested ?? null, identity]);
   let shared = inFlightRequests.get(key);
   if (shared?.controller.signal.aborted) {
     inFlightRequests.delete(key);
@@ -459,12 +469,22 @@ export function useRequest<T>(
   url: string | null,
   repositoryId?: string,
   load = request<T>,
-  live?: { interval?: (data: T) => number | null; revision?: string | number },
+  live?: {
+    interval?: (data: T) => number | null;
+    revision?: string | number;
+    identity?: string | null;
+  },
 ): Loaded<T> & { retry: () => void } {
+  const inheritedIdentity = useContext(RequestIdentity);
+  const identity = live?.identity ?? inheritedIdentity;
   const [attempt, setAttempt] = useState(0);
   const retry = useCallback(() => setAttempt((value) => value + 1), []);
   const [state, setState] = useState<
-    Loaded<T> & { url?: string | null; repositoryId?: string }
+    Loaded<T> & {
+      url?: string | null;
+      repositoryId?: string;
+      identity?: string | null;
+    }
   >({
     loading: true,
   });
@@ -473,7 +493,7 @@ export function useRequest<T>(
   const interval = useEffectEvent((data: T) => live?.interval?.(data) ?? null);
   useEffect(() => {
     if (!url) {
-      setState({ loading: false, url, repositoryId });
+      setState({ loading: false, url, repositoryId, identity });
       return;
     }
     const address = url;
@@ -486,10 +506,11 @@ export function useRequest<T>(
     setState((previous) =>
       previous.url === address &&
       previous.repositoryId === repositoryId &&
+      previous.identity === identity &&
       (previous.unavailable ||
         (revision !== undefined && previous.data !== undefined))
         ? previous
-        : { loading: true, url: address, repositoryId },
+        : { loading: true, url: address, repositoryId, identity },
     );
 
     async function read(quiet: boolean) {
@@ -501,10 +522,16 @@ export function useRequest<T>(
         const signal = quiet
           ? AbortSignal.any([controller.signal, AbortSignal.timeout(15_000)])
           : controller.signal;
-        const result = await load(address, signal, repositoryId);
+        const result = await load(address, signal, repositoryId, identity);
         if (controller.signal.aborted) return;
         last = result.data;
-        setState({ ...result, loading: false, url: address, repositoryId });
+        setState({
+          ...result,
+          loading: false,
+          url: address,
+          repositoryId,
+          identity,
+        });
       } catch (error) {
         if (controller.signal.aborted) return;
         const denied =
@@ -520,6 +547,7 @@ export function useRequest<T>(
             unavailable: denied,
             url: address,
             repositoryId,
+            identity,
           });
         } else backedOff = true;
       } finally {
@@ -548,10 +576,12 @@ export function useRequest<T>(
       if (watch)
         document.removeEventListener("visibilitychange", visibilityChanged);
     };
-  }, [url, repositoryId, attempt, load, watch, revision]);
+  }, [url, repositoryId, attempt, load, watch, revision, identity]);
   // Never paint the preceding route's data while the new effect is pending.
   return {
-    ...(state.url === url && state.repositoryId === repositoryId
+    ...(state.url === url &&
+    state.repositoryId === repositoryId &&
+    state.identity === identity
       ? state
       : { loading: !!url }),
     retry,

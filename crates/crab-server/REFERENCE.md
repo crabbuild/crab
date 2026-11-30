@@ -1334,6 +1334,14 @@ not imported, and history reachable only from them is never fetched. Git LFS
 payloads named by imported pointer files are copied from the source's LFS batch
 API and verified by SHA-256 and size before any ref becomes visible.
 
+External imports reject native Crab pointer blobs anywhere in the imported
+history: a Git host cannot supply their backing Crab objects. Detection uses
+the blob's wire format, including pointer-shaped report or fixture files; it
+does not use the filename or Git attributes. The job reports this limitation
+explicitly, and the server log identifies the offending Git blob OID. A retry
+cannot resolve it by changing credentials or increasing capacity. Native forks
+use the source Crab repository's verified content-copy path instead.
+
 An import never clones to local disk. Crab fetches one pack over Git protocol v2
 smart HTTP and streams it into a staging object under
 `.crab/http-server/v1/git-imports/staging/` while it verifies every pack frame.
@@ -6757,12 +6765,14 @@ The `Organization` native class uses schema 3 under `cells/organization/` and
 shares the Cellar transaction, receipt and output gate. Explicit private
 `cells bootstrap-organization --organization UUID --input-file JSON` resolves the
 first owner's exact `{issuer, subject}` through Directory without profile
-enrollment. It returns `/-/organizations/UUID`. Use fresh Organization Cell
-UUIDs for schema 3.
+enrollment. An optional `handle` selects its public address; otherwise bootstrap
+derives one from the name. The returned `url` is `/<handle>`, while API calls
+retain the captured organization UUID. Use fresh Organization Cell UUIDs for
+schema 3.
 
 Signed-in accounts with a public profile can also create an organization from
 **New organization** at `/-/organizations/new`, or from the **+** menu.
-`POST /api/organizations` accepts `{id, name, description}` and returns the
+`POST /api/organizations` accepts `{id, handle, name, description}` and returns the
 organization. The browser generates the fresh `id`, and the caller becomes the
 first owner. Retrying with the same `id` and details returns the same
 organization. Different details for that `id` conflict, and another account
@@ -6771,7 +6781,9 @@ Signed-out sessions, repository Git tokens and automation identities cannot
 create organizations. After creation, the browser offers **Add organization
 members**, which sends ordinary invitations.
 
-`/api/organizations/{id}` reads/edits metadata; `/members` lists bounded current
+`/api/organizations/{id}` reads/edits metadata. Metadata edits include the current
+`handle` alongside `version`, `name`, and `description`; changing the display name
+alone preserves that handle. `/members` lists bounded current
 members, and `/members/{actor}` changes/removes active grants with expected
 membership versions. `/invitations` lists bounded pending/expired offers;
 `/invitations/candidates` searches public usernames;

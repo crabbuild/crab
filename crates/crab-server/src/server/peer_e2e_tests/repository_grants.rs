@@ -136,7 +136,7 @@ async fn organization_team_removal_revokes_existing_browser_git_and_lfs_access_a
         local.path(),
         "grant-first",
         &files,
-        bucket.clone(),
+        (bucket.clone(), bucket.clone()),
         crate::CellDurabilityMode::Object,
     )
     .await;
@@ -144,7 +144,7 @@ async fn organization_team_removal_revokes_existing_browser_git_and_lfs_access_a
         local.path(),
         "grant-second",
         &files,
-        bucket,
+        (bucket.clone(), bucket),
         crate::CellDurabilityMode::Object,
     )
     .await;

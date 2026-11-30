@@ -1,6 +1,7 @@
 import type { BulkEdit, Command, ProjectTarget } from "./model";
 import type { WorkspaceCommand } from "./workspace/model";
 import type { DraftCheckpoint } from "./draft-storage";
+import { submissionJournal } from "@/lib/submission-journal";
 
 export interface ProjectIntent {
   account: string;
@@ -8,10 +9,6 @@ export interface ProjectIntent {
   body: { request_id: string; command: Command | WorkspaceCommand };
   draft?: DraftCheckpoint;
   undo?: BulkEdit[];
-}
-
-function key(account: string) {
-  return `crab.projects.submission.v1:${account}`;
 }
 
 function object(value: unknown): value is Record<string, unknown> {
@@ -38,31 +35,10 @@ function target(value: unknown): value is ProjectTarget {
   );
 }
 
-export function readProjectIntent(account: string): ProjectIntent | null {
-  let raw: string | null;
-  try {
-    raw = sessionStorage.getItem(key(account));
-  } catch (cause) {
-    throw new Error(
-      "Browser session storage is unavailable. Allow storage for this site, then retry recovery.",
-      { cause },
-    );
-  }
-  if (raw === null) return null;
-  let saved: unknown;
-  try {
-    saved = JSON.parse(raw);
-  } catch (cause) {
-    throw new Error(
-      "The saved submission could not be decoded. Its recovery record has been retained.",
-      { cause },
-    );
-  }
-  if (!object(saved) || saved.format !== 1 || !object(saved.intent))
-    throw new Error(
-      "The saved project submission could not be read. Its recovery record has been retained.",
-    );
-  const intent = saved.intent;
+function parse(
+  intent: Record<string, unknown>,
+  account: string,
+): ProjectIntent {
   if (
     intent.account !== account ||
     !target(intent.target) ||
@@ -120,43 +96,8 @@ export function readProjectIntent(account: string): ProjectIntent | null {
   return intent as unknown as ProjectIntent;
 }
 
-export function saveProjectIntent(intent: ProjectIntent) {
-  // A tab session survives reload without sharing another tab's pending writer.
-  // Persist before sending: a quota/security error must prevent a new write.
-  const previous = readProjectIntent(intent.account);
-  if (previous && JSON.stringify(previous) !== JSON.stringify(intent))
-    throw new Error(
-      "Another saved project submission needs recovery before new changes can be sent.",
-    );
-  try {
-    sessionStorage.setItem(
-      key(intent.account),
-      JSON.stringify({ format: 1, intent }),
-    );
-  } catch (cause) {
-    throw new Error(
-      "The browser could not save the recovery record. Free site storage or allow storage, then retry. No new changes were sent.",
-      { cause },
-    );
-  }
-}
-
-export function removeProjectIntent(intent: ProjectIntent) {
-  const saved = readProjectIntent(intent.account);
-  if (!saved) return;
-  if (
-    saved.body.request_id !== intent.body.request_id ||
-    JSON.stringify(saved) !== JSON.stringify(intent)
-  )
-    throw new Error(
-      "The saved submission changed. Reload to recover it before making more changes.",
-    );
-  try {
-    sessionStorage.removeItem(key(intent.account));
-  } catch (cause) {
-    throw new Error(
-      "The result was received, but its recovery record could not be cleared. Retry this submission to confirm the saved result.",
-      { cause },
-    );
-  }
-}
+export const {
+  read: readProjectIntent,
+  save: saveProjectIntent,
+  remove: removeProjectIntent,
+} = submissionJournal("project", parse);

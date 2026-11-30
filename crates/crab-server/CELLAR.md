@@ -19,6 +19,12 @@ against state written by 0.1.2 are not qualified.
 
 ## Execution and persistence
 
+Production startup opens separate native storage transports for ordinary work
+and node heartbeats. Cloning a `Bucket` shares its HTTP pool; it does not isolate
+lease renewals from ownership and replica traffic. Both clients bind to the same
+provider, region and root, with a distinct heartbeat application tag. This does
+not extend the lease TTL or relax fencing when storage is unavailable.
+
 SARIF fingerprint evidence, its latest-report pointer, and its commit index
 are written with the check submission in the Repository Cell. Check output
 encoding stays compatible and needs no preparation. Upgrade serving peers

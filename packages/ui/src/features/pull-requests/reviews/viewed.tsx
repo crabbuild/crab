@@ -23,8 +23,14 @@ async function loadProgress(
   url: string,
   signal: AbortSignal,
   repositoryId?: string,
+  identity?: string | null,
 ) {
-  const first = await request<ProgressPage>(url, signal, repositoryId);
+  const first = await request<ProgressPage>(
+    url,
+    signal,
+    repositoryId,
+    identity,
+  );
   const { version } = first.data;
   let { next } = first.data;
   const files = { ...first.data.files };
@@ -37,6 +43,7 @@ async function loadProgress(
       `${url.split("?", 1)[0]}?${query}`,
       signal,
       repositoryId,
+      identity,
     );
     Object.assign(files, page.data.files);
     next = page.data.next;

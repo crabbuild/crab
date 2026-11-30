@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { useTeamDraft } from "./draft";
 import { ArrowLeftIcon } from "lucide-react";
 import { Link } from "@/components/navigation/link";
 import { Result } from "@/components/request/result";
@@ -37,7 +38,12 @@ export function TeamDetail({
   owner: boolean;
   commands: Commands;
 }) {
-  const [draft, setDraft] = useState<Draft | null>(null);
+  const recovery = useTeamDraft(
+    commands.account,
+    organization,
+    team,
+    commands.locked,
+  );
   const [addingChild, setAddingChild] = useState(false);
   const [deleting, setDeleting] = useState<{
     version: number;
@@ -52,6 +58,8 @@ export function TeamDetail({
     commands.generation,
   );
   const current = state.data;
+  const draft = recovery.value?.draft ?? current?.team;
+  const setDraft = (draft: Draft) => recovery.save({ draft, parent: null });
   const parentId = current?.team.parent;
   const parent = useTeamRead<TeamView>(
     parentId ? `/api/organizations/${organization}/teams/${parentId}` : null,
@@ -68,22 +76,6 @@ export function TeamDetail({
   useEffect(() => {
     if (deleted) navigate(teamHref(organization));
   }, [deleted, organization]);
-  useEffect(() => {
-    if (!current || state.loading || state.error) return;
-    setDraft((old) => {
-      if (!old) return current.team;
-      if (
-        command?.kind === "edit" &&
-        command.team === team &&
-        old.version === command.version &&
-        current.team.name === command.name &&
-        current.team.description === command.description &&
-        current.team.visibility === command.visibility
-      )
-        return { ...old, version: current.team.version };
-      return old;
-    });
-  }, [current, state.loading, state.error, command, team]);
   const tab = url.searchParams.get("view");
   const settings = tab === "settings";
   const repositories = tab === "repositories";
@@ -94,7 +86,8 @@ export function TeamDetail({
     !settings && !repositories && !projects && !children && !requests;
   const failure = commands.failure?.body.command;
   const conflict =
-    commands.conflict && failure?.kind === "edit" && failure.team === team;
+    (commands.conflict && failure?.kind === "edit" && failure.team === team) ||
+    (recovery.value !== null && draft?.version !== current?.team.version);
   return (
     <div className="flex flex-col gap-5">
       <Link
@@ -291,10 +284,13 @@ export function TeamDetail({
               />
             ) : view.can_manage && draft ? (
               <div className="flex max-w-2xl flex-col gap-7">
+                {recovery.feedback}
                 <form
                   className="flex flex-col gap-5"
                   onSubmit={(event) => {
                     event.preventDefault();
+                    const checkpoint = recovery.save({ draft, parent: null });
+                    if (!checkpoint) return;
                     // Read records also carry IDs and timestamps. Keep the command
                     // limited to editable fields for the strict native DTO.
                     const { name, description, visibility, version } = draft;
@@ -310,6 +306,7 @@ export function TeamDetail({
                         version,
                       },
                       "Update team",
+                      checkpoint,
                     );
                   }}
                 >
@@ -317,7 +314,9 @@ export function TeamDetail({
                   <TeamFields
                     draft={draft}
                     onChange={setDraft}
-                    disabled={commands.locked}
+                    disabled={
+                      commands.locked || (!!recovery.error && !recovery.value)
+                    }
                   />
                   {conflict && (
                     <Alert>
@@ -339,6 +338,7 @@ export function TeamDetail({
                           <Button
                             type="button"
                             variant="outline"
+                            disabled={commands.locked}
                             onClick={() =>
                               setDraft({ ...draft, version: view.team.version })
                             }
@@ -348,7 +348,8 @@ export function TeamDetail({
                           <Button
                             type="button"
                             variant="outline"
-                            onClick={() => setDraft(view.team)}
+                            disabled={commands.locked}
+                            onClick={recovery.discard}
                           >
                             Use saved team
                           </Button>
@@ -361,6 +362,7 @@ export function TeamDetail({
                     className="w-fit"
                     disabled={
                       commands.locked ||
+                      !!recovery.error ||
                       (conflict && draft.version !== view.team.version)
                     }
                   >

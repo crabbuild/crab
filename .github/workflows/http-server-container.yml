@@ -60,7 +60,8 @@ jobs:
   image:
     name: Build and inspect image
     runs-on: ${{ inputs.arm64 && 'ubuntu-24.04-arm' || 'ubuntu-latest' }}
-    timeout-minutes: 45
+    # Cold builds serialize large compilers to bound the builder's peak memory.
+    timeout-minutes: 180
     env:
       # The ARM runner is native; the repository's cross-linker is absent there.
       CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: cc
@@ -782,12 +783,28 @@ jobs:
           python3 - <<'PY'
           import json
           import os
+          import re
+          import subprocess
+          import tomllib
           from pathlib import Path
           root = Path(os.environ["RUNNER_TEMP"])
           receipts = list((root / "crab-cellar-process-proof").glob("*/receipt.json"))
           if len(receipts) != 1:
               raise SystemExit("expected exactly one native process receipt")
           receipt = json.loads(receipts[0].read_text())
+          packages = tomllib.loads(Path("Cargo.lock").read_text())["package"]
+          sdk_version = next(package["version"] for package in packages if package["name"] == "cellar-main")
+          if receipt.get("version") != sdk_version:
+              raise SystemExit("native runtime receipt does not match the locked Cellar dependency")
+          build = receipt.get("build", {})
+          if not (build.get("source_revision") == subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+                  and re.fullmatch(r"[0-9a-f]{64}", build.get("ui_manifest_sha256", ""))
+                  and build.get("profile") == "release"
+                  and "provider-cdn" in build.get("features", "").split(",")
+                  and receipt.get("provider", {}).get("name") == "rustfs"
+                  and receipt.get("durability") == "object"
+                  and receipt.get("image_id") == subprocess.check_output(["docker", "image", "inspect", "crab-server:test", "--format", "{{.Id}}"], text=True).strip()):
+              raise SystemExit("native process proof does not bind the expected source, embedded UI, runtime build and provider")
           if not (receipt["schema"] == 1 and receipt["runtime"] == "cellar"
                   and receipt["version"] == "0.1.2" and receipt["durable_objects"] > 0
                   and all(receipt[key] is True for key in
@@ -804,6 +821,12 @@ jobs:
                               ["stock_git_lfs", "native_push_origin_verification", "range_resume", "process_restart"])):
                   raise SystemExit("large-file process proof is incomplete")
           recovery = receipt.get("recovery", {})
+          partition = receipt.get("storage_partition", {})
+          if not (partition.get("exit_status", 0) != 0
+                  and all(partition.get(key) is True for key in
+                          ["mutation_success_withheld", "native_lease_expiry_fence",
+                           "exact_submission_replay", "acknowledged_state_preserved"])):
+              raise SystemExit("native storage-partition and fencing proof is incomplete")
           if not (all(recovery.get(key) is True for key in
                       ["abrupt_process_restart", "restored_into_empty_cache",
                        "application_state_verified", "git_refs_verified", "git_clone_verified",

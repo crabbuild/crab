@@ -217,6 +217,9 @@ peer_ca = "/run/secrets/crab/peer/ca.crt"
 
             config()
             chart = Path(__file__).resolve().parents[1] / "deploy/helm/crab-server"
+            chart_files = {str(path.relative_to(chart)): hashlib.sha256(path.read_bytes()).hexdigest()
+                           for path in chart.rglob("*") if path.is_file()}
+            chart_source_sha256 = hashlib.sha256(json.dumps(chart_files, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
             values = {"image": {"repository": repository, "digest": digest},
                       "config": {"existingConfigMap": "server"},
                       "secrets": {"existingSecret": "state", "oidcClientSecretKey": ""},
@@ -263,6 +266,8 @@ peer_ca = "/run/secrets/crab/peer/ca.crt"
             pod = current[0]["metadata"]["name"]
             runtime = json.loads(output(server(pod, "cells", "runtime")))
             assert runtime["version"] == "0.1.2"
+            assert runtime["build"]["source_revision"] == args.source_revision
+            assert len(runtime["build"]["ui_manifest_sha256"]) == 64
             cmd(server(pod, "cells", "initialize-directory"))
             origin = forward("pod/" + pod, 8788)
             repository_id = request(origin, "/api/repos")["repositories"][0]["id"]
@@ -286,6 +291,7 @@ peer_ca = "/run/secrets/crab/peer/ca.crt"
                 assert recovered == expected, {"before": expected, "after": recovered}
 
             for index, peer in enumerate(current):
+                assert json.loads(output(server(peer["metadata"]["name"], "cells", "runtime"))) == runtime
                 peer_origin = forward("pod/" + peer["metadata"]["name"], 8788)
                 replay(peer_origin, "initial-" + str(index))
             content = large_files.prepare(cmd, run, origin, args.large_file_bytes, client_env)
@@ -294,6 +300,7 @@ peer_ca = "/run/secrets/crab/peer/ca.crt"
 
             status = current[0]["status"]["containerStatuses"][0]
             identity = status["containerID"].split("://", 1)[1]
+            crash_started = time.monotonic()
             cmd(["docker", "exec", current[0]["spec"]["nodeName"], "ctr", "--namespace", "k8s.io",
                  "tasks", "kill", "--signal", "SIGKILL", identity])
             for _ in range(240):
@@ -307,9 +314,11 @@ peer_ca = "/run/secrets/crab/peer/ca.crt"
                 raise RuntimeError("SIGKILL recovery did not become ready")
             origin = forward("pod/" + pod, 8788)
             replay(origin, "crash")
+            crash_application_seconds = time.monotonic() - crash_started
             large_files.verify(cmd, run, origin, content, "kubernetes-crash", client_env)
             (run / "crashed-container.log").write_text(output(kubectl("logs", pod, "--previous")))
 
+            restore_started = time.monotonic()
             cmd(kubectl("scale", "deployment/qualification-crab-server", "--replicas=0"))
             cmd(kubectl("wait", "--for=delete", "pod", "--selector", "app.kubernetes.io/instance=qualification", "--timeout=180s"))
             assert not pods(), "All native writers must stop before backup"
@@ -320,8 +329,10 @@ peer_ca = "/run/secrets/crab/peer/ca.crt"
             assert not ({p["metadata"]["uid"] for p in current} & {p["metadata"]["uid"] for p in restored})
             origin = forward("pod/" + restored[0]["metadata"]["name"], 8788)
             replay(origin, "restore")
+            restore_application_seconds = time.monotonic() - restore_started
             assert output(["git", "ls-remote", origin + "/git/team/large-files.git"], env=client_env) == refs
             for index, peer in enumerate(restored):
+                assert json.loads(output(server(peer["metadata"]["name"], "cells", "runtime"))) == runtime
                 peer_origin = forward("pod/" + peer["metadata"]["name"], 8788)
                 replay(peer_origin, "restored-" + str(index))
             large_files.verify(cmd, run, origin, content, "kubernetes-restore", client_env)
@@ -334,7 +345,11 @@ peer_ca = "/run/secrets/crab/peer/ca.crt"
                        "large_file_helper_sha256": hashlib.sha256(Path(large_files.__file__).read_bytes()).hexdigest(),
                        "root_backup_helper_sha256": hashlib.sha256(Path(__file__).with_name("project_root_backup.py").read_bytes()).hexdigest(),
                        "deployment_template_sha256": hashlib.sha256((chart / "templates/deployment.yaml").read_bytes()).hexdigest(),
+                       "chart_source_sha256": chart_source_sha256,
                        "image_id": image["Id"], "image_ref": immutable, "platform": image["Os"] + "/" + image["Architecture"],
+                       "build": runtime["build"],
+                       "crash_application_verified_seconds": crash_application_seconds,
+                       "offline_restore_application_verified_seconds": restore_application_seconds,
                        "kubernetes": json.loads(output([*kube, "version", "--output=json"]))["serverVersion"],
                        "nodes": nodes, "native_pods": len(current), "native_runtime": runtime["version"],
                        "object_store_filesystem": devices[0], "staging_filesystem": devices[1],

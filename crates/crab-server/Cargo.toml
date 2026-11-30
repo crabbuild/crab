@@ -89,6 +89,11 @@ uuid = { workspace = true }
 x509-cert = "0.2.5"
 zip = { version = "6.0", default-features = false, features = ["deflate"] }
 
+[build-dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = "0.10"
+
 [dev-dependencies]
 crab-storage = { workspace = true, features = ["test-support"] }
 ts-rs = { version = "=12.0.1", features = ["uuid-impl"] }

@@ -842,7 +842,6 @@ test("GitHub paths retain file context, pin permalinks, and restore browser hist
     "Pull requests",
     "Projects",
     "Activity",
-    "Security",
     "Settings",
   ]);
   await expect(
@@ -5471,4 +5470,70 @@ test("directory downloads show logical sizes and storage badges at the displayed
   expect(download.suggestedFilename()).toBe("model-8b-q4_k_m.gguf");
   expect(await readFile((await download.path())!, "utf8")).toBe(payload);
   expect(reads).toBe(1);
+});
+
+test("repository reads discard the previous account's permissions when the session changes", async ({
+  page,
+}) => {
+  let subject = "alice";
+  let catalogReads = 0;
+  await page.route("**/api/session", (route) =>
+    route.fulfill({
+      json: {
+        authenticated: true,
+        mode: "oidc",
+        csrf: "account-csrf",
+        user: { issuer: "https://identity.example", subject, name: subject },
+      },
+    }),
+  );
+  await page.route(
+    (url) => url.pathname === "/api/repos",
+    (route) => {
+      catalogReads += 1;
+      return route.fulfill({
+        json: {
+          repositories: [
+            {
+              id: "00000000-0000-4000-8000-000000000099",
+              owner: "team",
+              name: "project",
+              description:
+                subject === "alice"
+                  ? "Alice private repository view"
+                  : "Bob repository view",
+              access: subject === "alice" ? "write" : "read",
+              can_admin: subject === "alice",
+              archive_version: 0,
+              archived: false,
+              protection_version: 0,
+              protected_branches: [],
+            },
+          ],
+        },
+      });
+    },
+  );
+  await page.goto("/team/project");
+  await expect(
+    page.getByText("Alice private repository view", { exact: true }),
+  ).toBeVisible();
+  await expect(
+    page.getByRole("button", { name: "Edit repository details", exact: true }),
+  ).toBeVisible();
+  const before = catalogReads;
+  subject = "bob";
+  await page.evaluate(() =>
+    window.dispatchEvent(new Event("crab-session-expired")),
+  );
+  await expect(
+    page.getByText("Bob repository view", { exact: true }),
+  ).toBeVisible();
+  await expect(
+    page.getByText("Alice private repository view", { exact: true }),
+  ).toHaveCount(0);
+  expect(catalogReads).toBeGreaterThan(before);
+  await expect(
+    page.getByRole("button", { name: "Edit repository details", exact: true }),
+  ).toHaveCount(0);
 });

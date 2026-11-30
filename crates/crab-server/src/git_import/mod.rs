@@ -35,6 +35,8 @@ use crate::{
     repository::Repository, server::Server,
 };
 
+const NATIVE_POINTER_MESSAGE: &str = "The source history contains Crab pointer files. External Git imports cannot copy their backing content; pointer-shaped reports and fixtures are also treated as pointers.";
+
 #[derive(Clone)]
 pub(crate) struct ImportContext {
     address: SocketAddr,
@@ -401,6 +403,8 @@ enum ImportError {
     Timeout,
     #[error("git command failed: {0}")]
     Git(String),
+    #[error("the Git source contains native Crab pointer blob {0}")]
+    NativePointer(gix_hash::ObjectId),
     #[error("repository setup failed")]
     Setup(#[source] crate::Error),
     #[error("repository catalog failed")]
@@ -524,6 +528,11 @@ impl IntoResponse for ImportError {
                 StatusCode::BAD_GATEWAY,
                 "git_source_unavailable",
                 "The Git source could not be cloned or published; verify the URL, access, token, and server capacity",
+            ),
+            Self::NativePointer(_) => (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "git_source_native_pointer",
+                NATIVE_POINTER_MESSAGE,
             ),
             Self::Pack(_) | Self::History(_) | Self::Validation(_) => (
                 StatusCode::BAD_GATEWAY,

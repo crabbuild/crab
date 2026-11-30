@@ -89,6 +89,7 @@ pub(super) async fn run_import(
         ),
         Err(error) => {
             let message = match &error {
+                ImportError::NativePointer(_) => super::NATIVE_POINTER_MESSAGE,
                 ImportError::Git(_) if request.fork_source.is_some() => {
                     "The fork could not copy Git history or large-file payloads. Check the source and resume this job."
                 }

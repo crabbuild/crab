@@ -1,63 +1,96 @@
 import { Disclosure } from "@/components/ui/collapsible";
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { useMutation } from "@/components/discussion/mutations";
 import { Link } from "@/components/navigation/link";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
-import type {
-  TeamAcknowledgement,
-  TeamCommand,
-  TeamSubmission,
-} from "@/lib/contracts";
+import type { TeamAcknowledgement, TeamCommand } from "@/lib/contracts";
 import { teamHref } from "./model";
-
-interface Intent {
-  account: string;
-  organization: string;
-  actor: string;
-  body: TeamSubmission;
-  label: string;
-}
+import { teamJournal, type TeamIntent } from "./journal";
+import { clearTeamDraft, type TeamDraftCheckpoint } from "./draft";
 interface Resolution {
-  intent: Intent;
+  intent: TeamIntent;
   acknowledgement: TeamAcknowledgement;
 }
 export function useTeamCommands(csrf: string, account: string | null) {
   const mutation = useMutation(csrf, null);
-  const current = useRef<Intent | null>(null);
+  const current = useRef<TeamIntent | null>(null);
   const busy = useRef(false);
-  const [intent, setIntent] = useState<Intent | null>(null);
+  const [intent, setIntent] = useState<TeamIntent | null>(null);
   const [resolved, setResolved] = useState<Resolution>();
-  const [failure, setFailure] = useState<Intent>();
+  const [failure, setFailure] = useState<TeamIntent>();
   const [invalid, setInvalid] = useState(false);
   const [generation, setGeneration] = useState(0);
+  const [storageError, setStorageError] = useState<string>();
+  const activeAccount = useRef(account);
+  activeAccount.current = account;
+  const retryStorage = useCallback(() => {
+    if (!account || (current.current && current.current.account !== account))
+      return;
+    try {
+      const saved = current.current;
+      if (saved) teamJournal.save(saved);
+      else {
+        const restored = teamJournal.read(account);
+        if (restored) {
+          current.current = restored;
+          setIntent(restored);
+        }
+      }
+      setStorageError(undefined);
+    } catch (error) {
+      setStorageError(
+        error instanceof Error
+          ? error.message
+          : "Team recovery storage is unavailable.",
+      );
+    }
+  }, [account]);
+  useEffect(retryStorage, [retryStorage]);
   // Only a canonical rejection proves that the command made no change. An
   // access denial, conflict of submission IDs, or missing response retains it.
   useEffect(() => {
-    if (!mutation.pending && mutation.rejected && current.current) {
+    if (
+      !mutation.pending &&
+      mutation.rejected &&
+      current.current &&
+      current.current.account === account
+    ) {
+      try {
+        teamJournal.remove(current.current);
+      } catch (error) {
+        setStorageError(
+          error instanceof Error
+            ? error.message
+            : "Team recovery storage is unavailable.",
+        );
+        return;
+      }
       setFailure(current.current);
       current.current = null;
       setIntent(null);
       setGeneration((value) => value + 1);
     }
-  }, [mutation.pending, mutation.rejected]);
+  }, [mutation.pending, mutation.rejected, account]);
   useEffect(() => {
     if (!intent) return;
     const preserve = (event: BeforeUnloadEvent) => event.preventDefault();
     window.addEventListener("beforeunload", preserve);
     return () => window.removeEventListener("beforeunload", preserve);
   }, [intent]);
-  async function send(captured: Intent, cancel: boolean) {
-    if (busy.current || captured.account !== account) return;
+  async function send(captured: TeamIntent, cancel: boolean) {
+    if (busy.current || captured.account !== activeAccount.current) return;
     busy.current = true;
     setInvalid(false);
     try {
+      teamJournal.save(captured);
+      setStorageError(undefined);
       const value = await mutation.run<TeamAcknowledgement>(
         `/api/organizations/${captured.organization}/teams/${cancel ? "cancel" : "commands"}`,
         "POST",
         captured.body,
       );
-      if (!value) return;
+      if (!value || captured.account !== activeAccount.current) return;
       const { command, request_id } = captured.body;
       const target =
         command.kind === "create"
@@ -72,12 +105,21 @@ export function useTeamCommands(csrf: string, account: string | null) {
         setInvalid(true);
         return;
       }
+      if (value.outcome === "applied" && captured.draft)
+        clearTeamDraft(captured.draft);
+      teamJournal.remove(captured);
       current.current = null;
       setIntent(null);
       setFailure(undefined);
       setResolved({ intent: captured, acknowledgement: value });
       setGeneration((previous) => previous + 1);
       return value;
+    } catch (error) {
+      setStorageError(
+        error instanceof Error
+          ? error.message
+          : "Team recovery storage is unavailable.",
+      );
     } finally {
       busy.current = false;
     }
@@ -87,16 +129,28 @@ export function useTeamCommands(csrf: string, account: string | null) {
     actor: string,
     command: TeamCommand,
     label: string,
+    draft?: TeamDraftCheckpoint,
   ) {
-    if (!account || current.current || busy.current)
+    if (!account || current.current || busy.current || storageError)
       return Promise.resolve(undefined);
-    const captured: Intent = {
+    const captured: TeamIntent = {
       account,
       organization,
       actor,
       body: { request_id: crypto.randomUUID(), command },
       label,
+      ...(draft ? { draft } : {}),
     };
+    try {
+      teamJournal.save(captured);
+    } catch (error) {
+      setStorageError(
+        error instanceof Error
+          ? error.message
+          : "Team recovery storage is unavailable. No changes were sent.",
+      );
+      return Promise.resolve(undefined);
+    }
     current.current = captured;
     setIntent(captured);
     setResolved(undefined);
@@ -117,7 +171,9 @@ export function useTeamCommands(csrf: string, account: string | null) {
     invalid,
     generation,
     pending: mutation.pending,
-    locked: !!intent,
+    locked: !!intent || !!storageError,
+    storageError,
+    retryStorage,
     error: mutation.error,
     conflict: mutation.conflict,
     recover: (cancel: boolean) =>
@@ -139,6 +195,22 @@ export function TeamFeedback({ commands }: { commands: Commands }) {
         <AlertDescription>
           Sign in with the account that started the team submission to resolve
           it.
+        </AlertDescription>
+      </Alert>
+    );
+  if (commands.storageError)
+    return (
+      <Alert className="mb-5" variant="destructive">
+        <AlertTitle>Team recovery is blocked</AlertTitle>
+        <AlertDescription>
+          <p>{commands.storageError}</p>
+          <Button
+            variant="outline"
+            disabled={commands.pending}
+            onClick={commands.retryStorage}
+          >
+            Retry recovery storage
+          </Button>
         </AlertDescription>
       </Alert>
     );
@@ -255,7 +327,7 @@ export function TeamFeedback({ commands }: { commands: Commands }) {
   );
 }
 
-function OriginalIntent({ intent }: { intent: Intent }) {
+function OriginalIntent({ intent }: { intent: TeamIntent }) {
   return (
     <Disclosure className="my-2" summary={<>Original submission</>}>
       <p className="break-all">
