@@ -190,6 +190,9 @@ for (const width of [1740, 375])
     await page.getByRole("link", { name: "Back to first page" }).click();
     await save(page, "Bug triage");
     await expect(page.getByRole("alert")).toContainText("response was lost");
+    await expect(page.getByRole("dialog")).toContainText(
+      "Sort: updated · Ascending",
+    );
     await page
       .getByRole("dialog")
       .getByRole("button", { name: "Save view", exact: true })

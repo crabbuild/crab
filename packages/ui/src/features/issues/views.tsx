@@ -342,8 +342,8 @@ export function IssueViews({
                 <p className="mt-2 mb-0">
                   Sort: {editor.value.sort} ·{" "}
                   {editor.value.direction === "asc"
-                    ? "Oldest first"
-                    : "Newest first"}
+                    ? "Ascending"
+                    : "Descending"}
                 </p>
               </div>
               {failure}
