@@ -12,7 +12,8 @@ import { DialogTrigger } from "@/components/ui/dialog";
 import { Badge } from "@/components/ui/badge";
 import { Link } from "@/components/navigation/link";
 import { RepositoryMarkdown } from "./markdown";
-import type { CodeThemes } from "@/lib/code-theme";
+import { enableCodeKeyboardScroll, type CodeThemes } from "@/lib/code-theme";
+import { File } from "@pierre/diffs/react";
 import { repoHref } from "@/lib/repository-route";
 import { useState } from "react";
 
@@ -269,6 +270,8 @@ export function CreateFile({
         </div>
         <CodeEditor
           label="File content"
+          filename={name}
+          codeTheme={codeThemes[theme]}
           content={content}
           setContent={setContent}
           preview={
@@ -557,6 +560,8 @@ function EditFileForm({
       </div>
       <CodeEditor
         label="File content"
+        filename={path}
+        codeTheme={codeThemes[theme]}
         content={content}
         setContent={setContent}
         preview={
@@ -740,5 +745,16 @@ function DraftPreview({
         {content}
       </RepositoryMarkdown>
     );
-  return <pre>{content}</pre>;
+  return (
+    <File
+      file={{ name: displayHex(pathHex), contents: content }}
+      options={{
+        theme: codeThemes,
+        themeType: theme,
+        preferredHighlighter: "highlights",
+        disableFileHeader: true,
+        onPostRender: enableCodeKeyboardScroll,
+      }}
+    />
+  );
 }

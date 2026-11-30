@@ -1,5 +1,5 @@
 import { expect, it } from "vitest";
-import { FileTree } from "@pierre/trees";
+import { FileTree, prepareFileTreeInput } from "@pierre/trees";
 import { compareFileItems } from "./sort";
 
 it("sorts directories before files and names naturally in ascending order", () => {
@@ -46,3 +46,43 @@ it("preserves expansion and selection when a remote directory page arrives", () 
     model.cleanUp();
   }
 });
+
+it.each(["paths", "prepared"])(
+  "orders nested %s by ancestor before basename",
+  (input) => {
+    const paths = [
+      "src/index.ts",
+      "src/lib/file10.ts",
+      "docs/z.md",
+      "src/lib/file2.ts",
+    ];
+    const source =
+      input === "prepared"
+        ? {
+            preparedInput: prepareFileTreeInput(paths, {
+              flattenEmptyDirectories: false,
+            }),
+          }
+        : { paths };
+    const model = new FileTree({
+      ...source,
+      flattenEmptyDirectories: false,
+      initialExpansion: "open",
+    });
+    try {
+      expect(
+        model.getVisibleRows(0, model.getVisibleCount()).map((row) => row.path),
+      ).toEqual([
+        "docs/",
+        "docs/z.md",
+        "src/",
+        "src/lib/",
+        "src/lib/file2.ts",
+        "src/lib/file10.ts",
+        "src/index.ts",
+      ]);
+    } finally {
+      model.cleanUp();
+    }
+  },
+);

@@ -247,6 +247,20 @@ grant, and this consolidation does not establish full GitHub Enterprise parity.
   File creation shares the repository tree workspace, with an inline filename
   and branch header. `files/code-editor.tsx` owns line numbers, undo history,
   indentation and wrapping controls, and draft preview for both Create and Edit.
+  Source views, diffs, symbol previews, Markdown fences and the Create/Edit
+  editor use [Highlights](https://diffs.com/docs#highlights). The editor uses
+  incremental UTF-16 edits and viewport decorations while CodeMirror retains
+  undo, indentation, selection and keyboard behavior. Filename and appearance
+  changes replace only highlighting, preserving the draft and its history.
+  Appearance includes the native Pierre palette and the existing palette choices.
+  The shared highlighter initializes with Highlights, including preloads; do not
+  initialize a second backend in the same browser thread. Highlights requires
+  WebAssembly; the server CSP already permits `wasm-unsafe-eval`.
+  The changed-file [Trees](https://trees.software/docs) model receives prepared
+  paths, supports nested-path search and expand/collapse actions, and retains Git
+  status colors and inline-thread counts. **Find in file tree** narrows navigation;
+  **Filter by path** limits both the tree and diffs. Repository-wide **Go to file**
+  still uses server search so unexpanded directories remain discoverable.
   Markdown previews resolve relative links against the draft's directory.
   `files/commit.tsx` shares commit fields across the creation review dialog and
   existing edit/upload/delete panels; cancelling review preserves the draft.
@@ -576,7 +590,9 @@ and Only you badge align in one row on desktop; mobile groups the label and
 privacy badge above a full-width selector.
 
 Markdown previews, discussions, and repository Markdown share Streamdown 2.8.1
-with its Shiki code plugin and the selected code palette. Static mode renders
+with Highlights tokens and the selected code palette. Streamdown's plugin name
+and dark-token CSS variables retain its required `shiki` spelling; no Shiki
+backend is initialized. Static mode renders
 saved source literally, including unfinished syntax. Streamdown typography
 owns lists, heading levels, tables, footnotes, and code layout. The renderer sanitizes HTML,
 keeps the supported collapsible-details and alert forms, preserves scoped issue

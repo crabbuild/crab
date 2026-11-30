@@ -61,12 +61,16 @@ export function CodeEditor({
   setContent,
   preview,
   autoFocus = false,
+  filename,
+  codeTheme,
 }: {
   label: string;
   content: string;
   setContent: (content: string) => void;
   preview: ReactNode;
   autoFocus?: boolean;
+  filename: string;
+  codeTheme: string;
 }) {
   const id = useId();
   const container = useRef<HTMLDivElement>(null);
@@ -78,6 +82,8 @@ export function CodeEditor({
   const [size, setSize] = useState("2");
   const [wrap, setWrap] = useState("off");
   const config = useMemo(() => new Compartment(), []);
+  const syntax = useMemo(() => new Compartment(), []);
+  const [highlightError, setHighlightError] = useState(false);
 
   useEffect(() => {
     if (!container.current) return;
@@ -93,6 +99,7 @@ export function CodeEditor({
         placeholder("Enter file contents here"),
         keymap.of([indentWithTab, ...defaultKeymap, ...historyKeymap]),
         config.of([]),
+        syntax.of([]),
         EditorView.contentAttributes.of({
           "aria-label": label,
           "aria-describedby": `${id}-help`,
@@ -112,7 +119,27 @@ export function CodeEditor({
       editor.current = undefined;
       view.destroy();
     };
-  }, [autoFocus, config, id, label]);
+  }, [autoFocus, config, syntax, id, label]);
+
+  useEffect(() => {
+    let cancelled = false;
+    setHighlightError(false);
+    // Reconfigure only syntax so renaming and theme changes retain undo history.
+    void import("./highlighting")
+      .then(({ sourceHighlighting }) => sourceHighlighting(filename, codeTheme))
+      .then((extension) => {
+        if (!cancelled)
+          editor.current?.dispatch({ effects: syntax.reconfigure(extension) });
+      })
+      .catch(() => {
+        if (cancelled) return;
+        editor.current?.dispatch({ effects: syntax.reconfigure([]) });
+        setHighlightError(true);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [filename, codeTheme, syntax]);
 
   useEffect(() => {
     editor.current?.dispatch({
@@ -197,6 +224,11 @@ export function CodeEditor({
         Press <kbd>Esc</kbd> then <kbd>Tab</kbd> to move focus out of the
         editor.
       </p>
+      {highlightError && (
+        <p role="status" className="file-editor-help">
+          Syntax colors unavailable. Your draft is still editable.
+        </p>
+      )}
     </Tabs>
   );
 }

@@ -89,6 +89,7 @@ export function App() {
     void import("@pierre/diffs").then(({ preloadHighlighter }) =>
       preloadHighlighter({
         themes: codeThemeNamesFor(codeTheme),
+        preferredHighlighter: "highlights",
         langs: ["text"],
       }),
     );
@@ -98,6 +99,7 @@ export function App() {
       .then(({ preloadHighlighter }) =>
         preloadHighlighter({
           themes: codeThemeNamesFor(next),
+          preferredHighlighter: "highlights",
           langs: ["text"],
         }),
       )

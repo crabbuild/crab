@@ -1,5 +1,5 @@
 import { useContext } from "react";
-import { code } from "@streamdown/code";
+import { code } from "./code-highlighter";
 import {
   Streamdown,
   defaultRehypePlugins,

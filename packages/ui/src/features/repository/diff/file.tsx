@@ -119,7 +119,7 @@ export function DiffView({
       theme: codeThemes,
       themeType: theme,
       diffStyle: style,
-      preferredHighlighter: "shiki-js" as const,
+      preferredHighlighter: "highlights" as const,
       onPostRender: enableCodeKeyboardScroll,
       ...(review
         ? {

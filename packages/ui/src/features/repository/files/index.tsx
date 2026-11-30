@@ -258,7 +258,7 @@ export function FileView({
       theme: codeThemes,
       themeType: theme,
       disableFileHeader: true,
-      preferredHighlighter: "shiki-js" as const,
+      preferredHighlighter: "highlights" as const,
       onPostRender: (
         container: HTMLElement,
         _instance: unknown,
