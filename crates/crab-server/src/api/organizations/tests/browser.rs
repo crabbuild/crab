@@ -244,8 +244,17 @@ async fn native_browser_squashes_a_protected_private_fork_pull_request() {
         .run(&["open", &format!("{}/{owner}/library", h.origin)])
         .await;
     browser.sign_in().await;
-    for label in ["Fork repository", "Create fork"] {
-        browser.run(&["wait", "--text", label]).await;
+    for (selector, label) in [
+        (
+            "[aria-label='Fork repository']:not([disabled])",
+            "Fork repository",
+        ),
+        (
+            "[role='dialog'] button[type='submit']:not([disabled])",
+            "Create fork",
+        ),
+    ] {
+        browser.run(&["wait", selector]).await;
         browser
             .run(&[
                 "find", "role", "button", "click", "--name", label, "--exact",
