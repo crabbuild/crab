@@ -57,12 +57,41 @@ missing test import; both are corrected. The failed builds preserved all **6,229
 inputs**. Combined native, embedded-browser, normal product and lint qualification
 remain pending the integrated successor. Do not count authored tests as passes.
 
+The branch then integrated `crab-v2` at `4cdc4618d6cf2457a7ab4b61106770037e205ede`.
+Both conflicting private-view tests are retained. The merged UI passed typecheck,
+format, **30 units** and production build. Its expanded **159-case** browser run
+passed **158**; one stale navigation expectation still named the retired top-level
+Security tab. The corrected exact journey and all four existing Security settings
+cases passed in **12.739s**; route contracts and changed-file formatting passed.
+Only that test file differs from the broad UI run; all embedded assets are
+unchanged. Receipt owners: `phase3-auth-closeout-ui-01` and
+`phase3-auth-closeout-ui-followup-01`. No claim of one all-green 159-case run.
+
+Combined library/CLI test compilation passed in **600.788s** on `837bdcd5917`,
+with all **6,228 inputs** unchanged. Its **552-case** native selection passed
+**544**, failed **8**, and all three Tenant CLI parsers passed. Corrections retain
+all authority assertions: raw advertisement requests must send Git protocol v2;
+private view inputs now explicitly include the upstream bookmark icon; test
+organization handles use full UUIDs and assert successful Directory claims;
+the receive fault wrapper forwards its exact prepared origin's target/bucket
+identity. The wrapper must not invent a certificate or bypass the LFS check.
+Four test-only lint emissions are corrected without suppressions. The new Tenant
+SSO browser driver initially stopped before login because its session label made
+the tool's Unix socket path too long; its label is shortened. Three sibling
+embedded journeys passed on this executable: OIDC→GitHub linking/native write,
+private views and account-member grant/write/revocation. The failed receipts are
+retained; corrected native/browser and normal product qualification are pending.
+Receipt owners: `phase3-auth-closeout-build-04`, `phase3-auth-closeout-native-01`,
+`phase3-auth-closeout-browser-01` and `phase3-auth-closeout-clippy-01`.
+
 Required browser SSO, Tenant-origin Platform login, service/worker Tenant policy,
 scoped SCIM, complete retained-state interruption proof and self-hosted/managed
 release qualification remain open. No isolated live GitHub/Okta deployment has
 been supplied. This checkpoint is not an enterprise support claim.
 
-## Historical Tenant SSO policy and parent-bound proof packet
+## Tenant SSO policy and parent-bound proof packet
+
+Historical source cohort; the closeout above supersedes its pending-feature statements.
 
 The source cohort adds private Tenant assurance policy, earned-connection approval
 and disable, a public existing-member OIDC challenge, own request/result/recovery

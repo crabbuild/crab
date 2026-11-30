@@ -11,7 +11,7 @@ use uuid::Uuid;
 #[ignore = "requires agent-browser and the current built embedded UI with Tenant SSO settings, qualified native authority and actual OIDC"]
 async fn browser_confirms_tenant_identity_and_removes_the_exact_current_authorization() {
     let f = Fixture::new().await;
-    let browser = Browser::new("tenant-sso-current-confirmation");
+    let browser = Browser::new("tenant-sso");
     browser
         .run(&["open", &format!("{}/-/sign-in", f.h.origin)])
         .await;

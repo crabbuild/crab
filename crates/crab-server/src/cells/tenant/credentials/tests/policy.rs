@@ -337,11 +337,7 @@ async fn current_admin_and_operator_pins_are_checked_before_exact_transport_rece
     let identity = mutation_identity().unwrap();
     let saved = f
         .client
-        .command::<policy::SetPersonalPolicy>(
-            Address::Tenant(f.tenant),
-            identity.clone(),
-            input.clone(),
-        )
+        .command::<policy::SetPersonalPolicy>(Address::Tenant(f.tenant), identity, input.clone())
         .await
         .unwrap();
     assert!(matches!(saved.output, Change::Applied(_)));
@@ -365,7 +361,7 @@ async fn current_admin_and_operator_pins_are_checked_before_exact_transport_rece
         f.client
             .command::<policy::SetPersonalPolicy>(
                 Address::Tenant(f.tenant),
-                identity.clone(),
+                identity,
                 input.clone()
             )
             .await

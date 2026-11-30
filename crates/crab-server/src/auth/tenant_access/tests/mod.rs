@@ -421,6 +421,7 @@ async fn missing_personal_approval_retains_only_the_existing_explicit_public_rea
             "{}/git/{}/{}.git/info/refs?service=git-upload-pack",
             h.origin, r.owner, r.name
         ))
+        .header("Git-Protocol", "version=2")
         .send()
         .await
         .unwrap();

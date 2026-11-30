@@ -86,6 +86,7 @@ async fn automation_native_outage_retains_authority_error_instead_of_anonymous_c
             "{}/git/{owner}/checkout.git/info/refs?service=git-upload-pack",
             h.origin
         ))
+        .header("Git-Protocol", "version=2")
         .basic_auth("crab", Some(token))
         .send()
         .await

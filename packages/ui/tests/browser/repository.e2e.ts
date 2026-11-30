@@ -846,9 +846,11 @@ test("GitHub paths retain file context, pin permalinks, and restore browser hist
     "Pull requests",
     "Projects",
     "Activity",
-    "Security",
     "Settings",
   ]);
+  await expect(
+    navigation.getByRole("link", { name: "Settings", exact: true }),
+  ).toHaveAttribute("href", "/team/project/settings");
   await expect(
     navigation.getByRole("link", { name: "Pull requests" }),
   ).toHaveAttribute("href", "/team/project/pulls");

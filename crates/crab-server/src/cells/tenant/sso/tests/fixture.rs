@@ -299,7 +299,6 @@ impl Fixture {
             running: Some(running),
         };
         let receipt = fixture.record_test().await;
-        let state = fixture.lifecycle().await;
         use crate::cells::directory::connections::oidc_applications::{self, Application};
         assert!(matches!(
             directory::<oidc_applications::Reserve>(

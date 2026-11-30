@@ -79,6 +79,9 @@ async fn read_org_only_pat_needs_tenant_approval_without_borrowing_a_repository_
             .as_str()
             .unwrap()
             .to_owned();
+    // These addresses must select distinct native Organizations; a shared
+    // handle would query the first Directory claim instead of the other Tenant.
+    assert_ne!(handle, unbound_handle);
     bind(&f, bound).await;
     let response =
         f.h.write(
@@ -98,7 +101,7 @@ async fn read_org_only_pat_needs_tenant_approval_without_borrowing_a_repository_
     assert_eq!(before.as_array().unwrap().len(), 1);
     assert_eq!(before[0]["login"], unbound_handle);
     let hidden = graphql_organization(&f, token, &handle).await;
-    assert!(hidden["data"]["organization"].is_null());
+    assert!(hidden["data"]["organization"].is_null(), "{hidden}");
     assert_eq!(hidden["errors"][0]["type"], "NOT_FOUND");
 
     f.sso(&f.parent, f.tenant.binding, "alice-id").await;
@@ -136,7 +139,10 @@ async fn read_org_only_pat_needs_tenant_approval_without_borrowing_a_repository_
     assert_eq!(own.as_array().unwrap().len(), 1);
     assert_eq!(own[0]["login"], handle);
     let other_hidden = graphql_organization(&f, token, &unbound_handle).await;
-    assert!(other_hidden["data"]["organization"].is_null());
+    assert!(
+        other_hidden["data"]["organization"].is_null(),
+        "{other_hidden}"
+    );
     assert_eq!(other_hidden["errors"][0]["type"], "NOT_FOUND");
 
     let response=f.h.write(Method::POST,
@@ -146,7 +152,7 @@ async fn read_org_only_pat_needs_tenant_approval_without_borrowing_a_repository_
     let hidden = github(&f, token, "/user/orgs").await;
     assert_eq!(hidden, json!([]));
     let hidden = graphql_organization(&f, token, &handle).await;
-    assert!(hidden["data"]["organization"].is_null());
+    assert!(hidden["data"]["organization"].is_null(), "{hidden}");
     assert_eq!(hidden["errors"][0]["type"], "NOT_FOUND");
     assert_eq!(
         f.h.json(&format!("/api/organizations/{bound}"), &f.parent)

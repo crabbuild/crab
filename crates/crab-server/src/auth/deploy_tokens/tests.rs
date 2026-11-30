@@ -398,6 +398,7 @@ async fn admitted_deploy_proof_is_retired_by_exact_native_revoke_without_retirin
     assert_eq!(
         h.http
             .get(&remote)
+            .header("Git-Protocol", "version=2")
             .basic_auth("crab", Some(&tokens[0]))
             .send()
             .await
@@ -408,6 +409,7 @@ async fn admitted_deploy_proof_is_retired_by_exact_native_revoke_without_retirin
     assert_eq!(
         h.http
             .get(&remote)
+            .header("Git-Protocol", "version=2")
             .basic_auth("crab", Some(&tokens[1]))
             .send()
             .await
@@ -475,6 +477,7 @@ async fn deploy_native_outage_retains_authority_error_instead_of_anonymous_crede
             "{}/git/team/private.git/info/refs?service=git-upload-pack",
             h.origin
         ))
+        .header("Git-Protocol", "version=2")
         .basic_auth("crab", Some(token))
         .send()
         .await

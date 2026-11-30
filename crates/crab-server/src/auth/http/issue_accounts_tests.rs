@@ -198,7 +198,7 @@ async fn private_issue_views_follow_account_aliases_and_never_enroll_provider_cl
         .login_bound_account(other_account, &identity.subject, &identity.name)
         .await;
     let route = "/api/repos/team/private/issue-views";
-    let item = json!({"id":Uuid::now_v7(),"name":"Account-owned view","query":"is:issue is:open","sort":"updated","direction":"desc"});
+    let item = json!({"id":Uuid::now_v7(),"name":"Account-owned view","icon":"bookmark","query":"is:issue is:open","sort":"updated","direction":"desc"});
     let create = json!({"version":0,"items":[item]});
     let saved: Value = h
         .write(Method::PUT, route, &original, create.clone())

@@ -66,8 +66,10 @@ pub(crate) async fn bootstrap_on(
         .await
         .unwrap();
     cells.initialize(Address::Organization(id)).await.unwrap();
-    let handle = format!("crab-eng-{}", &id.simple().to_string()[..8]);
-    cells
+    // UUIDv7 prefixes are timestamp bits; use the whole UUID so separate
+    // organizations created in the same clock window cannot share an address.
+    let handle = format!("crab-{}", id.simple());
+    let claimed = cells
         .command::<crate::cells::directory::organizations::ClaimOrganizationHandle>(
             Address::Directory,
             app::mutation_identity().unwrap(),
@@ -77,7 +79,12 @@ pub(crate) async fn bootstrap_on(
             },
         )
         .await
-        .unwrap();
+        .unwrap()
+        .output;
+    assert_eq!(
+        claimed,
+        crate::cells::directory::organizations::HandleClaimOutcome::Claimed
+    );
     cells
         .command::<Bootstrap>(
             Address::Organization(id),
@@ -126,7 +133,7 @@ pub(crate) async fn bootstrap_local(h: &Harness, handle: &str) -> (Uuid, Uuid) {
         .await
         .unwrap();
     cells.initialize(Address::Organization(id)).await.unwrap();
-    cells
+    let claimed = cells
         .command::<crate::cells::directory::organizations::ClaimOrganizationHandle>(
             Address::Directory,
             app::mutation_identity().unwrap(),
@@ -136,7 +143,12 @@ pub(crate) async fn bootstrap_local(h: &Harness, handle: &str) -> (Uuid, Uuid) {
             },
         )
         .await
-        .unwrap();
+        .unwrap()
+        .output;
+    assert_eq!(
+        claimed,
+        crate::cells::directory::organizations::HandleClaimOutcome::Claimed
+    );
     cells
         .command::<Bootstrap>(
             Address::Organization(id),
