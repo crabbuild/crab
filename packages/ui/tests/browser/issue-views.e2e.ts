@@ -396,26 +396,45 @@ test("account switch cannot join a delayed private view response or replay its c
       ),
   );
   await releaseFirst!();
-  await expect(
-    page.getByRole("list", { name: "Saved issue views" }),
-  ).toBeVisible();
+  const savedView = page.getByRole("combobox", {
+    name: "Saved view",
+    exact: true,
+  });
+  await expect(savedView).toBeVisible();
+  await expect.poll(() => secondReads).toBeGreaterThan(0);
   await expect(
     page.getByText("First account private search", { exact: true }),
   ).toHaveCount(0);
+  await savedView.click();
   await expect(
-    page.getByRole("link", { name: "Second account view", exact: true }),
+    page.getByRole("option", {
+      name: "First account private search",
+      exact: true,
+    }),
+  ).toHaveCount(0);
+  await expect(
+    page.getByRole("option", { name: "Second account view", exact: true }),
   ).toBeVisible();
-  expect(secondReads).toBeGreaterThan(0);
   await page
-    .getByRole("button", { name: "Edit view Second account view" })
+    .getByRole("option", { name: "Second account view", exact: true })
     .click();
+  await expect(savedView).toContainText("Second account view");
+  await page.getByRole("button", { name: "Save view", exact: true }).click();
+  await expect(page.getByLabel("View name", { exact: true })).toHaveValue(
+    "Second account view",
+  );
   await page
     .getByLabel("View name", { exact: true })
     .fill("Second account edited view");
-  await page.getByRole("button", { name: "Save view", exact: true }).click();
+  await page
+    .getByRole("dialog")
+    .getByRole("button", { name: "Save view", exact: true })
+    .click();
+  await expect(page.getByRole("dialog")).toHaveCount(0);
+  await expect(savedView).toContainText("Second account edited view");
   await expect(
-    page.getByRole("link", { name: "Second account edited view", exact: true }),
-  ).toBeVisible();
+    page.getByText("First account private search", { exact: true }),
+  ).toHaveCount(0);
   expect(writes).toHaveLength(1);
   expect(writes[0].items.map((view) => view.id)).toEqual([
     "01900000-0000-7000-8000-000000000602",
