@@ -102,7 +102,11 @@ export function CodeSymbolDetails({
     const lang = file.lang ?? getFiletypeFromFileName(file.name);
     // Highlight the whole file once so multiline syntax keeps its context.
     // Reference clicks reuse these tokens and the source viewer's highlighter.
-    getSharedHighlighter({ themes: [theme], langs: [lang] })
+    getSharedHighlighter({
+      themes: [theme],
+      langs: [lang],
+      preferredHighlighter: "highlights",
+    })
       .then((highlighter) => {
         if (cancelled) return;
         const { tokens } = highlighter.codeToTokens(file.contents, {

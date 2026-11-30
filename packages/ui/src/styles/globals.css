@@ -5,7 +5,6 @@
 @import "./theme.css";
 
 @source "../../node_modules/streamdown/dist/*.js";
-@source "../../node_modules/@streamdown/code/dist/*.js";
 
 @custom-variant dark (&:is(.dark *));
 
@@ -779,7 +778,7 @@ main {
 }
 .change-tree-shell {
   display: grid;
-  grid-template-rows: auto minmax(0, 1fr);
+  grid-template-rows: auto auto minmax(0, 1fr);
   min-height: 0;
   height: 100%;
 }
@@ -798,13 +797,15 @@ main {
   gap: --spacing(0.5);
   min-width: 0;
 }
-.change-tree-kicker {
-  color: var(--muted-foreground);
-  font-size: var(--text-xs);
-  font-weight: 700;
-  letter-spacing: 0.08em;
-  line-height: 1.2;
-  text-transform: uppercase;
+.change-tree-controls {
+  display: grid;
+  gap: --spacing(1);
+  padding: --spacing(2) --spacing(3);
+}
+.change-tree-actions {
+  display: flex;
+  justify-content: space-between;
+  gap: --spacing(1);
 }
 .change-tree-header strong {
   font-size: var(--text-sm);
@@ -823,15 +824,17 @@ main {
   --trees-accent-override: var(--info);
   --trees-bg-override: var(--muted);
   --trees-bg-muted-override: var(--secondary);
+  --trees-selected-bg-override: var(--secondary);
+  --trees-selected-fg-override: var(--foreground);
   --trees-border-color-override: var(--border);
   --trees-fg-override: var(--foreground);
   --trees-fg-muted-override: var(--muted-foreground);
   --trees-font-family-override: var(--font-sans);
   --trees-font-size-override: var(--text-sm);
   --trees-focus-ring-color-override: var(--ring);
-  --trees-git-added-color-override: var(--foreground);
-  --trees-git-deleted-color-override: var(--foreground);
-  --trees-git-modified-color-override: var(--foreground);
+  --trees-git-added-color-override: var(--success);
+  --trees-git-deleted-color-override: var(--destructive);
+  --trees-git-modified-color-override: var(--info);
   --trees-item-margin-x-override: 0px;
   --trees-item-padding-x-override: 6px;
 }

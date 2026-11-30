@@ -1,6 +1,11 @@
 import type { CSSProperties } from "react";
 
 export const codeThemeChoices = {
+  pierre: {
+    label: "Pierre",
+    description: "Highlights’ native code and diff colors",
+    themes: { light: "pierre-light", dark: "pierre-dark" },
+  },
   github: {
     label: "GitHub",
     description: "GitHub’s familiar syntax colors",

@@ -1,7 +1,17 @@
-import { compareFileItems } from "@/features/repository/tree/sort";
 import { type Change } from "@/lib/api";
-import type { FileTreeRowDecorationContext, GitStatus } from "@pierre/trees";
-import { FileTree, useFileTree } from "@pierre/trees/react";
+import {
+  prepareFileTreeInput,
+  type FileTreeRowDecorationContext,
+  type GitStatus,
+} from "@pierre/trees";
+import { FileTree, useFileTree, useFileTreeSearch } from "@pierre/trees/react";
+import { Button } from "@/components/ui/button";
+import {
+  InputGroup,
+  InputGroupAddon,
+  InputGroupInput,
+} from "@/components/ui/input-group";
+import { SearchIcon } from "@primer/octicons-react";
 import { useLayoutEffect, useMemo, useRef } from "react";
 import type { DiffReviewState } from "./model";
 
@@ -30,7 +40,12 @@ export function ChangeTree({
   pathsRef.current = paths;
   const treeInput = useMemo(
     () => ({
-      paths: changes.map((change) => change.path),
+      preparedInput: prepareFileTreeInput(
+        changes.map((change) => change.path),
+        {
+          flattenEmptyDirectories: false,
+        },
+      ),
       gitStatus: changes.map((change) => ({
         path: change.path,
         status: changeStatus(change.kind),
@@ -79,8 +94,12 @@ export function ChangeTree({
     density: "default",
     itemHeight: 32,
     icons: "complete",
+    search: true,
+    fileTreeSearchMode: "hide-non-matches",
+    searchBlurBehavior: "retain",
     renderRowDecoration,
     unsafeCSS: `
+      [data-file-tree-search-container] { display: none; }
       [data-item-section="decoration"] {
         color: var(--trees-fg);
         font-size: 11px;
@@ -90,31 +109,45 @@ export function ChangeTree({
     `,
     renaming: false,
     dragAndDrop: false,
-    sort: (left, right) =>
-      compareFileItems(
-        left.basename,
-        left.isDirectory,
-        right.basename,
-        right.isDirectory,
-      ),
     onSelectionChange(selectedPaths) {
       if (syncingSelection.current) return;
       const change = pathsRef.current.get(selectedPaths[0] ?? "");
       if (change) select.current(change);
     },
   });
+  const search = useFileTreeSearch(model);
+  function setExpanded(expanded: boolean) {
+    const directories = new Set<string>();
+    for (const path of treeInput.preparedInput.paths) {
+      let end = path.lastIndexOf("/");
+      while (end >= 0) {
+        directories.add(path.slice(0, end + 1));
+        end = path.lastIndexOf("/", end - 1);
+      }
+    }
+    for (const path of directories) {
+      const item = model.getItem(path);
+      if (item && "expand" in item) {
+        if (expanded) item.expand();
+        else item.collapse();
+      }
+    }
+  }
   useLayoutEffect(() => {
     syncingSelection.current = true;
     if (previousInput.current !== treeInput) {
-      model.resetPaths(treeInput.paths);
+      model.resetPaths({ preparedInput: treeInput.preparedInput });
       model.setGitStatus(treeInput.gitStatus);
       previousInput.current = treeInput;
     }
     if (selected && model.getSelectedPaths()[0] !== selected) {
+      // Review-thread jumps must reveal their file even with a filtered tree.
+      model.setSearch(null);
       for (const path of model.getSelectedPaths()) {
         if (path !== selected) model.getItem(path)?.deselect();
       }
       model.getItem(selected)?.select();
+      model.scrollToPath(selected, { offset: "nearest" });
     }
     syncingSelection.current = false;
   }, [model, selected, treeInput]);
@@ -122,17 +155,57 @@ export function ChangeTree({
     <div className="change-tree-shell">
       <header className="change-tree-header">
         <div>
-          <span className="change-tree-kicker">
-            {review ? "Review files" : "Changed files"}
-          </span>
-          <strong>
+          <strong>{review ? "Review files" : "Changed files"}</strong>
+          <span className="change-tree-hint">
             {changes.length} {changes.length === 1 ? "file" : "files"}
-          </strong>
+          </span>
         </div>
-        {review && (
-          <span className="change-tree-hint">Select a file to jump</span>
-        )}
       </header>
+      <div className="change-tree-controls">
+        <InputGroup>
+          <InputGroupAddon>
+            <SearchIcon aria-hidden="true" />
+          </InputGroupAddon>
+          <InputGroupInput
+            type="search"
+            aria-label="Find in changed file tree"
+            placeholder="Find in file tree…"
+            value={search.value}
+            onChange={(event) => search.setValue(event.target.value)}
+            onKeyDown={(event) => {
+              if (event.key === "Escape") search.setValue(null);
+              if (event.key === "ArrowDown" || event.key === "Enter") {
+                event.preventDefault();
+                search.focusNextMatch();
+              }
+            }}
+          />
+        </InputGroup>
+        <div className="change-tree-actions">
+          <Button
+            variant="ghost"
+            size="sm"
+            onClick={() => setExpanded(true)}
+            disabled={!!search.value}
+          >
+            Expand all
+          </Button>
+          <Button
+            variant="ghost"
+            size="sm"
+            onClick={() => setExpanded(false)}
+            disabled={!!search.value}
+          >
+            Collapse all
+          </Button>
+        </div>
+        {search.value && (
+          <p className="change-tree-hint" role="status">
+            {search.matchingPaths.filter((path) => paths.has(path)).length}{" "}
+            matching files
+          </p>
+        )}
+      </div>
       <FileTree
         model={model}
         className="change-file-tree"

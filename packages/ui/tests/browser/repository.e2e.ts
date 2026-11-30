@@ -1165,6 +1165,58 @@ test("commit page keeps a sticky file tree beside independently scrolling diffs"
   await expectNoAccessibilityViolations(page);
 });
 
+test("changed file tree searches nested paths and restores collapsed navigation", async ({
+  page,
+}, info) => {
+  await page.goto(`/team/project/commit/${oid}`);
+  const tree = page.locator(".change-file-tree");
+  const search = page.getByRole("searchbox", {
+    name: "Find in changed file tree",
+  });
+  await page.getByRole("button", { name: "Collapse all", exact: true }).click();
+  await expect(
+    tree.getByRole("treeitem", { name: "src", exact: true }),
+  ).toHaveAttribute("aria-expanded", "false");
+  await expect(
+    tree.getByRole("treeitem", { name: "new.ts", exact: true }),
+  ).toHaveCount(0);
+  await search.fill("new.ts");
+  await expect(
+    tree.getByRole("treeitem", { name: "new.ts", exact: true }),
+  ).toBeVisible();
+  await expect(
+    tree.getByRole("treeitem", { name: "old.md", exact: true }),
+  ).toHaveCount(0);
+  await expect(
+    page.getByRole("status").filter({ hasText: "1 matching files" }),
+  ).toBeVisible();
+  await search.fill("no-match");
+  await expect(
+    page.getByRole("status").filter({ hasText: "0 matching files" }),
+  ).toBeVisible();
+  await search.press("Escape");
+  await page.getByRole("button", { name: "Expand all", exact: true }).click();
+  await expect(
+    tree.getByRole("treeitem", { name: "new.ts", exact: true }),
+  ).toBeVisible();
+  const errors: string[] = [];
+  page.on("pageerror", (error) => errors.push(error.message));
+  await tree.getByRole("treeitem", { name: "new.ts", exact: true }).click();
+  await expect(
+    page.locator(
+      `#changed-file-${pathHex("src/lib/new.ts")} diffs-container [data-code]`,
+    ),
+  ).toBeVisible();
+  for (const theme of ["light", "dark"] as const) {
+    await selectTheme(page, theme);
+    await expectNoAccessibilityViolations(page);
+    await page.screenshot({
+      path: info.outputPath(`changed-tree-${theme}.png`),
+    });
+  }
+  expect(errors).toEqual([]);
+});
+
 test("overview groups files with their commit and opens the tree when navigating", async ({
   context,
   page,
@@ -3553,6 +3605,67 @@ test("inline file creation keeps editor settings and drafts through preview and 
         }),
     ).toBe(true);
   }
+});
+
+test("source editor recolors live edits, filename changes and themes without losing undo", async ({
+  page,
+}, info) => {
+  const errors: string[] = [];
+  page.on("pageerror", (error) => errors.push(error.message));
+  await page.goto("/team/project/new/main/src");
+  const filename = page.getByRole("textbox", {
+    name: "File name",
+    exact: true,
+  });
+  const editor = page.getByRole("textbox", {
+    name: "File content",
+    exact: true,
+  });
+  await filename.fill("example.ts");
+  const draft =
+    'const title = "🦀 Crab";\n/* comment\ncontinued */\nconst count = 42;';
+  await editor.fill(draft);
+  const colors = () =>
+    editor
+      .locator(".cm-line span[style]")
+      .evaluateAll((nodes) =>
+        nodes.map((node) => getComputedStyle(node).color),
+      );
+  await expect
+    .poll(async () => new Set(await colors()).size)
+    .toBeGreaterThan(2);
+  const light = await colors();
+  await editor.press("ControlOrMeta+End");
+  await editor.press("Enter");
+  await editor.pressSequentially("const ready = true;");
+  await expect(
+    editor.locator(".cm-line").last().locator("span[style]"),
+  ).not.toHaveCount(0);
+  await editor.press("ControlOrMeta+z");
+  await expect(editor).not.toContainText("const ready = true;");
+  await filename.fill("example.txt");
+  await expect.poll(async () => new Set(await colors()).size).toBe(1);
+  await filename.fill("example.ts");
+  await expect
+    .poll(async () => new Set(await colors()).size)
+    .toBeGreaterThan(2);
+  await selectTheme(page, "dark");
+  await expect.poll(colors).not.toEqual(light);
+  await editor.focus();
+  await editor.press("ControlOrMeta+Shift+z");
+  await expect(editor).toContainText("const ready = true;");
+  await page.getByRole("tab", { name: "Preview", exact: true }).click();
+  await expect(page.locator(".file-code-preview [data-code]")).toContainText(
+    "const ready = true;",
+  );
+  await page.getByRole("tab", { name: "Edit", exact: true }).click();
+  for (const width of [1440, 600]) {
+    await page.setViewportSize({ width, height: 1000 });
+    await page.screenshot({
+      path: info.outputPath(`source-editor-dark-${width}.png`),
+    });
+  }
+  expect(errors).toEqual([]);
 });
 
 test("file-tree add menu commits a file and keeps GitHub control spacing", async ({
