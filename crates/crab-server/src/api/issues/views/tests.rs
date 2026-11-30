@@ -104,20 +104,48 @@ async fn invalid_or_foreign_scoped_views_do_not_change_saved_state() {
     let too_many: Vec<_> = (0..25).map(|_| view(Uuid::now_v7())).collect();
     let mut invalid_sort = item.clone();
     invalid_sort["sort"] = json!("unsupported");
-    for body in [
-        json!({"version":0,"items":[invalid_query]}),
-        json!({"version":0,"items":[invalid_name]}),
-        json!({"version":0,"items":[invalid_sort]}),
-        json!({"version":0,"items":[nil_id]}),
-        json!({"version":0,"items":[long_name]}),
-        json!({"version":0,"items":[long_query]}),
-        json!({"version":0,"items":too_many}),
-        json!({"version":0,"items":[item,item]}),
-        json!({"version":0,"items":[],"repository":Uuid::now_v7()}),
+    // Axum rejects JSON schema errors before native domain validation.
+    for (body, status) in [
+        (
+            json!({"version":0,"items":[invalid_query]}),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            json!({"version":0,"items":[invalid_name]}),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            json!({"version":0,"items":[invalid_sort]}),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+        (
+            json!({"version":0,"items":[nil_id]}),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            json!({"version":0,"items":[long_name]}),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            json!({"version":0,"items":[long_query]}),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            json!({"version":0,"items":too_many}),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            json!({"version":0,"items":[item,item]}),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            json!({"version":0,"items":[],"repository":Uuid::now_v7()}),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
     ] {
         assert_eq!(
             h.write(Method::PUT, ROUTE, &alice, body).await.status(),
-            StatusCode::BAD_REQUEST
+            status
         );
     }
     assert_eq!(
