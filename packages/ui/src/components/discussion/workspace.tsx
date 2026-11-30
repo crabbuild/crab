@@ -18,8 +18,16 @@ import {
   GitPullRequestIcon,
   TagIcon,
   MilestoneIcon,
+  ProjectIcon,
 } from "@primer/octicons-react";
-import { PanelLeftCloseIcon, PanelLeftOpenIcon } from "lucide-react";
+import {
+  AtSignIcon,
+  BookmarkIcon,
+  ClockIcon,
+  PanelLeftCloseIcon,
+  PanelLeftOpenIcon,
+} from "lucide-react";
+import { inboxHref } from "@/features/notifications/filters";
 import { Button } from "@/components/ui/button";
 import {
   Tooltip,
@@ -70,7 +78,7 @@ export function DiscussionWorkspace({
 }: {
   repo: Repository;
   url: URL;
-  view: "issues" | "pulls" | "labels" | "milestones";
+  view: "issues" | "pulls" | "labels" | "milestones" | "issue-views";
   showNavigation: boolean;
   children: ReactNode;
 }) {
@@ -124,22 +132,36 @@ export function DiscussionWorkspace({
       ? selection.reviewRequested
       : undefined;
   const root = pulls ? "pulls" : "issues";
+  const recent =
+    !pulls &&
+    view === "issues" &&
+    query === "is:issue is:open" &&
+    url.searchParams.get("sort") === "updated" &&
+    (url.searchParams.get("direction") ?? "desc") === "desc";
   const links = [
     {
-      view: pulls ? "pulls" : "issues",
       label: pulls ? "Pull requests" : "Issues",
       Icon: pulls ? GitPullRequestIcon : IssueOpenedIcon,
       active:
         view === root &&
+        !recent &&
         ((mine === false && assigned === false && reviewRequested === false) ||
           (!url.searchParams.get("q") &&
             mine !== true &&
             assigned !== true &&
             reviewRequested !== true)),
-      query: undefined,
+      href: repoHref(repo, { view: root }),
     },
     {
-      view: root,
+      label: "Assigned to me",
+      Icon: PersonIcon,
+      active: view === root && assigned === true && reviewRequested !== true,
+      href: repoHref(repo, {
+        view: root,
+        q: pulls ? "assignee:@me is:open" : "is:issue assignee:@me is:open",
+      }),
+    },
+    {
       label: pulls ? "Authored by me" : "Created by me",
       Icon: PencilIcon,
       active:
@@ -147,39 +169,76 @@ export function DiscussionWorkspace({
         mine === true &&
         assigned !== true &&
         reviewRequested !== true,
-      query: pulls ? "author:@me is:open" : "is:issue author:@me is:open",
-    },
-    {
-      view: root,
-      label: "Assigned to me",
-      Icon: PersonIcon,
-      active: view === root && assigned === true && reviewRequested !== true,
-      query: pulls ? "assignee:@me is:open" : "is:issue assignee:@me is:open",
+      href: repoHref(repo, {
+        view: root,
+        q: pulls ? "author:@me is:open" : "is:issue author:@me is:open",
+      }),
     },
     ...(pulls
       ? [
           {
-            view: root,
             label: "Review requests",
             Icon: CircleIcon,
             active: view === root && reviewRequested === true,
-            query: "is:open review-requested:@me",
+            href: repoHref(repo, {
+              view: root,
+              q: "is:open review-requested:@me",
+            }),
+          },
+        ]
+      : [
+          {
+            label: "Mentioned",
+            Icon: AtSignIcon,
+            active: false,
+            href: inboxHref({
+              view: "all",
+              repository: repo.id,
+              reason: "mention",
+              kind: "issue",
+            }),
+          },
+          {
+            label: "Recent activity",
+            Icon: ClockIcon,
+            active: recent,
+            href: repoHref(repo, {
+              view: "issues",
+              q: "is:issue is:open",
+              sort: "updated",
+              direction: "desc",
+            }),
+          },
+        ]),
+  ];
+  const planning = [
+    ...(!pulls
+      ? [
+          {
+            label: "Views",
+            Icon: BookmarkIcon,
+            active: view === "issue-views",
+            href: repoHref(repo, { view: "issue-views" }),
           },
         ]
       : []),
     {
-      view: "milestones",
+      label: "Projects",
+      Icon: ProjectIcon,
+      active: false,
+      href: repoHref(repo, { view: "projects" }),
+    },
+    {
       label: "Milestones",
       Icon: MilestoneIcon,
       active: view === "milestones",
-      query: undefined,
+      href: repoHref(repo, { view: "milestones" }),
     },
     {
-      view: "labels",
       label: "Labels",
       Icon: TagIcon,
       active: view === "labels",
-      query: undefined,
+      href: repoHref(repo, { view: "labels" }),
     },
   ];
   return (
@@ -191,23 +250,41 @@ export function DiscussionWorkspace({
           aria-label={label}
         >
           <nav id={id} aria-label={label}>
-            {links.map(({ view: target, label, Icon, active, query }) => (
-              <Tooltip key={label}>
-                <TooltipTrigger asChild>
-                  <Link
-                    className={active ? "active" : ""}
-                    aria-label={label}
-                    aria-current={active ? "page" : undefined}
-                    href={repoHref(repo, { view: target, q: query })}
-                  >
-                    <Icon aria-hidden="true" />
-                    <span className="discussion-sidebar-label">{label}</span>
-                  </Link>
-                </TooltipTrigger>
-                {collapsed && (
-                  <TooltipContent side="right">{label}</TooltipContent>
-                )}
-              </Tooltip>
+            {[
+              { label: "Discussion filters", items: links },
+              { label: "Planning", items: planning },
+            ].map((group) => (
+              <div
+                className="discussion-sidebar-group"
+                role="group"
+                aria-label={group.label}
+                key={group.label}
+              >
+                {group.items.map(({ label, Icon, active, href }) => (
+                  <Tooltip key={label}>
+                    <TooltipTrigger asChild>
+                      <Link
+                        className={active ? "active" : ""}
+                        aria-label={label}
+                        aria-current={active ? "page" : undefined}
+                        href={href}
+                      >
+                        <Icon
+                          size={16}
+                          className="size-4 shrink-0"
+                          aria-hidden="true"
+                        />
+                        <span className="discussion-sidebar-label">
+                          {label}
+                        </span>
+                      </Link>
+                    </TooltipTrigger>
+                    {collapsed && (
+                      <TooltipContent side="right">{label}</TooltipContent>
+                    )}
+                  </Tooltip>
+                ))}
+              </div>
             ))}
           </nav>
           <Tooltip>

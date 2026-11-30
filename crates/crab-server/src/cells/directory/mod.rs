@@ -27,6 +27,7 @@ pub(crate) use search::{
     CompleteHandles, MentionCandidate, MentionCandidates, MentionSearch, ResolveHandleAccounts,
     validate_handle_prefix,
 };
+pub(crate) mod issue_views;
 pub(crate) mod notifications;
 pub(crate) mod organizations;
 mod profiles;
@@ -344,6 +345,7 @@ pub(in crate::cells) fn dispatch_read(
         notifications::ResolveHandlesAt::ID => {
             invoke_read::<notifications::ResolveHandlesAt>(context, input)
         }
+        issue_views::ListViews::ID => invoke_read::<issue_views::ListViews>(context, input),
         saved_replies::ListSavedReplies::ID => {
             invoke_read::<saved_replies::ListSavedReplies>(context, input)
         }
@@ -443,6 +445,9 @@ pub(in crate::cells) fn dispatch_mutation(
         }
         #[cfg(test)]
         notifications::AgeFiled::ID => invoke_mutation::<notifications::AgeFiled>(context, input),
+        issue_views::ReplaceViews::ID => {
+            invoke_mutation::<issue_views::ReplaceViews>(context, input)
+        }
         saved_replies::PutSavedReply::ID => {
             invoke_mutation::<saved_replies::PutSavedReply>(context, input)
         }

@@ -219,6 +219,13 @@ reviews and inline conversations. Renaming keeps the actor UUID and historical
 source attribution. Prepare Directory before serving these responses; missing
 preparation produces a visible error, and profiles grant no access.
 
+Issue navigation separates personal filters from Views, Projects, Milestones and
+Labels. Views save each account’s issue queries, sort and direction in native
+Directory storage; they remain private and sync across browser sessions.
+Version checks reject concurrent edits without discarding the draft. Mentioned
+opens repository-scoped mention notifications; Recent activity sorts open issues
+by latest update.
+
 Issue and PR lists include a searchable Labels menu with colors, descriptions,
 multiple selections, exclusions and a no-label option. Choosing labels requires
 all selected labels; Alt+click or Alt+Enter toggles exclusion. The menu stays

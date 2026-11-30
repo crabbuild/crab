@@ -1,4 +1,21 @@
 import RepositorySecurity from "./security";
+import {
+  SettingsIcon,
+  ShieldIcon,
+  GitBranchIcon,
+  ListChecksIcon,
+  SlidersHorizontalIcon,
+  UsersIcon,
+  PlugIcon,
+  WebhookIcon,
+  KeyRoundIcon,
+  UsersRoundIcon,
+  AtSignIcon,
+} from "lucide-react";
+import {
+  SettingsNav,
+  type SettingsNavGroup,
+} from "@/components/navigation/settings-nav";
 import { Link } from "@/components/navigation/link";
 import type { OrganizationView, Session } from "@/lib/contracts";
 import type { Refs, Repository } from "@/lib/api";
@@ -13,6 +30,19 @@ import { RepositoryProperties } from "../organizations/repository-properties";
 import { RepositoryRulesets } from "./rulesets";
 import { RepositoryTeamSettings } from "./team-access";
 import { OutboundWebhooks } from "./webhooks";
+
+type Section =
+  | "security"
+  | "general"
+  | "branches"
+  | "properties"
+  | "members"
+  | "integrations"
+  | "webhooks"
+  | "deploy-tokens"
+  | "rulesets"
+  | "mentions"
+  | "team-access";
 
 export function Settings({
   repo,
@@ -30,18 +60,7 @@ export function Settings({
   ownership?: OrganizationView;
   refs: Refs;
   csrf: string;
-  section:
-    | "security"
-    | "general"
-    | "branches"
-    | "properties"
-    | "members"
-    | "integrations"
-    | "webhooks"
-    | "deploy-tokens"
-    | "rulesets"
-    | "mentions"
-    | "team-access";
+  section: Section;
   identity: Session["user"];
   onDefaultChanged: () => void;
   onRepositoryChanged: () => void;
@@ -49,112 +68,91 @@ export function Settings({
   const organization =
     identity && repo.can_admin ? repo.organization_id : undefined;
   const teamSection = section === "team-access";
+  const items = [
+    {
+      id: "general",
+      label: "General",
+      Icon: SettingsIcon,
+      show: repo.can_admin || repo.can_maintain,
+    },
+    { id: "security", label: "Security", Icon: ShieldIcon, show: true },
+    {
+      id: "branches",
+      label: "Branches",
+      Icon: GitBranchIcon,
+      show: repo.can_admin,
+    },
+    {
+      id: "rulesets",
+      label: "Rulesets",
+      Icon: ListChecksIcon,
+      show: repo.can_admin,
+    },
+    {
+      id: "properties",
+      label: "Properties",
+      Icon: SlidersHorizontalIcon,
+      show: repo.can_admin && !!repo.organization_id,
+    },
+    { id: "members", label: "Members", Icon: UsersIcon, show: repo.can_admin },
+    {
+      id: "integrations",
+      label: "Integrations",
+      Icon: PlugIcon,
+      show: repo.can_admin,
+    },
+    {
+      id: "webhooks",
+      label: "Webhooks",
+      Icon: WebhookIcon,
+      show: repo.can_admin,
+    },
+    {
+      id: "deploy-tokens",
+      label: "Deploy tokens",
+      Icon: KeyRoundIcon,
+      show: repo.can_admin && !!identity,
+    },
+    {
+      id: "team-access",
+      label: "Team access",
+      Icon: UsersRoundIcon,
+      show: repo.can_admin && ownership?.role === "owner",
+    },
+    {
+      id: "mentions",
+      label: "Team mentions",
+      Icon: AtSignIcon,
+      show: repo.can_admin,
+    },
+  ] satisfies (Omit<SettingsNavGroup<Section>["items"][number], "href"> & {
+    show: boolean | undefined;
+  })[];
+  const navigation: SettingsNavGroup<Section>[] = [
+    {
+      items: items
+        .filter((item) => item.show)
+        .map(({ id, label, Icon }) => ({
+          id,
+          label,
+          Icon,
+          href: repoHref(repo, {
+            view: "settings",
+            section: id === "general" ? undefined : id,
+          }),
+        })),
+    },
+  ];
   return (
     <div className="settings-layout">
-      <nav className="settings-nav" aria-label="Repository settings">
+      <div className="settings-nav">
         <strong>Settings</strong>
-        {(repo.can_admin || repo.can_maintain) && (
-          <Link
-            className={section === "general" ? "active" : ""}
-            aria-current={section === "general" ? "page" : undefined}
-            href={repoHref(repo, { view: "settings" })}
-          >
-            General
-          </Link>
-        )}
-        <Link
-          className={section === "security" ? "active" : ""}
-          aria-current={section === "security" ? "page" : undefined}
-          href={repoHref(repo, { view: "settings", section: "security" })}
-        >
-          Security
-        </Link>
-        {repo.can_admin && (
-          <>
-            <Link
-              className={section === "branches" ? "active" : ""}
-              aria-current={section === "branches" ? "page" : undefined}
-              href={repoHref(repo, { view: "settings", section: "branches" })}
-            >
-              Branches
-            </Link>
-            <Link
-              className={section === "rulesets" ? "active" : ""}
-              aria-current={section === "rulesets" ? "page" : undefined}
-              href={repoHref(repo, { view: "settings", section: "rulesets" })}
-            >
-              Rulesets
-            </Link>
-            {repo.organization_id && (
-              <Link
-                className={section === "properties" ? "active" : ""}
-                aria-current={section === "properties" ? "page" : undefined}
-                href={repoHref(repo, {
-                  view: "settings",
-                  section: "properties",
-                })}
-              >
-                Properties
-              </Link>
-            )}
-            <Link
-              className={section === "members" ? "active" : ""}
-              aria-current={section === "members" ? "page" : undefined}
-              href={repoHref(repo, { view: "settings", section: "members" })}
-            >
-              Members
-            </Link>
-            <Link
-              className={section === "integrations" ? "active" : ""}
-              aria-current={section === "integrations" ? "page" : undefined}
-              href={repoHref(repo, {
-                view: "settings",
-                section: "integrations",
-              })}
-            >
-              Integrations
-            </Link>
-            <Link
-              className={section === "webhooks" ? "active" : ""}
-              aria-current={section === "webhooks" ? "page" : undefined}
-              href={repoHref(repo, { view: "settings", section: "webhooks" })}
-            >
-              Webhooks
-            </Link>
-            {identity && (
-              <Link
-                className={section === "deploy-tokens" ? "active" : ""}
-                aria-current={section === "deploy-tokens" ? "page" : undefined}
-                href={repoHref(repo, {
-                  view: "settings",
-                  section: "deploy-tokens",
-                })}
-              >
-                Deploy tokens
-              </Link>
-            )}
-            {ownership?.role === "owner" && (
-              <Link
-                className={teamSection ? "active" : ""}
-                aria-current={teamSection ? "page" : undefined}
-                href={repoHref(repo, {
-                  view: "settings",
-                  section: "team-access",
-                })}
-              >
-                Team access
-              </Link>
-            )}
-            <Link
-              className={section === "mentions" ? "active" : ""}
-              aria-current={section === "mentions" ? "page" : undefined}
-              href={repoHref(repo, { view: "settings", section: "mentions" })}
-            >
-              Team mentions
-            </Link>
-          </>
-        )}
-      </nav>
+        <SettingsNav
+          label="Repository settings"
+          active={section}
+          groups={navigation}
+        />
+      </div>
       {section === "security" ? (
         <RepositorySecurity repo={repo} refs={refs} url={url} />
       ) : !repo.can_admin && !(section === "general" && repo.can_maintain) ? (

@@ -4683,6 +4683,32 @@ bare array; update all native peers together. No older-output reader is supporte
 Integration-account author syntax, mention search predicates and complete
 involvement predicates remain open.
 
+### Save private issue views
+
+`GET /api/repos/{owner}/{name}/issue-views` returns `{version, items}` for the
+current qualified account and immutable repository UUID. Each item contains
+`{id, name, query, sort, direction}`. `PUT` replaces that collection with the
+expected `version`; an exact retry recovers a completed write, and a stale
+change returns `409`. JSON schema mismatches return `422`; invalid names,
+queries or collection limits return `400`. Deleting the last view retains the collection version so
+an older request cannot recreate it.
+
+A signed-in repository reader may save up to 24 views per repository, without
+public profile enrollment or write access. IDs must be unique nonnil UUIDs;
+names are 1–80 characters without controls or surrounding whitespace. Queries
+use the existing 256-character discussion search grammar; sort and direction
+use the same enums as issue lists. Account and repository scope are derived
+from authentication and the route, never accepted from the request body.
+Storage uses native Directory documents and needs no schema migration or
+discussion-index rebuild. Update native peers together.
+
+The Issues sidebar groups Assigned to me, Created by me, Mentioned and Recent
+activity above Views, Projects, Milestones and Labels. Mentioned opens the
+repository’s issue mention notifications, since mention search predicates remain
+unfinished. Recent activity sorts open issues by latest update. Save view copies
+the current query, sort and direction; opening a saved view applies those values
+to the normal issue list. Views stay private to the account across devices.
+
 The shared Author menu uses `GET .../discussion-search/authors` with `query` and
 `search`. It searches registered public usernames by prefix, ignoring ASCII case
 and an optional leading `@`; it does not resolve display names or infer accounts

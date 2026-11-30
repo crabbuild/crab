@@ -120,6 +120,8 @@ export function repoHref(
     suffix = `/commit/${revision}`;
   } else if (view === "fork-compare") {
     suffix = `/fork-compare${rev ? `/${revision}` : ""}`;
+  } else if (view === "issue-views") {
+    suffix = "/issues/views";
   } else if (view === "issues") {
     suffix = `/issues${issue ? `/${encodeURIComponent(issue)}` : ""}`;
   } else if (view === "pulls") {
@@ -263,6 +265,8 @@ export function repositoryRoute(url: URL, refs?: Refs): RepositoryRoute | null {
       url.searchParams.has("state")
     )
       return null;
+    if (page === "issues" && tail.length === 1 && tail[0] === "views")
+      return { ...route, view: "issue-views" };
     if (page === "issues" && tail.length <= 1)
       return {
         ...route,

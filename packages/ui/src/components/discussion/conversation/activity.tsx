@@ -1,6 +1,5 @@
 import { timestamp } from "../time";
-import { HistoryIcon } from "@primer/octicons-react";
-import { PinIcon, PinOffIcon } from "lucide-react";
+import { HistoryIcon, PinIcon, PinOffIcon } from "lucide-react";
 import { Author } from "../author";
 import { Link } from "@/components/navigation/link";
 import { repoHref } from "@/lib/repository-route";
@@ -187,7 +186,7 @@ export function ActivityItem({
       hidden={hidden}
       data-activity-number={event.number}
     >
-      <Icon aria-hidden="true" />
+      <Icon size={16} className="size-4 shrink-0" aria-hidden="true" />
       <div>
         <strong>
           <Author author={event.actor} />

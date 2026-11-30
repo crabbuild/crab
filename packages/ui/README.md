@@ -271,6 +271,13 @@ moves, so timing details cannot shift a clicked control.
 Both lists group reaction sorting under **Sort → Reactions**. Arrow Right/Left
 enters/leaves the submenu; Escape dismisses the menu. Sorting retains the query
 and direction and discards the previous page cursor.
+Issue navigation separates personal filters from Views, Projects, Milestones
+and Labels. Save view stores the current query, sort and direction in the
+account’s private server-backed collection for this repository. Views supports
+create, edit, open and delete across sessions; conflicting edits retain the
+draft until the user discards it and reloads. Mentioned opens repository-scoped
+issue mention notifications; Recent activity sorts open issues by latest update.
+
 State navigation and filter menus use joined buttons, with horizontal scrolling
 for filters on narrow screens. Personal navigation uses a pencil for authored
 work and a person for assignments. Shared Markdown editors retain their header

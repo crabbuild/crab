@@ -324,3 +324,36 @@ test("inline review activity links remain distinguishable in dark mode", async (
   await expectNoAccessibilityViolations(page);
   expect(unexpected).toEqual([]);
 });
+
+test("pin and history events share one icon family and size", async ({
+  page,
+}) => {
+  const unexpected = await repository(page);
+  await page.route("**/api/repos/team/project/activity?**", (route) =>
+    route.fulfill({
+      json: {
+        items: [
+          { ...event(2, "created"), action: { kind: "pinned" } },
+          event(1, "created"),
+        ],
+        next: null,
+      },
+    }),
+  );
+  await page.goto("/team/project/activity");
+  const icons = page.locator(".activity-events > .conversation-activity > svg");
+  await expect(icons).toHaveCount(2);
+  expect(
+    await icons.evaluateAll((elements) =>
+      elements.map((e) => ({
+        width: e.getBoundingClientRect().width,
+        height: e.getBoundingClientRect().height,
+        lucide: e.classList.contains("lucide"),
+      })),
+    ),
+  ).toEqual([
+    { width: 16, height: 16, lucide: true },
+    { width: 16, height: 16, lucide: true },
+  ]);
+  expect(unexpected).toEqual([]);
+});

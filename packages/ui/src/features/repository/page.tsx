@@ -63,6 +63,11 @@ import { RepositoryRefControls, RepositoryToolbar } from "./toolbar";
 import { TopicLinks } from "./topic-links";
 import { RecentPushes } from "@/features/pull-requests/recent-pushes";
 
+const IssueViews = lazy(() =>
+  import("@/features/issues/views").then((module) => ({
+    default: module.IssueViews,
+  })),
+);
 const RepositoryTree = lazy(() =>
   import("./tree").then((module) => ({ default: module.RepositoryTree })),
 );
@@ -164,6 +169,7 @@ export function RepositoryPage({
       "forks",
       "labels",
       "milestones",
+      "issue-views",
     ].includes(view) ||
     (view === "issues" && route?.issue !== "new") ||
     (view === "pulls" && route?.pull !== "new" && !route?.action);
@@ -178,7 +184,8 @@ export function RepositoryPage({
       : undefined;
   const canCreateFork = repo.can_fork && account && !repo.archived;
   const refs = useRequest<Refs>(
-    view === "projects" ||
+    view === "issue-views" ||
+      view === "projects" ||
       view === "issues" ||
       view === "labels" ||
       view === "milestones" ||
@@ -271,8 +278,12 @@ export function RepositoryPage({
     (view === "code" || view === "blame" || view === "create") && !overview;
   useWorkspaceHeight(fileWorkspace ? fileLayout : null);
   const issuesView =
-    view === "issues" || view === "labels" || view === "milestones";
+    view === "issues" ||
+    view === "labels" ||
+    view === "milestones" ||
+    view === "issue-views";
   const discussionNavigation =
+    view === "issue-views" ||
     view === "labels" ||
     view === "milestones" ||
     (view === "issues" && !route?.issue) ||
@@ -804,7 +815,23 @@ export function RepositoryPage({
             view={view}
             showNavigation={discussionNavigation}
           >
-            {view === "milestones" ? (
+            {view === "issue-views" ? (
+              <Suspense
+                fallback={
+                  <div className="notice" role="status">
+                    <Spinner /> Loading views…
+                  </div>
+                }
+              >
+                <IssueViews
+                  key={`${account}:${repo.id}`}
+                  repo={repo}
+                  csrf={csrf}
+                  account={account}
+                  url={url}
+                />
+              </Suspense>
+            ) : view === "milestones" ? (
               <Suspense
                 fallback={
                   <div className="notice" role="status">
@@ -832,7 +859,7 @@ export function RepositoryPage({
                   </div>
                 }
               >
-                <Issues repo={repo} url={url} csrf={csrf} />
+                <Issues repo={repo} url={url} csrf={csrf} account={account} />
               </Suspense>
             )}
           </DiscussionWorkspace>
