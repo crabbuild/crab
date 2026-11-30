@@ -5,7 +5,7 @@ import { Badge } from "@/components/ui/badge";
 import { Spinner } from "@/components/ui/spinner";
 import { reasons, type Reason } from "@/features/notifications/filters";
 import type { OrganizationMembershipEntry } from "@/features/organizations/choices";
-import { useRequest } from "@/lib/api";
+import { privateRequest, useRequest } from "@/lib/api";
 import { organizationHref } from "@/lib/organization-route";
 import { cn } from "@/lib/utils";
 
@@ -32,6 +32,8 @@ export function HomeRail({
 }) {
   const notifications = useRequest<RailInboxPage>(
     "/api/notifications?unread=false&limit=5",
+    undefined,
+    privateRequest,
   );
   const items = notifications.data?.items ?? [];
 

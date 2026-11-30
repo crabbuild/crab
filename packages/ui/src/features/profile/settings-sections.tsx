@@ -24,7 +24,7 @@ import {
   OrganizationDirectory,
 } from "@/features/organizations/directory";
 import { BrowseRepositories } from "@/features/repository/catalog-browse";
-import { useRequest, type Repository } from "@/lib/api";
+import { privateRequest, useRequest, type Repository } from "@/lib/api";
 import { codeThemeChoices, type CodeTheme } from "@/lib/code-theme";
 import type { Session } from "@/lib/contracts";
 import { cn } from "@/lib/utils";
@@ -388,6 +388,8 @@ interface GitToken {
 export function GitAccessSettingsPanel({ session }: { session: Session }) {
   const catalog = useRequest<{ repositories: Repository[] }>(
     session.user ? "/api/repos?limit=50" : null,
+    undefined,
+    privateRequest,
   );
   const repositories = catalog.data?.repositories ?? [];
   const [token, setToken] = useState<GitToken>();

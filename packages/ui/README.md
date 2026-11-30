@@ -3,6 +3,11 @@
 React application embedded by `crab-server`. GitHub repository layouts and
 interactions are the reference; Geist colors and typography define the theme.
 
+For implicit current-account reads, pass `privateRequest` as the loader to
+`useRequest`, retaining a repository UUID argument where applicable. An account-keyed
+Fragment resets component state but does not partition the global pending transport,
+so the default shared loader can still deliver another account's in-flight response.
+
 Use **Manage filters** in Notifications to name a view and save its repository,
 organization, reason, notification type, and original author. Saved filters
 follow your account across sessions and use current repository access.

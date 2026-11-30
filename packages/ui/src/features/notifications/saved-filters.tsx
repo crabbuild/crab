@@ -13,7 +13,12 @@ import {
 import { FieldSelect } from "@/components/ui/field-select";
 import { Input } from "@/components/ui/input";
 import type { OrganizationView } from "@/lib/contracts";
-import { navigate, useRequest, type Repository } from "@/lib/api";
+import {
+  navigate,
+  privateRequest,
+  useRequest,
+  type Repository,
+} from "@/lib/api";
 import { inboxHref, kinds, reasons, views, type Criteria } from "./filters";
 import { AuthorField } from "./author-field";
 
@@ -36,7 +41,11 @@ export function SavedFilters({
   preset: string | null;
   repositories: Repository[];
 }) {
-  const resource = useRequest<Collection>(path);
+  const resource = useRequest<Collection>(
+    path,
+    undefined,
+    privateRequest<Collection>,
+  );
   const [updated, setUpdated] = useState<Collection>();
   const [open, setOpen] = useState(false);
   const collection =
@@ -316,6 +325,8 @@ function FilterFields({
   const fieldPrefix = useId();
   const organizations = useRequest<{ items: OrganizationView[] }>(
     "/api/organizations",
+    undefined,
+    privateRequest,
   );
   const labels = new Map(
     (organizations.data?.items ?? []).map(({ organization }) => [

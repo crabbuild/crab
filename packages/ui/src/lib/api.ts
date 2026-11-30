@@ -252,6 +252,32 @@ function withAbort<T>(
   });
 }
 
+// Account-private views must own their transport: sharing an in-flight read
+// across an account remount can deliver the previous account's response.
+export async function privateRequest<T>(
+  url: string,
+  signal: AbortSignal,
+  repositoryId?: string,
+): Promise<{ data: T; timing: Timing }> {
+  const start = performance.now();
+  const response = await fetch(url, {
+    signal,
+    headers: {
+      Accept: "application/json",
+      ...(repositoryId ? { "X-Crab-Repository-Id": repositoryId } : {}),
+    },
+  });
+  const data = await parseResponse<T>(response);
+  return {
+    data,
+    timing: {
+      url,
+      roundtrip: performance.now() - start,
+      server: response.headers.get("server-timing"),
+    },
+  };
+}
+
 export async function request<T>(
   url: string,
   signal: AbortSignal,
@@ -279,25 +305,11 @@ export async function request<T>(
   }
   if (!shared) {
     const controller = new AbortController();
-    const promise = (async (): Promise<RequestResult> => {
-      const start = performance.now();
-      const response = await fetch(url, {
-        signal: controller.signal,
-        headers: {
-          Accept: "application/json",
-          ...(requested ? { "X-Crab-Repository-Id": requested } : {}),
-        },
-      });
-      const body = await parseResponse<unknown>(response);
-      return {
-        data: body,
-        timing: {
-          url,
-          roundtrip: performance.now() - start,
-          server: response.headers.get("server-timing"),
-        },
-      };
-    })();
+    const promise = privateRequest<unknown>(
+      url,
+      controller.signal,
+      requested ?? undefined,
+    );
     const entry: InFlightRequest = {
       promise,
       controller,

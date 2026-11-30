@@ -5,7 +5,7 @@ import { Link } from "@/components/navigation/link";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Spinner } from "@/components/ui/spinner";
-import { navigate, useRequest } from "@/lib/api";
+import { navigate, privateRequest, useRequest } from "@/lib/api";
 import type { Address } from "./actions";
 import { BulkSubscriptions, discussionKey } from "./bulk-subscriptions";
 import { refreshNotificationBadge } from "./index";
@@ -178,7 +178,11 @@ function SubscriptionList({
   const list = useRef<HTMLDivElement>(null);
   const query = new URLSearchParams(filters);
   if (after) query.set("after", after);
-  const page = useRequest<Page>(`/api/notifications/subscriptions?${query}`);
+  const page = useRequest<Page>(
+    `/api/notifications/subscriptions?${query}`,
+    undefined,
+    privateRequest,
+  );
   const rows = [...earlier, ...(page.data?.items ?? [])].filter((item) =>
     follows(saved[rowKey(item)] ?? item.preference),
   );

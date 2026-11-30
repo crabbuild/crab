@@ -5,7 +5,7 @@ import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import { FieldSelect } from "@/components/ui/field-select";
 import { Input } from "@/components/ui/input";
-import { useRequest } from "@/lib/api";
+import { privateRequest, useRequest } from "@/lib/api";
 import type { Session } from "@/lib/contracts";
 
 interface TokenSummary {
@@ -75,6 +75,8 @@ export function PersonalAccessTokensSettingsPanel({
 }) {
   const tokens = useRequest<TokenSummary[]>(
     session.user ? "/api/personal-access-tokens" : null,
+    undefined,
+    privateRequest,
   );
   const [name, setName] = useState("GitHub CLI");
   const [lifetime, setLifetime] = useState("30");

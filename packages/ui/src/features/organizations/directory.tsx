@@ -6,7 +6,7 @@ import { Result } from "@/components/request/result";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { OrganizationAvatar } from "@/components/ui/user-avatar";
-import { useRequest } from "@/lib/api";
+import { privateRequest, useRequest } from "@/lib/api";
 import { organizationHref } from "@/lib/organization-route";
 import { cn } from "@/lib/utils";
 import { LeaveOrganizationDialog } from "./leave";
@@ -33,6 +33,8 @@ export function useOrganizationDirectory(after?: string, enabled = true) {
     enabled
       ? `/api/organizations${after ? `?${new URLSearchParams({ after })}` : ""}`
       : null,
+    undefined,
+    privateRequest,
   );
 }
 

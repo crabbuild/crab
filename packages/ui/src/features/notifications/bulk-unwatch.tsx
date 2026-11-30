@@ -11,7 +11,7 @@ import {
   DialogTitle,
   DialogTrigger,
 } from "@/components/ui/dialog";
-import { request } from "@/lib/api";
+import { privateRequest } from "@/lib/api";
 import type { WatchPage } from "./watched";
 
 type Selection = { id: string; version: number };
@@ -30,7 +30,7 @@ async function ownerWatches(owner: string, signal: AbortSignal) {
   const rows = new Map<string, Selection>();
   const query = new URLSearchParams({ owner, limit: "50" });
   do {
-    const { data } = await request<WatchPage>(
+    const { data } = await privateRequest<WatchPage>(
       `/api/notifications/watched?${query}`,
       signal,
     );

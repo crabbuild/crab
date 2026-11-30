@@ -4,7 +4,7 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { FieldSelect } from "@/components/ui/field-select";
 import { Input } from "@/components/ui/input";
-import { useRequest } from "@/lib/api";
+import { privateRequest, useRequest } from "@/lib/api";
 import type { Session } from "@/lib/contracts";
 
 type Scope = "read" | "write";
@@ -54,7 +54,11 @@ function scopeLabel(scope: Scope) {
 }
 
 export function S3AccessKeysSettingsPanel({ session }: { session: Session }) {
-  const list = useRequest<KeyList>(session.user ? "/api/s3-access-keys" : null);
+  const list = useRequest<KeyList>(
+    session.user ? "/api/s3-access-keys" : null,
+    undefined,
+    privateRequest,
+  );
   const [name, setName] = useState("S3 client");
   const [scope, setScope] = useState<Scope>("read");
   const [lifetime, setLifetime] = useState("30");

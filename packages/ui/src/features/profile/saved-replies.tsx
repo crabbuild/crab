@@ -11,7 +11,7 @@ import {
 } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
-import { useRequest } from "@/lib/api";
+import { privateRequest, useRequest } from "@/lib/api";
 
 export type SavedReply = {
   id: string;
@@ -29,7 +29,11 @@ type ReplyList = { items: SavedReply[] };
 type Intent = { kind: "save" | "delete"; reply: SavedReply };
 
 export function SavedReplies({ csrf }: { csrf: string }) {
-  const resource = useRequest<ReplyList>(REPLIES_URL);
+  const resource = useRequest<ReplyList>(
+    REPLIES_URL,
+    undefined,
+    privateRequest<ReplyList>,
+  );
   return (
     <section className="min-w-0">
       <h1 className="mb-3 text-2xl font-semibold tracking-tight">
@@ -57,7 +61,11 @@ function RepliesForm({
   const [intent, setIntent] = useState<Intent | null>(null);
   const [notice, setNotice] = useState("");
   const mutation = useMutation(csrf, null);
-  const latest = useRequest<ReplyList>(mutation.conflict ? REPLIES_URL : null);
+  const latest = useRequest<ReplyList>(
+    mutation.conflict ? REPLIES_URL : null,
+    undefined,
+    privateRequest<ReplyList>,
+  );
   const draft = intent?.kind === "save" ? intent.reply : null;
   const deleting = intent?.kind === "delete" ? intent.reply : null;
   const title = draft?.title.trim() ?? "";

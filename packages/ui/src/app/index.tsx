@@ -45,7 +45,13 @@ import {
   DiscussionCsrf,
   DiscussionRepository,
 } from "@/components/discussion/repository-context";
-import { navigate, useLocation, useRequest, type Repository } from "@/lib/api";
+import {
+  navigate,
+  privateRequest,
+  useLocation,
+  useRequest,
+  type Repository,
+} from "@/lib/api";
 import {
   codeThemeChoices,
   codeThemeFrom,
@@ -228,9 +234,14 @@ export function App() {
   // Revalidate in place so a 401 from an individual endpoint while the
   // session stays active shows the request error instead of remounting in a loop.
   const [sessionCheck, setSessionCheck] = useState(0);
-  const session = useRequest<Session>("/api/session", undefined, undefined, {
-    revision: sessionCheck,
-  });
+  const session = useRequest<Session>(
+    "/api/session",
+    undefined,
+    privateRequest,
+    {
+      revision: sessionCheck,
+    },
+  );
   const authenticated = session.data?.authenticated;
   // The organization page and the global header share one read of the
   // organization, so the header can name it like GitHub's breadcrumb.

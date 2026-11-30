@@ -11,7 +11,13 @@ import {
 import { Button } from "@/components/ui/button";
 import { FieldSelect } from "@/components/ui/field-select";
 import { Input } from "@/components/ui/input";
-import { endpoint, navigate, useRequest, type Repository } from "@/lib/api";
+import {
+  endpoint,
+  navigate,
+  privateRequest,
+  useRequest,
+  type Repository,
+} from "@/lib/api";
 import { repoHref } from "@/lib/repository-route";
 
 type View = {
@@ -36,7 +42,11 @@ export function IssueViews({
   url: URL;
 }) {
   const path = endpoint(repo, "issue-views");
-  const resource = useRequest<Collection>(account ? path : null, repo.id);
+  const resource = useRequest<Collection>(
+    account ? path : null,
+    repo.id,
+    privateRequest<Collection>,
+  );
   const mutation = useMutation(csrf, repo);
   const [saved, setSaved] = useState<Collection>();
   const [editor, setEditor] = useState<Editor>();

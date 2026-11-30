@@ -4,7 +4,7 @@ import { useMutation } from "@/components/discussion/mutations";
 import { Result } from "@/components/request/result";
 import { Button } from "@/components/ui/button";
 import { Label } from "@/components/ui/label";
-import { useRequest } from "@/lib/api";
+import { privateRequest, useRequest } from "@/lib/api";
 import type {
   ReviewAvailability,
   ReviewAvailabilityChoice,
@@ -22,7 +22,7 @@ const choices: { value: ReviewAvailabilityChoice; label: string }[] = [
 ];
 
 export function ReviewAvailabilitySettings({ csrf }: { csrf: string }) {
-  const state = useRequest<ReviewAvailability>(path);
+  const state = useRequest<ReviewAvailability>(path, undefined, privateRequest);
   return (
     <section className="min-w-0">
       <h1 className="mb-3 text-2xl font-semibold tracking-tight">
