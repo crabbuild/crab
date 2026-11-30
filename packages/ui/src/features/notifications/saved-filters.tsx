@@ -1,3 +1,4 @@
+import { Settings2Icon } from "lucide-react";
 import { useId, useState } from "react";
 import { useMutation } from "@/components/discussion/mutations";
 import { Result } from "@/components/request/result";
@@ -70,6 +71,7 @@ export function SavedFilters({
       <Dialog open={open} onOpenChange={setOpen}>
         <DialogTrigger asChild>
           <Button variant="outline" size="sm">
+            <Settings2Icon data-icon="inline-start" />
             Manage filters
           </Button>
         </DialogTrigger>

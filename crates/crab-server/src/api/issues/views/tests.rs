@@ -182,23 +182,38 @@ async fn native_browser_issue_views_sync_privately_and_reject_concurrent_edits()
     let page = format!("{}/team/private/issues/views", h.origin);
     first.run(&["open", &page]).await;
     first.sign_in().await;
-    first.run(&["wait", "--text", "No views yet"]).await;
+    first.run(&["wait", "--text", "No saved views yet"]).await;
     first
         .run(&[
-            "find", "role", "button", "click", "--name", "New view", "--exact",
+            "find",
+            "role",
+            "combobox",
+            "fill",
+            "--name",
+            "Search issues",
+            "--exact",
+            "is:issue is:open label:bug",
+        ])
+        .await;
+    first
+        .run(&[
+            "find", "role", "button", "click", "--name", "Search", "--exact",
+        ])
+        .await;
+    assert_eq!(h.json(ROUTE, &alice).await["items"], json!([]));
+    first
+        .run(&[
+            "find",
+            "role",
+            "button",
+            "click",
+            "--name",
+            "Save view",
+            "--exact",
         ])
         .await;
     first
         .run(&["find", "label", "View name", "fill", "Triage"])
-        .await;
-    first
-        .run(&[
-            "find",
-            "label",
-            "Issue filters",
-            "fill",
-            "is:issue is:open label:bug",
-        ])
         .await;
     first
         .run(&[
@@ -216,7 +231,12 @@ async fn native_browser_issue_views_sync_privately_and_reject_concurrent_edits()
     first.run(&["wait", "--text", "Triage"]).await;
     second.run(&["open", &page]).await;
     second.sign_in().await;
-    second.run(&["wait", "--text", "Triage"]).await;
+    second.run(&["wait", "[aria-label='Saved view']"]).await;
+    let id = h.json(ROUTE, &alice).await["items"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    second.choose_select("[aria-label='Saved view']", &id).await;
     second
         .run(&[
             "find",
@@ -224,7 +244,7 @@ async fn native_browser_issue_views_sync_privately_and_reject_concurrent_edits()
             "button",
             "click",
             "--name",
-            "Edit view Triage",
+            "Save view",
             "--exact",
         ])
         .await;
@@ -238,7 +258,7 @@ async fn native_browser_issue_views_sync_privately_and_reject_concurrent_edits()
             "button",
             "click",
             "--name",
-            "Edit view Triage",
+            "Save view",
             "--exact",
         ])
         .await;
@@ -285,11 +305,8 @@ async fn native_browser_issue_views_sync_privately_and_reject_concurrent_edits()
     *h.provider.mode.lock().await = "member".into();
     other.run(&["open", &page]).await;
     other.sign_in().await;
-    other.run(&["wait", "--text", "No views yet"]).await;
-    second
-        .run(&["find", "role", "link", "click", "--name", "Bugs", "--exact"])
-        .await;
-    second.run(&["wait", "--text", "All issues"]).await;
+    other.run(&["wait", "--text", "No saved views yet"]).await;
+    second.choose_select("[aria-label='Saved view']", &id).await;
     let url = url::Url::parse(second.run(&["get", "url"]).await.trim()).unwrap();
     assert!(
         url.query_pairs()
@@ -306,7 +323,7 @@ async fn native_browser_issue_views_sync_privately_and_reject_concurrent_edits()
             "--exact",
         ])
         .await;
-    first.run(&["wait", "--text", "No views yet"]).await;
+    first.run(&["wait", "--text", "No saved views yet"]).await;
     assert_eq!(h.json(ROUTE, &alice).await["items"], json!([]));
     drop((first, second, other));
     h.close().await;
