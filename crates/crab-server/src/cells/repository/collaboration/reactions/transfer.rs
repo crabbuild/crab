@@ -133,11 +133,38 @@ impl Page {
     }
 }
 
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct OwnedPage {
+    pub page: Page,
+    pub owners: Vec<crate::auth::ActorAuthority>,
+}
+impl OwnedPage {
+    pub(in crate::cells::repository) fn validate(&self) -> Result<()> {
+        self.page.validate()?;
+        let mut owners = self.owners.iter().copied();
+        let mut unique = std::collections::BTreeSet::new();
+        for row in &self.page.rows {
+            if let Entry::Actor { reaction, .. } = row.position.entry {
+                let owner = owners.next().ok_or_else(invalid)?;
+                owner.validate().map_err(Error::Invalid)?;
+                if !unique.insert((row.position.comment, reaction, owner)) {
+                    return Err(invalid());
+                }
+            }
+        }
+        if owners.next().is_some() {
+            return Err(invalid());
+        }
+        Ok(())
+    }
+}
+
 pub(in crate::cells::repository) fn capture(
     context: &Transaction<'_>,
     issue: u64,
     after: Option<Position>,
-) -> Result<Page> {
+) -> Result<OwnedPage> {
     if let Some(after) = after {
         after.validate()?;
     }
@@ -147,12 +174,32 @@ pub(in crate::cells::repository) fn capture(
         context.documents_after::<serde_json::Value>(&prefix, start.as_deref(), PAGE_SIZE + 1)?;
     let more = entries.len() > PAGE_SIZE;
     entries.truncate(PAGE_SIZE);
+    let mut owners = Vec::new();
     let rows = entries
         .into_iter()
         .map(|(key, value)| {
             let position = Position::parse(key.strip_prefix(&prefix).ok_or_else(invalid)?)?;
             let counts = match position.entry {
-                Entry::Actor { .. } if value == serde_json::Value::Bool(true) => None,
+                Entry::Actor { reaction, .. } if value == serde_json::Value::Bool(true) => {
+                    let owner = actors::owner_at_location(context, &key)?;
+                    let ActorAddress::PrivateOwner {
+                        family: PrivateFamily::Reaction,
+                        scope:
+                            PrivateScope::Reaction {
+                                target: source,
+                                reaction: kind,
+                            },
+                        owner,
+                    } = owner
+                    else {
+                        return Err(invalid());
+                    };
+                    if source != target(issue, position.comment) || kind != reaction {
+                        return Err(invalid());
+                    }
+                    owners.push(owner);
+                    None
+                }
                 Entry::Actor { .. } => return Err(invalid()),
                 Entry::Counts => Some(serde_json::from_value(value)?),
             };
@@ -160,7 +207,10 @@ pub(in crate::cells::repository) fn capture(
         })
         .collect::<Result<Vec<_>>>()?;
     let next = rows.last().filter(|_| more).map(|row| row.position);
-    let page = Page { after, rows, next };
+    let page = OwnedPage {
+        page: Page { after, rows, next },
+        owners,
+    };
     page.validate()?;
     Ok(page)
 }
@@ -168,11 +218,13 @@ pub(in crate::cells::repository) fn capture(
 pub(in crate::cells::repository) fn install(
     context: &Transaction<'_>,
     issue: u64,
-    page: Page,
+    page: OwnedPage,
 ) -> Result<()> {
+    page.validate()?;
+    let mut owners = page.owners.into_iter();
     let prefix = target_prefix(Target::Issue { number: issue });
     let mut groups = BTreeMap::new();
-    for row in page.rows {
+    for row in page.page.rows {
         let derived = match groups.entry(row.position.comment) {
             MapEntry::Occupied(entry) => entry.into_mut(),
             MapEntry::Vacant(entry) => {
@@ -185,9 +237,20 @@ pub(in crate::cells::repository) fn install(
         };
         match row.position.entry {
             Entry::Actor { reaction, .. } => {
-                // Actor hashes are the canonical membership keys. Preserve
-                // those keys so a viewer can toggle their own reaction later.
+                // The physical source suffix keeps paging/receipts stable.
+                // Its typed destination owner is copied separately; provenance
+                // hashes never confer authority on a transferred membership.
                 let key = format!("{prefix}{}", row.position.address());
+                let owner = owners.next().ok_or_else(invalid)?;
+                let address = ActorAddress::PrivateOwner {
+                    family: PrivateFamily::Reaction,
+                    scope: PrivateScope::Reaction {
+                        target: target(issue, row.position.comment),
+                        reaction,
+                    },
+                    owner,
+                };
+                actors::bind_location(context, &address, &key)?;
                 if membership(context, &key)? {
                     return Err(invalid());
                 }
@@ -211,4 +274,45 @@ pub(in crate::cells::repository) fn install(
         context.put_document(&counts_key(target(issue, comment)), &derived)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn retained_transfer_memberships_require_complete_unique_typed_ownership_without_changing_raw_page()
+     {
+        let raw = Page {
+            after: None,
+            rows: vec![Row {
+                position: Position {
+                    comment: None,
+                    entry: Entry::Actor {
+                        digest: [7; 32],
+                        reaction: Kind::Heart,
+                    },
+                },
+                counts: None,
+            }],
+            next: None,
+        };
+        let original = serde_json::to_vec(&raw).unwrap();
+        let mut page = OwnedPage {
+            page: raw,
+            owners: Vec::new(),
+        };
+        assert!(page.validate().is_err());
+        page.owners.push(crate::auth::ActorAuthority::Account {
+            account: uuid::Uuid::now_v7(),
+        });
+        assert!(page.validate().is_ok());
+        assert_eq!(serde_json::to_vec(&page.page).unwrap(), original);
+        page.owners.push(crate::auth::ActorAuthority::Local);
+        assert!(page.validate().is_err());
+        page.owners = vec![crate::auth::ActorAuthority::Account {
+            account: uuid::Uuid::nil(),
+        }];
+        assert!(page.validate().is_err());
+    }
 }

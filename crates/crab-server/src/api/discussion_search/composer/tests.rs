@@ -1,5 +1,5 @@
 use crate::{
-    cells::repository::{CreatePull, CreatePullInput, RepositoryAuthor},
+    cells::repository::{CreatePull, CreatePullInput},
     tests::http::Harness,
 };
 use axum::http::{StatusCode, header};
@@ -38,7 +38,8 @@ async fn mentions_return_current_collaborator_profiles_and_recheck_access() {
         json!([{"id":profile["id"],"handle":"bob","name":"Robert Example"}])
     );
     let mut members = repository.config.members.clone();
-    members.retain(|member| member.subject != "bob-id");
+    let bob_account = h.account_id("bob-id").await;
+    members.retain(|member| member.account != bob_account);
     h.server
         .catalog()
         .unwrap()
@@ -139,17 +140,17 @@ async fn mentions_include_group_only_profiles_with_live_signed_grants() {
     .await;
     assert_eq!(h.json(&by_handle, &alice).await, expected);
     let auth = h.server.auth.as_ref().unwrap();
-    let suspended = auth.set_account_suspended("bob-id", 0, true).await.unwrap();
+    let account = bob["id"].as_str().unwrap().parse().unwrap();
+    let suspended = auth.set_account_suspended(account, 0, true).await.unwrap();
     assert_eq!(h.json(&by_handle, &alice).await, json!({"items":[]}));
-    auth.set_account_suspended("bob-id", suspended.revision, false)
+    auth.set_account_suspended(account, suspended.revision, false)
         .await
         .unwrap();
     assert_eq!(h.json(&by_handle, &alice).await, json!({"items":[]}));
     h.login().await;
     assert_eq!(h.json(&by_handle, &alice).await, expected);
-    auth.revoke_identity(&h.provider.issuer, "bob-id")
-        .await
-        .unwrap();
+    let identity = auth.original_identity("bob-id").await.unwrap();
+    auth.revoke_identity(&identity).await.unwrap();
     assert_eq!(h.json(&by_handle, &alice).await, json!({"items":[]}));
     h.close().await;
 }
@@ -172,11 +173,12 @@ async fn enroll(h: &Harness, cookie: &str, handle: &str, name: &str) -> Value {
 async fn replace_groups(h: &Harness, admin: &str, groups: Value, include_bob: bool) {
     let path = format!("{ROOT}/members");
     let acl = h.json(&path, admin).await;
+    let bob_account = h.account_id("bob-id").await;
     let members: Vec<_> = h.server.repositories.values()[0]
         .config
         .members
         .iter()
-        .filter(|member| include_bob || member.subject != "bob-id")
+        .filter(|member| include_bob || member.account != bob_account)
         .cloned()
         .collect();
     h.write(
@@ -219,11 +221,7 @@ async fn references_find_titles_and_disambiguate_issue_and_pull_numbers() {
                 code_owner_requests: Default::default(),
                 metadata: Default::default(),
                 submission_id: *Uuid::now_v7().as_bytes(),
-                author: RepositoryAuthor {
-                    issuer: h.provider.issuer.clone(),
-                    subject: "alice-id".into(),
-                    name: "Alice".into(),
-                },
+                author: h.repository_actor("alice-id", "Alice").await,
                 title: "Improve the README".into(),
                 body: String::new(),
                 draft: false,
@@ -295,7 +293,8 @@ async fn references_find_titles_and_disambiguate_issue_and_pull_numbers() {
         json!(repo)
     );
     let mut members = h.server.repositories.values()[0].config.members.clone();
-    members.retain(|member| member.subject != "bob-id");
+    let bob_account = h.account_id("bob-id").await;
+    members.retain(|member| member.account != bob_account);
     h.server
         .catalog()
         .unwrap()

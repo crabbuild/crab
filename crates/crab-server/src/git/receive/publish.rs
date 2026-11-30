@@ -1294,7 +1294,7 @@ async fn publish_attempt(
         )
         .await
     } else {
-        let subject = principal.identity().ok_or(ReceiveError::Forbidden)?.subject;
+        let authority = principal.lfs_lock_authority();
         // Lock endpoints take this lease for every mutation. Keep the final lock
         // read and journal commit together so replicas cannot create a lock between them.
         crab_remote::publication::with_internal_lease(
@@ -1314,7 +1314,7 @@ async fn publish_attempt(
                     return Err(ReceiveError::LfsLockLimit);
                 }
                 if locks.iter().any(|lock| {
-                    lock.owner != subject
+                    authority.as_ref() != Some(&lock.authority)
                         && changed_path_hashes.contains(blake3::hash(lock.path.as_bytes()).as_bytes())
                 }) {
                     return Err(ReceiveError::Locked);
@@ -1577,7 +1577,7 @@ async fn commit_authorized(
     if let Some(upstream) = upstream {
         crate::app::require_related_read(server, &current.principal, entry, upstream).await?;
     }
-    let identity = principal.identity().ok_or(ReceiveError::Forbidden)?;
+    principal.identity().ok_or(ReceiveError::Forbidden)?;
     if principal.import_grant().is_none()
         && crate::repository::settings::load_lifecycle(server, entry)
             .await
@@ -1738,7 +1738,7 @@ async fn commit_authorized(
                 entry,
                 commits::Reservation {
                     publication: publication.clone(),
-                    actor: (&identity).into(),
+                    actor: crate::app::repository_actor(&current.principal)?,
                     issues: mutation.closing_issues,
                     cross,
                 },
@@ -1765,7 +1765,7 @@ async fn commit_authorized(
         };
         // Persist the candidate ahead of the ref commit so a lost response
         // cannot erase a successful push. The browser verifies the receipt.
-        super::recent_pushes::record(server, entry, &identity, plan, mutation.updates, default)
+        super::recent_pushes::record(server, entry, principal, plan, mutation.updates, default)
             .await;
     }
     if let Some(plan) = plan_id

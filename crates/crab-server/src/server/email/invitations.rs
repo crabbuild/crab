@@ -15,9 +15,13 @@ use uuid::Uuid;
 pub(super) async fn run(server: &Server, cells: &CellClient) {
     let mut after = None;
     loop {
+        if !server.preparation.ready() {
+            tokio::select! { _ = server.cancellation.cancelled() => return, _ = tokio::time::sleep(IDLE) => () }
+            continue;
+        }
         let result = tokio::select! {
             _ = server.cancellation.cancelled() => return,
-            result = reconcile(cells, after.clone()) => result,
+            result = reconcile(server, cells, after.clone()) => result,
         };
         match result {
             Ok(next) => {
@@ -39,12 +43,23 @@ pub(super) async fn run(server: &Server, cells: &CellClient) {
 }
 
 pub(super) async fn reconcile(
+    server: &Server,
     cells: &CellClient,
     after: Option<String>,
 ) -> app::Result<Option<String>> {
+    if !server.preparation.ready() {
+        return Ok(after);
+    }
     let page = app::query_output(
         cells
-            .query::<Candidates>(Address::Directory, None, Query { actor: None, after })
+            .query::<Candidates>(
+                Address::Directory,
+                None,
+                Query {
+                    actor: None,
+                    after: after.clone(),
+                },
+            )
             .await,
     )?;
     let batch: Vec<_> = stream::iter(page.items)
@@ -64,6 +79,9 @@ pub(super) async fn reconcile(
         .try_filter_map(|entry| async { Ok(entry) })
         .try_collect()
         .await?;
+    if !server.preparation.ready() {
+        return Ok(after);
+    }
     if !batch.is_empty() {
         app::command_output(
             cells
@@ -83,6 +101,9 @@ pub(super) async fn pending(
     organization: Uuid,
     actor: Uuid,
 ) -> app::Result<Option<InvitationSource>> {
+    if !crate::auth::tenant_access::account(cells, organization, Some(actor)).await? {
+        return Ok(None);
+    }
     let landing = match cells
         .query::<GetLanding>(Address::Organization(organization), None, Caller { actor })
         .await

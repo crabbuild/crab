@@ -1,5 +1,6 @@
 use super::*;
 use crate::cells::application::Mutation;
+use crate::cells::repository::RepositoryActor;
 use crate::cells::repository::search::index::{Direction, Sort};
 use crate::cells::repository::*;
 use crate::cells::{MutationIdentity, RepositoryCell};
@@ -16,10 +17,15 @@ async fn write<M: Mutation>(cell: &RepositoryCell, input: M::Input) -> M::Output
 }
 
 async fn seed(cell: &RepositoryCell) {
-    let actor = RepositoryAuthor {
-        issuer: "https://identity.test".into(),
-        subject: "alice".into(),
-        name: "Alice".into(),
+    let actor = RepositoryActor {
+        authority: crate::auth::ActorAuthority::Account {
+            account: uuid::Uuid::from_u128(1),
+        },
+        attribution: RepositoryAuthor {
+            issuer: "https://identity.test".into(),
+            subject: "alice".into(),
+            name: "Alice".into(),
+        },
     };
     for number in 1..=3 {
         assert!(matches!(

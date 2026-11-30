@@ -12,7 +12,7 @@ async fn native_browser_queue_publishes_tested_commits_in_admission_order() {
     let members = format!("{root}/members");
     let revision = h.json(&members, &writer).await["revision"].clone();
     h.write(Method::PUT, &members, &writer, json!({"expected_revision":revision,"members":[
-        {"subject":"alice-id","name":"Alice","access":"admin"}, {"subject":"bob-id","name":"Bob","access":"read"}],"groups":[]}))
+        {"account":h.account_id("alice-id").await,"name":"Alice","access":"admin"}, {"account":h.account_id("bob-id").await,"name":"Bob","access":"read"}],"groups":[]}))
         .await.error_for_status().unwrap();
     *h.provider.mode.lock().await = "member".into();
     let reader = h.login().await;
@@ -486,7 +486,16 @@ async fn native_browser_requires_the_queue_only_on_the_configured_branch() {
         .get(&("team".into(), "private".into()))
         .unwrap();
     let locks = crab_lfs::LfsLockManager::lfs(repository.store.clone(), &repository.config.prefix);
-    let lock = locks.lock("README.md", "another-writer").await.unwrap();
+    let lock = locks
+        .lock(
+            "README.md",
+            &crab_lfs::LockAuthority::DirectStorageAdvisory {
+                identity: "another-writer".into(),
+            },
+            "another-writer",
+        )
+        .await
+        .unwrap();
     let post_merge = async |input: Value| {
         h.write(Method::POST, &format!("{pull}/merge"), &writer, input)
             .await
@@ -557,7 +566,13 @@ async fn native_browser_requires_the_queue_only_on_the_configured_branch() {
     );
 
     locks
-        .unlock_with_id("README.md", "another-writer", Some(&lock.id))
+        .unlock_with_id(
+            "README.md",
+            &crab_lfs::LockAuthority::DirectStorageAdvisory {
+                identity: "another-writer".into(),
+            },
+            Some(&lock.id),
+        )
         .await
         .unwrap();
     let assert_queue_required = async |response: reqwest::Response| {

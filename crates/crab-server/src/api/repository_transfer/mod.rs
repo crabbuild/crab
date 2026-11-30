@@ -12,15 +12,15 @@ use uuid::Uuid;
 use crate::{
     RepositoryAccess,
     app::{self, Error, Result},
-    auth::Principal,
+    auth::{AccountAuthority, Principal},
     catalog::{
-        CatalogDocument, CatalogError, CatalogRecord, CatalogStore, MembershipActor,
+        AccountActor, CatalogDocument, CatalogError, CatalogRecord, CatalogStore,
         RepositoryBaseline,
         transfer::{Decision, Offer, Proposal, Recipient, State as OfferState},
     },
     cells::{
         Address,
-        directory::{IdentityKey, ResolveHandles},
+        directory::CompleteHandles,
         organization::{
             Caller, Role,
             discovery::Landing,
@@ -51,7 +51,9 @@ pub(super) fn routes(server: Arc<Server>) -> Router<Arc<Server>> {
         .route_layer(middleware::from_fn_with_state(server, app::admit))
 }
 
+pub(super) mod authorization;
 pub(super) mod incoming;
+use authorization::{SourceAccess, can_receive, source_access, tenant_eligible};
 
 #[derive(Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
@@ -127,155 +129,10 @@ struct Current {
     offer: Option<View>,
 }
 
-pub(super) fn account(principal: &Principal) -> Result<MembershipActor> {
-    let actor = app::account(principal)?;
-    Ok(MembershipActor {
-        issuer: actor.issuer,
-        subject: actor.subject,
-    })
-}
-
-fn key(actor: &MembershipActor) -> IdentityKey {
-    IdentityKey {
-        issuer: actor.issuer.clone(),
-        subject: actor.subject.clone(),
-    }
-}
-
-pub(super) async fn organization_owner(
-    server: &Server,
-    organization: Uuid,
-    actor: &MembershipActor,
-) -> Result<bool> {
-    let Some(actor) = access::actor_id(server, key(actor)).await? else {
-        return Ok(false);
-    };
-    Ok(access::organization_role(server, organization, actor).await? == Some(Role::Owner))
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum SourceAccess {
-    None,
-    Admin,
-    Allowed,
-}
-
-impl SourceAccess {
-    fn require_transfer(self) -> Result<()> {
-        match self {
-            Self::None => Err(Error::NotFound),
-            Self::Admin => Err(Error::RepositoryTransferRestricted),
-            Self::Allowed => Ok(()),
-        }
-    }
-}
-
-async fn source_access(
-    server: &Server,
-    record: &CatalogRecord,
-    actor: &MembershipActor,
-) -> Result<SourceAccess> {
-    management_access(
-        server,
-        record,
-        record.baseline(),
-        actor,
-        Management::Transfer,
-    )
-    .await
-}
-
-pub(super) enum Management {
-    Transfer,
-    Delete,
-    Visibility,
-}
-
-pub(super) async fn management_access(
-    server: &Server,
-    record: &CatalogRecord,
-    baseline: RepositoryBaseline,
-    actor: &MembershipActor,
-    operation: Management,
-) -> Result<SourceAccess> {
-    let auth = server.auth.as_ref();
-    if let Some(auth) = auth
-        && (actor.issuer != auth.issuer()
-            || auth
-                .account_state(&actor.subject)
-                .await
-                .map_err(|error| Error::IdentityAuthority(Box::new(error)))?
-                .suspended)
-    {
-        return Ok(SourceAccess::None);
-    }
-    let local_operator = auth.is_none()
-        && Principal::local()
-            .identity()
-            .is_some_and(|local| local.issuer == actor.issuer && local.subject == actor.subject);
-    let (organization_admin, permitted) = if let Some(organization) = &record.organization {
-        let grant = access::organization_grants_for_identity(
-            server,
-            key(actor),
-            [(organization.id, !organization.teams.is_empty())].into(),
-        )
-        .await?
-        .remove(&organization.id)
-        .unwrap_or_default();
-        let admin = access::organization_access(&grant, &organization.teams, baseline)
-            == Some(RepositoryAccess::Admin);
-        let members_allowed = match operation {
-            Management::Transfer => grant.member_transfer,
-            Management::Delete => grant.member_deletion,
-            Management::Visibility => grant.member_visibility,
-        };
-        (admin, grant.owner || members_allowed)
-    } else {
-        (false, true)
-    };
-    let admin_access = if permitted {
-        SourceAccess::Allowed
-    } else {
-        SourceAccess::Admin
-    };
-    if local_operator
-        || organization_admin
-        || record.members.iter().any(|member| {
-            member.subject == actor.subject && member.access == RepositoryAccess::Admin
-        })
-    {
-        return Ok(admin_access);
-    }
-    let admin_groups: Vec<_> = record
-        .groups
-        .iter()
-        .filter(|grant| grant.access == RepositoryAccess::Admin)
-        .cloned()
-        .collect();
-    if let Some(auth) = auth
-        && !admin_groups.is_empty()
-        && auth.is_oidc()
-        && auth
-            .mention_group(&actor.subject, &admin_groups)
-            .await?
-            .is_some()
-    {
-        return Ok(admin_access);
-    }
-    Ok(SourceAccess::None)
-}
-
-async fn can_receive(server: &Server, target: &Recipient, actor: &MembershipActor) -> Result<bool> {
-    match target {
-        Recipient::Account { identity } => Ok(identity == actor),
-        Recipient::Organization { id } => organization_owner(server, *id, actor).await,
-    }
-}
-
 async fn target(
     server: &Server,
     input: Target,
-    requester: &MembershipActor,
+    requester: &AccountActor,
     renaming: bool,
 ) -> Result<(Recipient, String, Option<String>)> {
     match input {
@@ -283,27 +140,27 @@ async fn target(
             let handle = handle.trim().trim_start_matches('@').to_ascii_lowercase();
             crate::cells::directory::validate_handle(&handle).map_err(Error::Invalid)?;
             let cells = server.cells().ok_or(Error::CellUnavailable)?;
-            let identities = app::query_output(
+            let profiles = app::query_output(
                 cells
-                    .query::<ResolveHandles>(Address::Directory, None, vec![handle.clone()])
+                    .query::<CompleteHandles>(Address::Directory, None, handle.clone())
                     .await,
             )?;
-            let [Some(identity)] = identities.as_slice() else {
-                return Err(Error::Invalid("No account has that handle"));
+            let profile = profiles
+                .items
+                .into_iter()
+                .find(|profile| profile.handle == handle)
+                .ok_or(Error::Invalid("No account has that handle"))?;
+            let authority = if server.auth.is_none()
+                && access::authority_account(server, AccountAuthority::Local).await?
+                    == Some(profile.id)
+            {
+                AccountAuthority::Local
+            } else {
+                AccountAuthority::Account {
+                    account: profile.id,
+                }
             };
-            if identity.issuer != requester.issuer {
-                return Err(Error::Invalid("No account has that handle"));
-            }
-            Ok((
-                Recipient::Account {
-                    identity: MembershipActor {
-                        issuer: identity.issuer.clone(),
-                        subject: identity.subject.clone(),
-                    },
-                },
-                format!("@{handle}"),
-                None,
-            ))
+            Ok((Recipient::Account { authority }, format!("@{handle}"), None))
         }
         Target::Organization { id } => {
             let (handle, name) = destination_organization(server, id, requester, renaming).await?;
@@ -315,11 +172,11 @@ async fn target(
 async fn destination_organization(
     server: &Server,
     id: Uuid,
-    requester: &MembershipActor,
+    requester: &AccountActor,
     renaming: bool,
 ) -> Result<(String, String)> {
     let denied = || Error::RepositoryTransferDestinationCreationRequired;
-    let actor = access::actor_id(server, key(requester))
+    let actor = access::authority_account(server, requester.authority)
         .await?
         .ok_or_else(denied)?;
     let Some(Landing::Member {
@@ -332,6 +189,9 @@ async fn destination_organization(
         // return the same error, without disclosing private metadata.
         return Err(denied());
     };
+    if !tenant_eligible(server, id, requester).await? {
+        return Err(denied());
+    }
     if renaming && view.role != Role::Owner {
         return Err(Error::RepositoryTransferDestinationOwnerRequired);
     }
@@ -361,7 +221,7 @@ async fn current(
     Extension(principal): Extension<Principal>,
     Path(repository): Path<Uuid>,
 ) -> Result<Json<Current>> {
-    let actor = account(&principal)?;
+    let actor = app::catalog_actor(&server, &principal).await?;
     let (_, document) = load(&server).await?;
     let record = document
         .repository_by_id(repository)
@@ -387,7 +247,7 @@ async fn propose(
     Path(repository): Path<Uuid>,
     Json(input): Json<Submit>,
 ) -> Result<Json<View>> {
-    let requester = account(&principal)?;
+    let requester = app::catalog_actor(&server, &principal).await?;
     let (catalog, document) = load(&server).await?;
     let record = document
         .repository_by_id(repository)
@@ -422,7 +282,7 @@ async fn propose(
             }
             let (recipient, recipient_label, destination_handle) =
                 target(server, input.recipient, &requester, renaming).await?;
-            account(&principal)?;
+            app::catalog_actor(server, &principal).await?;
             if cancel.is_cancelled() {
                 return Err(Error::TransferPublication(
                     crab_remote::publication::Error::Cancelled,
@@ -459,20 +319,29 @@ async fn read(
     Extension(principal): Extension<Principal>,
     Path(id): Path<Uuid>,
 ) -> Result<Json<View>> {
-    let actor = account(&principal)?;
+    let actor = app::catalog_actor(&server, &principal).await?;
     let (_, document) = load(&server).await?;
     let (record, offer) = document.transfer(id).ok_or(Error::NotFound)?;
-    let recipient = can_receive(&server, &offer.recipient, &actor).await?;
+    let recipient = can_receive(&server, record, &offer.recipient, &actor).await?;
     let source = offer.state == OfferState::Pending
         && source_access(&server, record, &actor).await? != SourceAccess::None;
-    if !recipient && !source && actor != offer.requester {
-        return Err(Error::NotFound);
+    if !recipient && !source {
+        if actor.authority != offer.requester.authority {
+            return Err(Error::NotFound);
+        }
+        // Historical submission ownership permits receipt recovery after a
+        // role change, but cannot override the tenant's current revocation.
+        if let Some(organization) = record.organization_id()
+            && !tenant_eligible(&server, organization, &actor).await?
+        {
+            return Err(Error::NotFound);
+        }
     }
     let mut view = View::new(record, offer, now()?, source, recipient);
     if view.can_accept
         && let Recipient::Organization { id } = offer.recipient
     {
-        let actor = super::organizations::actor(&server, &principal).await?;
+        let actor = super::organizations::actor(&server, &principal, id).await?;
         let cells = server.cells().ok_or(Error::CellUnavailable)?;
         let schema = cells
             .query::<GetSchema>(Address::Organization(id), None, Caller { actor })
@@ -506,7 +375,7 @@ async fn decide(
     Path(id): Path<Uuid>,
     Json(input): Json<Resolve>,
 ) -> Result<Json<View>> {
-    let actor = account(&principal)?;
+    let actor = app::catalog_actor(&server, &principal).await?;
     let (catalog, document) = load(&server).await?;
     let (record, offer) = document.transfer(id).ok_or(Error::NotFound)?;
     let source = matches!(input.decision, Choice::Cancel);
@@ -514,7 +383,7 @@ async fn decide(
         // Even under an owners-only transfer policy, administrators can stop an offer.
         source_access(&server, record, &actor).await? != SourceAccess::None
     } else {
-        can_receive(&server, &offer.recipient, &actor).await?
+        can_receive(&server, record, &offer.recipient, &actor).await?
     };
     if !permitted {
         return Err(Error::NotFound);
@@ -561,7 +430,7 @@ async fn decide(
 async fn accept(
     server: &Server,
     principal: &Principal,
-    actor: MembershipActor,
+    actor: AccountActor,
     catalog: &CatalogStore,
     document: &CatalogDocument,
     id: Uuid,
@@ -595,16 +464,19 @@ async fn accept(
         if settings::load_lifecycle(server, source).await?.archived {
             return Err(Error::Archived);
         }
-        if !can_receive(server, &offer.recipient, &actor).await? {
+        if !can_receive(server, record, &offer.recipient, &actor).await? {
             return Err(Error::PageChanged);
         }
         // The confirmed address names the recipient's username. After a
         // rename it could belong to someone else, so the offer must be redone.
-        if destination.is_none()
-            && access::username(server, key(&actor)).await.as_deref()
-                != Some(offer.destination_owner().as_str())
-        {
-            return Err(Error::PageChanged);
+        if destination.is_none() {
+            let account = access::authority_account(server, actor.authority)
+                .await?
+                .ok_or(Error::NotFound)?;
+            let username = access::username(server, account).await?;
+            if username.as_deref() != Some(offer.destination_owner().as_str()) {
+                return Err(Error::PageChanged);
+            }
         }
         match source_access(server, record, &offer.requester).await? {
             SourceAccess::None => return Err(Error::PageChanged),
@@ -623,14 +495,14 @@ async fn accept(
         if renaming {
             // The source administrator requested the name change. A
             // destination owner cannot lend them a ruleset bypass.
-            settings::check_rename(server, record, key(&offer.requester)).await?;
+            settings::check_rename(server, record, offer.requester.authority).await?;
         }
         if cancel.is_cancelled() {
             return Err(Error::TransferPublication(
                 crab_remote::publication::Error::Cancelled,
             ));
         }
-        let signed = app::actor(principal)?;
+        let signed = app::attribution(principal)?;
         if let Some(destination) = destination {
             if catalog
                 .load_snapshot()
@@ -642,7 +514,7 @@ async fn accept(
             {
                 return Err(Error::PageChanged);
             }
-            let owner = access::actor_id(server, key(&actor))
+            let owner = access::authority_account(server, actor.authority)
                 .await?
                 .ok_or(Error::NotFound)?;
             let cells = server.cells().ok_or(Error::CellUnavailable)?;
@@ -674,6 +546,7 @@ async fn accept(
                 ));
             }
         }
+        app::catalog_actor(server, principal).await?;
         catalog
             .decide_transfer(
                 document.version,

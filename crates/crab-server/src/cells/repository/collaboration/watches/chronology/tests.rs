@@ -10,7 +10,7 @@ use uuid::Uuid;
 
 #[derive(Deserialize, Serialize)]
 pub(crate) struct FollowTimes {
-    actor: IdentityKey,
+    actor: Uuid,
     times: Vec<(Subject, Option<u64>)>,
 }
 
@@ -23,7 +23,7 @@ impl Mutation for SetFollowTimes {
     type Output = ();
 
     fn execute(context: &mut Transaction<'_>, input: FollowTimes) -> Result<MutationResult<()>> {
-        let actor = identity_key(&input.actor)?;
+        let actor = account_key(input.actor)?;
         for (subject, timestamp) in input.times {
             let mut current = thread_subscription(context, subject, actor)?;
             let previous = current.origin.unwrap();
@@ -44,10 +44,7 @@ async fn time_order_merges_repositories_without_losing_equal_dates_or_undated_fo
     h.add_repository("library").await;
     let alice = h.login().await;
     let session = h.json("/api/session", &alice).await;
-    let actor = IdentityKey {
-        issuer: session["user"]["issuer"].as_str().unwrap().into(),
-        subject: session["user"]["subject"].as_str().unwrap().into(),
-    };
+    let actor: Uuid = serde_json::from_value(session["account"].clone()).unwrap();
     let mut expected = Vec::new();
     let mut undated = None;
     for name in ["library", "private"] {
@@ -89,10 +86,7 @@ async fn time_order_merges_repositories_without_losing_equal_dates_or_undated_fo
             .command::<SetFollowTimes>(
                 &cell.target,
                 app::mutation_identity().unwrap(),
-                FollowTimes {
-                    actor: actor.clone(),
-                    times,
-                },
+                FollowTimes { actor, times },
             )
             .await
             .unwrap();

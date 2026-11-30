@@ -12,8 +12,8 @@ async fn grant(h: &Harness, alice: &str, access: &str) {
     let path = format!("{REPOSITORY}/members");
     let current = h.json(&path, alice).await;
     let members = json!([
-        {"subject":"alice-id","name":"Alice","access":"admin"},
-        {"subject":"bob-id","name":"Bob","access":access},
+        {"account":h.account_id("alice-id").await,"name":"Alice","access":"admin"},
+        {"account":h.account_id("bob-id").await,"name":"Bob","access":access},
     ]);
     h.write(
         Method::PUT,

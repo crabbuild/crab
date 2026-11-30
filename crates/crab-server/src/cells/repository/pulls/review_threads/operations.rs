@@ -23,7 +23,7 @@ impl Mutation for CreatePullReviewThread {
             ));
         }
         validate_create_thread(&input)?;
-        let digest = thread_digest(&input);
+        let digest = thread_digest(&input)?;
         let existing = context.sql(&SqlBatch {
             statements: vec![statement(
                 "SELECT payload_digest, thread_number FROM repository_pull_review_thread_submissions WHERE pull_number = ? AND request_id = ?",
@@ -126,6 +126,11 @@ impl Mutation for CreatePullReviewThread {
             pull: record.pull,
             number: record.number,
         };
+        actors::bind(
+            context,
+            &actors::ActorAddress::Resource { target },
+            &record.author,
+        )?;
         crate::cells::repository::search::contributions::project(
             context,
             target,
@@ -173,7 +178,7 @@ impl Mutation for UpdatePullReviewThread {
         validate_number(input.key.pull)?;
         validate_number(input.key.number)?;
         validate_number(input.version)?;
-        validate_author(&input.actor)?;
+        actors::validate(&input.actor)?;
         if input.body.is_none() && input.suggested_text.is_none() && input.resolved.is_none() {
             return Err(crate::cells::Error::Invalid(
                 "repository pull review thread update is empty",
@@ -264,6 +269,16 @@ impl Mutation for UpdatePullReviewThread {
         context.sql(&SqlBatch {
             statements: vec![update_thread_statement(&record, old_version)?],
         })?;
+        if input.resolved.is_some() {
+            actors::replace_attribution(
+                context,
+                actors::AttributionTarget::ThreadResolver {
+                    pull: record.pull,
+                    thread: record.number,
+                },
+                record.resolved_by.as_ref(),
+            )?;
+        }
         advance_revision(context)?;
         let target = Target::PullThread {
             pull: record.pull,
@@ -335,7 +350,7 @@ impl Mutation for CreatePullReviewReply {
         }
         validate_number(input.pull)?;
         validate_number(input.thread)?;
-        validate_author(&input.author)?;
+        actors::validate(&input.author)?;
         validate_body(&input.body, true)?;
         if load_thread(
             context,
@@ -350,7 +365,7 @@ impl Mutation for CreatePullReviewReply {
                 CreatePullReviewReplyOutcome::ThreadNotFound,
             ));
         }
-        let digest = reply_digest(&input);
+        let digest = reply_digest(&input)?;
         let existing = context.sql(&SqlBatch {
             statements: vec![statement(
                 "SELECT payload_digest, reply_number FROM repository_pull_review_reply_submissions WHERE pull_number = ? AND thread_number = ? AND request_id = ?",
@@ -424,6 +439,11 @@ impl Mutation for CreatePullReviewReply {
             thread: record.thread,
             number: record.number,
         };
+        actors::bind(
+            context,
+            &actors::ActorAddress::Resource { target },
+            &record.author,
+        )?;
         crate::cells::repository::search::contributions::project(
             context,
             target,
@@ -472,7 +492,7 @@ impl Mutation for UpdatePullReviewReply {
         validate_number(input.key.thread)?;
         validate_number(input.key.number)?;
         validate_number(input.version)?;
-        validate_author(&input.actor)?;
+        actors::validate(&input.actor)?;
         validate_body(&input.body, true)?;
         let Some(mut record) = load_reply(context, input.key.clone())? else {
             return Ok(MutationResult::Rejected(
@@ -545,194 +565,5 @@ impl Mutation for UpdatePullReviewReply {
         Ok(MutationResult::Success(
             UpdatePullReviewReplyOutcome::Updated(record),
         ))
-    }
-}
-
-pub(crate) struct CountUnresolvedConversations;
-
-impl Read for CountUnresolvedConversations {
-    const CLASS: &'static str = crate::cells::repository::CLASS;
-    const ID: u32 = 411;
-    type Input = u64;
-    type Output = u64;
-
-    fn execute(context: &mut Transaction<'_>, pull: u64) -> crate::cells::Result<u64> {
-        validate_number(pull)?;
-        let sets = context.sql(&SqlBatch {
-            statements: vec![statement(
-                "SELECT COUNT(*) FROM repository_pull_review_threads WHERE pull_number = ? AND resolved = 0",
-                vec![integer(pull)?],
-            )],
-        })?;
-        result_u64(&sets, 0, 0)
-    }
-}
-
-pub(crate) struct GetPullReviewThread;
-
-impl Read for GetPullReviewThread {
-    const CLASS: &'static str = crate::cells::repository::CLASS;
-    const ID: u32 = 29;
-    type Input = PullReviewThreadKey;
-    type Output = Option<PullReviewThreadRecord>;
-
-    fn execute(
-        context: &mut Transaction<'_>,
-        key: Self::Input,
-    ) -> crate::cells::Result<Self::Output> {
-        validate_thread_key(&key)?;
-        load_thread_query(context, key)
-    }
-}
-
-pub(crate) struct ListPullReviewThreads;
-
-impl Read for ListPullReviewThreads {
-    const CLASS: &'static str = crate::cells::repository::CLASS;
-    const ID: u32 = 30;
-    type Input = PullReviewThreadListInput;
-    type Output = Option<PullReviewThreadPage>;
-
-    fn execute(
-        context: &mut Transaction<'_>,
-        input: Self::Input,
-    ) -> crate::cells::Result<Self::Output> {
-        validate_thread_list(&input)?;
-        if !pull_exists_query(context, input.pull)? {
-            return Ok(None);
-        }
-        let rows = list_threads(context, &input)?;
-        let items = rows
-            .iter()
-            .map(|row| thread_from_row(row))
-            .collect::<crate::cells::Result<Vec<_>>>()?;
-        let (items, next) = bounded_page(items, input.limit, |item| item.number)?;
-        Ok(Some(PullReviewThreadPage { items, next }))
-    }
-}
-
-pub(crate) struct GetPullReviewThreadSubmission;
-
-impl Read for GetPullReviewThreadSubmission {
-    const CLASS: &'static str = crate::cells::repository::CLASS;
-    const ID: u32 = 31;
-    type Input = PullReviewThreadSubmissionKey;
-    type Output = Option<PullReviewThreadRecord>;
-
-    fn execute(
-        context: &mut Transaction<'_>,
-        key: Self::Input,
-    ) -> crate::cells::Result<Self::Output> {
-        let pull = key.pull.ok_or(crate::cells::Error::Invalid(
-            "repository pull review thread submission scope is invalid",
-        ))?;
-        validate_number(pull)?;
-        let result = context.sql(&SqlBatch {
-            statements: vec![statement(
-                "SELECT thread_number FROM repository_pull_review_thread_submissions WHERE pull_number = ? AND request_id = ?",
-                vec![integer(pull)?, SqlValue::Blob(key.submission_id.to_vec())],
-            )],
-        })?;
-        result[0]
-            .rows
-            .first()
-            .map(|row| result_u64_from_row(row, 0))
-            .transpose()?
-            .map(|number| load_thread_query(context, PullReviewThreadKey { pull, number }))
-            .transpose()
-            .map(Option::flatten)
-    }
-}
-
-pub(crate) struct GetPullReviewReply;
-
-impl Read for GetPullReviewReply {
-    const CLASS: &'static str = crate::cells::repository::CLASS;
-    const ID: u32 = 32;
-    type Input = PullReviewReplyKey;
-    type Output = Option<PullReviewReplyRecord>;
-
-    fn execute(
-        context: &mut Transaction<'_>,
-        key: Self::Input,
-    ) -> crate::cells::Result<Self::Output> {
-        validate_reply_key(&key)?;
-        load_reply_query(context, key)
-    }
-}
-
-pub(crate) struct ListPullReviewReplies;
-
-impl Read for ListPullReviewReplies {
-    const CLASS: &'static str = crate::cells::repository::CLASS;
-    const ID: u32 = 33;
-    type Input = PullReviewReplyListInput;
-    type Output = Option<PullReviewReplyPage>;
-
-    fn execute(
-        context: &mut Transaction<'_>,
-        input: Self::Input,
-    ) -> crate::cells::Result<Self::Output> {
-        validate_reply_list(&input)?;
-        if !thread_exists_query(context, input.pull, input.thread)? {
-            return Ok(None);
-        }
-        let rows = list_replies(context, &input)?;
-        let items = rows
-            .iter()
-            .map(|row| reply_from_row(row))
-            .collect::<crate::cells::Result<Vec<_>>>()?;
-        let (items, next) = bounded_page(items, input.limit, |item| item.number)?;
-        Ok(Some(PullReviewReplyPage { items, next }))
-    }
-}
-
-pub(crate) struct GetPullReviewReplySubmission;
-
-impl Read for GetPullReviewReplySubmission {
-    const CLASS: &'static str = crate::cells::repository::CLASS;
-    const ID: u32 = 34;
-    type Input = PullReviewReplySubmissionKey;
-    type Output = Option<PullReviewReplyRecord>;
-
-    fn execute(
-        context: &mut Transaction<'_>,
-        key: Self::Input,
-    ) -> crate::cells::Result<Self::Output> {
-        let pull = key.pull.ok_or(crate::cells::Error::Invalid(
-            "repository pull review reply submission scope is invalid",
-        ))?;
-        let thread = key.thread.ok_or(crate::cells::Error::Invalid(
-            "repository pull review reply submission scope is invalid",
-        ))?;
-        validate_number(pull)?;
-        validate_number(thread)?;
-        let result = context.sql(&SqlBatch {
-            statements: vec![statement(
-                "SELECT reply_number FROM repository_pull_review_reply_submissions WHERE pull_number = ? AND thread_number = ? AND request_id = ?",
-                vec![
-                    integer(pull)?,
-                    integer(thread)?,
-                    SqlValue::Blob(key.submission_id.to_vec()),
-                ],
-            )],
-        })?;
-        result[0]
-            .rows
-            .first()
-            .map(|row| result_u64_from_row(row, 0))
-            .transpose()?
-            .map(|number| {
-                load_reply_query(
-                    context,
-                    PullReviewReplyKey {
-                        pull,
-                        thread,
-                        number,
-                    },
-                )
-            })
-            .transpose()
-            .map(Option::flatten)
     }
 }

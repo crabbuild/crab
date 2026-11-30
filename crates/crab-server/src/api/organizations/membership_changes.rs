@@ -1,11 +1,8 @@
 use super::*;
 use crate::{
-    catalog::{
-        MembershipActor,
-        membership_changes::{Begin, DepartureGrants, Pending, Rejoin},
-    },
+    catalog::membership_changes::{Begin, DepartureGrants, Pending, Rejoin},
     cells::{
-        directory::{LookupIdentities, LookupProfiles},
+        directory::LookupProfiles,
         organization::{
             CheckDeparture, DecideInvitation, Decision, Departure, DepartureMember, DepartureMode,
             FinalizeDeparture, GetInvitation, Invitation, InvitationState, Member, MemberKey,
@@ -74,7 +71,7 @@ pub(super) async fn depart(
     members: Vec<DepartureMember>,
     mode: DepartureMode,
 ) -> Result<Vec<Member>> {
-    let owner = actor(server, &principal).await?;
+    let owner = actor(server, &principal, organization).await?;
     let decision = Departure {
         owner,
         members,
@@ -100,15 +97,12 @@ pub(super) async fn depart(
                 .map_err(read_error)?
                 .output,
         )?;
+        super::actor(&worker, &principal, organization).await?;
         let catalog = worker.catalog().ok_or(Error::NotFound)?;
         let (document, _) = catalog.load().await.map_err(app::repository_access_error)?;
-        let caller = app::account(&principal)?;
-        let issuer = worker
-            .auth
-            .as_ref()
-            .map_or(caller.issuer.as_str(), |auth| auth.issuer());
-        let members = departure_grants(&cells, address, &decision, issuer).await?;
-        app::account(&principal)?;
+        let local_actor = principal.is_local().then_some(decision.owner);
+        let members = departure_grants(&cells, address, &decision, local_actor).await?;
+        let audit_actor = app::catalog_actor(&worker, &principal).await?;
         catalog
             .prepare_departure(
                 Begin {
@@ -116,10 +110,7 @@ pub(super) async fn depart(
                     revision: document.version,
                     decision: decision.clone(),
                     members,
-                    actor: MembershipActor {
-                        issuer: caller.issuer,
-                        subject: caller.subject,
-                    },
+                    actor: audit_actor,
                 },
                 &cancel,
             )
@@ -137,38 +128,24 @@ async fn departure_grants(
     cells: &CellClient,
     address: Address,
     decision: &Departure,
-    issuer: &str,
+    local_actor: Option<Uuid>,
 ) -> Result<Vec<DepartureGrants>> {
     let ids: Vec<_> = decision.members.iter().map(|member| member.actor).collect();
-    let identities = app::query_output(
-        cells
-            .query::<LookupIdentities>(Address::Directory, None, ids.clone())
-            .await,
-    )?;
-    if identities.len() != ids.len() {
-        return Err(Error::CellContract(
-            "Departure identity lookup returned an invalid result count",
-        ));
-    }
-    // Repository ACLs are scoped to the configured issuer. A departed
-    // account from another issuer must not revoke another subject's grants.
-    let identities = identities
-        .into_iter()
-        .map(|identity| {
-            let identity = identity.ok_or(Error::CellContract(
-                "Organization member has no Directory identity",
-            ))?;
-            Ok((identity.issuer == issuer).then_some(MembershipActor {
-                issuer: identity.issuer,
-                subject: identity.subject,
-            }))
+    let authorities: Vec<_> = ids
+        .iter()
+        .map(|id| {
+            if Some(*id) == local_actor {
+                crate::auth::AccountAuthority::Local
+            } else {
+                crate::auth::AccountAuthority::Account { account: *id }
+            }
         })
-        .collect::<Result<Vec<_>>>()?;
+        .collect();
     if decision.mode == DepartureMode::Remove {
-        return Ok(identities
+        return Ok(authorities
             .into_iter()
-            .map(|identity| DepartureGrants {
-                identity,
+            .map(|authority| DepartureGrants {
+                authority,
                 name: String::new(),
                 teams: Default::default(),
             })
@@ -186,11 +163,8 @@ async fn departure_grants(
         ));
     }
     // The policy lease holds the selected members and team edges stable.
-    stream::iter(ids.into_iter().zip(identities).zip(profiles))
-        .map(|((member, identity), profile)| async move {
-            let identity = identity.ok_or(Error::Invalid(
-                "A member’s identity provider is unavailable",
-            ))?;
+    stream::iter(ids.into_iter().zip(authorities).zip(profiles))
+        .map(|((member, authority), profile)| async move {
             let name = match profile {
                 Some(profile) if profile.id == member => profile.name,
                 None => member.to_string(),
@@ -214,7 +188,7 @@ async fn departure_grants(
                 .output
                 .ok_or(Error::NotFound)?;
             Ok(DepartureGrants {
-                identity: Some(identity),
+                authority,
                 name,
                 teams: roles.teams.into_keys().collect(),
             })
@@ -287,7 +261,8 @@ pub(super) async fn decide_locked(
     decision: Decision,
     cancel: &CancellationToken,
 ) -> Result<Invitation> {
-    let account = app::account(principal)?;
+    super::actor(server, principal, organization).await?;
+    let account = app::catalog_actor(server, principal).await?;
     let cells = server.cells().ok_or(Error::CellUnavailable)?;
     let address = target(organization)?;
     if decision.accept {
@@ -304,12 +279,10 @@ pub(super) async fn decide_locked(
                 invitation_version: decision.version,
                 member_version: offer.member_version,
                 reinstates: offer.reinstates == Some(true),
-                identity: MembershipActor {
-                    issuer: account.issuer,
-                    subject: account.subject,
-                },
+                identity: account.identity,
+                authority: account.authority,
             };
-            app::account(principal)?;
+            super::actor(server, principal, organization).await?;
             catalog
                 .prepare_rejoin(organization, rejoin.clone(), cancel)
                 .await
@@ -322,7 +295,7 @@ pub(super) async fn decide_locked(
                 .ok_or(Error::Conflict);
         }
     }
-    app::account(principal)?;
+    super::actor(server, principal, organization).await?;
     applied(native_decision(&cells, address, decision).await?)
 }
 

@@ -3,6 +3,16 @@
 React application embedded by `crab-server`. GitHub repository layouts and
 interactions are the reference; Geist colors and typography define the theme.
 
+For implicit current-account reads, pass `privateRequest` as the loader to
+`useRequest`, retaining a repository UUID argument where applicable. An account-keyed
+Fragment resets component state but does not partition the global pending transport,
+so the default shared loader can still deliver another account's in-flight response.
+
+The session owner invalidates shared pending reads before accepting a changed
+account/session scope, and resets the read subtree with that accepted snapshot.
+Command recovery stays outside this reset; an unchanged session refresh preserves
+both controls and same-owner request coalescing.
+
 Use **Manage filters** in Notifications to name a view and save its repository,
 organization, reason, notification type, and original author. Saved filters
 follow your account across sessions and use current repository access.
@@ -30,6 +40,30 @@ Uploaded scan reports live under **Settings → Security** at
 `/<owner>/<repo>/settings/security`. Repository readers retain access to the
 reports; administration controls remain restricted. Crab displays uploaded SARIF
 reports from CI or external scanners and does not run scans automatically.
+
+Account settings show your connected sign-in identities, including retired and
+unavailable methods. Connecting another identity first confirms an existing,
+available OpenID Connect method and then verifies the new provider identity.
+A GitHub session can use an already-connected OpenID Connect method for that
+confirmation; an account without one needs audited administrator recovery.
+Names and email addresses never connect accounts automatically. Local access
+does not use provider identity linking.
+
+An interrupted confirmed request shows its actual server status. **Retry
+completion** replays that saved intent; an uncertain start retry keeps its
+original request and selected methods. Success refreshes the connected identity
+list. Browser coverage in `tests/browser/account-identities.e2e.ts` uses mocked
+HTTP and does not replace native/provider round-trip qualification.
+
+For the controlled Tenant SSO preview, an administrator supplies a scoped Account
+settings link: `/-/settings/account?tenant=TENANT_UUID`. It lists only your already
+bound, approved organization methods. Confirming one preserves your current Crab
+sign-in and existing resource permissions. Callback request history and usable
+confirmation for the current browser session are shown separately. **Retry
+completion** recovers only the saved request; removal uses its actual server
+request and revocation revision. An expired or recorded request never proves
+current access. This UI does not configure providers, enable required SSO, enroll
+users, approve API credentials or claim live Okta/deployment qualification.
 
 Discussion comments keep their actions in the header’s ellipsis menu: Copy link,
 Copy Markdown, Edit, and moderator-only Hide/Unhide. The same menu serves issue
@@ -103,7 +137,7 @@ Vite proxies `/api` and `/auth` to the local server on port 8788, preserving
 the browser's Host and Origin. For authenticated development, configure Crab's
 `auth.public_url` as `http://127.0.0.1:5175/` and start Vite with
 `npm run dev -- --port 5175 --strictPort`. The exact IdP callback is
-`http://127.0.0.1:5175/auth/callback`. See the
+`http://127.0.0.1:5175/auth/connections/CONNECTION_UUID/callback`. See the
 [local SSO fixture](../../crates/crab-server/deploy/oidc/README.md) for sample users
 and signed group claims. Browser tests use port
 5175, mock transport per scenario, and check both interactions and accessibility.
@@ -511,6 +545,22 @@ and after a read error. In both project scopes, **Settings → Views** saves a
 default priority for a view. The priority filter in the workspace can override
 that default, and **Reset filters** clears the current work filters. Reopening
 the saved view restores its defaults.
+
+Account-owned browser state uses the Directory UUID returned as `Session.account`;
+login issuer, subject and display name do not identify a draft or pending command.
+Local installation authority keeps its explicit local key, independent of its
+optional profile. An authenticated nonlocal session without a resolved UUID shows
+a retryable account error before account-owned controls mount.
+
+Project draft and submission storage use format 2 and the
+`crab.projects.draft.v2` / `crab.projects.submission.v2` namespaces. Earlier
+provider-key records remain untouched and are not automatically imported or
+replayed. Before upgrading, export unfinished drafts and preserve unconfirmed
+submission records from browser session storage for operator-assisted recovery.
+Do not relabel those records with a current account UUID: the stored provider key
+does not prove current account ownership. New recovery retains the original
+target UUIDs, submission, payload and captured revisions.
+
 Project and organization planning dropdowns use the owned shadcn Select.
 Project, custom-field and milestone dates use the shared DatePicker, composed
 from the owned Calendar, Popover and Select. Dates remain nullable `YYYY-MM-DD`

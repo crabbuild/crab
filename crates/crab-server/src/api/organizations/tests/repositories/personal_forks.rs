@@ -57,7 +57,7 @@ async fn personal_fork_is_retired_on_removal_and_restored_only_with_previous_acc
 
     let catalog = h.server.catalog().unwrap();
     let read = crate::RepositoryMember {
-        subject: "bob-id".into(),
+        account: h.account_id("bob-id").await,
         name: "Bob".into(),
         access: crate::RepositoryAccess::Read,
     };
@@ -68,7 +68,7 @@ async fn personal_fork_is_retired_on_removal_and_restored_only_with_previous_acc
             vec![
                 read.clone(),
                 crate::RepositoryMember {
-                    subject: "outsider-id".into(),
+                    account: h.account_id("outsider-id").await,
                     name: "Outside collaborator".into(),
                     access: crate::RepositoryAccess::Read,
                 },

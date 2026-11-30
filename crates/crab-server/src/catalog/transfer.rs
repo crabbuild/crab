@@ -4,9 +4,9 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use super::{
-    CatalogDocument, CatalogError, CatalogRecord, CatalogStore, MembershipActor,
+    AccountActor, AccountAuthority, CatalogDocument, CatalogError, CatalogRecord, CatalogStore,
     MembershipAuditEvent, NamespaceOwner, OrganizationAccess, RepositoryApplicationState,
-    organization_namespace, personal_namespace, valid_account_namespace, valid_actor,
+    organization_namespace, valid_account_namespace,
 };
 use crate::{RepositoryAccess, RepositoryMember, config::valid_repository_component};
 
@@ -15,14 +15,16 @@ const LIFETIME_MS: i64 = 24 * 60 * 60 * 1_000;
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum Recipient {
-    Account { identity: MembershipActor },
+    Account { authority: AccountAuthority },
     Organization { id: Uuid },
 }
 
 impl Recipient {
     fn valid(&self) -> bool {
         match self {
-            Self::Account { identity } => valid_actor(identity),
+            Self::Account { authority } => {
+                authority.account().is_none_or(|account| !account.is_nil())
+            }
             Self::Organization { id } => !id.is_nil(),
         }
     }
@@ -41,7 +43,7 @@ pub(crate) enum State {
 #[serde(deny_unknown_fields)]
 pub(crate) struct Offer {
     pub id: Uuid,
-    pub requester: MembershipActor,
+    pub requester: AccountActor,
     pub recipient: Recipient,
     pub recipient_label: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -56,7 +58,7 @@ pub(crate) struct Offer {
 
 pub(crate) struct Proposal {
     pub id: Uuid,
-    pub requester: MembershipActor,
+    pub requester: AccountActor,
     pub recipient: Recipient,
     pub recipient_label: String,
     pub destination_handle: Option<String>,
@@ -66,7 +68,7 @@ pub(crate) struct Proposal {
 
 pub(crate) enum Decision {
     Accept {
-        actor: MembershipActor,
+        actor: AccountActor,
         display_name: String,
         property_seed: Option<Uuid>,
     },
@@ -105,7 +107,7 @@ impl Offer {
 
     fn matches(&self, input: &Proposal) -> bool {
         self.id == input.id
-            && self.requester == input.requester
+            && self.requester.authority == input.requester.authority
             && self.recipient == input.recipient
             && self.name == input.name
             && self.version == input.version
@@ -113,7 +115,7 @@ impl Offer {
 
     fn valid(&self) -> bool {
         !self.id.is_nil()
-            && valid_actor(&self.requester)
+            && self.requester.valid()
             && self.recipient.valid()
             && !self.recipient_label.is_empty()
             && self.recipient_label.chars().count() <= 100
@@ -291,8 +293,8 @@ impl CatalogStore {
                 super::audit::Scope::for_record(record, super::audit::Action::TransferredOut);
             let previous = record.membership_digest()?;
             let offer = offer.clone();
-            if let Recipient::Account { identity } = &offer.recipient
-                && identity != &actor
+            if let Recipient::Account { authority } = &offer.recipient
+                && *authority != actor.authority
             {
                 return Err(CatalogError::Conflict);
             }
@@ -305,10 +307,7 @@ impl CatalogStore {
                 return Err(CatalogError::Conflict);
             }
             let expected_owner = match &offer.recipient {
-                Recipient::Account { identity } => NamespaceOwner::Personal(personal_namespace(
-                    &identity.issuer,
-                    &identity.subject,
-                )),
+                Recipient::Account { authority } => NamespaceOwner::Personal(*authority),
                 Recipient::Organization { id } => NamespaceOwner::Organization(*id),
             };
             if !document.namespace_bound_to(&namespace, &expected_owner) {
@@ -331,20 +330,22 @@ impl CatalogStore {
                         teams: Vec::new(),
                     })
                 }
-                Recipient::Account { identity } => {
-                    new.personal_owner = Some(identity.clone());
-                    if let Some(entry) = new
-                        .members
-                        .iter_mut()
-                        .find(|entry| entry.subject == identity.subject)
-                    {
-                        entry.access = RepositoryAccess::Admin;
-                    } else {
-                        new.members.push(RepositoryMember {
-                            subject: identity.subject,
-                            name: display_name,
-                            access: RepositoryAccess::Admin,
-                        });
+                Recipient::Account { authority } => {
+                    new.personal_owner = Some(actor.clone());
+                    if let Some(account) = authority.account() {
+                        if let Some(entry) = new
+                            .members
+                            .iter_mut()
+                            .find(|entry| entry.account == account)
+                        {
+                            entry.access = RepositoryAccess::Admin;
+                        } else {
+                            new.members.push(RepositoryMember {
+                                account,
+                                name: display_name,
+                                access: RepositoryAccess::Admin,
+                            });
+                        }
                     }
                     None
                 }
@@ -353,19 +354,23 @@ impl CatalogStore {
             let incoming =
                 super::audit::Scope::for_record(new, super::audit::Action::TransferredIn);
             document.advance_transfer()?;
-            document.queue_membership_audit(MembershipAuditEvent {
-                id: Uuid::now_v7(),
-                outside_grants: None,
-                repository_id: Some(repository),
-                actor,
-                previous_members_digest: previous,
-                new_members_digest: digest,
-                repository_version: document.version,
-                occurred_at: u64::try_from(now_ms / 1_000)
-                    .map_err(|_| CatalogError::Invalid("system clock is before epoch"))?,
-                previous: document.membership_audit_head.clone(),
-                organizations: outgoing.into_iter().chain(incoming).collect(),
-            });
+            let authority = actor.authority;
+            document.queue_membership_audit(
+                MembershipAuditEvent {
+                    id: Uuid::now_v7(),
+                    outside_grants: None,
+                    repository_id: Some(repository),
+                    actor: actor.identity,
+                    previous_members_digest: previous,
+                    new_members_digest: digest,
+                    repository_version: document.version,
+                    occurred_at: u64::try_from(now_ms / 1_000)
+                        .map_err(|_| CatalogError::Invalid("system clock is before epoch"))?,
+                    previous: document.membership_audit_head.clone(),
+                    organizations: outgoing.into_iter().chain(incoming).collect(),
+                },
+                authority,
+            );
             document.normalize();
         } else {
             document.advance_transfer()?;

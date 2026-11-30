@@ -7,10 +7,7 @@ use crate::{
     RepositoryAccess, RepositoryMember, app,
     cells::{
         Address,
-        directory::{
-            IdentityKey,
-            notifications::{Access, Deliver, Delivery, Notice, Reason, Recipient},
-        },
+        directory::notifications::{Access, Deliver, Delivery, Notice, Reason, Recipient},
         repository::collaboration::{mentions::Pending, watches},
     },
     tests::{git, http::Harness},
@@ -167,7 +164,7 @@ async fn watch_preferences_apply_to_future_activity_and_current_access() {
             "team",
             "private",
             vec![RepositoryMember {
-                subject: "alice-id".into(),
+                account: h.account_id("alice-id").await,
                 name: "Alice".into(),
                 access: RepositoryAccess::Admin,
             }],
@@ -198,20 +195,9 @@ async fn watch_fanout_advances_over_ineligible_pages() {
     let repo = h.server.repositories.values()[0].clone();
     let cell = app::repository_cell(&h.server, &repo).unwrap();
     let session = h.json("/api/session", &bob).await;
-    let identity = IdentityKey {
-        issuer: session["user"]["issuer"].as_str().unwrap().into(),
-        subject: session["user"]["subject"].as_str().unwrap().into(),
-    };
-    let bob_key = watches::identity_key(&identity).unwrap();
-    // Existing preferences can outlive a grant. Place a full page of higher
-    // qualified keys ahead of Bob without granting those accounts access.
-    let candidates = (0..)
-        .map(|offset| IdentityKey {
-            issuer: identity.issuer.clone(),
-            subject: format!("revoked-{offset}"),
-        })
-        .filter(|actor| watches::identity_key(actor).unwrap() > bob_key)
-        .take(32);
+    let bob_key: Uuid = serde_json::from_value(session["account"].clone()).unwrap();
+    // Existing UUID preferences can outlive account registration or its grant.
+    let candidates = (1..=32).map(|offset| Uuid::from_u128(bob_key.as_u128() + offset));
     for actor in candidates {
         cell.client
             .command::<watches::Set>(

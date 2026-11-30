@@ -124,7 +124,7 @@ async fn repository_members_are_assignable_by_writers() {
 
 #[tokio::test]
 async fn current_membership_controls_candidates_and_issue_and_pull_assignments() {
-    use crate::cells::repository::{CreatePull, CreatePullInput, RepositoryAuthor};
+    use crate::cells::repository::{CreatePull, CreatePullInput};
 
     let h = Harness::new(false).await;
     h.initialize_directory().await;
@@ -150,11 +150,7 @@ async fn current_membership_controls_candidates_and_issue_and_pull_assignments()
                 code_owner_requests: Default::default(),
                 metadata: Default::default(),
                 submission_id: *uuid::Uuid::now_v7().as_bytes(),
-                author: RepositoryAuthor {
-                    issuer: h.provider.issuer.clone(),
-                    subject: "alice-id".into(),
-                    name: "Alice".into(),
-                },
+                author: h.repository_actor("alice-id", "Alice").await,
                 draft: false,
                 title: "Assign this pull".into(),
                 body: String::new(),
@@ -169,8 +165,10 @@ async fn current_membership_controls_candidates_and_issue_and_pull_assignments()
         .unwrap();
 
     let mut members = vec![repo.config.members[0].clone()];
+    h.login_identity("charlie-id", "Charlie").await;
+    let charlie = h.account_id("charlie-id").await;
     members.push(crate::RepositoryMember {
-        subject: "charlie-id".into(),
+        account: charlie,
         name: "Charlie".into(),
         access: crate::RepositoryAccess::Read,
     });
@@ -180,7 +178,7 @@ async fn current_membership_controls_candidates_and_issue_and_pull_assignments()
         .await
         .unwrap();
     // Keep the old routing object: no materialization may hide stale candidates.
-    assert_eq!(repo.config.members[1].subject, "bob-id");
+    assert_eq!(json!(repo.config.members[1].account), bob_id);
     let catalog = h.json(ASSIGNEES, &alice).await;
     assert_eq!(
         catalog["items"]

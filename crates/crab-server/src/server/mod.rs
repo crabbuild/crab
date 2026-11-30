@@ -1,8 +1,12 @@
 //! Process composition and lifecycle for the repository application.
 
 use crate::{
-    Config, Result, auth::Authentication, catalog::CatalogStore, git_import,
-    repository::catalog::RepositorySet, transfer_admission::TransferAdmission,
+    Config, Result,
+    auth::Authentication,
+    catalog::CatalogStore,
+    git_import,
+    repository::catalog::{RepositoryIndex, RepositorySet},
+    transfer_admission::TransferAdmission,
 };
 use capacity::CellCapacityReport;
 use crab_remote_git::{ObjectLimits, OperationLimits, RemoteGitRuntime, RepositoryOptions};
@@ -21,6 +25,8 @@ mod background;
 pub(crate) mod capacity;
 pub(crate) mod email;
 pub(crate) mod http;
+pub(crate) mod identity_preparation;
+mod identity_source;
 pub(crate) mod management;
 pub(crate) mod mentions;
 pub(crate) mod repository_route;
@@ -46,6 +52,7 @@ pub(crate) struct Server {
     pub(crate) shutdown_mode: tokio::sync::watch::Sender<cellar::sdk::ShutdownMode>,
     pub(crate) options: RepositoryOptions,
     pub(crate) cursor_key: [u8; 32],
+    pub(crate) publication_preview_key: [u8; 32],
     pub(crate) download_url: Option<url::Url>,
     pub(crate) code_indexes: crate::repository::code_index::Cache,
     pub(crate) admission: Arc<Semaphore>,
@@ -67,6 +74,7 @@ pub(crate) struct Server {
     pub(crate) email: Option<email::Sender>,
     pub(crate) git_import: Option<git_import::ImportContext>,
     pub(crate) catalog: Option<CatalogStore>,
+    pub(crate) preparation: identity_preparation::Preparation,
     repository_setup: Option<Arc<Config>>,
     pub(crate) catalog_healthy: AtomicBool,
     pub(crate) node_healthy: AtomicBool,
@@ -95,6 +103,7 @@ impl Server {
             shutdown_mode: tokio::sync::watch::channel(cellar::sdk::ShutdownMode::Preserve).0,
             options: RepositoryOptions::default(),
             cursor_key: [0; 32],
+            publication_preview_key: [0; 32],
             code_indexes: Default::default(),
             admission: Arc::new(Semaphore::new(READ_ADMISSION_CAPACITY)),
             bulk_reads: Arc::new(Semaphore::new(BULK_READ_CAPACITY)),
@@ -114,6 +123,7 @@ impl Server {
             email: None,
             git_import: None,
             catalog: None,
+            preparation: identity_preparation::Preparation::new(true, true, true, true),
             repository_setup: None,
             catalog_healthy: AtomicBool::new(false),
             node_healthy: AtomicBool::new(false),
@@ -156,6 +166,8 @@ impl Server {
                     .ok_or(crate::cells::Error::Unavailable)?
                     .initialize(id)
                     .await?;
+                identity_preparation::resources::initialize_repository(catalog, id, pending)
+                    .await?;
             }
             return Ok(());
         }
@@ -170,7 +182,12 @@ impl Server {
         &self,
         document: crate::catalog::CatalogDocument,
     ) -> Result<()> {
-        if document.version <= self.repositories.version() {
+        self.preparation.refresh(self).await;
+        let active_version = self.repositories.version();
+        if document.version <= active_version {
+            if document.version == active_version {
+                self.preparation.set_catalog(true);
+            }
             return Ok(());
         }
         let catalog = self.catalog().ok_or(crate::Error::Config(
@@ -192,6 +209,7 @@ impl Server {
         router.verify_repositories(repositories).await?;
         let next = crate::repository::catalog::materialize(&catalog, document).await?;
         self.repositories.replace(next);
+        self.preparation.set_catalog(true);
         Ok(())
     }
 
@@ -255,45 +273,29 @@ fn lfs_read_cache(
     })
 }
 
+async fn initial_catalog(catalog: &CatalogStore) -> Result<(RepositoryIndex, bool)> {
+    let document = match catalog.load().await {
+        Ok((document, _)) => document,
+        Err(crate::catalog::CatalogError::AccountPreparationRequired) => {
+            // Retained grants must never reach public admission. Keep native
+            // routing and private management available for explicit preparation.
+            return Ok((RepositoryIndex::new(0, Default::default()), false));
+        }
+        Err(error) => return Err(error.into()),
+    };
+    catalog.flush_membership_audit().await?;
+    Ok((
+        crate::repository::catalog::materialize(catalog, document).await?,
+        true,
+    ))
+}
+
 /// Serve configured repositories and compiled React assets until shutdown.
 pub async fn serve(config: Config) -> Result<()> {
     config.validate()?;
     let s3_gateway = config.s3_gateway()?;
     let catalog = CatalogStore::from_config(&config)?;
-    catalog.flush_membership_audit().await?;
-    let (document, _) = catalog.load().await?;
-    let repositories = crate::repository::catalog::materialize(&catalog, document).await?;
-    let auth = match config.auth.clone() {
-        Some(config) => Some(Authentication::new(config, catalog.root()).await.map_err(
-            |source| crate::Error::Identity {
-                source: Box::new(source),
-            },
-        )?),
-        None => None,
-    };
-    let email = config
-        .notification_email
-        .as_ref()
-        .zip(config.auth.as_ref())
-        .map(|(settings, auth)| email::Sender::new(settings, &auth.public_url))
-        .transpose()?;
-    let (webhook_signing_key, allow_private_webhook_http) = if let Some(auth) = &auth {
-        (auth.webhook_key().copied(), false)
-    } else {
-        let peer_key = std::fs::read(&config.cells.peer_private_key)?;
-        (
-            Some(blake3::derive_key(
-                "crab/local-outbound-webhook-key/v1",
-                &peer_key,
-            )),
-            true,
-        )
-    };
-    let webhook_sender = Some(webhooks::Sender::new(
-        &config.outbound_webhooks,
-        webhook_signing_key,
-        allow_private_webhook_http,
-    )?);
+    let (repositories, catalog_prepared) = initial_catalog(&catalog).await?;
     let github_actions = config
         .github_actions
         .as_ref()
@@ -394,6 +396,74 @@ pub async fn serve(config: Config) -> Result<()> {
         }
     };
     let mut node = started.node;
+    // Auth owns the live native client. Any failure after Cell startup must
+    // close that node before the peer transport and Git runtime are dropped.
+    let composition = async {
+        let auth = match config.auth.clone() {
+            Some(config) => Some(
+                Authentication::new(config, catalog.root(), started.client.clone())
+                    .await
+                    .map_err(|source| crate::Error::Identity {
+                        source: Box::new(source),
+                    })?,
+            ),
+            None => None,
+        };
+        let email = config
+            .notification_email
+            .as_ref()
+            .zip(config.auth.as_ref())
+            .map(|(settings, auth)| email::Sender::new(settings, &auth.public_url))
+            .transpose()?;
+        let (webhook_signing_key, publication_preview_key, allow_private_webhook_http) =
+            if let Some(auth) = &auth {
+                (
+                    auth.webhook_key().copied(),
+                    blake3::derive_key(
+                        "crab authenticated publication preview signing key v1",
+                        &auth.cursor_key(),
+                    ),
+                    false,
+                )
+            } else {
+                let peer_key = std::fs::read(&config.cells.peer_private_key)?;
+                (
+                    Some(blake3::derive_key(
+                        "crab/local-outbound-webhook-key/v1",
+                        &peer_key,
+                    )),
+                    blake3::derive_key("crab local publication preview signing key v1", &peer_key),
+                    true,
+                )
+            };
+        let webhook_sender = Some(webhooks::Sender::new(
+            &config.outbound_webhooks,
+            webhook_signing_key,
+            allow_private_webhook_http,
+        )?);
+        Ok::<_, crate::Error>((auth, email, webhook_sender, publication_preview_key))
+    }
+    .await;
+    let (auth, email, webhook_sender, publication_preview_key) = match composition {
+        Ok(composition) => composition,
+        Err(error) => {
+            started.client.close_admission();
+            let closed = node
+                .shutdown(cellar::sdk::ShutdownMode::Preserve)
+                .await
+                .map_err(crate::cells::Error::sdk)
+                .and_then(crate::cells::runtime::finish_shutdown);
+            runtime.shutdown().await;
+            let peers = transport.shutdown().await;
+            if let Err(source) = closed {
+                tracing::error!(%source, "Cell shutdown after authentication startup failure failed");
+            }
+            if let Err(source) = peers {
+                tracing::error!(%source, "Peer shutdown after authentication startup failure failed");
+            }
+            return Err(error);
+        }
+    };
     let cancellation = CancellationToken::new();
     #[cfg(feature = "provider-cdn")]
     let lfs_read_cache = lfs_read_cache(
@@ -417,6 +487,7 @@ pub async fn serve(config: Config) -> Result<()> {
         #[cfg(test)]
         cell_test_runtime: None,
         code_indexes: Default::default(),
+        publication_preview_key,
         cursor_key: auth
             .as_ref()
             .map(Authentication::cursor_key)
@@ -439,8 +510,9 @@ pub async fn serve(config: Config) -> Result<()> {
         email,
         git_import: Some(git_import::ImportContext::new(&config, public_address)),
         catalog: Some(catalog),
+        preparation: identity_preparation::Preparation::new(catalog_prepared, false, false, false),
         repository_setup: Some(Arc::new(config.clone())),
-        catalog_healthy: AtomicBool::new(true),
+        catalog_healthy: AtomicBool::new(catalog_prepared),
         node_healthy: AtomicBool::new(false),
         cell_capacity: capacity,
         metrics,
@@ -464,6 +536,7 @@ pub async fn serve(config: Config) -> Result<()> {
     let mut s3: Option<tokio_util::task::AbortOnDropHandle<std::io::Result<()>>> = None;
     let mut s3_ended = false;
     let mut background = tokio::task::JoinSet::new();
+    let mut prepared = server.preparation.subscribe();
     let stop = cancellation.clone();
     let public_app = http::router(server.clone());
     let public = async move {
@@ -478,17 +551,24 @@ pub async fn serve(config: Config) -> Result<()> {
     // The block drops an interrupted verification call before shutdown drains
     // ingress; retaining its request would hold that drain open unnecessarily.
     let primary: Result<()> = {
-        let recovery = started.client.verify_repositories(
-            server
-                .repositories
-                .values()
-                .iter()
-                .map(|repository| repository.id)
-                .collect(),
-        );
+        let recovery = async {
+            server.preparation.refresh(&server).await;
+            started
+                .client
+                .verify_repositories(
+                    server
+                        .repositories
+                        .values()
+                        .iter()
+                        .map(|repository| repository.id)
+                        .collect(),
+                )
+                .await
+        };
         let shutdown = shutdown_signal();
         tokio::pin!(recovery, shutdown);
         let mut verified = false;
+        let mut application_started = false;
         // Startup participates in the same lifecycle loop as serving. Signals,
         // peer/runtime failures and management cancellation must drain a restoring
         // node too; readiness probes must not launch maintenance before verification.
@@ -498,9 +578,6 @@ pub async fn serve(config: Config) -> Result<()> {
                   if let Err(error) = result { break Err(error); }
                   verified = true;
                   server.node_healthy.store(true, Ordering::Release);
-                  if server.s3.is_some() {
-                      background.spawn(crate::s3::multipart::sweep(server.clone()));
-                  }
                   s3 = s3_listener.take().map(|listener| {
                       tokio_util::task::AbortOnDropHandle::new(tokio::spawn(crate::s3::serve(
                           server.clone(),
@@ -510,6 +587,15 @@ pub async fn serve(config: Config) -> Result<()> {
                   });
                   let refresh = server.clone();
                   background.spawn(async move { background::refresh_catalog(refresh).await; Ok(()) });
+              },
+              result = async { prepared.wait_for(|ready| ready.ready()).await.map(|_| ()) }, if verified && !application_started => {
+                  if result.is_err() {
+                      break Err(crate::Error::Config("identity preparation signal stopped"));
+                  }
+                  application_started = true;
+                  if server.s3.is_some() {
+                      background.spawn(crate::s3::multipart::sweep(server.clone()));
+                  }
                   let projection = server.clone();
                   background.spawn(async move { background::sweep_projections(projection).await });
                   background.spawn(crate::repository::code_index::run(server.clone()));

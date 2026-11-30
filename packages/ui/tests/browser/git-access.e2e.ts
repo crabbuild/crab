@@ -24,7 +24,8 @@ test("Git tokens require a repository and keep secrets tied to that selection", 
       return route.fulfill({
         json: {
           authenticated: true,
-          mode: "oidc",
+          account: "01900000-0000-7000-8000-000000000501",
+          mode: "account",
           csrf: "test-csrf",
           user: { issuer: "test", subject: "alice", name: "Alice" },
         },

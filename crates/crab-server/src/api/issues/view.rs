@@ -1,10 +1,9 @@
 use crate::{
     api::{assignees::Selection, labels, profiles::attribution::Authors, reactions},
-    auth::Identity,
     cells::{
         organization::issue_types::Definition,
         repository::{
-            CommentRecord, IssueRecord, IssueSummary, RepositoryAuthor, issues::IssueDetail,
+            CommentRecord, IssueRecord, IssueSummary, RepositoryActor, issues::IssueDetail,
         },
     },
 };
@@ -14,7 +13,7 @@ pub(super) fn issue(
     authors: &Authors,
     issue: &IssueRecord,
     detail: &IssueDetail,
-    author: Option<&Identity>,
+    author: Option<&RepositoryActor>,
     assignees: &Selection,
     repository: uuid::Uuid,
     reactions: &reactions::View,
@@ -80,7 +79,7 @@ pub(super) fn summary(
 pub(in crate::api) fn comment<'a>(
     authors: &Authors,
     comment: &CommentRecord,
-    author: impl Into<Option<&'a Identity>>,
+    author: impl Into<Option<&'a RepositoryActor>>,
     can_moderate: bool,
     reactions: &reactions::View,
 ) -> Value {
@@ -106,6 +105,6 @@ fn state_name(state: u8) -> &'static str {
     }
 }
 
-fn same_author(left: &RepositoryAuthor, right: Option<&Identity>) -> bool {
-    right.is_some_and(|right| left.issuer == right.issuer && left.subject == right.subject)
+fn same_author(left: &RepositoryActor, right: Option<&RepositoryActor>) -> bool {
+    right.is_some_and(|right| left.authority == right.authority)
 }

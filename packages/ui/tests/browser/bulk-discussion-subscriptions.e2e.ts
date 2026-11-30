@@ -56,7 +56,8 @@ test("bulk unsubscribe keeps the selection across pages and only retries unconfi
     route.fulfill({
       json: {
         authenticated: true,
-        mode: "oidc",
+        account: "01900000-0000-7000-8000-000000000502",
+        mode: "account",
         user: { name: "Bob", subject: "bob", issuer: "https://issuer.test" },
         csrf: "fixture-csrf",
       },

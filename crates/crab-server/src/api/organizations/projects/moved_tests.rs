@@ -256,7 +256,7 @@ async fn project_keeps_planning_fields_and_edits_after_the_issue_moves() {
             "team",
             "library",
             vec![RepositoryMember {
-                subject: "bob-id".into(),
+                account: h.account_id("bob-id").await,
                 name: "Bob".into(),
                 access: RepositoryAccess::Admin,
             }],

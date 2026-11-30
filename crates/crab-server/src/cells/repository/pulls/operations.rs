@@ -71,7 +71,7 @@ fn write_pull(
     lifecycle::ensure_ready(context)?;
     validate_create_pull(&input)?;
     input.metadata.selection.validate()?;
-    let digest = create_pull_digest(&input);
+    let digest = create_pull_digest(&input)?;
     let existing = context.sql(&SqlBatch { statements: vec![statement(
             "SELECT payload_digest, pull_number FROM repository_pull_submissions WHERE request_id = ?",
             vec![SqlValue::Blob(input.submission_id.to_vec())],
@@ -172,6 +172,11 @@ fn write_pull(
     let target = Target::Pull {
         number: record.number,
     };
+    actors::bind(
+        context,
+        &actors::ActorAddress::Resource { target },
+        &record.author,
+    )?;
     let source = activity::append(context, target, &record.author, Action::Created)?;
     collaboration::links::branches::promotion::create(context, &record)?;
     cross::record(context, &record, cross_links)?;
@@ -218,7 +223,7 @@ impl Mutation for UpdatePull {
         }
         lifecycle::ensure_ready(context)?;
         validate_number(input.number)?;
-        validate_author(&input.actor)?;
+        actors::validate(&input.actor)?;
         validate_number(input.version)?;
         if let Some(title) = &input.title {
             validate_title(title)?;
@@ -481,7 +486,13 @@ impl PullSummary {
         let lifecycle = lifecycle::get(context, number, state)?;
         Ok(PullSummary {
             number: result_u64_from_row(row, 0)?,
-            author: author_from_row(row, 1)?,
+            author: actors::load(
+                context,
+                &actors::ActorAddress::Resource {
+                    target: Target::Pull { number },
+                },
+                &author_from_row(row, 1)?,
+            )?,
             title: result_text(row, 4)?,
             state,
             closed_at_ms: lifecycle.closed_at_ms,
@@ -502,7 +513,7 @@ impl PullSummary {
 }
 
 fn validate_create_pull(input: &CreatePullInput) -> crate::cells::Result<()> {
-    validate_author(&input.author)?;
+    actors::validate(&input.author)?;
     validate_title(&input.title)?;
     validate_body(&input.body, false)?;
     validate_ref(&input.base_ref)?;
@@ -549,11 +560,10 @@ pub(in crate::cells::repository) fn validate_oid(value: &str) -> crate::cells::R
     Ok(())
 }
 
-fn create_pull_digest(input: &CreatePullInput) -> blake3::Hash {
+fn create_pull_digest(input: &CreatePullInput) -> crate::cells::Result<blake3::Hash> {
     let mut hasher = blake3::Hasher::new();
-    hasher.update(b"crab.repository.pull-submission.v1\0");
-    hash_text(&mut hasher, &input.author.issuer);
-    hash_text(&mut hasher, &input.author.subject);
+    hasher.update(b"crab.repository.pull-submission.v2\0");
+    actors::hash(&mut hasher, input.author.authority)?;
     for value in [
         &input.title,
         &input.body,
@@ -576,5 +586,5 @@ fn create_pull_digest(input: &CreatePullInput) -> blake3::Hash {
     input.metadata.selection.hash(&mut hasher);
     // Derived code owners are evaluated at admission. Recovery retains the
     // already committed requests when grants or team membership change.
-    hasher.finalize()
+    Ok(hasher.finalize())
 }

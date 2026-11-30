@@ -1,3 +1,4 @@
+use crate::cells::repository::RepositoryActor;
 use std::sync::Arc;
 
 use axum::{
@@ -15,7 +16,7 @@ use super::{
 };
 use crate::{
     app::{self, Error, Result},
-    auth::{Identity, Principal},
+    auth::Principal,
     cells::repository::{
         pull_base::{Change, Input, Outcome, Retarget},
         review_requests::automatic::Plan,
@@ -38,7 +39,7 @@ async fn change(
     Json(change): Json<Change>,
 ) -> Result<Json<Value>> {
     let repo = app::repository(&server, &principal, &(owner, name))?;
-    let actor = app::actor(&principal)?;
+    let actor = app::repository_actor(&principal)?;
     let number = app::number(number)?;
     let pull = storage::pull(&server, &repo, number)
         .await?
@@ -82,7 +83,7 @@ async fn inspect(
     server: &Server,
     repo: &Repository,
     principal: &Principal,
-    actor: &Identity,
+    actor: &RepositoryActor,
     pull: &PullRequest,
     change: Change,
     cancel: CancellationToken,
@@ -122,7 +123,7 @@ async fn persist(
     server: &Server,
     repo: &Repository,
     principal: &Principal,
-    actor: &Identity,
+    actor: &RepositoryActor,
     pull: u64,
     change: Change,
     owners: Option<Plan>,
@@ -136,7 +137,7 @@ async fn persist(
                 app::mutation_identity()?,
                 Input {
                     pull,
-                    actor: actor.into(),
+                    actor: actor.clone(),
                     can_write: grant.principal.can_write(repo.id),
                     comparison_current: owners.is_some(),
                     change,

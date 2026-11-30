@@ -225,6 +225,10 @@ impl Tenants {
                 if_none_match,
             }
         };
+        // The destination publication gate cannot stand in for the source's
+        // exact read proof after a cross-repository materialization await.
+        self.recheck_source(&located.principal, &located.repository)
+            .await?;
         let message = format!("Copy {source_key} to {}", display(&address.path));
         let edit = Edit {
             path: address.path,
@@ -373,8 +377,8 @@ impl Tenants {
         mut edits: Vec<Edit>,
         message: &str,
     ) -> S3Result<Option<String>> {
-        let actor =
-            crate::app::actor(&writer).map_err(|error| response_error(error.into_response()))?;
+        let actor = crate::app::attribution(&writer)
+            .map_err(|error| response_error(error.into_response()))?;
         let key = (
             repository.config.owner.clone(),
             repository.config.name.clone(),

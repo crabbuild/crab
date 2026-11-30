@@ -12,8 +12,9 @@ impl Mutation for CreateRelease {
         context: &mut Transaction<'_>,
         input: Self::Input,
     ) -> crate::cells::Result<MutationResult<Self::Output>> {
+        actors::ensure_ready(context)?;
         validate_create(&input)?;
-        let digest = release_digest(&input);
+        let digest = release_digest(&input)?;
         let existing = context.sql(&SqlBatch { statements: vec![statement(
             "SELECT payload_digest, release_number FROM repository_release_submissions WHERE request_id = ?",
             vec![SqlValue::Blob(input.submission_id.to_vec())],
@@ -91,6 +92,13 @@ impl Mutation for CreateRelease {
             insert_release(&release)?,
             statement("INSERT INTO repository_release_tag_claims(tag_name, request_id, release_number) VALUES (?, ?, ?)", vec![SqlValue::Text(release.tag_name.clone()), SqlValue::Blob(release.create_submission_id.to_vec()), integer(release.number)?]),
         ] })?;
+        actors::bind(
+            context,
+            &actors::ActorAddress::Release {
+                number: release.number,
+            },
+            &release.author,
+        )?;
         advance_revision(context)?;
         if release.draft {
             webhooks::release(context, &release, webhooks::ReleaseAction::Created)?;
@@ -212,7 +220,8 @@ impl Mutation for CompleteReleasePublication {
             validate_number(input.expected_version)?;
         }
         validate_oid(&input.tag_oid)?;
-        validate_author(&input.publisher)?;
+        actors::ensure_ready(context)?;
+        actors::validate(&input.publisher)?;
         let Some(mut release) = load_release(context, input.number)? else {
             return Ok(MutationResult::Rejected(
                 CompleteReleasePublicationOutcome::NotFound,
@@ -422,7 +431,7 @@ impl Read for ListReleases {
                     &release.tag_name,
                     &release.title,
                     &release.body,
-                    &release.author.name,
+                    &release.author.attribution.name,
                 ]
                 .iter()
                 .any(|value| value.to_lowercase().contains(query))

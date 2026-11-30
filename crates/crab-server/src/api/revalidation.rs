@@ -402,11 +402,12 @@ mod tests {
         let next: serde_json::Value = response.json().await.unwrap();
         assert_eq!(next["commit"], current["commit"]);
         assert_ne!(next["generation"], current["generation"]);
+        let bob_account = h.account_id("bob-id").await;
         let members = repository
             .config
             .members
             .iter()
-            .filter(|member| member.subject != "bob-id")
+            .filter(|member| member.account != bob_account)
             .cloned()
             .collect();
         let catalog = h.server.catalog().unwrap();

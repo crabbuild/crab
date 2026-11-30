@@ -119,7 +119,8 @@ async fn committed_mentions_deliver_once_and_inbox_hides_revoked_repository() {
     assert_eq!(h.json(INBOX, &alice).await["items"], json!([]));
 
     let mut members = repo.config.members.clone();
-    members.retain(|member| member.subject != "bob-id");
+    let bob_account = h.account_id("bob-id").await;
+    members.retain(|member| member.account != bob_account);
     h.server
         .catalog()
         .unwrap()
@@ -335,7 +336,8 @@ async fn group_grant(h: &Harness, alice: &str, enabled: bool) {
     let path = format!("{ROOT}/members");
     let current = h.json(&path, alice).await;
     let mut members = current["members"].as_array().unwrap().clone();
-    members.retain(|member| member["subject"] != "bob-id");
+    let bob_account = serde_json::json!(h.account_id("bob-id").await);
+    members.retain(|member| member["account"] != bob_account);
     let groups = if enabled {
         json!([{"group":"reviewers","access":"read"}])
     } else {
@@ -350,4 +352,152 @@ async fn group_grant(h: &Harness, alice: &str, enabled: bool) {
     .await
     .error_for_status()
     .unwrap();
+}
+
+#[tokio::test]
+async fn closing_preparation_preserves_pending_notice_ids_until_delivery_resumes() {
+    let h = Harness::new(false).await;
+    let (alice, bob) = login(&h).await;
+    enroll_bob(&h, &bob).await;
+    let repo = h.server.repositories.values()[0].clone();
+    issue(&h, &alice, json!({"request_id":Uuid::now_v7(),"title":"Preserve queued identity","body":"Please review, @bob."})).await;
+    let cell = crate::app::repository_cell(&h.server, &repo).unwrap();
+    let before = cell
+        .client
+        .query::<super::Pending>(&cell.target, None, ())
+        .await
+        .unwrap()
+        .output;
+    let original = serde_json::to_value(&before).unwrap();
+    h.server.preparation.set_catalog(false);
+    super::drain_repository(&h.server, &repo).await.unwrap();
+    let paused = cell
+        .client
+        .query::<super::Pending>(&cell.target, None, ())
+        .await
+        .unwrap()
+        .output;
+    assert_eq!(serde_json::to_value(paused).unwrap(), original);
+    h.server.preparation.set_catalog(true);
+    super::drain_repository(&h.server, &repo).await.unwrap();
+    let inbox = h.json(INBOX, &bob).await;
+    assert_eq!(inbox["items"].as_array().unwrap().len(), 1);
+    assert!(
+        before
+            .discussions
+            .iter()
+            .any(|event| serde_json::json!(event.id) == inbox["items"][0]["updated"]["id"])
+    );
+    h.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn zero_origin_group_profile_and_notifications_require_the_current_original_session() {
+    use crate::{
+        cells::{Address, directory::LookupAccounts},
+        tests::http::credential_authority::independent_connection,
+    };
+    use axum::http::{HeaderMap, header};
+    let h = Harness::new(false).await;
+    let alice = h.login().await;
+    group_grant(&h, &alice, true).await;
+    {
+        let mut claims = h.provider.claims.lock().await;
+        claims.insert("sub".into(), json!("new-original-group-user"));
+        claims.insert("preferred_username".into(), json!("Fresh User"));
+        claims.insert("groups".into(), json!(["reviewers"]));
+    }
+    let original_cookie = h.login().await;
+    let response = h
+        .write(
+            Method::POST,
+            "/api/profile",
+            &original_cookie,
+            json!({"request_id":Uuid::now_v7(),"handle":"fresh-group-user","name":"Fresh Example"}),
+        )
+        .await;
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let profile: Value = response.json().await.unwrap();
+    let account: Uuid = serde_json::from_value(profile["id"].clone()).unwrap();
+    let auth = h.server.auth.as_ref().unwrap();
+    let mut headers = HeaderMap::new();
+    headers.insert(header::COOKIE, original_cookie.parse().unwrap());
+    let principal = auth.principal(&headers).await.unwrap();
+    let identity = principal.identity().unwrap();
+    assert_eq!(
+        h.server
+            .cells()
+            .unwrap()
+            .query::<LookupAccounts>(
+                Address::Directory,
+                None,
+                vec![crate::cells::directory::IdentityKey {
+                    issuer: identity.issuer.clone(),
+                    subject: identity.subject.clone(),
+                }]
+            )
+            .await
+            .unwrap()
+            .output,
+        vec![None]
+    );
+    let repo = h.server.repositories.values()[0].clone();
+    let picker = format!(
+        "{ROOT}/discussion-search/mentions?repository_id={}&search=Example",
+        repo.id
+    );
+    let candidates = h.json(&picker, &alice).await;
+    assert_eq!(
+        candidates["items"],
+        json!([{"id":account,"handle":"fresh-group-user","name":"Fresh Example"}])
+    );
+    let posted = issue(
+        &h,
+        &alice,
+        json!({"request_id":Uuid::now_v7(),"title":"Canonical group recipient",
+        "body":format!("Please review [@fresh-group-user](/-/users/{account}).")}),
+    )
+    .await;
+    super::drain_repository(&h.server, &repo).await.unwrap();
+    let inbox = h.json(INBOX, &original_cookie).await;
+    assert_eq!(inbox["items"].as_array().unwrap().len(), 1);
+    assert_eq!(inbox["items"][0]["title"], "Canonical group recipient");
+    let subscription = format!(
+        "{ISSUES}/{}/subscription",
+        posted["number"].as_u64().unwrap()
+    );
+    assert_eq!(
+        h.json(&subscription, &original_cookie).await["mode"],
+        "follow"
+    );
+    let connection = independent_connection(&h, account, &identity).await;
+    let independent_cookie = h.login_connection(connection).await;
+    let original = auth.original_identity(&identity.subject).await.unwrap();
+    auth.revoke_identity(&original).await.unwrap();
+    assert_eq!(
+        h.json("/api/session", &independent_cookie).await["authenticated"],
+        true
+    );
+    assert_eq!(h.json(&picker, &alice).await["items"], json!([]));
+    assert_eq!(h.json(INBOX, &independent_cookie).await["items"], json!([]));
+    let denied = h
+        .http
+        .get(format!("{}{ROOT}/issues", h.origin))
+        .header(header::COOKIE, &independent_cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(denied.status(), StatusCode::NOT_FOUND);
+    // Signed equal-named groups on the independent connection cannot replace
+    // original evidence. A fresh original session restores its retained notices.
+    let resumed = h.login().await;
+    assert_eq!(h.json(&picker, &alice).await["items"], candidates["items"]);
+    assert_eq!(
+        h.json(INBOX, &resumed).await["items"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    h.close().await;
 }

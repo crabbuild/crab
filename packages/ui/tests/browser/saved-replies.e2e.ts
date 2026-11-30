@@ -15,7 +15,8 @@ test("account saved replies can be edited, inserted at the cursor marker, and de
     route.fulfill({
       json: {
         authenticated: true,
-        mode: "oidc",
+        account: "01900000-0000-7000-8000-000000000501",
+        mode: "account",
         user: { issuer: "fixture", subject: "alice", name: "Alice" },
         csrf: "csrf",
       },

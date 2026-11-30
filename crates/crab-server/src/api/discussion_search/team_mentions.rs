@@ -104,7 +104,7 @@ pub(super) async fn put_settings(
     let Json(input) = input.map_err(Error::Body)?;
     input.validate().map_err(Error::Invalid)?;
     if let Some(organization) = input.organization {
-        let actor = organizations::actor(&server, &principal).await?;
+        let actor = organizations::actor(&server, &principal, organization).await?;
         let Some((Role::Owner, revision)) =
             organization_access(&server, organization, actor).await?
         else {
@@ -186,7 +186,7 @@ pub(super) async fn complete(
     let Some(organization) = binding.organization else {
         return Ok(Json(Suggestions::default()));
     };
-    let actor = match organizations::actor(&server, &principal).await {
+    let actor = match organizations::actor(&server, &principal, organization).await {
         Ok(actor) => actor,
         Err(Error::NotFound) => return Ok(Json(Suggestions::default())),
         Err(error) => return Err(error),

@@ -30,7 +30,12 @@ import { Spinner } from "@/components/ui/spinner";
 import { reasons, type Reason } from "@/features/notifications/filters";
 import type { OrganizationMembershipEntry } from "@/features/organizations/choices";
 import { useOrganizationDirectory } from "@/features/organizations/directory";
-import { navigate, useRequest, type Repository } from "@/lib/api";
+import {
+  navigate,
+  privateRequest,
+  useRequest,
+  type Repository,
+} from "@/lib/api";
 import type { AvatarConfig, OwnProfile, Session } from "@/lib/contracts";
 import { repoHref } from "@/lib/repository-route";
 import { cn } from "@/lib/utils";
@@ -102,6 +107,8 @@ export function HomeDashboard({
 
   const ownProfile = useRequest<OwnProfile>(
     session.authenticated ? "/api/profile" : null,
+    undefined,
+    privateRequest,
   );
   const organizationDirectory = useOrganizationDirectory(
     undefined,
@@ -521,6 +528,8 @@ function HomeFeed({ repositories }: { repositories: Repository[] }) {
   }
   const feed = useRequest<{ items: FeedNotice[]; next: string | null }>(
     `/api/notifications?${params}`,
+    undefined,
+    privateRequest,
   );
 
   const filterChips: { id: "all" | "unread" | Reason; label: string }[] = [

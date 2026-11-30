@@ -1,13 +1,9 @@
 use super::*;
 use crate::{
     RepositoryAccess,
-    catalog::{
-        MembershipActor,
-        membership_changes::{Begin, DepartureGrants, Pending},
-    },
+    catalog::membership_changes::{Begin, DepartureGrants, Pending},
     cells::{
         Address,
-        directory::{IdentityKey, RegisterAccounts},
         organization::{
             DecideInvitation, Decision, Departure, DepartureMember, DepartureMode,
             FinalizeDeparture,
@@ -17,19 +13,8 @@ use crate::{
 
 pub(super) async fn invite_vendor(f: &AccessFixture, role: &str) -> Uuid {
     let cells = f.h.server.cells().unwrap();
-    let issuer = f.h.server.auth.as_ref().unwrap().issuer().to_owned();
-    let registered = cells
-        .command::<RegisterAccounts>(
-            Address::Directory,
-            crate::app::mutation_identity().unwrap(),
-            vec![IdentityKey {
-                issuer,
-                subject: "vendor-id".into(),
-            }],
-        )
-        .await
-        .unwrap()
-        .output;
+    f.h.login_identity("vendor-id", "Vendor").await;
+    let registered = [f.h.account_id("vendor-id").await];
     let vendor = registered[0];
     let invitation = format!("{}/invitations/{vendor}", f.org);
     f.h.write(
@@ -293,26 +278,17 @@ async fn recovery_clears_an_already_finalized_conversion_exactly_once() {
                 decision: decision.clone(),
                 members: vec![
                     DepartureGrants {
-                        identity: Some(MembershipActor {
-                            issuer: f.h.provider.issuer.clone(),
-                            subject: "bob-id".into(),
-                        }),
+                        authority: crate::auth::AccountAuthority::Account { account: f.member },
                         name: "Bob".into(),
                         teams: [f.team].into_iter().collect(),
                     },
                     DepartureGrants {
-                        identity: Some(MembershipActor {
-                            issuer: f.h.provider.issuer.clone(),
-                            subject: "vendor-id".into(),
-                        }),
+                        authority: crate::auth::AccountAuthority::Account { account: vendor },
                         name: "Vendor".into(),
                         teams: Default::default(),
                     },
                 ],
-                actor: MembershipActor {
-                    issuer: "urn:crab:local".into(),
-                    subject: "operator".into(),
-                },
+                actor: crate::catalog::AccountActor::local(),
             },
             &f.h.server.cancellation,
         )

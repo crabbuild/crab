@@ -10,7 +10,7 @@ use axum::{
 use crate::{
     app::{self, Error, Result},
     auth::Principal,
-    cells::{directory::IdentityKey, repository::stars},
+    cells::repository::stars,
     server::Server,
 };
 
@@ -29,19 +29,16 @@ async fn read(
     let repo = app::repository(&server, &principal, &route)?;
     // Public counts and GitHub metadata share this read. Qualified credentials
     // may read their choice; changing it requires an account session below.
-    let actor = principal.identity().map(|actor| IdentityKey {
-        issuer: actor.issuer,
-        subject: actor.subject,
-    });
-    let has_actor = actor.is_some();
+    let current = app::membership(&server, &principal, &repo).await?;
+    let actor = current.principal.account_authority();
     let cell = app::repository_cell(&server, &repo)?;
     let summary = app::query_output(
         cell.client
             .query::<stars::Get>(&cell.target, None, actor)
             .await,
     )?;
-    app::membership(&server, &principal, &repo).await?;
-    if has_actor && principal.identity().is_none() {
+    let current = app::membership(&server, &principal, &repo).await?;
+    if current.principal.account_authority() != actor {
         return Err(Error::SessionRequired);
     }
     Ok(Json(summary))
@@ -57,8 +54,14 @@ async fn set(
     if desired.version > app::MAX_NUMBER {
         return Err(Error::Invalid("Star preference version is invalid"));
     }
-    app::membership(&server, &principal, &repo).await?;
-    let actor = app::account(&principal)?;
+    let current = app::membership(&server, &principal, &repo).await?;
+    if !(current.principal.has_browser_session() || current.principal.is_local()) {
+        return Err(Error::SessionRequired);
+    }
+    let actor = current
+        .principal
+        .account_authority()
+        .ok_or(Error::SessionRequired)?;
     let cell = app::repository_cell(&server, &repo)?;
     app::command_output(
         cell.client

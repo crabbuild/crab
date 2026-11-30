@@ -1,17 +1,12 @@
 use crate::{
     app::{self, Result},
-    auth::Principal,
+    auth::{AccountAuthority, ActorAuthority, Principal},
     cells::{
         Address,
-        directory::{
-            ActorSummary, CompleteHandles, LookupAccounts, ResolveHandles, validate_handle_prefix,
-        },
+        directory::{ActorSummary, CompleteHandles, ResolveHandleAccounts, validate_handle_prefix},
         repository::{
             SearchInput,
-            search::{
-                Choice, Query,
-                people::{self, Binding},
-            },
+            search::{Choice, Query, people::Binding},
         },
     },
     repository::Repository,
@@ -40,7 +35,7 @@ pub(in crate::api) async fn resolve(
         let cells = server.cells().ok_or(app::Error::CellUnavailable)?;
         app::query_output(
             cells
-                .query::<ResolveHandles>(Address::Directory, None, handles.clone())
+                .query::<ResolveHandleAccounts>(Address::Directory, None, handles.clone())
                 .await,
         )?
     };
@@ -49,49 +44,41 @@ pub(in crate::api) async fn resolve(
             "People resolution returned an invalid result count",
         ));
     }
+    // A registered local profile addresses Local attribution, whose native
+    // index marker deliberately differs from a human Account with that UUID.
+    let local = if resolved.iter().any(Option::is_some) {
+        crate::repository::access::authority_account(server, AccountAuthority::Local).await?
+    } else {
+        None
+    };
     let mut by_handle: std::collections::BTreeMap<_, _> =
         handles.into_iter().zip(resolved).collect();
     let team_users = query.review_team_users();
-    let (handles, identities): (Vec<_>, Vec<_>) = team_users
-        .iter()
-        .filter_map(|name| Some((name.clone(), by_handle.get(name)?.as_ref()?.clone())))
-        .unzip();
-    let accounts = if identities.is_empty() {
-        Vec::new()
-    } else {
-        let cells = server.cells().ok_or(app::Error::CellUnavailable)?;
-        app::query_output(
-            cells
-                .query::<LookupAccounts>(Address::Directory, None, identities)
-                .await,
-        )?
-    };
-    if accounts.len() != handles.len() {
-        return Err(app::Error::CellContract(
-            "Review team account lookup returned an invalid result count",
-        ));
-    }
-    let accounts: std::collections::BTreeMap<_, _> = handles.into_iter().zip(accounts).collect();
-    let actor = principal.identity();
     // All people predicates bind against one parsed union and Directory snapshot.
     input.people = names
         .into_iter()
         .map(|name| {
-            let identity = if name == "@me" {
-                actor
-                    .as_ref()
-                    .map(|actor| people::identity(&actor.issuer, &actor.subject))
-                    .transpose()
-                    .map_err(app::Error::Cell)?
+            let account = if name == "@me" {
+                principal.account_id()
             } else {
-                by_handle
-                    .remove(&name)
-                    .flatten()
-                    .map(|key| people::identity(&key.issuer, &key.subject))
-                    .transpose()
-                    .map_err(app::Error::Cell)?
+                by_handle.remove(&name).flatten()
             };
-            let account = accounts.get(&name).copied().flatten();
+            let authority = if (name == "@me" && principal.is_local())
+                || account.is_some_and(|account| Some(account) == local)
+            {
+                Some(ActorAuthority::Local)
+            } else {
+                account.map(|account| ActorAuthority::Account { account })
+            };
+            let identity = authority
+                .map(crate::cells::repository::actors::identity)
+                .transpose()
+                .map_err(app::Error::Cell)?;
+            let account = if name != "@me" && team_users.contains(&name) {
+                account
+            } else {
+                None
+            };
             Ok(Binding {
                 name,
                 identity,
@@ -160,3 +147,6 @@ pub(super) async fn options(
         truncated,
     }))
 }
+
+#[cfg(test)]
+mod tests;

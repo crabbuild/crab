@@ -140,11 +140,7 @@ async fn upgraded_branch_projection_and_committed_pull_resume_across_cells() {
         metadata: Default::default(),
         draft: false,
         submission_id: *Uuid::now_v7().as_bytes(),
-        author: RepositoryAuthor {
-            issuer: h.provider.issuer.clone(),
-            subject: "alice-id".into(),
-            name: "Alice".into(),
-        },
+        author: h.repository_actor("alice-id", "Alice").await,
         title: "Ship the older branch".into(),
         body: "".into(),
         base_ref: "refs/heads/main".into(),

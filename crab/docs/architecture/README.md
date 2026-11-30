@@ -11,6 +11,8 @@ each subsystem, and how the components fit together.
 | [System Overview](system-overview.md) | High-level architecture, component diagram, data flow |
 | [Native Cellar runtime](../../../crates/crab-server/CELLAR.md) | Repository Cells, native storage and peer boundaries, lifecycle, and outstanding release gates |
 | [Server/UI enterprise contract](enterprise-server-ui.md) | Shared wire models, existing enterprise infrastructure, authority boundaries, coverage gaps, and delivery gates |
+| [Server identity design](crab-server-identity.md) | Proposed self-hosted and managed tenant identity, GitHub/Okta SSO, SCIM, credential policy and revocation contracts |
+| [Server identity implementation plan](crab-server-identity-plan.md) | Ordered identity delivery phases, explicit cutover, provider qualification and deployment acceptance gates |
 | [Multi-Crate Transition Plan](multi-crate-transition.md) | Phased crate split plan, target workspace DAG, hardening gates |
 | [Rust SDK Design and Delivery Plan](crab-sdk.md) | Public remote/local API, publication recovery, Git compatibility, executable phases and acceptance criteria |
 | [Crab SDK API](crab-sdk-api.md) | Unified repository facade, remote/local interfaces, task namespaces, feature boundaries, and qualification gates |

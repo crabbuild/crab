@@ -9,10 +9,8 @@ pub(crate) struct Binding {
     pub account: Option<uuid::Uuid>,
 }
 
-pub(crate) fn identity(issuer: &str, subject: &str) -> crate::cells::Result<[u8; 32]> {
-    // Length-delimited JSON preserves the qualified pair without concatenation
-    // collisions. This derived key is versioned with the discussion index.
-    Ok(*blake3::hash(&serde_json::to_vec(&(issuer, subject))?).as_bytes())
+pub(crate) fn account(account: uuid::Uuid) -> crate::cells::Result<[u8; 32]> {
+    super::super::actors::identity(crate::auth::ActorAuthority::Account { account })
 }
 
 pub(crate) fn name(value: &str) -> Result<String, &'static str> {

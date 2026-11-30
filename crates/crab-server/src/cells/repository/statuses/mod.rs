@@ -12,7 +12,8 @@ impl Mutation for CreateCommitStatus {
         context: &mut Transaction<'_>,
         input: Self::Input,
     ) -> crate::cells::Result<MutationResult<Self::Output>> {
-        validate_author(&input.author)?;
+        actors::ensure_ready(context)?;
+        actors::validate(&input.author)?;
         validate_status_fields(
             &input.oid,
             &input.context,
@@ -20,7 +21,7 @@ impl Mutation for CreateCommitStatus {
             input.description.as_deref(),
             input.target_url.as_deref(),
         )?;
-        let payload_digest = status_submission_digest(&input);
+        let payload_digest = status_submission_digest(&input)?;
         let existing = context.sql(&SqlBatch {
             statements: vec![statement(
                 "SELECT payload_digest, number, request_id, author_issuer, author_subject, author_name, oid, context, state, description, target_url, created_at_ms FROM repository_commit_statuses WHERE oid = ? AND request_id = ?",
@@ -36,7 +37,7 @@ impl Mutation for CreateCommitStatus {
                     CreateCommitStatusOutcome::RequestConflict,
                 ));
             }
-            let status = status_from_row(&row[1..12])?;
+            let status = status_from_row(context, &row[1..12])?;
             return Ok(MutationResult::Success(CreateCommitStatusOutcome::Created(
                 Box::new(status),
             )));
@@ -84,9 +85,9 @@ impl Mutation for CreateCommitStatus {
                     SqlValue::Blob(status.submission_id.to_vec()),
                     SqlValue::Blob(payload_digest.as_bytes().to_vec()),
                     integer(status.number)?,
-                    SqlValue::Text(status.author.issuer.clone()),
-                    SqlValue::Text(status.author.subject.clone()),
-                    SqlValue::Text(status.author.name.clone()),
+                    SqlValue::Text(status.author.attribution.issuer.clone()),
+                    SqlValue::Text(status.author.attribution.subject.clone()),
+                    SqlValue::Text(status.author.attribution.name.clone()),
                     SqlValue::Text(context_key),
                     SqlValue::Text(status.context.clone()),
                     SqlValue::Integer(i64::from(status.state)),
@@ -102,6 +103,14 @@ impl Mutation for CreateCommitStatus {
                 ],
             )],
         })?;
+        actors::bind(
+            context,
+            &actors::ActorAddress::CommitStatus {
+                oid: status.oid.clone(),
+                number: status.number,
+            },
+            &status.author,
+        )?;
         super::checks::summary::refresh(context, &status.oid)?;
         webhooks::status(context, &status)?;
         advance_revision(context)?;
@@ -135,7 +144,7 @@ impl Read for ListCommitStatuses {
         let statuses = result[0]
             .rows
             .iter()
-            .map(|row| status_from_row(row))
+            .map(|row| status_from_row(context, row))
             .collect::<crate::cells::Result<Vec<_>>>()?;
         if statuses.len() > MAX_STATUS_CONTEXTS as usize {
             return Err(crate::cells::Error::Invalid(
@@ -171,7 +180,7 @@ impl Read for GetCommitStatusSubmission {
         result[0]
             .rows
             .first()
-            .map(|row| status_from_row(row))
+            .map(|row| status_from_row(context, row))
             .transpose()
     }
 }
@@ -200,20 +209,22 @@ fn status_context_available(
     Ok(!result[0].rows.is_empty() || result_u64(&result, 1, 0)? < MAX_STATUS_CONTEXTS)
 }
 
-fn status_submission_digest(input: &CreateCommitStatusInput) -> blake3::Hash {
+fn status_submission_digest(input: &CreateCommitStatusInput) -> crate::cells::Result<blake3::Hash> {
     let mut hasher = blake3::Hasher::new();
-    hasher.update(b"crab.repository.commit-status-submission.v1\0");
-    hash_text(&mut hasher, &input.author.issuer);
-    hash_text(&mut hasher, &input.author.subject);
+    hasher.update(b"crab.repository.commit-status-submission.v2\0");
+    actors::hash(&mut hasher, input.author.authority)?;
     hash_text(&mut hasher, &input.oid);
     hash_text(&mut hasher, &input.context);
     hasher.update(&[input.state]);
     hash_optional_text(&mut hasher, input.description.as_deref());
     hash_optional_text(&mut hasher, input.target_url.as_deref());
-    hasher.finalize()
+    Ok(hasher.finalize())
 }
 
-fn status_from_row(row: &[SqlValue]) -> crate::cells::Result<CommitStatusRecord> {
+fn status_from_row(
+    context: &Transaction<'_>,
+    row: &[SqlValue],
+) -> crate::cells::Result<CommitStatusRecord> {
     let submission = result_blob(row, 1)?;
     let submission_id = <[u8; 16]>::try_from(submission)
         .map_err(|_| crate::cells::Error::Invalid("repository status submission ID is invalid"))?;
@@ -222,11 +233,18 @@ fn status_from_row(row: &[SqlValue]) -> crate::cells::Result<CommitStatusRecord>
     let record = CommitStatusRecord {
         number: result_u64_from_row(row, 0)?,
         submission_id,
-        author: RepositoryAuthor {
-            issuer: result_text(row, 2)?,
-            subject: result_text(row, 3)?,
-            name: result_text(row, 4)?,
-        },
+        author: actors::load(
+            context,
+            &actors::ActorAddress::CommitStatus {
+                oid: result_text(row, 5)?,
+                number: result_u64_from_row(row, 0)?,
+            },
+            &RepositoryAuthor {
+                issuer: result_text(row, 2)?,
+                subject: result_text(row, 3)?,
+                name: result_text(row, 4)?,
+            },
+        )?,
         oid: result_text(row, 5)?,
         context: result_text(row, 6)?,
         state,
@@ -281,7 +299,7 @@ fn validate_status_record(record: &CommitStatusRecord) -> crate::cells::Result<(
             "repository commit status number is invalid",
         ));
     }
-    validate_author(&record.author)?;
+    actors::validate(&record.author)?;
     validate_status_fields(
         &record.oid,
         &record.context,

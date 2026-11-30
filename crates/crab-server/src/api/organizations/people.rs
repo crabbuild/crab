@@ -29,7 +29,7 @@ pub(super) async fn page<P, T, O>(
 where
     P: Read<Input = PeopleQuery, Output = Page<T>>,
 {
-    let actor = actor(server, principal).await?;
+    let actor = actor(server, principal, id).await?;
     let address = target(id)?;
     let limit = params.limit.unwrap_or(30);
     let q = params.q.trim().trim_start_matches('@').to_lowercase();
@@ -168,7 +168,7 @@ where
     if revision != Some(current.organization.version) {
         return Err(Error::PageChanged);
     }
-    app::account(principal)?;
+    super::actor(server, principal, id).await?;
     let next = if let Some(cursor) = after {
         let bytes = serde_json::to_vec(&cursor)?;
         Some(format!(

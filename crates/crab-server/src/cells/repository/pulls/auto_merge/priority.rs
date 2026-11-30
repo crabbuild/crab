@@ -12,7 +12,7 @@ pub(crate) struct Priority {
     pub pull: u64,
     pub id: Uuid,
     pub request_id: Uuid,
-    pub actor: RepositoryAuthor,
+    pub actor: RepositoryActor,
     pub configured_queue_required: bool,
     pub ruleset_queue_required: bool,
 }
@@ -34,16 +34,16 @@ pub(super) fn move_front(
 ) -> Result<MutationResult<Outcome>> {
     use MutationResult::{Rejected, Success};
     validate_number(input.pull)?;
-    validate_author(&input.actor)?;
+    actors::ensure_ready(context)?;
+    actors::validate(&input.actor)?;
     if input.id.is_nil() || input.request_id.is_nil() {
         return Err(Error::Invalid("Invalid merge queue priority request"));
     }
     let receipt = format!("collaboration/v1/merge-queue-priority/{}", input.request_id);
-    let mut digest = blake3::Hasher::new();
+    let mut digest = blake3::Hasher::new_derive_key("crab merge queue priority command v2");
     digest.update(&input.pull.to_be_bytes());
     digest.update(input.id.as_bytes());
-    hash_text(&mut digest, &input.actor.issuer);
-    hash_text(&mut digest, &input.actor.subject);
+    actors::hash(&mut digest, input.actor.authority)?;
     let digest = digest.finalize().to_hex().to_string();
     if let Some(previous) = context.document::<String>(&receipt)? {
         return Ok(if previous == digest {

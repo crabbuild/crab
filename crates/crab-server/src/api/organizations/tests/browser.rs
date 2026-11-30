@@ -579,7 +579,7 @@ async fn native_browser_squashes_a_protected_private_fork_pull_request() {
     let reviewer_access = async |access: &str| {
         let acl = h.json(&members, &alice).await;
         super::repositories::repository_write(&h, Method::PUT, &members, &alice, id,
-            json!({"expected_revision":acl["revision"],"members":[{"subject":"bob-id","name":"Bob","access":access}],"groups":[]})).await.error_for_status().unwrap();
+            json!({"expected_revision":acl["revision"],"members":[{"account":h.account_id("bob-id").await,"name":"Bob","access":access}],"groups":[]})).await.error_for_status().unwrap();
     };
     reviewer_access("write").await;
     let approve = async |head: &str| {
@@ -1639,21 +1639,8 @@ async fn native_browser_saves_repository_team_access_and_review_requests() {
 
     // Add another eligible reviewer. Re-requesting the team should reuse
     // Bob's pending individual request and leave the new member unassigned.
-    let alternate = h
-        .server
-        .cells()
-        .unwrap()
-        .command::<crate::cells::directory::RegisterAccounts>(
-            crate::cells::Address::Directory,
-            crate::app::mutation_identity().unwrap(),
-            vec![crate::cells::directory::IdentityKey {
-                issuer: h.provider.issuer.clone(),
-                subject: "outsider-id".into(),
-            }],
-        )
-        .await
-        .unwrap()
-        .output[0];
+    h.login_identity("outsider-id", "Alternate reviewer").await;
+    let alternate = h.account_id("outsider-id").await;
     *h.provider.mode.lock().await = "outsider".into();
     let outsider = h.login().await;
     *h.provider.mode.lock().await = "valid".into();
@@ -1824,18 +1811,45 @@ async fn native_browser_saves_repository_team_access_and_review_requests() {
 async fn native_browser_invitation_consent_and_removed_member_privacy() {
     let h = Harness::new(false).await;
     let (id, alice, bob) = crate::tests::http::organizations::bootstrap(&h).await;
+    let cells = h.server.cells().unwrap();
+    let handle = cells
+        .query::<crate::cells::organization::GetOrganization>(
+            Address::Organization(id),
+            None,
+            crate::cells::organization::Caller { actor: alice },
+        )
+        .await
+        .unwrap()
+        .output
+        .unwrap()
+        .organization
+        .handle;
+    let invitation_link = format!("a[href='/-/organizations/{handle}--{id}/invitation']");
+    let member_link = format!("a[href='/{handle}']");
     let owner = Browser::new("owner");
     let invitee = Browser::new("invitee");
     let root = format!("{}/-/organizations/{id}", h.origin);
     owner.run(&["open", &root]).await;
     owner.sign_in().await;
-    owner.run(&["wait", "--text", "Organization members"]).await;
+    owner.run(&["wait", "nav[aria-label='Organization']"]).await;
+    owner
+        .run(&[
+            "find", "role", "link", "click", "--name", "People", "--exact",
+        ])
+        .await;
+    owner
+        .run(&["wait", "input[aria-label='Find a member']"])
+        .await;
+    owner
+        .run(&["wait", "ul[aria-label='Organization members']"])
+        .await;
     *h.provider.mode.lock().await = "member".into();
     invitee
         .run(&["open", &format!("{}/-/profile", h.origin)])
         .await;
     invitee.sign_in().await;
     invitee.run(&["wait", "--text", "Public profile"]).await;
+    invitee.run(&["wait", "#profile-handle"]).await;
     invitee
         .run(&["find", "label", "Username", "fill", "bob-qualification"])
         .await;
@@ -1867,6 +1881,12 @@ async fn native_browser_invitation_consent_and_removed_member_privacy() {
         .await;
     owner
         .run(&[
+            "wait",
+            "nav[aria-label='Organization people'] a[aria-current='page'][href$='?tab=invitations']",
+        ])
+        .await;
+    owner
+        .run(&[
             "find",
             "role",
             "button",
@@ -1875,6 +1895,9 @@ async fn native_browser_invitation_consent_and_removed_member_privacy() {
             "Invite member",
             "--exact",
         ])
+        .await;
+    owner
+        .run(&["wait", "[role='dialog'] #invite-username"])
         .await;
     owner
         .run(&["find", "label", "Username", "fill", "bob-qualification"])
@@ -1904,7 +1927,6 @@ async fn native_browser_invitation_consent_and_removed_member_privacy() {
         ])
         .await;
     owner.run(&["wait", "--text", "Invitation created."]).await;
-    let cells = h.server.cells().unwrap();
     let before = cells
         .query::<ListMembers>(
             Address::Organization(id),
@@ -1928,15 +1950,8 @@ async fn native_browser_invitation_consent_and_removed_member_privacy() {
             &format!("{}/-/notifications?tab=organization-invitations", h.origin),
         ])
         .await;
-    invitee
-        .run(&["wait", "a[href*='crab-engineering--'][href$='/invitation']"])
-        .await;
-    invitee
-        .run(&[
-            "click",
-            "a[href*='crab-engineering--'][href$='/invitation']",
-        ])
-        .await;
+    invitee.run(&["wait", &invitation_link]).await;
+    invitee.run(&["click", &invitation_link]).await;
     invitee
         .run(&["wait", "--text", "Invitation to Crab engineering"])
         .await;
@@ -1966,7 +1981,18 @@ async fn native_browser_invitation_consent_and_removed_member_privacy() {
         ])
         .await;
     invitee
-        .run(&["wait", "--text", "Organization members"])
+        .run(&["wait", "nav[aria-label='Organization']"])
+        .await;
+    invitee
+        .run(&[
+            "find", "role", "link", "click", "--name", "People", "--exact",
+        ])
+        .await;
+    invitee
+        .run(&["wait", "input[aria-label='Find a member']"])
+        .await;
+    invitee
+        .run(&["wait", "ul[aria-label='Organization members']"])
         .await;
     invitee.run(&["wait", "--text", "Bob via browser"]).await;
     let after = cells
@@ -2006,9 +2032,7 @@ async fn native_browser_invitation_consent_and_removed_member_privacy() {
     invitee
         .run(&["click", "a[role='menuitem'][href='/-/organizations']"])
         .await;
-    invitee
-        .run(&["wait", "a[href*='crab-engineering--']"])
-        .await;
+    invitee.run(&["wait", &member_link]).await;
     let removed = cells
         .command::<ChangeMember>(
             Address::Organization(id),

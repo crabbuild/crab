@@ -15,13 +15,10 @@ use crate::{
     auth::Principal,
     cells::{
         Address,
-        directory::{
-            IdentityKey,
-            notifications::{
-                Entry, List, ListInput, NoticeTarget, Position, Reason, ReleaseKind,
-                State as NotificationState, Thread, ThreadPage, View,
-                filters::{Author, Kind},
-            },
+        directory::notifications::{
+            Entry, List, ListInput, NoticeTarget, Position, Reason, ReleaseKind,
+            State as NotificationState, Thread, ThreadPage, View,
+            filters::{Author, Kind},
         },
         repository::{
             collaboration::{
@@ -169,6 +166,13 @@ fn valid_position(position: Position) -> Result<()> {
     Ok(())
 }
 
+pub(in crate::api) async fn account(server: &Server, principal: &Principal) -> Result<Uuid> {
+    app::account(principal)?;
+    crate::repository::access::credential_account(server, principal)
+        .await?
+        .ok_or(Error::NotFound)
+}
+
 async fn list(
     State(server): State<Arc<Server>>,
     Extension(principal): Extension<Principal>,
@@ -188,11 +192,11 @@ async fn list(
             return Err(Error::NotFound);
         }
     }
-    let actor = app::account(&principal)?;
+    let actor = crate::api::notifications::account(&server, &principal).await?;
     let view = params.view.unwrap_or_default();
     let author = if let Some(author) = params.author {
         let Some(author) = authors::bind(&server, &actor, author).await? else {
-            app::account(&principal)?;
+            crate::api::notifications::account(&server, &principal).await?;
             return Ok(Json(Page {
                 items: Vec::new(),
                 next: None,
@@ -209,7 +213,7 @@ async fn list(
     };
     let mut items = Vec::new();
     loop {
-        let page = entries(&server, actor.clone(), before, view).await?;
+        let page = entries(&server, actor, before, view).await?;
         // Authorize each repository batch. Cell cursors can cross private
         // rows, so the HTTP cursor is only made from a visible item.
         let mut groups = HashMap::<Uuid, Vec<(usize, Thread)>>::new();
@@ -245,7 +249,7 @@ async fn list(
         }
         before = page.next;
     }
-    app::account(&principal)?;
+    crate::api::notifications::account(&server, &principal).await?;
     // A cursor always points to a returned item. Hidden entries do not reveal
     // timestamps, IDs, counts, or empty pages with private continuations.
     let next = (items.len() > limit).then(|| {
@@ -258,7 +262,7 @@ async fn list(
 
 async fn entries(
     server: &Server,
-    identity: IdentityKey,
+    identity: Uuid,
     before: Option<Position>,
     view: View,
 ) -> Result<ThreadPage> {
@@ -269,7 +273,7 @@ async fn entries(
                 Address::Directory,
                 None,
                 ListInput {
-                    identity,
+                    account: identity,
                     before,
                     view,
                 },
@@ -289,10 +293,10 @@ async fn unread(
     State(server): State<Arc<Server>>,
     Extension(principal): Extension<Principal>,
 ) -> Result<Json<Unread>> {
-    let actor = app::account(&principal)?;
+    let actor = crate::api::notifications::account(&server, &principal).await?;
     let mut before = None;
     loop {
-        let page = entries(&server, actor.clone(), before, View::Inbox).await?;
+        let page = entries(&server, actor, before, View::Inbox).await?;
         let mut repositories = HashMap::<Uuid, Vec<Entry>>::new();
         for thread in page.threads.into_iter().filter(|thread| !thread.state.read) {
             repositories
@@ -330,7 +334,7 @@ async fn unread(
             .buffer_unordered(8);
         while let Some(current) = accessible.try_next().await? {
             if current {
-                app::account(&principal)?;
+                crate::api::notifications::account(&server, &principal).await?;
                 return Ok(Json(Unread {
                     unread: true,
                     pending_transfers: false,
@@ -342,7 +346,7 @@ async fn unread(
             break;
         }
     }
-    app::account(&principal)?;
+    crate::api::notifications::account(&server, &principal).await?;
     let pending_transfers =
         super::repository_transfer::incoming::has_pending(&server, &principal).await?;
     Ok(Json(Unread {
@@ -363,10 +367,10 @@ async fn may_notify(
     server: &Server,
     principal: &Principal,
     repo: &Repository,
-    actor: &IdentityKey,
+    actor: &Uuid,
 ) -> Result<bool> {
     Ok(may_read(server, principal, repo).await?
-        && subscriptions::read(server, repo, actor.clone()).await?.mode != Mode::Muted)
+        && subscriptions::read(server, repo, *actor).await?.mode != Mode::Muted)
 }
 
 struct ResolvedSources {
@@ -379,7 +383,7 @@ async fn resolve_sources(
     server: &Server,
     principal: &Principal,
     repo: &Repository,
-    actor: &IdentityKey,
+    actor: &Uuid,
     view: View,
     author: Option<&authors::BoundAuthor>,
     entries: &[&Entry],
@@ -410,7 +414,7 @@ async fn resolve_sources(
                         &cell.target,
                         None,
                         watches::InboxVisibilityInput {
-                            actor: actor.clone(),
+                            actor: *actor,
                             items: batch.to_vec(),
                         },
                     )
@@ -435,7 +439,7 @@ async fn resolve_sources(
                         None,
                         watches::PublishedReleaseQuery {
                             numbers: batch.to_vec(),
-                            author: author.map(|author| author.identity.clone()),
+                            author: author.map(|author| author.account),
                         },
                     )
                     .await,
@@ -483,7 +487,7 @@ struct InboxScope<'a> {
 async fn repository_items(
     server: &Server,
     principal: &Principal,
-    actor: &IdentityKey,
+    actor: &Uuid,
     id: Uuid,
     scope: InboxScope<'_>,
     entries: Vec<(usize, Thread)>,
@@ -848,7 +852,8 @@ mod tests {
         );
 
         let mut members = repo.config.members.clone();
-        members.retain(|member| member.subject != "bob-id");
+        let bob_account = h.account_id("bob-id").await;
+        members.retain(|member| member.account != bob_account);
         h.server
             .catalog()
             .unwrap()

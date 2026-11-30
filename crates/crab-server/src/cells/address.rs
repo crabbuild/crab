@@ -12,6 +12,7 @@ pub(crate) enum Address {
     Repository(Uuid),
     Directory,
     Organization(Uuid),
+    Tenant(Uuid),
 }
 
 impl Address {
@@ -20,6 +21,7 @@ impl Address {
             Self::Repository(id) => id.to_string(),
             Self::Directory => "directory".into(),
             Self::Organization(id) => id.to_string(),
+            Self::Tenant(id) => id.to_string(),
         }
     }
 
@@ -28,6 +30,7 @@ impl Address {
             Self::Repository(_) => super::repository::CLASS,
             Self::Directory => super::directory::CLASS,
             Self::Organization(_) => super::organization::CLASS,
+            Self::Tenant(_) => super::tenant::CLASS,
         }
     }
 
@@ -36,6 +39,7 @@ impl Address {
             Self::Repository(_) => super::repository::NAMESPACE,
             Self::Directory => super::directory::NAMESPACE,
             Self::Organization(_) => super::organization::NAMESPACE,
+            Self::Tenant(_) => super::tenant::NAMESPACE,
         }
     }
 
@@ -44,12 +48,20 @@ impl Address {
             Self::Repository(id) => format!("/repositories/{id}"),
             Self::Directory => "/directory".into(),
             Self::Organization(id) => format!("/organizations/{id}"),
+            Self::Tenant(id) => format!("/tenants/{id}"),
         }
     }
 
     pub(crate) fn parse(path: &str) -> super::Result<Self> {
         if path == "/directory" {
             return Ok(Self::Directory);
+        }
+        if let Some(id) = path.strip_prefix("/tenants/") {
+            return Uuid::parse_str(id)
+                .ok()
+                .filter(|id| !id.is_nil())
+                .map(Self::Tenant)
+                .ok_or(super::Error::Invalid("Cell address is invalid"));
         }
         if let Some(id) = path.strip_prefix("/organizations/") {
             return Uuid::parse_str(id)

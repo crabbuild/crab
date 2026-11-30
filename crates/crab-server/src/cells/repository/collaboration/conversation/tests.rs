@@ -1,5 +1,7 @@
 use super::read::Page;
 use super::*;
+use crate::cells::repository::RepositoryActor;
+use crate::cells::repository::collaboration::activity::{Event, OwnedEvent};
 use crate::cells::{
     RepositoryCell,
     application::{Mutation, MutationResult},
@@ -7,11 +9,20 @@ use crate::cells::{
 };
 use crate::tests::server as fixtures;
 
-fn actor(name: &str) -> RepositoryAuthor {
-    RepositoryAuthor {
-        issuer: "https://identity.test".into(),
-        subject: name.into(),
-        name: name.into(),
+fn actor(name: &str) -> RepositoryActor {
+    RepositoryActor {
+        authority: crate::auth::ActorAuthority::Account {
+            account: uuid::Uuid::from_bytes(
+                blake3::hash(&serde_json::to_vec(name).unwrap()).as_bytes()[..16]
+                    .try_into()
+                    .unwrap(),
+            ),
+        },
+        attribution: RepositoryAuthor {
+            issuer: "https://identity.test".into(),
+            subject: name.into(),
+            name: name.into(),
+        },
     }
 }
 fn subject(kind: SubjectKind) -> Subject {
@@ -161,8 +172,11 @@ async fn one_ordered_stream_contains_contributions_and_lifecycle_without_duplica
     );
     assert!(matches!(
         issue.items.last(),
-        Some(Entry::Activity(Event {
-            action: Action::Reopened,
+        Some(Entry::Activity(OwnedEvent {
+            event: Event {
+                action: Action::Reopened,
+                ..
+            },
             ..
         }))
     ));
@@ -493,12 +507,18 @@ async fn relationships_and_inline_thread_lifecycle_share_canonical_event_identit
     assert!(matches!(
         issue.items.as_slice(),
         [
-            Entry::Activity(Event {
-                action: Action::IssueLinked { .. },
+            Entry::Activity(OwnedEvent {
+                event: Event {
+                    action: Action::IssueLinked { .. },
+                    ..
+                },
                 ..
             }),
-            Entry::Activity(Event {
-                action: Action::IssueUnlinked { .. },
+            Entry::Activity(OwnedEvent {
+                event: Event {
+                    action: Action::IssueUnlinked { .. },
+                    ..
+                },
                 ..
             })
         ]
@@ -553,9 +573,12 @@ async fn relationships_and_inline_thread_lifecycle_share_canonical_event_identit
     assert_eq!(all.items.len(), 5);
     assert!(matches!(
         all.items.last(),
-        Some(Entry::Activity(Event {
-            target: Target::PullThread { pull: 1, number: 1 },
-            action: Action::Resolved,
+        Some(Entry::Activity(OwnedEvent {
+            event: Event {
+                target: Target::PullThread { pull: 1, number: 1 },
+                action: Action::Resolved,
+                ..
+            },
             ..
         }))
     ));

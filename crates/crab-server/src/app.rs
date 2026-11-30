@@ -254,6 +254,12 @@ pub(crate) enum Error {
     CellContract(&'static str),
     #[error("Collaboration Cell operation failed")]
     Cell(#[source] crate::cells::Error),
+    #[error("Lock ownership preparation failed")]
+    LockPreparation(#[from] crab_lfs::lock::preparation::Error),
+    #[error("Lock preparation could not acquire or retain publication authority")]
+    LockPreparationLease(#[source] crab_remote::publication::Error),
+    #[error("Publication identity preparation failed")]
+    PublicationPreparation(#[from] crate::repository::publication_previews::preparation::Error),
     #[error("Collaboration storage failed")]
     Storage(#[from] StorageError),
     #[error("Collaboration data encoding failed")]
@@ -323,6 +329,9 @@ impl IntoResponse for Error {
                     | Self::Repository(_)
                     | Self::Membership(_)
                     | Self::IdentityAuthority(_)
+                    | Self::LockPreparation(_)
+                    | Self::LockPreparationLease(_)
+                    | Self::PublicationPreparation(_)
                     | Self::TransferPublication(_)
                     | Self::RepositoryNamePublication(_)
                     | Self::Merge(_)
@@ -978,6 +987,36 @@ pub(crate) fn account(principal: &Principal) -> Result<crate::cells::directory::
     })
 }
 
+pub(crate) async fn registered_account(
+    server: &Server,
+    principal: &Principal,
+) -> Result<uuid::Uuid> {
+    // Account-owned actions require a live browser/local authority as well as
+    // a registered UUID. Repository-scoped credentials cannot use this path.
+    account(principal)?;
+    crate::repository::access::credential_account(server, principal)
+        .await?
+        .ok_or(Error::SessionRequired)
+}
+
+pub(crate) async fn catalog_actor(
+    server: &Server,
+    principal: &Principal,
+) -> Result<crate::catalog::AccountActor> {
+    let identity = account(principal)?;
+    crate::repository::access::validate_credential_account(server, principal).await?;
+    let authority = principal
+        .account_authority()
+        .ok_or(Error::SessionRequired)?;
+    Ok(crate::catalog::AccountActor {
+        authority,
+        identity: crate::catalog::MembershipActor {
+            issuer: identity.issuer,
+            subject: identity.subject,
+        },
+    })
+}
+
 pub(crate) async fn admit(
     State(server): State<Arc<Server>>,
     request: Request,
@@ -1102,7 +1141,7 @@ impl Membership {
             );
         }
         if let (Some(source), Some(creator)) = (self.organization, &self.fork_creator)
-            && let Some((_, crate::repository::access::ForkCreatorGrant::Durable)) =
+            && let Some((account, crate::repository::access::ForkCreatorGrant::Durable)) =
                 crate::repository::access::fork_creator_grant(
                     server,
                     creator,
@@ -1113,7 +1152,7 @@ impl Membership {
                 .await?
         {
             inherited.push(crate::RepositoryMember {
-                subject: creator.actor.subject.clone(),
+                account,
                 name: creator
                     .source_member
                     .as_ref()
@@ -1124,7 +1163,7 @@ impl Membership {
         for inherited in inherited {
             if let Some(member) = members
                 .iter_mut()
-                .find(|member| member.subject == inherited.subject)
+                .find(|member| member.account == inherited.account)
             {
                 member.access = member.access.max(inherited.access);
             } else {
@@ -1140,29 +1179,71 @@ impl Membership {
     ) -> Result<crate::cells::repository::MergeReviewers> {
         use crate::cells::repository::MergeReviewers;
         if self.principal.is_local() {
-            let operator = actor(&self.principal)?;
             return Ok(MergeReviewers {
-                issuer: operator.issuer,
-                subjects: vec![operator.subject],
+                accounts: Vec::new(),
+                local: true,
             });
         }
-        let issuer = server
-            .auth
-            .as_ref()
-            .ok_or(Error::NotFound)?
-            .issuer()
-            .to_owned();
-        // Only a current durable Write or Admin grant can qualify another
-        // actor. OIDC group claims are evidence local to their own session.
-        let mut subjects = self
+        let cells = server.cells().ok_or(Error::CellUnavailable)?;
+        let auth = server.auth.as_ref().ok_or(Error::NotFound)?;
+        let mut ids = self
             .durable_members(server)
             .await?
             .into_iter()
             .filter(|member| member.access >= crate::RepositoryAccess::Write)
-            .map(|member| member.subject)
+            .map(|member| member.account)
             .collect::<Vec<_>>();
-        subjects.sort_unstable();
-        Ok(MergeReviewers { issuer, subjects })
+        ids.sort_unstable();
+        ids.dedup();
+        let source = self.organization;
+        let destination = self.fork_destination.filter(|id| Some(*id) != source);
+        let mut accounts = Vec::new();
+        for chunk in ids.chunks(100) {
+            let exists = query_output(
+                cells
+                    .query::<crate::cells::directory::AccountsExist>(
+                        Address::Directory,
+                        None,
+                        chunk.to_vec(),
+                    )
+                    .await,
+            )?;
+            if exists.len() != chunk.len() {
+                return Err(Error::CellContract(
+                    "Reviewer account lookup returned an invalid result count",
+                ));
+            }
+            for (account, exists) in chunk.iter().copied().zip(exists) {
+                if !exists
+                    || auth
+                        .account_state(account)
+                        .await
+                        .map_err(|error| Error::IdentityAuthority(Box::new(error)))?
+                        .suspended
+                {
+                    continue;
+                }
+                // Historical approvals require their own live account and both
+                // governing tenants; requester claims cannot qualify reviewers.
+                // Provider provisioning remains scoped to its original client.
+                let mut eligible = true;
+                for organization in source.into_iter().chain(destination) {
+                    if !crate::auth::tenant_access::account(&cells, organization, Some(account))
+                        .await?
+                    {
+                        eligible = false;
+                        break;
+                    }
+                }
+                if eligible {
+                    accounts.push(account);
+                }
+            }
+        }
+        Ok(MergeReviewers {
+            accounts,
+            local: false,
+        })
     }
 }
 
@@ -1203,15 +1284,17 @@ pub(crate) async fn membership(
     repo: &Repository,
 ) -> Result<Membership> {
     if principal.is_auto_merge() {
-        // A persisted automation actor has no live session to enforce suspension.
+        // Queued human work has no live session. Recheck retained lifecycle
+        // authority before composing current catalog grants.
         let auth = server.auth.as_ref().ok_or(Error::NotFound)?;
-        let actor = principal.identity().ok_or(Error::NotFound)?;
-        if actor.issuer != auth.issuer()
-            || auth
-                .account_state(&actor.subject)
-                .await
-                .map_err(|error| Error::IdentityAuthority(Box::new(error)))?
-                .suspended
+        let account = principal.account_id().ok_or(Error::NotFound)?;
+        // Historical display claims do not identify the scheduling connection.
+        // UUID holds and live durable grants remain account-wide execution gates.
+        if auth
+            .account_state(account)
+            .await
+            .map_err(|error| Error::IdentityAuthority(Box::new(error)))?
+            .suspended
         {
             return Err(Error::NotFound);
         }
@@ -1232,6 +1315,12 @@ pub(crate) async fn membership(
                 || snapshot.name != repo.config.name
                 || snapshot.ownership_epoch != repo.ownership_epoch
                 || snapshot.forked_from != repo.forked_from
+            {
+                return Err(Error::NotFound);
+            }
+            if crate::auth::tenant_access::repository(server, principal, &snapshot)
+                .await?
+                .is_none()
             {
                 return Err(Error::NotFound);
             }
@@ -1339,6 +1428,12 @@ pub(crate) async fn membership_for_config(
 ) -> Result<Membership> {
     let organization = snapshot.organization.as_ref().map(|access| access.id);
     if principal.is_local() {
+        if crate::auth::tenant_access::repository(server, principal, &snapshot)
+            .await?
+            .is_none()
+        {
+            return Err(Error::NotFound);
+        }
         return Ok(Membership {
             members: snapshot.members,
             groups: snapshot.groups,
@@ -1355,7 +1450,16 @@ pub(crate) async fn membership_for_config(
             organization_bypass_teams: Vec::new(),
         });
     }
-    let issuer = server.auth.as_ref().ok_or(Error::NotFound)?.issuer();
+    crate::repository::access::validate_credential_account(server, principal).await?;
+    let public_only = principal
+        .public_only()
+        .scoped_to_repository(Some(snapshot.repository_id));
+    let ceiling = crate::auth::tenant_access::repository(server, principal, &snapshot).await?;
+    let principal = if ceiling.is_some() {
+        principal
+    } else {
+        &public_only
+    };
     let mut organizations = std::collections::HashMap::new();
     if !principal.is_anonymous()
         && !principal.is_deploy()
@@ -1371,7 +1475,7 @@ pub(crate) async fn membership_for_config(
     let mut grants =
         crate::repository::access::organization_grants(server, principal, organizations).await?;
     let inherited = crate::repository::access::snapshot_organization_access(
-        &snapshot, &grants, principal, config, issuer,
+        &snapshot, &grants, principal, config,
     );
     let teams = snapshot
         .organization
@@ -1390,14 +1494,20 @@ pub(crate) async fn membership_for_config(
             )
             .await?
     } else {
+        if let Some(credential) = principal.deploy_credential() {
+            credential.authorize(server, snapshot.repository_id).await?;
+        }
         principal
             .with_catalog_membership(
                 snapshot.repository_id,
                 &config,
-                issuer,
                 inherited,
                 snapshot.renamed,
                 snapshot.fork_owner.as_ref(),
+            )
+            .with_repository_ceiling(
+                snapshot.repository_id,
+                ceiling.unwrap_or(crate::RepositoryAccess::Admin),
             )
             .with_public_visibility(snapshot.repository_id, snapshot.visibility.is_public())
     };
@@ -1431,14 +1541,26 @@ pub(crate) async fn membership_for_config(
         baseline: snapshot.baseline,
         teams,
         review_teams,
-        organization_owner,
+        organization_owner: organization_owner && ceiling == Some(crate::RepositoryAccess::Admin),
         bypass_teams,
         organization_bypass_teams,
         s3_access,
     })
 }
 
-pub(crate) fn actor(principal: &Principal) -> Result<Identity> {
+pub(crate) fn repository_actor(
+    principal: &Principal,
+) -> Result<crate::cells::repository::RepositoryActor> {
+    let authority = principal.actor_authority().ok_or(Error::SessionRequired)?;
+    authority.validate().map_err(Error::Invalid)?;
+    let identity = attribution(principal)?;
+    Ok(crate::cells::repository::RepositoryActor {
+        authority,
+        attribution: (&identity).into(),
+    })
+}
+
+pub(crate) fn attribution(principal: &Principal) -> Result<Identity> {
     let mut identity = principal.identity().ok_or(Error::Forbidden)?;
     identity.name = identity.name.chars().take(160).collect();
     Ok(identity)

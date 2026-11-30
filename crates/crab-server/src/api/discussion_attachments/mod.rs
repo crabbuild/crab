@@ -19,7 +19,7 @@ use crate::{
     auth::Principal,
     cells::repository::collaboration::attachments::{
         Collect, Due, Expire, Finish, Get, MAX_BYTES, ReadInput, Reserve, ReserveOutcome, Upload,
-        transferred_id,
+        UploadInput, transferred_id,
     },
     repository::Repository,
     server::Server,
@@ -113,7 +113,8 @@ async fn upload(
     let repo = app::repository(&server, &principal, &key)?;
     // Discussion writers can attach files with the same Read grant that lets
     // them comment. The native reservation also checks archive state.
-    let owner = (&app::actor(&principal)?).into();
+    let actor = app::repository_actor(&principal)?;
+    let owner = actor.attribution.clone();
     let name = input.name.trim().to_owned();
     if input.id.is_nil()
         || name.is_empty()
@@ -164,7 +165,14 @@ async fn upload(
             let cell = app::repository_cell(&worker, &repo)?;
             let outcome = app::command_output(
                 cell.client
-                    .command::<Reserve>(&cell.target, app::mutation_identity()?, upload.clone())
+                    .command::<Reserve>(
+                        &cell.target,
+                        app::mutation_identity()?,
+                        UploadInput {
+                            upload: upload.clone(),
+                            actor: actor.clone(),
+                        },
+                    )
                     .await,
             )?;
             match outcome {
@@ -191,7 +199,10 @@ async fn upload(
                             .command::<Finish>(
                                 &cell.target,
                                 app::mutation_identity()?,
-                                upload.clone(),
+                                UploadInput {
+                                    upload: upload.clone(),
+                                    actor: actor.clone(),
+                                },
                             )
                             .await,
                     )? {
@@ -238,8 +249,8 @@ async fn download(
     let actor = grant
         .principal
         .member_identity(repo.id)
-        .as_ref()
-        .map(Into::into);
+        .map(|_| app::repository_actor(&grant.principal))
+        .transpose()?;
     let cell = app::repository_cell(&server, &repo)?;
     let upload = app::query_output(
         cell.client

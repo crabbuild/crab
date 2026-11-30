@@ -1,5 +1,29 @@
 use super::*;
 
+const DELETED: &str = "releases/v1/deleted-assets/";
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct DeletedAsset {
+    release: u64,
+    request_id: [u8; 16],
+    uploader: RepositoryAuthor,
+}
+fn deleted_key(release: u64, request: [u8; 16]) -> String {
+    format!(
+        "{DELETED}{release:016x}/{}",
+        uuid::Uuid::from_bytes(request)
+    )
+}
+fn deleted(
+    context: &Transaction<'_>,
+    release: u64,
+    request: [u8; 16],
+) -> crate::cells::Result<bool> {
+    Ok(context
+        .document::<DeletedAsset>(&deleted_key(release, request))?
+        .is_some())
+}
+
 pub(crate) struct ReserveReleaseAsset;
 
 impl Mutation for ReserveReleaseAsset {
@@ -12,8 +36,14 @@ impl Mutation for ReserveReleaseAsset {
         context: &mut Transaction<'_>,
         input: Self::Input,
     ) -> crate::cells::Result<MutationResult<Self::Output>> {
+        actors::ensure_ready(context)?;
         let reservation = input.reservation;
         validate_reservation(&reservation)?;
+        if deleted(context, reservation.release, reservation.request_id)? {
+            return Ok(MutationResult::Rejected(
+                ReserveReleaseAssetOutcome::RequestConflict,
+            ));
+        }
         let Some(release) = load_release(context, reservation.release)? else {
             return Ok(MutationResult::Rejected(
                 ReserveReleaseAssetOutcome::NotFound,
@@ -24,7 +54,7 @@ impl Mutation for ReserveReleaseAsset {
                 ReserveReleaseAssetOutcome::NotFound,
             ));
         }
-        let digest = asset_reservation_digest(&reservation);
+        let digest = asset_reservation_digest(&reservation)?;
         let existing = context.sql(&SqlBatch { statements: vec![statement("SELECT payload_digest, attached FROM repository_release_asset_submissions WHERE release_number = ? AND request_id = ?", vec![integer(reservation.release)?, SqlValue::Blob(reservation.request_id.to_vec())])] })?;
         if let Some(row) = existing[0].rows.first() {
             if result_blob(row, 0)? != digest.as_bytes() {
@@ -80,8 +110,18 @@ impl Mutation for AttachReleaseAsset {
         context: &mut Transaction<'_>,
         input: Self::Input,
     ) -> crate::cells::Result<MutationResult<Self::Output>> {
+        actors::ensure_ready(context)?;
         validate_reservation(&input.reservation)?;
         validate_asset_result(input.size, &input.digest)?;
+        if deleted(
+            context,
+            input.reservation.release,
+            input.reservation.request_id,
+        )? {
+            return Ok(MutationResult::Rejected(
+                AttachReleaseAssetOutcome::RequestConflict,
+            ));
+        }
         let Some(mut release) = load_release(context, input.reservation.release)? else {
             return Ok(MutationResult::Rejected(
                 AttachReleaseAssetOutcome::NotFound,
@@ -92,7 +132,7 @@ impl Mutation for AttachReleaseAsset {
                 AttachReleaseAssetOutcome::NotFound,
             ));
         }
-        let digest = asset_reservation_digest(&input.reservation);
+        let digest = asset_reservation_digest(&input.reservation)?;
         let submission = context.sql(&SqlBatch { statements: vec![statement("SELECT payload_digest, attached FROM repository_release_asset_submissions WHERE release_number = ? AND request_id = ?", vec![integer(input.reservation.release)?, SqlValue::Blob(input.reservation.request_id.to_vec())])] })?;
         let Some(row) = submission[0].rows.first() else {
             return Ok(MutationResult::Rejected(
@@ -157,7 +197,7 @@ impl Mutation for AttachReleaseAsset {
         release.version = next_version(release.version)?;
         release.updated_at_ms = now;
         context.sql(&SqlBatch { statements: vec![
-            statement("INSERT INTO repository_release_assets(release_number, request_id, name, content_type, size, digest, uploader_issuer, uploader_subject, uploader_name, created_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", vec![integer(release.number)?, SqlValue::Blob(asset.request_id.to_vec()), SqlValue::Text(asset.name.clone()), SqlValue::Text(asset.content_type.clone()), integer(asset.size)?, SqlValue::Text(asset.digest.clone()), SqlValue::Text(asset.uploader.issuer.clone()), SqlValue::Text(asset.uploader.subject.clone()), SqlValue::Text(asset.uploader.name.clone()), integer(asset.created_at_ms)?]),
+            statement("INSERT INTO repository_release_assets(release_number, request_id, name, content_type, size, digest, uploader_issuer, uploader_subject, uploader_name, created_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", vec![integer(release.number)?, SqlValue::Blob(asset.request_id.to_vec()), SqlValue::Text(asset.name.clone()), SqlValue::Text(asset.content_type.clone()), integer(asset.size)?, SqlValue::Text(asset.digest.clone()), SqlValue::Text(asset.uploader.attribution.issuer.clone()), SqlValue::Text(asset.uploader.attribution.subject.clone()), SqlValue::Text(asset.uploader.attribution.name.clone()), integer(asset.created_at_ms)?]),
             statement("UPDATE repository_release_asset_submissions SET attached = 1 WHERE release_number = ? AND request_id = ? AND attached = 0", vec![integer(release.number)?, SqlValue::Blob(asset.request_id.to_vec())]),
             update_release_statement(&release, old_version)?,
         ] })?;
@@ -167,6 +207,14 @@ impl Mutation for AttachReleaseAsset {
             release.version,
             &asset,
             webhooks::CrudAction::Created,
+        )?;
+        actors::bind(
+            context,
+            &actors::ActorAddress::ReleaseAsset {
+                release: release.number,
+                request: uuid::Uuid::from_bytes(asset.request_id),
+            },
+            &asset.uploader,
         )?;
         release.assets.push(asset);
         release
@@ -219,6 +267,16 @@ impl Mutation for DeleteReleaseAsset {
         };
         let old_version = release.version;
         let asset = release.assets.remove(index);
+        // Retain the original UUID after deleting its SQL/name claim. A fresh
+        // UUID may reuse the filename, while delayed uploads cannot adopt the old object key.
+        context.put_document(
+            &deleted_key(release.number, asset.request_id),
+            &DeletedAsset {
+                release: release.number,
+                request_id: asset.request_id,
+                uploader: asset.uploader.attribution.clone(),
+            },
+        )?;
         release.version = next_version(release.version)?;
         release.updated_at_ms = timestamp(context.now_ms())?;
         context.sql(&SqlBatch { statements: vec![

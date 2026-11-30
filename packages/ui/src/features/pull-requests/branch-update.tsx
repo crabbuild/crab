@@ -24,6 +24,7 @@ import { ResolveConflicts } from "./resolve-conflicts";
 
 export interface UpdateInput {
   request_id: string;
+  witness: { proof: string };
   version: number;
   base_oid: string;
   head_oid: string;

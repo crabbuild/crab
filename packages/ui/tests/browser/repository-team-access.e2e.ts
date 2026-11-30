@@ -59,7 +59,8 @@ test("organization owners can search teams and reconcile a stale grant edit", as
     route.fulfill({
       json: {
         authenticated: true,
-        mode: "oidc",
+        account: "01900000-0000-7000-8000-000000000501",
+        mode: "account",
         csrf: "owner-csrf",
         user: {
           issuer: "https://issuer.test",

@@ -18,7 +18,7 @@ use crate::{
     catalog::RepositoryApplicationState::CellReady,
     cells::{
         Address,
-        directory::LookupIdentities,
+        directory::AccountsExist,
         organization::{MemberKey, teams::repository_access::InspectMemberRepositoryRoles},
     },
     server::Server,
@@ -44,7 +44,6 @@ struct Parameters {
 pub(in crate::api) enum MemberAccessAccount {
     Active,
     Suspended,
-    ProviderUnavailable,
 }
 
 #[derive(Serialize)]
@@ -75,7 +74,6 @@ pub(in crate::api) struct AccessRepository {
 #[cfg_attr(test, derive(ts_rs::TS))]
 pub(in crate::api) struct MemberRepositoryAccess {
     account: MemberAccessAccount,
-    managed: bool,
     items: Vec<AccessRepository>,
     next: Option<String>,
 }
@@ -96,7 +94,7 @@ async fn list(
     let Ok(admission) = read_admission::acquire_bulk(&server) else {
         return Ok(read_admission::busy());
     };
-    let caller = actor(&server, &principal).await?;
+    let caller = actor(&server, &principal, id).await?;
     let cells = server.cells().ok_or(Error::CellUnavailable)?;
     let selection = || async {
         cells
@@ -116,28 +114,22 @@ async fn list(
     let roles = selection().await?;
     let catalog = server.catalog().ok_or(Error::NotFound)?;
     let (document, _) = catalog.load().await.map_err(app::repository_access_error)?;
-    let identities = app::query_output(
+    let exists = app::query_output(
         cells
-            .query::<LookupIdentities>(Address::Directory, None, vec![member])
+            .query::<AccountsExist>(Address::Directory, None, vec![member])
             .await,
     )?;
-    let [Some(identity)] = identities.as_slice() else {
-        return Err(Error::CellContract(
-            "Organization member has no Directory identity",
-        ));
-    };
+    if exists.as_slice() != [true] {
+        return Err(Error::NotFound);
+    }
     let auth = server.auth.as_ref().ok_or(Error::NotFound)?;
-    let known_provider = auth.issuer() == identity.issuer;
-    let account_state = if known_provider {
-        auth.account_state(&identity.subject)
-            .await
-            .map_err(|error| Error::IdentityAuthority(Box::new(error)))?
-    } else {
-        Default::default()
-    };
-    let account = if !known_provider {
-        MemberAccessAccount::ProviderUnavailable
-    } else if account_state.suspended {
+    // This view explains durable UUID assignments and global account holds.
+    // Provisioning belongs to a specific connection, not to the whole account.
+    let account_state = auth
+        .account_state(member)
+        .await
+        .map_err(|error| Error::IdentityAuthority(Box::new(error)))?;
+    let account = if account_state.suspended {
         MemberAccessAccount::Suspended
     } else {
         MemberAccessAccount::Active
@@ -146,7 +138,7 @@ async fn list(
     // A continuation applies to one member, owner, catalog, and team snapshot.
     // This prevents a later page from mixing a revoked role with newer grants.
     let mut scope = blake3::Hasher::new_keyed(&server.cursor_key);
-    scope.update(b"crab-server.organization-member-repository-access.v1");
+    scope.update(b"crab-server.organization-member-repository-access.v2");
     for actor in [id, caller, member] {
         scope.update(actor.as_bytes());
     }
@@ -200,16 +192,16 @@ async fn list(
                     .and_then(|id| source_records.get(&id).copied()),
             )
             .map_err(app::repository_access_error)?;
-        let is_creator = known_provider
-            && repo.fork_creator.as_ref().is_some_and(|creator| {
-                creator.issuer == identity.issuer && creator.subject == identity.subject
-            });
+        let is_creator = repo
+            .fork_creator
+            .as_ref()
+            .is_some_and(|creator| creator.authority.account() == Some(member));
         if repo.external_fork_destination(source).is_some() {
             let organization = source.organization.as_ref().ok_or(Error::NotFound)?;
-            let organization_owner = known_provider && roles.owner;
+            let organization_owner = roles.owner;
             let (access, baseline, fork_creator) = if organization_owner {
                 (Some(RepositoryAccess::Admin), None, None)
-            } else if known_provider {
+            } else {
                 let grant = match source_grants.entry(organization.id) {
                     std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
                     std::collections::hash_map::Entry::Vacant(entry) => entry.insert(
@@ -232,8 +224,7 @@ async fn list(
                     RepositoryAccess::Read,
                 );
                 let fork_creator = (is_creator
-                    && (RepositoryMember::access_for(&source.members, &identity.subject)
-                        .is_some()
+                    && (RepositoryMember::access_for(&source.members, member).is_some()
                         || crate::repository::access::organization_access(
                             grant,
                             &organization.teams,
@@ -242,8 +233,6 @@ async fn list(
                         .is_some()))
                 .then_some(RepositoryAccess::Write);
                 (access.max(fork_creator), baseline, fork_creator)
-            } else {
-                (None, None, None)
             };
             // A destination administrator can inspect the fork's effective
             // role. The upstream name and team roster need source access.
@@ -262,19 +251,15 @@ async fn list(
             });
             continue;
         }
-        let direct = RepositoryMember::access_for(&source.members, &identity.subject)
-            .filter(|_| known_provider);
-        let organization_owner = known_provider && roles.owner;
-        let baseline = repo
-            .baseline()
-            .resolve(roles.baseline)
-            .filter(|_| known_provider);
+        let direct = RepositoryMember::access_for(&source.members, member);
+        let organization_owner = roles.owner;
+        let baseline = repo.baseline().resolve(roles.baseline);
         let teams: Vec<_> = source
             .organization
             .iter()
             .flat_map(|org| &org.teams)
             .filter_map(|grant| {
-                let name = roles.teams.get(&grant.team).filter(|_| known_provider)?;
+                let name = roles.teams.get(&grant.team)?;
                 Some(MemberAccessTeam {
                     id: grant.team,
                     name: name.clone(),
@@ -300,7 +285,12 @@ async fn list(
             .iter()
             .map(|grant| grant.access)
             .max()
-            .filter(|_| known_provider && auth.is_oidc());
+            .filter(|_| {
+                matches!(
+                    auth.original_client(),
+                    crate::auth::connections::ClientConfig::Oidc { .. }
+                )
+            });
         items.push(AccessRepository {
             id: repo.id,
             owner: repo.owner.clone(),
@@ -332,11 +322,18 @@ async fn list(
             return Err(Error::PageChanged);
         }
     }
-    app::account(&principal)?;
+    if auth
+        .account_state(member)
+        .await
+        .map_err(|error| Error::IdentityAuthority(Box::new(error)))?
+        != account_state
+    {
+        return Err(Error::PageChanged);
+    }
+    super::actor(&server, &principal, id).await?;
     Ok(read_admission::retain(
         Json(MemberRepositoryAccess {
             account,
-            managed: account_state.managed,
             items,
             next,
         })

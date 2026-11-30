@@ -1,4 +1,5 @@
 use super::*;
+use crate::cells::repository::RepositoryActor;
 use crate::cells::{RepositoryCell, application::Mutation, repository::*};
 use crate::tests::server as fixtures;
 use uuid::Uuid;
@@ -126,11 +127,16 @@ fn quoted_label_names_and_query_bounds_never_corrupt_destinations() {
     );
 }
 
-fn author() -> RepositoryAuthor {
-    RepositoryAuthor {
-        issuer: "https://identity.test".into(),
-        subject: "alice".into(),
-        name: "Alice".into(),
+fn author() -> RepositoryActor {
+    RepositoryActor {
+        authority: crate::auth::ActorAuthority::Account {
+            account: uuid::Uuid::from_u128(1),
+        },
+        attribution: RepositoryAuthor {
+            issuer: "https://identity.test".into(),
+            subject: "alice".into(),
+            name: "Alice".into(),
+        },
     }
 }
 async fn write<M: Mutation>(cell: &RepositoryCell, input: M::Input) -> M::Output {

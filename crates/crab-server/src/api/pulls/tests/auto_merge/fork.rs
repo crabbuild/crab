@@ -89,7 +89,7 @@ async fn exercise(browser: Option<Browser>) {
     let set_bob_access = async |access: &str| {
         let acl = h.json(&format!("{root}/members"), &alice).await;
         write(Method::PUT, "/members", &alice, json!({
-            "expected_revision":acl["revision"],"members":[{"subject":"bob-id","name":"Bob","access":access}],"groups":[],
+            "expected_revision":acl["revision"],"members":[{"account":h.account_id("bob-id").await,"name":"Bob","access":access}],"groups":[],
         })).await;
     };
     set_bob_access("read").await;

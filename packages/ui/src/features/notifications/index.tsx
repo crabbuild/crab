@@ -18,7 +18,7 @@ import { Link } from "@/components/navigation/link";
 import { Result } from "@/components/request/result";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
-import { useRequest, type Repository } from "@/lib/api";
+import { privateRequest, useRequest, type Repository } from "@/lib/api";
 import {
   criteriaAt,
   inboxHref,
@@ -76,6 +76,8 @@ export function NotificationLink({ current }: { current: boolean }) {
   type Attention = { unread: boolean; pending_transfers?: boolean };
   const { data, error, retry } = useRequest<Attention>(
     "/api/notifications/unread",
+    undefined,
+    privateRequest,
   );
   const [attention, setAttention] = useState<Attention>();
   useEffect(() => {
@@ -319,10 +321,16 @@ function NotificationList({
   const bulk = useMutation(csrf, null);
   const canUnsubscribe = view !== "saved" && view !== "done";
   const filters = inboxQuery(criteria);
-  const initial = useRequest<InboxPage>(`/api/notifications?${filters}`);
+  const initial = useRequest<InboxPage>(
+    `/api/notifications?${filters}`,
+    undefined,
+    privateRequest,
+  );
   if (cursor) filters.set("before", cursor);
   const page = useRequest<InboxPage>(
     cursor ? `/api/notifications?${filters}` : null,
+    undefined,
+    privateRequest,
   );
   const repositoryFilter = useRef<HTMLButtonElement>(null);
   const focusAfterRefresh = useRef(false);

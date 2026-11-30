@@ -1,4 +1,5 @@
 use super::*;
+use crate::cells::repository::RepositoryActor;
 use crate::cells::repository::{
     CreateIssue, CreateIssueInput, CreateIssueOutcome, RepositoryAuthor, UpdateIssue,
     UpdateIssueInput, UpdateIssueOutcome,
@@ -8,11 +9,16 @@ use crate::server::Server;
 use crate::tests::server as fixtures;
 use uuid::Uuid;
 
-fn actor() -> RepositoryAuthor {
-    RepositoryAuthor {
-        issuer: "https://identity.test".into(),
-        subject: "alice".into(),
-        name: "Alice".into(),
+fn actor() -> RepositoryActor {
+    RepositoryActor {
+        authority: crate::auth::ActorAuthority::Account {
+            account: uuid::Uuid::from_u128(1),
+        },
+        attribution: RepositoryAuthor {
+            issuer: "https://identity.test".into(),
+            subject: "alice".into(),
+            name: "Alice".into(),
+        },
     }
 }
 
@@ -501,7 +507,7 @@ async fn milestone_creation_retries_use_stable_author_identity() {
         .command::<CreateMilestone>(&cell.target, identity(), command.clone())
         .await
         .unwrap();
-    command.author.name = "Alice renamed".into();
+    command.author.attribution.name = "Alice renamed".into();
     let retry = cell
         .client
         .command::<CreateMilestone>(&cell.target, identity(), command)

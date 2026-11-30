@@ -33,8 +33,9 @@ pub(super) async fn list(
     Extension(principal): Extension<Principal>,
     Query(params): Query<Parameters>,
 ) -> Result<Json<Value>> {
-    let identity = app::account(&principal)?;
-    let Some(actor) = crate::repository::access::actor_id(&server, identity).await? else {
+    app::account(&principal)?;
+    let Some(actor) = crate::repository::access::credential_account(&server, &principal).await?
+    else {
         return Ok(Json(json!({"items": [], "next": null})));
     };
     let cells = server.cells().ok_or(Error::CellUnavailable)?;
@@ -53,11 +54,22 @@ pub(super) async fn list(
     let entries: Vec<_> = stream::iter(candidates.items)
         .map(|candidate: Candidate| {
             let cells = &cells;
+            let server = &server;
+            let principal = &principal;
             async move {
                 if candidate.actor != actor {
                     return Err(Error::CellContract(
                         "Organization candidate has the wrong account",
                     ));
+                }
+                if !crate::auth::tenant_access::organization(
+                    server,
+                    principal,
+                    candidate.organization,
+                )
+                .await?
+                {
+                    return Ok(None);
                 }
                 let landing = match cells
                     .query::<GetLanding>(
@@ -99,8 +111,21 @@ pub(super) async fn list(
         .try_filter_map(|entry| async { Ok(entry) })
         .try_collect()
         .await?;
+    // Routing hints and native landing facts are not disclosure authority.
+    // Recheck every returned owner after all parallel enrichment has finished.
+    let mut visible = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let organization = match &entry {
+            Entry::Member { organization, .. } | Entry::Invitation { organization, .. } => {
+                organization.id
+            }
+        };
+        if crate::auth::tenant_access::organization(&server, &principal, organization).await? {
+            visible.push(entry);
+        }
+    }
     app::account(&principal)?;
-    Ok(Json(json!({"items": entries, "next": candidates.next})))
+    Ok(Json(json!({"items": visible, "next": candidates.next})))
 }
 
 pub(super) async fn record_candidate(

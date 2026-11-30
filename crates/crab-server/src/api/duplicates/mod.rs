@@ -40,14 +40,14 @@ async fn undo(
 ) -> Result<Json<Value>> {
     let repo = app::repository(&server, &principal, &(owner, name))?;
     let cell = app::repository_cell(&server, &repo)?;
-    let actor = app::actor(&principal)?;
+    let actor = app::repository_actor(&principal)?;
     let removal = duplicates::Removal {
         subject: Subject {
             kind,
             number: app::number(number)?,
         },
         event: app::number(input.event)?,
-        actor: (&actor).into(),
+        actor: actor.clone(),
     };
     let membership = app::membership(&server, &principal, &repo).await?;
     if !membership.principal.can_write(repo.id) {

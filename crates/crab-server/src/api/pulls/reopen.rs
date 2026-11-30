@@ -31,7 +31,7 @@ where
     if pulls.is_empty() || matches!(access, Access::Triage) && !can_triage {
         return save(BTreeSet::new(), grant).await;
     }
-    let actor = app::actor(principal)?;
+    let actor = app::repository_actor(principal)?;
     let worker = Arc::clone(server);
     let repo = Arc::clone(repo);
     let principal = principal.clone();
@@ -47,9 +47,7 @@ where
                     .query::<ForReopen>(&cell.target, None, pulls)
                     .await,
             )?;
-            candidates.retain(|branch| {
-                can_triage || branch.issuer == actor.issuer && branch.subject == actor.subject
-            });
+            candidates.retain(|branch| can_triage || branch.author.authority == actor.authority);
             let available = capture(&worker, &repo, candidates, &cancel, &mut leases).await?;
             let grant = app::membership(&worker, &principal, &repo).await?;
             if cancel.is_cancelled() {

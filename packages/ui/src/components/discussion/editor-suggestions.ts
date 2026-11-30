@@ -1,5 +1,10 @@
 import type { ActorSummary } from "@/lib/contracts";
-import { endpoint, useRequest, type Repository } from "@/lib/api";
+import {
+  endpoint,
+  privateRequest,
+  useRequest,
+  type Repository,
+} from "@/lib/api";
 import { repoHref } from "@/lib/repository-route";
 import { useEffect, useState } from "react";
 
@@ -215,7 +220,7 @@ export function useEditorSuggestions(
   const saved = kind === "command" && command === "saved-replies";
   const replies = useRequest<{
     items: { id: string; title: string; body: string; version: number }[];
-  }>(saved ? "/api/profile/saved-replies" : null);
+  }>(saved ? "/api/profile/saved-replies" : null, undefined, privateRequest);
   const [requested, setRequested] = useState<string | null>(null);
   useEffect(() => {
     if (!url) return;

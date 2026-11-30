@@ -1,7 +1,7 @@
 use crate::cells::{
     Error, Result,
     application::{SqlValue, Transaction},
-    repository::{RepositoryAuthor, collaboration::Target, integer},
+    repository::{RepositoryActor, actors, collaboration::Target, integer},
 };
 use serde::{Deserialize, Serialize};
 
@@ -62,6 +62,33 @@ struct Key {
     thread: u64,
     number: u64,
 }
+impl Key {
+    fn target(&self) -> Target {
+        match self.source {
+            Source::IssueComment => Target::IssueComment {
+                issue: self.discussion,
+                number: self.number,
+            },
+            Source::PullComment => Target::PullComment {
+                pull: self.discussion,
+                number: self.number,
+            },
+            Source::Review => Target::PullReview {
+                pull: self.discussion,
+                number: self.number,
+            },
+            Source::Thread => Target::PullThread {
+                pull: self.discussion,
+                number: self.number,
+            },
+            Source::Reply => Target::PullReply {
+                pull: self.discussion,
+                thread: self.thread,
+                number: self.number,
+            },
+        }
+    }
+}
 impl TryFrom<Target> for Key {
     type Error = Error;
     fn try_from(target: Target) -> Result<Self> {
@@ -93,11 +120,11 @@ impl TryFrom<Target> for Key {
 pub(in crate::cells::repository) fn project(
     context: &Transaction<'_>,
     target: Target,
-    author: &RepositoryAuthor,
+    author: &RepositoryActor,
     body: &str,
 ) -> Result<()> {
     let key = Key::try_from(target)?;
-    insert(context, &key, &author.issuer, &author.subject, body)
+    insert(context, &key, author.authority, body)
 }
 
 pub(in crate::cells::repository) fn edit(
@@ -127,11 +154,10 @@ pub(in crate::cells::repository) fn retire_issue(
 fn insert(
     context: &Transaction<'_>,
     key: &Key,
-    issuer: &str,
-    subject: &str,
+    authority: crate::auth::ActorAuthority,
     body: &str,
 ) -> Result<()> {
-    let identity = super::people::identity(issuer, subject)?;
+    let identity = actors::identity(authority)?;
     context.query("INSERT INTO discussion_index_commenters(source, kind, discussion, thread, number, identity) VALUES (?, ?, ?, ?, ?, ?)", &[
         SqlValue::Integer(key.source.code()),
         SqlValue::Integer(i64::from(!matches!(key.source, Source::IssueComment))),

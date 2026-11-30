@@ -2,7 +2,6 @@ use std::collections::BTreeSet;
 
 use super::*;
 use crate::catalog::{
-    MembershipActor,
     audit::Position,
     outside_removal::{Confirmed, Impact, MAX_COLLABORATORS},
 };
@@ -54,7 +53,7 @@ impl Selection {
 impl RemovalPlan {
     fn sign(&self, server: &Server, organization: Uuid, actor: Uuid) -> blake3::Hash {
         let mut key = blake3::Hasher::new_keyed(&server.cursor_key);
-        key.update(b"crab-server.outside-removal-confirmation.v1");
+        key.update(b"crab-server.outside-removal-confirmation.v2");
         key.update(organization.as_bytes());
         key.update(actor.as_bytes());
         key.update(&self.organization_revision.to_le_bytes());
@@ -82,25 +81,25 @@ impl RemovalPlan {
 }
 
 struct Targets {
-    subjects: BTreeSet<String>,
+    accounts: BTreeSet<Uuid>,
     impact: Impact,
     repository_names: Vec<String>,
 }
 
 async fn targets(snapshot: &Snapshot<'_>, selected: &BTreeSet<String>) -> Result<Targets> {
-    let subjects: Vec<_> = snapshot
+    let accounts: Vec<_> = snapshot
         .grants()
         .into_keys()
-        .filter(|subject| selected.contains(&snapshot.collaborator_key(subject)))
+        .filter(|account| selected.contains(&snapshot.collaborator_key(account)))
         .collect();
-    if subjects.len() != selected.len()
-        || snapshot.outsiders(&subjects).await?.len() != selected.len()
+    if accounts.len() != selected.len()
+        || snapshot.outsiders(&accounts).await?.len() != selected.len()
     {
         return Err(Error::PageChanged);
     }
-    let subjects: BTreeSet<_> = subjects.into_iter().map(str::to_owned).collect();
+    let accounts: BTreeSet<_> = accounts.into_iter().collect();
     let mut impact = Impact {
-        collaborators: subjects.len(),
+        collaborators: accounts.len(),
         repositories: 0,
         grants: 0,
     };
@@ -109,7 +108,7 @@ async fn targets(snapshot: &Snapshot<'_>, selected: &BTreeSet<String>) -> Result
         let count = repo
             .members
             .iter()
-            .filter(|grant| subjects.contains(&grant.subject))
+            .filter(|grant| accounts.contains(&grant.account))
             .count();
         if count > 0 {
             impact.repositories += 1;
@@ -120,7 +119,7 @@ async fn targets(snapshot: &Snapshot<'_>, selected: &BTreeSet<String>) -> Result
         }
     }
     Ok(Targets {
-        subjects,
+        accounts,
         impact,
         repository_names,
     })
@@ -160,7 +159,7 @@ pub(super) async fn remove(
     Json(plan): Json<RemovalPlan>,
 ) -> Result<Json<Impact>> {
     let selected = Selection::validate(plan.collaborators.clone())?;
-    let caller = actor(&server, &principal).await?;
+    let caller = actor(&server, &principal, organization).await?;
     let confirmation = plan.sign(&server, organization, caller);
     if plan.confirmation != confirmation.to_hex().as_str() {
         return Err(Error::Invalid(
@@ -183,7 +182,7 @@ pub(super) async fn remove(
             .await
             .map_err(app::repository_access_error)?
         {
-            app::account(&principal)?;
+            crate::api::organizations::actor(&worker, &principal, organization).await?;
             return Ok(receipt);
         }
         if plan.catalog_revision != snapshot.document.version
@@ -192,18 +191,15 @@ pub(super) async fn remove(
             return Err(Error::PageChanged);
         }
         let targets = targets(&snapshot, &selected).await?;
-        let identity = app::account(&principal)?;
+        let audit_actor = app::catalog_actor(&worker, &principal).await?;
         catalog
             .remove_outside_grants(
                 Confirmed {
                     position,
                     organization,
                     confirmation: plan.confirmation,
-                    actor: MembershipActor {
-                        issuer: identity.issuer,
-                        subject: identity.subject,
-                    },
-                    subjects: targets.subjects,
+                    actor: audit_actor,
+                    accounts: targets.accounts,
                 },
                 &cancel,
             )

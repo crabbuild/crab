@@ -22,8 +22,12 @@ const COMMENT_PAGE: u8 = 8;
 const ACTIVITY_PAGE: u8 = 16;
 const PREFIX: &str = "collaboration/v1/issue-transfers/staged/";
 
+pub(in crate::cells::repository) mod owners;
 pub(crate) mod publication;
+mod raw;
 mod recovery;
+pub(crate) use owners::Owners;
+use raw::{CommentSnapshot, IssueSnapshot};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -83,7 +87,7 @@ pub(crate) enum Records {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Header {
-    pub issue: IssueRecord,
+    pub issue: IssueSnapshot,
     pub attachments: Vec<Upload>,
     pub lifecycle: lifecycle::Lifecycle,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -101,7 +105,7 @@ pub(crate) struct Header {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Comment {
-    pub record: CommentRecord,
+    pub record: CommentSnapshot,
     pub attachments: Vec<Upload>,
     pub visibility: Option<minimization::State>,
 }
@@ -161,7 +165,7 @@ impl Records {
         }
     }
 
-    fn address(&self) -> String {
+    pub(in crate::cells::repository) fn address(&self) -> String {
         match self.cursor() {
             None => "issue".into(),
             Some(Cursor::Comments { before }) => format!("comments/{:016x}", before.unwrap_or(0)),
@@ -173,7 +177,7 @@ impl Records {
         }
     }
 
-    fn validate(&self, source: Source) -> Result<()> {
+    pub(in crate::cells::repository) fn validate(&self, source: Source) -> Result<()> {
         match self {
             Self::Issue { header } => {
                 header.branches.validate()?;
@@ -318,7 +322,7 @@ fn observed(context: &Transaction<'_>, issue: &IssueRecord) -> Result<Source> {
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(tag = "outcome", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum CaptureOutcome {
-    Ready { frame: Box<Frame> },
+    Ready { frame: Box<Frame>, owners: Owners },
     Missing,
     Changed,
     Closed,
@@ -386,6 +390,7 @@ impl Read for Capture {
             kind: SubjectKind::Issue,
             number,
         };
+        let mut reaction_owners = None;
         let records = match input {
             CaptureInput::Start { .. } => {
                 if has_linked_work(context, subject)? {
@@ -413,7 +418,7 @@ impl Read for Capture {
                             source.repository,
                             &issue.body,
                         )?,
-                        issue,
+                        issue: (&issue).into(),
                         labels,
                         milestone,
                         issue_type: assigned_type.selection,
@@ -455,7 +460,7 @@ impl Read for Capture {
                                 source.repository,
                                 &record.body,
                             )?,
-                            record,
+                            record: (&record).into(),
                             visibility,
                         })
                     })
@@ -469,16 +474,23 @@ impl Read for Capture {
             CaptureInput::Continue {
                 cursor: Cursor::Reactions { after },
                 ..
-            } => Records::Reactions {
-                page: reactions::capture(context, number, after)?,
-            },
+            } => {
+                let captured = reactions::capture(context, number, after)?;
+                reaction_owners = Some(captured.owners);
+                Records::Reactions {
+                    page: captured.page,
+                }
+            }
             CaptureInput::Continue {
                 cursor: Cursor::Activity { before },
                 ..
             } => capture_activity(context, source, subject, before)?,
         };
+        let frame = Frame { source, records };
+        let owners = owners::capture(context, &frame, reaction_owners)?;
         Ok(CaptureOutcome::Ready {
-            frame: Box::new(Frame { source, records }),
+            frame: Box::new(frame),
+            owners,
         })
     }
 }
@@ -523,7 +535,7 @@ fn capture_activity(
         if let Some(edit) = edit {
             edits.push(edit);
         }
-        items.push(event);
+        items.push(event.event);
     }
     Ok(Records::Activity {
         before,
@@ -539,6 +551,8 @@ pub(crate) struct StageInput {
     pub request: Uuid,
     pub destination: Uuid,
     pub actor: IdentityKey,
+    pub authority: crate::auth::ActorAuthority,
+    pub owners: Owners,
     pub frame: Frame,
     // The trusted HTTP coordinator attests to each immutable object after
     // checking its size and digest in the destination repository's store.
@@ -597,8 +611,11 @@ impl Mutation for Stage {
         }
         validate_number(source.issue)?;
         validate_number(source.version)?;
+        actors::ensure_ready(context)?;
         input.actor.validate()?;
+        input.authority.validate().map_err(Error::Invalid)?;
         input.frame.records.validate(source)?;
+        input.owners.validate(&input.frame)?;
         let copies = input
             .frame
             .records
@@ -632,7 +649,14 @@ impl Mutation for Stage {
         }
         let digest = blake3::hash(&bytes);
         let (mut job, reserved) = if let Some(job) = job {
-            if job.source != source || job.actor != input.actor {
+            let authority = actors::identity_authority(
+                context,
+                &actors::ActorAddress::IssueTransfer {
+                    request: input.request,
+                },
+                &job.actor,
+            )?;
+            if job.source != source || authority != input.authority {
                 return Ok(MutationResult::Rejected(StageOutcome::Conflict));
             }
             if matches!(
@@ -694,10 +718,26 @@ impl Mutation for Stage {
             if job.progress.frames == 0 {
                 context.install_schema(include_str!("schema.sql"))?;
             }
+            actors::bind_identity(
+                context,
+                &actors::ActorAddress::IssueTransfer {
+                    request: input.request,
+                },
+                input.authority,
+                &job.actor,
+            )?;
+            owners::bind(context, input.request, ordinal, &input.frame, &input.owners)?;
             // Reserve each attachment ID before the trusted worker writes its
             // object. Concurrent browser uploads cannot claim the same key.
             for upload in input.frame.records.uploads() {
-                attachments::stage_transfer(context, input.request, upload.clone())?;
+                attachments::stage_transfer(
+                    context,
+                    input.request,
+                    upload.clone(),
+                    input
+                        .owners
+                        .authority(&actors::TransferField::Attachment { id: upload.id })?,
+                )?;
             }
             context.query(
                 "INSERT INTO repository_issue_transfer_frames(transfer, position, ordinal, digest, payload) VALUES (?, ?, ?, ?, ?)",

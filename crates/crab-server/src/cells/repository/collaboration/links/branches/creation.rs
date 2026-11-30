@@ -1,12 +1,13 @@
 use super::*;
 use crate::cells::directory::IdentityKey;
+use crate::{auth::ActorAuthority, cells::repository::actors};
 
 const PREFIX: &str = "collaboration/v1/development-branch-creation";
 const RETRY_MS: u64 = 10_000;
 const EXPIRE_MS: u64 = 15 * 60 * 1000;
 const CLASS: &str = crate::cells::repository::CLASS;
 
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Request {
     pub id: Uuid,
@@ -14,7 +15,94 @@ pub(crate) struct Request {
     pub branch: Branch,
     pub commit: String,
     pub actor: IdentityKey,
+    pub authority: ActorAuthority,
     pub target_epoch: u32,
+}
+
+impl PartialEq for Request {
+    fn eq(&self, other: &Self) -> bool {
+        self.id == other.id
+            && self.issue == other.issue
+            && self.branch == other.branch
+            && self.commit == other.commit
+            && self.authority == other.authority
+            && self.target_epoch == other.target_epoch
+    }
+}
+impl Eq for Request {}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct StoredRequest {
+    id: Uuid,
+    issue: u64,
+    branch: Branch,
+    commit: String,
+    actor: IdentityKey,
+    target_epoch: u32,
+}
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct StoredJob {
+    request: StoredRequest,
+    status: Status,
+    due: u64,
+    expires_at: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pull: Option<u64>,
+}
+fn load_job(context: &Transaction<'_>, id: Uuid) -> Result<Option<Job>> {
+    actors::ensure_ready(context)?;
+    context
+        .document::<StoredJob>(&key(id))?
+        .map(|raw| {
+            if raw.request.id != id {
+                return Err(Error::Invalid(
+                    "Development branch request does not match its key",
+                ));
+            }
+            let authority = actors::identity_authority(
+                context,
+                &actors::ActorAddress::DevelopmentBranch { request: id },
+                &raw.request.actor,
+            )?;
+            Ok(Job {
+                request: Request {
+                    id,
+                    issue: raw.request.issue,
+                    branch: raw.request.branch,
+                    commit: raw.request.commit,
+                    actor: raw.request.actor,
+                    authority,
+                    target_epoch: raw.request.target_epoch,
+                },
+                status: raw.status,
+                due: raw.due,
+                expires_at: raw.expires_at,
+                pull: raw.pull,
+            })
+        })
+        .transpose()
+}
+fn put_job(context: &Transaction<'_>, job: &Job) -> Result<()> {
+    let request = &job.request;
+    context.put_document(
+        &key(request.id),
+        &StoredJob {
+            request: StoredRequest {
+                id: request.id,
+                issue: request.issue,
+                branch: request.branch.clone(),
+                commit: request.commit.clone(),
+                actor: request.actor.clone(),
+                target_epoch: request.target_epoch,
+            },
+            status: job.status,
+            due: job.due,
+            expires_at: job.expires_at,
+            pull: job.pull,
+        },
+    )
 }
 
 impl Request {
@@ -104,13 +192,23 @@ impl Mutation for Reserve {
     type Output = Decision;
 
     fn execute(context: &mut Transaction<'_>, input: Request) -> Result<MutationResult<Decision>> {
+        actors::ensure_ready(context)?;
+        input.authority.validate().map_err(Error::Invalid)?;
+        if !matches!(
+            input.authority,
+            ActorAuthority::Account { .. } | ActorAuthority::Local
+        ) {
+            return Err(Error::Invalid(
+                "Development branch owner must be a browser account or local operator",
+            ));
+        }
         input.branch.validate()?;
         input.actor.validate()?;
         input.oid()?;
         if input.id.is_nil() {
             return Err(Error::Invalid("Development branch request ID is invalid"));
         }
-        if let Some(saved) = context.document::<Job>(&key(input.id))? {
+        if let Some(saved) = load_job(context, input.id)? {
             return Ok(if saved.request == input {
                 MutationResult::Success(Decision::Saved(saved.status))
             } else {
@@ -133,6 +231,12 @@ impl Mutation for Reserve {
             return Ok(MutationResult::Rejected(Decision::Limit));
         }
         let now = now(context)?;
+        actors::bind_identity(
+            context,
+            &actors::ActorAddress::DevelopmentBranch { request: input.id },
+            input.authority,
+            &input.actor,
+        )?;
         let job = Job {
             request: input,
             status: Status::Pending,
@@ -152,7 +256,7 @@ fn save(context: &Transaction<'_>, job: &Job) -> Result<()> {
     if job.status == Status::Pending {
         context.put_document(&due_key(job.request.id, job.due), &job.request.id)?;
     }
-    context.put_document(&key(job.request.id), job)
+    put_job(context, job)
 }
 
 pub(crate) struct Get;
@@ -163,7 +267,7 @@ impl Read for Get {
     type Output = Option<Job>;
 
     fn execute(context: &mut Transaction<'_>, id: Uuid) -> Result<Option<Job>> {
-        context.document(&key(id))
+        load_job(context, id)
     }
 }
 
@@ -171,7 +275,7 @@ pub(super) fn for_issue(context: &Transaction<'_>, issue: u64) -> Result<Option<
     let Some(id) = pending(context, issue)? else {
         return Ok(None);
     };
-    let job = context.document::<Job>(&key(id))?.ok_or(Error::Invalid(
+    let job = load_job(context, id)?.ok_or(Error::Invalid(
         "Pending development branch request is missing",
     ))?;
     Ok(Some(job.request))
@@ -186,7 +290,7 @@ pub(super) fn record_pull(
     let Some(id) = pending(context, issue)? else {
         return Ok(());
     };
-    let Some(mut job) = context.document::<Job>(&key(id))? else {
+    let Some(mut job) = load_job(context, id)? else {
         return Err(Error::Invalid(
             "Pending development branch request is missing",
         ));
@@ -194,7 +298,7 @@ pub(super) fn record_pull(
     if job.status == Status::Pending && job.request.branch == *branch && job.pull.is_none() {
         job.pull = Some(pull);
         context.put_document(&pull_key(pull, id), &id)?;
-        context.put_document(&key(id), &job)?;
+        put_job(context, &job)?;
     }
     Ok(())
 }
@@ -212,8 +316,7 @@ impl Read for PendingForPull {
             .documents_after::<Uuid>(&pull_prefix(pull), None, MAX_CLOSING_ISSUES)?
             .into_iter()
             .map(|(_, id)| {
-                Ok(context
-                    .document::<Job>(&key(id))?
+                Ok(load_job(context, id)?
                     .ok_or(Error::Invalid("Pending pull branch request is missing"))?
                     .request)
             })
@@ -237,7 +340,7 @@ impl Read for Due {
         let now = now(context)?;
         let mut jobs = Vec::new();
         for (_, id) in context.documents_after::<Uuid>(DUE, None, 8)? {
-            let job = context.document::<Job>(&key(id))?.ok_or(Error::Invalid(
+            let job = load_job(context, id)?.ok_or(Error::Invalid(
                 "Scheduled development branch request is missing",
             ))?;
             if job.due > now {
@@ -270,7 +373,7 @@ impl Mutation for Settle {
         context: &mut Transaction<'_>,
         (id, resolution): Self::Input,
     ) -> Result<MutationResult<Self::Output>> {
-        let Some(mut job) = context.document::<Job>(&key(id))? else {
+        let Some(mut job) = load_job(context, id)? else {
             return Ok(MutationResult::Rejected(None));
         };
         if job.status != Status::Pending {

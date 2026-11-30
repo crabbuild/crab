@@ -74,6 +74,7 @@ async fn boundary_request(server: Arc<Server>, mut request: Request, next: Next)
         .git_import
         .as_ref()
         .and_then(|context| context.authorizes_git(&request));
+    let backchannel_logout = crate::auth::backchannel_logout_path(request.uri().path());
     let management_probe = matches!(request.uri().path(), "/healthz" | "/readyz");
     let load_balancer_probe = request.uri().path() == "/livez";
     let valid_host = load_balancer_probe
@@ -87,6 +88,16 @@ async fn boundary_request(server: Arc<Server>, mut request: Request, next: Next)
     if !valid_host {
         return StatusCode::FORBIDDEN.into_response();
     }
+    if !server.preparation.ready()
+        && !matches!(request.uri().path(), "/livez" | "/auth/logout")
+        && !backchannel_logout
+    {
+        return secure_response((
+            StatusCode::SERVICE_UNAVAILABLE,
+            [("retry-after", "5")],
+            Json(json!({"error":{"code":"identity_preparation_required","message":"Server identity preparation is required."}})),
+        ).into_response());
+    }
     // A delegated request carries the principal its outer GitHub API request
     // authenticated. Extensions never cross the network, so none is forged.
     let delegated = request
@@ -94,7 +105,8 @@ async fn boundary_request(server: Arc<Server>, mut request: Request, next: Next)
         .remove::<crate::github::Delegated>();
     let github_request = delegated.is_none() && crate::github::is_api_path(request.uri().path());
     let git_request = crate::git::transport_tail(request.uri().path()).is_some();
-    let machine_request = crate::api::webhook_path(request.method(), request.uri().path())
+    let machine_request = backchannel_logout
+        || crate::api::webhook_path(request.method(), request.uri().path())
         || crate::api::ci_git_path(request.method(), request.uri().path())
         || crate::auth::scim::machine_path(request.uri().path());
     let integration_request = integration_api_path(request.uri().path());
@@ -102,12 +114,12 @@ async fn boundary_request(server: Arc<Server>, mut request: Request, next: Next)
     let authentication_started = Instant::now();
     let mut bad_credentials = false;
     let delegated_request = delegated.is_some();
-    let mut principal = if let Some(crate::github::Delegated(principal)) = delegated {
-        principal
+    let authenticated = if let Some(crate::github::Delegated(principal)) = delegated {
+        Ok(principal)
     } else if machine_request {
-        Principal::anonymous()
+        Ok(Principal::anonymous())
     } else if let Some(grant) = internal_import {
-        grant.principal(&server).await
+        Ok(grant.principal(&server).await)
     } else {
         match &server.auth {
             Some(auth) if git_request || token_request => {
@@ -115,16 +127,21 @@ async fn boundary_request(server: Arc<Server>, mut request: Request, next: Next)
                     .await
             }
             // Only the Authorization header authenticates GitHub API requests.
-            Some(auth) if github_request => auth
-                .api_principal(request.headers())
-                .await
-                .unwrap_or_else(|| {
-                    bad_credentials = true;
-                    Principal::anonymous()
-                }),
+            Some(auth) if github_request => {
+                auth.api_principal(request.headers()).await.map(|value| {
+                    value.unwrap_or_else(|| {
+                        bad_credentials = true;
+                        Principal::anonymous()
+                    })
+                })
+            }
             Some(auth) => auth.principal(request.headers()).await,
-            None => Principal::local(),
+            None => Ok(Principal::local()),
         }
+    };
+    let mut principal = match authenticated {
+        Ok(principal) => principal,
+        Err(error) => return secure_response(error.into_response()),
     };
     tracing::debug!(
         target: "crab_server::action",
@@ -172,7 +189,6 @@ async fn boundary_request(server: Arc<Server>, mut request: Request, next: Next)
         *request.method(),
         axum::http::Method::GET | axum::http::Method::HEAD | axum::http::Method::OPTIONS
     );
-    let backchannel_logout = request.uri().path() == "/auth/backchannel-logout";
     // Header and delegated credentials are never ambient, so they need no
     // browser CSRF proof.
     let rejected_mutation = !backchannel_logout
@@ -256,19 +272,17 @@ async fn boundary_request(server: Arc<Server>, mut request: Request, next: Next)
                 && authorization_error.is_none()
                 && let Some(repository) = repository
             {
-                let current = if principal.is_local() {
-                    true
-                } else {
-                    match app::membership(&server, &principal, &repository).await {
-                        Ok(current) => {
-                            principal = current.principal;
-                            true
-                        }
-                        Err(app::Error::NotFound) => false,
-                        Err(error) => {
-                            authorization_error = Some(error.into_response());
-                            false
-                        }
+                // Installation-local trust must still cross customer eligibility.
+                // Skipping membership here would bypass the bound Tenant on Git.
+                let current = match app::membership(&server, &principal, &repository).await {
+                    Ok(current) => {
+                        principal = current.principal;
+                        true
+                    }
+                    Err(app::Error::NotFound) => false,
+                    Err(error) => {
+                        authorization_error = Some(error.into_response());
+                        false
                     }
                 };
                 if current {
@@ -292,6 +306,15 @@ async fn boundary_request(server: Arc<Server>, mut request: Request, next: Next)
                         Ok(response) => redirect = response,
                         Err(error) => authorization_error = Some(error.into_response()),
                     }
+                }
+                // Authenticated credentials can enter with a grant. End a current
+                // refusal, while anonymous Git discovery still reaches its challenge.
+                if !current
+                    && principal.authenticated()
+                    && redirect.is_none()
+                    && authorization_error.is_none()
+                {
+                    authorization_error = Some(app::Error::NotFound.into_response());
                 }
                 // A reused browser address must not retarget a scoped request.
                 if current
@@ -427,6 +450,10 @@ async fn boundary_request(server: Arc<Server>, mut request: Request, next: Next)
         }
         response = archived;
     }
+    secure_response(response)
+}
+
+fn secure_response(mut response: Response) -> Response {
     response
         .headers_mut()
         .entry("cache-control")
@@ -632,7 +659,7 @@ async fn archived_mutation_response(
         .repositories
         .get(&(owner.to_owned(), name.to_owned()))
         .filter(|repository| principal.can_read(repository.id))?;
-    app::actor(principal).ok()?;
+    app::attribution(principal).ok()?;
     match crate::repository::settings::load_lifecycle(server, &repository).await {
         Ok(lifecycle) if lifecycle.archived => Some(app::Error::Archived.into_response()),
         Ok(_) => None,

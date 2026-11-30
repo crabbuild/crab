@@ -42,7 +42,9 @@ impl Fixture {
             repository,
         };
         fixture
-            .repository_grants(json!([{"subject":"bob-id","name":"Bob Outside","access":"read"}]))
+            .repository_grants(
+                json!([{"account":fixture.guest,"name":"Bob Outside","access":"read"}]),
+            )
             .await;
         fixture
     }
@@ -261,7 +263,7 @@ async fn outside_project_grants_require_current_repository_access_and_redact_pri
     assert_eq!(guest_write(json!({"request_id":Uuid::now_v7(),"command":{"kind":"create","id":Uuid::now_v7(),"name":"Unauthorized","template":"board"}})).await.status(), StatusCode::FORBIDDEN);
     let access = f.h.json(&format!("{path}/access"), &f.alice).await;
     assert_eq!(access["grants"][0]["active"], false);
-    f.repository_grants(json!([{"subject":"bob-id","name":"Bob Outside","access":"read"}]))
+    f.repository_grants(json!([{"account":f.guest,"name":"Bob Outside","access":"read"}]))
         .await;
     assert_eq!(f.h.json(&path, &f.bob).await["can_admin"], true);
     join(&f.h, &f.root, &f.alice, &f.bob, f.guest, 0).await;
@@ -286,7 +288,7 @@ async fn outside_project_grants_require_current_repository_access_and_redact_pri
         project_command(&f.h, &f.root, &f.alice, role(f.guest, version, "write")).await["outcome"],
         "rejected"
     );
-    f.repository_grants(json!([{"subject":"bob-id","name":"Bob Outside","access":"read"}]))
+    f.repository_grants(json!([{"account":f.guest,"name":"Bob Outside","access":"read"}]))
         .await;
     assert_eq!(
         guest_get(path.clone()).await.status(),

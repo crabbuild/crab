@@ -35,7 +35,7 @@ pub(crate) async fn authorize(
         .await?
         .principal
         .can_write(source.id)
-        || app::account(&origin)? != request.actor
+        || origin.actor_authority() != Some(request.authority)
     {
         return Err(ReceiveError::Forbidden);
     }

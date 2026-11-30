@@ -2,8 +2,8 @@ use uuid::Uuid;
 
 use crate::{
     app,
-    auth::{Identity, Principal},
-    catalog::{BrowserNamespace, CatalogStore, MembershipActor, visibility::Visibility},
+    auth::{AccountAuthority, Identity, Principal},
+    catalog::{AccountActor, BrowserNamespace, CatalogStore, visibility::Visibility},
     cells::{
         Address,
         organization::{
@@ -18,7 +18,7 @@ use crate::{
     },
     repository::{
         Repository,
-        access::{actor_id, organization_grants, organization_role, username},
+        access::{organization_grants, organization_role, username},
         settings::{RulesetScope, with_ruleset_lease},
     },
     server::Server,
@@ -33,6 +33,7 @@ use std::{collections::BTreeMap, sync::Arc};
 
 pub(super) struct ImportAccount {
     pub(super) identity: Identity,
+    pub(super) actor: AccountActor,
     pub(super) principal: Principal,
     pub(super) organization: Option<OrganizationDestination>,
     organization_role: Option<Role>,
@@ -47,16 +48,19 @@ impl ImportAccount {
         principal: &Principal,
         organization: Option<Uuid>,
     ) -> Result<Self, ImportError> {
-        let key = app::account(principal).map_err(|_| ImportError::NotFound)?;
+        let actor = app::catalog_actor(server, principal)
+            .await
+            .map_err(ImportError::organization)?;
         let (organization, organization_role, organization_handle) = if let Some(id) = organization
         {
-            let actor = actor_id(server, key.clone())
+            let account = crate::repository::access::credential_account(server, principal)
                 .await
                 .map_err(ImportError::organization)?
                 .ok_or(ImportError::NotFound)?;
             let destination = OrganizationDestination {
                 id,
-                actor,
+                actor: account,
+                authority: actor.authority,
                 visibility: Visibility::Private,
             };
             let role = destination.role(server).await?;
@@ -65,7 +69,7 @@ impl ImportAccount {
                 .query::<crate::cells::organization::GetOrganization>(
                     Address::Organization(id),
                     None,
-                    Caller { actor },
+                    Caller { actor: account },
                 )
                 .await
                 .ok()
@@ -75,14 +79,17 @@ impl ImportAccount {
         } else {
             (None, None, None)
         };
-        let personal_handle = if principal.is_local() {
-            None
+        let personal_handle = if let Some(account) = actor.authority.account() {
+            username(server, account)
+                .await
+                .map_err(ImportError::organization)?
         } else {
-            username(server, key).await
+            None
         };
-        let identity = app::actor(principal).map_err(|_| ImportError::NotFound)?;
+        let identity = app::attribution(principal).map_err(|_| ImportError::NotFound)?;
         Ok(Self {
             identity,
+            actor,
             principal: principal.clone(),
             organization,
             organization_role,
@@ -99,7 +106,11 @@ impl ImportAccount {
     /// The owner address of this account's new personal repositories.
     pub(super) fn personal_owner(&self) -> String {
         self.personal_handle.clone().unwrap_or_else(|| {
-            crate::catalog::personal_namespace(&self.identity.issuer, &self.identity.subject)
+            self.actor
+                .authority
+                .account()
+                .map(crate::catalog::personal_namespace)
+                .unwrap_or_else(|| crate::catalog::LOCAL_NAMESPACE.into())
         })
     }
 
@@ -109,7 +120,7 @@ impl ImportAccount {
                 destination.actor,
                 self.organization_role == Some(Role::Owner),
             ),
-            None => Jobs::new(root, &self.identity),
+            None => Jobs::new(root, self.actor.authority),
         }
     }
 
@@ -132,8 +143,12 @@ impl ImportAccount {
                 "Start the import from the organization's Repositories tab",
             ));
         }
-        let personal =
-            crate::catalog::personal_namespace(&self.identity.issuer, &self.identity.subject);
+        let personal = self
+            .actor
+            .authority
+            .account()
+            .map(crate::catalog::personal_namespace)
+            .unwrap_or_else(|| crate::catalog::LOCAL_NAMESPACE.into());
         let is_own_personal = owner == personal || self.personal_handle.as_deref() == Some(owner);
         if visibility.is_public() && (self.local || !is_own_personal) {
             return Err(ImportError::Invalid(
@@ -148,17 +163,16 @@ impl ImportAccount {
         if !self.local && is_own_personal {
             return Ok(BrowserNamespace::ManagedPersonal {
                 owner: owner.into(),
-                actor: MembershipActor {
-                    issuer: self.identity.issuer.clone(),
-                    subject: self.identity.subject.clone(),
-                },
+                actor: self.actor.clone(),
             });
         }
-        Ok(BrowserNamespace::Personal(owner.into()))
+        Ok(BrowserNamespace::Unmanaged(owner.into()))
     }
 
     pub(super) async fn check(&self, server: &Server) -> Result<bool, ImportError> {
-        app::account(&self.principal).map_err(|_| ImportError::NotFound)?;
+        app::catalog_actor(server, &self.principal)
+            .await
+            .map_err(ImportError::organization)?;
         match self.organization {
             Some(destination) => destination.check(server).await,
             None => Ok(false),
@@ -172,7 +186,9 @@ impl ImportAccount {
                 return Err(ImportError::NotFound);
             }
         }
-        app::account(&self.principal).map_err(|_| ImportError::NotFound)?;
+        app::catalog_actor(server, &self.principal)
+            .await
+            .map_err(ImportError::organization)?;
         Ok(())
     }
 
@@ -231,18 +247,12 @@ impl ImportAccount {
         let Some(source) = source.filter(|_| self.organization.is_none()) else {
             return Ok(namespace);
         };
-        let identity = MembershipActor {
-            issuer: self.identity.issuer.clone(),
-            subject: self.identity.subject.clone(),
-        };
-        if owner != crate::catalog::personal_namespace(&identity.issuer, &identity.subject)
-            && self.personal_handle.as_deref() != Some(owner)
-        {
+        if owner != self.personal_owner() {
             return Err(ImportError::DestinationChanged);
         }
         Ok(BrowserNamespace::PersonalFork {
             organization: source.organization.ok_or(ImportError::NotFound)?,
-            owner: identity,
+            owner: self.actor.clone(),
             address: owner.into(),
         })
     }
@@ -261,7 +271,9 @@ impl ForkSource {
         &self,
         server: &Server,
     ) -> Result<(Arc<Repository>, Principal), ImportError> {
-        app::account(&self.principal).map_err(|_| ImportError::NotFound)?;
+        app::catalog_actor(server, &self.principal)
+            .await
+            .map_err(ImportError::organization)?;
         let catalog = server.catalog().ok_or(ImportError::Unavailable)?;
         let (document, _) = catalog
             .load_snapshot()
@@ -323,15 +335,34 @@ impl ForkSource {
 pub(super) struct OrganizationDestination {
     pub(super) id: Uuid,
     pub(super) actor: Uuid,
+    authority: AccountAuthority,
     visibility: Visibility,
 }
 
 impl OrganizationDestination {
+    async fn eligible(self, server: &Server) -> Result<(), ImportError> {
+        let exists = crate::repository::access::account_exists(server, self.actor)
+            .await
+            .map_err(ImportError::organization)?;
+        let cells = server.cells().ok_or(ImportError::Unavailable)?;
+        // A registered local operator is attribution for unbound organizations,
+        // not a human tenant credential, including after a worker was captured.
+        if !exists
+            || !crate::auth::tenant_access::account(&cells, self.id, self.authority.account())
+                .await
+                .map_err(ImportError::organization)?
+        {
+            return Err(ImportError::NotFound);
+        }
+        Ok(())
+    }
+
     pub(super) async fn validate_properties(
         self,
         server: &Server,
         properties: &BTreeMap<Uuid, PropertyValue>,
     ) -> Result<(), ImportError> {
+        self.eligible(server).await?;
         let cells = server.cells().ok_or(ImportError::Unavailable)?;
         let options = cells
             .query::<GetCreationOptions>(
@@ -365,6 +396,7 @@ impl OrganizationDestination {
             |cancel| async move {
                 let outcome = async {
                     job.verify().await?;
+                    self.eligible(server).await?;
                     if cancel.is_cancelled() {
                         return Err(ImportError::Cancelled);
                     }
@@ -394,6 +426,7 @@ impl OrganizationDestination {
     }
 
     pub(super) async fn role(self, server: &Server) -> Result<Role, ImportError> {
+        self.eligible(server).await?;
         organization_role(server, self.id, self.actor)
             .await
             .map_err(ImportError::organization)?
@@ -420,6 +453,7 @@ impl OrganizationDestination {
         server: &Server,
         include_teams: bool,
     ) -> Result<crate::cells::organization::teams::repository_access::ActorTeams, ImportError> {
+        self.eligible(server).await?;
         use crate::cells::organization::teams::repository_access::{
             RepositoryActor, RepositoryTeamsForActor,
         };
@@ -453,6 +487,7 @@ impl OrganizationDestination {
         snapshot: &Snapshot,
         expected_policy: u64,
     ) -> Result<(), ImportError> {
+        self.eligible(server).await?;
         let cells = server.cells().ok_or(ImportError::Unavailable)?;
         let submission = app::mutation_identity().map_err(ImportError::organization)?;
         let response = cells

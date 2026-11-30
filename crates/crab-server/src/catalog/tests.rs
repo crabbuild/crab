@@ -8,7 +8,8 @@ use super::*;
 mod read;
 
 fn catalog() -> CatalogStore {
-    let store = crab_storage::Store::new(Arc::new(InMemory::new()));
+    let store =
+        crab_storage::Store::new(Arc::new(InMemory::new())).with_target_identity(rand::random());
     CatalogStore::new(StorageRoot::memory(store, "repositories"))
 }
 
@@ -16,6 +17,15 @@ fn actor() -> MembershipActor {
     MembershipActor {
         issuer: "https://issuer.example".into(),
         subject: "alice-id".into(),
+    }
+}
+
+fn account_actor() -> AccountActor {
+    AccountActor {
+        authority: AccountAuthority::Account {
+            account: Uuid::from_u128(1),
+        },
+        identity: actor(),
     }
 }
 
@@ -47,7 +57,7 @@ async fn group_only_access_edits_are_audited_and_member_commands_preserve_them()
                 members: before.members,
                 groups: groups.clone(),
             },
-            actor(),
+            account_actor(),
             true,
         )
         .await
@@ -77,7 +87,7 @@ async fn group_only_access_edits_are_audited_and_member_commands_preserve_them()
 
 fn admin() -> RepositoryMember {
     RepositoryMember {
-        subject: "alice-id".into(),
+        account: Uuid::from_u128(1),
         name: "Alice".into(),
         access: crate::RepositoryAccess::Admin,
     }
@@ -108,7 +118,7 @@ async fn membership_requires_current_revision_and_final_admin_without_writes() {
                     members: vec![admin()],
                     groups: vec![]
                 },
-                actor(),
+                account_actor(),
                 true
             )
             .await,
@@ -124,7 +134,7 @@ async fn membership_requires_current_revision_and_final_admin_without_writes() {
                     members: vec![],
                     groups: vec![]
                 },
-                actor(),
+                account_actor(),
                 true
             )
             .await,
@@ -166,7 +176,10 @@ async fn pending_audit_survives_crash_and_later_mutation_keeps_chain() {
         .await
         .unwrap();
     document.membership_audit_head = None;
-    document.pending_membership_audit = Some(event.clone().into());
+    document.pending_membership_audit = Some(audit::CapturedAudit {
+        event: event.clone().into(),
+        authority: AccountAuthority::Local,
+    });
     assert!(catalog.write_document(&document, etag).await.unwrap());
     let mut member = admin();
     member.name = "Alice renamed".into();
@@ -179,7 +192,7 @@ async fn pending_audit_survives_crash_and_later_mutation_keeps_chain() {
                 members: vec![member],
                 groups: vec![],
             },
-            actor(),
+            account_actor(),
             true,
         )
         .await
@@ -211,8 +224,9 @@ async fn pending_audit_survives_crash_and_later_mutation_keeps_chain() {
 }
 
 #[tokio::test]
-async fn membership_audit_chain_survives_storage_root_relocation() {
-    let store = crab_storage::Store::new(Arc::new(InMemory::new()));
+async fn membership_audit_raw_chain_remains_relative_after_storage_root_relocation() {
+    let store =
+        crab_storage::Store::new(Arc::new(InMemory::new())).with_target_identity(rand::random());
     let source = CatalogStore::new(StorageRoot::memory(store.clone(), "repositories/source"));
     source
         .create_repository(
@@ -286,7 +300,7 @@ async fn membership_audit_chain_survives_storage_root_relocation() {
 fn membership_digest_is_independent_of_presentation_order() {
     let first = admin();
     let second = RepositoryMember {
-        subject: "bob-id".into(),
+        account: Uuid::from_u128(2),
         name: "Bob".into(),
         access: crate::RepositoryAccess::Read,
     };
@@ -541,7 +555,7 @@ async fn adopted_repository_requires_empty_cell_and_ready_transition_is_idempote
 #[tokio::test]
 async fn unsupported_catalog_schemas_are_rejected() {
     let catalog = catalog();
-    for schema_version in [1, 2, 4] {
+    for schema_version in [1, 2, 5] {
         let document = CatalogDocument {
             schema_version,
             ..Default::default()
@@ -608,7 +622,7 @@ async fn reserve_personal(
                 gitignore_template: None,
                 license_template: None,
             },
-            actor(),
+            account_actor(),
             Vec::new(),
         )
         .await
@@ -617,31 +631,31 @@ async fn reserve_personal(
 #[tokio::test]
 async fn personal_namespaces_belong_to_one_account() {
     let catalog = catalog();
-    let account = |owner: &str, subject: &str| BrowserNamespace::ManagedPersonal {
+    let account = |owner: &str, account: Uuid| BrowserNamespace::ManagedPersonal {
         owner: owner.into(),
-        actor: MembershipActor {
-            issuer: actor().issuer,
-            subject: subject.into(),
+        actor: AccountActor {
+            authority: AccountAuthority::Account { account },
+            identity: actor(),
         },
     };
-    reserve_personal(&catalog, account("alice", "alice-id"), "notes")
+    reserve_personal(&catalog, account("alice", Uuid::from_u128(1)), "notes")
         .await
         .unwrap();
-    reserve_personal(&catalog, account("alice", "alice-id"), "tools")
+    reserve_personal(&catalog, account("alice", Uuid::from_u128(1)), "tools")
         .await
         .unwrap();
     reserve_personal(
         &catalog,
-        BrowserNamespace::Personal("team".into()),
+        BrowserNamespace::Unmanaged("team".into()),
         "project",
     )
     .await
     .unwrap();
     for namespace in [
-        account("alice", "bob-id"),
-        account("ALICE", "bob-id"),
-        BrowserNamespace::Personal("alice".into()),
-        account("team", "alice-id"),
+        account("alice", Uuid::from_u128(2)),
+        account("ALICE", Uuid::from_u128(2)),
+        BrowserNamespace::Unmanaged("alice".into()),
+        account("team", Uuid::from_u128(1)),
     ] {
         assert!(matches!(
             reserve_personal(&catalog, namespace, "claimed").await,
@@ -650,7 +664,7 @@ async fn personal_namespaces_belong_to_one_account() {
     }
     for owner in ["api", organization_namespace(Uuid::now_v7()).as_str()] {
         assert!(matches!(
-            reserve_personal(&catalog, account(owner, "alice-id"), "routed").await,
+            reserve_personal(&catalog, account(owner, Uuid::from_u128(1)), "routed").await,
             Err(CatalogError::Invalid(_))
         ));
     }
@@ -672,7 +686,7 @@ async fn import_reservation_rejects_an_existing_repository() {
         .unwrap();
     let result = catalog
         .reserve_git_import(
-            BrowserNamespace::Personal("team".into()),
+            BrowserNamespace::Unmanaged("team".into()),
             GitImportReservation {
                 id: Uuid::now_v7(),
                 name: "project".into(),
@@ -681,10 +695,7 @@ async fn import_reservation_rejects_an_existing_repository() {
                 forked_from: None,
                 mirror: None,
             },
-            MembershipActor {
-                issuer: "issuer".into(),
-                subject: "author".into(),
-            },
+            account_actor(),
             vec![],
         )
         .await;
@@ -706,7 +717,7 @@ async fn membership_replacement_is_atomic_and_idempotent() {
         .await
         .unwrap();
     let members = vec![RepositoryMember {
-        subject: "alice-sub".into(),
+        account: Uuid::from_u128(1),
         name: "Alice".into(),
         access: crate::RepositoryAccess::Admin,
     }];
@@ -752,7 +763,7 @@ async fn invalid_membership_cannot_change_the_catalog() {
         .unwrap();
     let (before, _) = catalog.load().await.unwrap();
     let member = RepositoryMember {
-        subject: "duplicate-subject".into(),
+        account: Uuid::from_u128(1),
         name: "Alice".into(),
         access: crate::RepositoryAccess::Admin,
     };
@@ -795,7 +806,7 @@ async fn repository_prefixes_cannot_alias_or_enter_server_state() {
 }
 
 #[tokio::test]
-async fn organization_audit_retains_each_side_of_a_transfer_and_survives_root_restore() {
+async fn organization_audit_preserves_transfer_scopes_and_refuses_unprepared_root_restore() {
     let catalog = catalog();
     let former = Uuid::now_v7();
     let current = Uuid::now_v7();
@@ -825,7 +836,7 @@ async fn organization_audit_retains_each_side_of_a_transfer_and_survives_root_re
                 id: former,
                 teams: vec![],
             },
-            actor(),
+            account_actor(),
         )
         .await
         .unwrap();
@@ -839,7 +850,7 @@ async fn organization_audit_retains_each_side_of_a_transfer_and_survives_root_re
             runtime.id,
             transfer::Proposal {
                 id: offer,
-                requester: actor(),
+                requester: account_actor(),
                 recipient: transfer::Recipient::Organization { id: current },
                 destination_handle: None,
                 recipient_label: "Destination".into(),
@@ -855,7 +866,7 @@ async fn organization_audit_retains_each_side_of_a_transfer_and_survives_root_re
             pending.version,
             offer,
             transfer::Decision::Accept {
-                actor: actor(),
+                actor: account_actor(),
                 display_name: "Alice".into(),
                 property_seed: None,
             },
@@ -887,8 +898,37 @@ async fn organization_audit_retains_each_side_of_a_transfer_and_survives_root_re
             .unwrap();
     }
 
-    let (snapshot, _) = restored.load_snapshot().await.unwrap();
-    let outgoing = restored
+    let (restored_snapshot, _) = restored.load_snapshot().await.unwrap();
+    for organization in [former, current] {
+        assert!(
+            restored
+                .organization_audit_entry(&restored_snapshot, organization, shared)
+                .await
+                .is_err()
+        );
+    }
+    for path in [former_history.path(), shared.path()] {
+        assert_eq!(
+            catalog
+                .root
+                .store
+                .get_with_etag_bounded(&catalog.root.path(&path), MAX_CATALOG_BYTES)
+                .await
+                .unwrap()
+                .0,
+            restored
+                .root
+                .store
+                .get_with_etag_bounded(&restored.root.path(&path), MAX_CATALOG_BYTES)
+                .await
+                .unwrap()
+                .0,
+        );
+    }
+    // Raw backup bytes are portable; their physical-source authority is not.
+    // Transfer history remains qualified on the original source, with no adoption.
+    let (snapshot, _) = catalog.load_snapshot().await.unwrap();
+    let outgoing = catalog
         .organization_audit_entry(&snapshot, former, shared)
         .await
         .unwrap();
@@ -904,7 +944,7 @@ async fn organization_audit_retains_each_side_of_a_transfer_and_survives_root_re
             Some(former_history)
         )
     );
-    let incoming = restored
+    let incoming = catalog
         .organization_audit_entry(&snapshot, current, shared)
         .await
         .unwrap();
@@ -920,13 +960,13 @@ async fn organization_audit_retains_each_side_of_a_transfer_and_survives_root_re
             None
         )
     );
-    let old = restored
+    let old = catalog
         .organization_audit_entry(&snapshot, former, former_history)
         .await
         .unwrap();
     assert_eq!(old.previous, None);
     assert!(
-        restored
+        catalog
             .organization_audit_entry(&snapshot, current, former_history)
             .await
             .is_err()

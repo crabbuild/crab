@@ -62,6 +62,21 @@ async fn read_members_can_react_and_counts_are_personalized_without_leaking_iden
         .await
         .unwrap();
     assert_eq!(first, retry);
+    h.provider
+        .claims
+        .lock()
+        .await
+        .insert("preferred_username".into(), json!("Bob renamed"));
+    let alias = h.login().await;
+    assert_eq!(
+        h.json("/api/session", &alias).await["account"],
+        h.json("/api/session", &bob).await["account"]
+    );
+    assert_eq!(
+        h.json(ISSUE, &alias).await["reactions"]["groups"]["heart"],
+        json!({"count":1,"reacted":true})
+    );
+    h.provider.claims.lock().await.remove("preferred_username");
     let viewed = h.json(ISSUE, &alice).await;
     assert_eq!(
         viewed["reactions"]["groups"]["heart"],

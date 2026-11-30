@@ -13,6 +13,7 @@ test("personal work filters, pages, and recovers a changed access scope on mobil
       route.fulfill({
         json: {
           authenticated: true,
+          account: null,
           mode: "local",
           user: null,
           csrf: "fixture",
@@ -98,7 +99,13 @@ test("workspace search shares its query, sort, and scope across pages", async ({
     (url) => url.pathname === "/api/session",
     (route) =>
       route.fulfill({
-        json: { authenticated: true, mode: "local", user: null, csrf: null },
+        json: {
+          authenticated: true,
+          account: null,
+          mode: "local",
+          user: null,
+          csrf: null,
+        },
       }),
   );
   await page.route(

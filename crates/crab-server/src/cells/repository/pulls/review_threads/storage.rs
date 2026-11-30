@@ -72,12 +72,13 @@ pub(super) fn next_reply_number(
     result_u64(&result, 1, 0)
 }
 
-pub(super) fn thread_digest(input: &CreatePullReviewThreadInput) -> blake3::Hash {
+pub(super) fn thread_digest(
+    input: &CreatePullReviewThreadInput,
+) -> crate::cells::Result<blake3::Hash> {
     let mut hasher = blake3::Hasher::new();
-    hasher.update(b"crab.repository.pull-review-thread.v1\0");
+    hasher.update(b"crab.repository.pull-review-thread.v2\0");
     hasher.update(&input.pull.to_be_bytes());
-    hash_text(&mut hasher, &input.author.issuer);
-    hash_text(&mut hasher, &input.author.subject);
+    actors::hash(&mut hasher, input.author.authority)?;
     hash_text(&mut hasher, &input.body);
     match &input.suggested_text {
         Some(value) => {
@@ -106,18 +107,19 @@ pub(super) fn thread_digest(input: &CreatePullReviewThreadInput) -> blake3::Hash
     hasher.update(&[input.side.code()]);
     hasher.update(&input.start_line.to_be_bytes());
     hasher.update(&input.end_line.to_be_bytes());
-    hasher.finalize()
+    Ok(hasher.finalize())
 }
 
-pub(super) fn reply_digest(input: &CreatePullReviewReplyInput) -> blake3::Hash {
+pub(super) fn reply_digest(
+    input: &CreatePullReviewReplyInput,
+) -> crate::cells::Result<blake3::Hash> {
     let mut hasher = blake3::Hasher::new();
-    hasher.update(b"crab.repository.pull-review-reply.v1\0");
+    hasher.update(b"crab.repository.pull-review-reply.v2\0");
     hasher.update(&input.pull.to_be_bytes());
     hasher.update(&input.thread.to_be_bytes());
-    hash_text(&mut hasher, &input.author.issuer);
-    hash_text(&mut hasher, &input.author.subject);
+    actors::hash(&mut hasher, input.author.authority)?;
     hash_text(&mut hasher, &input.body);
-    hasher.finalize()
+    Ok(hasher.finalize())
 }
 
 pub(super) fn insert_thread_statement(
@@ -128,9 +130,9 @@ pub(super) fn insert_thread_statement(
         vec![
             integer(record.pull)?,
             integer(record.number)?,
-            SqlValue::Text(record.author.issuer.clone()),
-            SqlValue::Text(record.author.subject.clone()),
-            SqlValue::Text(record.author.name.clone()),
+            SqlValue::Text(record.author.attribution.issuer.clone()),
+            SqlValue::Text(record.author.attribution.subject.clone()),
+            SqlValue::Text(record.author.attribution.name.clone()),
             SqlValue::Text(record.body.clone()),
             optional_text(&record.suggested_text),
             SqlValue::Text(record.base_oid.clone()),
@@ -185,9 +187,9 @@ pub(super) fn insert_reply_statement(
             integer(record.pull)?,
             integer(record.thread)?,
             integer(record.number)?,
-            SqlValue::Text(record.author.issuer.clone()),
-            SqlValue::Text(record.author.subject.clone()),
-            SqlValue::Text(record.author.name.clone()),
+            SqlValue::Text(record.author.attribution.issuer.clone()),
+            SqlValue::Text(record.author.attribution.subject.clone()),
+            SqlValue::Text(record.author.attribution.name.clone()),
             SqlValue::Text(record.body.clone()),
             integer(record.version)?,
             integer(record.created_at_ms)?,
@@ -207,11 +209,11 @@ fn optional_integer(value: Option<u64>) -> crate::cells::Result<SqlValue> {
 }
 
 fn optional_author_field(
-    value: &Option<RepositoryAuthor>,
+    value: &Option<RepositoryActor>,
     field: impl Fn(&RepositoryAuthor) -> &String,
 ) -> SqlValue {
     value.as_ref().map_or(SqlValue::Null, |author| {
-        SqlValue::Text(field(author).clone())
+        SqlValue::Text(field(&author.attribution).clone())
     })
 }
 
@@ -226,7 +228,7 @@ pub(super) fn load_thread(
     result[0]
         .rows
         .first()
-        .map(|row| thread_from_row(row))
+        .map(|row| thread_from_row(context, row))
         .transpose()
 }
 
@@ -241,7 +243,7 @@ pub(super) fn load_thread_query(
     result[0]
         .rows
         .first()
-        .map(|row| thread_from_row(row))
+        .map(|row| thread_from_row(context, row))
         .transpose()
 }
 
@@ -252,7 +254,10 @@ fn thread_select_statement(pull: u64, number: u64) -> crate::cells::Result<SqlSt
     ))
 }
 
-pub(super) fn thread_from_row(row: &[SqlValue]) -> crate::cells::Result<PullReviewThreadRecord> {
+pub(super) fn thread_from_row(
+    context: &Transaction<'_>,
+    row: &[SqlValue],
+) -> crate::cells::Result<PullReviewThreadRecord> {
     let resolved = result_u64_from_row(row, 15)?;
     let resolved_by = optional_author(row, 16)?;
     let resolved_at_ms = result_optional_u64(row, 19)?;
@@ -261,10 +266,34 @@ pub(super) fn thread_from_row(row: &[SqlValue]) -> crate::cells::Result<PullRevi
             "repository pull review thread resolution is invalid",
         ));
     }
+    let resolved_by = resolved_by
+        .as_ref()
+        .map(|attribution| {
+            actors::load(
+                context,
+                &actors::ActorAddress::Attribution {
+                    target: actors::AttributionTarget::ThreadResolver {
+                        pull: result_u64_from_row(row, 0)?,
+                        thread: result_u64_from_row(row, 1)?,
+                    },
+                },
+                attribution,
+            )
+        })
+        .transpose()?;
     let record = PullReviewThreadRecord {
         pull: result_u64_from_row(row, 0)?,
         number: result_u64_from_row(row, 1)?,
-        author: author_from_row(row, 2)?,
+        author: actors::load(
+            context,
+            &actors::ActorAddress::Resource {
+                target: collaboration::Target::PullThread {
+                    pull: result_u64_from_row(row, 0)?,
+                    number: result_u64_from_row(row, 1)?,
+                },
+            },
+            &author_from_row(row, 2)?,
+        )?,
         body: result_text(row, 5)?,
         suggested_text: result_optional_text(row, 6)?,
         base_oid: result_text(row, 7)?,
@@ -297,7 +326,7 @@ pub(super) fn load_reply(
     result[0]
         .rows
         .first()
-        .map(|row| reply_from_row(row))
+        .map(|row| reply_from_row(context, row))
         .transpose()
 }
 
@@ -312,7 +341,7 @@ pub(super) fn load_reply_query(
     result[0]
         .rows
         .first()
-        .map(|row| reply_from_row(row))
+        .map(|row| reply_from_row(context, row))
         .transpose()
 }
 
@@ -327,12 +356,25 @@ fn reply_select_statement(key: &PullReviewReplyKey) -> crate::cells::Result<SqlS
     ))
 }
 
-pub(super) fn reply_from_row(row: &[SqlValue]) -> crate::cells::Result<PullReviewReplyRecord> {
+pub(super) fn reply_from_row(
+    context: &Transaction<'_>,
+    row: &[SqlValue],
+) -> crate::cells::Result<PullReviewReplyRecord> {
     let record = PullReviewReplyRecord {
         pull: result_u64_from_row(row, 0)?,
         thread: result_u64_from_row(row, 1)?,
         number: result_u64_from_row(row, 2)?,
-        author: author_from_row(row, 3)?,
+        author: actors::load(
+            context,
+            &actors::ActorAddress::Resource {
+                target: collaboration::Target::PullReply {
+                    pull: result_u64_from_row(row, 0)?,
+                    thread: result_u64_from_row(row, 1)?,
+                    number: result_u64_from_row(row, 2)?,
+                },
+            },
+            &author_from_row(row, 3)?,
+        )?,
         body: result_text(row, 6)?,
         version: result_u64_from_row(row, 7)?,
         created_at_ms: result_u64_from_row(row, 8)?,
@@ -341,7 +383,7 @@ pub(super) fn reply_from_row(row: &[SqlValue]) -> crate::cells::Result<PullRevie
     validate_number(record.pull)?;
     validate_number(record.thread)?;
     validate_number(record.number)?;
-    validate_author(&record.author)?;
+    actors::validate(&record.author)?;
     validate_body(&record.body, true)?;
     validate_number(record.version)?;
     if record.updated_at_ms < record.created_at_ms {

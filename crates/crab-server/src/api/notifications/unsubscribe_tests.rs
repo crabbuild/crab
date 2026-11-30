@@ -208,7 +208,8 @@ async fn inbox_unsubscribe_preserves_bookmarks_and_only_reopens_for_new_direct_a
     assert_eq!(h.json(INBOX, &bob).await, reopened);
     assert_eq!(h.json(FIRST_PREFERENCE, &bob).await["mode"], "follow");
     let mut members = repo.config.members.clone();
-    members.retain(|member| member.subject != "bob-id");
+    let bob_account = h.account_id("bob-id").await;
+    members.retain(|member| member.account != bob_account);
     h.server
         .catalog()
         .unwrap()

@@ -14,7 +14,8 @@ test("a lost rename reply keeps its submission and reopens the same repository",
       return route.fulfill({
         json: {
           authenticated: true,
-          mode: "oidc",
+          account: "01900000-0000-7000-8000-000000000501",
+          mode: "account",
           csrf: "fixture-csrf",
           user: {
             issuer: "https://example.test",

@@ -89,7 +89,8 @@ async function setup(page: Page) {
       return route.fulfill({
         json: {
           authenticated: true,
-          mode: "oidc",
+          account: "01900000-0000-7000-8000-000000000501",
+          mode: "account",
           user: { issuer: "test", subject: "alice", name: "Alice" },
           csrf: "test-csrf",
         },

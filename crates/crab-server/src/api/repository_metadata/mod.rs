@@ -221,7 +221,7 @@ async fn write_forking(
         .organization
         .filter(|_| repo.forked_from.is_none())
         .ok_or(Error::NotFound)?;
-    let actor = super::organizations::actor(&server, &principal).await?;
+    let actor = super::organizations::actor(&server, &principal, organization).await?;
     let service = server.as_ref();
     let published = settings::with_ownership_lease(service, &repo, |cancel| async move {
         let (catalog, document, active) =

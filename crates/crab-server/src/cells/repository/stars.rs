@@ -1,13 +1,17 @@
 use serde::{Deserialize, Serialize};
 
 use super::{CLASS, MAX_NUMBER, collaboration::next_version};
-use crate::cells::{
-    Error, Result,
-    application::{Mutation, MutationResult, Read, Transaction},
-    directory::IdentityKey,
+use crate::{
+    auth::AccountAuthority,
+    cells::{
+        Error, Result,
+        application::{Mutation, MutationResult, Read, Transaction},
+    },
 };
 
-const COUNT: &str = "stars/v1/count";
+// The unshipped provider-hash prototype has no invertible owner proof. Its
+// v1 count and choices stay inert together; no runtime adoption is permitted.
+const COUNT: &str = "stars/v2/count";
 
 #[derive(Clone, Copy, Default, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -23,24 +27,26 @@ pub(crate) struct Summary {
     pub version: u64,
 }
 
-fn key(actor: &IdentityKey) -> Result<String> {
-    actor.validate()?;
-    // Keep private claims out of the ledger, while distinguishing equal
-    // subjects from different identity providers.
-    let digest = blake3::hash(&serde_json::to_vec(&(&actor.issuer, &actor.subject))?);
-    Ok(format!("stars/v1/actors/{digest}"))
+fn key(actor: AccountAuthority) -> Result<String> {
+    match actor {
+        AccountAuthority::Local => Ok("stars/v2/local".into()),
+        AccountAuthority::Account { account } if !account.is_nil() => {
+            Ok(format!("stars/v2/accounts/{}", account.simple()))
+        }
+        AccountAuthority::Account { .. } => Err(Error::Invalid("Star account is invalid")),
+    }
 }
 
 pub(crate) struct Get;
 impl Read for Get {
     const CLASS: &'static str = CLASS;
     const ID: u32 = 482;
-    type Input = Option<IdentityKey>;
+    type Input = Option<AccountAuthority>;
     type Output = Summary;
 
     fn execute(context: &mut Transaction<'_>, actor: Self::Input) -> Result<Summary> {
         let preference: Preference = match actor {
-            Some(actor) => context.document(&key(&actor)?)?.unwrap_or_default(),
+            Some(actor) => context.document(&key(actor)?)?.unwrap_or_default(),
             None => Preference::default(),
         };
         Ok(Summary {
@@ -54,7 +60,7 @@ impl Read for Get {
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Change {
-    pub actor: IdentityKey,
+    pub actor: AccountAuthority,
     pub desired: Preference,
 }
 
@@ -69,7 +75,7 @@ impl Mutation for Set {
         context: &mut Transaction<'_>,
         input: Change,
     ) -> Result<MutationResult<Self::Output>> {
-        let key = key(&input.actor)?;
+        let key = key(input.actor)?;
         let mut current = Get::execute(context, Some(input.actor))?;
         // Desired state makes a lost response safe to retry; the version
         // tombstone prevents an old opposite choice from undoing a newer one.
@@ -101,3 +107,6 @@ impl Mutation for Set {
         Ok(MutationResult::Success(Some(current)))
     }
 }
+
+#[cfg(test)]
+mod tests;

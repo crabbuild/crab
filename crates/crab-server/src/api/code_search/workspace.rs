@@ -47,7 +47,9 @@ pub(in crate::api) async fn search(
     Extension(principal): Extension<Principal>,
     Query(params): Query<Parameters>,
 ) -> std::result::Result<Response, Response> {
-    let actor = app::account(&principal).map_err(IntoResponse::into_response)?;
+    let actor = app::repository_actor(&principal)
+        .map_err(IntoResponse::into_response)?
+        .authority;
     let admission = acquire(&server)?;
     let cancel = server.cancellation.child_token();
     let _cancel_on_drop = cancel.clone().drop_guard();
@@ -56,8 +58,7 @@ pub(in crate::api) async fn search(
     let pattern = Pattern::new(terms, directory, params.case_sensitive, params.kind)
         .map_err(IntoResponse::into_response)?;
     let context = serde_json::to_vec(&(
-        &actor.issuer,
-        &actor.subject,
+        actor,
         terms,
         directory,
         params.case_sensitive,
@@ -267,7 +268,7 @@ struct Continuations<'a> {
 impl Continuations<'_> {
     fn seal(&self, data: &[u8]) -> blake3::Hash {
         let mut mac = blake3::Hasher::new_keyed(self.key);
-        mac.update(b"crab-workspace-code-search-v5\0");
+        mac.update(b"crab-workspace-code-search-v6\0");
         mac.update(self.context.as_bytes());
         mac.update(data);
         mac.finalize()

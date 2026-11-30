@@ -1,3 +1,5 @@
+mod qualification;
+
 use axum::http::{StatusCode, header};
 use reqwest::{Method, RequestBuilder};
 use serde_json::{Value, json};
@@ -43,7 +45,20 @@ async fn patch(h: &Harness, path: &str, value: Value) -> reqwest::Response {
 }
 
 async fn assert_sign_in_blocked(h: &Harness) {
+    use crate::cells::{Address, directory::GetDirectoryRevision};
+    use std::sync::atomic::Ordering;
+
+    let cells = h.server.cells().unwrap();
+    let revision = async || {
+        cells
+            .query::<GetDirectoryRevision>(Address::Directory, None, ())
+            .await
+            .unwrap()
+            .output
+    };
+    let before = revision().await;
     let (callback, cookie) = h.start_login().await;
+    let exchanges = h.provider.exchanges.load(Ordering::SeqCst);
     let rejected = h
         .http
         .get(callback)
@@ -51,10 +66,21 @@ async fn assert_sign_in_blocked(h: &Harness) {
         .send()
         .await
         .unwrap();
+    assert_eq!(rejected.status(), StatusCode::SEE_OTHER);
     assert_eq!(
         rejected.headers()[header::LOCATION],
-        "/?auth_error=sign_in_failed"
+        "/-/sign-in?auth_error=sign_in_failed"
     );
+    let session_cookie = format!("{}=", h.server.auth.as_ref().unwrap().cookie_name(false));
+    assert!(
+        !rejected
+            .headers()
+            .get_all(header::SET_COOKIE)
+            .iter()
+            .any(|value| { value.to_str().unwrap().starts_with(&session_cookie) })
+    );
+    assert_eq!(h.provider.exchanges.load(Ordering::SeqCst), exchanges + 1);
+    assert_eq!(revision().await, before);
 }
 
 async fn git_token(h: &Harness, cookie: &str) -> String {
@@ -102,19 +128,25 @@ async fn only_managed_active_subjects_can_sign_in_and_deactivation_retires_crede
     let path = format!("/Users/{}", user["id"].as_str().unwrap());
     let cookie = h.login().await;
     let token = git_token(&h, &cookie).await;
-    let token_file = tempfile::NamedTempFile::new().unwrap();
-    std::fs::write(token_file.path(), TEST_SCIM_TOKEN).unwrap();
-    let mut config = h.server.auth.as_ref().unwrap().config.clone();
-    config.scim_token_file = Some(token_file.path().to_owned());
-    let replica =
-        crate::auth::Authentication::new(config, h.server.catalog.as_ref().unwrap().root())
-            .await
-            .unwrap();
+    let config = h.server.auth.as_ref().unwrap().config.clone();
+    let replica = crate::auth::Authentication::new(
+        config,
+        h.server.catalog.as_ref().unwrap().root(),
+        h.server.cells().unwrap(),
+    )
+    .await
+    .unwrap();
     let session_headers =
         axum::http::HeaderMap::from_iter([(header::COOKIE, cookie.parse().unwrap())]);
     let key = crate::auth::key(&token);
-    assert!(replica.principal(&session_headers).await.authenticated());
-    assert!(replica.load_git_token(key).await.is_some());
+    assert!(
+        replica
+            .principal(&session_headers)
+            .await
+            .unwrap()
+            .authenticated()
+    );
+    assert!(replica.load_git_token(key).await.unwrap().is_some());
     assert_eq!(git_status(&h, &token).await, StatusCode::OK);
 
     let edited = patch(
@@ -139,8 +171,14 @@ async fn only_managed_active_subjects_can_sign_in_and_deactivation_retires_crede
         false
     );
     assert_eq!(git_status(&h, &token).await, StatusCode::UNAUTHORIZED);
-    assert!(!replica.principal(&session_headers).await.authenticated());
-    assert!(replica.load_git_token(key).await.is_none());
+    assert!(
+        !replica
+            .principal(&session_headers)
+            .await
+            .unwrap()
+            .authenticated()
+    );
+    assert!(replica.load_git_token(key).await.unwrap().is_none());
     assert_sign_in_blocked(&h).await;
 
     let enabled = patch(
@@ -162,8 +200,13 @@ async fn only_managed_active_subjects_can_sign_in_and_deactivation_retires_crede
     );
 
     let auth = h.server.auth.as_ref().unwrap();
-    let revision = auth.account_state("alice-id").await.unwrap().revision;
-    auth.set_account_suspended("alice-id", revision, true)
+    let account = h.json("/api/session", &new_cookie).await["account"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let revision = auth.account_state(account).await.unwrap().revision;
+    auth.set_account_suspended(account, revision, true)
         .await
         .unwrap();
     for active in [false, true] {
@@ -247,9 +290,24 @@ async fn directory_authentication_and_identity_round_trip_bind_exact_subject() {
             &cookie,
         )
         .await;
+    // Access reports the UUID-wide hold; SCIM activity belongs only to the
+    // positively qualified original connection.
+    assert_eq!(member["account"], "active");
+    assert!(member.get("managed").is_none());
+    let auth = h.server.auth.as_ref().unwrap();
+    let original = auth.original_identity("alice-id").await.unwrap();
+    assert_eq!(original.connection, h.initial_connection().await.connection);
+    assert_eq!(h.account_id("alice-id").await, actor);
     assert_eq!(
-        (member["managed"].clone(), member["account"].clone()),
-        (json!(true), json!("active"))
+        h.json("/api/session", &cookie).await["account"],
+        json!(actor)
+    );
+    assert!(
+        !auth
+            .provisioning_state(&original)
+            .await
+            .unwrap()
+            .suspended(true)
     );
 
     let input = json!({"schemas":[USER],"userName":"renamed@example.test","externalId":"other","active":false});
@@ -272,6 +330,13 @@ async fn directory_authentication_and_identity_round_trip_bind_exact_subject() {
     assert_eq!(replaced["externalId"], "alice-id");
     assert_eq!(replaced["active"], false);
     assert_eq!(replaced["emails"][0]["primary"], true);
+    assert!(
+        auth.provisioning_state(&original)
+            .await
+            .unwrap()
+            .suspended(true)
+    );
+    assert!(!auth.account_state(actor).await.unwrap().suspended);
 
     let deleted = request(&h, Method::DELETE, &path).send().await.unwrap();
     assert_eq!(deleted.status(), StatusCode::NO_CONTENT);

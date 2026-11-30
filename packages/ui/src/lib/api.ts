@@ -181,6 +181,13 @@ type InFlightRequest = {
 
 const inFlightRequests = new Map<string, InFlightRequest>();
 
+// Session ownership changes must fence pending reads before new consumers mount.
+// Same-owner requests retain their existing coalescing and abort behavior.
+export function abortSharedRequests() {
+  for (const request of inFlightRequests.values()) request.controller.abort();
+  inFlightRequests.clear();
+}
+
 function requestKey(url: string) {
   try {
     const parsed = new URL(url, "http://crab.local");
@@ -252,6 +259,32 @@ function withAbort<T>(
   });
 }
 
+// Account-private views must own their transport: sharing an in-flight read
+// across an account remount can deliver the previous account's response.
+export async function privateRequest<T>(
+  url: string,
+  signal: AbortSignal,
+  repositoryId?: string,
+): Promise<{ data: T; timing: Timing }> {
+  const start = performance.now();
+  const response = await fetch(url, {
+    signal,
+    headers: {
+      Accept: "application/json",
+      ...(repositoryId ? { "X-Crab-Repository-Id": repositoryId } : {}),
+    },
+  });
+  const data = await parseResponse<T>(response);
+  return {
+    data,
+    timing: {
+      url,
+      roundtrip: performance.now() - start,
+      server: response.headers.get("server-timing"),
+    },
+  };
+}
+
 export async function request<T>(
   url: string,
   signal: AbortSignal,
@@ -279,25 +312,11 @@ export async function request<T>(
   }
   if (!shared) {
     const controller = new AbortController();
-    const promise = (async (): Promise<RequestResult> => {
-      const start = performance.now();
-      const response = await fetch(url, {
-        signal: controller.signal,
-        headers: {
-          Accept: "application/json",
-          ...(requested ? { "X-Crab-Repository-Id": requested } : {}),
-        },
-      });
-      const body = await parseResponse<unknown>(response);
-      return {
-        data: body,
-        timing: {
-          url,
-          roundtrip: performance.now() - start,
-          server: response.headers.get("server-timing"),
-        },
-      };
-    })();
+    const promise = privateRequest<unknown>(
+      url,
+      controller.signal,
+      requested ?? undefined,
+    );
     const entry: InFlightRequest = {
       promise,
       controller,
@@ -348,9 +367,9 @@ async function parseResponse<T>(response: Response): Promise<T> {
     throw new Error(`Server returned invalid JSON (${response.status})`);
   }
   if (!response.ok) {
-    const failure = body as { error?: { message?: string } };
+    const failure = body as { error?: { message?: string } } | null;
     throw new RequestFailure(
-      failure.error?.message ?? `Request failed (${response.status})`,
+      failure?.error?.message ?? `Request failed (${response.status})`,
       response.status,
     );
   }

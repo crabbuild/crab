@@ -284,7 +284,7 @@ async fn inherited_rules_follow_repository_targets_and_keep_bypass_sources_disti
     let members = format!("{release}/members");
     let acl = h.json(&members, &alice).await;
     repository_write(&h, Method::PUT, &members, &alice, release_id, json!({
-        "expected_revision":acl["revision"],"groups":[],"members":[{"subject":"bob-id","name":"Bob","access":"admin"}]
+        "expected_revision":acl["revision"],"groups":[],"members":[{"account":h.account_id("bob-id").await,"name":"Bob","access":"admin"}]
     })).await.error_for_status().unwrap();
     *h.provider.mode.lock().await = "member".into();
     let bob = h.login().await;

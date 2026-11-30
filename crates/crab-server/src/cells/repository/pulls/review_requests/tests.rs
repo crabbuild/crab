@@ -1,13 +1,23 @@
 use super::*;
+use crate::cells::repository::RepositoryActor;
 use crate::cells::{MutationIdentity, RepositoryCell};
 use crate::tests::server as fixtures;
 use uuid::Uuid;
 
-fn author(subject: &str) -> RepositoryAuthor {
-    RepositoryAuthor {
-        issuer: "https://identity.test".into(),
-        subject: subject.into(),
-        name: subject.into(),
+fn author(subject: &str) -> RepositoryActor {
+    RepositoryActor {
+        authority: crate::auth::ActorAuthority::Account {
+            account: uuid::Uuid::from_bytes(
+                blake3::hash(&serde_json::to_vec(subject).unwrap()).as_bytes()[..16]
+                    .try_into()
+                    .unwrap(),
+            ),
+        },
+        attribution: RepositoryAuthor {
+            issuer: "https://identity.test".into(),
+            subject: subject.into(),
+            name: subject.into(),
+        },
     }
 }
 fn identity() -> MutationIdentity {
@@ -81,16 +91,22 @@ async fn page_for(cell: &RepositoryCell, pull: u64) -> super::super::reviewers::
         .output
         .unwrap()
 }
+pub(crate) struct ByOwner;
+impl Read for ByOwner {
+    const CLASS: &'static str = crate::cells::repository::CLASS;
+    const ID: u32 = 66618;
+    type Input = RepositoryActor;
+    type Output = Option<Request>;
+    fn execute(
+        context: &mut Transaction<'_>,
+        owner: Self::Input,
+    ) -> crate::cells::Result<Self::Output> {
+        load_owner(context, 1, &owner)
+    }
+}
 async fn stored(cell: &RepositoryCell, subject: &str) -> Request {
     cell.client
-        .query::<GetReviewRequest>(
-            &cell.target,
-            None,
-            Key {
-                pull: 1,
-                id: reviewer_id(&author(subject)),
-            },
-        )
+        .query::<ByOwner>(&cell.target, None, author(subject))
         .await
         .unwrap()
         .output
@@ -112,7 +128,7 @@ fn review(subject: &str, state: ReviewState) -> CreatePullReviewInput {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn qualified_requests_are_versioned_and_do_not_follow_display_names() {
+async fn account_requests_are_versioned_and_do_not_follow_display_names() {
     let server = fixtures::fixture().await;
     let cell = cell(&server);
     seed(&cell).await;
@@ -131,17 +147,30 @@ async fn qualified_requests_are_versioned_and_do_not_follow_display_names() {
             .unwrap()
     );
     let mut renamed = input.clone();
-    renamed.reviewer.name = "Renamed Bob".into();
+    renamed.reviewer.attribution.name = "Renamed Bob".into();
     assert_eq!(
         write::<SetReviewRequest>(&cell, renamed.clone()).await,
         committed.output
     );
     assert_eq!(page(&cell).await.version, 2);
-    let mut other_issuer = input.clone();
-    other_issuer.reviewer.issuer = "https://other.test".into();
-    other_issuer.version = 2;
+    let mut alias = input.clone();
+    alias.reviewer.attribution = RepositoryAuthor {
+        issuer: "https://okta.test".into(),
+        subject: "enterprise-bob".into(),
+        name: "Bob via SSO".into(),
+    };
+    assert_eq!(
+        write::<SetReviewRequest>(&cell, alias).await,
+        committed.output
+    );
+    assert_eq!(page(&cell).await.items.len(), 1);
+    let mut other_account = input.clone();
+    other_account.reviewer.authority = crate::auth::ActorAuthority::Account {
+        account: Uuid::from_u128(2),
+    };
+    other_account.version = 2;
     assert!(matches!(
-        write::<SetReviewRequest>(&cell, other_issuer).await,
+        write::<SetReviewRequest>(&cell, other_account).await,
         Outcome::Applied(_)
     ));
     assert_eq!(page(&cell).await.items.len(), 2);
@@ -153,10 +182,7 @@ async fn qualified_requests_are_versioned_and_do_not_follow_display_names() {
     renamed.requested = false;
     assert!(matches!(
         write::<SetReviewRequest>(&cell, renamed).await,
-        Outcome::Applied(Request {
-            state: State::Cancelled,
-            ..
-        })
+        Outcome::Applied(request) if request.state == State::Cancelled
     ));
     assert_eq!(stored(&cell, "Bob").await.state, State::Cancelled);
     assert!(matches!(
@@ -208,7 +234,7 @@ async fn concurrent_duplicate_requests_create_one_transition_and_one_event() {
         events
             .items
             .iter()
-            .filter(|event| matches!(event.action, Action::ReviewRequested { .. }))
+            .filter(|event| matches!(event.event.action, Action::ReviewRequested { .. }))
             .count(),
         1
     );
@@ -222,7 +248,9 @@ async fn submitted_reviews_fulfill_once_and_replays_cannot_fulfill_a_new_request
     seed(&cell).await;
     write::<SetReviewRequest>(&cell, request("Bob", 1, true)).await;
     let mut same_name = review("Bob", ReviewState::Commented);
-    same_name.author.issuer = "https://other.test".into();
+    same_name.author.authority = crate::auth::ActorAuthority::Account {
+        account: Uuid::from_u128(2),
+    };
     write::<CreatePullReview>(&cell, same_name).await;
     assert_eq!(stored(&cell, "Bob").await.state, State::Requested);
     let input = review("Bob", ReviewState::Commented);
@@ -397,6 +425,17 @@ async fn request_changes_invalidate_merge_admission_and_pending_merges_freeze_re
         bypass_rulesets: Vec::new(),
         tested_candidate: false,
     };
+    assert!(matches!(
+        write::<ReservePullMerge>(
+            &cell,
+            ReservePullMergeInput {
+                pull: 1,
+                merge: merge.clone()
+            }
+        )
+        .await,
+        ReservePullMergeOutcome::Reserved(_)
+    ));
     write::<SetReviewRequest>(&cell, request("Bob", 1, true)).await;
     assert_eq!(
         write::<TransitionPullMerge>(
@@ -411,9 +450,21 @@ async fn request_changes_invalidate_merge_admission_and_pending_merges_freeze_re
         TransitionPullMergeOutcome::Conflict
     );
     let merge = PullMerge {
+        request_id: *Uuid::now_v7().as_bytes(),
         pull_version: 2,
         ..merge
     };
+    assert!(matches!(
+        write::<ReservePullMerge>(
+            &cell,
+            ReservePullMergeInput {
+                pull: 1,
+                merge: merge.clone()
+            }
+        )
+        .await,
+        ReservePullMergeOutcome::Reserved(_)
+    ));
     assert!(matches!(
         write::<TransitionPullMerge>(
             &cell,
@@ -472,7 +523,10 @@ async fn team_assignment_rotates_once_and_balances_outstanding_open_reviews() {
     assert_eq!(first.items.len(), 1);
     assert!(first.teams.is_empty());
     assert_eq!(first.version, 2);
-    assert!(first.items[0].author.subject == "Bob" || first.items[0].author.subject == "Carol");
+    assert!(
+        first.items[0].author.attribution.subject == "Bob"
+            || first.items[0].author.attribution.subject == "Carol"
+    );
 
     // Retrying the same author and PR version recovers even when routing
     // configuration has changed since the response was lost.
@@ -494,14 +548,14 @@ async fn team_assignment_rotates_once_and_balances_outstanding_open_reviews() {
     let second = page_for(&cell, 2).await;
     assert_eq!(second.items.len(), 1);
     assert_ne!(
-        second.items[0].author.subject,
-        first.items[0].author.subject
+        second.items[0].author.attribution.subject,
+        first.items[0].author.attribution.subject
     );
 
     // Give the member next in rotation an extra open request. Fewest-open
     // should pick the other member even though they were assigned more recently.
     seed(&cell).await;
-    let mut extra = request(&first.items[0].author.subject, 1, true);
+    let mut extra = request(&first.items[0].author.attribution.subject, 1, true);
     extra.pull = 3;
     assert!(matches!(
         write::<SetReviewRequest>(&cell, extra).await,
@@ -517,8 +571,8 @@ async fn team_assignment_rotates_once_and_balances_outstanding_open_reviews() {
     let balanced = page_for(&cell, 4).await;
     assert_eq!(balanced.items.len(), 1);
     assert_eq!(
-        balanced.items[0].author.subject,
-        second.items[0].author.subject
+        balanced.items[0].author.attribution.subject,
+        second.items[0].author.attribution.subject
     );
 }
 
@@ -546,7 +600,11 @@ async fn team_assignment_counts_pending_requests_and_retains_the_team() {
             reviewers: 2,
             // Bob is already requested and unavailable for a new assignment.
             candidates: vec![author("Carol"), author("Dave")],
-            count_existing: Some(vec!["Bob".into(), "Bob".into(), "Eve".into()]),
+            count_existing: Some(vec![
+                author("Bob").authority.account().unwrap(),
+                author("Bob").authority.account().unwrap(),
+                author("Eve").authority.account().unwrap(),
+            ]),
             keep_team: true,
             other_workload: Default::default(),
             other_rotation: Default::default(),
@@ -626,7 +684,7 @@ async fn routed_code_owner_requests_keep_the_team_and_deduplicate_people() {
             let request = item.request.as_ref().unwrap();
             assert!(request.code_owner);
             assert_eq!(request.state, State::Requested);
-            request.reviewer.subject.as_str()
+            request.reviewer.attribution.subject.as_str()
         })
         .collect::<Vec<_>>();
     reviewers.sort_unstable();

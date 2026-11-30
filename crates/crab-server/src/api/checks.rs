@@ -99,6 +99,8 @@ pub(crate) struct CheckRun {
     pub number: u64,
     request_id: String,
     pub author: Identity,
+    #[serde(skip)]
+    integration: Option<Uuid>,
     pub oid: String,
     pub name: String,
     pub status: CheckStatus,
@@ -334,7 +336,7 @@ async fn create_run(
     let parsed_oid = statuses::parse_oid(&input.head_sha)?;
     input.request_id = Uuid::from_bytes(submission_id).to_string();
     input.head_sha = parsed_oid.to_string();
-    let actor = app::actor(principal)?;
+    let actor = app::repository_actor(principal)?;
     let read = crate::app::repository_cell(server, repo)?;
     if let Some(saved) = crate::app::query_output(
         read.client
@@ -410,7 +412,7 @@ async fn list(
             "Check run pages require limit 1–50 and a positive before cursor",
         ));
     }
-    app::actor(&principal)?;
+    app::attribution(&principal)?;
     let routed = crate::app::repository_cell(&server, repo)?;
     let page = crate::app::query_output(
         routed
@@ -456,7 +458,7 @@ async fn detail(
             statuses::CommitAccess::Read,
         )
         .await?;
-    app::actor(&principal)?;
+    app::attribution(&principal)?;
     let baseline = if let Some(baseline) = scope.baseline.as_deref() {
         let commit = statuses::parse_oid(baseline)?;
         let reachable = match statuses::require_commit(&server, repo, commit).await {
@@ -539,7 +541,7 @@ async fn edit(
         input.details_url.as_deref(),
         &input.output,
     )?;
-    let actor = app::actor(&principal)?;
+    let actor = app::repository_actor(&principal)?;
     let read = crate::app::repository_cell(&server, repo)?;
     if let Some(saved) = crate::app::query_output(
         read.client
@@ -591,10 +593,7 @@ async fn edit(
 
 impl CheckRun {
     pub(crate) fn integration_id(&self) -> Option<Uuid> {
-        crate::cells::repository::integrations::github_connection(
-            &self.author.issuer,
-            &self.author.subject,
-        )
+        self.integration
     }
 }
 
@@ -617,12 +616,12 @@ pub(super) fn requirement_state(
 
 fn create_input(
     submission_id: [u8; 16],
-    actor: &Identity,
+    actor: &crate::cells::repository::RepositoryActor,
     input: NewCheckRun,
 ) -> CreateCheckRunInput {
     CreateCheckRunInput {
         submission_id,
-        author: crate::cells::repository::RepositoryAuthor::from(actor),
+        author: actor.clone(),
         oid: input.head_sha,
         name: input.name,
         report: report(
@@ -637,14 +636,14 @@ fn create_input(
 
 fn update_input(
     submission_id: [u8; 16],
-    actor: &Identity,
+    actor: &crate::cells::repository::RepositoryActor,
     oid: String,
     number: u64,
     input: CheckEdit,
 ) -> UpdateCheckRunInput {
     UpdateCheckRunInput {
         submission_id,
-        actor: crate::cells::repository::RepositoryAuthor::from(actor),
+        actor: actor.clone(),
         oid,
         number,
         version: input.version,
@@ -709,10 +708,13 @@ pub(super) fn check_run(record: CheckRunRecord) -> Result<CheckRun> {
     Ok(CheckRun {
         number: record.number,
         request_id: Uuid::from_bytes(record.create_submission_id).to_string(),
+        integration: crate::cells::repository::integrations::github_connection(
+            record.author.authority,
+        ),
         author: Identity {
-            issuer: record.author.issuer,
-            subject: record.author.subject,
-            name: record.author.name,
+            issuer: record.author.attribution.issuer,
+            subject: record.author.attribution.subject,
+            name: record.author.attribution.name,
         },
         oid: record.oid,
         name: record.name,
@@ -762,9 +764,13 @@ fn check_output(output: CheckOutputRecord) -> Result<CheckOutput> {
     })
 }
 
-fn same_create(saved: &CheckRunDetail, actor: &Identity, input: &NewCheckRun) -> Result<bool> {
+fn same_create(
+    saved: &CheckRunDetail,
+    actor: &crate::cells::repository::RepositoryActor,
+    input: &NewCheckRun,
+) -> Result<bool> {
     let (run, output) = check_detail(saved.clone())?;
-    Ok(same_author(&run.author, actor)
+    Ok(saved.run.author.authority == actor.authority
         && run.request_id == input.request_id
         && run.oid == input.head_sha
         && run.name == input.name
@@ -777,13 +783,13 @@ fn same_create(saved: &CheckRunDetail, actor: &Identity, input: &NewCheckRun) ->
 
 fn same_update(
     saved: &CheckRunDetail,
-    actor: &Identity,
+    actor: &crate::cells::repository::RepositoryActor,
     oid: &str,
     number: u64,
     input: &CheckEdit,
 ) -> Result<bool> {
     let (run, output) = check_detail(saved.clone())?;
-    Ok(same_author(&run.author, actor)
+    Ok(saved.run.author.authority == actor.authority
         && run.oid == oid
         && run.number == number
         && input.version.checked_add(1) == Some(run.version)
@@ -791,10 +797,6 @@ fn same_update(
         && run.conclusion == input.conclusion
         && run.details_url == input.details_url
         && output == input.output)
-}
-
-fn same_author(left: &Identity, right: &Identity) -> bool {
-    left.issuer == right.issuer && left.subject == right.subject
 }
 
 pub(super) fn status_code(status: CheckStatus) -> u8 {

@@ -5,10 +5,7 @@ use crate::{
     RepositoryAccess, RepositoryMember,
     api::{members::roster, read_admission},
     catalog::{CatalogDocument, CatalogRecord},
-    cells::{
-        directory::IdentityKey,
-        organization::{ActiveMembers, MemberBatch},
-    },
+    cells::organization::{ActiveMembers, MemberBatch},
 };
 use axum::response::{IntoResponse, Response};
 
@@ -70,7 +67,7 @@ struct Snapshot<'a> {
 
 impl<'a> Snapshot<'a> {
     async fn load(server: &'a Server, principal: &'a Principal, id: Uuid) -> Result<Self> {
-        let actor = actor(server, principal).await?;
+        let actor = actor(server, principal, id).await?;
         let version = owner_version(server, id, actor).await?;
         let catalog = server.catalog().ok_or(Error::NotFound)?;
         let (document, _) = catalog.load().await.map_err(app::repository_access_error)?;
@@ -84,7 +81,7 @@ impl<'a> Snapshot<'a> {
         })
     }
 
-    fn grants(&self) -> BTreeMap<&str, Vec<(&CatalogRecord, &RepositoryMember)>> {
+    fn grants(&self) -> BTreeMap<Uuid, Vec<(&CatalogRecord, &RepositoryMember)>> {
         let mut grants = BTreeMap::<_, Vec<_>>::new();
         for repo in self
             .document
@@ -94,7 +91,7 @@ impl<'a> Snapshot<'a> {
         {
             for member in &repo.members {
                 grants
-                    .entry(member.subject.as_str())
+                    .entry(member.account)
                     .or_default()
                     .push((repo, member));
             }
@@ -102,24 +99,15 @@ impl<'a> Snapshot<'a> {
         grants
     }
 
-    fn collaborator_key(&self, subject: &str) -> String {
+    fn collaborator_key(&self, account: &Uuid) -> String {
         let mut digest = blake3::Hasher::new_keyed(&self.server.cursor_key);
-        digest.update(b"crab.organization.outside-collaborator.v1");
+        digest.update(b"crab.organization.outside-collaborator.v2");
         digest.update(self.id.as_bytes());
-        digest.update(subject.as_bytes());
+        digest.update(account.as_bytes());
         digest.finalize().to_hex().to_string()
     }
 
-    async fn outsiders<'b>(&self, subjects: &[&'b str]) -> Result<BTreeMap<&'b str, Option<Uuid>>> {
-        let identity = app::account(self.principal)?;
-        let keys = subjects
-            .iter()
-            .map(|subject| IdentityKey {
-                issuer: identity.issuer.clone(),
-                subject: (*subject).to_owned(),
-            })
-            .collect::<Vec<_>>();
-        let ids = roster::accounts(self.server, &keys).await?;
+    async fn outsiders(&self, accounts: &[Uuid]) -> Result<BTreeSet<Uuid>> {
         let cells = self.server.cells().ok_or(Error::CellUnavailable)?;
         let active = cells
             .query::<ActiveMembers>(
@@ -128,7 +116,7 @@ impl<'a> Snapshot<'a> {
                 MemberBatch {
                     actor: self.actor,
                     version: self.version,
-                    candidates: ids.iter().flatten().copied().collect(),
+                    candidates: accounts.to_vec(),
                 },
             )
             .await
@@ -136,19 +124,16 @@ impl<'a> Snapshot<'a> {
             .output
             .ok_or(Error::PageChanged)?;
         let active: BTreeSet<_> = active.into_iter().collect();
-        // A catalog grant can predate sign-in. Without a Directory account it
-        // cannot belong to an active organization member.
-        Ok(subjects
+        Ok(accounts
             .iter()
             .copied()
-            .zip(ids)
-            .filter(|(_, id)| id.is_none_or(|id| !active.contains(&id)))
+            .filter(|id| !active.contains(id))
             .collect())
     }
 
     fn cursor(&self, scope: &str, position: usize) -> String {
         let mut digest = blake3::Hasher::new_keyed(&self.server.cursor_key);
-        digest.update(b"crab.organization.outside-collaborators-page.v1");
+        digest.update(b"crab.organization.outside-collaborators-page.v2");
         digest.update(self.id.as_bytes());
         digest.update(self.actor.as_bytes());
         digest.update(&self.document.version.to_le_bytes());
@@ -182,7 +167,7 @@ impl<'a> Snapshot<'a> {
         {
             return Err(Error::PageChanged);
         }
-        app::account(self.principal)?;
+        super::actor(self.server, self.principal, self.id).await?;
         Ok(())
     }
 }
@@ -238,8 +223,8 @@ async fn list(
     let grants: Vec<_> = snapshot.grants().into_iter().collect();
     let mut items = Vec::with_capacity(limit);
 
-    // Bound Directory and Cell work even when few subjects match. The cursor
-    // advances past examined subjects, including active organization members.
+    // Bound Directory and Cell work even when few accounts match. The cursor
+    // advances past examined accounts, including active organization members.
     for batch in grants
         .iter()
         .skip(position)
@@ -247,16 +232,16 @@ async fn list(
         .collect::<Vec<_>>()
         .chunks(50)
     {
-        let subjects: Vec<_> = batch.iter().map(|(subject, _)| *subject).collect();
-        let outsiders = snapshot.outsiders(&subjects).await?;
-        let ids = outsiders.values().flatten().copied().collect();
+        let accounts: Vec<_> = batch.iter().map(|(account, _)| *account).collect();
+        let outsiders = snapshot.outsiders(&accounts).await?;
+        let ids = outsiders.clone();
         let profiles = roster::profiles(&server, &ids).await?;
-        for (subject, repositories) in batch {
+        for (account, repositories) in batch {
             position += 1;
-            let Some(actor) = outsiders.get(subject) else {
+            if !outsiders.contains(account) {
                 continue;
-            };
-            let profile = actor.and_then(|id| profiles.get(&id));
+            }
+            let profile = profiles.get(account);
             let name = profile.map_or_else(
                 || repositories[0].1.name.clone(),
                 |profile| profile.name.clone(),
@@ -268,7 +253,7 @@ async fn list(
                 || profile.is_some_and(|profile| profile.handle.to_lowercase().contains(&q))
             {
                 items.push(OutsideCollaborator {
-                    key: snapshot.collaborator_key(subject),
+                    key: snapshot.collaborator_key(account),
                     name,
                     profile: profile.cloned(),
                     repository_count: repositories.len(),
@@ -311,12 +296,12 @@ async fn repositories(
     let snapshot = Snapshot::load(&server, &principal, id).await?;
     let scope = format!("repositories:{key}");
     let position = snapshot.offset(&scope, params.after.as_deref())?;
-    let (subject, mut grants) = snapshot
+    let (account, mut grants) = snapshot
         .grants()
         .into_iter()
         .find(|(subject, _)| snapshot.collaborator_key(subject) == key)
         .ok_or(Error::NotFound)?;
-    if !snapshot.outsiders(&[subject]).await?.contains_key(subject) {
+    if !snapshot.outsiders(&[account]).await?.contains(&account) {
         return Err(Error::NotFound);
     }
     grants.sort_unstable_by(|(a, _), (b, _)| a.name.cmp(&b.name).then(a.id.cmp(&b.id)));

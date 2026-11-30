@@ -124,6 +124,7 @@ pub fn retry_class(err: &CrabError) -> RetryClass {
         | CrabError::LfsObjectCorrupt { .. }
         | CrabError::LfsObjectMissing { .. }
         | CrabError::LfsLockConflict { .. }
+        | CrabError::LfsLockMetadata(_)
         | CrabError::LfsTransferProtocol(_)
         | CrabError::LfsMigrationFailed { .. }
         | CrabError::LfsUnsupported { .. } => RetryClass::Fatal,

@@ -2,14 +2,14 @@
 
 use super::{
     Subject, SubjectKind, Target,
-    activity::{self, Action, Event},
+    activity::{self, Action, Event, OwnedEvent},
 };
 use crate::cells::{
     Error, Result,
     application::{Read, SqlValue, Transaction},
     repository::{
         self, CommentKey, CommentRecord, GetComment, GetPullComment, PullChildKey,
-        PullCommentRecord, RepositoryAuthor, integer, result_u64_from_row, validate_number,
+        PullCommentRecord, RepositoryActor, integer, result_u64_from_row, validate_number,
     },
 };
 use serde::{Deserialize, Serialize};
@@ -83,15 +83,18 @@ pub(crate) enum Entry {
     IssueComment(CommentRecord),
     PullComment(PullCommentRecord),
     Review(repository::review_dismissals::Detail),
-    Activity(Event),
+    Activity(OwnedEvent),
 }
 impl Entry {
-    pub(crate) fn author(&self) -> &RepositoryAuthor {
+    pub(crate) fn author(&self) -> RepositoryActor {
         match self {
-            Self::IssueComment(c) => &c.author,
-            Self::PullComment(c) => &c.author,
-            Self::Review(r) => &r.review.author,
-            Self::Activity(e) => &e.actor,
+            Self::IssueComment(c) => c.author.clone(),
+            Self::PullComment(c) => c.author.clone(),
+            Self::Review(r) => r.review.author.clone(),
+            Self::Activity(e) => RepositoryActor {
+                authority: e.authority,
+                attribution: e.event.actor.clone(),
+            },
         }
     }
     pub(crate) fn target(&self) -> Target {

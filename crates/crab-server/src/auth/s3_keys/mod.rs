@@ -22,13 +22,13 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use super::{
-    AuthError, Authentication, Identity, Principal,
-    account_credentials::{Credential, Issuance, Issued, expired, manager},
+    AuthError, Authentication, Identity, IdentityContext, Principal,
+    account_credentials::{Credential, CredentialIssuer, Issuance, Issued, expired, manager},
     now_epoch,
 };
 use crate::{RepositoryAccess, server::Server};
 
-const RECORD_FORMAT: u8 = 1;
+const RECORD_FORMAT: u8 = 4;
 const ACCESS_KEY_PREFIX: &str = "CRAB";
 const SECRET_BYTES: usize = 20;
 
@@ -42,14 +42,26 @@ pub(crate) enum Scope {
 
 /// A verified S3 access key acting for one account.
 pub(crate) struct S3Key {
+    capture: super::CredentialCapture,
     identity: Identity,
     scope: Scope,
-    expires_at: u64,
 }
 
 impl S3Key {
+    pub(in crate::auth) fn capture(&self) -> &super::CredentialCapture {
+        &self.capture
+    }
+
+    pub(super) fn identity_context(&self) -> &IdentityContext {
+        &self.capture.identity
+    }
+
+    pub(super) fn account(&self) -> Uuid {
+        self.capture.account
+    }
+
     pub(super) fn active(&self) -> bool {
-        now_epoch().is_ok_and(|now| now < self.expires_at)
+        !self.capture.account.is_nil() && now_epoch().is_ok_and(|now| now < self.capture.expires_at)
     }
 
     pub(super) fn identity(&self) -> &Identity {
@@ -67,36 +79,57 @@ impl S3Key {
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct StoredKey {
+pub(super) struct StoredKey {
     format: u8,
     id: Uuid,
+    account: Uuid,
     /// Public input to the secret derivation. A key recreated under the same
     /// ID gets a new salt, so a revoked secret never becomes valid again.
     salt: String,
     issuer: String,
     subject: String,
     account_name: String,
+    context: IdentityContext,
     name: String,
     scope: Scope,
     created_at: u64,
     expires_at: u64,
     account_revision: u64,
+    provisioning_revision: u64,
 }
 
 impl Credential for StoredKey {
-    const RECORDS: &'static str = "s3-keys";
-    const INDEX: &'static str = "identity-s3-keys";
-    const INDEX_CONTEXT: &'static str = "crab identity s3 keys v1";
+    const RECORDS: &'static str = "connection-s3-keys";
+    const INDEX: &'static str = "connection-s3-key-index";
+
+    fn personal_credential(&self) -> super::PersonalCredential {
+        super::PersonalCredential::S3Key { id: self.id }
+    }
+    fn repository_ceiling(&self) -> Option<RepositoryAccess> {
+        Some(match self.scope {
+            Scope::Read => RepositoryAccess::Read,
+            Scope::Write => RepositoryAccess::Admin,
+        })
+    }
+    fn organization_read(&self) -> bool {
+        false
+    }
+    fn capture_material(&self) -> Result<Vec<u8>, serde_json::Error> {
+        serde_json::to_vec(&(&self.scope, &self.salt))
+    }
 
     fn issued(&self) -> Issued<'_> {
         Issued {
             current: self.format == RECORD_FORMAT,
             id: self.id,
+            account: self.account,
             issuer: &self.issuer,
             subject: &self.subject,
+            context: &self.context,
             created_at: self.created_at,
             expires_at: self.expires_at,
             account_revision: self.account_revision,
+            provisioning_revision: self.provisioning_revision,
         }
     }
 }
@@ -162,58 +195,64 @@ impl Authentication {
         else {
             return Ok(None);
         };
-        let Some(record) = self
-            .state
-            .live_credential::<StoredKey>(self.issuer(), id)
-            .await?
-        else {
+        let Some(record) = self.state.live_credential::<StoredKey>(id).await? else {
             return Ok(None);
         };
         let secret = secret(derivation, &record);
+        let Some(capture) = super::CredentialCapture::from_record(&record, &self.cursor_key())?
+        else {
+            return Ok(None);
+        };
         let key = S3Key {
+            capture,
             identity: Identity {
                 issuer: record.issuer,
                 subject: record.subject,
                 name: record.account_name,
             },
             scope: record.scope,
-            expires_at: record.expires_at,
         };
         Ok(Some((secret, Principal::s3_key(Arc::new(key)))))
     }
 
     async fn create_s3_key(
         &self,
-        identity: &Identity,
+        issuer: &CredentialIssuer<'_>,
         request: CreateRequest,
     ) -> Result<Created, AuthError> {
         let derivation = self.s3_key.as_ref().ok_or(AuthError::Disabled)?;
         let Issuance {
             id,
+            account,
             issuer,
             subject,
             account_name,
+            context,
             name,
             created_at,
             expires_at,
             account_revision,
+            provisioning_revision,
         } = self
             .state
-            .issue::<StoredKey>(identity, &request.name, request.expires_in_days)
+            .issue::<StoredKey>(issuer, &request.name, request.expires_in_days)
             .await?;
         let salt: [u8; 32] = rand::random();
         let record = StoredKey {
             format: RECORD_FORMAT,
             id,
+            account,
             salt: salt.iter().map(|byte| format!("{byte:02x}")).collect(),
             issuer,
             subject,
             account_name,
+            context,
             name,
             scope: request.scope,
             created_at,
             expires_at,
             account_revision,
+            provisioning_revision,
         };
         self.state.store_credential(&record).await?;
         Ok(Created {
@@ -249,14 +288,14 @@ struct Created {
 
 /// Keys only exist where the server serves S3; configuration then also
 /// guarantees the state key their secrets derive from.
-fn key_manager<'a>(
+async fn key_manager<'a>(
     server: &'a Server,
-    principal: &Principal,
-) -> Result<(&'a Authentication, Identity), AuthError> {
+    principal: &'a Principal,
+) -> Result<(&'a Authentication, CredentialIssuer<'a>), AuthError> {
     if server.s3.is_none() {
         return Err(AuthError::Disabled);
     }
-    manager(server, principal)
+    manager(server, principal).await
 }
 
 pub(super) fn routes() -> Router<Arc<Server>> {
@@ -272,8 +311,11 @@ async fn list(
     State(server): State<Arc<Server>>,
     Extension(principal): Extension<Principal>,
 ) -> Result<Json<KeyList>, AuthError> {
-    let (auth, identity) = key_manager(&server, &principal)?;
-    let keys = auth.state.list_credentials::<StoredKey>(&identity).await?;
+    let (auth, issuer) = key_manager(&server, &principal).await?;
+    let keys = auth
+        .state
+        .list_credentials::<StoredKey>(issuer.account())
+        .await?;
     Ok(Json(KeyList {
         endpoint: server
             .s3
@@ -290,8 +332,8 @@ async fn create(
     Extension(principal): Extension<Principal>,
     Json(request): Json<CreateRequest>,
 ) -> Result<(StatusCode, Json<Created>), AuthError> {
-    let (auth, identity) = key_manager(&server, &principal)?;
-    let created = auth.create_s3_key(&identity, request).await?;
+    let (auth, issuer) = key_manager(&server, &principal).await?;
+    let created = auth.create_s3_key(&issuer, request).await?;
     Ok((StatusCode::CREATED, Json(created)))
 }
 
@@ -300,56 +342,13 @@ async fn revoke(
     Extension(principal): Extension<Principal>,
     Path(access_key_id): Path<String>,
 ) -> Result<StatusCode, AuthError> {
-    let (auth, identity) = key_manager(&server, &principal)?;
+    let (auth, issuer) = key_manager(&server, &principal).await?;
     let id = parse_access_key_id(&access_key_id).ok_or(AuthError::Invalid)?;
     auth.state
-        .revoke_credential::<StoredKey>(&identity, id)
+        .revoke_credential::<StoredKey>(issuer.account(), id)
         .await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn access_key_ids_round_trip_only_in_canonical_form() {
-        let id = Uuid::now_v7();
-        let access_key_id = access_key_id(id);
-        assert_eq!(access_key_id.len(), 36);
-        assert_eq!(parse_access_key_id(&access_key_id), Some(id));
-        for invalid in [
-            String::new(),
-            ACCESS_KEY_PREFIX.to_owned(),
-            access_key_id.to_ascii_lowercase(),
-            format!("AKIA{}", &access_key_id[4..]),
-            format!("{ACCESS_KEY_PREFIX}{}", Uuid::nil().simple()),
-            format!("{access_key_id}0"),
-        ] {
-            assert_eq!(parse_access_key_id(&invalid), None, "{invalid}");
-        }
-    }
-
-    #[test]
-    fn secrets_depend_on_the_server_key_and_the_salt() {
-        let mut key = StoredKey {
-            format: RECORD_FORMAT,
-            id: Uuid::now_v7(),
-            salt: "00".repeat(32),
-            issuer: "issuer".into(),
-            subject: "subject".into(),
-            account_name: "Alice".into(),
-            name: "laptop".into(),
-            scope: Scope::Read,
-            created_at: 0,
-            expires_at: 1,
-            account_revision: 0,
-        };
-        let original = secret(&[1; 32], &key);
-        assert_eq!(original.len(), 40);
-        assert_eq!(original, secret(&[1; 32], &key));
-        assert_ne!(original, secret(&[2; 32], &key));
-        key.salt = "01".repeat(32);
-        assert_ne!(original, secret(&[1; 32], &key));
-    }
-}
+mod tests;

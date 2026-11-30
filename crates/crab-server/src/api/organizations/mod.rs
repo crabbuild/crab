@@ -103,11 +103,29 @@ pub(super) fn routes(server: Arc<Server>) -> Router<Arc<Server>> {
         .merge(issue_types::routes().layer(axum::extract::DefaultBodyLimit::max(32 * 1024)))
         .route_layer(middleware::from_fn_with_state(server, app::admit))
 }
-pub(in crate::api) async fn actor(server: &Server, principal: &Principal) -> Result<Uuid> {
-    let identity = app::account(principal)?;
-    let actor = crate::repository::access::actor_id(server, identity).await?;
+pub(in crate::api) async fn actor(
+    server: &Server,
+    principal: &Principal,
+    organization: Uuid,
+) -> Result<Uuid> {
+    target(organization)?;
     app::account(principal)?;
-    actor.ok_or(Error::NotFound)
+    let actor = crate::repository::access::credential_account(server, principal)
+        .await?
+        .ok_or(Error::NotFound)?;
+    // Roles and transport scopes do not substitute for a personal credential
+    // approval. Repeated calls retain the exact request-selected approval.
+    let eligible = crate::auth::tenant_access::organization(server, principal, organization)
+        .await
+        .map_err(|error| match error {
+            Error::Cell(error) => read_error(error),
+            other => other,
+        })?;
+    if !eligible {
+        return Err(Error::NotFound);
+    }
+    app::account(principal)?;
+    Ok(actor)
 }
 pub(super) fn read_error(error: crate::cells::Error) -> Error {
     match error {
@@ -116,7 +134,7 @@ pub(super) fn read_error(error: crate::cells::Error) -> Error {
     }
 }
 async fn load_own(server: &Server, principal: &Principal, id: Uuid) -> Result<OrganizationView> {
-    let actor = actor(server, principal).await?;
+    let actor = actor(server, principal, id).await?;
     let cells = server.cells().ok_or(Error::CellUnavailable)?;
     let landing = cells
         .query::<organization::discovery::GetLanding>(target(id)?, None, Caller { actor })
@@ -129,7 +147,7 @@ async fn load_own(server: &Server, principal: &Principal, id: Uuid) -> Result<Or
     else {
         return Err(Error::NotFound);
     };
-    app::account(principal)?;
+    self::actor(server, principal, id).await?;
     Ok(OrganizationView {
         organization: view.organization,
         role: view.role,
@@ -217,7 +235,7 @@ async fn ensure_handle_available(server: &Server, handle: &str, organization: Uu
     }
     let resolved_users = app::query_output(
         cells
-            .query::<crate::cells::directory::ResolveHandles>(
+            .query::<crate::cells::directory::ResolveHandleAccounts>(
                 Address::Directory,
                 None,
                 vec![handle.to_owned()],
@@ -272,19 +290,29 @@ async fn create(
         input.avatar.as_ref(),
     )
     .map_err(Error::Invalid)?;
-    let identity = app::account(&principal)?;
-    let actor = crate::repository::access::actor_id(&server, identity)
+    app::account(&principal)?;
+    let actor = crate::repository::access::credential_account(&server, &principal)
         .await?
         .ok_or(Error::Invalid(
             "Create your public profile before creating an organization",
         ))?;
-    ensure_handle_available(&server, &handle, input.id).await?;
     let cells = server.cells().ok_or(Error::CellUnavailable)?;
+    // Sign-in registers a private account before profile enrollment. Founding
+    // an organization still requires the public profile, independent of login.
+    app::query_output(
+        cells
+            .query::<crate::cells::directory::GetActor>(Address::Directory, None, actor)
+            .await,
+    )?
+    .ok_or(Error::Invalid(
+        "Create your public profile before creating an organization",
+    ))?;
+    ensure_handle_available(&server, &handle, input.id).await?;
     // Discovery must know the candidate before ownership commits, or an
     // interrupted creation could leave an owner unable to find the organization.
     discovery::record_candidate(&cells, input.id, actor).await?;
     cells.initialize(address).await.map_err(Error::Cell)?;
-    app::account(&principal)?;
+    self::actor(&server, &principal, input.id).await?;
     let outcome = app::command_output(
         cells
             .command::<Bootstrap>(
@@ -331,7 +359,7 @@ async fn edit(
     Path(id): Path<Uuid>,
     Json(input): Json<EditRequest>,
 ) -> Result<Json<organization::Organization>> {
-    let actor = actor(&server, &principal).await?;
+    let actor = actor(&server, &principal, id).await?;
     let address = target(id)?;
     let handle = input.handle.trim().to_ascii_lowercase();
     organization::validate_profile(
@@ -357,7 +385,7 @@ async fn edit(
         None => return Err(Error::NotFound),
     }
     ensure_handle_available(&server, &handle, id).await?;
-    app::account(&principal)?;
+    self::actor(&server, &principal, id).await?;
     let result = app::command_output(
         cells
             .command::<Edit>(
@@ -433,7 +461,7 @@ async fn member(
     Extension(principal): Extension<Principal>,
     Path((id, member)): Path<(Uuid, Uuid)>,
 ) -> Result<Json<Value>> {
-    let actor = actor(&server, &principal).await?;
+    let actor = actor(&server, &principal, id).await?;
     let cells = server.cells().ok_or(Error::CellUnavailable)?;
     let value = cells
         .query::<organization::GetMember>(
@@ -444,7 +472,7 @@ async fn member(
         .await
         .map_err(read_error)?
         .output;
-    app::account(&principal)?;
+    self::actor(&server, &principal, id).await?;
     Ok(Json(json!({"member":value})))
 }
 async fn save_member(
@@ -495,11 +523,12 @@ async fn change_member(
     version: u64,
     role: Option<Role>,
 ) -> Result<Json<Value>> {
-    let actor = actor(server, &principal).await?;
+    let actor = actor(server, &principal, id).await?;
     let cells = server.cells().ok_or(Error::CellUnavailable)?;
     let address = target(id)?;
+    let worker = Arc::clone(server);
     let value = with_org_policy(server, id, move |_| async move {
-        app::account(&principal)?;
+        self::actor(&worker, &principal, id).await?;
         app::command_output(
             cells
                 .command::<ChangeMember>(

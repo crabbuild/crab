@@ -41,9 +41,7 @@ on:
       - "crab/scripts/release/update-homebrew.sh"
       - "crab/scripts/verify-nfs-smoke-report.py"
       - "crates/**"
-      - "packages/ui/src/lib/contracts.ts"
-      - "packages/ui/scripts/contracts.mjs"
-      - "packages/ui/package.json"
+      - "packages/ui/**"
   pull_request:
     paths:
       - ".github/workflows/architecture.yml"
@@ -83,9 +81,7 @@ on:
       - "crab/scripts/release/update-homebrew.sh"
       - "crab/scripts/verify-nfs-smoke-report.py"
       - "crates/**"
-      - "packages/ui/src/lib/contracts.ts"
-      - "packages/ui/scripts/contracts.mjs"
-      - "packages/ui/package.json"
+      - "packages/ui/**"
   workflow_dispatch:
 
 permissions:
@@ -223,7 +219,7 @@ jobs:
       - name: Set up repository frontend toolchain
         uses: actions/setup-node@v4
         with:
-          node-version: 22
+          node-version: 24
           cache: npm
           cache-dependency-path: packages/ui/package-lock.json
 
@@ -235,6 +231,11 @@ jobs:
 
       - name: Verify server and browser contracts
         run: npm run contracts:check --prefix packages/ui
+
+      - name: Install native identity browser driver
+        run: |
+          npm install --global agent-browser@0.37.1
+          agent-browser install --with-deps
 
       - name: Install AWS CLI
         run: |
@@ -312,6 +313,83 @@ jobs:
               cargo test -p crab-server --locked --lib \
               "server::peer_e2e_tests::$test" -- --ignored --exact --nocapture
           done
+
+      - name: Verify account grants through the browser and native writes
+        run: |
+          set -euo pipefail
+          proof="${RUNNER_TEMP}/crab-identity-proof"
+          mkdir -p "$proof"
+          git rev-parse HEAD > "$proof/source-commit.txt"
+          agent-browser --version > "$proof/browser-version.txt"
+          auth_suite_status=0
+          while read -r case identity_test; do
+            auth_test_status=0
+            cargo test -p crab-server --locked --lib --message-format=json \
+              "$identity_test" -- --ignored --exact --test-threads=1 --nocapture \
+              2>&1 | tee "$proof/$case.log" || auth_test_status="$?"
+            python3 - "$proof" "$auth_test_status" "$case" "$identity_test" <<'PYTEST' || auth_suite_status=1
+          import hashlib, json, pathlib, re, sys
+          proof, case, test = pathlib.Path(sys.argv[1]), sys.argv[3], sys.argv[4]
+          log = proof / f"{case}.log"
+          output = log.read_text()
+          artifacts = set()
+          for line in output.splitlines():
+              try:
+                  message = json.loads(line)
+              except ValueError:
+                  continue
+              if (isinstance(message, dict) and message.get("reason") == "compiler-artifact"
+                  and message.get("target", {}).get("name") == "crab_server"
+                  and message.get("profile", {}).get("test")
+                  and message.get("executable")):
+                  artifacts.add(message["executable"])
+          digest = None
+          if len(artifacts) == 1:
+              with pathlib.Path(next(iter(artifacts))).open("rb") as binary:
+                  digest = hashlib.file_digest(binary, "sha256").hexdigest()
+          # Exact filters can succeed with zero selected tests after a test moves.
+          summaries = re.findall(
+              r"test result: (ok|FAILED)\. (\d+) passed; (\d+) failed; (\d+) ignored;", output)
+          passed = bool(digest and int(sys.argv[2]) == 0
+                        and summaries == [("ok", "1", "0", "0")])
+          receipt = {"source_commit": (proof / "source-commit.txt").read_text().strip(),
+                     "browser_version": (proof / "browser-version.txt").read_text().strip(),
+                     "test": test, "executable_sha256": digest,
+                     "log_sha256": hashlib.sha256(log.read_bytes()).hexdigest(),
+                     "command_exit_code": int(sys.argv[2]), "passed": passed}
+          (proof / f"{case}.receipt.json").write_text(json.dumps(receipt, indent=2) + "\n")
+          sys.exit(0 if passed else 1)
+          PYTEST
+          done <<'TESTS'
+          member-editor api::members::tests::team_access_browser::account_member_browser_changes_commit_and_control_another_users_native_writes
+          private-issue-views api::issues::views::tests::native_browser_issue_views_sync_privately_and_reject_concurrent_edits
+          fresh-oidc-github-link auth::identity_links::browser_tests::browser_links_github_after_fresh_oidc_and_keeps_account_profile_and_repository_writes
+          organization-consent api::organizations::tests::browser::native_browser_invitation_consent_and_removed_member_privacy
+          project-account-recovery api::organizations::projects::tests::native_browser_concurrent_project_edits_preserve_account_drafts_and_history
+          team-access api::members::tests::team_access_browser::organization_owner_grants_and_revokes_a_team_members_repository_access_in_the_browser
+          repository-transfer api::repository_transfer::tests::native_browser_accepts_a_repository_transfer_from_another_account
+          TESTS
+          python3 - "$proof" member-editor private-issue-views fresh-oidc-github-link organization-consent project-account-recovery team-access repository-transfer "$auth_suite_status" <<'PYSUITE'
+          import json, pathlib, sys
+          proof = pathlib.Path(sys.argv[1])
+          receipts = [json.loads((proof / f"{case}.receipt.json").read_text())
+                      for case in sys.argv[2:-1]]
+          passed = (len(receipts) == 7 and all(item["passed"] for item in receipts)
+                    and len({item["executable_sha256"] for item in receipts}) == 1)
+          receipt = {"source_commit": (proof / "source-commit.txt").read_text().strip(),
+                     "browser_version": (proof / "browser-version.txt").read_text().strip(),
+                     "tests": receipts, "passed": passed}
+          (proof / "receipt.json").write_text(json.dumps(receipt, indent=2) + "\n")
+          sys.exit(0 if passed and int(sys.argv[-1]) == 0 else 1)
+          PYSUITE
+
+      - name: Retain native identity browser evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: identity-browser-proof-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/crab-identity-proof/
+          if-no-files-found: warn
 
       - name: Qualify repository creation, Git push, and real process restart
         run: |

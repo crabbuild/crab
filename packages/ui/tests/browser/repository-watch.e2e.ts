@@ -17,7 +17,8 @@ test("repository watch preferences recover a lost reply and refresh the unread b
     route.fulfill({
       json: {
         authenticated: true,
-        mode: "oidc",
+        account: "01900000-0000-7000-8000-000000000502",
+        mode: "account",
         user: { name: "Bob", subject: "bob", issuer: "https://issuer.test" },
         csrf,
       },
@@ -97,7 +98,8 @@ test("pull request notification settings reload a newer choice before retrying",
     route.fulfill({
       json: {
         authenticated: true,
-        mode: "oidc",
+        account: "01900000-0000-7000-8000-000000000502",
+        mode: "account",
         user: { name: "Bob", subject: "bob", issuer: "https://issuer.test" },
         csrf: "fixture-csrf",
       },

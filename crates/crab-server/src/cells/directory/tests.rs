@@ -70,12 +70,23 @@ async fn directory_profiles_and_command_receipts_survive_native_restart() {
     let address = "127.0.0.1:8788".parse().unwrap();
     let started = runtime::test_node(local.path(), address).await;
     started.client.initialize(Address::Directory).await.unwrap();
+    let profile_key = IdentityKey {
+        issuer: "https://identity.test".into(),
+        subject: "alice".into(),
+    };
+    let account = started
+        .client
+        .command::<RegisterAccounts>(
+            Address::Directory,
+            crate::app::mutation_identity().unwrap(),
+            vec![profile_key.clone()],
+        )
+        .await
+        .unwrap()
+        .output[0];
     let input = CreateProfileInput {
         submission_id: Uuid::now_v7(),
-        identity: IdentityKey {
-            issuer: "https://identity.test".into(),
-            subject: "alice".into(),
-        },
+        account,
         handle: "alice".into(),
         name: "Alice".into(),
     };
@@ -98,7 +109,7 @@ async fn directory_profiles_and_command_receipts_survive_native_restart() {
     };
     let own = restored
         .client
-        .query::<GetOwnProfile>(Address::Directory, Some(created.receipt), input.identity)
+        .query::<GetOwnProfile>(Address::Directory, Some(created.receipt), profile_key)
         .await
         .unwrap();
     assert_eq!(own.output, Some(profile));

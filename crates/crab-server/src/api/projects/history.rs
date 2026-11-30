@@ -1,6 +1,6 @@
 use super::*;
 use crate::api::profiles::attribution::Authors;
-use crate::cells::planning::{Actor, Target};
+use crate::cells::planning::Target;
 
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -30,23 +30,15 @@ pub(super) async fn read(
             .await,
     )?
     .ok_or(Error::NotFound)?;
-    let mut recorded = Vec::new();
-    for event in &history.items {
-        match &event.actor {
-            Actor::Repository { author } => recorded.push(author),
-            Actor::Account { .. } => {
-                return Err(Error::CellContract(
-                    "Repository history has an organization actor",
-                ));
-            }
-        }
-    }
-    let authors = Authors::load(&server, &principal, recorded.into_iter()).await?;
+    let authors = Authors::load(
+        &server,
+        &principal,
+        history.items.iter().map(|event| &event.actor),
+    )
+    .await?;
     let items = history.items.iter().map(|event| {
-        let Actor::Repository { author } = &event.actor else {
-            return Err(Error::CellContract("Repository history has an organization actor"));
-        };
-        let target = match &event.target {
+        let author = &event.actor;
+        let target = match &event.event.target {
             Target::Project => json!({"kind":"project"}),
             Target::Item { id, source } => {
                 if source.as_ref().is_some_and(|source| source.repository != repo.id) {
@@ -56,7 +48,7 @@ pub(super) async fn read(
             }
             _ => return Err(Error::CellContract("Repository history has an organization target")),
         };
-        Ok(json!({"version":event.version,"at_ms":event.at_ms,"actor":authors.view(author),"target":target,"changes":event.changes}))
+        Ok(json!({"version":event.event.version,"at_ms":event.event.at_ms,"actor":authors.view(author),"target":target,"changes":event.event.changes}))
     }).collect::<Result<Vec<_>>>()?;
     // Directory enrichment can outlive a grant; refresh before disclosing history.
     app::membership(&server, &principal, &repo).await?;

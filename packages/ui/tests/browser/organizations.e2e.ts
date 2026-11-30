@@ -93,7 +93,8 @@ async function fixture(page: Page) {
       return route.fulfill({
         json: {
           authenticated: true,
-          mode: "oidc",
+          account: "01900000-0000-7000-8000-000000000501",
+          mode: "account",
           csrf: "csrf",
           user: { issuer: "fixture", subject: "alice", name: "Alice" },
         },
@@ -616,7 +617,7 @@ test("audit filters submit the selected action with a repository name", async ({
   );
 });
 
-test("owners see identity-provider management and blocked access in People", async ({
+test("owners see account-wide suspension and configured grants in People", async ({
   page,
 }) => {
   await fixture(page);
@@ -626,7 +627,6 @@ test("owners see identity-provider management and blocked access in People", asy
       route.fulfill({
         json: {
           account: "suspended",
-          managed: true,
           items: [],
           next: null,
         } satisfies MemberRepositoryAccess,
@@ -636,11 +636,8 @@ test("owners see identity-provider management and blocked access in People", asy
   await page.getByRole("button", { name: "Actions for Alice" }).click();
   await page.getByRole("menuitem", { name: "View repository access" }).click();
   const dialog = page.getByRole("dialog", { name: "Repository access" });
-  await expect(
-    dialog.getByText("Provisioned by identity provider"),
-  ).toBeVisible();
   await expect(dialog.getByRole("alert")).toContainText(
-    "Sign-in and user Git credentials are blocked for this account",
+    "This account is suspended across all sign-in connections",
   );
   await expectNoAccessibilityViolations(page);
 });
@@ -1436,17 +1433,17 @@ test("a 401 from deleted repositories or automation does not trigger an infinite
         json: sessionAuthenticated
           ? {
               authenticated: true,
+              account: null,
               mode: "local",
               user: null,
               csrf: null,
-              can_sign_up: false,
             }
           : {
               authenticated: false,
-              mode: "oidc",
+              account: null,
+              mode: "account",
               user: null,
               csrf: null,
-              can_sign_up: false,
             },
       });
     }

@@ -7,7 +7,7 @@ use crate::{
     auth::Principal,
     cells::repository::{
         GetMergeMethods,
-        push_attribution::{self, Attribution, Authority, Record, RefVersion},
+        push_attribution::{Attribution, Authority, Record, RefVersion},
     },
     repository::Repository,
     server::Server,
@@ -56,14 +56,18 @@ pub(super) async fn record(
             (update.name.clone(), before)
         })
         .collect();
-    let identity = push_attribution::actor(&actor.issuer, &actor.subject);
-    let authority = if predecessors.values().any(Option::is_some)
-        && (principal.is_user()
-            || (principal.is_git() && principal.automation_credential().is_none()))
-    {
-        writer_authority(server, source, actor).await?
-    } else {
-        None
+    let identity = principal
+        .actor_authority()
+        .ok_or(app::Error::SessionRequired)?;
+    let authority = match principal.account_id() {
+        Some(account)
+            if predecessors.values().any(Option::is_some)
+                && (principal.is_user()
+                    || (principal.is_git() && principal.automation_credential().is_none())) =>
+        {
+            writer_authority(server, source, account, actor).await?
+        }
+        _ => None,
     };
     // This attempt has its own identity. A failure before Git saves the plan
     // intent cannot leave evidence that authorizes a later retry by the actor.
@@ -94,6 +98,7 @@ pub(super) async fn record(
 async fn writer_authority(
     server: &Server,
     source: &Repository,
+    account: uuid::Uuid,
     actor: crate::auth::Identity,
 ) -> Result<Option<Authority>> {
     let upstream = source.fork_source(server);
@@ -109,7 +114,7 @@ async fn writer_authority(
     }
     // A private fork shares the upstream organization policy lease. Use the
     // account's durable upstream grant, independent of the fork Git token.
-    let writer = Principal::auto_merge(target.id, actor);
+    let writer = Principal::auto_merge(target.id, account, actor);
     match app::membership(server, &writer, target).await {
         Ok(grant) if grant.principal.can_write(target.id) => Ok(Some(Authority {
             repository: target.id,

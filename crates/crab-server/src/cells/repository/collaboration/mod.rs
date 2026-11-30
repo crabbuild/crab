@@ -28,7 +28,7 @@ pub(crate) use target::Target;
 
 pub(in crate::cells::repository) fn body_written(
     context: &Transaction<'_>,
-    source: &activity::Event,
+    source: &activity::OwnedEvent,
     previous: Option<&str>,
     body: &str,
 ) -> crate::cells::Result<()> {
@@ -37,12 +37,20 @@ pub(in crate::cells::repository) fn body_written(
     }
     // Inline threads record body and suggestion together in their writer.
     if let Some(previous) = previous
-        && !matches!(source.target, Target::PullThread { .. })
+        && !matches!(source.event.target, Target::PullThread { .. })
     {
         edit_history::record(context, source, previous, None)?;
     }
     // Body side effects commit with the same native write and its receipt.
-    attachments::claim(context, source.target, &source.actor, body)?;
+    attachments::claim(
+        context,
+        source.event.target,
+        &super::RepositoryActor {
+            authority: source.authority,
+            attribution: source.event.actor.clone(),
+        },
+        body,
+    )?;
     mentions::record(context, source, previous, body)
 }
 

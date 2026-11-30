@@ -6,15 +6,21 @@ use super::super::{
     },
 };
 use super::*;
+use crate::cells::repository::RepositoryActor;
 use crate::cells::repository::collaboration::submissions::preparation;
 use crate::cells::{RepositoryCell, application::Read};
 use crate::tests::server as fixtures;
 use uuid::Uuid;
-fn actor() -> RepositoryAuthor {
-    RepositoryAuthor {
-        issuer: "https://identity.test".into(),
-        subject: "alice".into(),
-        name: "Alice".into(),
+fn actor() -> RepositoryActor {
+    RepositoryActor {
+        authority: crate::auth::ActorAuthority::Account {
+            account: uuid::Uuid::from_u128(1),
+        },
+        attribution: RepositoryAuthor {
+            issuer: "https://identity.test".into(),
+            subject: "alice".into(),
+            name: "Alice".into(),
+        },
     }
 }
 async fn write<M: Mutation>(cell: &RepositoryCell, input: M::Input) -> M::Output {
@@ -128,7 +134,7 @@ async fn both_discussion_kinds_commit_comment_state_progress_and_activity_once()
         let first = write::<ChangeState>(&cell, command.clone()).await;
         assert_eq!(number(&first), 1);
         let mut replay = command.clone();
-        replay.actor.name = "Renamed actor".into();
+        replay.actor.attribution.name = "Renamed actor".into();
         replay.can_triage = true;
         assert_eq!(number(&write::<ChangeState>(&cell, replay).await), 1);
         let progress = read::<GetMilestone>(&cell, milestone.number).await.unwrap();
@@ -177,7 +183,10 @@ async fn rejection_rolls_back_child_numbers_history_and_search_contributions() {
         let command = input(kind);
         let mut denied = command.clone();
         denied.submission_id = *Uuid::now_v7().as_bytes();
-        denied.actor.subject = "bob".into();
+        denied.actor.attribution.subject = "bob".into();
+        denied.actor.authority = crate::auth::ActorAuthority::Account {
+            account: Uuid::from_u128(2),
+        };
         denied.body = Some("orphanneedle".into());
         assert!(matches!(
             write::<ChangeState>(&cell, denied.clone()).await,

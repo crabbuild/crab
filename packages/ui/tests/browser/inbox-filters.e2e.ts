@@ -14,6 +14,7 @@ test("saved filters combine criteria and recover from a stale edit on mobile", a
     route.fulfill({
       json: {
         authenticated: true,
+        account: "01900000-0000-7000-8000-000000000502",
         user: { name: "Bob", subject: "bob" },
         csrf: "fixture-csrf",
       },

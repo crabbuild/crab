@@ -2,11 +2,51 @@ use super::*;
 use crate::cells::{Address, runtime};
 use cellar::sdk::{NodeOutcome, ShutdownMode};
 
+mod version_two;
+
+// The retained request payload is independent of the current UUID command.
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(in crate::cells::directory) struct RetainedProfileInput {
+    submission_id: Uuid,
+    identity: IdentityKey,
+    handle: String,
+    name: String,
+}
+pub(in crate::cells::directory) use version_two::SeedVersionTwo;
+
+pub(in crate::cells::directory) struct MarkPriorMigration;
+impl Mutation for MarkPriorMigration {
+    const CLASS: &'static str = super::super::CLASS;
+    const ID: u32 = 65_530;
+    type Input = ();
+    type Output = ();
+    fn execute(context: &mut Transaction<'_>, _: ()) -> Result<MutationResult<()>> {
+        // Match the tagged migrator's first committed frame: renamed sources
+        // remain populated, and the destination contains its first 100 actors.
+        context.query("ALTER TABLE actors RENAME TO directory_v1_actors", &[])?;
+        context.query(
+            "ALTER TABLE actor_submissions RENAME TO directory_v1_submissions",
+            &[],
+        )?;
+        context.install_schema(include_str!("version_two_accounts.sql"))?;
+        context.query("INSERT INTO accounts(id, issuer, subject, created_at_ms) SELECT id, issuer, subject, created_at_ms FROM directory_v1_actors ORDER BY id LIMIT 100", &[])?;
+        context.query("INSERT INTO profiles(id, handle, name, version, created_at_ms, updated_at_ms) SELECT id, handle, name, version, created_at_ms, updated_at_ms FROM directory_v1_actors ORDER BY id LIMIT 100", &[])?;
+        context.query("INSERT INTO profile_submissions SELECT * FROM directory_v1_submissions WHERE actor_id IN (SELECT id FROM accounts)", &[])?;
+        context.put_document(
+            "directory/migration/v2",
+            &serde_json::json!({"after": Uuid::from_u128(100), "copied": 100}),
+        )?;
+        advance(context)?;
+        Ok(MutationResult::Success(()))
+    }
+}
+
 pub(in crate::cells::directory) struct SeedVersionOne;
 impl Mutation for SeedVersionOne {
     const CLASS: &'static str = super::super::CLASS;
     const ID: u32 = 65_533;
-    type Input = Vec<CreateProfileInput>;
+    type Input = Vec<RetainedProfileInput>;
     type Output = Vec<ActorProfile>;
     fn execute(
         context: &mut Transaction<'_>,
@@ -15,6 +55,7 @@ impl Mutation for SeedVersionOne {
         for table in [
             "profile_submissions",
             "profiles",
+            "account_origins",
             "accounts",
             "directory_identity",
             "directory_command_receipts",
@@ -65,6 +106,7 @@ pub(in crate::cells::directory) struct SourceSnapshot {
     tables: Vec<String>,
     actors: i64,
     progress: bool,
+    prior_migration: Option<Value>,
 }
 pub(in crate::cells::directory) struct InspectSource;
 impl Read for InspectSource {
@@ -85,7 +127,12 @@ impl Read for InspectSource {
                 _ => Err(Error::Invalid("migration fixture table record is invalid")),
             })
             .collect::<Result<Vec<_>>>()?;
-        let rows = context.query("SELECT count(*) FROM actors", &[])?;
+        let source = if tables.iter().any(|table| table == "directory_v1_actors") {
+            "directory_v1_actors"
+        } else {
+            "actors"
+        };
+        let rows = context.query(&format!("SELECT count(*) FROM {source}"), &[])?;
         let Some([SqlValue::Integer(actors)]) = rows.rows.first().map(Vec::as_slice) else {
             return Err(Error::Invalid("migration fixture count is invalid"));
         };
@@ -93,6 +140,7 @@ impl Read for InspectSource {
             tables,
             actors: *actors,
             progress: context.document::<Progress>(PROGRESS)?.is_some(),
+            prior_migration: context.document("directory/migration/v2")?,
         })
     }
 }
@@ -111,12 +159,18 @@ async fn stop(node: cellar::sdk::Node) {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn bounded_directory_upgrade_preserves_profiles_submissions_and_progress_across_restart() {
+    for source_format in [1, 2] {
+        verify_bounded_upgrade(source_format).await;
+    }
+}
+
+async fn verify_bounded_upgrade(source_format: u64) {
     let local = tempfile::tempdir().unwrap();
     let address = "127.0.0.1:8788".parse().unwrap();
     let started = runtime::test_node(local.path(), address).await;
     started.client.initialize(Address::Directory).await.unwrap();
     let inputs: Vec<_> = (0..103)
-        .map(|index| CreateProfileInput {
+        .map(|index| RetainedProfileInput {
             submission_id: Uuid::from_u128(10_000 + index),
             identity: IdentityKey {
                 issuer: "https://identity.test".into(),
@@ -126,16 +180,29 @@ async fn bounded_directory_upgrade_preserves_profiles_submissions_and_progress_a
             name: format!("Person {index}"),
         })
         .collect();
-    let seeded = started
-        .client
-        .command::<SeedVersionOne>(
-            Address::Directory,
-            crate::app::mutation_identity().unwrap(),
-            inputs.clone(),
-        )
-        .await
-        .unwrap()
-        .output;
+    let seeded = if source_format == 1 {
+        started
+            .client
+            .command::<SeedVersionOne>(
+                Address::Directory,
+                crate::app::mutation_identity().unwrap(),
+                inputs.clone(),
+            )
+            .await
+            .unwrap()
+            .output
+    } else {
+        started
+            .client
+            .command::<SeedVersionTwo>(
+                Address::Directory,
+                crate::app::mutation_identity().unwrap(),
+                inputs.clone(),
+            )
+            .await
+            .unwrap()
+            .output
+    };
     let status = started
         .client
         .query::<GetDirectoryState>(Address::Directory, None, ())
@@ -144,8 +211,8 @@ async fn bounded_directory_upgrade_preserves_profiles_submissions_and_progress_a
     assert_eq!(
         status.output,
         DirectoryState::Outdated {
-            format: 1,
-            required_format: 2
+            format: source_format,
+            required_format: SCHEMA_FORMAT
         }
     );
     assert!(matches!(
@@ -196,7 +263,10 @@ async fn bounded_directory_upgrade_preserves_profiles_submissions_and_progress_a
         .unwrap();
     assert!(matches!(
         last.output,
-        DirectoryState::Ready { format: 2, .. }
+        DirectoryState::Ready {
+            format: SCHEMA_FORMAT,
+            ..
+        }
     ));
     for index in [0, 99, 100, 102] {
         let profile = restored
@@ -216,7 +286,12 @@ async fn bounded_directory_upgrade_preserves_profiles_submissions_and_progress_a
             .command::<CreateProfile>(
                 Address::Directory,
                 crate::app::mutation_identity().unwrap(),
-                inputs[index].clone(),
+                CreateProfileInput {
+                    submission_id: inputs[index].submission_id,
+                    account: profile.id,
+                    handle: inputs[index].handle.clone(),
+                    name: inputs[index].name.clone(),
+                },
             )
             .await
             .unwrap()
@@ -245,6 +320,29 @@ async fn bounded_directory_upgrade_preserves_profiles_submissions_and_progress_a
             .map(|profile| profile.id)
             .collect::<Vec<_>>()
     );
+    if source_format == 2 {
+        let identity = version_two::unprofiled_identity();
+        let account = restored
+            .client
+            .command::<RegisterAccounts>(
+                Address::Directory,
+                crate::app::mutation_identity().unwrap(),
+                vec![identity.clone()],
+            )
+            .await
+            .unwrap()
+            .output;
+        assert_eq!(account, vec![version_two::UNPROFILED_ACCOUNT]);
+        assert!(
+            restored
+                .client
+                .query::<GetOwnProfile>(Address::Directory, None, identity)
+                .await
+                .unwrap()
+                .output
+                .is_none()
+        );
+    }
     let repeated = restored
         .client
         .command::<MigrateDirectory>(
@@ -259,6 +357,72 @@ async fn bounded_directory_upgrade_preserves_profiles_submissions_and_progress_a
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn pending_tagged_migration_is_refused_without_changing_its_source() {
+    let local = tempfile::tempdir().unwrap();
+    let started = runtime::test_node(local.path(), "127.0.0.1:8788".parse().unwrap()).await;
+    started.client.initialize(Address::Directory).await.unwrap();
+    started
+        .client
+        .command::<SeedVersionOne>(
+            Address::Directory,
+            crate::app::mutation_identity().unwrap(),
+            (0..101)
+                .map(|index| RetainedProfileInput {
+                    submission_id: Uuid::now_v7(),
+                    identity: IdentityKey {
+                        issuer: "https://identity.test".into(),
+                        subject: index.to_string(),
+                    },
+                    handle: format!("person-{index}"),
+                    name: "Person".into(),
+                })
+                .collect(),
+        )
+        .await
+        .unwrap();
+    started
+        .client
+        .command::<MarkPriorMigration>(
+            Address::Directory,
+            crate::app::mutation_identity().unwrap(),
+            (),
+        )
+        .await
+        .unwrap();
+    let before = started
+        .client
+        .query::<InspectSource>(Address::Directory, None, ())
+        .await
+        .unwrap();
+    let result = started
+        .client
+        .command::<MigrateDirectory>(
+            Address::Directory,
+            crate::app::mutation_identity().unwrap(),
+            (),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        result.output,
+        DirectoryState::PriorMigrationPending {
+            format: 1,
+            required_format: SCHEMA_FORMAT
+        }
+    );
+    let after = started
+        .client
+        .query::<InspectSource>(Address::Directory, None, ())
+        .await
+        .unwrap();
+    assert_eq!(
+        (after.output, after.receipt),
+        (before.output, before.receipt)
+    );
+    stop(started.node).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn invalid_legacy_profile_rolls_back_schema_preparation_and_the_whole_copy_batch() {
     let local = tempfile::tempdir().unwrap();
     let started = runtime::test_node(local.path(), "127.0.0.1:8788".parse().unwrap()).await;
@@ -266,7 +430,7 @@ async fn invalid_legacy_profile_rolls_back_schema_preparation_and_the_whole_copy
     let inputs = ["valid", "invalid--handle"]
         .into_iter()
         .enumerate()
-        .map(|(index, handle)| CreateProfileInput {
+        .map(|(index, handle)| RetainedProfileInput {
             submission_id: Uuid::now_v7(),
             identity: IdentityKey {
                 issuer: "https://identity.test".into(),
@@ -319,7 +483,7 @@ async fn maximum_width_legacy_identities_fit_the_migration_batch_byte_gate() {
     let started = runtime::test_node(local.path(), "127.0.0.1:8788".parse().unwrap()).await;
     started.client.initialize(Address::Directory).await.unwrap();
     let inputs: Vec<_> = (0..100)
-        .map(|index| CreateProfileInput {
+        .map(|index| RetainedProfileInput {
             submission_id: Uuid::now_v7(),
             identity: IdentityKey {
                 issuer: "🦀".repeat(4096),
@@ -361,7 +525,10 @@ async fn maximum_width_legacy_identities_fit_the_migration_batch_byte_gate() {
         .unwrap();
     assert!(matches!(
         last.output,
-        DirectoryState::Ready { format: 2, .. }
+        DirectoryState::Ready {
+            format: SCHEMA_FORMAT,
+            ..
+        }
     ));
     let profile = started
         .client
@@ -372,4 +539,89 @@ async fn maximum_width_legacy_identities_fit_the_migration_batch_byte_gate() {
         .unwrap();
     assert_eq!(profile, profiles[0]);
     stop(started.node).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn retained_profile_submission_replays_after_an_account_uuid_edit() {
+    for source_format in [1, 2] {
+        let local = tempfile::tempdir().unwrap();
+        let started = runtime::test_node(local.path(), "127.0.0.1:8788".parse().unwrap()).await;
+        started.client.initialize(Address::Directory).await.unwrap();
+        let input = RetainedProfileInput {
+            submission_id: Uuid::now_v7(),
+            identity: IdentityKey {
+                issuer: "https://retained.test".into(),
+                subject: "account".into(),
+            },
+            handle: "original".into(),
+            name: "Original".into(),
+        };
+        let source = if source_format == 1 {
+            started
+                .client
+                .command::<SeedVersionOne>(
+                    Address::Directory,
+                    crate::app::mutation_identity().unwrap(),
+                    vec![input.clone()],
+                )
+                .await
+                .unwrap()
+                .output
+        } else {
+            started
+                .client
+                .command::<SeedVersionTwo>(
+                    Address::Directory,
+                    crate::app::mutation_identity().unwrap(),
+                    vec![input.clone()],
+                )
+                .await
+                .unwrap()
+                .output
+        };
+        started
+            .client
+            .command::<MigrateDirectory>(
+                Address::Directory,
+                crate::app::mutation_identity().unwrap(),
+                (),
+            )
+            .await
+            .unwrap();
+        let edited = started
+            .client
+            .command::<EditProfile>(
+                Address::Directory,
+                crate::app::mutation_identity().unwrap(),
+                EditProfileInput {
+                    account: source[0].id,
+                    version: source[0].version,
+                    handle: "renamed".into(),
+                    name: "New name".into(),
+                },
+            )
+            .await
+            .unwrap()
+            .output;
+        let ProfileOutcome::Saved(_) = &edited else {
+            panic!("profile edit failed");
+        };
+        let replay = started
+            .client
+            .command::<CreateProfile>(
+                Address::Directory,
+                crate::app::mutation_identity().unwrap(),
+                CreateProfileInput {
+                    submission_id: input.submission_id,
+                    account: source[0].id,
+                    handle: input.handle,
+                    name: input.name,
+                },
+            )
+            .await
+            .unwrap()
+            .output;
+        assert_eq!(replay, edited);
+        stop(started.node).await;
+    }
 }

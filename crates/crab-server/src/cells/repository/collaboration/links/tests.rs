@@ -1,14 +1,20 @@
 use super::*;
+use crate::cells::repository::RepositoryActor;
 use crate::cells::repository::*;
 use crate::cells::{MutationIdentity, RepositoryCell};
 use crate::tests::server as fixtures;
 use uuid::Uuid;
 
-fn actor() -> RepositoryAuthor {
-    RepositoryAuthor {
-        issuer: "https://identity.test".into(),
-        subject: "alice".into(),
-        name: "Alice".into(),
+fn actor() -> RepositoryActor {
+    RepositoryActor {
+        authority: crate::auth::ActorAuthority::Account {
+            account: uuid::Uuid::from_u128(1),
+        },
+        attribution: RepositoryAuthor {
+            issuer: "https://identity.test".into(),
+            subject: "alice".into(),
+            name: "Alice".into(),
+        },
     }
 }
 fn identity() -> MutationIdentity {
@@ -95,7 +101,7 @@ async fn list(
         .output
         .unwrap()
 }
-async fn activity(cell: &RepositoryCell, subject: Option<Subject>) -> Vec<activity::Event> {
+async fn activity(cell: &RepositoryCell, subject: Option<Subject>) -> Vec<activity::OwnedEvent> {
     cell.client
         .query::<activity::ListActivity>(
             &cell.target,
@@ -150,9 +156,10 @@ async fn opening_a_pull_promotes_only_matching_active_or_committed_branch_links(
                 branch: branch(repository),
                 commit: "a".repeat(40),
                 actor: crate::cells::directory::IdentityKey {
-                    issuer: actor().issuer,
-                    subject: actor().subject
+                    issuer: actor().attribution.issuer,
+                    subject: actor().attribution.subject
                 },
+                authority: actor().authority,
                 target_epoch: 0,
             }
         )
@@ -280,7 +287,7 @@ async fn links_are_bidirectional_versioned_and_record_one_event_in_both_timeline
     assert_eq!(a[0], b[0]);
     assert_eq!(activity(&cell, None).await.len(), 3);
     assert!(matches!(
-        a[0].action,
+        a[0].event.action,
         activity::Action::IssueLinked { number: 1, .. }
     ));
     assert!(matches!(
@@ -448,6 +455,17 @@ async fn merge_completion_closes_captured_issues_once() {
         bypass_rulesets: Vec::new(),
         tested_candidate: false,
     };
+    assert!(matches!(
+        write::<ReservePullMerge>(
+            &cell,
+            ReservePullMergeInput {
+                pull: 1,
+                merge: merge.clone()
+            }
+        )
+        .await,
+        ReservePullMergeOutcome::Reserved(_)
+    ));
     let transition = |transition| TransitionPullMergeInput {
         pull: 1,
         merge: merge.clone(),
@@ -501,7 +519,7 @@ async fn merge_completion_closes_captured_issues_once() {
         history
             .iter()
             .filter(|event| matches!(
-                event.action,
+                event.event.action,
                 activity::Action::IssueClosed { pull: Some(1), .. }
             ))
             .count(),

@@ -1,7 +1,8 @@
 use serde::{Deserialize, Serialize};
 
 use super::super::{
-    RepositoryAuthor, SqlValue, Transaction, integer, result_text, validate_number,
+    RepositoryActor, RepositoryAuthor, SqlValue, Transaction, actors, integer, result_text,
+    validate_number,
 };
 use super::{Subject, SubjectKind};
 
@@ -18,7 +19,7 @@ pub(crate) enum Target {
 }
 
 impl Target {
-    pub(super) fn validate(self) -> crate::cells::Result<()> {
+    pub(in crate::cells::repository) fn validate(self) -> crate::cells::Result<()> {
         validate_number(self.subject().number)?;
         match self {
             Self::Issue { .. } | Self::Pull { .. } => Ok(()),
@@ -50,7 +51,7 @@ impl Target {
         }
     }
 
-    pub(super) fn key(self) -> String {
+    pub(in crate::cells::repository) fn key(self) -> String {
         let root = self.subject().key();
         match self {
             Self::Issue { .. } | Self::Pull { .. } => root,
@@ -75,14 +76,18 @@ impl Target {
     pub(super) fn author(
         self,
         context: &Transaction<'_>,
-    ) -> crate::cells::Result<Option<RepositoryAuthor>> {
+    ) -> crate::cells::Result<Option<RepositoryActor>> {
         let row = self.select(context, "author_issuer, author_subject, author_name")?;
         row.map(|row| {
-            Ok(RepositoryAuthor {
-                issuer: result_text(&row, 0)?.to_owned(),
-                subject: result_text(&row, 1)?.to_owned(),
-                name: result_text(&row, 2)?.to_owned(),
-            })
+            actors::load(
+                context,
+                &actors::ActorAddress::Resource { target: self },
+                &RepositoryAuthor {
+                    issuer: result_text(&row, 0)?.to_owned(),
+                    subject: result_text(&row, 1)?.to_owned(),
+                    name: result_text(&row, 2)?.to_owned(),
+                },
+            )
         })
         .transpose()
     }

@@ -169,7 +169,7 @@ async fn authority(
     else {
         return Ok(None);
     };
-    match organizations::actor(server, principal).await {
+    match organizations::actor(server, principal, organization).await {
         Ok(actor) => Ok(Some((organization, actor))),
         Err(Error::NotFound) => Ok(None),
         Err(error) => Err(error),

@@ -148,8 +148,8 @@ async fn native_browser_merge_when_ready_queues_and_publishes_the_tested_head() 
         &alice,
         json!({
             "expected_revision":revision,"members":[
-                {"subject":"alice-id","name":"Alice","access":"admin"},
-                {"subject":"bob-id","name":"Bob","access":"write"}],"groups":[]
+                {"account":h.account_id("alice-id").await,"name":"Alice","access":"admin"},
+                {"account":h.account_id("bob-id").await,"name":"Bob","access":"write"}],"groups":[]
         }),
     )
     .await

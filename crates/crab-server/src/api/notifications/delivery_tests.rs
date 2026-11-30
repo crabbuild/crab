@@ -43,7 +43,7 @@ async fn issue_transfer_notices_follow_membership_in_both_repositories() {
     }
     let catalog = h.server.catalog().unwrap();
     let admin = RepositoryMember {
-        subject: "alice-id".into(),
+        account: h.account_id("alice-id").await,
         name: "Alice".into(),
         access: RepositoryAccess::Admin,
     };
@@ -54,12 +54,12 @@ async fn issue_transfer_notices_follow_membership_in_both_repositories() {
             vec![
                 admin.clone(),
                 RepositoryMember {
-                    subject: "bob-id".into(),
+                    account: h.account_id("bob-id").await,
                     name: "Bob".into(),
                     access: RepositoryAccess::Read,
                 },
                 RepositoryMember {
-                    subject: "outsider-id".into(),
+                    account: h.account_id("outsider-id").await,
                     name: "Outside reader".into(),
                     access: RepositoryAccess::Read,
                 },
@@ -445,7 +445,7 @@ async fn inbox_delivers_a_review_request_and_mention_to_the_current_member() {
             "team",
             "private",
             vec![RepositoryMember {
-                subject: "alice-id".into(),
+                account: h.account_id("alice-id").await,
                 name: "Alice".into(),
                 access: RepositoryAccess::Admin,
             }],

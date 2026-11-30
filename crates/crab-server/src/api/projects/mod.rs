@@ -339,7 +339,7 @@ async fn submit(
             Error::ProjectPermission
         });
     }
-    let actor = app::actor(&principal)?;
+    let actor = app::repository_actor(&current.principal)?;
     let type_id = match &input.command {
         Command::CreateIssue { type_id, .. } if !cancel => *type_id,
         _ => None,
@@ -347,7 +347,7 @@ async fn submit(
     let mut request = Request {
         request_id: input.request_id,
         command: input.command,
-        actor: (&actor).into(),
+        actor,
         can_write,
         can_triage: !can_write && can_triage,
         issue_type: None,

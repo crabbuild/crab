@@ -6,7 +6,7 @@ const PAGE_SIZE: usize = 16;
 pub(crate) struct MergedPullForRelease {
     pub number: u64,
     pub title: String,
-    pub author: RepositoryAuthor,
+    pub author: RepositoryActor,
     pub commit_oid: String,
     pub label_ids: Vec<u64>,
 }
@@ -37,13 +37,26 @@ impl Read for ListMergedPullsForRelease {
             .rows
             .iter()
             .map(|row| {
-                let merged: PullMerge = storage::decode_optional_record(&row[5])?.ok_or(
-                    crate::cells::Error::Invalid("Merged pull request has no completed merge"),
-                )?;
+                let merged: PullMerge = storage::decode_optional_record(
+                    context,
+                    result_u64_from_row(row, 0)?,
+                    &row[5],
+                )?
+                .ok_or(crate::cells::Error::Invalid(
+                    "Merged pull request has no completed merge",
+                ))?;
                 Ok(MergedPullForRelease {
                     number: result_u64_from_row(row, 0)?,
                     title: result_text(row, 1)?,
-                    author: author_from_row(row, 2)?,
+                    author: actors::load(
+                        context,
+                        &actors::ActorAddress::Resource {
+                            target: collaboration::Target::Pull {
+                                number: result_u64_from_row(row, 0)?,
+                            },
+                        },
+                        &author_from_row(row, 2)?,
+                    )?,
                     commit_oid: merged.commit_oid,
                     label_ids: decode_label_ids(result_blob(row, 6)?)?,
                 })
@@ -79,6 +92,12 @@ impl Mutation for SeedHistoricalMerges {
         // Use the fixture's original completed merge so each historical row
         // carries a valid record for a real commit. Batches leave the normal
         // discussion-index work limit in force.
+        let source = load_pull(context, 1)?.ok_or(crate::cells::Error::Invalid(
+            "Historical fixture source pull is missing",
+        ))?;
+        let merged = source.merge.as_ref().ok_or(crate::cells::Error::Invalid(
+            "Historical fixture source merge is missing",
+        ))?;
         let bounds = vec![integer(first)?, integer(first + Self::BATCH as u64 - 1)?];
         let rows = context.sql(&SqlBatch {
             statements: vec![
@@ -102,6 +121,23 @@ impl Mutation for SeedHistoricalMerges {
             ],
         })?;
         assert_eq!(rows[1].rows_affected, Self::BATCH as u64);
+        for number in first..first + Self::BATCH as u64 {
+            actors::bind(
+                context,
+                &actors::ActorAddress::Resource {
+                    target: collaboration::Target::Pull { number },
+                },
+                &source.author,
+            )?;
+            actors::bind(
+                context,
+                &actors::ActorAddress::Merge {
+                    pull: number,
+                    request: uuid::Uuid::from_bytes(merged.request_id),
+                },
+                &merged.author,
+            )?;
+        }
         advance_revision(context)?;
         Ok(MutationResult::Success(()))
     }

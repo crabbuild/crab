@@ -6,11 +6,21 @@ pub(crate) struct RepositoryAuthor {
     pub name: String,
 }
 
+impl From<&RepositoryAuthor> for crate::auth::Identity {
+    fn from(value: &RepositoryAuthor) -> Self {
+        Self {
+            issuer: value.issuer.clone(),
+            subject: value.subject.clone(),
+            name: value.name.clone(),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct CommitStatusRecord {
     pub number: u64,
     pub submission_id: [u8; 16],
-    pub author: RepositoryAuthor,
+    pub author: RepositoryActor,
     pub oid: String,
     pub context: String,
     pub state: u8,
@@ -22,7 +32,7 @@ pub(crate) struct CommitStatusRecord {
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct CreateCommitStatusInput {
     pub submission_id: [u8; 16],
-    pub author: RepositoryAuthor,
+    pub author: RepositoryActor,
     pub oid: String,
     pub context: String,
     pub state: u8,
@@ -68,7 +78,7 @@ pub(crate) struct LabelCatalog {
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct CreateLabelInput {
     pub submission_id: [u8; 16],
-    pub author: RepositoryAuthor,
+    pub author: RepositoryActor,
     pub name: String,
     pub color: String,
     pub description: Option<String>,
@@ -120,7 +130,7 @@ pub(crate) enum DeleteLabelOutcome {
 pub(crate) struct CreateIssueInput {
     pub metadata: super::collaboration::creation::Input,
     pub submission_id: [u8; 16],
-    pub author: RepositoryAuthor,
+    pub author: RepositoryActor,
     pub title: String,
     pub body: String,
 }
@@ -137,7 +147,7 @@ pub(crate) enum CreateIssueOutcome {
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct IssueRecord {
     pub number: u64,
-    pub author: RepositoryAuthor,
+    pub author: RepositoryActor,
     pub title: String,
     pub body: String,
     pub state: u8,
@@ -156,7 +166,7 @@ pub(crate) struct CreateCommentInput {
     pub can_mark_duplicate: bool,
     pub submission_id: [u8; 16],
     pub issue: u64,
-    pub author: RepositoryAuthor,
+    pub author: RepositoryActor,
     pub body: String,
 }
 
@@ -164,7 +174,7 @@ pub(crate) struct CreateCommentInput {
 pub(crate) struct CommentRecord {
     pub issue: u64,
     pub number: u64,
-    pub author: RepositoryAuthor,
+    pub author: RepositoryActor,
     pub body: String,
     pub version: u64,
     pub created_at_ms: u64,
@@ -192,7 +202,7 @@ pub(crate) struct UpdateIssueInput {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub state_reason: Option<super::issues::lifecycle::Reason>,
     pub number: u64,
-    pub actor: RepositoryAuthor,
+    pub actor: RepositoryActor,
     pub can_triage: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub can_moderate: bool,
@@ -220,7 +230,7 @@ pub(crate) enum UpdateIssueOutcome {
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct UpdateCommentInput {
     pub key: CommentKey,
-    pub actor: RepositoryAuthor,
+    pub actor: RepositoryActor,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub can_moderate: bool,
     pub version: u64,
@@ -245,7 +255,7 @@ pub(crate) struct IssueSummary {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub blocked: bool,
     pub number: u64,
-    pub author: RepositoryAuthor,
+    pub author: RepositoryActor,
     pub title: String,
     pub state: u8,
     pub label_ids: Vec<u64>,
@@ -271,4 +281,30 @@ pub(crate) enum CommentPage {
         next: Option<u64>,
     },
     IssueNotFound,
+}
+
+#[derive(Clone, Debug, serde::Deserialize, serde::Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RepositoryActor {
+    pub authority: crate::auth::ActorAuthority,
+    pub attribution: RepositoryAuthor,
+}
+
+impl RepositoryActor {
+    /// Reference a human recipient by account without asserting provider authentication.
+    pub(crate) fn account_recipient(
+        account: uuid::Uuid,
+        name: String,
+    ) -> crate::cells::Result<Self> {
+        let actor = Self {
+            authority: crate::auth::ActorAuthority::Account { account },
+            attribution: RepositoryAuthor {
+                issuer: "urn:crab:account".into(),
+                subject: account.to_string(),
+                name,
+            },
+        };
+        super::actors::validate(&actor)?;
+        Ok(actor)
+    }
 }

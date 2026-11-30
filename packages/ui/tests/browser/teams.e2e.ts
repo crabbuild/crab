@@ -189,6 +189,7 @@ async function fixture(page: Page, local = false) {
     policy: TeamPolicy;
     reviewRouting: Map<string, ReviewRoutingSettings>;
     lost: boolean;
+    hold?: Promise<void>;
     denied: boolean;
     revoked: boolean;
     conflict: boolean;
@@ -245,6 +246,7 @@ async function fixture(page: Page, local = false) {
       return route.fulfill({
         json: {
           authenticated: true,
+          account: local ? null : state.account === "alice" ? alice : bob,
           mode: local ? "local" : "oidc",
           csrf: local ? null : "csrf",
           user: local
@@ -459,6 +461,11 @@ async function fixture(page: Page, local = false) {
       if (state.lost) {
         state.lost = false;
         return route.abort("failed");
+      }
+      if (state.hold) {
+        const held = state.hold;
+        state.hold = undefined;
+        await held;
       }
       return route.fulfill({ json: receipt });
     }
@@ -896,4 +903,47 @@ test("local operator identity can create teams and search the native listing", a
   await expect(
     page.getByRole("link", { name: "Platform team", exact: true }),
   ).toBeVisible();
+});
+
+test("a late team acknowledgement stays with its original account across read-scope resets", async ({
+  page,
+}) => {
+  const state = await fixture(page);
+  await page.goto(`${root}?tab=teams`);
+  let release: () => void = () => undefined;
+  state.hold = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  await create(page, "Private late acknowledgement");
+  await expect.poll(() => state.writes.length).toBe(1);
+  state.account = "bob";
+  await page.evaluate(() =>
+    window.dispatchEvent(new Event("crab-session-expired")),
+  );
+  await expect(
+    page.getByText(
+      "Sign in with the account that started the team submission",
+      { exact: false },
+    ),
+  ).toBeVisible();
+  release();
+  await expect(
+    page.getByText(
+      "Sign in with the account that started the team submission",
+      { exact: false },
+    ),
+  ).toHaveCount(0);
+  await expect(
+    page.getByRole("status", { name: "Team submission result" }),
+  ).toHaveCount(0);
+  expect(state.writes).toHaveLength(1);
+  expect(state.teams).toHaveLength(1);
+  state.account = "alice";
+  await page.evaluate(() =>
+    window.dispatchEvent(new Event("crab-session-expired")),
+  );
+  await expect(
+    page.getByRole("status", { name: "Team submission result" }),
+  ).toContainText("Create team completed.");
+  expect(state.writes).toHaveLength(1);
 });

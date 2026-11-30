@@ -55,6 +55,9 @@ impl CatalogStore {
             Err(error) => return Err(error.into()),
         };
         let schema: CatalogSchema = serde_json::from_slice(&body)?;
+        if schema.schema_version == 3 {
+            return Err(CatalogError::AccountPreparationRequired);
+        }
         if schema.schema_version != SCHEMA_VERSION {
             return Err(CatalogError::Invalid("unsupported catalog schema"));
         }

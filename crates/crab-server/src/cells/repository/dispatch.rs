@@ -26,7 +26,11 @@ pub(in crate::cells) fn dispatch_mutation(
         || id == issues::lifecycle::PrepareIssueLifecycle::ID
         || id == PreparePullLifecycle::ID
         || id == review_dismissals::PrepareReviewState::ID
-        || id == collaboration::submissions::preparation::Prepare::ID;
+        || id == collaboration::submissions::preparation::Prepare::ID
+        || id == worker_accounts::Prepare::ID
+        || id == actors::preparation::Prepare::ID
+        || id == actors::preparation::Certify::ID
+        || id == watches::preparation::Prepare::ID;
     // Check reports and Git push attribution have independent storage. They
     // can commit while the discussion index is being prepared.
     let maintenance = maintenance
@@ -41,6 +45,12 @@ pub(in crate::cells) fn dispatch_mutation(
     #[cfg(test)]
     let maintenance = maintenance
         || id == projects::tests::Historical::ID
+        || id == collaboration::creation::tests::LegacySubmissionReceipt::ID
+        || id == commit_closures::tests::Edit::ID
+        || id == actors::tests::EditFixture::ID
+        || id == QualifyLegacyMergeReservation::ID
+        || id == pulls::authority_tests::ReapplyDecision::ID
+        || id == watches::preparation::tests::SeedRetained::ID
         || id == assignments::migration::tests::SeedSubjects::ID
         || id == reviewers::tests::PreviousIndex::ID
         || id == rollups::tests::PreviousFormat::ID
@@ -61,6 +71,45 @@ pub(in crate::cells) fn dispatch_mutation(
         search::index::ensure_ready(context)?;
     }
     let result = match id {
+        #[cfg(test)]
+        QualifyLegacyMergeReservation::ID => {
+            invoke_mutation::<QualifyLegacyMergeReservation>(context, input)
+        }
+        #[cfg(test)]
+        collaboration::creation::tests::LegacySubmissionReceipt::ID => invoke_mutation::<
+            collaboration::creation::tests::LegacySubmissionReceipt,
+        >(context, input),
+        #[cfg(test)]
+        commit_closures::tests::Edit::ID => {
+            invoke_mutation::<commit_closures::tests::Edit>(context, input)
+        }
+        #[cfg(test)]
+        actors::tests::EditFixture::ID => {
+            invoke_mutation::<actors::tests::EditFixture>(context, input)
+        }
+        #[cfg(test)]
+        pulls::authority_tests::ReapplyDecision::ID => {
+            invoke_mutation::<pulls::authority_tests::ReapplyDecision>(context, input)
+        }
+        #[cfg(test)]
+        collaboration::watches::preparation::tests::SeedRetained::ID => invoke_mutation::<
+            collaboration::watches::preparation::tests::SeedRetained,
+        >(context, input),
+
+        actors::preparation::Prepare::ID => {
+            invoke_mutation::<actors::preparation::Prepare>(context, input)
+        }
+        actors::preparation::Certify::ID => {
+            invoke_mutation::<actors::preparation::Certify>(context, input)
+        }
+        watches::preparation::Prepare::ID => {
+            invoke_mutation::<watches::preparation::Prepare>(context, input)
+        }
+        worker_accounts::Prepare::ID => invoke_mutation::<worker_accounts::Prepare>(context, input),
+        #[cfg(test)]
+        worker_accounts::tests::Seed::ID => {
+            invoke_mutation::<worker_accounts::tests::Seed>(context, input)
+        }
         stars::Set::ID => invoke_mutation::<stars::Set>(context, input),
         <issues::transfer::Stage as Mutation>::ID => {
             invoke_mutation::<issues::transfer::Stage>(context, input)
@@ -380,6 +429,34 @@ pub(in crate::cells) fn dispatch_read(
     input: serde_json::Value,
 ) -> crate::cells::Result<serde_json::Value> {
     match id {
+        #[cfg(test)]
+        ReadMergeQualification::ID => invoke_read::<ReadMergeQualification>(context, input),
+        #[cfg(test)]
+        review_requests::tests::ByOwner::ID => {
+            invoke_read::<review_requests::tests::ByOwner>(context, input)
+        }
+        #[cfg(test)]
+        commit_closures::tests::Inspect::ID => {
+            invoke_read::<commit_closures::tests::Inspect>(context, input)
+        }
+        #[cfg(test)]
+        collaboration::watches::preparation::tests::ReadOriginal::ID => {
+            invoke_read::<collaboration::watches::preparation::tests::ReadOriginal>(context, input)
+        }
+
+        #[cfg(test)]
+        actors::tests::InspectRetained::ID => {
+            invoke_read::<actors::tests::InspectRetained>(context, input)
+        }
+        #[cfg(test)]
+        actors::tests::ReadFixture::ID => invoke_read::<actors::tests::ReadFixture>(context, input),
+
+        worker_accounts::Inspect::ID => invoke_read::<worker_accounts::Inspect>(context, input),
+        worker_accounts::Audit::ID => invoke_read::<worker_accounts::Audit>(context, input),
+        #[cfg(test)]
+        worker_accounts::tests::Raw::ID => {
+            invoke_read::<worker_accounts::tests::Raw>(context, input)
+        }
         stars::Get::ID => invoke_read::<stars::Get>(context, input),
         recent_pushes::List::ID => invoke_read::<recent_pushes::List>(context, input),
         push_attribution::Verify::ID => invoke_read::<push_attribution::Verify>(context, input),
@@ -394,6 +471,19 @@ pub(in crate::cells) fn dispatch_read(
         attachments::Due::ID => invoke_read::<attachments::Due>(context, input),
         mentions::Pending::ID => invoke_read::<mentions::Pending>(context, input),
         mention_settings::Get::ID => invoke_read::<mention_settings::Get>(context, input),
+        actors::preparation::GetStatus::ID => {
+            invoke_read::<actors::preparation::GetStatus>(context, input)
+        }
+        actors::preparation::Inspect::ID => {
+            invoke_read::<actors::preparation::Inspect>(context, input)
+        }
+        actors::preparation::Audit::ID => invoke_read::<actors::preparation::Audit>(context, input),
+        watches::preparation::GetState::ID => {
+            invoke_read::<watches::preparation::GetState>(context, input)
+        }
+        watches::preparation::Inspect::ID => {
+            invoke_read::<watches::preparation::Inspect>(context, input)
+        }
         watches::Get::ID => invoke_read::<watches::Get>(context, input),
         watches::GetThread::ID => invoke_read::<watches::GetThread>(context, input),
         watches::ListDiscussions::ID => invoke_read::<watches::ListDiscussions>(context, input),
@@ -416,6 +506,10 @@ pub(in crate::cells) fn dispatch_read(
         }
         projects::preparation::GetState::ID => {
             invoke_read::<projects::preparation::GetState>(context, input)
+        }
+        #[cfg(test)]
+        projects::tests::RetainedState::ID => {
+            invoke_read::<projects::tests::RetainedState>(context, input)
         }
         projects::ListProjects::ID => invoke_read::<projects::ListProjects>(context, input),
         projects::GetProject::ID => invoke_read::<projects::GetProject>(context, input),

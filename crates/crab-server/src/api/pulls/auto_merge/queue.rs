@@ -51,7 +51,7 @@ pub(super) async fn reconcile(
                     previous_oid: previous,
                     order_revision: state.order_revision,
                 };
-                change(
+                let saved = candidate_change(
                     server,
                     repo,
                     Change::Test {
@@ -72,9 +72,14 @@ pub(super) async fn reconcile(
                     },
                 )
                 .await?;
+                if !saved {
+                    return stop(server, repo, job.pull, job.id, Stop::RequirementsChanged).await;
+                }
                 attempt
             }
         };
+        // Native tests use the captured Cell recipe. Browser issuance witnesses
+        // are verified by the public handler before entering stage.
         let input = candidate::Input {
             request_id: attempt.request_id,
             version: attempt.version,
@@ -82,6 +87,7 @@ pub(super) async fn reconcile(
             head_oid: head.to_owned(),
             previous_oid: attempt.previous_oid,
             method: None,
+            witness: None,
         };
         return match candidate::stage(
             server,
@@ -95,6 +101,9 @@ pub(super) async fn reconcile(
         .await
         {
             Ok(_) | Err(Error::BranchUpdateChanged) => Ok(()),
+            Err(Error::AutoMergeChanged) => {
+                stop(server, repo, job.pull, job.id, Stop::RequirementsChanged).await
+            }
             Err(Error::MergeLinearHistory) if state.first => {
                 stop_front(server, repo, state, Stop::RequirementsChanged).await
             }
@@ -149,7 +158,7 @@ pub(super) async fn reconcile(
         return Ok(());
     }
     let input = NewPullMerge {
-        author: app::actor(principal)?,
+        author: app::repository_actor(principal)?,
         request_id: job
             .publication_id(pull.version, base, Some(&commit), state.order_revision)
             .to_string(),

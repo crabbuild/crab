@@ -48,7 +48,7 @@ pub(super) async fn submit(
             } else {
                 writable(&server, &principal, organization, repository).await?
             };
-            let author = crate::cells::repository::RepositoryAuthor::from(&app::actor(&principal)?);
+            let author = app::repository_actor(&principal)?;
             let actor = authority::viewer(&server, &principal, organization, actor).await?;
             let request = Request {
                 actor,
@@ -107,7 +107,7 @@ pub(super) async fn submit(
             if shutdown.is_cancelled() {
                 return Err(Error::MergeBusy);
             }
-            app::account(&principal)?;
+            super::actor(&server, &principal, organization).await?;
             let source = cells.repository(repository).map_err(Error::Cell)?;
             let receipt = app::command_output(
                 source

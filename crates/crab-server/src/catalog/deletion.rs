@@ -4,8 +4,9 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use super::{
-    CatalogDocument, CatalogError, CatalogRecord, CatalogStore, MembershipActor,
-    MembershipAuditEvent, RepositoryApplicationState, StorageRoot, audit, valid_actor,
+    AccountActor, AccountAuthority, CatalogDocument, CatalogError, CatalogRecord, CatalogStore,
+    MembershipActor, MembershipAuditEvent, RepositoryApplicationState, StorageRoot, audit,
+    valid_actor,
 };
 
 pub(crate) const RESTORE_WINDOW_MS: u64 = 90 * 24 * 60 * 60 * 1_000;
@@ -17,7 +18,8 @@ pub(crate) struct DeletedRepository {
     pub operation: Uuid,
     pub root: Uuid,
     pub deleted_at_ms: u64,
-    actor: MembershipActor,
+    pub(super) actor: MembershipActor,
+    pub(super) requester: Option<AccountAuthority>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(crate) retired_for_removal: bool,
 }
@@ -29,11 +31,11 @@ impl DeletedRepository {
             && now < self.deleted_at_ms.saturating_add(RESTORE_WINDOW_MS)
     }
 
-    pub(crate) fn same_deletion(&self, operation: Uuid, actor: &MembershipActor) -> bool {
+    pub(crate) fn same_deletion(&self, operation: Uuid, actor: &AccountActor) -> bool {
         !self.retired_for_removal
             && self.operation == operation
             && self.root == self.repository.id
-            && &self.actor == actor
+            && self.requester == Some(actor.authority)
     }
 }
 
@@ -42,7 +44,7 @@ pub(crate) struct Delete {
     pub organization: Uuid,
     pub operation: Uuid,
     pub expected_version: u32,
-    pub actor: MembershipActor,
+    pub actor: AccountActor,
     pub now: u64,
 }
 
@@ -50,7 +52,7 @@ pub(crate) struct Restore {
     pub repository: Uuid,
     pub organization: Uuid,
     pub operation: Uuid,
-    pub actor: MembershipActor,
+    pub actor: AccountActor,
     pub now: u64,
 }
 
@@ -84,6 +86,11 @@ impl CatalogDocument {
                 || !prefixes.insert(record.prefix.clone())
                 || entry.operation.is_nil()
                 || !valid_actor(&entry.actor)
+                || (entry.retired_for_removal != entry.requester.is_none())
+                || entry
+                    .requester
+                    .and_then(AccountAuthority::account)
+                    .is_some_and(|account| account.is_nil())
                 || entry.deleted_at_ms == 0
                 || entry.deleted_at_ms > 9_007_199_254_740_991
                 || record.placement_generation == 0
@@ -123,14 +130,14 @@ impl CatalogDocument {
     pub(super) fn retire_personal_forks(
         &mut self,
         organization: Uuid,
-        owner: &MembershipActor,
+        owner: AccountAuthority,
         by: &MembershipActor,
         now_ms: u64,
     ) -> Result<BTreeMap<Uuid, u32>, CatalogError> {
         let mut retired = BTreeMap::new();
         self.repositories.retain_mut(|record| {
             if record.organization_id() == Some(organization)
-                && record.fork_owner.as_ref() == Some(owner)
+                && record.fork_owner.as_ref().map(|actor| actor.authority) == Some(owner)
                 && record.application == RepositoryApplicationState::CellReady
             {
                 retired.insert(record.id, record.clone());
@@ -154,6 +161,7 @@ impl CatalogDocument {
                 root: id,
                 deleted_at_ms: now_ms,
                 actor: by.clone(),
+                requester: None,
                 retired_for_removal: true,
             });
             archived.insert(id, source_epoch);
@@ -164,7 +172,7 @@ impl CatalogDocument {
     pub(super) fn restore_personal_forks(
         &mut self,
         organization: Uuid,
-        owner: &MembershipActor,
+        owner: AccountAuthority,
         archived: &BTreeMap<Uuid, u32>,
     ) -> bool {
         let mut restored = Vec::new();
@@ -194,7 +202,7 @@ impl CatalogDocument {
             let repo = &entry.repository;
             if entry.retired_for_removal
                 && repo.organization_id() == Some(organization)
-                && repo.fork_owner.as_ref() == Some(owner)
+                && repo.fork_owner.as_ref().map(|actor| actor.authority) == Some(owner)
                 && let Some(epoch) = archived.get(&repo.id)
                 && repo.forked_from.and_then(|id| upstream.get(&id)) == Some(epoch)
                 && available.contains(&repo.id)
@@ -220,26 +228,30 @@ impl CatalogDocument {
     fn queue_deletion_audit(
         &mut self,
         record: &CatalogRecord,
-        actor: MembershipActor,
+        actor: AccountActor,
         previous: String,
         action: audit::Action,
         now: u64,
     ) -> Result<(), CatalogError> {
         self.version = self.version.checked_add(1).ok_or(CatalogError::Conflict)?;
-        self.queue_membership_audit(MembershipAuditEvent {
-            id: Uuid::now_v7(),
-            outside_grants: None,
-            repository_id: Some(record.id),
-            actor,
-            previous_members_digest: previous,
-            new_members_digest: record.membership_digest()?,
-            repository_version: self.version,
-            occurred_at: now / 1_000,
-            previous: self.membership_audit_head.clone(),
-            organizations: audit::Scope::for_record(record, action)
-                .into_iter()
-                .collect(),
-        });
+        let authority = actor.authority;
+        self.queue_membership_audit(
+            MembershipAuditEvent {
+                id: Uuid::now_v7(),
+                outside_grants: None,
+                repository_id: Some(record.id),
+                actor: actor.identity,
+                previous_members_digest: previous,
+                new_members_digest: record.membership_digest()?,
+                repository_version: self.version,
+                occurred_at: now / 1_000,
+                previous: self.membership_audit_head.clone(),
+                organizations: audit::Scope::for_record(record, action)
+                    .into_iter()
+                    .collect(),
+            },
+            authority,
+        );
         Ok(())
     }
 }
@@ -293,7 +305,8 @@ impl CatalogStore {
                 operation: input.operation,
                 root: input.repository,
                 deleted_at_ms: input.now,
-                actor: input.actor.clone(),
+                actor: input.actor.identity.clone(),
+                requester: Some(input.actor.authority),
                 retired_for_removal: false,
             });
         }

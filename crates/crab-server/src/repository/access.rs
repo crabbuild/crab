@@ -17,8 +17,8 @@ use crate::{
     cells::{
         Address, CellClient,
         directory::{
-            GetOwnProfile, IdentityKey, LookupAccounts, LookupIdentities, LookupRoutingIdentities,
-            RoutingLookup,
+            AccountsExist, GetActor, IdentityKey, LookupAccounts, LookupProfiles,
+            LookupRoutingAccounts, RoutingLookup,
         },
         organization::{
             Caller, GetOrganization, Role,
@@ -33,7 +33,7 @@ use crate::{
             },
         },
         repository::{
-            MergeReviewers, RepositoryAuthor,
+            MergeReviewers,
             review_requests::{automatic::TeamRecipients, routing},
         },
     },
@@ -57,22 +57,79 @@ pub(crate) async fn actor_id(server: &Server, key: IdentityKey) -> Result<Option
     }
 }
 
+pub(crate) async fn credential_account(
+    server: &Server,
+    principal: &Principal,
+) -> Result<Option<Uuid>> {
+    if principal.is_local() {
+        // Local trust has no browser credential. Read its registered operator;
+        // account reads must not allocate a second local identity.
+        return authority_account(server, crate::auth::AccountAuthority::Local).await;
+    }
+    let Some(account) = principal.account_id() else {
+        return Ok(None);
+    };
+    Ok(account_exists(server, account).await?.then_some(account))
+}
+
+pub(crate) async fn authority_account(
+    server: &Server,
+    authority: crate::auth::AccountAuthority,
+) -> Result<Option<Uuid>> {
+    match authority {
+        crate::auth::AccountAuthority::Account { account } => {
+            Ok(account_exists(server, account).await?.then_some(account))
+        }
+        crate::auth::AccountAuthority::Local if server.auth.is_none() => {
+            actor_id(server, app::account(&Principal::local())?).await
+        }
+        crate::auth::AccountAuthority::Local => Ok(None),
+    }
+}
+
+pub(crate) async fn account_exists(server: &Server, account: Uuid) -> Result<bool> {
+    let cells = server.cells().ok_or(Error::CellUnavailable)?;
+    let exists = app::query_output(
+        cells
+            .query::<AccountsExist>(Address::Directory, None, vec![account])
+            .await,
+    )?;
+    match exists.as_slice() {
+        [exists] => Ok(*exists),
+        _ => Err(Error::CellContract(
+            "Account existence lookup returned an invalid result count",
+        )),
+    }
+}
+
+pub(crate) async fn validate_credential_account(
+    server: &Server,
+    principal: &Principal,
+) -> Result<()> {
+    // Credentials can survive Directory recovery. Their retained provider
+    // claims cannot supply grants for an account absent from current authority.
+    // Machine credentials have their own repository/organization owners.
+    if principal.account_id().is_some() && credential_account(server, principal).await?.is_none() {
+        return Err(Error::NotFound);
+    }
+    Ok(())
+}
+
 /// The username that addresses an account's new personal repositories.
 ///
 /// Returns `None` without a usable username; callers then use the account's
 /// derived namespace. Profiles can be renamed, so callers bind the result to
 /// the verified account instead of treating the address as ownership proof.
-pub(crate) async fn username(server: &Server, key: IdentityKey) -> Option<String> {
-    let cells = server.cells()?;
-    app::query_output(
+pub(crate) async fn username(server: &Server, account: Uuid) -> Result<Option<String>> {
+    let cells = server.cells().ok_or(Error::CellUnavailable)?;
+    let profile = app::query_output(
         cells
-            .query::<GetOwnProfile>(Address::Directory, None, key)
+            .query::<GetActor>(Address::Directory, None, account)
             .await,
-    )
-    .ok()
-    .flatten()
-    .map(|profile| profile.handle)
-    .filter(|handle| crate::catalog::valid_account_namespace(handle))
+    )?;
+    Ok(profile
+        .map(|profile| profile.handle)
+        .filter(|handle| crate::catalog::valid_account_namespace(handle)))
 }
 
 pub(crate) async fn organization_role(
@@ -141,7 +198,6 @@ pub(crate) fn snapshot_organization_access(
     grants: &HashMap<Uuid, ActorTeams>,
     principal: &Principal,
     config: &crate::RepositoryConfig,
-    issuer: &str,
 ) -> Option<RepositoryAccess> {
     if snapshot
         .fork_destination
@@ -164,9 +220,7 @@ pub(crate) fn snapshot_organization_access(
     };
     let destination = snapshot.fork_destination.unwrap_or(source.id);
     if !grants.get(&destination).is_some_and(|grant| grant.member)
-        || !principal.identity().is_some_and(|identity| {
-            identity.issuer == creator.actor.issuer && identity.subject == creator.actor.subject
-        })
+        || principal.account_authority() != Some(creator.actor.authority)
     {
         return inherited;
     }
@@ -180,7 +234,6 @@ pub(crate) fn snapshot_organization_access(
         .with_catalog_membership(
             snapshot.repository_id,
             &source_acl,
-            issuer,
             upstream,
             snapshot.renamed,
             None,
@@ -202,20 +255,12 @@ pub(crate) async fn fork_creator_grant(
     teams: &[TeamGrant],
     destination: Option<Uuid>,
 ) -> Result<Option<(Uuid, ForkCreatorGrant)>> {
-    let Some(auth) = server
-        .auth
-        .as_ref()
-        .filter(|auth| auth.issuer() == creator.actor.issuer)
-    else {
+    let Some(actor) = creator.actor.authority.account() else {
         return Ok(None);
     };
-    let key = IdentityKey {
-        issuer: creator.actor.issuer.clone(),
-        subject: creator.actor.subject.clone(),
-    };
-    let Some(actor) = actor_id(server, key).await? else {
+    if !account_exists(server, actor).await? {
         return Ok(None);
-    };
+    }
     let cells = server.cells().ok_or(Error::CellUnavailable)?;
     let destination = destination.unwrap_or(source);
     let grant = organization_grant(
@@ -239,8 +284,9 @@ pub(crate) async fn fork_creator_grant(
     if organization_access(&source_grant, teams, creator.source_baseline).is_some() {
         return Ok(Some((actor, ForkCreatorGrant::Durable)));
     }
-    Ok((auth.is_oidc() && !creator.source_groups.is_empty())
-        .then_some((actor, ForkCreatorGrant::Group)))
+    // This classifies a potential creator-only group notice. Current group
+    // authority comes from the canonical account's verified original session.
+    Ok((!creator.source_groups.is_empty()).then_some((actor, ForkCreatorGrant::Group)))
 }
 
 pub(crate) async fn organization_grants(
@@ -251,22 +297,17 @@ pub(crate) async fn organization_grants(
     if organizations.is_empty() {
         return Ok(HashMap::new());
     }
-    let identity = principal.identity().ok_or(Error::NotFound)?;
-    let key = IdentityKey {
-        issuer: identity.issuer,
-        subject: identity.subject,
-    };
-    organization_grants_for_identity(server, key, organizations).await
-}
-
-pub(crate) async fn organization_grants_for_identity(
-    server: &Server,
-    key: IdentityKey,
-    organizations: HashMap<Uuid, bool>,
-) -> Result<HashMap<Uuid, ActorTeams>> {
-    let Some(actor) = actor_id(server, key).await? else {
+    let Some(actor) = credential_account(server, principal).await? else {
         return Ok(HashMap::new());
     };
+    organization_grants_for_account(server, actor, organizations).await
+}
+
+pub(crate) async fn organization_grants_for_account(
+    server: &Server,
+    actor: Uuid,
+    organizations: HashMap<Uuid, bool>,
+) -> Result<HashMap<Uuid, ActorTeams>> {
     let cells = server.cells().ok_or(Error::CellUnavailable)?;
     futures_util::stream::iter(
         organizations
@@ -316,8 +357,8 @@ pub(crate) async fn visible_team_names(
     organization: Uuid,
     teams: Vec<Uuid>,
 ) -> Result<VisibleRepositoryTeams> {
-    let key = app::account(principal)?;
-    let Some(actor) = actor_id(server, key).await? else {
+    app::account(principal)?;
+    let Some(actor) = credential_account(server, principal).await? else {
         return Ok(VisibleRepositoryTeams::default());
     };
     let cells = server.cells().ok_or(Error::CellUnavailable)?;
@@ -340,7 +381,6 @@ pub(crate) async fn organization_members(
     owner_access: RepositoryAccess,
     principal: Option<&Principal>,
 ) -> Result<Vec<RepositoryMember>> {
-    let issuer = server.auth.as_ref().ok_or(Error::NotFound)?.issuer();
     let cells = server.cells().ok_or(Error::CellUnavailable)?;
     let roster = app::query_output(
         cells
@@ -376,32 +416,54 @@ pub(crate) async fn organization_members(
     }
 
     let ids: Vec<_> = grants.keys().copied().collect();
-    let current = principal.and_then(Principal::identity);
     let mut members = Vec::with_capacity(ids.len());
     for chunk in ids.chunks(100) {
-        let identities = app::query_output(
+        let exists = app::query_output(
             cells
-                .query::<LookupIdentities>(Address::Directory, None, chunk.to_vec())
+                .query::<AccountsExist>(Address::Directory, None, chunk.to_vec())
                 .await,
         )?;
-        if identities.len() != chunk.len() || identities.iter().any(Option::is_none) {
+        if exists.len() != chunk.len() || exists.iter().any(|exists| !exists) {
             return Err(Error::CellContract(
                 "Organization member is missing a Directory account",
+            ));
+        }
+        let profiles = app::query_output(
+            cells
+                .query::<LookupProfiles>(Address::Directory, None, chunk.to_vec())
+                .await,
+        )?;
+        if profiles.len() != chunk.len() {
+            return Err(Error::CellContract(
+                "Organization profile lookup returned an invalid result count",
             ));
         }
         members.extend(
             chunk
                 .iter()
-                .zip(identities.into_iter().flatten())
-                .filter(|(_, key)| key.issuer == issuer)
-                .map(|(id, key)| RepositoryMember {
-                    name: current
-                        .as_ref()
-                        .filter(|actor| actor.issuer == issuer && actor.subject == key.subject)
-                        .map_or_else(|| "Organization member".into(), |actor| actor.name.clone()),
-                    subject: key.subject,
-                    access: grants[id],
-                }),
+                .zip(profiles)
+                .map(|(id, profile)| {
+                    if profile.as_ref().is_some_and(|profile| profile.id != *id) {
+                        return Err(Error::CellContract(
+                            "Organization profile lookup returned another account",
+                        ));
+                    }
+                    let name = profile
+                        .map(|profile| profile.name)
+                        .or_else(|| {
+                            principal
+                                .filter(|principal| principal.account_id() == Some(*id))
+                                .and_then(Principal::identity)
+                                .map(|identity| identity.name)
+                        })
+                        .unwrap_or_else(|| "Organization member".into());
+                    Ok(RepositoryMember {
+                        account: *id,
+                        name,
+                        access: grants[id],
+                    })
+                })
+                .collect::<Result<Vec<_>>>()?,
         );
     }
     Ok(members)
@@ -415,7 +477,6 @@ pub(crate) async fn team_review_plan(
 ) -> Result<TeamRecipients> {
     use crate::cells::repository::review_requests::teams::MAX_REVIEW_RECIPIENTS;
 
-    let issuer = server.auth.as_ref().ok_or(Error::NotFound)?.issuer();
     let cells = server.cells().ok_or(Error::CellUnavailable)?;
     let roster = app::query_output(
         cells
@@ -436,7 +497,7 @@ pub(crate) async fn team_review_plan(
     for chunk in roster.members.chunks(100) {
         let identities = app::query_output(
             cells
-                .query::<LookupRoutingIdentities>(
+                .query::<LookupRoutingAccounts>(
                     Address::Directory,
                     None,
                     RoutingLookup {
@@ -451,26 +512,14 @@ pub(crate) async fn team_review_plan(
                 "Team member is missing a Directory account",
             ));
         }
-        members.extend(
-            chunk
-                .iter()
-                .copied()
-                .zip(identities.into_iter().flatten())
-                .filter_map(|(actor, account)| {
-                    (account.identity.issuer == issuer).then_some((
-                        actor,
-                        account.identity.subject,
-                        account.busy,
-                    ))
-                }),
-        );
-    }
-    if !automatic {
-        return Ok(TeamRecipients {
-            team,
-            recipients: members.into_iter().map(|(_, subject, _)| subject).collect(),
-            routing: None,
-        });
+        for (actor, account) in chunk.iter().copied().zip(identities.into_iter().flatten()) {
+            if account.account != actor {
+                return Err(Error::CellContract(
+                    "Routing lookup returned another account",
+                ));
+            }
+            members.push((actor, account.busy));
+        }
     }
     let current;
     let eligibility = match eligibility {
@@ -480,32 +529,37 @@ pub(crate) async fn team_review_plan(
             &current
         }
     };
+    members.retain(|(account, _)| {
+        eligibility.contains(crate::auth::ActorAuthority::Account { account: *account })
+    });
+    if !automatic {
+        return Ok(TeamRecipients {
+            team,
+            recipients: members.into_iter().map(|(account, _)| account).collect(),
+            routing: None,
+        });
+    }
+    let display_members = membership.durable_members(server).await?;
     let options = roster.settings.options;
     let mut count_existing = options.count_existing.then(Vec::new);
     let mut candidates = Vec::new();
-    for (actor, subject, busy) in members {
-        if !eligibility.contains(issuer, &subject) {
-            continue;
-        }
+    for (actor, busy) in members {
         if let Some(eligible) = &mut count_existing {
-            eligible.push(subject.clone());
+            eligible.push(actor);
         }
         if busy || roster.settings.excluded.binary_search(&actor).is_ok() {
             continue;
         }
-        let name = membership
-            .members
+        let name = display_members
             .iter()
-            .find(|member| member.subject == subject)
-            .map_or_else(
-                || "Organization member".into(),
-                |member| member.name.clone(),
-            );
-        candidates.push(RepositoryAuthor {
-            issuer: issuer.to_owned(),
-            subject,
-            name,
-        });
+            .find(|member| member.account == actor)
+            .ok_or(Error::Conflict)?
+            .name
+            .clone();
+        candidates.push(
+            crate::cells::repository::RepositoryActor::account_recipient(actor, name)
+                .map_err(Error::Cell)?,
+        );
     }
     Ok(TeamRecipients {
         team,
@@ -545,7 +599,7 @@ pub(crate) async fn add_review_history(
         .flat_map(|(_, plan)| {
             plan.candidates
                 .iter()
-                .map(|candidate| candidate.subject.clone())
+                .filter_map(|candidate| candidate.authority.account())
         })
         .collect();
     let subjects_by_team = plans
@@ -554,7 +608,7 @@ pub(crate) async fn add_review_history(
             let subjects = plan
                 .candidates
                 .iter()
-                .map(|candidate| candidate.subject.clone())
+                .filter_map(|candidate| candidate.authority.account())
                 .collect();
             (*team, subjects)
         })
@@ -585,8 +639,10 @@ pub(crate) async fn add_review_history(
         plan.other_rotation = history.teams.remove(&team).unwrap_or_default();
         if plan.algorithm == Algorithm::FewestOpen {
             for candidate in &plan.candidates {
-                if let Some(load) = history.workload.get(&candidate.subject) {
-                    plan.other_workload.insert(candidate.subject.clone(), *load);
+                if let Some(account) = candidate.authority.account()
+                    && let Some(load) = history.workload.get(&account)
+                {
+                    plan.other_workload.insert(account, *load);
                 }
             }
         }
@@ -596,22 +652,17 @@ pub(crate) async fn add_review_history(
 async fn other_review_history(
     server: &Server,
     repo: &Repository,
-    workload: Vec<String>,
-    teams: BTreeMap<Uuid, Vec<String>>,
+    workload: Vec<Uuid>,
+    teams: BTreeMap<Uuid, Vec<Uuid>>,
 ) -> Result<routing::History> {
     let organization = repo.organization.ok_or(Error::NotFound)?;
-    let issuer = server.auth.as_ref().ok_or(Error::NotFound)?.issuer();
     let cells = server.cells().ok_or(Error::CellUnavailable)?;
     let catalog = server.catalog().ok_or(Error::NotFound)?;
     let (document, _) = catalog
         .load()
         .await
         .map_err(|error| Error::Membership(Box::new(error)))?;
-    let input = routing::HistoryQuery {
-        issuer: issuer.to_owned(),
-        workload,
-        teams,
-    };
+    let input = routing::HistoryQuery { workload, teams };
     // Catalog ownership scopes the private aggregate. Only the destination
     // repository may turn today's eligible candidates into actual requests.
     futures_util::stream::iter(document.repositories.into_iter().filter_map(|record| {

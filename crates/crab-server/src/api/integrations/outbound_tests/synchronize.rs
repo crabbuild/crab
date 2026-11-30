@@ -172,9 +172,14 @@ async fn private_fork_push_synchronizes_only_the_matching_upstream_pull() {
                 forked_from: None,
                 mirror: None,
             },
-            MembershipActor {
-                issuer: h.provider.issuer.clone(),
-                subject: "alice-id".into(),
+            crate::catalog::AccountActor {
+                authority: crate::auth::AccountAuthority::Account {
+                    account: h.account_id("alice-id").await,
+                },
+                identity: MembershipActor {
+                    issuer: h.provider.issuer.clone(),
+                    subject: "alice-id".into(),
+                },
             },
             vec![],
         )

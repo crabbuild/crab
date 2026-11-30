@@ -21,7 +21,7 @@ impl Mutation for CreatePullComment {
             return Ok(MutationResult::Rejected(CreatePullCommentOutcome::Archived));
         }
         validate_number(input.pull)?;
-        validate_author(&input.author)?;
+        actors::validate(&input.author)?;
         validate_body(&input.body, true)?;
         if load_pull(context, input.pull)?.is_none() {
             return Ok(MutationResult::Rejected(
@@ -29,13 +29,13 @@ impl Mutation for CreatePullComment {
             ));
         }
         let digest = pull_child_digest(
-            b"crab.repository.pull-comment-submission.v1\0",
+            b"crab.repository.pull-comment-submission.v2\0",
             input.pull,
             &input.author,
             &input.body,
             None,
             None,
-        );
+        )?;
         let existing = context.sql(&SqlBatch { statements: vec![statement("SELECT payload_digest, comment_number FROM repository_pull_comment_submissions WHERE pull_number = ? AND request_id = ?", vec![integer(input.pull)?, SqlValue::Blob(input.submission_id.to_vec())])] })?;
         if let Some(row) = existing[0].rows.first() {
             if result_blob(row, 0)? != digest.as_bytes() {
@@ -83,7 +83,7 @@ impl Mutation for CreatePullComment {
 pub(in crate::cells::repository) fn append_comment(
     context: &Transaction<'_>,
     pull: u64,
-    author: &RepositoryAuthor,
+    author: &RepositoryActor,
     body: &str,
     can_mark_duplicate: bool,
 ) -> crate::cells::Result<PullCommentRecord> {
@@ -99,13 +99,18 @@ pub(in crate::cells::repository) fn append_comment(
         updated_at_ms: now,
     };
     context.sql(&SqlBatch { statements: vec![
-        statement("INSERT INTO repository_pull_comments(pull_number, number, author_issuer, author_subject, author_name, body, version, created_at_ms, updated_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", vec![integer(record.pull)?, integer(record.number)?, SqlValue::Text(record.author.issuer.clone()), SqlValue::Text(record.author.subject.clone()), SqlValue::Text(record.author.name.clone()), SqlValue::Text(record.body.clone()), integer(record.version)?, integer(record.created_at_ms)?, integer(record.updated_at_ms)?]),
+        statement("INSERT INTO repository_pull_comments(pull_number, number, author_issuer, author_subject, author_name, body, version, created_at_ms, updated_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", vec![integer(record.pull)?, integer(record.number)?, SqlValue::Text(record.author.attribution.issuer.clone()), SqlValue::Text(record.author.attribution.subject.clone()), SqlValue::Text(record.author.attribution.name.clone()), SqlValue::Text(record.body.clone()), integer(record.version)?, integer(record.created_at_ms)?, integer(record.updated_at_ms)?]),
     ] })?;
     advance_revision(context)?;
     let target = Target::PullComment {
         pull: record.pull,
         number: record.number,
     };
+    actors::bind(
+        context,
+        &actors::ActorAddress::Resource { target },
+        &record.author,
+    )?;
     super::super::search::contributions::project(context, target, &record.author, &record.body)?;
     let source = activity::append(context, target, &record.author, Action::Created)?;
     crate::cells::repository::collaboration::body_written(context, &source, None, &record.body)?;
@@ -143,7 +148,7 @@ impl Mutation for UpdatePullComment {
         validate_number(input.key.pull)?;
         validate_number(input.key.number)?;
         validate_number(input.version)?;
-        validate_author(&input.actor)?;
+        actors::validate(&input.actor)?;
         validate_body(&input.body, true)?;
         let Some(mut record) = load_comment(context, input.key)? else {
             return Ok(MutationResult::Rejected(UpdatePullCommentOutcome::NotFound));
@@ -235,7 +240,7 @@ impl Read for ListPullComments {
         )?;
         let items = rows
             .iter()
-            .map(|row| comment_from_row(row))
+            .map(|row| comment_from_row(context, row))
             .collect::<crate::cells::Result<Vec<_>>>()?;
         let (items, next) = bounded_child_page(items, input.limit, |item| item.number)?;
         Ok(Some(PullCommentPage { items, next }))

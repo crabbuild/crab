@@ -4,40 +4,56 @@ use serde::Serialize;
 
 use crate::{
     app::{self, Result},
-    auth::Principal,
+    auth::{ActorAuthority, Principal},
     cells::{
         Address,
-        directory::{ActorSummary, IdentityKey, LookupActors},
-        repository::RepositoryAuthor,
+        directory::{ActorSummary, LookupProfiles},
+        repository::{RepositoryActor, RepositoryAuthor},
     },
     server::Server,
 };
 
-// The recorded name preserves historical attribution for unenrolled accounts.
-// Only a qualified Directory match supplies a public link; names are never keys.
+// Recorded names remain historical attribution. Public profile links require
+// canonical account ownership; provenance alone never resolves a new identity.
 #[derive(Serialize)]
 pub(in crate::api) struct Author<'a> {
     pub name: &'a str,
     pub profile: Option<&'a ActorSummary>,
 }
 
-pub(in crate::api) struct Authors(BTreeMap<(String, String), ActorSummary>);
+pub(in crate::api) struct Authors(BTreeMap<ActorAuthority, ActorSummary>);
 
 pub(in crate::api) trait NamedActor {
-    fn qualified_key(&self) -> (&str, &str);
+    fn authority(&self) -> Option<ActorAuthority>;
     fn recorded_name(&self) -> &str;
 }
 impl NamedActor for RepositoryAuthor {
-    fn qualified_key(&self) -> (&str, &str) {
-        (&self.issuer, &self.subject)
+    fn authority(&self) -> Option<ActorAuthority> {
+        None
     }
     fn recorded_name(&self) -> &str {
         &self.name
     }
 }
+impl NamedActor for crate::cells::repository::collaboration::activity::OwnedEvent {
+    fn authority(&self) -> Option<ActorAuthority> {
+        Some(self.authority)
+    }
+    fn recorded_name(&self) -> &str {
+        &self.event.actor.name
+    }
+}
+impl NamedActor for RepositoryActor {
+    fn authority(&self) -> Option<ActorAuthority> {
+        Some(self.authority)
+    }
+    fn recorded_name(&self) -> &str {
+        &self.attribution.name
+    }
+}
 impl NamedActor for crate::auth::Identity {
-    fn qualified_key(&self) -> (&str, &str) {
-        (&self.issuer, &self.subject)
+    fn authority(&self) -> Option<ActorAuthority> {
+        None
     }
     fn recorded_name(&self) -> &str {
         &self.name
@@ -55,35 +71,57 @@ impl Authors {
         if !(principal.is_user() || principal.is_local() || principal.permits_public_reads()) {
             return Err(app::Error::SessionRequired);
         }
-        let keys: std::collections::BTreeSet<_> = authors
-            .map(|author| {
-                let (issuer, subject) = author.qualified_key();
-                (issuer.to_owned(), subject.to_owned())
+        let authorities: std::collections::BTreeSet<_> = authors
+            .filter_map(NamedActor::authority)
+            .filter(|authority| {
+                matches!(
+                    authority,
+                    ActorAuthority::Account { .. } | ActorAuthority::Local
+                )
             })
             .collect();
-        if keys.is_empty() {
+        if authorities.is_empty() {
             return Ok(Self(BTreeMap::new()));
         }
-        if keys.len() > 100 {
+        if authorities.len() > 100 {
             return Err(app::Error::Invalid(
                 "Author page exceeds its identity limit",
             ));
         }
-        let identities = keys
-            .iter()
-            .map(|(issuer, subject)| IdentityKey {
-                issuer: issuer.clone(),
-                subject: subject.clone(),
+        // Local remains a separate authority. Its explicitly registered operator
+        // may supply a public display profile without becoming a tenant account.
+        let local = if authorities.contains(&ActorAuthority::Local) {
+            crate::repository::access::authority_account(
+                server,
+                crate::auth::AccountAuthority::Local,
+            )
+            .await?
+        } else {
+            None
+        };
+        let keys = authorities
+            .into_iter()
+            .filter_map(|authority| match authority {
+                ActorAuthority::Account { account } => Some((authority, account)),
+                ActorAuthority::Local => local.map(|account| (authority, account)),
+                ActorAuthority::Automation { .. } | ActorAuthority::Integration { .. } => None,
             })
-            .collect();
+            .collect::<Vec<_>>();
+        if keys.is_empty() {
+            return Ok(Self(BTreeMap::new()));
+        }
         let cells = server.cells().ok_or(app::Error::CellUnavailable)?;
         let profiles = app::query_output(
             cells
-                .query::<LookupActors>(Address::Directory, None, identities)
+                .query::<LookupProfiles>(
+                    Address::Directory,
+                    None,
+                    keys.iter().map(|(_, account)| *account).collect(),
+                )
                 .await,
         )?;
-        // Positions bind results to qualified keys; never zip a partial reply
-        // into a different author's public profile.
+        // Positions bind results to UUIDs; partial replies cannot attach another
+        // account's public profile to the recorded name.
         if profiles.len() != keys.len() {
             return Err(app::Error::CellContract(
                 "Author lookup returned an invalid result count",
@@ -92,16 +130,17 @@ impl Authors {
         Ok(Self(
             keys.into_iter()
                 .zip(profiles)
-                .filter_map(|(key, profile)| profile.map(|profile| (key, profile)))
+                .filter_map(|((authority, _), profile)| profile.map(|profile| (authority, profile)))
                 .collect(),
         ))
     }
 
     pub(in crate::api) fn view<'a, A: NamedActor>(&'a self, author: &'a A) -> Author<'a> {
-        let (issuer, subject) = author.qualified_key();
         Author {
             name: author.recorded_name(),
-            profile: self.0.get(&(issuer.to_owned(), subject.to_owned())),
+            profile: author
+                .authority()
+                .and_then(|authority| self.0.get(&authority)),
         }
     }
 }

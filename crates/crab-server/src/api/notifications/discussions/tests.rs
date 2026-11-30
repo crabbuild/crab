@@ -126,7 +126,7 @@ async fn discussion_subscriptions_page_quiet_follows_and_recheck_access() {
             "team",
             "private",
             vec![RepositoryMember {
-                subject: "alice-id".into(),
+                account: h.account_id("alice-id").await,
                 name: "Alice".into(),
                 access: RepositoryAccess::Admin,
             }],
@@ -344,7 +344,7 @@ async fn bulk_discussion_unsubscribe_preserves_newer_follows_and_saved_activity(
             "team",
             "restricted",
             vec![RepositoryMember {
-                subject: "alice-id".into(),
+                account: h.account_id("alice-id").await,
                 name: "Alice".into(),
                 access: RepositoryAccess::Admin,
             }],

@@ -10,9 +10,14 @@ use super::{Error, Result};
 pub(in crate::cells) const CLASS: &str = "Directory";
 pub(in crate::cells) const NAMESPACE: &str = "DIRECTORY";
 const MAX_VERSION: u64 = 9_007_199_254_740_991;
+const SCHEMA_FORMAT: u64 = 3;
 const COLUMNS: &str = "p.id, p.handle, p.name, p.version, p.created_at_ms, p.updated_at_ms";
 
 mod accounts;
+pub(crate) mod connections;
+pub(crate) mod identities;
+#[cfg(test)]
+pub(crate) mod testing;
 pub(crate) use accounts::RegisterAccounts;
 pub(crate) mod avatar;
 mod migration;
@@ -21,8 +26,7 @@ pub(crate) use migration::{GetDirectoryState, MigrateDirectory};
 mod lookup;
 mod search;
 pub(crate) use search::{
-    CompleteHandles, MentionCandidate, MentionCandidates, MentionSearch, ResolveHandles,
-    validate_handle_prefix,
+    CompleteHandles, MentionCandidates, ResolveHandleAccounts, validate_handle_prefix,
 };
 pub(crate) mod issue_views;
 pub(crate) mod notifications;
@@ -32,7 +36,7 @@ pub(crate) mod review_availability;
 pub(crate) mod saved_replies;
 pub(crate) use lookup::{
     AccountsExist, ActorSummary, LookupAccounts, LookupActors, LookupIdentities, LookupProfiles,
-    LookupRoutingIdentities, RoutingLookup,
+    LookupRoutingAccounts, RoutingLookup,
 };
 pub(crate) use profiles::{
     CreateProfile, CreateProfileInput, EditProfile, EditProfileInput, ProfileOutcome,
@@ -168,15 +172,17 @@ pub(in crate::cells) fn initialize(
         context.install_schema(include_str!("schema.sql"))?;
         context.install_schema(include_str!("accounts/schema.sql"))?;
         context.install_schema(include_str!("profiles/schema.sql"))?;
+        notifications::email::preparation::initialize(context)?;
     }
     let maintenance = matches!(
         (operation, mutation),
         (GetDirectoryState::ID, false) | (MigrateDirectory::ID, true)
     );
     #[cfg(test)]
-    let maintenance =
-        maintenance || (operation == migration::tests::InspectSource::ID && !mutation);
-    if format(context)? != 2 && !maintenance {
+    let maintenance = maintenance
+        || (operation == migration::tests::InspectSource::ID && !mutation)
+        || (operation == migration::tests::MarkPriorMigration::ID && mutation);
+    if format(context)? != SCHEMA_FORMAT && !maintenance {
         return Err(Error::SchemaUnavailable);
     }
     Ok(())
@@ -208,7 +214,7 @@ fn profile(context: &Transaction<'_>, id: Uuid) -> Result<Option<ActorProfile>> 
 }
 fn own_profile(context: &Transaction<'_>, identity: &IdentityKey) -> Result<Option<ActorProfile>> {
     let rows = context.query(
-        &format!("SELECT {COLUMNS} FROM profiles p JOIN accounts a ON a.id = p.id WHERE a.issuer = ? AND a.subject = ?"),
+        &format!("SELECT {COLUMNS} FROM profiles p JOIN account_origins a ON a.account_id = p.id WHERE a.issuer = ? AND a.subject = ?"),
         &[
             SqlValue::Text(identity.issuer.clone()),
             SqlValue::Text(identity.subject.clone()),
@@ -229,17 +235,105 @@ fn advance(context: &Transaction<'_>) -> Result<()> {
     Ok(())
 }
 
+fn validate_operator_attribution(
+    context: &Transaction<'_>,
+    actor: Uuid,
+    reason: &str,
+) -> Result<()> {
+    // Private management supplies attribution, not fresh login proof. Keep
+    // the actor reference durable and the operator's reason explicit.
+    if actor.is_nil()
+        || reason.is_empty()
+        || reason.trim() != reason
+        || reason.chars().count() > 1000
+        || reason.chars().any(char::is_control)
+    {
+        return Err(Error::Invalid(
+            "Operator attribution needs an account and a 1–1000 character reason",
+        ));
+    }
+    let rows = context.query(
+        "SELECT 1 FROM accounts WHERE id = ?",
+        &[SqlValue::Blob(actor.as_bytes().to_vec())],
+    )?;
+    if rows.rows.is_empty() {
+        return Err(Error::Invalid(
+            "Register the operator account before preparing identity state",
+        ));
+    }
+    Ok(())
+}
+
 pub(in crate::cells) fn dispatch_read(
     context: &mut Transaction<'_>,
     id: u32,
     input: Value,
 ) -> Result<Value> {
     match id {
+        connections::oidc_applications::GetOwner::ID => {
+            invoke_read::<connections::oidc_applications::GetOwner>(context, input)
+        }
+        notifications::email::GetConsent::ID => {
+            invoke_read::<notifications::email::GetConsent>(context, input)
+        }
+        notifications::email::preparation::GetState::ID => {
+            invoke_read::<notifications::email::preparation::GetState>(context, input)
+        }
+        notifications::email::preparation::Inspect::ID => {
+            invoke_read::<notifications::email::preparation::Inspect>(context, input)
+        }
+        #[cfg(test)]
+        notifications::email::preparation::tests::ReadOriginal::ID => {
+            invoke_read::<notifications::email::preparation::tests::ReadOriginal>(context, input)
+        }
+
+        identities::preparation::Status::ID => {
+            invoke_read::<identities::preparation::Status>(context, input)
+        }
+        connections::platform::lifecycle::GetTestReceipt::ID => {
+            invoke_read::<connections::platform::lifecycle::GetTestReceipt>(context, input)
+        }
+        connections::platform::lifecycle::GetTestCandidate::ID => {
+            invoke_read::<connections::platform::lifecycle::GetTestCandidate>(context, input)
+        }
+        connections::platform::lifecycle::ListRuntime::ID => {
+            invoke_read::<connections::platform::lifecycle::ListRuntime>(context, input)
+        }
+        connections::platform::lifecycle::GetRuntime::ID => {
+            invoke_read::<connections::platform::lifecycle::GetRuntime>(context, input)
+        }
+        connections::platform::lifecycle::GetLifecycle::ID => {
+            invoke_read::<connections::platform::lifecycle::GetLifecycle>(context, input)
+        }
+        connections::platform::lifecycle::ReadLifecycleAudit::ID => {
+            invoke_read::<connections::platform::lifecycle::ReadLifecycleAudit>(context, input)
+        }
+        connections::platform::GetDraft::ID => {
+            invoke_read::<connections::platform::GetDraft>(context, input)
+        }
+        connections::platform::ReadAudit::ID => {
+            invoke_read::<connections::platform::ReadAudit>(context, input)
+        }
+        identities::GetBinding::ID => invoke_read::<identities::GetBinding>(context, input),
+        identities::LookupIdentity::ID => invoke_read::<identities::LookupIdentity>(context, input),
+        identities::ListAccountBindings::ID => {
+            invoke_read::<identities::ListAccountBindings>(context, input)
+        }
+        identities::linking::ReadLinkResult::ID => {
+            invoke_read::<identities::linking::ReadLinkResult>(context, input)
+        }
+        identities::linking::ReadLinkAudit::ID => {
+            invoke_read::<identities::linking::ReadLinkAudit>(context, input)
+        }
+        identities::ReadAudit::ID => invoke_read::<identities::ReadAudit>(context, input),
+        connections::GetConnectionOwner::ID => {
+            invoke_read::<connections::GetConnectionOwner>(context, input)
+        }
         <AccountsExist as Read>::ID => invoke_read::<AccountsExist>(context, input),
         <LookupAccounts as Read>::ID => invoke_read::<LookupAccounts>(context, input),
         <LookupProfiles as Read>::ID => invoke_read::<LookupProfiles>(context, input),
         <LookupIdentities as Read>::ID => invoke_read::<LookupIdentities>(context, input),
-        LookupRoutingIdentities::ID => invoke_read::<LookupRoutingIdentities>(context, input),
+        LookupRoutingAccounts::ID => invoke_read::<LookupRoutingAccounts>(context, input),
         review_availability::GetAvailability::ID => {
             invoke_read::<review_availability::GetAvailability>(context, input)
         }
@@ -253,7 +347,7 @@ pub(in crate::cells) fn dispatch_read(
         GetActor::ID => invoke_read::<GetActor>(context, input),
         GetDirectoryRevision::ID => invoke_read::<GetDirectoryRevision>(context, input),
         LookupActors::ID => invoke_read::<LookupActors>(context, input),
-        ResolveHandles::ID => invoke_read::<ResolveHandles>(context, input),
+        ResolveHandleAccounts::ID => invoke_read::<ResolveHandleAccounts>(context, input),
         CompleteHandles::ID => invoke_read::<CompleteHandles>(context, input),
         MentionCandidates::ID => invoke_read::<MentionCandidates>(context, input),
         notifications::List::ID => invoke_read::<notifications::List>(context, input),
@@ -300,8 +394,71 @@ pub(in crate::cells) fn dispatch_mutation(
 ) -> Result<MutationResult<Value>> {
     match id {
         #[cfg(test)]
+        testing::RemoveAccountRow::ID => {
+            invoke_mutation::<testing::RemoveAccountRow>(context, input)
+        }
+        notifications::email::preparation::Prepare::ID => {
+            invoke_mutation::<notifications::email::preparation::Prepare>(context, input)
+        }
+        #[cfg(test)]
+        notifications::email::preparation::tests::SeedPriorPreparation::ID => {
+            invoke_mutation::<notifications::email::preparation::tests::SeedPriorPreparation>(
+                context, input,
+            )
+        }
+        #[cfg(test)]
+        notifications::email::preparation::tests::SeedRetained::ID => invoke_mutation::<
+            notifications::email::preparation::tests::SeedRetained,
+        >(context, input),
+
+        identities::preparation::Prepare::ID => {
+            invoke_mutation::<identities::preparation::Prepare>(context, input)
+        }
+        #[cfg(test)]
+        connections::oidc_applications::tests::ForgetReservation::ID => invoke_mutation::<
+            connections::oidc_applications::tests::ForgetReservation,
+        >(context, input),
+        connections::oidc_applications::Reserve::ID => {
+            invoke_mutation::<connections::oidc_applications::Reserve>(context, input)
+        }
+        connections::platform::lifecycle::RecordTest::ID => {
+            invoke_mutation::<connections::platform::lifecycle::RecordTest>(context, input)
+        }
+        connections::platform::lifecycle::Activate::ID => {
+            invoke_mutation::<connections::platform::lifecycle::Activate>(context, input)
+        }
+        connections::platform::lifecycle::Disable::ID => {
+            invoke_mutation::<connections::platform::lifecycle::Disable>(context, input)
+        }
+        connections::platform::SetDraft::ID => {
+            invoke_mutation::<connections::platform::SetDraft>(context, input)
+        }
+        identities::login::RegisterVerified::ID => {
+            invoke_mutation::<identities::login::RegisterVerified>(context, input)
+        }
+        identities::RegisterProvisioned::ID => {
+            invoke_mutation::<identities::RegisterProvisioned>(context, input)
+        }
+        identities::linking::LinkVerified::ID => {
+            invoke_mutation::<identities::linking::LinkVerified>(context, input)
+        }
+        identities::OperatorSetBinding::ID => {
+            invoke_mutation::<identities::OperatorSetBinding>(context, input)
+        }
+        connections::ClaimConnection::ID => {
+            invoke_mutation::<connections::ClaimConnection>(context, input)
+        }
+        #[cfg(test)]
         migration::tests::SeedVersionOne::ID => {
             invoke_mutation::<migration::tests::SeedVersionOne>(context, input)
+        }
+        #[cfg(test)]
+        migration::tests::SeedVersionTwo::ID => {
+            invoke_mutation::<migration::tests::SeedVersionTwo>(context, input)
+        }
+        #[cfg(test)]
+        migration::tests::MarkPriorMigration::ID => {
+            invoke_mutation::<migration::tests::MarkPriorMigration>(context, input)
         }
         MigrateDirectory::ID => invoke_mutation::<MigrateDirectory>(context, input),
         RegisterAccounts::ID => invoke_mutation::<RegisterAccounts>(context, input),
@@ -360,3 +517,21 @@ pub(in crate::cells) fn dispatch_mutation(
 
 #[cfg(test)]
 mod tests;
+
+pub(in crate::cells) fn authorize(
+    context: &mut Transaction<'_>,
+    operation: u32,
+    mutation: bool,
+    input: &Value,
+) -> Result<()> {
+    if mutation && operation == connections::oidc_applications::Reserve::ID {
+        connections::oidc_applications::authorize(
+            context,
+            &serde_json::from_value(input.clone())?,
+        )?;
+    }
+    if mutation && operation == identities::linking::LinkVerified::ID {
+        identities::linking::authorize(context, &serde_json::from_value(input.clone())?)?;
+    }
+    Ok(())
+}

@@ -4,14 +4,14 @@ use super::*;
 #[serde(deny_unknown_fields)]
 pub(crate) struct CreateProfileInput {
     pub submission_id: Uuid,
-    pub identity: IdentityKey,
+    pub account: Uuid,
     pub handle: String,
     pub name: String,
 }
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct EditProfileInput {
-    pub identity: IdentityKey,
+    pub account: Uuid,
     pub version: u64,
     pub handle: String,
     pub name: String,
@@ -78,16 +78,21 @@ impl Mutation for CreateProfile {
         context: &mut Transaction<'_>,
         input: Self::Input,
     ) -> Result<MutationResult<Self::Output>> {
-        input.identity.validate()?;
+        accounts::require(context, input.account)?;
         validate_profile(&input.handle, &input.name).map_err(Error::Invalid)?;
         if input.submission_id.is_nil() {
             return Err(Error::Invalid("profile submission ID is invalid"));
         }
-        let digest = blake3::hash(&serde_json::to_vec(&(
-            &input.identity,
-            &input.handle,
-            &input.name,
-        ))?);
+        // v2.0.0-alpha.1 hashes the immutable origin into submission decisions.
+        // Preserve that replay payload; the credential's UUID owns the profile.
+        let origin = LookupIdentities::execute(context, vec![input.account])?
+            .pop()
+            .flatten();
+        let payload = match origin {
+            Some(origin) => serde_json::to_vec(&(&origin, &input.handle, &input.name))?,
+            None => serde_json::to_vec(&(input.account, &input.handle, &input.name))?,
+        };
+        let digest = blake3::hash(&payload);
         let submission = context.query(
             "SELECT digest, actor_id FROM profile_submissions WHERE request_id = ?",
             &[SqlValue::Blob(input.submission_id.as_bytes().to_vec())],
@@ -96,14 +101,15 @@ impl Mutation for CreateProfile {
             let [SqlValue::Blob(previous), SqlValue::Blob(id)] = row.as_slice() else {
                 return Err(Error::Invalid("profile submission record is invalid"));
             };
-            if previous.as_slice() != digest.as_bytes() {
+            if id.as_slice() != input.account.as_bytes() || previous.as_slice() != digest.as_bytes()
+            {
                 return Ok(MutationResult::Rejected(ProfileOutcome::RequestConflict));
             }
             let actor = profile(context, Uuid::from_slice(id).map_err(Error::sdk)?)?
                 .ok_or(Error::Invalid("profile submission has no actor"))?;
             return Ok(MutationResult::Success(ProfileOutcome::Saved(actor)));
         }
-        if own_profile(context, &input.identity)?.is_some() {
+        if profile(context, input.account)?.is_some() {
             return Ok(MutationResult::Rejected(ProfileOutcome::AlreadyRegistered));
         }
         if handle_taken(context, &input.handle, None)? {
@@ -111,7 +117,7 @@ impl Mutation for CreateProfile {
         }
         let now = u64::try_from(context.now_ms())
             .map_err(|_| Error::Invalid("profile clock is negative"))?;
-        let (id, _) = accounts::ensure(context, &input.identity)?;
+        let id = input.account;
         let avatar = avatar::load(context, id)?;
         let actor = ActorProfile {
             id,
@@ -149,12 +155,12 @@ impl Mutation for EditProfile {
         context: &mut Transaction<'_>,
         input: Self::Input,
     ) -> Result<MutationResult<Self::Output>> {
-        input.identity.validate()?;
+        accounts::require(context, input.account)?;
         validate_profile(&input.handle, &input.name).map_err(Error::Invalid)?;
         if !(1..=MAX_VERSION).contains(&input.version) {
             return Err(Error::Invalid("profile version is invalid"));
         }
-        let Some(mut actor) = own_profile(context, &input.identity)? else {
+        let Some(mut actor) = profile(context, input.account)? else {
             return Ok(MutationResult::Rejected(ProfileOutcome::NotFound));
         };
         let unchanged = actor.handle == input.handle && actor.name == input.name;

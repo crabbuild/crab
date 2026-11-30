@@ -1,11 +1,11 @@
 use super::*;
 
-pub(crate) struct ResolveHandles;
-impl Read for ResolveHandles {
+pub(crate) struct ResolveHandleAccounts;
+impl Read for ResolveHandleAccounts {
     const CLASS: &'static str = super::CLASS;
     const ID: u32 = 7;
     type Input = Vec<String>;
-    type Output = Vec<Option<IdentityKey>>;
+    type Output = Vec<Option<Uuid>>;
     fn execute(context: &mut Transaction<'_>, handles: Self::Input) -> Result<Self::Output> {
         if handles.len() > 64 {
             return Err(Error::Invalid("Handle resolution is limited to 64 names"));
@@ -17,18 +17,17 @@ impl Read for ResolveHandles {
             .iter()
             .map(|handle| {
                 let rows = context.query(
-                    "SELECT a.issuer, a.subject FROM accounts a JOIN profiles p ON p.id = a.id WHERE p.handle = ?",
+                    "SELECT id FROM profiles WHERE handle = ?",
                     &[SqlValue::Text(handle.clone())],
                 )?;
                 match rows.rows.first().map(Vec::as_slice) {
                     None => Ok(None),
-                    Some([SqlValue::Text(issuer), SqlValue::Text(subject)]) => {
-                        let identity = IdentityKey {
-                            issuer: issuer.clone(),
-                            subject: subject.clone(),
-                        };
-                        identity.validate()?;
-                        Ok(Some(identity))
+                    Some([SqlValue::Blob(id)]) => {
+                        let id = Uuid::from_slice(id).map_err(Error::sdk)?;
+                        if id.is_nil() {
+                            return Err(Error::Invalid("Handle account is invalid"));
+                        }
+                        Ok(Some(id))
                     }
                     _ => Err(Error::Invalid("actor identity record is invalid")),
                 }
@@ -85,50 +84,30 @@ impl Read for CompleteHandles {
     }
 }
 
-#[derive(Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct MentionSearch {
-    pub issuer: String,
-    pub search: String,
-}
-
-#[derive(Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct MentionCandidate {
-    pub subject: String,
-    pub actor: ActorSummary,
-}
-
 pub(crate) struct MentionCandidates;
 impl Read for MentionCandidates {
     const CLASS: &'static str = super::CLASS;
     const ID: u32 = 22;
-    type Input = MentionSearch;
-    type Output = Vec<MentionCandidate>;
+    type Input = String;
+    type Output = Vec<ActorSummary>;
 
-    fn execute(context: &mut Transaction<'_>, input: Self::Input) -> Result<Self::Output> {
-        if input.issuer.is_empty()
-            || input.issuer.chars().count() > 4096
-            || input.issuer.chars().any(char::is_control)
-            || input.search.chars().count() > 240
-            || input.search.chars().any(char::is_control)
-        {
+    fn execute(context: &mut Transaction<'_>, search: Self::Input) -> Result<Self::Output> {
+        if search.chars().count() > 240 || search.chars().any(char::is_control) {
             return Err(Error::Invalid("Mention candidate search is invalid"));
         }
-        // Authorizing each possible group member requires a durable session
-        // read. Rank exact and prefix handles before broad display-name hits.
+        // Profiles belong to stable accounts, including accounts without raw
+        // origins. The HTTP boundary separately checks current signed access.
         let rows = context.query(
-            "SELECT a.subject, p.id, p.handle, p.name FROM profiles p JOIN accounts a ON a.id = p.id
-             WHERE a.issuer = ?1 AND (instr(p.handle, ?2) > 0 OR instr(lower(p.name), ?2) > 0)
-             ORDER BY (p.handle = ?2) DESC, (substr(p.handle, 1, length(?2)) = ?2) DESC, p.handle
+            "SELECT p.id, p.handle, p.name FROM profiles p JOIN accounts a ON a.id = p.id
+             WHERE instr(p.handle, ?1) > 0 OR instr(lower(p.name), ?1) > 0
+             ORDER BY (p.handle = ?1) DESC, (substr(p.handle, 1, length(?1)) = ?1) DESC, p.handle
              LIMIT 64",
-            &[SqlValue::Text(input.issuer), SqlValue::Text(input.search)],
+            &[SqlValue::Text(search)],
         )?;
         rows.rows
             .iter()
             .map(|row| {
                 let [
-                    SqlValue::Text(subject),
                     SqlValue::Blob(id),
                     SqlValue::Text(handle),
                     SqlValue::Text(name),
@@ -136,16 +115,12 @@ impl Read for MentionCandidates {
                 else {
                     return Err(Error::Invalid("Mention profile is invalid"));
                 };
-                let actor_id = Uuid::from_slice(id).map_err(Error::sdk)?;
-                let actor_avatar = avatar::load(context, actor_id)?;
-                Ok(MentionCandidate {
-                    subject: subject.clone(),
-                    actor: ActorSummary {
-                        id: actor_id,
-                        handle: handle.clone(),
-                        name: name.clone(),
-                        avatar: actor_avatar,
-                    },
+                let id = Uuid::from_slice(id).map_err(Error::sdk)?;
+                Ok(ActorSummary {
+                    id,
+                    handle: handle.clone(),
+                    name: name.clone(),
+                    avatar: avatar::load(context, id)?,
                 })
             })
             .collect()

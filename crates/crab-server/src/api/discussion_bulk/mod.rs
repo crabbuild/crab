@@ -135,7 +135,7 @@ async fn edit(
         .into_response()
         .into());
     }
-    let actor = app::actor(&principal).map_err(IntoResponse::into_response)?;
+    let actor = app::repository_actor(&principal).map_err(IntoResponse::into_response)?;
     let submission_id =
         app::submission_id(&input.request_id).map_err(IntoResponse::into_response)?;
     let eligible = if let Action::Assignees { add, .. } = &input.action {
@@ -180,7 +180,7 @@ async fn edit(
     };
     let command = bulk::Input {
         submission_id,
-        actor: (&actor).into(),
+        actor: actor.clone(),
         can_triage: false,
         items: input.items,
         action: input.action,

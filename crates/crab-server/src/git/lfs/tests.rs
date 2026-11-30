@@ -226,7 +226,13 @@ async fn lfs_lock_lifecycle_is_paginated_partitioned_and_retry_safe() {
         .unwrap();
     let manager = crab_lfs::LfsLockManager::lfs(repo.store.clone(), &repo.config.prefix);
     let other = manager
-        .lock("models/theirs.bin", "another-subject")
+        .lock(
+            "models/theirs.bin",
+            &crab_lfs::LockAuthority::DirectStorageAdvisory {
+                identity: "another-subject".into(),
+            },
+            "another-subject",
+        )
         .await
         .unwrap();
     let conflict = request(

@@ -1,3 +1,4 @@
+use crate::cells::repository::{RepositoryActor, actors};
 use serde::{Deserialize, Serialize};
 
 use super::{
@@ -8,8 +9,7 @@ use crate::cells::{
     Error, Result,
     application::{Mutation, MutationResult, Read, Transaction},
     repository::{
-        CLASS, MAX_NUMBER, RepositoryAuthor, advance_revision, search::index, settings, timestamp,
-        validate_author, validate_number,
+        CLASS, MAX_NUMBER, advance_revision, search::index, settings, timestamp, validate_number,
     },
 };
 
@@ -176,7 +176,7 @@ pub(crate) enum Change {
 #[serde(deny_unknown_fields)]
 pub(crate) struct Input {
     pub subject: Subject,
-    pub actor: RepositoryAuthor,
+    pub actor: RepositoryActor,
     pub version: u64,
     pub change: Change,
 }
@@ -197,7 +197,8 @@ impl Mutation for Set {
     type Output = Outcome;
 
     fn execute(context: &mut Transaction<'_>, input: Input) -> Result<MutationResult<Outcome>> {
-        validate_author(&input.actor)?;
+        actors::ensure_ready(context)?;
+        actors::validate(&input.actor)?;
         if input.subject.closed(context)?.is_none() {
             return Ok(MutationResult::Rejected(Outcome::NotFound));
         }

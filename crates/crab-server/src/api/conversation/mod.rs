@@ -106,7 +106,10 @@ async fn page(
         limit: params.limit.unwrap_or(30),
     };
     input.validate().map_err(Error::Invalid)?;
-    let actor = principal.member_identity(repo.id);
+    let actor = principal
+        .member_identity(repo.id)
+        .map(|_| app::repository_actor(principal))
+        .transpose()?;
     let public_reader = principal.is_public_reader(repo.id);
     let cell = app::repository_cell(server, &repo)?;
     let page = app::query_output(
@@ -147,12 +150,14 @@ async fn page(
         .iter()
         .flat_map(|entry| {
             std::iter::once(entry.author()).chain(match entry {
-                Entry::Review(detail) => detail.dismissal.as_ref().map(|value| &value.author),
+                Entry::Review(detail) => {
+                    detail.dismissal.as_ref().map(|value| value.author.clone())
+                }
                 _ => None,
             })
         })
         .collect();
-    let authors = Authors::load(server, principal, actors.into_iter()).await?;
+    let authors = Authors::load(server, principal, actors.iter()).await?;
     let sources = activity::CommitSources::load(
         server,
         principal,
@@ -165,12 +170,11 @@ async fn page(
     .await?;
     let grant = app::membership(server, principal, &repo).await?;
     let can_dismiss = match actor.as_ref() {
-        Some(actor) => {
+        Some(_) => {
             pulls::reviews::dismissal_allowed(
                 server,
                 &repo,
                 &grant,
-                actor,
                 page.items.iter().find_map(|entry| match entry {
                     Entry::Review(detail) if detail.dismissible => Some(detail),
                     _ => None,

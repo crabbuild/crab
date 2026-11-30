@@ -1,14 +1,24 @@
 use super::reads::ItemPage;
 use super::*;
+use crate::cells::repository::RepositoryAuthor;
 use crate::{
     cells::{MutationIdentity, RepositoryCell},
     tests::server as fixtures,
 };
-fn actor() -> RepositoryAuthor {
-    RepositoryAuthor {
-        issuer: "https://identity.test".into(),
-        subject: "alice".into(),
-        name: "Alice".into(),
+pub(crate) use recovery::RetainedState;
+fn actor() -> RepositoryActor {
+    RepositoryActor {
+        authority: authority().into(),
+        attribution: RepositoryAuthor {
+            issuer: "https://identity.test".into(),
+            subject: "alice".into(),
+            name: "Alice".into(),
+        },
+    }
+}
+fn authority() -> crate::auth::AccountAuthority {
+    crate::auth::AccountAuthority::Account {
+        account: Uuid::from_u128(1),
     }
 }
 fn identity() -> MutationIdentity {

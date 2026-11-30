@@ -47,13 +47,13 @@ async fn detail(
     Path((owner, name, number)): Path<(String, String, u64)>,
 ) -> Result<Json<Value>> {
     let repo = app::repository(&server, &principal, &(owner, name))?;
-    let actor = app::actor(&principal)?;
+    let actor = app::repository_actor(&principal)?;
     let draft = draft(
         &server,
         &repo,
         pending::Key {
             pull: app::number(number)?,
-            actor: (&actor).into(),
+            actor: actor.clone(),
         },
     )
     .await?;
@@ -89,7 +89,7 @@ async fn change(
     input: std::result::Result<Json<ChangeInput>, JsonRejection>,
 ) -> Result<Json<Value>> {
     let repo = app::repository(&server, &principal, &(owner, name))?;
-    let actor = app::actor(&principal)?;
+    let actor = app::repository_actor(&principal)?;
     let pull = app::number(number)?;
     let Json(input) = input?;
     let edit = match input.edit {
@@ -121,7 +121,7 @@ async fn change(
                 pending::EditInput {
                     key: pending::Key {
                         pull,
-                        actor: (&actor).into(),
+                        actor: actor.clone(),
                     },
                     expected: input.expected,
                     request_id: input.request_id,
@@ -160,13 +160,13 @@ async fn submit(
     input: std::result::Result<Json<SubmitInput>, JsonRejection>,
 ) -> Result<Json<pending::Published>> {
     let repo = app::repository(&server, &principal, &(owner, name))?;
-    let actor = app::actor(&principal)?;
+    let actor = app::repository_actor(&principal)?;
     let pull = app::number(number)?;
     let Json(input) = input?;
     app::body(&input.body, false)?;
     let key = pending::Key {
         pull,
-        actor: (&actor).into(),
+        actor: actor.clone(),
     };
     let saved = draft(&server, &repo, key.clone()).await?;
     // A consumed draft is handled by its durable receipt, even if the old

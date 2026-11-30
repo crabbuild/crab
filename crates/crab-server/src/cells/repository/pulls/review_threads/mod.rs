@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::cells::repository::*;
+use crate::cells::repository::{actors, same_author};
 
 const MAX_PAGE_WIRE_BYTES: usize = 1024 * 1024;
 const MAX_SUGGESTED_TEXT_BYTES: usize = 64 * 1024;
@@ -36,7 +37,7 @@ impl PullReviewThreadSide {
 pub(crate) struct PullReviewThreadRecord {
     pub pull: u64,
     pub number: u64,
-    pub author: RepositoryAuthor,
+    pub author: RepositoryActor,
     pub body: String,
     pub suggested_text: Option<String>,
     pub base_oid: String,
@@ -48,7 +49,7 @@ pub(crate) struct PullReviewThreadRecord {
     pub start_line: u64,
     pub end_line: u64,
     pub resolved: bool,
-    pub resolved_by: Option<RepositoryAuthor>,
+    pub resolved_by: Option<RepositoryActor>,
     pub resolved_at_ms: Option<u64>,
     pub version: u64,
     pub created_at_ms: u64,
@@ -61,7 +62,7 @@ pub(crate) struct PullReviewReplyRecord {
     pub pull: u64,
     pub thread: u64,
     pub number: u64,
-    pub author: RepositoryAuthor,
+    pub author: RepositoryActor,
     pub body: String,
     pub version: u64,
     pub created_at_ms: u64,
@@ -141,7 +142,7 @@ pub(crate) struct CreatePullReviewThreadInput {
     pub can_post_locked: bool,
     pub pull: u64,
     pub submission_id: [u8; 16],
-    pub author: RepositoryAuthor,
+    pub author: RepositoryActor,
     pub body: String,
     pub suggested_text: Option<String>,
     pub base_oid: String,
@@ -171,7 +172,7 @@ pub(crate) struct UpdatePullReviewThreadInput {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub can_post_locked: bool,
     pub key: PullReviewThreadKey,
-    pub actor: RepositoryAuthor,
+    pub actor: RepositoryActor,
     pub can_resolve: bool,
     pub version: u64,
     pub body: Option<String>,
@@ -198,7 +199,7 @@ pub(crate) struct CreatePullReviewReplyInput {
     pub pull: u64,
     pub thread: u64,
     pub submission_id: [u8; 16],
-    pub author: RepositoryAuthor,
+    pub author: RepositoryActor,
     pub body: String,
 }
 
@@ -217,7 +218,7 @@ pub(crate) struct UpdatePullReviewReplyInput {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub can_post_locked: bool,
     pub key: PullReviewReplyKey,
-    pub actor: RepositoryAuthor,
+    pub actor: RepositoryActor,
     pub version: u64,
     pub body: String,
 }
@@ -239,15 +240,18 @@ pub(crate) mod suggestions;
 
 mod operations;
 pub(crate) use operations::{
-    CountUnresolvedConversations, CreatePullReviewReply, CreatePullReviewThread,
-    GetPullReviewReply, GetPullReviewReplySubmission, GetPullReviewThread,
-    GetPullReviewThreadSubmission, ListPullReviewReplies, ListPullReviewThreads,
-    UpdatePullReviewReply, UpdatePullReviewThread,
+    CreatePullReviewReply, CreatePullReviewThread, UpdatePullReviewReply, UpdatePullReviewThread,
+};
+mod reads;
+pub(crate) use reads::{
+    CountUnresolvedConversations, GetPullReviewReply, GetPullReviewReplySubmission,
+    GetPullReviewThread, GetPullReviewThreadSubmission, ListPullReviewReplies,
+    ListPullReviewThreads,
 };
 
 mod validation;
 use validation::{
-    next_version, same_author, validate_create_thread, validate_reply_key, validate_reply_list,
+    next_version, validate_create_thread, validate_reply_key, validate_reply_list,
     validate_suggested_text, validate_thread_key, validate_thread_list, validate_thread_record,
 };
 

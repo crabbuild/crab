@@ -14,7 +14,7 @@ import {
   DialogTrigger,
 } from "@/components/ui/dialog";
 import { refreshNotificationBadge } from "./index";
-import { endpoint, useRequest } from "@/lib/api";
+import { endpoint, privateRequest, useRequest } from "@/lib/api";
 import type { Address } from "./actions";
 
 const repositoryModes = {
@@ -159,7 +159,11 @@ function NotificationPreference<Mode extends string>({
   const [open, setOpen] = useState(false);
   const [draft, setDraft] = useState<string>();
   const [draftReleases, setDraftReleases] = useState<boolean>();
-  const preference = useRequest<Preference<Mode>>(open ? path : null, repo.id);
+  const preference = useRequest<Preference<Mode>>(
+    open ? path : null,
+    repo.id,
+    privateRequest,
+  );
   const mutation = useMutation(csrf, repo);
 
   function close(next: boolean) {

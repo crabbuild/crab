@@ -1,7 +1,8 @@
 use super::*;
 use crate::cells::repository::{
-    RepositoryAuthor, collaboration::SubjectState, result_text, result_u64_from_row,
-    validate_number,
+    RepositoryActor, RepositoryAuthor, actors,
+    collaboration::{SubjectState, Target},
+    result_text, result_u64_from_row, validate_number,
 };
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize)]
@@ -33,7 +34,7 @@ pub(crate) struct Item {
     pub updated_at: u64,
     pub sort_value: u64,
     pub comments: u64,
-    pub author: RepositoryAuthor,
+    pub author: RepositoryActor,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -135,11 +136,24 @@ impl Read for ListWorkspaceWork {
                     updated_at: result_u64_from_row(row, 5)?,
                     sort_value: result_u64_from_row(row, 6)?,
                     comments: result_u64_from_row(row, 7)?,
-                    author: RepositoryAuthor {
-                        issuer: result_text(row, 8)?,
-                        subject: result_text(row, 9)?,
-                        name: result_text(row, 10)?,
-                    },
+                    author: actors::load(
+                        context,
+                        &actors::ActorAddress::Resource {
+                            target: match kind {
+                                SubjectKind::Issue => Target::Issue {
+                                    number: result_u64_from_row(row, 0)?,
+                                },
+                                SubjectKind::Pull => Target::Pull {
+                                    number: result_u64_from_row(row, 0)?,
+                                },
+                            },
+                        },
+                        &RepositoryAuthor {
+                            issuer: result_text(row, 8)?,
+                            subject: result_text(row, 9)?,
+                            name: result_text(row, 10)?,
+                        },
+                    )?,
                 });
             }
         }

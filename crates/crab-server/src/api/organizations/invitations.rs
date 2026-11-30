@@ -29,7 +29,7 @@ async fn own(
     Extension(principal): Extension<Principal>,
     Path(id): Path<Uuid>,
 ) -> Result<Json<organization::InvitationView>> {
-    let actor = actor(&server, &principal).await?;
+    let actor = actor(&server, &principal, id).await?;
     read(&server, &principal, id, actor, actor).await
 }
 async fn offer(
@@ -37,7 +37,7 @@ async fn offer(
     Extension(principal): Extension<Principal>,
     Path((id, recipient)): Path<(Uuid, Uuid)>,
 ) -> Result<Json<organization::InvitationView>> {
-    let actor = actor(&server, &principal).await?;
+    let actor = actor(&server, &principal, id).await?;
     read(&server, &principal, id, actor, recipient).await
 }
 async fn read(
@@ -61,7 +61,7 @@ async fn read(
         .map_err(read_error)?
         .output
         .ok_or(Error::NotFound)?;
-    app::account(principal)?;
+    super::actor(server, principal, id).await?;
     Ok(Json(view))
 }
 #[derive(Deserialize)]
@@ -77,7 +77,7 @@ async fn invite(
     Path((id, recipient)): Path<(Uuid, Uuid)>,
     Json(input): Json<InviteRequest>,
 ) -> Result<Json<organization::Invitation>> {
-    let actor = actor(&server, &principal).await?;
+    let actor = actor(&server, &principal, id).await?;
     let cells = server.cells().ok_or(Error::CellUnavailable)?;
     let current = cells
         .query::<GetOrganization>(target(id)?, None, Caller { actor })
@@ -101,7 +101,7 @@ async fn invite(
     // Record the candidate before the offer can commit. Discovery and mail
     // disclose only offers that the Organization Cell currently confirms.
     super::discovery::record_candidate(&cells, id, recipient).await?;
-    app::account(&principal)?;
+    super::actor(&server, &principal, id).await?;
     let result = app::command_output(
         cells
             .command::<Invite>(
@@ -125,7 +125,7 @@ async fn cancel(
     Path((id, recipient)): Path<(Uuid, Uuid)>,
     Json(input): Json<Version>,
 ) -> Result<Json<organization::Invitation>> {
-    let actor = actor(&server, &principal).await?;
+    let actor = actor(&server, &principal, id).await?;
     let cells = server.cells().ok_or(Error::CellUnavailable)?;
     let result = app::command_output(
         cells
@@ -154,7 +154,7 @@ async fn decide(
     Path(id): Path<Uuid>,
     Json(input): Json<Answer>,
 ) -> Result<Json<organization::Invitation>> {
-    let actor = actor(&server, &principal).await?;
+    let actor = actor(&server, &principal, id).await?;
     let worker = Arc::clone(&server);
     let result = super::with_org_policy(&server, id, move |cancel| async move {
         super::membership_changes::decide_locked(
@@ -205,7 +205,7 @@ async fn candidates(
     Path(id): Path<Uuid>,
     Query(input): Query<Search>,
 ) -> Result<Json<Value>> {
-    let actor = actor(&server, &principal).await?;
+    let actor = actor(&server, &principal, id).await?;
     let prefix = input.q.trim().trim_start_matches('@').to_ascii_lowercase();
     validate_handle_prefix(&prefix).map_err(Error::Invalid)?;
     let cells = server.cells().ok_or(Error::CellUnavailable)?;
@@ -223,6 +223,6 @@ async fn candidates(
     if current.role != Role::Owner {
         return Err(Error::NotFound);
     }
-    app::account(&principal)?;
+    super::actor(&server, &principal, id).await?;
     Ok(Json(serde_json::to_value(result)?))
 }

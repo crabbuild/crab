@@ -16,7 +16,7 @@ use serde_json::json;
 use crate::{
     RepositoryGroup, RepositoryMember, app,
     auth::Principal,
-    catalog::{AccessUpdate, CatalogDocument, CatalogError, CatalogStore, MembershipActor},
+    catalog::{AccessUpdate, CatalogDocument, CatalogError, CatalogStore},
     server::Server,
 };
 
@@ -38,7 +38,14 @@ pub(super) struct MembershipState {
 }
 
 fn groups_supported(server: &Server) -> bool {
-    server.auth.as_ref().is_none_or(|auth| auth.is_oidc())
+    // Retained group ACLs belong to the original OIDC namespace. The editor's
+    // current login provider does not change that namespace or its UUID grants.
+    server.auth.as_ref().is_none_or(|auth| {
+        matches!(
+            auth.original_client(),
+            crate::auth::connections::ClientConfig::Oidc { .. }
+        )
+    })
 }
 
 fn error(status: StatusCode, code: &'static str, message: &'static str) -> Response {
@@ -272,7 +279,7 @@ async fn replace_authorized(
         return error(
             StatusCode::UNPROCESSABLE_ENTITY,
             "oidc_required",
-            "SSO group grants require an OpenID Connect provider.",
+            "SSO group grants require an original OpenID Connect source.",
         );
     }
     // Bind the authorization decision to exactly the caller's revision. Otherwise
@@ -284,16 +291,59 @@ async fn replace_authorized(
             "Membership changed. Reload members and try again.",
         );
     }
-    let Some(identity) = principal.identity() else {
+    if input.members.iter().any(|member| !member.valid()) {
         return error(
-            StatusCode::NOT_FOUND,
-            "repository_not_found",
-            "Repository not found.",
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid_membership",
+            "Membership is invalid.",
         );
+    }
+    let Some(cells) = server.cells() else {
+        return *membership_error(app::Error::CellUnavailable);
     };
-    let actor = MembershipActor {
-        issuer: identity.issuer,
-        subject: identity.subject,
+    for batch in input.members.chunks(100) {
+        let accounts = batch.iter().map(|member| member.account).collect();
+        let present = match app::query_output(
+            cells
+                .query::<crate::cells::directory::AccountsExist>(
+                    crate::cells::Address::Directory,
+                    None,
+                    accounts,
+                )
+                .await,
+        ) {
+            Ok(present) => present,
+            Err(error) => return *membership_error(error),
+        };
+        if present.len() != batch.len() {
+            return *membership_error(app::Error::CellContract(
+                "Member account lookup returned an invalid result count",
+            ));
+        }
+        if present.iter().any(|present| !present) {
+            return error(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "account_unavailable",
+                "Choose registered accounts for repository membership.",
+            );
+        }
+    }
+    // Directory enrichment cannot preserve a stale administrator decision.
+    // The catalog CAS still binds this final check to the reviewed revision.
+    let (_, current) = match authorized(server, principal, owner, name).await {
+        Ok(current) => current,
+        Err(response) => return *response,
+    };
+    if current.version != document.version {
+        return error(
+            StatusCode::CONFLICT,
+            "membership_changed",
+            "Membership changed. Reload members and try again.",
+        );
+    }
+    let actor = match app::catalog_actor(server, principal).await {
+        Ok(actor) => actor,
+        Err(error) => return *membership_error(error),
     };
 
     let old = document

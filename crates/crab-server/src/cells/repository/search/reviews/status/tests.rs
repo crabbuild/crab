@@ -1,14 +1,24 @@
 use super::*;
+use crate::cells::repository::RepositoryActor;
 use crate::cells::repository::search::{heads, index};
 use crate::cells::{RepositoryCell, application::Mutation, repository::*};
 use crate::tests::server as fixtures;
 use uuid::Uuid;
 
-fn actor(name: &str) -> RepositoryAuthor {
-    RepositoryAuthor {
-        issuer: "https://identity.test".into(),
-        subject: name.into(),
-        name: name.into(),
+fn actor(name: &str) -> RepositoryActor {
+    RepositoryActor {
+        authority: crate::auth::ActorAuthority::Account {
+            account: uuid::Uuid::from_bytes(
+                blake3::hash(&serde_json::to_vec(name).unwrap()).as_bytes()[..16]
+                    .try_into()
+                    .unwrap(),
+            ),
+        },
+        attribution: RepositoryAuthor {
+            issuer: "https://identity.test".into(),
+            subject: name.into(),
+            name: name.into(),
+        },
     }
 }
 async fn write<M: Mutation>(cell: &RepositoryCell, input: M::Input) -> M::Output {
@@ -78,7 +88,7 @@ async fn review(
     else {
         panic!("review rejected")
     };
-    record
+    *record
 }
 async fn refs(cell: &RepositoryCell, generation: u64, heads: &[(u64, &str)]) -> String {
     use crate::cells::repository::projection::*;
@@ -171,8 +181,11 @@ async fn input(
             default_ref: "refs/heads/main".into(),
             inherited_rulesets: Default::default(),
             reviewers: MergeReviewers {
-                issuer: actor("Bob").issuer,
-                subjects: vec!["Bob".into(), "Carol".into()],
+                accounts: vec![
+                    actor("Bob").authority.account().unwrap(),
+                    actor("Carol").authority.account().unwrap(),
+                ],
+                local: false,
             },
             configured_rules: vec![BranchProtectionRecord {
                 branch: "main".into(),
@@ -568,6 +581,18 @@ async fn merged_source_heads_survive_branch_deletion_and_explicit_bounded_prepar
         bypass_rulesets: Vec::new(),
         tested_candidate: false,
     };
+    let ReservePullMergeOutcome::Reserved(saved) = write::<ReservePullMerge>(
+        &cell,
+        ReservePullMergeInput {
+            pull: 1,
+            merge: merge.clone(),
+        },
+    )
+    .await
+    else {
+        panic!("merge reservation rejected");
+    };
+    assert_eq!(*saved, merge);
     for transition in [PullMergeTransition::Begin, PullMergeTransition::Complete] {
         assert!(matches!(
             write::<TransitionPullMerge>(

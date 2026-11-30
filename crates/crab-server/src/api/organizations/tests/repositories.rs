@@ -388,7 +388,7 @@ async fn private_fork_recovers_git_publication_and_uses_live_source_permissions(
     let fork = format!("/api/repos/{owner}/library-fork");
     let acl = h.json(&format!("{source}/members"), &alice).await;
     repository_write(&h, Method::PUT, &format!("{source}/members"), &alice, id,
-        json!({"expected_revision":acl["revision"],"members":[{"subject":"bob-id","name":"Bob","access":"write"}],"groups":[]}))
+        json!({"expected_revision":acl["revision"],"members":[{"account":h.account_id("bob-id").await,"name":"Bob","access":"write"}],"groups":[]}))
         .await.error_for_status().unwrap();
     let git_url =
         |name: &str| url::Url::parse(&format!("{}/git/{owner}/{name}.git", h.origin)).unwrap();
@@ -867,7 +867,7 @@ async fn private_fork_recovers_git_publication_and_uses_live_source_permissions(
             owner,
             "library",
             vec![crate::RepositoryMember {
-                subject: "bob-id".into(),
+                account: h.account_id("bob-id").await,
                 name: "Bob".into(),
                 access: crate::RepositoryAccess::Read,
             }],
@@ -1061,9 +1061,14 @@ async fn organization_repository_ownership_survives_creator_revocation_without_a
         StatusCode::FORBIDDEN
     );
 
-    let qualified = MembershipActor {
-        issuer: h.provider.issuer.clone(),
-        subject: "alice-id".into(),
+    let qualified = crate::catalog::AccountActor {
+        authority: crate::auth::AccountAuthority::Account {
+            account: h.account_id("alice-id").await,
+        },
+        identity: MembershipActor {
+            issuer: h.provider.issuer.clone(),
+            subject: "alice-id".into(),
+        },
     };
     let ticket = h
         .server
@@ -1166,7 +1171,7 @@ async fn organization_repository_ownership_survives_creator_revocation_without_a
     let acl = h.json(&members, &alice).await;
     assert_eq!(acl["members"], json!([]));
     let grant: Value = repository_write(&h, Method::PUT, &members, &alice, pending.id,
-        json!({"expected_revision":acl["revision"],"members":[{"subject":"bob-id","name":"Bob","access":"read"}],"groups":[]}))
+        json!({"expected_revision":acl["revision"],"members":[{"account":h.account_id("bob-id").await,"name":"Bob","access":"read"}],"groups":[]}))
         .await.error_for_status().unwrap().json().await.unwrap();
     assert_eq!(grant["can_admin"], true);
     let bob_catalog = h.json(&listed, &bob).await;
@@ -1723,7 +1728,7 @@ async fn repository_team_access_follows_current_membership_and_private_team_visi
 
     let acl = h.json(&format!("{repo}/members"), &alice).await;
     repository_write(&h, Method::PUT, &format!("{repo}/members"), &alice, repo_id,
-        json!({"expected_revision":acl["revision"],"members":[{"subject":"bob-id","name":"Bob","access":"admin"}],"groups":[]}))
+        json!({"expected_revision":acl["revision"],"members":[{"account":h.account_id("bob-id").await,"name":"Bob","access":"admin"}],"groups":[]}))
         .await.error_for_status().unwrap();
     // Regranting repository access does not restore the removed team bypass.
     let blocked = git::git(

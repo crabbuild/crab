@@ -30,7 +30,7 @@ pub(crate) async fn serve(request: Request) -> Response {
         [
             "-",
             "profile" | "notifications" | "code-search" | "discussion-search" | "organizations"
-            | "public" | "work" | "repositories" | "settings" | "new",
+            | "public" | "work" | "repositories" | "settings" | "new" | "sign-in",
         ]
         | ["-", "notifications", "watched" | "subscriptions"]
         | ["-", "repositories", "personal"]
@@ -327,6 +327,56 @@ mod tests {
             let response = serve(Request::builder().uri(path).body(Body::empty()).unwrap()).await;
             assert_eq!(response.status(), expected, "{path}");
         }
+    }
+
+    #[tokio::test]
+    async fn sign_in_deep_links_serve_the_embedded_page_without_cache_reuse() {
+        let index = ASSETS
+            .iter()
+            .find(|(name, _)| *name == "index.html")
+            .unwrap()
+            .1;
+        for path in [
+            "/-/sign-in",
+            "/-/sign-in?return_to=%2Fteam%2Fprivate%2Flabels",
+            "/-/sign-in?auth_error=connection_unavailable",
+            "/-/sign-in?auth_error=sign_in_failed",
+        ] {
+            for method in [Method::GET, Method::HEAD] {
+                let response = serve(
+                    Request::builder()
+                        .method(method.clone())
+                        .uri(path)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await;
+                assert_eq!(response.status(), StatusCode::OK, "{method} {path}");
+                assert_eq!(
+                    response.headers()["content-type"],
+                    "text/html; charset=utf-8"
+                );
+                assert_eq!(response.headers()["cache-control"], "no-cache");
+                assert_eq!(
+                    response.headers()["content-length"],
+                    index.len().to_string()
+                );
+                let body = response.into_body().collect().await.unwrap().to_bytes();
+                if method == Method::HEAD {
+                    assert!(body.is_empty());
+                } else {
+                    assert_eq!(body.as_ref(), index);
+                }
+            }
+        }
+        let response = serve(
+            Request::builder()
+                .uri("/-/sign-in/unknown?auth_error=connection_unavailable")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
     }
 
     #[tokio::test]

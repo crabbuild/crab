@@ -7,11 +7,11 @@ pub(super) async fn get(
     State(server): State<Arc<Server>>,
     Extension(principal): Extension<Principal>,
 ) -> Result<Json<ReviewAvailability>> {
-    let identity = app::account(&principal)?;
+    let account = app::registered_account(&server, &principal).await?;
     let cells = server.cells().ok_or(app::Error::CellUnavailable)?;
     let availability = app::query_output(
         cells
-            .query::<GetAvailability>(Address::Directory, None, identity)
+            .query::<GetAvailability>(Address::Directory, None, account)
             .await,
     )?;
     app::account(&principal)?;
@@ -23,7 +23,7 @@ pub(super) async fn put(
     Extension(principal): Extension<Principal>,
     input: std::result::Result<Json<Change>, JsonRejection>,
 ) -> Result<Json<ReviewAvailability>> {
-    let identity = app::account(&principal)?;
+    let account = app::registered_account(&server, &principal).await?;
     let Json(change) = input.map_err(app::Error::Body)?;
     if change.version >= app::MAX_NUMBER {
         return Err(app::Error::Invalid(
@@ -36,7 +36,7 @@ pub(super) async fn put(
             .command::<SetAvailability>(
                 Address::Directory,
                 app::mutation_identity()?,
-                Input { identity, change },
+                Input { account, change },
             )
             .await,
     )?;

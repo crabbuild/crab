@@ -19,8 +19,8 @@ async fn grant(h: &Harness, owner: &str, access: &str) {
         &path,
         owner,
         json!({"expected_revision":current["revision"],"members":[
-            {"subject":"alice-id","name":"Alice","access":"admin"},
-            {"subject":"bob-id","name":"Bob","access":access}
+            {"account":h.account_id("alice-id").await,"name":"Alice","access":"admin"},
+            {"account":h.account_id("bob-id").await,"name":"Bob","access":access}
         ],"groups":[]}),
     )
     .await
@@ -305,7 +305,21 @@ async fn embedded_browser_hides_reveals_and_restores_an_issue_comment() {
     browser.run(&["reload"]).await;
     click("Show comment").await;
     browser.run(&["wait", "--text", BODY]).await;
-    click("Comment #1 actions").await;
+    browser
+        .run(&["wait", "button[aria-label='Comment #1 actions']"])
+        .await;
+    browser
+        .run(&[
+            "find",
+            "role",
+            "button",
+            "click",
+            "--name",
+            "Comment #1 actions",
+            "--exact",
+        ])
+        .await;
+    browser.run(&["wait", "[role=menu]"]).await;
     assert!(!browser.run(&["snapshot"]).await.contains("Unhide comment"));
     browser.run(&["press", "Escape"]).await;
 

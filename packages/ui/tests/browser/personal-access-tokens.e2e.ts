@@ -22,7 +22,8 @@ test("Personal access tokens show their secret once and revoke from the list", a
       return route.fulfill({
         json: {
           authenticated: true,
-          mode: "oidc",
+          account: "01900000-0000-7000-8000-000000000501",
+          mode: "account",
           csrf: "test-csrf",
           user: { issuer: "test", subject: "alice", name: "Alice" },
         },

@@ -42,8 +42,8 @@ async fn native_browser_updates_review_eligibility_during_merge_confirmation() {
             &alice,
             json!({
                 "groups": [], "expected_revision":version,
-                "members":[{"subject":"alice-id","name":"Alice","access":"admin"},
-                            {"subject":"bob-id","name":"Bob","access":access}]
+                "members":[{"account":h.account_id("alice-id").await,"name":"Alice","access":"admin"},
+                            {"account":h.account_id("bob-id").await,"name":"Bob","access":access}]
             }),
         )
         .await
@@ -193,7 +193,7 @@ async fn dismissal_is_authorized_audited_and_recovers_after_write_revocation_and
     .error_for_status()
     .unwrap();
     let members = h.json("/api/repos/team/private/members", &alice).await;
-    h.write(Method::PUT,"/api/repos/team/private/members",&alice,json!({"groups": [], "expected_revision":members["revision"],"members":[{"subject":"alice-id","name":"Alice","access":"read"},{"subject":"bob-id","name":"Bob","access":"admin"}]})).await.error_for_status().unwrap();
+    h.write(Method::PUT,"/api/repos/team/private/members",&alice,json!({"groups": [], "expected_revision":members["revision"],"members":[{"account":h.account_id("alice-id").await,"name":"Alice","access":"read"},{"account":h.account_id("bob-id").await,"name":"Bob","access":"admin"}]})).await.error_for_status().unwrap();
     h.write(Method::PUT, &target, &alice, input.clone())
         .await
         .error_for_status()
@@ -217,7 +217,7 @@ async fn configured_protection_blocks_writer_dismissal_until_an_admin_replaces_i
     let members = h.json("/api/repos/team/private/members", &alice).await;
     h.write(Method::PUT, "/api/repos/team/private/members", &alice, json!({
         "groups": [], "expected_revision":members["revision"],
-        "members":[{"subject":"alice-id","name":"Alice","access":"admin"},{"subject":"bob-id","name":"Bob","access":"write"}]
+        "members":[{"account":h.account_id("alice-id").await,"name":"Alice","access":"admin"},{"account":h.account_id("bob-id").await,"name":"Bob","access":"write"}]
     })).await.error_for_status().unwrap();
     *h.provider.mode.lock().await = "member".into();
     let bob = h.login().await;
@@ -288,11 +288,13 @@ async fn named_dismissal_grant_requires_current_write_and_every_explicit_rule() 
     let alice = h.login().await;
     let head = create_pull(&h, &alice).await;
     let members_path = "/api/repos/team/private/members";
+    let alice_account = h.account_id("alice-id").await;
+    let bob_account = h.account_id("bob-id").await;
     let members = |revision: &Value, access: &str| {
         json!({
             "groups": [], "expected_revision":revision,
-            "members":[{"subject":"alice-id","name":"Alice","access":"admin"},
-                       {"subject":"bob-id","name":"Bob","access":access}]
+            "members":[{"account":alice_account,"name":"Alice","access":"admin"},
+                       {"account":bob_account,"name":"Bob","access":access}]
         })
     };
     let current = h.json(members_path, &alice).await;
@@ -409,8 +411,8 @@ async fn browser_configures_and_uses_named_review_dismissal() {
         &alice,
         json!({
             "groups": [], "expected_revision":membership["revision"],
-            "members":[{"subject":"alice-id","name":"Alice","access":"admin"},
-                       {"subject":"bob-id","name":"Bob","access":"write"}]
+            "members":[{"account":h.account_id("alice-id").await,"name":"Alice","access":"admin"},
+                       {"account":h.account_id("bob-id").await,"name":"Bob","access":"write"}]
         }),
     )
     .await

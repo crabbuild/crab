@@ -1,6 +1,10 @@
 use super::recovery::Work;
 use super::*;
 use crate::cells::repository::collaboration::{mentions::TransferMentions, milestones};
+use crate::{
+    auth::ActorAuthority,
+    cells::repository::{RepositoryActor, RepositoryAuthor, actors},
+};
 
 const MOVED: &str = "collaboration/v1/issue-transfers/moved/";
 const RESERVED: &str = "collaboration/v1/issue-transfers/reserved/";
@@ -34,7 +38,70 @@ pub(crate) struct Reservation {
     pub destination: Destination,
     pub ownership_epoch: u32,
     pub actor: IdentityKey,
+    pub authority: ActorAuthority,
     pub commitment: [u8; 32],
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct StoredReservation {
+    request: Uuid,
+    source: Source,
+    destination: Destination,
+    ownership_epoch: u32,
+    actor: IdentityKey,
+    commitment: [u8; 32],
+}
+impl From<&Reservation> for StoredReservation {
+    fn from(value: &Reservation) -> Self {
+        Self {
+            request: value.request,
+            source: value.source,
+            destination: value.destination,
+            ownership_epoch: value.ownership_epoch,
+            actor: value.actor.clone(),
+            commitment: value.commitment,
+        }
+    }
+}
+fn owned_reservation(context: &Transaction<'_>, value: StoredReservation) -> Result<Reservation> {
+    let authority = actors::identity_authority(
+        context,
+        &actors::ActorAddress::IssueTransfer {
+            request: value.request,
+        },
+        &value.actor,
+    )?;
+    Ok(Reservation {
+        request: value.request,
+        source: value.source,
+        destination: value.destination,
+        ownership_epoch: value.ownership_epoch,
+        actor: value.actor,
+        authority,
+        commitment: value.commitment,
+    })
+}
+fn load_reservation(context: &Transaction<'_>, key: &str) -> Result<Option<Reservation>> {
+    context
+        .document::<StoredReservation>(key)?
+        .map(|value| owned_reservation(context, value))
+        .transpose()
+}
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct StoredDecision {
+    reservation: StoredReservation,
+    source_revision: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    mentions: Option<TransferMentions>,
+}
+fn stored_decision(value: &Decision) -> StoredDecision {
+    StoredDecision {
+        reservation: (&value.reservation).into(),
+        source_revision: value.source_revision,
+        mentions: value.mentions.clone(),
+    }
 }
 
 #[derive(Deserialize, Serialize)]
@@ -82,6 +149,7 @@ pub(crate) struct PrepareInput {
     pub request: Uuid,
     pub source: Source,
     pub actor: IdentityKey,
+    pub authority: ActorAuthority,
     pub commitment: [u8; 32],
     pub ownership_epoch: u32,
 }
@@ -89,7 +157,7 @@ pub(crate) struct PrepareInput {
 #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(tag = "outcome", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum PrepareOutcome {
-    Reserved { reservation: Reservation },
+    Reserved { reservation: Box<Reservation> },
     Missing,
     Conflict,
     Incomplete,
@@ -110,10 +178,19 @@ impl Mutation for Prepare {
         input: PrepareInput,
     ) -> Result<MutationResult<PrepareOutcome>> {
         let key = job_key(input.request);
+        actors::ensure_ready(context)?;
         let Some(mut job) = context.document::<Job>(&key)? else {
             return Ok(MutationResult::Rejected(PrepareOutcome::Missing));
         };
-        if job.actor != input.actor || job.source != input.source {
+        actors::ensure_ready(context)?;
+        let authority = actors::identity_authority(
+            context,
+            &actors::ActorAddress::IssueTransfer {
+                request: input.request,
+            },
+            &job.actor,
+        )?;
+        if authority != input.authority || job.source != input.source {
             return Ok(MutationResult::Rejected(PrepareOutcome::Conflict));
         }
         if matches!(job.publication, Some(DestinationState::Cancelled)) {
@@ -147,6 +224,7 @@ impl Mutation for Prepare {
                 destination: Destination { repository, number },
                 ownership_epoch: input.ownership_epoch,
                 actor: job.actor.clone(),
+                authority,
                 commitment: job.progress.commitment,
             };
             // Check the same installation and projections before allowing the
@@ -169,14 +247,15 @@ impl Mutation for Prepare {
         };
         let (repository, _) = identity(context)?;
         Ok(MutationResult::Success(PrepareOutcome::Reserved {
-            reservation: Reservation {
+            reservation: Box::new(Reservation {
                 request: input.request,
                 source: input.source,
                 destination: Destination { repository, number },
                 ownership_epoch: input.ownership_epoch,
-                actor: input.actor,
+                actor: job.actor.clone(),
+                authority,
                 commitment: input.commitment,
-            },
+            }),
         }))
     }
 }
@@ -200,12 +279,12 @@ impl Decision {
         request: Uuid,
         destination: Uuid,
         version: u64,
-        actor: &IdentityKey,
+        authority: ActorAuthority,
     ) -> bool {
         self.reservation.request == request
             && self.reservation.destination.repository == destination
             && self.reservation.source.version == version
-            && &self.reservation.actor == actor
+            && self.reservation.authority == authority
     }
 }
 
@@ -226,7 +305,9 @@ fn validate_source_reservation(context: &Transaction<'_>, reservation: &Reservat
     let (repository, _) = identity(context)?;
     validate_number(reservation.source.issue)?;
     validate_number(reservation.destination.number)?;
+    actors::ensure_ready(context)?;
     reservation.actor.validate()?;
+    reservation.authority.validate().map_err(Error::Invalid)?;
     if reservation.source.repository != repository
         || reservation.destination.repository.is_nil()
         || reservation.destination.repository == repository
@@ -261,10 +342,7 @@ impl Mutation for Retire {
                 MutationResult::Rejected(RetireOutcome::Conflict)
             });
         }
-        if context
-            .document::<Reservation>(&cancellation_key(reservation.request))?
-            .is_some()
-        {
+        if load_reservation(context, &cancellation_key(reservation.request))?.is_some() {
             return Ok(MutationResult::Rejected(RetireOutcome::Expired));
         }
         if settings::archived(context)? {
@@ -276,6 +354,14 @@ impl Mutation for Retire {
         if issue.state != 0 || observed(context, &issue)? != reservation.source {
             return Ok(MutationResult::Rejected(RetireOutcome::Changed));
         }
+        actors::bind_identity(
+            context,
+            &actors::ActorAddress::IssueTransfer {
+                request: reservation.request,
+            },
+            reservation.authority,
+            &reservation.actor,
+        )?;
         let mentions = TransferMentions::capture(context, &issue.body)?;
         let subject = Subject {
             kind: SubjectKind::Issue,
@@ -297,6 +383,33 @@ impl Mutation for Retire {
                 &[integer(issue.number)?],
             )?;
         }
+        let mut after = 0;
+        loop {
+            let rows=context.query("SELECT number FROM repository_issue_comments WHERE issue_number=? AND number>? ORDER BY number LIMIT 64",&[integer(issue.number)?,integer(after)?])?;
+            for row in &rows.rows {
+                after = result_u64_from_row(row, 0)?;
+                actors::collect(
+                    context,
+                    &actors::ActorAddress::Resource {
+                        target: Target::IssueComment {
+                            issue: issue.number,
+                            number: after,
+                        },
+                    },
+                )?;
+            }
+            if rows.rows.len() < 64 {
+                break;
+            }
+        }
+        actors::collect(
+            context,
+            &actors::ActorAddress::Resource {
+                target: Target::Issue {
+                    number: issue.number,
+                },
+            },
+        )?;
         // Cascades remove ordinary comment reads. The search projections and
         // durable redirect commit in the same source transaction.
         let removed = context.query(
@@ -313,7 +426,7 @@ impl Mutation for Retire {
             source_revision,
             mentions,
         };
-        context.put_document(&move_key(issue.number), &decision)?;
+        context.put_document(&move_key(issue.number), &stored_decision(&decision))?;
         recovery::arm(context, Work::Publish(issue.number), PUBLICATION_GRACE_MS)?;
         Ok(MutationResult::Success(RetireOutcome::Committed {
             decision: Box::new(decision),
@@ -326,7 +439,16 @@ pub(in crate::cells::repository) fn moved(
     number: u64,
 ) -> Result<Option<Decision>> {
     validate_number(number)?;
-    context.document(&move_key(number))
+    context
+        .document::<StoredDecision>(&move_key(number))?
+        .map(|raw| {
+            Ok(Decision {
+                reservation: owned_reservation(context, raw.reservation)?,
+                source_revision: raw.source_revision,
+                mentions: raw.mentions,
+            })
+        })
+        .transpose()
 }
 
 pub(crate) struct GetMove;
@@ -460,7 +582,7 @@ impl Mutation for Fence {
             return Ok(MutationResult::Success(FenceOutcome::Committed));
         }
         let key = cancellation_key(reservation.request);
-        if let Some(previous) = context.document::<Reservation>(&key)? {
+        if let Some(previous) = load_reservation(context, &key)? {
             return Ok(if previous == reservation {
                 MutationResult::Success(FenceOutcome::Cancelled)
             } else {
@@ -469,7 +591,15 @@ impl Mutation for Fence {
         }
         // Fence and Retire serialize at the source even if the destination
         // stopped waiting for the original retirement reply.
-        context.put_document(&key, &reservation)?;
+        actors::bind_identity(
+            context,
+            &actors::ActorAddress::IssueTransfer {
+                request: reservation.request,
+            },
+            reservation.authority,
+            &reservation.actor,
+        )?;
+        context.put_document(&key, &StoredReservation::from(&reservation))?;
         Ok(MutationResult::Success(FenceOutcome::Cancelled))
     }
 }
@@ -505,6 +635,11 @@ pub(in crate::cells) fn due(context: &Transaction<'_>) -> Result<Option<Recovery
                             number: prepared.number,
                         },
                         ownership_epoch: prepared.ownership_epoch,
+                        authority: actors::identity_authority(
+                            context,
+                            &actors::ActorAddress::IssueTransfer { request },
+                            &job.actor,
+                        )?,
                         actor: job.actor,
                         commitment: job.progress.commitment,
                     })))
@@ -557,7 +692,11 @@ pub(in crate::cells) fn fenced(
         || prepared.number != reservation.destination.number
         || prepared.ownership_epoch != reservation.ownership_epoch
         || job.source != reservation.source
-        || job.actor != reservation.actor
+        || actors::identity_authority(
+            context,
+            &actors::ActorAddress::IssueTransfer { request },
+            &job.actor,
+        )? != reservation.authority
         || job.progress.commitment != reservation.commitment
     {
         return Err(Error::Invalid(
@@ -593,7 +732,23 @@ fn prune_frame(context: &Transaction<'_>, request: Uuid, source: Source) -> Resu
     let Some(row) = result.rows.first() else {
         return recovery::finish(context, Work::Expire(request));
     };
-    for upload in decode_frame(row, source)?.uploads() {
+    let records = decode_frame(row, source)?;
+    let ordinal = result_u64_from_row(row, 2)?;
+    let raw = Frame {
+        source,
+        records: records.clone(),
+    };
+    for (field, _) in owners::witnesses(&raw)? {
+        actors::collect(
+            context,
+            &actors::ActorAddress::TransferRecord {
+                request,
+                ordinal,
+                field,
+            },
+        )?;
+    }
+    for upload in records.uploads() {
         attachments::discard_transfer(context, request, upload.id)?;
     }
     context.query(
@@ -625,6 +780,7 @@ impl Mutation for Publish {
         let reservation = decision.reservation;
         let key = job_key(reservation.request);
         let (repository, _) = identity(context)?;
+        actors::ensure_ready(context)?;
         let Some(mut job) = context.document::<Job>(&key)? else {
             return Ok(MutationResult::Rejected(PublishOutcome::Conflict));
         };
@@ -637,7 +793,14 @@ impl Mutation for Publish {
         if reservation.destination.repository != repository
             || reservation.destination.number != prepared.number
             || reservation.ownership_epoch != prepared.ownership_epoch
-            || reservation.actor != job.actor
+            || reservation.authority
+                != actors::identity_authority(
+                    context,
+                    &actors::ActorAddress::IssueTransfer {
+                        request: reservation.request,
+                    },
+                    &job.actor,
+                )?
             || reservation.source != job.source
             || reservation.commitment != job.progress.commitment
             || decision.source_revision <= reservation.source.revision
@@ -653,7 +816,14 @@ impl Mutation for Publish {
                     context,
                     reservation.source.repository,
                     reservation.destination.number,
-                    &reservation.actor,
+                    &RepositoryActor {
+                        authority: reservation.authority,
+                        attribution: RepositoryAuthor {
+                            issuer: reservation.actor.issuer.clone(),
+                            subject: reservation.actor.subject.clone(),
+                            name: "Repository moderator".into(),
+                        },
+                    },
                 )?;
             }
             job.publication = Some(DestinationState::Published(Prepared {
@@ -671,7 +841,11 @@ impl Mutation for Publish {
     }
 }
 
-fn frame(context: &Transaction<'_>, reservation: &Reservation, ordinal: u64) -> Result<Records> {
+fn frame(
+    context: &Transaction<'_>,
+    reservation: &Reservation,
+    ordinal: u64,
+) -> Result<(Records, Owners)> {
     let result = context.query(
         "SELECT digest, payload FROM repository_issue_transfer_frames WHERE transfer = ? AND ordinal = ?",
         &[SqlValue::Blob(reservation.request.as_bytes().to_vec()), integer(ordinal)?],
@@ -680,7 +854,17 @@ fn frame(context: &Transaction<'_>, reservation: &Reservation, ordinal: u64) -> 
         .rows
         .first()
         .ok_or(Error::Invalid("Reserved issue frame is missing"))?;
-    decode_frame(row, reservation.source)
+    let records = decode_frame(row, reservation.source)?;
+    let owners = owners::load(
+        context,
+        reservation.request,
+        ordinal,
+        &Frame {
+            source: reservation.source,
+            records: records.clone(),
+        },
+    )?;
+    Ok((records, owners))
 }
 
 fn decode_frame(row: &[SqlValue], source: Source) -> Result<Records> {
@@ -699,10 +883,12 @@ fn decode_frame(row: &[SqlValue], source: Source) -> Result<Records> {
 
 fn install(context: &mut Transaction<'_>, reservation: &Reservation, count: u64) -> Result<()> {
     let number = reservation.destination.number;
-    let Records::Issue { header } = frame(context, reservation, 1)? else {
+    let (Records::Issue { header }, owners) = frame(context, reservation, 1)? else {
         return Err(Error::Invalid("Reserved issue transfer has no header"));
     };
-    let mut issue = header.issue;
+    let mut issue = header
+        .issue
+        .owned(owners.authority(&actors::TransferField::Issue)?);
     issue.number = number;
     attachments::publish_transfer(
         context,
@@ -726,6 +912,13 @@ fn install(context: &mut Transaction<'_>, reservation: &Reservation, count: u64)
     issue.label_ids.sort_unstable();
     validate_issue(&issue)?;
     insert_issue(context, &issue)?;
+    actors::bind(
+        context,
+        &actors::ActorAddress::Resource {
+            target: Target::Issue { number },
+        },
+        &issue.author,
+    )?;
     let origin = header.origin.unwrap_or(Destination {
         repository: reservation.source.repository,
         number: reservation.source.issue,
@@ -765,13 +958,23 @@ fn install(context: &mut Transaction<'_>, reservation: &Reservation, count: u64)
         milestones::transfer_assignment(context, subject, matched)?;
     }
 
+    owners::forget(context, reservation.request, 1, &owners)?;
     let mut last = 0;
     let mut activity_from = count + 1;
     for ordinal in 2..=count {
-        let items = match frame(context, reservation, ordinal)? {
+        let (records, owners) = frame(context, reservation, ordinal)?;
+        let items = match records {
             Records::Comments { items, .. } => items,
             Records::Reactions { page } => {
-                reactions::install(context, number, page)?;
+                reactions::install(
+                    context,
+                    number,
+                    reactions::OwnedPage {
+                        page,
+                        owners: owners.reactions()?,
+                    },
+                )?;
+                owners::forget(context, reservation.request, ordinal, &owners)?;
                 continue;
             }
             Records::Activity { .. } | Records::Issue { .. } => {
@@ -780,7 +983,12 @@ fn install(context: &mut Transaction<'_>, reservation: &Reservation, count: u64)
             }
         };
         for item in items {
-            let mut comment = item.record;
+            let comment_number = item.record.number;
+            let mut comment =
+                item.record
+                    .owned(owners.authority(&actors::TransferField::Comment {
+                        number: comment_number,
+                    })?);
             comment.issue = number;
             let target = Target::IssueComment {
                 issue: number,
@@ -797,12 +1005,18 @@ fn install(context: &mut Transaction<'_>, reservation: &Reservation, count: u64)
             validate_comment(&comment)?;
             last = last.max(comment.number);
             insert_comment(context, &comment)?;
+            actors::bind(
+                context,
+                &actors::ActorAddress::Resource { target },
+                &comment.author,
+            )?;
             if let Some(visibility) = item.visibility {
                 minimization::store(context, target, visibility)?;
             }
             search::contributions::project(context, target, &comment.author, &comment.body)?;
         }
         search::contributions::flush(context)?;
+        owners::forget(context, reservation.request, ordinal, &owners)?;
     }
     if last != 0 {
         context.query(
@@ -820,12 +1034,15 @@ fn install_activity(
     ordinals: std::ops::RangeInclusive<u64>,
 ) -> Result<()> {
     for ordinal in ordinals.rev() {
-        let Records::Activity {
-            before,
-            items,
-            edits,
-            next,
-        } = frame(context, reservation, ordinal)?
+        let (
+            Records::Activity {
+                before,
+                items,
+                edits,
+                next,
+            },
+            owners,
+        ) = frame(context, reservation, ordinal)?
         else {
             return Err(Error::Invalid("Reserved issue activity is out of order"));
         };
@@ -858,14 +1075,21 @@ fn install_activity(
                 reservation.source.issue,
                 reservation.destination.number,
             ) {
-                let imported = activity::import(context, event)?;
+                let authority = owners.authority(&actors::TransferField::Activity {
+                    number: event.number,
+                })?;
+                let imported =
+                    activity::import(context, activity::OwnedEvent { event, authority })?;
                 if let Some(edit) = edit {
                     edit_history::install(
                         context,
                         reservation.request,
                         reservation.source.repository,
                         reservation.destination.repository,
-                        &imported,
+                        &imported.event,
+                        owners.optional(&actors::TransferField::EditRedactor {
+                            number: edit.number,
+                        }),
                         edit,
                     )?;
                 }
@@ -880,6 +1104,7 @@ fn install_activity(
                 "Reserved issue edit is missing its activity",
             ));
         }
+        owners::forget(context, reservation.request, ordinal, &owners)?;
     }
     Ok(())
 }

@@ -4,6 +4,11 @@ Assessment date: 2026-11-07. Scope: the self-hosted `crab-server` product and it
 embedded `packages/ui` application. This is a coverage and delivery contract,
 not a declaration of complete GitHub Enterprise parity or production readiness.
 
+The proposed [server identity design](crab-server-identity.md) and
+[phased implementation plan](crab-server-identity-plan.md) define the follow-on
+tenant, GitHub/Okta SSO, SCIM and credential-policy work for self-hosted and
+managed deployments. They do not change the implemented coverage recorded here.
+
 ## One product, two build units
 
 The Rust server embeds the Vite output and owns HTTP, authorization, native

@@ -1,5 +1,5 @@
 use crate::{
-    api::members::roster::{Roster, accounts, identities, members, profiles},
+    api::members::roster::{Roster, members, profiles},
     app::{self, Error, Result},
     auth::Principal,
     cells::{directory::ActorSummary, repository::assignments::Assignee},
@@ -41,20 +41,18 @@ impl Selection {
             });
         }
         let initial_members = members(server, &initial).await?;
-        let keys = identities(principal, &initial_members)?;
-        let (bound, profiles) = tokio::try_join!(accounts(server, &keys), profiles(server, &ids))?;
+        let profiles = profiles(server, &ids).await?;
         let current = app::membership(server, principal, repo).await?;
         let current_members = members(server, &current).await?;
         // Profiles and names are presentation only. Final current membership
         // decides visibility and capabilities after the separate Directory reads.
         let names = initial_members
             .iter()
-            .zip(bound)
-            .filter_map(|(member, id)| {
+            .filter_map(|member| {
                 let current = current_members
                     .iter()
-                    .find(|current| current.subject == member.subject)?;
-                Some((id?, current.name.clone()))
+                    .find(|current| current.account == member.account)?;
+                Some((member.account, current.name.clone()))
             })
             .collect();
         Ok(Self {

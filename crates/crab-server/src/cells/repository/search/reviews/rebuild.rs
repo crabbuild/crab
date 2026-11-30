@@ -53,6 +53,16 @@ pub(in crate::cells::repository::search) fn reviews(context: &Transaction<'_>) -
             subject: result_text(row, 3)?,
             name: result_text(row, 4)?,
         };
+        let author = crate::cells::repository::actors::load(
+            context,
+            &crate::cells::repository::actors::ActorAddress::Resource {
+                target: crate::cells::repository::collaboration::Target::PullReview {
+                    pull,
+                    number,
+                },
+            },
+            &author,
+        )?;
         super::reviewed(context, pull, number, &author)?;
         context.put_document(CURSOR, &Cursor::Reviews { pull, number })?;
     }
@@ -75,6 +85,7 @@ pub(in crate::cells::repository::search) fn requests(context: &Transaction<'_>) 
             pull,
             &request.reviewer,
             request.state == review_requests::State::Requested,
+            &request.id,
         )?;
     }
     match page.next {

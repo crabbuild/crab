@@ -29,11 +29,11 @@ pub(super) async fn list(
     State(server): State<Arc<Server>>,
     Extension(principal): Extension<Principal>,
 ) -> Result<Json<Replies>> {
-    let identity = app::account(&principal)?;
+    let account = app::registered_account(&server, &principal).await?;
     let cells = server.cells().ok_or(Error::CellUnavailable)?;
     let items = app::query_output(
         cells
-            .query::<ListSavedReplies>(Address::Directory, None, identity)
+            .query::<ListSavedReplies>(Address::Directory, None, account)
             .await,
     )?;
     app::account(&principal)?;
@@ -46,7 +46,7 @@ pub(super) async fn put(
     Path(id): Path<Uuid>,
     input: std::result::Result<Json<ReplyEdit>, JsonRejection>,
 ) -> Result<Json<SavedReply>> {
-    let identity = app::account(&principal)?;
+    let account = app::registered_account(&server, &principal).await?;
     let Json(edit) = input.map_err(Error::Body)?;
     edit.validate().map_err(Error::Invalid)?;
     if id.is_nil() {
@@ -58,7 +58,7 @@ pub(super) async fn put(
             .command::<PutSavedReply>(
                 Address::Directory,
                 app::mutation_identity()?,
-                PutInput { identity, id, edit },
+                PutInput { account, id, edit },
             )
             .await,
     )?;
@@ -83,7 +83,7 @@ pub(super) async fn delete(
     Path(id): Path<Uuid>,
     input: std::result::Result<Json<DeleteRequest>, JsonRejection>,
 ) -> Result<Json<()>> {
-    let identity = app::account(&principal)?;
+    let account = app::registered_account(&server, &principal).await?;
     let Json(input) = input.map_err(Error::Body)?;
     if id.is_nil() || !(1..=app::MAX_NUMBER).contains(&input.version) {
         return Err(Error::Invalid("Saved reply ID or version is invalid"));
@@ -95,7 +95,7 @@ pub(super) async fn delete(
                 Address::Directory,
                 app::mutation_identity()?,
                 DeleteInput {
-                    identity,
+                    account,
                     id,
                     version: input.version,
                 },

@@ -5,6 +5,11 @@ pub(super) fn insert_check_version(
     run: &CheckRunRecord,
     output: &CheckOutputRecord,
 ) -> crate::cells::Result<()> {
+    actors::bind(
+        context,
+        &actors::ActorAddress::CheckRun { number: run.number },
+        &run.author,
+    )?;
     context.sql(&SqlBatch {
         statements: vec![statement(
             "INSERT INTO repository_check_run_versions(run_number, version, create_request_id, author_issuer, author_subject, author_name, oid, name, status, conclusion, details_url, output_title, output, started_at_ms, completed_at_ms, created_at_ms, updated_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
@@ -12,9 +17,9 @@ pub(super) fn insert_check_version(
                 integer(run.number)?,
                 integer(run.version)?,
                 SqlValue::Blob(run.create_submission_id.to_vec()),
-                SqlValue::Text(run.author.issuer.clone()),
-                SqlValue::Text(run.author.subject.clone()),
-                SqlValue::Text(run.author.name.clone()),
+                SqlValue::Text(run.author.attribution.issuer.clone()),
+                SqlValue::Text(run.author.attribution.subject.clone()),
+                SqlValue::Text(run.author.attribution.name.clone()),
                 SqlValue::Text(run.oid.clone()),
                 SqlValue::Text(run.name.clone()),
                 SqlValue::Integer(i64::from(run.status)),
@@ -75,7 +80,7 @@ fn check_detail_from_row(
     context: &Transaction<'_>,
     row: &[SqlValue],
 ) -> crate::cells::Result<CheckRunDetail> {
-    let run = check_run_from_row(row)?;
+    let run = check_run_from_row(context, row)?;
     let output = decode_check_output(result_blob(row, 16)?)?;
     if output.title != run.output_title {
         return Err(crate::cells::Error::Invalid(
@@ -95,7 +100,10 @@ fn check_detail_from_row(
     })
 }
 
-pub(super) fn check_run_from_row(row: &[SqlValue]) -> crate::cells::Result<CheckRunRecord> {
+pub(super) fn check_run_from_row(
+    context: &Transaction<'_>,
+    row: &[SqlValue],
+) -> crate::cells::Result<CheckRunRecord> {
     let submission = <[u8; 16]>::try_from(result_blob(row, 1)?)
         .map_err(|_| crate::cells::Error::Invalid("repository check submission ID is invalid"))?;
     let status = u8::try_from(result_u64_from_row(row, 7)?)
@@ -107,11 +115,17 @@ pub(super) fn check_run_from_row(row: &[SqlValue]) -> crate::cells::Result<Check
     let run = CheckRunRecord {
         number: result_u64_from_row(row, 0)?,
         create_submission_id: submission,
-        author: RepositoryAuthor {
-            issuer: result_text(row, 2)?,
-            subject: result_text(row, 3)?,
-            name: result_text(row, 4)?,
-        },
+        author: actors::load(
+            context,
+            &actors::ActorAddress::CheckRun {
+                number: result_u64_from_row(row, 0)?,
+            },
+            &RepositoryAuthor {
+                issuer: result_text(row, 2)?,
+                subject: result_text(row, 3)?,
+                name: result_text(row, 4)?,
+            },
+        )?,
         oid: result_text(row, 5)?,
         name: result_text(row, 6)?,
         status,
@@ -131,7 +145,7 @@ pub(super) fn check_run_from_row(row: &[SqlValue]) -> crate::cells::Result<Check
 fn validate_check_run(run: &CheckRunRecord) -> crate::cells::Result<()> {
     validate_number(run.number)?;
     validate_number(run.version)?;
-    validate_author(&run.author)?;
+    actors::validate(&run.author)?;
     validate_oid(&run.oid)?;
     validate_plain(&run.name, 100, "repository check name is invalid")?;
     validate_plain(
@@ -300,9 +314,8 @@ pub(super) fn create_submission_digest(
     input: &CreateCheckRunInput,
 ) -> crate::cells::Result<blake3::Hash> {
     let mut hasher = blake3::Hasher::new();
-    hasher.update(b"crab.repository.check-create-submission.v1\0");
-    hash_text(&mut hasher, &input.author.issuer);
-    hash_text(&mut hasher, &input.author.subject);
+    hasher.update(b"crab.repository.check-create-submission.v2\0");
+    actors::hash(&mut hasher, input.author.authority)?;
     hash_text(&mut hasher, &input.oid);
     hash_text(&mut hasher, &input.name);
     hash_report(&mut hasher, &input.report)?;
@@ -317,9 +330,8 @@ pub(super) fn update_submission_digest(
     input: &UpdateCheckRunInput,
 ) -> crate::cells::Result<blake3::Hash> {
     let mut hasher = blake3::Hasher::new();
-    hasher.update(b"crab.repository.check-update-submission.v1\0");
-    hash_text(&mut hasher, &input.actor.issuer);
-    hash_text(&mut hasher, &input.actor.subject);
+    hasher.update(b"crab.repository.check-update-submission.v2\0");
+    actors::hash(&mut hasher, input.actor.authority)?;
     hash_text(&mut hasher, &input.oid);
     hasher.update(&input.number.to_be_bytes());
     hasher.update(&input.version.to_be_bytes());

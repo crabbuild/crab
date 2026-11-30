@@ -20,7 +20,7 @@ use super::catalog::visible_matching;
 use crate::{
     RepositoryAccess,
     app::{Error, Result},
-    auth::Principal,
+    auth::{AccountAuthority, Principal},
     catalog::visibility::Visibility,
     repository::{Repository, settings},
     server::Server,
@@ -29,7 +29,7 @@ use crate::{
 pub(super) enum Scope {
     All,
     Public,
-    Personal(String),
+    Personal(AccountAuthority),
     Organization(Uuid),
     Forks(Uuid),
     Team {
@@ -124,7 +124,7 @@ pub(super) async fn list(
             "Repository search accepts at most 200 characters and pages of 1–50",
         ));
     }
-    let actor = principal.identity();
+    let actor = principal.actor_authority();
     if actor.is_none() && !principal.permits_public_reads() {
         return Err(Error::SessionRequired);
     }
@@ -148,7 +148,7 @@ pub(super) async fn list(
     } else {
         principal
     };
-    let key = query.cursor_key(server, actor.as_ref(), &scope);
+    let key = query.cursor_key(server, actor.as_ref(), &scope)?;
     let after = search
         .after
         .as_deref()

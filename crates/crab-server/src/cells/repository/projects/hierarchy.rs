@@ -157,7 +157,7 @@ pub(super) fn change(
     child: u64,
     new_parent: Option<u64>,
     version: u64,
-    actor: &RepositoryAuthor,
+    actor: &RepositoryActor,
 ) -> Result<MutationResult<Outcome>> {
     if validate_number(child).is_err()
         || new_parent.is_some_and(|n| validate_number(n).is_err() || n == child)

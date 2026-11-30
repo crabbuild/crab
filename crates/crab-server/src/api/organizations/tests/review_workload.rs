@@ -1,6 +1,13 @@
 use super::{repositories::repository_write, *};
 use crate::{
-    cells::{Address, repository::RepositoryAuthor, repository::review_requests::reviewer_id},
+    auth::ActorAuthority,
+    cells::repository::{
+        RepositoryActor, RepositoryAuthor,
+        review_requests::{
+            routing::{HistoryQuery, ReadHistory},
+            tests::ByOwner,
+        },
+    },
     tests::git,
 };
 
@@ -18,21 +25,8 @@ async fn team_review_routing_balances_and_rotates_across_organization_repositori
         .unwrap();
     let (organization, _, bob_id) = crate::tests::http::organizations::bootstrap(&h).await;
     let issuer = h.provider.issuer.clone();
-    let carol_id = h
-        .server
-        .cells()
-        .unwrap()
-        .command::<RegisterAccounts>(
-            Address::Directory,
-            app::mutation_identity().unwrap(),
-            vec![IdentityKey {
-                issuer: issuer.clone(),
-                subject: "carol-id".into(),
-            }],
-        )
-        .await
-        .unwrap()
-        .output[0];
+    h.login_identity("carol-id", "Carol").await;
+    let carol_id = h.account_id("carol-id").await;
     let alice = h.login().await;
     *h.provider.mode.lock().await = "member".into();
     let bob = h.login().await;
@@ -182,15 +176,10 @@ async fn team_review_routing_balances_and_rotates_across_organization_repositori
         input
     };
     let reviewers = [(bob_id, "bob-id", &bob), (carol_id, "carol-id", &carol)];
+    // Native routing uses the account UUID's canonical key as its final tie.
     let first = reviewers
         .iter()
-        .min_by_key(|(_, subject, _)| {
-            reviewer_id(&RepositoryAuthor {
-                issuer: issuer.clone(),
-                subject: (*subject).into(),
-                name: String::new(),
-            })
-        })
+        .min_by_key(|(account, _, _)| *account)
         .unwrap();
     let alternate = reviewers
         .iter()
@@ -217,6 +206,41 @@ async fn team_review_routing_balances_and_rotates_across_organization_repositori
     .await
     .error_for_status()
     .unwrap();
+    let source_cell = h.server.cells().unwrap().repository(source_id).unwrap();
+    let owner = RepositoryActor {
+        authority: ActorAuthority::Account { account: first.0 },
+        attribution: RepositoryAuthor {
+            issuer: issuer.clone(),
+            subject: first.1.into(),
+            name: "Reviewer".into(),
+        },
+    };
+    let request = source_cell
+        .client
+        .query::<ByOwner>(&source_cell.target, None, owner)
+        .await
+        .unwrap()
+        .output
+        .unwrap();
+    assert_eq!(
+        request.reviewer.authority,
+        ActorAuthority::Account { account: first.0 }
+    );
+    let history = source_cell
+        .client
+        .query::<ReadHistory>(
+            &source_cell.target,
+            None,
+            HistoryQuery {
+                workload: vec![first.0, alternate.0],
+                teams: Default::default(),
+            },
+        )
+        .await
+        .unwrap()
+        .output;
+    assert!(history.workload.contains_key(&first.0));
+    assert!(!history.workload.contains_key(&alternate.0));
     let pull = create_pull(&target, target_id, "refs/heads/feature", true).await;
     let manual = review(
         &pull,

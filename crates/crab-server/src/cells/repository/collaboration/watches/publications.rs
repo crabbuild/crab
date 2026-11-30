@@ -1,14 +1,14 @@
 use super::{
-    CLASS, Error, IdentityKey, Key, Mode, Mutation, MutationResult, PAGE_SIZE, Read, Result,
-    Transaction, subscription, watcher_keys,
+    CLASS, Error, Mode, Mutation, MutationResult, PAGE_SIZE, Read, Result, Transaction,
+    subscription, watcher_keys,
 };
-use crate::cells::repository::{RepositoryAuthor, SqlValue, integer, result_text};
+use crate::cells::repository::{RepositoryActor, RepositoryAuthor, integer, result_text};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-const WATCHERS: &str = "collaboration/v2/watches/releases/active/";
-const OUTBOX: &str = "collaboration/v2/watches/releases/outbox/";
-const SEQUENCE: &str = "collaboration/v2/watches/releases/sequence";
+const WATCHERS: &str = "collaboration/v3/watches/releases/active/";
+const OUTBOX: &str = "collaboration/v3/watches/releases/outbox/";
+const SEQUENCE: &str = "collaboration/v3/watches/releases/sequence";
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -17,15 +17,16 @@ pub(crate) struct ReleaseEvent {
     pub number: u64,
     pub id: Uuid,
     pub publisher: RepositoryAuthor,
+    pub authority: crate::auth::ActorAuthority,
     pub published_at_ms: u64,
-    pub before: Option<Key>,
+    pub before: Option<Uuid>,
 }
 
 #[derive(Clone, Copy, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ReleaseCursor {
     pub sequence: u64,
-    pub before: Option<Key>,
+    pub before: Option<Uuid>,
 }
 
 impl ReleaseEvent {
@@ -42,7 +43,7 @@ fn key(sequence: u64) -> String {
 }
 
 fn latest_key(number: u64) -> String {
-    format!("collaboration/v2/watches/releases/published/{number:016x}")
+    format!("collaboration/v3/watches/releases/published/{number:016x}")
 }
 
 pub(super) fn watermark(context: &Transaction<'_>) -> Result<u64> {
@@ -52,7 +53,7 @@ pub(super) fn watermark(context: &Transaction<'_>) -> Result<u64> {
 pub(super) fn update_index(
     context: &Transaction<'_>,
     suffix: &str,
-    actor: &IdentityKey,
+    actor: &Uuid,
     enabled: bool,
 ) -> Result<()> {
     let key = format!("{WATCHERS}{suffix}");
@@ -67,25 +68,24 @@ pub(super) fn update_index(
 pub(in crate::cells::repository) fn published(
     context: &Transaction<'_>,
     number: u64,
-    publisher: RepositoryAuthor,
+    publisher: RepositoryActor,
     published_at_ms: u64,
 ) -> Result<()> {
+    super::preparation::ensure_ready(context)?;
     let sequence = super::next_version(watermark(context)?)?;
     context.put_document(SEQUENCE, &sequence)?;
     // A new publication of a withdrawn release supersedes any of its
     // outstanding deliveries, even when both commits share a timestamp.
     context.put_document(&latest_key(number), &sequence)?;
-    if !context
-        .documents::<IdentityKey>(WATCHERS, None, 1)?
-        .is_empty()
-    {
+    if !context.documents::<Uuid>(WATCHERS, None, 1)?.is_empty() {
         context.put_document(
             &key(sequence),
             &ReleaseEvent {
                 sequence,
                 number,
                 id: Uuid::now_v7(),
-                publisher,
+                authority: publisher.authority,
+                publisher: publisher.attribution,
                 published_at_ms,
                 before: None,
             },
@@ -120,29 +120,35 @@ pub(crate) struct ReleaseSource {
 fn source(
     context: &Transaction<'_>,
     number: u64,
-    author: Option<&IdentityKey>,
+    author: Option<&Uuid>,
 ) -> Result<Option<ReleaseSource>> {
     let rows = context.query(
-        "SELECT tag_name, title FROM repository_releases
-         WHERE number = ?1 AND draft = 0 AND deleted = 0
-           AND (?2 IS NULL OR (author_issuer = ?2 AND author_subject = ?3))",
-        &[
-            integer(number)?,
-            author.map_or(SqlValue::Null, |value| SqlValue::Text(value.issuer.clone())),
-            author.map_or(SqlValue::Null, |value| {
-                SqlValue::Text(value.subject.clone())
-            }),
-        ],
+        "SELECT tag_name, title, author_issuer, author_subject, author_name FROM repository_releases WHERE number = ? AND draft = 0 AND deleted = 0",
+        &[integer(number)?],
     )?;
-    rows.rows
-        .first()
-        .map(|row| {
-            Ok(ReleaseSource {
-                tag: result_text(row, 0)?,
-                title: result_text(row, 1)?,
-            })
-        })
-        .transpose()
+    let Some(row) = rows.rows.first() else {
+        return Ok(None);
+    };
+    if let Some(account) = author {
+        super::account_key(*account)?;
+        let attribution = RepositoryAuthor {
+            issuer: result_text(row, 2)?,
+            subject: result_text(row, 3)?,
+            name: result_text(row, 4)?,
+        };
+        let owner = crate::cells::repository::actors::load(
+            context,
+            &crate::cells::repository::actors::ActorAddress::Release { number },
+            &attribution,
+        )?;
+        if owner.authority.account() != Some(*account) {
+            return Ok(None);
+        }
+    }
+    Ok(Some(ReleaseSource {
+        tag: result_text(row, 0)?,
+        title: result_text(row, 1)?,
+    }))
 }
 
 #[derive(Deserialize, Serialize)]
@@ -150,7 +156,7 @@ fn source(
 pub(crate) struct PublishedReleaseQuery {
     pub numbers: Vec<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub author: Option<IdentityKey>,
+    pub author: Option<Uuid>,
 }
 
 pub(crate) struct PublishedReleases;
@@ -165,7 +171,7 @@ impl Read for PublishedReleases {
             return Err(Error::Invalid("Release notice batch is too large"));
         }
         if let Some(author) = &input.author {
-            author.validate()?;
+            super::account_key(*author)?;
         }
         input
             .numbers
@@ -208,8 +214,7 @@ impl Read for ReleaseWatchers {
                 && current
                     .releases_after
                     .is_some_and(|after| after < event.sequence)
-                && (actor.issuer != event.publisher.issuer
-                    || actor.subject != event.publisher.subject)
+                && Some(actor) != event.authority.account()
             {
                 recipients.push(actor);
             }
@@ -225,7 +230,7 @@ impl Read for ReleaseWatchers {
 #[serde(deny_unknown_fields)]
 pub(crate) struct AcknowledgeReleaseInput {
     pub cursor: ReleaseCursor,
-    pub next: Option<Key>,
+    pub next: Option<Uuid>,
 }
 
 pub(crate) struct AcknowledgeRelease;

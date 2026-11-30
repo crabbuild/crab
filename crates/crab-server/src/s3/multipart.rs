@@ -36,7 +36,7 @@ use super::{
 };
 use crate::{auth::Principal, repository::Repository, server::Server};
 
-const FORMAT: u8 = 1;
+const FORMAT: u8 = 2;
 const MAX_PARTS: i32 = 10_000;
 const MIN_PART_BYTES: u64 = 5 * 1024 * 1024;
 const MAX_PART_BYTES: u64 = 5 * 1024 * 1024 * 1024;
@@ -55,8 +55,7 @@ struct Upload {
     repository: Uuid,
     bucket: String,
     key: String,
-    issuer: String,
-    subject: String,
+    account: Uuid,
     initiated: u64,
     /// The published ETag, kept so a retried completion gets the same answer.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -108,7 +107,7 @@ impl Uploads {
             .root()
             .clone();
         Ok(Self {
-            prefix: root.path(".crab/http-server/v1/s3-uploads").to_string(),
+            prefix: root.path(".crab/http-server/v2/s3-uploads").to_string(),
             store: root.store,
         })
     }
@@ -276,9 +275,9 @@ impl Upload {
     /// Whether this request may use the upload: the same key, by the account
     /// that started it.
     fn matches(&self, principal: &Principal, bucket: &str, key: &str) -> bool {
-        principal.identity().is_some_and(|identity| {
-            identity.issuer == self.issuer && identity.subject == self.subject
-        }) && self.bucket == bucket
+        principal.account_id() == Some(self.account)
+            && !self.account.is_nil()
+            && self.bucket == bucket
             && self.key == key
     }
 }
@@ -308,15 +307,14 @@ impl Tenants {
         let address = namespace::object_address(rest).map_err(protocol::namespace_error)?;
         address.branch.ok_or_else(read_only)?;
         let (repository, writer) = self.writer(&principal, &input.bucket, name).await?;
-        let identity = writer.identity().ok_or_else(|| s3_error!(AccessDenied))?;
+        let account = writer.account_id().ok_or_else(|| s3_error!(AccessDenied))?;
         let upload = Upload {
             format: FORMAT,
             id: Uuid::now_v7(),
             repository: repository.id,
             bucket: input.bucket.clone(),
             key: input.key.clone(),
-            issuer: identity.issuer,
-            subject: identity.subject,
+            account,
             initiated: now()?,
             completed: None,
         };
@@ -378,6 +376,14 @@ impl Tenants {
         .await?;
         checksums.merge_trailers(req.trailing_headers.as_ref())?;
         verify_digests(&digests, input.content_md5.as_deref(), &checksums)?;
+        self.part_target(
+            &principal,
+            &input.bucket,
+            &input.key,
+            &input.upload_id,
+            input.part_number,
+        )
+        .await?;
         let etag = uploads
             .put_part(upload.id, input.part_number, &content, &digests)
             .await?;
@@ -457,6 +463,18 @@ impl Tenants {
             MAX_PART_BYTES,
         )
         .await?;
+        self.recheck_source(&located.principal, &located.repository)
+            .await?;
+        self.part_target(
+            &principal,
+            &input.bucket,
+            &input.key,
+            &input.upload_id,
+            input.part_number,
+        )
+        .await?;
+        // Source bytes become upload-owned here; completion later consumes
+        // these materialized bytes under fresh destination authority only.
         let etag = uploads
             .put_part(upload.id, input.part_number, &content, &digests)
             .await?;
@@ -631,6 +649,8 @@ impl Tenants {
         let truncated = parts.len() > limit;
         parts.truncate(limit);
         let next = parts.last().map(|part| part.number);
+        self.open_upload(&principal, &input.bucket, &input.key, &input.upload_id)
+            .await?;
         Ok(S3Response::new(ListPartsOutput {
             bucket: Some(input.bucket),
             key: Some(input.key),
@@ -684,20 +704,41 @@ impl Tenants {
             input.key_marker.clone().unwrap_or_default(),
             input.upload_id_marker.clone().unwrap_or_default(),
         );
-        let mut open: Vec<_> = Uploads::open(&self.server)?
+        let candidates = Uploads::open(&self.server)?
             .list(Some(&input.bucket))
-            .await?
-            .into_iter()
-            .filter(|upload| {
-                upload.completed.is_none()
-                    && upload.matches(&principal, &input.bucket, &upload.key)
-                    && input
-                        .prefix
-                        .as_deref()
-                        .is_none_or(|prefix| upload.key.starts_with(prefix))
-                    && (upload.key.clone(), upload.id.simple().to_string()) > after
-            })
-            .collect();
+            .await?;
+        let mut open = Vec::new();
+        for upload in candidates {
+            if upload.completed.is_some()
+                || !upload.matches(&principal, &input.bucket, &upload.key)
+                || input
+                    .prefix
+                    .as_deref()
+                    .is_some_and(|prefix| !upload.key.starts_with(prefix))
+                || (upload.key.clone(), upload.id.simple().to_string()) <= after
+            {
+                continue;
+            }
+            match self
+                .open_upload(
+                    &principal,
+                    &input.bucket,
+                    &upload.key,
+                    &upload.id.simple().to_string(),
+                )
+                .await
+            {
+                Ok(_) => open.push(upload),
+                Err(error)
+                    if matches!(
+                        error.code(),
+                        &s3s::S3ErrorCode::NoSuchUpload
+                            | &s3s::S3ErrorCode::AccessDenied
+                            | &s3s::S3ErrorCode::NoSuchKey
+                    ) => {}
+                Err(error) => return Err(error),
+            }
+        }
         open.sort_by(|left, right| (&left.key, left.id).cmp(&(&right.key, right.id)));
         let truncated = open.len() > limit;
         open.truncate(limit);

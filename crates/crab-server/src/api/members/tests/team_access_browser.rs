@@ -3,7 +3,7 @@ use uuid::Uuid;
 
 use super::*;
 use crate::{
-    catalog::{MembershipActor, OrganizationAccess},
+    catalog::{AccountActor, OrganizationAccess},
     tests::http::{browser::Browser, organizations::bootstrap},
 };
 
@@ -13,13 +13,15 @@ async fn organization_owner_grants_and_revokes_a_team_members_repository_access_
     let h = Harness::new(false).await;
     let (organization, _, member) = bootstrap(&h).await;
     let repo = h.server.repositories.values()[0].clone();
+    h.login_identity("other-admin", "Other administrator").await;
+    let other_admin = h.account_id("other-admin").await;
     let catalog = h.server.catalog().unwrap();
     catalog
         .set_members(
             "team",
             "private",
             vec![crate::RepositoryMember {
-                subject: "other-admin".into(),
+                account: other_admin,
                 name: "Other administrator".into(),
                 access: crate::RepositoryAccess::Admin,
             }],
@@ -42,10 +44,7 @@ async fn organization_owner_grants_and_revokes_a_team_members_repository_access_
                 id: organization,
                 teams: vec![],
             },
-            MembershipActor {
-                issuer: h.provider.issuer.clone(),
-                subject: "test-operator".into(),
-            },
+            AccountActor::local(),
         )
         .await
         .unwrap();
@@ -175,28 +174,93 @@ async fn organization_owner_grants_and_revokes_a_team_members_repository_access_
     teammate
         .run(&["wait", "--text", "Other administrator"])
         .await;
+    let members = "/api/repos/team/private/members";
+    assert_eq!(h.json(members, &bob).await["can_admin"], true);
 
     owner.run(&["reload"]).await;
     owner
         .run(&[
             "wait",
             "--fn",
-            "document.querySelector('[aria-label=\"Role for Release engineers\"]')?.value === 'admin'",
+            "document.querySelector('[role=\"combobox\"][aria-label=\"Role for Release engineers\"]')?.textContent.trim() === 'Admin'",
         ])
         .await;
-    owner.run(&["select", role, "write"]).await;
+    owner.choose_select(role, "write").await;
     click(&owner, "button", "Save team access").await;
     owner.run(&["wait", "--text", "Team access saved."]).await;
+    owner.run(&["reload"]).await;
+    owner
+        .run(&[
+            "wait",
+            "--fn",
+            "document.querySelector('[role=\"combobox\"][aria-label=\"Role for Release engineers\"]')?.textContent.trim() === 'Write'",
+        ])
+        .await;
     teammate.run(&["open", &repository]).await;
     teammate
         .run(&["wait", "--text", "This repository is empty"])
         .await;
-    assert!(
-        !teammate
-            .run(&["snapshot"])
-            .await
-            .contains("link \"Settings\"")
+    click(&teammate, "link", "Settings").await;
+    teammate.run(&["wait", "#code-scanning-heading"]).await;
+    let settings = teammate.run(&["snapshot"]).await;
+    assert!(!settings.contains("link \"Members\""), "{settings}");
+    assert!(!settings.contains("link \"Team access\""), "{settings}");
+    teammate
+        .run(&["open", &format!("{repository}/settings/access")])
+        .await;
+    teammate
+        .run(&[
+            "wait",
+            "--text",
+            "Administrator access is required for these settings.",
+        ])
+        .await;
+    let labels = "/api/repos/team/private/labels";
+    assert_eq!(
+        h.write(
+            Method::POST,
+            labels,
+            &bob,
+            json!({"request_id":Uuid::now_v7(),"name":"Team-authorized write","color":"abcdef"}),
+        )
+        .await
+        .status(),
+        StatusCode::CREATED
     );
+    assert!(
+        h.json(labels, &bob).await["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|label| label["name"] == "Team-authorized write")
+    );
+    let before = catalog.membership("team", "private").await.unwrap();
+    let denied = h
+        .http
+        .get(format!("{}{members}", h.origin))
+        .header(header::COOKIE, &bob)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(denied.status(), StatusCode::NOT_FOUND);
+    let mut attempted = before.members.clone();
+    attempted.push(crate::RepositoryMember {
+        account: member,
+        name: "Bob".into(),
+        access: crate::RepositoryAccess::Admin,
+    });
+    assert_eq!(
+        h.write(
+            Method::PUT,
+            members,
+            &bob,
+            json!({"expected_revision":before.revision,"members":attempted,"groups":&before.groups}),
+        )
+        .await
+        .status(),
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(catalog.membership("team", "private").await.unwrap(), before);
 
     click(&owner, "button", "Remove Release engineers").await;
     owner
@@ -230,6 +294,142 @@ async fn organization_owner_grants_and_revokes_a_team_members_repository_access_
         ])
         .await;
     drop(teammate);
+    drop(owner);
+    h.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires agent-browser and the current built embedded UI; uses real OIDC/native Cell fixtures"]
+async fn account_member_browser_changes_commit_and_control_another_users_native_writes() {
+    let h = Harness::new(false).await;
+    let repository = h.server.repositories.values()[0].clone();
+    let catalog = h.server.catalog().unwrap();
+    catalog.mark_cell_ready(repository.id).await.unwrap();
+    h.server
+        .install_catalog(catalog.load().await.unwrap().0)
+        .await
+        .unwrap();
+    *h.provider.mode.lock().await = "member".into();
+    let bob = h.login().await;
+    let account = h.account_id("bob-id").await;
+    h.provider.mode.lock().await.clear();
+    let labels = "/api/repos/team/private/labels";
+    let label =
+        json!({"request_id":Uuid::now_v7(),"name":"Browser-authorized write","color":"abcdef"});
+    assert_eq!(
+        h.write(Method::POST, labels, &bob, label.clone())
+            .await
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+
+    let owner = Browser::new("account-member-owner");
+    sign_in(&owner, &format!("{}/team/private", h.origin)).await;
+    owner
+        .run(&["wait", "--text", "This repository is empty"])
+        .await;
+    owner
+        .run(&[
+            "open",
+            &format!("{}/team/private/settings/access", h.origin),
+        ])
+        .await;
+    owner.run(&["wait", "--text", "Bob"]).await;
+    click(&owner, "button", "Remove Bob").await;
+    click(&owner, "button", "Remove member").await;
+    click(&owner, "button", "Save access").await;
+    owner.run(&["wait", "--text", "Access updated."]).await;
+    let denied = h
+        .http
+        .get(format!("{}{labels}", h.origin))
+        .header(header::COOKIE, &bob)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(denied.status(), StatusCode::NOT_FOUND);
+
+    owner.run(&["reload"]).await;
+    owner.run(&["wait", "--text", "Add member"]).await;
+    click(&owner, "button", "Add member").await;
+    owner.run(&["wait", "#member-account"]).await;
+    owner
+        .run(&["fill", "#member-account", &account.to_string()])
+        .await;
+    owner.run(&["fill", "#member-name", "Bob"]).await;
+    click(&owner, "button", "Access").await;
+    owner.run(&["wait", "[role=menuitemradio]"]).await;
+    owner
+        .run(&["find", "role", "menuitemradio", "click", "--name", "Write"])
+        .await;
+    owner
+        .run(&[
+            "click",
+            "[data-slot=dialog-content] form button[type=submit]",
+        ])
+        .await;
+    owner
+        .run(&[
+            "wait",
+            "--fn",
+            "!document.querySelector('[data-slot=dialog-content]')",
+        ])
+        .await;
+    click(&owner, "button", "Save access").await;
+    owner.run(&["wait", "--text", "Access updated."]).await;
+    owner.run(&["reload"]).await;
+    owner.run(&["wait", "--text", "Bob"]).await;
+    assert!(
+        owner
+            .run(&["snapshot"])
+            .await
+            .contains(&account.to_string())
+    );
+    let saved = catalog.membership("team", "private").await.unwrap();
+    assert_eq!(
+        saved
+            .members
+            .iter()
+            .find(|member| member.account == account)
+            .unwrap()
+            .access,
+        crate::RepositoryAccess::Write
+    );
+    assert_eq!(
+        h.write(Method::POST, labels, &bob, label).await.status(),
+        StatusCode::CREATED
+    );
+    let visible = h.json(labels, &bob).await;
+    assert!(
+        visible["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["name"] == "Browser-authorized write")
+    );
+
+    click(&owner, "button", "Remove Bob").await;
+    click(&owner, "button", "Remove member").await;
+    click(&owner, "button", "Save access").await;
+    owner.run(&["wait", "--text", "Access updated."]).await;
+    let revoked = h
+        .http
+        .get(format!("{}{labels}", h.origin))
+        .header(header::COOKIE, &bob)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(revoked.status(), StatusCode::NOT_FOUND);
+    owner.run(&["reload"]).await;
+    owner.run(&["wait", "--text", "Add member"]).await;
+    assert!(
+        !catalog
+            .membership("team", "private")
+            .await
+            .unwrap()
+            .members
+            .iter()
+            .any(|member| member.account == account)
+    );
     drop(owner);
     h.close().await;
 }

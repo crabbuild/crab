@@ -23,7 +23,7 @@ pub(crate) struct ReleaseAssetRecord {
     pub content_type: String,
     pub size: u64,
     pub digest: String,
-    pub uploader: RepositoryAuthor,
+    pub uploader: RepositoryActor,
     pub created_at_ms: u64,
 }
 
@@ -32,7 +32,7 @@ pub(crate) struct ReleaseAssetRecord {
 pub(crate) struct ReleaseRecord {
     pub number: u64,
     pub create_submission_id: [u8; 16],
-    pub author: RepositoryAuthor,
+    pub author: RepositoryActor,
     pub tag_name: String,
     pub tag_oid: Option<String>,
     pub target_oid: String,
@@ -53,7 +53,7 @@ pub(crate) struct ReleaseRecord {
 #[serde(deny_unknown_fields)]
 pub(crate) struct CreateReleaseInput {
     pub submission_id: [u8; 16],
-    pub author: RepositoryAuthor,
+    pub author: RepositoryActor,
     pub tag_name: String,
     pub target_oid: String,
     pub title: String,
@@ -95,7 +95,7 @@ pub(crate) struct CompleteReleasePublicationInput {
     pub number: u64,
     pub expected_version: u64,
     pub tag_oid: String,
-    pub publisher: RepositoryAuthor,
+    pub publisher: RepositoryActor,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -128,7 +128,7 @@ pub(crate) struct ReleaseAssetReservation {
     pub expected_version: u64,
     pub name: String,
     pub content_type: String,
-    pub uploader: RepositoryAuthor,
+    pub uploader: RepositoryActor,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]

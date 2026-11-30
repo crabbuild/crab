@@ -15,8 +15,10 @@ async fn read(
     Extension(principal): Extension<Principal>,
     Path(id): Path<Uuid>,
 ) -> Result<Json<Settings>> {
-    let actor = actor(&server, &principal).await?;
-    Ok(Json(load(&server, id, actor).await?))
+    let actor = actor(&server, &principal, id).await?;
+    let settings = load(&server, id, actor).await?;
+    super::actor(&server, &principal, id).await?;
+    Ok(Json(settings))
 }
 
 async fn load(server: &Server, id: Uuid, actor: Uuid) -> Result<Settings> {
@@ -41,7 +43,7 @@ async fn replace(
     Path(id): Path<Uuid>,
     Json(input): Json<Input>,
 ) -> Result<Json<Settings>> {
-    let actor = actor(&server, &principal).await?;
+    let actor = actor(&server, &principal, id).await?;
     let command = ReplaceInput {
         actor,
         expected_version: input.expected_version,
@@ -112,6 +114,7 @@ async fn replace(
                 if cancel.is_cancelled() {
                     return Err(Error::MergeBusy);
                 }
+                super::actor(server, &principal, id).await?;
                 let cells = server.cells().ok_or(Error::CellUnavailable)?;
                 cells
                     .command::<Replace>(

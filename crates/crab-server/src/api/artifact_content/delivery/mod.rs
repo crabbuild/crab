@@ -227,8 +227,9 @@ pub(crate) async fn serve(
     let path = GitPath::new(decode_hex(&path_hex)?)?;
     let mut principal = match (&server.auth, ticket.session) {
         (Some(auth), Some(session)) => match auth.download_principal(session).await {
-            Some(principal) => principal,
-            None => return Ok(StatusCode::FORBIDDEN.into_response()),
+            Ok(Some(principal)) => principal,
+            Ok(None) => return Ok(StatusCode::FORBIDDEN.into_response()),
+            Err(error) => return Ok(app::Error::IdentityAuthority(Box::new(error)).into_response()),
         },
         (Some(_), None) => Principal::anonymous(),
         (None, None) => Principal::local(),

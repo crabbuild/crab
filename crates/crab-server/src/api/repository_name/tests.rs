@@ -180,7 +180,7 @@ async fn rename_keeps_native_git_and_issues_and_replays_the_same_request() {
             "team",
             "renamed",
             vec![RepositoryMember {
-                subject: "alice-id".into(),
+                account: h.account_id("alice-id").await,
                 name: "Alice".into(),
                 access: RepositoryAccess::Admin,
             }],
@@ -286,7 +286,7 @@ async fn add_repository(
             "main".into(),
             String::new(),
             vec![RepositoryMember {
-                subject: "alice-id".into(),
+                account: h.account_id("alice-id").await,
                 name: "Alice".into(),
                 access: RepositoryAccess::Admin,
             }],

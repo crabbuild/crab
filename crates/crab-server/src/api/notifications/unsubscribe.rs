@@ -4,11 +4,8 @@ use crate::{
     auth::Principal,
     cells::{
         Address,
-        directory::{
-            IdentityKey,
-            notifications::{
-                CheckSelection, Position, Selected, Selection, thread_id, validate_selection,
-            },
+        directory::notifications::{
+            CheckSelection, Position, Selected, Selection, thread_id, validate_selection,
         },
         repository::collaboration::{Subject, watches},
     },
@@ -63,7 +60,7 @@ pub(super) async fn apply(
     input: std::result::Result<Json<Request>, JsonRejection>,
 ) -> Result<Json<Response>> {
     let Json(input) = input.map_err(Error::Body)?;
-    let identity = app::account(&principal)?;
+    let identity = crate::api::notifications::account(&server, &principal).await?;
     let items: Vec<_> = input
         .items
         .iter()
@@ -90,7 +87,7 @@ pub(super) async fn apply(
                 Address::Directory,
                 None,
                 Selection {
-                    identity: identity.clone(),
+                    account: identity,
                     items,
                 },
             )
@@ -113,7 +110,7 @@ pub(super) async fn apply(
         .buffer_unordered(8)
         .try_collect()
         .await?;
-    app::account(&principal)?;
+    crate::api::notifications::account(&server, &principal).await?;
     let mut results: Vec<_> = batches.into_iter().flatten().collect();
     results.sort_unstable_by_key(|(index, _)| *index);
     Ok(Json(Response {
@@ -124,7 +121,7 @@ pub(super) async fn apply(
 async fn apply_repository(
     server: &Server,
     principal: &Principal,
-    actor: &IdentityKey,
+    actor: &Uuid,
     id: Uuid,
     items: Vec<(usize, Item, bool)>,
 ) -> Result<Vec<(usize, Outcome)>> {
@@ -156,7 +153,7 @@ async fn apply_repository(
                 &target.target,
                 app::mutation_identity()?,
                 watches::DismissSelection {
-                    actor: actor.clone(),
+                    actor: *actor,
                     items: items
                         .iter()
                         .map(|(_, item, selected)| watches::DismissItem {

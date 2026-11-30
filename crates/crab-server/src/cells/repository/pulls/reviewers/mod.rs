@@ -13,7 +13,7 @@ pub(crate) struct Review {
 #[serde(deny_unknown_fields)]
 pub(crate) struct Reviewer {
     pub id: String,
-    pub author: RepositoryAuthor,
+    pub author: RepositoryActor,
     pub request: Option<review_requests::Request>,
     pub review: Option<Review>,
     pub decision: Option<Review>,
@@ -32,7 +32,7 @@ pub(crate) struct Page {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub teams: Vec<review_requests::teams::TeamRequest>,
     pub next: Option<String>,
-    pub author: RepositoryAuthor,
+    pub author: RepositoryActor,
     pub version: u64,
     pub open: bool,
     pub merge_pending: bool,
@@ -90,12 +90,19 @@ impl Read for ListReviewers {
         let Some(row) = metadata.rows.first() else {
             return Ok(None);
         };
-        let merged: Option<PullMerge> = super::storage::decode_optional_record(&row[7])?;
+        let merged: Option<PullMerge> =
+            super::storage::decode_optional_record(context, input.pull, &row[7])?;
         let mut page = Page {
             items: Vec::new(),
             teams: review_requests::teams::load_teams(context, input.pull)?,
             next: None,
-            author: author_from_row(row, 0)?,
+            author: actors::load(
+                context,
+                &actors::ActorAddress::Resource {
+                    target: collaboration::Target::Pull { number: input.pull },
+                },
+                &author_from_row(row, 0)?,
+            )?,
             version: result_u64_from_row(row, 3)?,
             open: PullState::from_code(result_u64_from_row(row, 4)?)? == PullState::Open,
             merge_pending: result_u64_from_row(row, 5)? != 0,
@@ -105,7 +112,7 @@ impl Read for ListReviewers {
         };
         // One ordered participant row per qualified account. Primary-key seeks and
         // point joins bound work independently of the number of historical reviews.
-        let rows = context.query("SELECT r.identity, r.request_id, v.author_issuer, v.author_subject, v.author_name, v.number, v.state, v.commit_oid, d.review_number, d.state, d.commit_oid, r.review_number FROM discussion_index_reviewers r LEFT JOIN repository_pull_reviews v ON v.pull_number = r.pull AND v.number = r.review_number LEFT JOIN repository_pull_review_decisions d ON d.pull_number = r.pull AND d.author_issuer = v.author_issuer AND d.author_subject = v.author_subject WHERE r.pull = ? AND r.identity > ? ORDER BY r.identity LIMIT ?", &[integer(input.pull)?, SqlValue::Blob(after), SqlValue::Integer(i64::from(input.limit)+1)])?;
+        let rows = context.query("SELECT r.identity, r.request_id, v.author_issuer, v.author_subject, v.author_name, v.number, v.state, v.commit_oid, d.review_number, decision.state, decision.commit_oid, r.review_number FROM discussion_index_reviewers r LEFT JOIN repository_pull_reviews v ON v.pull_number = r.pull AND v.number = r.review_number LEFT JOIN repository_pull_actor_decisions d ON d.pull_number=r.pull AND d.authority_key=r.identity AND d.active=1 LEFT JOIN repository_pull_reviews decision ON decision.pull_number=d.pull_number AND decision.number=d.review_number WHERE r.pull = ? AND r.identity > ? ORDER BY r.identity LIMIT ?", &[integer(input.pull)?, SqlValue::Blob(after), SqlValue::Integer(i64::from(input.limit)+1)])?;
         let more = rows.rows.len() > usize::from(input.limit);
         for row in rows.rows.iter().take(usize::from(input.limit)) {
             let request = match &row[1] {
@@ -136,7 +143,16 @@ impl Read for ListReviewers {
                 ));
             }
             let author = if latest.is_some() {
-                author_from_row(row, 2)?
+                actors::load(
+                    context,
+                    &actors::ActorAddress::Resource {
+                        target: collaboration::Target::PullReview {
+                            pull: input.pull,
+                            number: result_u64_from_row(row, 5)?,
+                        },
+                    },
+                    &author_from_row(row, 2)?,
+                )?
             } else {
                 request
                     .as_ref()
@@ -144,7 +160,7 @@ impl Read for ListReviewers {
                     .reviewer
                     .clone()
             };
-            let identity = search::people::identity(&author.issuer, &author.subject)?;
+            let identity = actors::identity(author.authority)?;
             if result_blob(row, 0)? != identity
                 || request
                     .as_ref()

@@ -96,7 +96,7 @@ async fn change(
     if let Some(body) = &input.body {
         app::body(body, true).map_err(rejected)?;
     }
-    let author = app::actor(principal).map_err(IntoResponse::into_response)?;
+    let author = app::repository_actor(principal).map_err(IntoResponse::into_response)?;
     let routed = app::repository_cell(server, &repo).map_err(IntoResponse::into_response)?;
     let submission_id = app::submission_id(&input.request_id).map_err(rejected)?;
     let candidates = if subject.kind == SubjectKind::Pull && input.state == state::State::Open {
@@ -105,7 +105,7 @@ async fn change(
         vec![]
     };
     let repository = repo.id;
-    let actor = (&author).into();
+    let actor = author.clone();
     let output = pulls::reopen::with_available(
         server,
         principal,
@@ -194,7 +194,7 @@ async fn change(
         let authors = Authors::load(server, principal, std::iter::once(actor))
             .await
             .map_err(IntoResponse::into_response)?;
-        let reaction = reactions::one(server, &repo, &author, target)
+        let reaction = reactions::one(server, &repo, Some(&author), target)
             .await
             .map_err(IntoResponse::into_response)?;
         match comment {

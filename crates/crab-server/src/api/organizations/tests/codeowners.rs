@@ -85,7 +85,7 @@ async fn codeowners_requests_reviews_and_enforces_base_policy_at_merge() {
     let direct = format!("{repo}/members");
     let revision = h.json(&direct, &alice).await["revision"].clone();
     repository_write(&h, Method::PUT, &direct, &alice, repo_id,
-        json!({"expected_revision":revision,"groups":[],"members":[{"subject":"bob-id","name":"Bob","access":"write"}]}))
+        json!({"expected_revision":revision,"groups":[],"members":[{"account":h.account_id("bob-id").await,"name":"Bob","access":"write"}]}))
         .await.error_for_status().unwrap();
 
     let token: Value = h

@@ -59,7 +59,7 @@ impl Intent {
                         pull_head::Input {
                             number: pull.number,
                             version: self.version,
-                            actor: (&app::actor(principal)?).into(),
+                            actor: app::repository_actor(principal)?,
                             plan_id: self.plan_id.clone(),
                             head_repository: pull.head_repository,
                             previous_ref: pull.head_ref.clone(),

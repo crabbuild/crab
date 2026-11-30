@@ -62,25 +62,19 @@ pub(crate) struct GetOwnAvatar;
 impl Read for GetOwnAvatar {
     const CLASS: &'static str = CLASS;
     const ID: u32 = 34;
-    type Input = IdentityKey;
+    type Input = Uuid;
     type Output = Option<AvatarConfig>;
 
-    fn execute(context: &mut Transaction<'_>, identity: IdentityKey) -> Result<Self::Output> {
-        let actor = LookupAccounts::execute(context, vec![identity])?
-            .into_iter()
-            .next()
-            .flatten();
-        match actor {
-            Some(actor) => load(context, actor),
-            None => Ok(None),
-        }
+    fn execute(context: &mut Transaction<'_>, account: Uuid) -> Result<Self::Output> {
+        accounts::require(context, account)?;
+        load(context, account)
     }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct SetAvatarInput {
-    pub identity: IdentityKey,
+    pub account: Uuid,
     pub avatar: Option<AvatarConfig>,
 }
 
@@ -95,12 +89,11 @@ impl Mutation for SetOwnAvatar {
         context: &mut Transaction<'_>,
         input: SetAvatarInput,
     ) -> Result<MutationResult<Self::Output>> {
-        input.identity.validate()?;
+        accounts::require(context, input.account)?;
         if let Some(ref avatar) = input.avatar {
             avatar.validate().map_err(Error::Invalid)?;
         }
-        let (actor, _) = accounts::ensure(context, &input.identity)?;
-        let doc_key = key(actor);
+        let doc_key = key(input.account);
         match input.avatar {
             Some(ref avatar) => context.put_document(&doc_key, avatar)?,
             None => {

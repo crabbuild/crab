@@ -47,9 +47,9 @@ fn release_values(release: &ReleaseRecord) -> crate::cells::Result<Vec<SqlValue>
     Ok(vec![
         integer(release.number)?,
         SqlValue::Blob(release.create_submission_id.to_vec()),
-        SqlValue::Text(release.author.issuer.clone()),
-        SqlValue::Text(release.author.subject.clone()),
-        SqlValue::Text(release.author.name.clone()),
+        SqlValue::Text(release.author.attribution.issuer.clone()),
+        SqlValue::Text(release.author.attribution.subject.clone()),
+        SqlValue::Text(release.author.attribution.name.clone()),
         SqlValue::Text(release.tag_name.clone()),
         release
             .tag_oid
@@ -134,7 +134,7 @@ pub(super) fn load_release(
     result[0]
         .rows
         .first()
-        .map(|row| release_from_rows(row, &result[1].rows))
+        .map(|row| release_from_rows(context, row, &result[1].rows))
         .transpose()
 }
 
@@ -149,24 +149,32 @@ pub(super) fn load_release_query(
     result[0]
         .rows
         .first()
-        .map(|row| release_from_rows(row, &result[1].rows))
+        .map(|row| release_from_rows(context, row, &result[1].rows))
         .transpose()
 }
 
 fn release_from_rows(
+    context: &Transaction<'_>,
     row: &[SqlValue],
     asset_rows: &[Vec<SqlValue>],
 ) -> crate::cells::Result<ReleaseRecord> {
     let submission = <[u8; 16]>::try_from(result_blob(row, 1)?)
         .map_err(|_| crate::cells::Error::Invalid("repository release submission ID is invalid"))?;
+    let release_number = result_u64_from_row(row, 0)?;
     let assets = asset_rows
         .iter()
-        .map(|row| asset_from_row(row))
+        .map(|row| asset_from_row(context, release_number, row))
         .collect::<crate::cells::Result<Vec<_>>>()?;
     Ok(ReleaseRecord {
         number: result_u64_from_row(row, 0)?,
         create_submission_id: submission,
-        author: author_from_row(row, 2)?,
+        author: actors::load(
+            context,
+            &actors::ActorAddress::Release {
+                number: release_number,
+            },
+            &author_from_row(row, 2)?,
+        )?,
         tag_name: result_text(row, 5)?,
         tag_oid: optional_text(row, 6)?,
         target_oid: result_text(row, 7)?,
@@ -184,7 +192,11 @@ fn release_from_rows(
     })
 }
 
-fn asset_from_row(row: &[SqlValue]) -> crate::cells::Result<ReleaseAssetRecord> {
+fn asset_from_row(
+    context: &Transaction<'_>,
+    release: u64,
+    row: &[SqlValue],
+) -> crate::cells::Result<ReleaseAssetRecord> {
     Ok(ReleaseAssetRecord {
         request_id: <[u8; 16]>::try_from(result_blob(row, 0)?)
             .map_err(|_| crate::cells::Error::Invalid("repository release asset ID is invalid"))?,
@@ -192,7 +204,15 @@ fn asset_from_row(row: &[SqlValue]) -> crate::cells::Result<ReleaseAssetRecord> 
         content_type: result_text(row, 2)?,
         size: result_u64_from_row(row, 3)?,
         digest: result_text(row, 4)?,
-        uploader: author_from_row(row, 5)?,
+        uploader: actors::load(
+            context,
+            &actors::ActorAddress::ReleaseAsset {
+                release,
+                request: uuid::Uuid::from_slice(result_blob(row, 0)?)
+                    .map_err(crate::cells::Error::sdk)?,
+            },
+            &author_from_row(row, 5)?,
+        )?,
         created_at_ms: result_u64_from_row(row, 8)?,
     })
 }

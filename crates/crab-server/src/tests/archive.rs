@@ -7,7 +7,7 @@ use crate::cells::CellClient;
 use crate::cells::repository::{
     CreateLabel, CreateLabelInput, CreateLabelOutcome, GetRepositoryLifecycle, ListLabels,
     ReplaceRepositoryLifecycle, ReplaceRepositoryLifecycleInput, ReplaceRepositoryLifecycleOutcome,
-    RepositoryAuthor,
+    RepositoryActor, RepositoryAuthor,
 };
 
 pub(crate) struct RecordedLabel {
@@ -38,10 +38,15 @@ pub(crate) async fn run(
                 let identity = mutation();
                 let input = CreateLabelInput {
                     submission_id: *identity.request_id.as_bytes(),
-                    author: RepositoryAuthor {
-                        issuer: principal.issuer.clone(),
-                        subject: principal.subject.clone(),
-                        name: principal.name.clone(),
+                    author: RepositoryActor {
+                        authority: crate::auth::ActorAuthority::Account {
+                            account: Uuid::from_u128(1),
+                        },
+                        attribution: RepositoryAuthor {
+                            issuer: principal.issuer.clone(),
+                            subject: principal.subject.clone(),
+                            name: principal.name.clone(),
+                        },
                     },
                     name: format!("archive-race-{round}-{index}"),
                     color: "123456".into(),

@@ -346,6 +346,34 @@ pub(crate) struct Event {
     pub created_at: u64,
 }
 
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct OwnedEvent {
+    pub event: Event,
+    pub authority: crate::auth::ActorAuthority,
+}
+
+impl std::ops::Deref for OwnedEvent {
+    type Target = Event;
+    fn deref(&self) -> &Event {
+        &self.event
+    }
+}
+
+fn owned(context: &Transaction<'_>, event: Event) -> crate::cells::Result<OwnedEvent> {
+    let actor = super::super::actors::load(
+        context,
+        &super::super::actors::ActorAddress::Activity {
+            number: event.number,
+        },
+        &event.actor,
+    )?;
+    Ok(OwnedEvent {
+        event,
+        authority: actor.authority,
+    })
+}
+
 fn events(subject: Option<Subject>) -> String {
     subject.map_or_else(
         || format!("{ROOT}/events/"),
@@ -367,10 +395,15 @@ pub(super) fn latest(context: &Transaction<'_>) -> crate::cells::Result<u64> {
 pub(in crate::cells::repository) fn append(
     context: &Transaction<'_>,
     target: Target,
-    actor: &RepositoryAuthor,
+    actor: &super::super::RepositoryActor,
     action: Action,
-) -> crate::cells::Result<Event> {
-    validate_author(actor)?;
+) -> crate::cells::Result<OwnedEvent> {
+    super::super::actors::ensure_ready(context)?;
+    actor
+        .authority
+        .validate()
+        .map_err(crate::cells::Error::Invalid)?;
+    validate_author(&actor.attribution)?;
     action.validate(target)?;
     if !target.exists(context)? {
         return Err(crate::cells::Error::Invalid("activity target is missing"));
@@ -384,12 +417,18 @@ pub(in crate::cells::repository) fn append(
         number,
         target,
         title: summary.title,
-        actor: actor.clone(),
+        actor: actor.attribution.clone(),
         action,
         created_at: timestamp(context.now_ms())?,
     };
     store(context, &event)?;
+    super::super::actors::bind(
+        context,
+        &super::super::actors::ActorAddress::Activity { number },
+        actor,
+    )?;
     super::super::webhooks::activity(context, &event)?;
+    let event = owned(context, event)?;
     super::watches::participate(context, &event)?;
     super::mentions::watched(context, &event)?;
     Ok(event)
@@ -397,8 +436,17 @@ pub(in crate::cells::repository) fn append(
 
 pub(in crate::cells::repository) fn import(
     context: &Transaction<'_>,
-    mut event: Event,
-) -> crate::cells::Result<Event> {
+    source: OwnedEvent,
+) -> crate::cells::Result<OwnedEvent> {
+    let actor = super::super::RepositoryActor {
+        authority: source.authority,
+        attribution: source.event.actor.clone(),
+    };
+    actor
+        .authority
+        .validate()
+        .map_err(crate::cells::Error::Invalid)?;
+    let mut event = source.event;
     validate_author(&event.actor)?;
     event.action.validate(event.target)?;
     if !event.target.exists(context)? {
@@ -408,7 +456,14 @@ pub(in crate::cells::repository) fn import(
     }
     event.number = super::next_version(latest(context)?)?;
     store(context, &event)?;
-    Ok(event)
+    super::super::actors::bind(
+        context,
+        &super::super::actors::ActorAddress::Activity {
+            number: event.number,
+        },
+        &actor,
+    )?;
+    owned(context, event)
 }
 
 fn store(context: &Transaction<'_>, event: &Event) -> crate::cells::Result<()> {
@@ -444,7 +499,7 @@ impl Read for ListActivity {
     const CLASS: &'static str = crate::cells::repository::CLASS;
     const ID: u32 = 220;
     type Input = Query;
-    type Output = Option<Page<Event>>;
+    type Output = Option<Page<OwnedEvent>>;
 
     fn execute(context: &mut Transaction<'_>, input: Query) -> crate::cells::Result<Self::Output> {
         if !(1..=50).contains(&input.limit) {
@@ -478,7 +533,7 @@ impl Read for ListActivity {
                     let event = context
                         .document::<Event>(&key)?
                         .ok_or(crate::cells::Error::Invalid("activity index has no event"))?;
-                    validate(event, number, input.subject)
+                    owned(context, validate(event, number, input.subject)?)
                 })
                 .collect::<crate::cells::Result<Vec<_>>>()?
         } else {
@@ -487,14 +542,14 @@ impl Read for ListActivity {
                 .into_iter()
                 .map(|(key, event)| {
                     let number = number(&key, &prefix)?;
-                    validate(event, number, None)
+                    owned(context, validate(event, number, None)?)
                 })
                 .collect::<crate::cells::Result<Vec<_>>>()?
         };
         let has_more = items.len() > limit;
         items.truncate(limit);
         let next = if has_more {
-            items.last().map(|event| event.number)
+            items.last().map(|event| event.event.number)
         } else {
             None
         };
@@ -506,11 +561,11 @@ pub(super) fn event(
     context: &Transaction<'_>,
     number: u64,
     subject: Option<Subject>,
-) -> crate::cells::Result<Option<Event>> {
+) -> crate::cells::Result<Option<OwnedEvent>> {
     validate_number(number)?;
     context
         .document::<Event>(&format!("{}{number:016x}", events(None)))?
-        .map(|event| validate(event, number, subject))
+        .map(|event| owned(context, validate(event, number, subject)?))
         .transpose()
 }
 

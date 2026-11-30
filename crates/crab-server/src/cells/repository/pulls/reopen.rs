@@ -6,8 +6,7 @@ pub(crate) struct Branches {
     pub base: String,
     pub head: String,
     pub fork: Option<uuid::Uuid>,
-    pub issuer: String,
-    pub subject: String,
+    pub author: RepositoryActor,
 }
 
 pub(crate) struct ForReopen;
@@ -30,7 +29,7 @@ impl Read for ForReopen {
         let mut branches = Vec::with_capacity(input.len());
         for (number, version) in input {
             let rows = context.query(
-                "SELECT base_ref,head_ref,author_issuer,author_subject FROM repository_pulls WHERE number=? AND version=? AND state=?",
+                "SELECT base_ref,head_ref,author_issuer,author_subject,author_name FROM repository_pulls WHERE number=? AND version=? AND state=?",
                 &[integer(number)?, integer(version)?, SqlValue::Integer(i64::from(PullState::Closed.code()))],
             )?;
             if let Some(row) = rows.rows.first() {
@@ -39,8 +38,17 @@ impl Read for ForReopen {
                     base: result_text(row, 0)?,
                     head: result_text(row, 1)?,
                     fork: storage::head_repository(context, number)?,
-                    issuer: result_text(row, 2)?,
-                    subject: result_text(row, 3)?,
+                    author: actors::load(
+                        context,
+                        &actors::ActorAddress::Resource {
+                            target: collaboration::Target::Pull { number },
+                        },
+                        &RepositoryAuthor {
+                            issuer: result_text(row, 2)?,
+                            subject: result_text(row, 3)?,
+                            name: result_text(row, 4)?,
+                        },
+                    )?,
                 });
             }
         }

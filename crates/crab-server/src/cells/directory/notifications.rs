@@ -1,6 +1,6 @@
 use super::{
-    AccountsExist, CLASS, Error, IdentityKey, LookupAccounts, MAX_VERSION, Mutation,
-    MutationResult, Read, Result, SqlValue, Transaction, advance, validate_handle,
+    AccountsExist, CLASS, Error, MAX_VERSION, Mutation, MutationResult, Read, Result, SqlValue,
+    Transaction, advance, validate_handle,
 };
 use crate::cells::repository::collaboration::{Subject, Target};
 use serde::{Deserialize, Serialize};
@@ -322,13 +322,6 @@ impl Inbox {
     }
 }
 
-fn active_account(context: &mut Transaction<'_>, identity: IdentityKey) -> Result<Option<Uuid>> {
-    Ok(LookupAccounts::execute(context, vec![identity])?
-        .into_iter()
-        .next()
-        .flatten())
-}
-
 pub(crate) struct Deliver;
 impl Mutation for Deliver {
     const CLASS: &'static str = CLASS;
@@ -472,7 +465,7 @@ impl From<Filed> for Thread {
 
 #[derive(Deserialize, Serialize)]
 pub(crate) struct ListInput {
-    pub identity: IdentityKey,
+    pub account: Uuid,
     pub before: Option<Position>,
     pub view: View,
 }
@@ -494,9 +487,8 @@ impl Read for List {
         if let Some(before) = input.before {
             before.validate()?;
         }
-        let Some(actor) = active_account(context, input.identity)? else {
-            return Ok(ThreadPage::default());
-        };
+        let actor = input.account;
+        super::accounts::require(context, actor)?;
         let (filed, next) = filing::page(context, actor, input.before, input.view)?;
         let now = context.now_ms();
         let mut threads = BTreeMap::new();

@@ -18,6 +18,9 @@ pub(crate) async fn run(server: Arc<Server>) -> crate::Result<()> {
             () = server.cancellation.cancelled() => return Ok(()),
             () = tokio::time::sleep(INTERVAL) => {}
         }
+        if !server.preparation.ready() {
+            continue;
+        }
         let mut repos = server.repositories.values();
         if repos.is_empty() {
             continue;
@@ -110,6 +113,9 @@ async fn reconcile(
     job: Job,
     cancel: CancellationToken,
 ) -> Result<()> {
+    if !server.preparation.ready() {
+        return Ok(());
+    }
     let number = job.pull;
     let Some(state) = current(server, repo, number)
         .await?
@@ -137,12 +143,24 @@ async fn reconcile(
     if cancel.is_cancelled() {
         return Ok(());
     }
-    let actor = Identity {
-        issuer: job.actor.issuer.clone(),
-        subject: job.actor.subject.clone(),
-        name: job.actor.name.clone(),
-    };
-    let principal = durable_principal(server, repo, actor.clone()).await?;
+    // Only exact already-proven merge receipts finalize above this fence. A
+    // retained candidate test requires fresh user confirmation, never a new hash.
+    if !candidate_change(
+        server,
+        repo,
+        Change::CheckCandidate {
+            pull: number,
+            id: job.id,
+        },
+    )
+    .await?
+    {
+        return stop(server, repo, number, job.id, Stop::RequirementsChanged).await;
+    }
+    // Attribution remains the captured provider provenance. Execution authority
+    // belongs to the saved account and must never be retargeted by a login lookup.
+    let principal =
+        durable_principal(server, repo, job.account, Identity::from(&job.actor)).await?;
     let (configured, queue_required) = tokio::try_join!(
         merge_methods::load_for_ref(server, repo, &pull.base_ref),
         settings::requires_merge_queue(server, repo, &pull.base_ref),
@@ -300,7 +318,7 @@ async fn reconcile(
         return stop(server, repo, number, job.id, Stop::Conflict).await;
     }
     let candidate = NewPullMerge {
-        author: actor,
+        author: app::repository_actor(&principal)?,
         request_id: job
             .publication_id(pull.version, &base_oid, None, 0)
             .to_string(),

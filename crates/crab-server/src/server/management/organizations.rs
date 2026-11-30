@@ -11,7 +11,7 @@ use uuid::Uuid;
 
 use crate::{
     app::{self, Error, Result},
-    catalog::{CatalogRecord, MembershipActor, OrganizationAccess},
+    catalog::{AccountActor, CatalogRecord, OrganizationAccess},
     cells::{
         Address,
         directory::organizations::{
@@ -76,10 +76,7 @@ async fn set_repository_organization(
             "Every grant must name a current team in the owning organization",
         ));
     }
-    let actor = MembershipActor {
-        issuer: "urn:crab:local".into(),
-        subject: "operator".into(),
-    };
+    let actor = AccountActor::local();
     let repository_id = input.repository_id;
     let update = || async {
         catalog
@@ -150,7 +147,7 @@ async fn bootstrap(
     if server
         .auth
         .as_ref()
-        .is_some_and(|auth| auth.issuer() != input.owner.issuer)
+        .is_some_and(|auth| auth.original_client().issuer() != input.owner.issuer)
     {
         return Err(Error::Invalid(
             "First owner must use the server's configured identity issuer",

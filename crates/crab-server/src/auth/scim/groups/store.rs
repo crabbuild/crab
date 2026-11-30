@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use bytes::Bytes;
 use crab_storage::{ETag, StorageError};
+use futures_util::{StreamExt, TryStreamExt};
 use object_store::path::Path as ObjectPath;
 use serde::{Deserialize, Serialize};
 
@@ -10,7 +11,11 @@ use crate::{
     app,
     cells::{
         Address,
-        directory::{IdentityKey, LookupAccounts},
+        directory::{
+            AccountsExist, IdentityKey,
+            connections::Owner,
+            identities::{Identity, LookupIdentity},
+        },
         organization::teams::sync::{Binding, SyncAction, SyncGroup, SyncInput, SyncOutcome},
     },
     repository::settings::{RulesetScope, with_ruleset_lease},
@@ -81,11 +86,15 @@ impl<'a> Groups<'a> {
     }
 
     fn path(&self) -> ObjectPath {
-        let issuer = blake3::hash(self.auth.issuer().as_bytes());
-        ObjectPath::from(format!("{}/scim/{issuer}/groups", self.auth.state.prefix))
+        let issuer = blake3::hash(self.auth.original_client().issuer().as_bytes());
+        ObjectPath::from(format!(
+            "{}/scim/{issuer}/groups",
+            self.auth.state.scim_prefix
+        ))
     }
 
     async fn load(&self) -> Result<(Snapshot, Option<ETag>)> {
+        super::super::source(self.auth).await?;
         match self
             .auth
             .state
@@ -103,6 +112,7 @@ impl<'a> Groups<'a> {
     }
 
     async fn save(&self, snapshot: &Snapshot, etag: Option<ETag>) -> Result<bool> {
+        super::super::source(self.auth).await?;
         let data = serde_json::to_vec(snapshot).map_err(Error::unavailable)?;
         if data.len() > MAX_DIRECTORY || snapshot.groups.len() > MAX_GROUPS {
             return Err(Error::capacity());
@@ -202,6 +212,7 @@ impl<'a> Groups<'a> {
         if members.is_empty() {
             return Ok(Vec::new());
         }
+        let source = super::super::source(self.auth).await?;
         let users = super::super::store::Directory::new(self.server)?
             .users()
             .await?;
@@ -209,26 +220,53 @@ impl<'a> Groups<'a> {
             .iter()
             .map(|id| {
                 let user = users.get(id).ok_or_else(Error::busy)?;
-                Ok(IdentityKey {
-                    issuer: self.auth.issuer().into(),
-                    subject: user.external_id.clone(),
+                Ok(Identity {
+                    connection: source.connection,
+                    identity: IdentityKey {
+                        issuer: source.client.issuer().into(),
+                        subject: user.external_id.clone(),
+                    },
                 })
             })
             .collect::<Result<Vec<_>>>()?;
         let cells = self.server.cells().ok_or_else(Error::busy)?;
         let mut ids = Vec::with_capacity(keys.len());
         for page in keys.chunks(100) {
-            let resolved = cells
-                .query::<LookupAccounts>(Address::Directory, None, page.to_vec())
+            // Qualified lookup includes new accounts that have no retained raw
+            // origin. Bound concurrency keeps large SCIM rosters within admission.
+            let bindings = futures_util::stream::iter(page.iter().cloned())
+                .map(|identity| {
+                    let cells = Arc::clone(&cells);
+                    async move {
+                        cells
+                            .query::<LookupIdentity>(Address::Directory, None, identity)
+                            .await
+                            .map(|reply| reply.output)
+                    }
+                })
+                .buffered(8)
+                .try_collect::<Vec<_>>()
+                .await
+                .map_err(Error::unavailable)?;
+            let mut accounts = Vec::with_capacity(bindings.len());
+            for binding in bindings {
+                let binding = binding.ok_or_else(Error::busy)?;
+                if binding.owner != Owner::Platform {
+                    return Err(Error::busy());
+                }
+                // Mapping a managed user does not reactivate an operator-retired
+                // external identity; only its fixed existing account is projected.
+                accounts.push(binding.account);
+            }
+            let present = cells
+                .query::<AccountsExist>(Address::Directory, None, accounts.clone())
                 .await
                 .map_err(Error::unavailable)?
                 .output;
-            if resolved.len() != page.len() {
+            if present.len() != accounts.len() || present.iter().any(|present| !present) {
                 return Err(Error::busy());
             }
-            for id in resolved {
-                ids.push(id.ok_or_else(Error::busy)?);
-            }
+            ids.extend(accounts);
         }
         Ok(ids)
     }
@@ -257,6 +295,7 @@ impl<'a> Groups<'a> {
         self.server
             .receives
             .spawn(async move {
+                let projection = Arc::clone(&worker);
                 with_ruleset_lease(
                     &worker,
                     RulesetScope::Organization(organization),
@@ -265,6 +304,15 @@ impl<'a> Groups<'a> {
                         if cancel.is_cancelled() {
                             return Err(app::Error::MergeBusy);
                         }
+                        // A queued projection cannot consume a copied or closed
+                        // source merely because it passed an earlier HTTP check.
+                        let auth = projection
+                            .auth
+                            .as_ref()
+                            .ok_or(app::Error::CellUnavailable)?;
+                        super::super::source(auth)
+                            .await
+                            .map_err(super::link_error)?;
                         app::command_output(
                             cells
                                 .command::<SyncGroup>(

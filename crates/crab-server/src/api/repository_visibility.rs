@@ -10,13 +10,14 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use super::repository_transfer::{
-    Management, SourceAccess, account, management_access, source_repository,
+    authorization::{Management, SourceAccess, management_access},
+    source_repository,
 };
 use crate::{
     app::{self, Error, Result},
     auth::Principal,
     catalog::{
-        CatalogRecord, MembershipActor, RepositoryApplicationState,
+        AccountActor, CatalogRecord, RepositoryApplicationState,
         visibility::{Setting, Visibility},
     },
     repository::settings,
@@ -52,7 +53,7 @@ struct Status {
 async fn access(
     server: &Server,
     record: &CatalogRecord,
-    actor: &MembershipActor,
+    actor: &AccountActor,
 ) -> Result<SourceAccess> {
     if record.forked_from.is_some()
         || (record.organization_id().is_none() && !record.is_personal_repository())
@@ -78,7 +79,7 @@ async fn read(
     Extension(principal): Extension<Principal>,
     Path(repository): Path<Uuid>,
 ) -> Result<Json<Status>> {
-    let actor = account(&principal)?;
+    let actor = app::catalog_actor(&server, &principal).await?;
     let catalog = server.catalog().ok_or(Error::NotFound)?;
     let (document, _) = catalog
         .load_snapshot()
@@ -116,7 +117,7 @@ async fn write(
     Path(repository): Path<Uuid>,
     Json(input): Json<Input>,
 ) -> Result<Json<Setting>> {
-    let actor = account(&principal)?;
+    let actor = app::catalog_actor(&server, &principal).await?;
     let catalog = server.catalog().ok_or(Error::NotFound)?;
     let (document, _) = catalog
         .load_snapshot()
@@ -157,7 +158,7 @@ async fn write(
         {
             return Err(Error::Archived);
         }
-        account(&principal)?;
+        app::catalog_actor(service, &principal).await?;
         if cancel.is_cancelled() {
             return Err(Error::MergeBusy);
         }

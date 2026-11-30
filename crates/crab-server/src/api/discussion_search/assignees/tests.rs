@@ -44,11 +44,7 @@ async fn assignee_filters_use_stable_accounts_across_profiles_revocation_boolean
     .error_for_status()
     .unwrap();
     let repo = h.server.repositories.values()[0].id;
-    let author = RepositoryAuthor {
-        issuer: h.provider.issuer.clone(),
-        subject: "alice-id".into(),
-        name: "Alice".into(),
-    };
+    let author = h.repository_actor("alice-id", "Alice").await;
     let client = h.server.cells().unwrap();
     client
         .command::<CreatePull>(
@@ -196,7 +192,8 @@ async fn assignee_filters_use_stable_accounts_across_profiles_revocation_boolean
     );
     let catalog = h.server.catalog().unwrap();
     let mut members = h.server.repositories.values()[0].config.members.clone();
-    members.retain(|member| member.subject != "bob-id");
+    let bob_account = h.account_id("bob-id").await;
+    members.retain(|member| member.account != bob_account);
     catalog
         .set_members("team", "private", members, true)
         .await

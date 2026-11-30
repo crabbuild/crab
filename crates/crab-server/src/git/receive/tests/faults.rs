@@ -805,7 +805,15 @@ async fn exercise(mut server: Arc<Server>, fault: Fault, body: &[u8], oid: &str)
             base: Duration::ZERO,
             cap: Duration::ZERO,
         },
-    );
+    )
+    // This wrapper injects transport failures over the same origin. Preserve its
+    // physical proof so existing lock certificates remain bound to that origin.
+    .with_target_identity(
+        *origin
+            .target_identity()
+            .expect("fixture origin must be bound"),
+    )
+    .with_bucket_identity(origin.bucket_identity());
     repo.store = faulty.clone();
     repo.layout = StoreLayout::new(faulty, repo.config.prefix.clone());
     let response = router(Arc::clone(&server))

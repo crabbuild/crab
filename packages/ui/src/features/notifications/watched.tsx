@@ -2,7 +2,7 @@ import { useRef, useState } from "react";
 import { Link } from "@/components/navigation/link";
 import { Button } from "@/components/ui/button";
 import { Spinner } from "@/components/ui/spinner";
-import { useRequest } from "@/lib/api";
+import { privateRequest, useRequest } from "@/lib/api";
 import type { Address } from "./actions";
 import { BulkUnwatch } from "./bulk-unwatch";
 import { refreshNotificationBadge } from "./index";
@@ -28,6 +28,8 @@ export function WatchedRepositories({ csrf }: { csrf: string }) {
   const path = "/api/notifications/watched";
   const page = useRequest<WatchPage>(
     after ? `${path}?${new URLSearchParams({ after })}` : path,
+    undefined,
+    privateRequest,
   );
   const rows = [...previous, ...(page.data?.items ?? [])].flatMap(
     ({ repository, preference }) => {

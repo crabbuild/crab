@@ -34,7 +34,7 @@ import {
 import type { OrganizationMembershipEntry } from "@/features/organizations/choices";
 import { useOrganizationDirectory } from "@/features/organizations/directory";
 import { BrowseRepositories } from "@/features/repository/catalog-browse";
-import { useRequest } from "@/lib/api";
+import { privateRequest, useRequest } from "@/lib/api";
 import type { CodeTheme } from "@/lib/code-theme";
 import type {
   ActorProfile,
@@ -107,6 +107,8 @@ export function ProfileSettings({
   >(undefined);
   const own = useRequest<OwnProfile>(
     section === "profile" ? "/api/profile" : null,
+    undefined,
+    privateRequest,
   );
   // Only load organizations when the context switcher dropdown is opened so
   // initial settings page loads stay lean and focused on the active panel.

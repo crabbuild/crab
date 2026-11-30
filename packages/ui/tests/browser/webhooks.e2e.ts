@@ -147,6 +147,7 @@ test("webhook setup recovers its secret and redelivery keeps the delivery ID", a
     route.fulfill({
       json: {
         authenticated: true,
+        account: null,
         mode: "local",
         user: null,
         csrf: "fixture-csrf",
@@ -328,6 +329,7 @@ test("repository admin creates, edits, rotates secret, and deletes a managed web
     route.fulfill({
       json: {
         authenticated: true,
+        account: null,
         mode: "local",
         user: null,
         csrf: "fixture-csrf",

@@ -29,7 +29,7 @@ pub(super) async fn list(
     Path(key): Path<(String, String)>,
 ) -> Result<Json<Suggestions>> {
     let repo = app::repository(&server, &principal, &key)?;
-    let actor = app::account(&principal)?;
+    let actor = app::repository_actor(&principal)?.authority;
     let cell = app::repository_cell(&server, &repo)?;
     let intents = app::query_output(cell.client.query::<List>(&cell.target, None, actor).await)?;
     if intents.is_empty() {

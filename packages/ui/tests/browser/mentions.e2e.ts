@@ -190,7 +190,8 @@ test("the private inbox links to the source and persists read state", async ({
     route.fulfill({
       json: {
         authenticated: true,
-        mode: "oidc",
+        account: "01900000-0000-7000-8000-000000000502",
+        mode: "account",
         user: { issuer: "fixture", subject: "bob", name: "Bob" },
         csrf: "csrf",
       },

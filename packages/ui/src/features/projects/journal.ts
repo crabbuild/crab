@@ -10,8 +10,10 @@ export interface ProjectIntent {
   undo?: BulkEdit[];
 }
 
+// Provider-key records cannot prove current account ownership. Keep their
+// bytes untouched; replay only the UUID/local format after explicit cutover.
 function key(account: string) {
-  return `crab.projects.submission.v1:${account}`;
+  return `crab.projects.submission.v2:${account}`;
 }
 
 function object(value: unknown): value is Record<string, unknown> {
@@ -58,7 +60,7 @@ export function readProjectIntent(account: string): ProjectIntent | null {
       { cause },
     );
   }
-  if (!object(saved) || saved.format !== 1 || !object(saved.intent))
+  if (!object(saved) || saved.format !== 2 || !object(saved.intent))
     throw new Error(
       "The saved project submission could not be read. Its recovery record has been retained.",
     );
@@ -87,7 +89,7 @@ export function readProjectIntent(account: string): ProjectIntent | null {
       (!object(intent.draft) ||
         typeof intent.draft.key !== "string" ||
         !intent.draft.key.startsWith(
-          `crab.projects.draft.v1:${encodeURIComponent(account)}:`,
+          `crab.projects.draft.v2:${encodeURIComponent(account)}:`,
         ) ||
         typeof intent.draft.content !== "string")) ||
     ![
@@ -131,7 +133,7 @@ export function saveProjectIntent(intent: ProjectIntent) {
   try {
     sessionStorage.setItem(
       key(intent.account),
-      JSON.stringify({ format: 1, intent }),
+      JSON.stringify({ format: 2, intent }),
     );
   } catch (cause) {
     throw new Error(

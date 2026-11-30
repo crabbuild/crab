@@ -16,7 +16,7 @@ use crate::{
         assignees::Selection, labels, organizations::issue_types, profiles::attribution::Authors,
         reactions,
     },
-    app::{self, Error, Result, actor, body, number, repository, title},
+    app::{self, Error, Result, body, number, repository, repository_actor, title},
     auth::Principal,
     cells::repository::collaboration::Target,
     cells::repository::{
@@ -241,7 +241,7 @@ async fn create(
 ) -> Result<Response> {
     let repo = repository(&server, &principal, &key)?;
     let Json(input) = input?;
-    let author = actor(&principal)?;
+    let author = repository_actor(&principal)?;
     let title = title(&input.title)?;
     body(&input.body, false)?;
     let mut metadata =
@@ -264,7 +264,7 @@ async fn create(
             CreateIssueInput {
                 metadata,
                 submission_id: app::submission_id(&input.request_id)?,
-                author: crate::cells::repository::RepositoryAuthor::from(&author),
+                author: author.clone(),
                 title,
                 body: input.body,
             },
@@ -351,7 +351,7 @@ async fn edit(
 ) -> Result<Json<Value>> {
     let repo = repository(&server, &principal, &(owner, name))?;
     let Json(input) = input?;
-    let author = actor(&principal)?;
+    let author = repository_actor(&principal)?;
     if input.title.is_none()
         && input.body.is_none()
         && input.state.is_none()
@@ -405,7 +405,7 @@ async fn edit(
             UpdateIssueInput {
                 state_reason: input.state_reason,
                 number: number(id)?,
-                actor: crate::cells::repository::RepositoryAuthor::from(&author),
+                actor: author.clone(),
                 can_triage: editor.can_triage(repo.id),
                 can_moderate: editor.can_moderate(repo.id),
                 version: input.version,
@@ -449,7 +449,10 @@ async fn rendered(
     id: u64,
     minimum: Option<crate::cells::Receipt>,
 ) -> Result<Json<Value>> {
-    let author = principal.member_identity(repo.id);
+    let author = principal
+        .member_identity(repo.id)
+        .map(|_| repository_actor(principal))
+        .transpose()?;
     let routed = app::repository_cell(server, repo)?;
     // Mutation receipts keep their original record bytes. Read lifecycle and
     // content together after the commit so replay/enrichment cannot mix versions.
@@ -499,7 +502,10 @@ async fn comments(
     Query(params): Query<ListParameters>,
 ) -> Result<Json<Value>> {
     let repo = repository(&server, &principal, &(owner, name))?;
-    let author = principal.member_identity(repo.id);
+    let author = principal
+        .member_identity(repo.id)
+        .map(|_| repository_actor(&principal))
+        .transpose()?;
     if params.state.is_some() || params.q.is_some() {
         return Err(Error::Invalid("Comments do not support list filters"));
     }
@@ -561,7 +567,7 @@ async fn comment(
 ) -> Result<impl IntoResponse> {
     let repo = repository(&server, &principal, &(owner, name))?;
     let Json(input) = input?;
-    let author = actor(&principal)?;
+    let author = repository_actor(&principal)?;
     body(&input.body, true)?;
     let membership = app::membership(&server, &principal, &repo).await?;
     let routed = app::repository_cell(&server, &repo)?;
@@ -576,7 +582,7 @@ async fn comment(
                     can_mark_duplicate: membership.principal.can_write(repo.id),
                     submission_id: app::submission_id(&input.request_id)?,
                     issue: number(id)?,
-                    author: crate::cells::repository::RepositoryAuthor::from(&author),
+                    author: author.clone(),
                     body: input.body,
                 },
             )
@@ -592,7 +598,7 @@ async fn comment(
     let reaction = reactions::one(
         &server,
         &repo,
-        &author,
+        Some(&author),
         Target::IssueComment {
             issue: comment.issue,
             number: comment.number,
@@ -613,7 +619,10 @@ async fn comment_detail(
     Path((owner, name, id, comment)): Path<(String, String, u64, u64)>,
 ) -> Result<Json<Value>> {
     let repo = repository(&server, &principal, &(owner, name))?;
-    let author = principal.member_identity(repo.id);
+    let author = principal
+        .member_identity(repo.id)
+        .map(|_| repository_actor(&principal))
+        .transpose()?;
     let routed = crate::app::repository_cell(&server, &repo)?;
     let comment = crate::app::query_output(
         routed
@@ -665,7 +674,7 @@ async fn edit_comment(
 ) -> Result<Json<Value>> {
     let repo = repository(&server, &principal, &(owner, name))?;
     let Json(input) = input?;
-    let author = actor(&principal)?;
+    let author = repository_actor(&principal)?;
     body(&input.body, true)?;
     let editor = app::membership(&server, &principal, &repo).await?;
     let routed = app::repository_cell(&server, &repo)?;
@@ -680,7 +689,7 @@ async fn edit_comment(
                         issue: number(id)?,
                         number: number(comment)?,
                     },
-                    actor: crate::cells::repository::RepositoryAuthor::from(&author),
+                    actor: author.clone(),
                     can_moderate: editor.principal.can_moderate(repo.id),
                     version: input.version,
                     body: input.body,
@@ -699,7 +708,7 @@ async fn edit_comment(
     let reaction = reactions::one(
         &server,
         &repo,
-        &author,
+        Some(&author),
         Target::IssueComment {
             issue: comment.issue,
             number: comment.number,

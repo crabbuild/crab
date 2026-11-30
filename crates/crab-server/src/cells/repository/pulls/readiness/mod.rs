@@ -42,7 +42,7 @@ pub(crate) struct SetPullReadinessInput {
         skip_serializing_if = "review_requests::automatic::Plan::is_empty"
     )]
     pub code_owner_requests: review_requests::automatic::Plan,
-    pub actor: RepositoryAuthor,
+    pub actor: RepositoryActor,
     pub can_manage: bool,
     pub version: u64,
     pub state: PullReadiness,
@@ -76,7 +76,8 @@ impl Mutation for SetPullReadiness {
         }
         validate_number(input.number)?;
         validate_number(input.version)?;
-        validate_author(&input.actor)?;
+        actors::ensure_ready(context)?;
+        actors::validate(&input.actor)?;
         let Some(mut pull) = load_pull(context, input.number)? else {
             return Ok(MutationResult::Rejected(Outcome::NotFound));
         };

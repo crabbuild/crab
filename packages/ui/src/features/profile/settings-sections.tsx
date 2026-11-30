@@ -24,10 +24,13 @@ import {
   OrganizationDirectory,
 } from "@/features/organizations/directory";
 import { BrowseRepositories } from "@/features/repository/catalog-browse";
-import { useRequest, type Repository } from "@/lib/api";
+import { privateRequest, useRequest, type Repository } from "@/lib/api";
 import { codeThemeChoices, type CodeTheme } from "@/lib/code-theme";
 import type { Session } from "@/lib/contracts";
 import { cn } from "@/lib/utils";
+
+import { AccountIdentitiesSettings } from "./account-identities";
+import { TenantSsoSettings } from "./tenant-sso";
 
 const PINNED_TAB_KEY = "crab-home-pinned-tab";
 
@@ -73,7 +76,11 @@ export function AccountSettings({
             <dt className="text-xs font-medium text-muted-foreground">
               Session mode
             </dt>
-            <dd className="m-0 mt-1 font-medium capitalize">{session.mode}</dd>
+            <dd className="m-0 mt-1 font-medium">
+              {session.mode === "local"
+                ? "Local installation"
+                : "Account sign-in"}
+            </dd>
           </div>
           <div>
             <dt className="text-xs font-medium text-muted-foreground">
@@ -105,6 +112,9 @@ export function AccountSettings({
           )}
         </dl>
       </div>
+
+      <AccountIdentitiesSettings session={session} />
+      <TenantSsoSettings session={session} />
 
       <div className="grid gap-3 rounded-lg border border-border bg-card p-4">
         <div className="flex items-center gap-2">
@@ -388,6 +398,8 @@ interface GitToken {
 export function GitAccessSettingsPanel({ session }: { session: Session }) {
   const catalog = useRequest<{ repositories: Repository[] }>(
     session.user ? "/api/repos?limit=50" : null,
+    undefined,
+    privateRequest,
   );
   const repositories = catalog.data?.repositories ?? [];
   const [token, setToken] = useState<GitToken>();

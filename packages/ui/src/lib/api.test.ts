@@ -1,5 +1,12 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { displayHex, endpoint, parentHex, request } from "./api";
+import {
+  abortSharedRequests,
+  displayHex,
+  endpoint,
+  parentHex,
+  privateRequest,
+  request,
+} from "./api";
 
 const repo = {
   id: "00000000-0000-4000-8000-000000000099",
@@ -128,4 +135,94 @@ it("coalesces concurrent repository reads without coupling abort signals", async
     ),
   ]);
   expect(fetchMock).toHaveBeenCalledTimes(3);
+});
+
+it("private reads keep independent transports across an account consumer abort", async () => {
+  const responses: ((response: Response) => void)[] = [];
+  const fetchMock = vi.fn(
+    (_url: string, init: RequestInit) =>
+      new Promise<Response>((resolve, reject) => {
+        responses.push(resolve);
+        init.signal?.addEventListener(
+          "abort",
+          () => reject(init.signal?.reason),
+          { once: true },
+        );
+      }),
+  );
+  vi.stubGlobal("fetch", fetchMock);
+  const previous = new AbortController();
+  const first = privateRequest("/api/private", previous.signal, repo.id);
+  const rejected = expect(first).rejects.toMatchObject({ name: "AbortError" });
+  previous.abort();
+  const second = privateRequest(
+    "/api/private",
+    new AbortController().signal,
+    repo.id,
+  );
+  expect(fetchMock).toHaveBeenCalledTimes(2);
+  expect(fetchMock.mock.calls[1][1].headers).toMatchObject({
+    "X-Crab-Repository-Id": repo.id,
+  });
+  responses[0](new Response(JSON.stringify({ owner: "previous" })));
+  responses[1](new Response(JSON.stringify({ owner: "current" })));
+  await rejected;
+  await expect(second).resolves.toMatchObject({ data: { owner: "current" } });
+});
+
+it("null error bodies keep their HTTP status and session refresh behavior", async () => {
+  const browser = new EventTarget();
+  const expired = vi.fn();
+  browser.addEventListener("crab-session-expired", expired);
+  vi.stubGlobal("window", browser);
+  for (const status of [401, 403]) {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => new Response("null", { status })),
+    );
+    await expect(
+      privateRequest("/api/account/identities", new AbortController().signal),
+    ).rejects.toMatchObject({
+      message: `Request failed (${status})`,
+      status,
+    });
+  }
+  expect(expired).toHaveBeenCalledOnce();
+});
+
+it("a changed session retires old shared transports without evicting the new owner's read", async () => {
+  const pending: Array<{
+    signal: AbortSignal;
+    resolve: (response: Response) => void;
+  }> = [];
+  const fetchMock = vi.fn(
+    (_url: string, init: RequestInit) =>
+      new Promise<Response>((resolve, reject) => {
+        const signal = init.signal!;
+        pending.push({ signal, resolve });
+        signal.addEventListener("abort", () => reject(signal.reason), {
+          once: true,
+        });
+      }),
+  );
+  vi.stubGlobal("fetch", fetchMock);
+  const first = request("/api/personal-work", new AbortController().signal);
+  const firstFailure = expect(first).rejects.toMatchObject({
+    name: "AbortError",
+  });
+  abortSharedRequests();
+  expect(pending[0].signal.aborted).toBe(true);
+  const second = request("/api/personal-work", new AbortController().signal);
+  await firstFailure;
+  const sibling = request("/api/personal-work", new AbortController().signal);
+  expect(fetchMock).toHaveBeenCalledTimes(2);
+  pending[1].resolve(
+    new Response(JSON.stringify({ items: ["current owner"] })),
+  );
+  await expect(second).resolves.toMatchObject({
+    data: { items: ["current owner"] },
+  });
+  await expect(sibling).resolves.toMatchObject({
+    data: { items: ["current owner"] },
+  });
 });

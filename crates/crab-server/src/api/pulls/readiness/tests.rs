@@ -1,5 +1,8 @@
-use crate::cells::repository::{CreatePull, CreatePullInput, RepositoryAuthor};
 use crate::tests::http::Harness;
+use crate::{
+    auth::ActorAuthority,
+    cells::repository::{CreatePull, CreatePullInput, RepositoryActor, RepositoryAuthor},
+};
 use axum::http::{StatusCode, header};
 use reqwest::Method;
 use serde_json::json;
@@ -9,6 +12,7 @@ async fn seed(h: &Harness) -> uuid::Uuid {
     let submission = uuid::Uuid::now_v7();
     let repository = h.server.repositories.values()[0].id;
     let cell = h.server.cells().unwrap().repository(repository).unwrap();
+    let account = h.account_id("alice-id").await;
     cell.client
         .command::<CreatePull>(
             &cell.target,
@@ -18,10 +22,13 @@ async fn seed(h: &Harness) -> uuid::Uuid {
                 metadata: Default::default(),
                 draft: true,
                 submission_id: *submission.as_bytes(),
-                author: RepositoryAuthor {
-                    issuer: h.provider.issuer.clone(),
-                    subject: "alice-id".into(),
-                    name: "Alice".into(),
+                author: RepositoryActor {
+                    authority: ActorAuthority::Account { account },
+                    attribution: RepositoryAuthor {
+                        issuer: h.provider.issuer.clone(),
+                        subject: "alice-id".into(),
+                        name: "Alice".into(),
+                    },
                 },
                 title: "Draft proposal".into(),
                 body: "Original body".into(),
@@ -244,7 +251,7 @@ async fn merge_recovery_after_archive(published: bool, advance_base: bool) {
     git::success(path, &["push", &git_url, "feature"]).await;
     let cell = server.cells().unwrap().repository(entry.id).unwrap();
     let principal = crate::auth::Principal::local();
-    let actor = crate::app::actor(&principal).unwrap();
+    let actor = crate::app::repository_actor(&principal).unwrap();
     let created = cell
         .client
         .command::<CreatePull>(
@@ -255,7 +262,7 @@ async fn merge_recovery_after_archive(published: bool, advance_base: bool) {
                 metadata: Default::default(),
                 draft: false,
                 submission_id: *uuid::Uuid::now_v7().as_bytes(),
-                author: (&actor).into(),
+                author: actor.clone(),
                 title: "Recover admitted merge".into(),
                 body: String::new(),
                 base_ref: "refs/heads/main".into(),
@@ -272,7 +279,7 @@ async fn merge_recovery_after_archive(published: bool, advance_base: bool) {
     };
     let merge = PullMerge {
         request_id: *uuid::Uuid::now_v7().as_bytes(),
-        author: (&actor).into(),
+        author: actor.clone(),
         method: MergeMethod::FastForward,
         pull_version: pull.version,
         base_oid: base_oid.clone(),

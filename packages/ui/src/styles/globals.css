@@ -3609,20 +3609,20 @@ main {
   background: color-mix(in srgb, var(--info) 10%, transparent);
   color: var(--info);
 }
-.member-subject {
+.member-account {
   display: grid;
   min-width: 0;
   gap: 1px;
 }
-.member-subject strong,
-.member-subject span {
+.member-account strong,
+.member-account span {
   overflow-wrap: anywhere;
 }
-.member-subject strong {
+.member-account strong {
   color: var(--foreground);
   font-weight: 600;
 }
-.member-subject span {
+.member-account span {
   color: var(--muted-foreground);
   font-family: var(--font-mono);
   font-size: var(--text-xs);

@@ -95,6 +95,26 @@ fn missing_or(error: ReadError) -> S3Error {
 }
 
 impl Tenants {
+    pub(super) async fn recheck_source(
+        &self,
+        principal: &Principal,
+        original: &Repository,
+    ) -> S3Result<()> {
+        let Some((current, reader)) = self
+            .admit(principal, &original.config.owner, &original.config.name)
+            .await?
+        else {
+            return Err(s3_error!(NoSuchKey));
+        };
+        if current.id != original.id
+            || current.ownership_epoch != original.ownership_epoch
+            || !reader.can_read(original.id)
+        {
+            return Err(s3_error!(NoSuchKey));
+        }
+        Ok(())
+    }
+
     /// Objects carry no tags, so a readable object reports an empty tag set.
     /// SDK copies read the source's tags before copying them.
     pub(super) async fn tagging(
@@ -170,6 +190,7 @@ impl Tenants {
         if metadata.kind != EntryKind::Blob {
             return Err(s3_error!(NoSuchKey));
         }
+        self.recheck_source(&principal, &repository).await?;
         Ok(Located {
             repository,
             principal,
@@ -247,6 +268,8 @@ impl Tenants {
         let range = selection(req.input.range.as_ref(), req.input.part_number, size)?;
         let body = self
             .content_body(&located, range.as_ref(), Some(admission))
+            .await?;
+        self.recheck_source(&located.principal, &located.repository)
             .await?;
         let length = range.as_ref().map_or(size, |range| range.end - range.start);
         let input = req.input;

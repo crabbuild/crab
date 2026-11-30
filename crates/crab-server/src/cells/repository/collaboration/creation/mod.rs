@@ -1,3 +1,4 @@
+use crate::cells::repository::RepositoryActor;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -6,7 +7,6 @@ use crate::cells::{
     Error, Result,
     application::{Mutation, MutationResult, Read, Transaction},
     repository::{
-        RepositoryAuthor,
         assignments::{self, Assignee},
         integer, validate_label_ids, validate_number,
     },
@@ -186,7 +186,7 @@ impl Input {
 pub(in crate::cells::repository) fn assign_milestone(
     context: &mut Transaction<'_>,
     subject: Subject,
-    actor: &RepositoryAuthor,
+    actor: &RepositoryActor,
     number: Option<u64>,
 ) -> Result<()> {
     let Some(number) = number else {

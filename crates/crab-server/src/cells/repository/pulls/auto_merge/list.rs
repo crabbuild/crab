@@ -7,7 +7,7 @@ const LIMIT: usize = 16;
 pub(crate) struct Query {
     pub branch: String,
     pub before: Option<String>,
-    pub actor: RepositoryAuthor,
+    pub actor: RepositoryActor,
     pub can_write: bool,
     pub can_admin: bool,
 }
@@ -53,7 +53,8 @@ impl Read for List {
 
     fn execute(context: &mut Transaction<'_>, input: Query) -> Result<Page> {
         super::super::operations::validate_ref(&input.branch)?;
-        validate_author(&input.actor)?;
+        actors::ensure_ready(context)?;
+        actors::validate(&input.actor)?;
         let prefix = queue_prefix(&input.branch);
         if let Some(before) = &input.before
             && !before.strip_prefix(&prefix).is_some_and(|key| {
@@ -110,7 +111,7 @@ impl Read for List {
             // A queue row only needs the current PR summary and authority.
             // Avoid loading descriptions, review decisions, and merge receipts.
             let pull = context.query(
-                "SELECT title, version, author_issuer, author_subject, pending_merge IS NOT NULL
+                "SELECT title, version, author_issuer, author_subject, pending_merge IS NOT NULL, author_name
                  FROM repository_pulls WHERE number=?",
                 &[integer(number)?],
             )?;
@@ -119,8 +120,18 @@ impl Read for List {
             };
             let version = result_u64_from_row(row, 1)?;
             let publishing = result_u64_from_row(row, 4)? != 0;
-            let owns_pull = input.actor.issuer == result_text(row, 2)?
-                && input.actor.subject == result_text(row, 3)?;
+            let author = actors::load(
+                context,
+                &actors::ActorAddress::Resource {
+                    target: collaboration::Target::Pull { number },
+                },
+                &RepositoryAuthor {
+                    issuer: result_text(row, 2)?,
+                    subject: result_text(row, 3)?,
+                    name: result_text(row, 5)?,
+                },
+            )?;
+            let owns_pull = input.actor.authority == author.authority;
             let state = if publishing {
                 EntryState::Publishing
             } else if !window.contains(&number) {
@@ -152,21 +163,27 @@ mod tests {
 
     const BRANCH: &str = "refs/heads/main";
 
-    fn author() -> RepositoryAuthor {
-        RepositoryAuthor {
-            issuer: "https://identity.test".into(),
-            subject: "writer".into(),
-            name: "Writer".into(),
+    fn author() -> RepositoryActor {
+        RepositoryActor {
+            authority: crate::auth::ActorAuthority::Account {
+                account: Uuid::from_u128(1),
+            },
+            attribution: RepositoryAuthor {
+                issuer: "https://identity.test".into(),
+                subject: "writer".into(),
+                name: "Writer".into(),
+            },
         }
     }
 
     async fn seed_queue(
         cell: &crate::cells::RepositoryCell,
-        actor: &RepositoryAuthor,
+        actor: &RepositoryActor,
         count: u64,
     ) -> Vec<Uuid> {
         let base_oid = "a".repeat(40);
         let head_oid = "b".repeat(40);
+        let account = actor.authority.account().unwrap();
         for pull in 1..=count {
             let opened = cell
                 .client
@@ -206,7 +223,8 @@ mod tests {
                         job: Box::new(Job {
                             pull,
                             id,
-                            actor: actor.clone(),
+                            account,
+                            actor: actor.attribution.clone(),
                             base_ref: BRANCH.into(),
                             head_ref: format!("refs/heads/feature-{pull}"),
                             head_repository: None,
@@ -232,6 +250,56 @@ mod tests {
             assert!(matches!(result.output, Outcome::Saved));
         }
         ids
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn queue_submission_cannot_replace_its_saved_account() {
+        let server = crate::tests::server::fixture().await;
+        let repo = &server.repositories.values()[0];
+        let cell = server.cells().unwrap().repository(repo.id).unwrap();
+        seed_queue(&cell, &author(), 1).await;
+        let saved = cell
+            .client
+            .query::<Get>(&cell.target, None, 1)
+            .await
+            .unwrap()
+            .output
+            .unwrap()
+            .job;
+        let replace = async |account| {
+            let mut job = saved.clone();
+            job.account = account;
+            job.queue = None;
+            cell.client
+                .command::<Edit>(
+                    &cell.target,
+                    crate::app::mutation_identity().unwrap(),
+                    Change::Arm {
+                        version: 1,
+                        job: Box::new(job),
+                        queue: true,
+                        configured_queue_required: true,
+                        ruleset_queue_required: false,
+                    },
+                )
+                .await
+        };
+        assert!(matches!(replace(Uuid::nil()).await, Err(Error::Invalid(_))));
+        assert!(matches!(
+            replace(Uuid::now_v7()).await.unwrap().output,
+            Outcome::Changed
+        ));
+        assert_eq!(
+            cell.client
+                .query::<Get>(&cell.target, None, 1)
+                .await
+                .unwrap()
+                .output
+                .unwrap()
+                .job,
+            saved
+        );
+        crate::tests::server::close(&server).await;
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -451,6 +519,24 @@ mod tests {
             })
         };
 
+        let reserve = async |merge: &PullMerge| {
+            cell.client
+                .command::<super::super::super::merge::ReservePullMerge>(
+                    &cell.target,
+                    crate::app::mutation_identity().unwrap(),
+                    crate::cells::repository::ReservePullMergeInput {
+                        pull: 2,
+                        merge: merge.clone(),
+                    },
+                )
+                .await
+                .unwrap()
+                .output
+        };
+        assert!(matches!(
+            reserve(&merge).await,
+            crate::cells::repository::ReservePullMergeOutcome::Reserved(_)
+        ));
         assert!(matches!(
             transition(PullMergeTransition::Begin, &merge).await,
             TransitionPullMergeOutcome::Applied(_)
@@ -473,6 +559,12 @@ mod tests {
             ..merge
         };
 
+        // Capture the stale worker's real immutable intent before changing
+        // queue order; Begin must refuse order drift, not a missing reservation.
+        assert!(matches!(
+            reserve(&stale).await,
+            crate::cells::repository::ReservePullMergeOutcome::Reserved(_)
+        ));
         assert!(matches!(edit(prioritize(1, request)).await, Outcome::Saved));
         assert!(matches!(
             edit(prioritize(2, Uuid::now_v7())).await,

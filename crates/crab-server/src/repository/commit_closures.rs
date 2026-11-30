@@ -9,7 +9,7 @@ use crate::{
         Address,
         organization::development as graph,
         repository::{
-            RepositoryAuthor,
+            RepositoryActor,
             collaboration::{
                 activity::ExternalCommit,
                 links::{
@@ -180,6 +180,9 @@ async fn reconcile(
     publication: Publication,
     due: Option<u64>,
 ) -> Result<()> {
+    if !server.preparation.ready() {
+        return Err(Error::MergeBusy);
+    }
     let receipt = resolve_capsule_plan_receipt(&repo.store, &repo.layout, &publication.plan)
         .await
         .map_err(|source| crate::Error::Settings {
@@ -229,6 +232,10 @@ async fn reconcile(
     } else {
         return Ok(());
     };
+    // A preparation closure during receipt I/O must preserve the pending job.
+    if !server.preparation.ready() {
+        return Err(Error::MergeBusy);
+    }
     app::command_output(
         cell.client
             .command::<Resolve>(cell.target, app::mutation_identity()?, resolution)
@@ -267,12 +274,15 @@ async fn deliver_cross(
     server: &Server,
     repo: &Repository,
     cross: CrossClosure,
-    actor: RepositoryAuthor,
+    actor: RepositoryActor,
 ) -> Result<()> {
     if !current_scope(server, repo, cross.organization).await? {
         return Ok(());
     }
     for captured in cross.issues {
+        if !server.preparation.ready() {
+            return Err(Error::MergeBusy);
+        }
         // Retirement can precede destination publication. Hold the job until
         // the canonical issue is present, using the immutable transfer chain.
         let target = current_issue(server, captured.origin)
@@ -286,6 +296,9 @@ async fn deliver_cross(
             continue;
         }
         let cell = app::repository_cell(server, &repository)?;
+        if !server.preparation.ready() {
+            return Err(Error::MergeBusy);
+        }
         if !app::command_output(
             cell.client
                 .command::<CloseCross>(
@@ -314,7 +327,7 @@ pub(crate) async fn finish(server: &Server, repo: &Repository, publication: Publ
 pub(crate) async fn recover(server: &Server, repo: &Repository) -> Result<()> {
     let cell = app::repository_cell(server, repo)?;
     for _ in 0..8 {
-        if server.cancellation.is_cancelled() {
+        if server.cancellation.is_cancelled() || !server.preparation.ready() {
             break;
         }
         let Some((due, publication)) =

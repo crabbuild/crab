@@ -1,7 +1,7 @@
 import { Link } from "@/components/navigation/link";
 import { Result } from "@/components/request/result";
 import { Button } from "@/components/ui/button";
-import { useRequest } from "@/lib/api";
+import { privateRequest, useRequest } from "@/lib/api";
 import type { TeamRequestInboxPage } from "@/lib/contracts";
 import { organizationHref } from "@/lib/organization-route";
 
@@ -15,6 +15,8 @@ export function IncomingTeamRequests({ after }: { after: string | null }) {
   const path = "/api/notifications/team-requests";
   const state = useRequest<TeamRequestInboxPage>(
     after ? `${path}?${new URLSearchParams({ after })}` : path,
+    undefined,
+    privateRequest,
   );
   return (
     <section className="grid gap-3" aria-labelledby="incoming-team-requests">

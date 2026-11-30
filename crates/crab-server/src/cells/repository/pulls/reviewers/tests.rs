@@ -1,12 +1,18 @@
 use super::*;
+use crate::cells::repository::RepositoryActor;
 use crate::{cells::RepositoryCell, tests::server as fixtures};
 use uuid::Uuid;
 
-fn actor(issuer: &str, subject: &str) -> RepositoryAuthor {
-    RepositoryAuthor {
-        issuer: issuer.into(),
-        subject: subject.into(),
-        name: subject.into(),
+fn actor(account: u128, issuer: &str, subject: &str) -> RepositoryActor {
+    RepositoryActor {
+        authority: crate::auth::ActorAuthority::Account {
+            account: uuid::Uuid::from_u128(account),
+        },
+        attribution: RepositoryAuthor {
+            issuer: issuer.into(),
+            subject: subject.into(),
+            name: subject.into(),
+        },
     }
 }
 async fn write<M: Mutation>(cell: &RepositoryCell, input: M::Input) -> M::Output {
@@ -27,7 +33,7 @@ async fn seed(cell: &RepositoryCell) {
             code_owner_requests: Default::default(),
             metadata: Default::default(),
             submission_id: *Uuid::now_v7().as_bytes(),
-            author: actor("one", "author"),
+            author: actor(1, "one", "author"),
             draft: false,
             title: "Reviewer decisions".into(),
             body: String::new(),
@@ -56,7 +62,7 @@ async fn page(cell: &RepositoryCell, after: Option<String>, limit: u8) -> Page {
         .output
         .unwrap()
 }
-async fn request(cell: &RepositoryCell, author: &RepositoryAuthor, requested: bool) {
+async fn request(cell: &RepositoryCell, author: &RepositoryActor, requested: bool) {
     let pull = cell
         .client
         .query::<GetPull>(&cell.target, None, 1)
@@ -69,7 +75,7 @@ async fn request(cell: &RepositoryCell, author: &RepositoryAuthor, requested: bo
         review_requests::Selection {
             pull: 1,
             version: pull.version,
-            actor: actor("one", "author"),
+            actor: actor(1, "one", "author"),
             can_manage: true,
             reviewer: author.clone(),
             requested,
@@ -78,7 +84,7 @@ async fn request(cell: &RepositoryCell, author: &RepositoryAuthor, requested: bo
     .await;
     assert!(matches!(outcome, review_requests::Outcome::Applied(_)));
 }
-fn review(author: &RepositoryAuthor, state: ReviewState) -> CreatePullReviewInput {
+fn review(author: &RepositoryActor, state: ReviewState) -> CreatePullReviewInput {
     CreatePullReviewInput {
         can_post_locked: false,
         base_revision: None,
@@ -102,8 +108,8 @@ async fn participant_rows_keep_latest_decisions_and_comments_without_invitations
         .repository(server.repositories.values()[0].id)
         .unwrap();
     seed(&cell).await;
-    let bob = actor("one", "bob");
-    let other = actor("two", "bob");
+    let bob = actor(2, "one", "bob");
+    let other = actor(3, "two", "bob");
     request(&cell, &bob, true).await;
     write::<CreatePullReview>(&cell, review(&bob, ReviewState::Approved)).await;
     let comment = review(&bob, ReviewState::Commented);
@@ -160,7 +166,7 @@ async fn participant_pages_seek_exclusively_and_cancelled_invitations_do_not_fil
         .unwrap();
     seed(&cell).await;
     for i in 0..17 {
-        let author = actor("one", &format!("reviewer-{i}"));
+        let author = actor(100 + i as u128, "one", &format!("reviewer-{i}"));
         request(&cell, &author, true).await;
         if i % 2 == 0 {
             request(&cell, &author, false).await;
@@ -232,7 +238,7 @@ async fn explicit_bounded_rebuild_reconstructs_latest_reviews_from_format_eight(
         .repository(server.repositories.values()[0].id)
         .unwrap();
     seed(&cell).await;
-    let bob = actor("one", "bob");
+    let bob = actor(2, "one", "bob");
     request(&cell, &bob, true).await;
     for _ in 0..17 {
         write::<CreatePullReview>(&cell, review(&bob, ReviewState::Commented)).await;

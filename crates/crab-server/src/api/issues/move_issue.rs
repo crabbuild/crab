@@ -161,6 +161,7 @@ pub(super) async fn submit(
         source_cell,
         target_cell,
         actor,
+        authority: app::repository_actor(&principal)?.authority,
         input,
     };
     transfer.authorize().await?;
@@ -176,7 +177,7 @@ pub(super) async fn submit(
             transfer.input.request_id,
             target.id,
             transfer.input.version,
-            &transfer.actor,
+            transfer.authority,
         ) {
             return Err(Error::RequestConflict);
         }
@@ -196,6 +197,7 @@ struct Transfer<'a> {
     source_cell: RepositoryCell,
     target_cell: RepositoryCell,
     actor: IdentityKey,
+    authority: crate::auth::ActorAuthority,
     input: Submission,
 }
 
@@ -232,13 +234,13 @@ impl Transfer<'_> {
             expected_version: self.input.version,
         };
         loop {
-            let frame = match app::query_output(
+            let (frame, owners) = match app::query_output(
                 self.source_cell
                     .client
                     .query::<Capture>(self.source.id, None, input)
                     .await,
             )? {
-                CaptureOutcome::Ready { frame } => *frame,
+                CaptureOutcome::Ready { frame, owners } => (*frame, owners),
                 CaptureOutcome::Missing => return Err(Error::NotFound),
                 CaptureOutcome::Changed => return Err(Error::Conflict),
                 CaptureOutcome::Archived => return Err(Error::Archived),
@@ -252,7 +254,7 @@ impl Transfer<'_> {
                 }
             };
             let source = frame.source;
-            let progress = self.stage_frame(frame).await?;
+            let progress = self.stage_frame(frame, owners).await?;
             let Some(cursor) = progress.next else {
                 return Ok((source, progress));
             };
@@ -260,12 +262,18 @@ impl Transfer<'_> {
         }
     }
 
-    async fn stage_frame(&self, frame: Frame) -> Result<Progress> {
+    async fn stage_frame(
+        &self,
+        frame: Frame,
+        owners: crate::cells::repository::issues::transfer::Owners,
+    ) -> Result<Progress> {
         // The receiver must claim all IDs before any object store writes.
         let mut input = StageInput {
             request: self.input.request_id,
             destination: self.target.id,
             actor: self.actor.clone(),
+            authority: self.authority,
+            owners,
             frame,
             copied: BTreeMap::new(),
         };
@@ -353,6 +361,7 @@ impl Transfer<'_> {
                         request: self.input.request_id,
                         source,
                         actor: self.actor.clone(),
+                        authority: self.authority,
                         commitment: progress.commitment,
                         ownership_epoch: self.target.ownership_epoch,
                     },
@@ -360,7 +369,7 @@ impl Transfer<'_> {
                 .await,
         )?;
         let reservation = match prepared {
-            PrepareOutcome::Reserved { reservation } => reservation,
+            PrepareOutcome::Reserved { reservation } => *reservation,
             PrepareOutcome::Archived => return Err(Error::Archived),
             PrepareOutcome::Expired => return Err(Error::IssueTransferExpired),
             PrepareOutcome::Conflict => return Err(Error::RequestConflict),

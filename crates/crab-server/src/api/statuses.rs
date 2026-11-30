@@ -181,8 +181,6 @@ pub(crate) async fn require_commit(
 
 fn same_status(left: &CommitStatus, right: &CommitStatus) -> bool {
     left.request_id == right.request_id
-        && left.author.issuer == right.author.issuer
-        && left.author.subject == right.author.subject
         && left.oid == right.oid
         && left.context == right.context
         && left.state == right.state
@@ -244,7 +242,7 @@ async fn list(
     let oid = scope
         .require_commit(&server, repo, parse_oid(&oid)?, CommitAccess::Read)
         .await?;
-    app::actor(&principal)?;
+    app::attribution(&principal)?;
     let statuses = latest(&server, repo, &oid).await?;
     Ok(Json(json!({
         "sha": oid,
@@ -272,7 +270,8 @@ async fn create(
     let parsed_oid = parse_oid(&oid)?;
     let oid = parsed_oid.to_string();
     let request_id = app::submission_id(&input.request_id)?;
-    let author = app::actor(&principal)?;
+    let actor = app::repository_actor(&principal)?;
+    let author = app::attribution(&principal)?;
     let replay_route = crate::app::repository_cell(&server, repo)?;
     if let Some(record) = crate::app::query_output(
         replay_route
@@ -287,6 +286,9 @@ async fn create(
             )
             .await,
     )? {
+        if record.author.authority != actor.authority {
+            return Err(Error::RequestConflict);
+        }
         let status = status_from_record(record)?;
         let candidate = CommitStatus {
             number: status.number,
@@ -311,7 +313,7 @@ async fn create(
                     crate::app::mutation_identity()?,
                     CreateCommitStatusInput {
                         submission_id: request_id,
-                        author: crate::cells::repository::RepositoryAuthor::from(&candidate.author),
+                        author: actor,
                         oid: candidate.oid,
                         context: candidate.context,
                         state: status_state_code(candidate.state),
@@ -339,7 +341,7 @@ async fn create(
                 crate::app::mutation_identity()?,
                 CreateCommitStatusInput {
                     submission_id: request_id,
-                    author: crate::cells::repository::RepositoryAuthor::from(&author),
+                    author: actor,
                     oid,
                     context: input.context,
                     state: status_state_code(input.state),
@@ -377,9 +379,9 @@ fn status_from_record(record: CommitStatusRecord) -> Result<CommitStatus> {
         number: record.number,
         request_id: Uuid::from_bytes(record.submission_id).to_string(),
         author: Identity {
-            issuer: record.author.issuer,
-            subject: record.author.subject,
-            name: record.author.name,
+            issuer: record.author.attribution.issuer,
+            subject: record.author.attribution.subject,
+            name: record.author.attribution.name,
         },
         oid: record.oid,
         context: record.context,

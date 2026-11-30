@@ -1,5 +1,6 @@
 use super::*;
 use crate::cells::RepositoryCell;
+use crate::cells::repository::RepositoryActor;
 use crate::cells::repository::collaboration::{Target, reactions};
 use crate::cells::repository::*;
 use crate::tests::server as fixtures;
@@ -11,11 +12,16 @@ fn cell(server: &crate::server::Server) -> RepositoryCell {
         .repository(server.repositories.values()[0].id)
         .unwrap()
 }
-fn actor() -> RepositoryAuthor {
-    RepositoryAuthor {
-        issuer: "https://identity.test".into(),
-        subject: "alice".into(),
-        name: "Alice".into(),
+fn actor() -> RepositoryActor {
+    RepositoryActor {
+        authority: crate::auth::ActorAuthority::Account {
+            account: uuid::Uuid::from_u128(1),
+        },
+        attribution: RepositoryAuthor {
+            issuer: "https://identity.test".into(),
+            subject: "alice".into(),
+            name: "Alice".into(),
+        },
     }
 }
 async fn write<M: Mutation>(cell: &RepositoryCell, input: M::Input) -> M::Output {
@@ -604,6 +610,9 @@ async fn format_17_backfills_admitted_queue_entries_in_bounded_pages() {
     let cell = cell(&server);
     let base = "a".repeat(40);
     let head = "b".repeat(40);
+    // This fixture downgrades the derived index only. Job authority remains
+    // current; unbound worker records need their separate preparation.
+    let account = actor().authority.account().unwrap();
     create(&cell, "Issue with the first queued number", "").await;
     for pull in 1..=10 {
         let base_ref = if pull % 2 == 0 {
@@ -641,7 +650,8 @@ async fn format_17_backfills_admitted_queue_entries_in_bounded_pages() {
                     job: Box::new(Job {
                         pull,
                         id: Uuid::now_v7(),
-                        actor: actor(),
+                        account,
+                        actor: actor().attribution,
                         base_ref: base_ref.into(),
                         head_ref,
                         head_repository: None,

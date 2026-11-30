@@ -49,7 +49,7 @@ pub(crate) struct CheckOutputRecord {
 pub(crate) struct CheckRunRecord {
     pub number: u64,
     pub create_submission_id: [u8; 16],
-    pub author: RepositoryAuthor,
+    pub author: RepositoryActor,
     pub oid: String,
     pub name: String,
     pub status: u8,
@@ -84,7 +84,7 @@ pub(crate) struct CheckReportInput {
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct CreateCheckRunInput {
     pub submission_id: [u8; 16],
-    pub author: RepositoryAuthor,
+    pub author: RepositoryActor,
     pub oid: String,
     pub name: String,
     pub report: CheckReportInput,
@@ -102,7 +102,7 @@ pub(crate) enum CreateCheckRunOutcome {
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct UpdateCheckRunInput {
     pub submission_id: [u8; 16],
-    pub actor: RepositoryAuthor,
+    pub actor: RepositoryActor,
     pub oid: String,
     pub number: u64,
     pub version: u64,
@@ -159,7 +159,8 @@ impl Mutation for CreateCheckRun {
         context: &mut Transaction<'_>,
         input: Self::Input,
     ) -> crate::cells::Result<MutationResult<Self::Output>> {
-        validate_author(&input.author)?;
+        actors::ensure_ready(context)?;
+        actors::validate(&input.author)?;
         validate_oid(&input.oid)?;
         validate_name(&input.name)?;
         validate_check_report(&input.report)?;
@@ -276,7 +277,9 @@ impl Mutation for UpdateCheckRun {
         context: &mut Transaction<'_>,
         input: Self::Input,
     ) -> crate::cells::Result<MutationResult<Self::Output>> {
-        validate_author(&input.actor)?;
+        actors::ensure_ready(context)?;
+        actors::validate(&input.actor)?;
+        actors::ensure_ready(context)?;
         validate_oid(&input.oid)?;
         validate_number(input.number)?;
         validate_number(input.version)?;
@@ -307,7 +310,7 @@ impl Mutation for UpdateCheckRun {
         let Some(current) = load_current_check(context, &input.oid, input.number)? else {
             return Ok(MutationResult::Rejected(UpdateCheckRunOutcome::NotFound));
         };
-        if !same_author(&current.run.author, &input.actor) {
+        if current.run.author.authority != input.actor.authority {
             return Ok(MutationResult::Rejected(UpdateCheckRunOutcome::Forbidden));
         }
         if current.run.version != input.version {
@@ -391,6 +394,7 @@ impl Read for ListCheckRuns {
         context: &mut Transaction<'_>,
         input: Self::Input,
     ) -> crate::cells::Result<Self::Output> {
+        actors::ensure_ready(context)?;
         validate_oid(&input.oid)?;
         if input.limit == 0
             || u64::from(input.limit) > MAX_CHECK_RUNS_PER_COMMIT
@@ -419,7 +423,7 @@ impl Read for ListCheckRuns {
             result[0]
                 .rows
                 .iter()
-                .map(|row| check_run_from_row(row))
+                .map(|row| check_run_from_row(context, row))
                 .collect::<crate::cells::Result<Vec<_>>>()?
         };
         let next = (runs.len() > usize::from(input.limit))
@@ -441,6 +445,7 @@ impl Read for GetCheckRun {
         context: &mut Transaction<'_>,
         input: Self::Input,
     ) -> crate::cells::Result<Self::Output> {
+        actors::ensure_ready(context)?;
         validate_oid(&input.oid)?;
         validate_number(input.number)?;
         let mut detail = load_current_check(context, &input.oid, input.number)?;
@@ -464,6 +469,7 @@ impl Read for GetCheckCreateSubmission {
         context: &mut Transaction<'_>,
         input: Self::Input,
     ) -> crate::cells::Result<Self::Output> {
+        actors::ensure_ready(context)?;
         let result = context.sql(&SqlBatch {
             statements: vec![statement(
                 "SELECT run_number FROM repository_check_create_submissions WHERE request_id = ?",
@@ -490,6 +496,7 @@ impl Read for GetCheckUpdateSubmission {
         context: &mut Transaction<'_>,
         input: Self::Input,
     ) -> crate::cells::Result<Self::Output> {
+        actors::ensure_ready(context)?;
         let result = context.sql(&SqlBatch {
             statements: vec![statement(
                 "SELECT run_number, result_version FROM repository_check_update_submissions WHERE request_id = ?",

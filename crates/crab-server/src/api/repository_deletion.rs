@@ -13,13 +13,14 @@ use uuid::Uuid;
 mod tests;
 
 use super::repository_transfer::{
-    Management, SourceAccess, account, management_access, organization_owner, source_repository,
+    authorization::{Management, SourceAccess, management_access, organization_owner},
+    source_repository,
 };
 use crate::{
     app::{self, Error, Result},
     auth::Principal,
     catalog::{
-        CatalogDocument, CatalogError, CatalogRecord, MembershipActor, RepositoryApplicationState,
+        AccountActor, CatalogDocument, CatalogError, CatalogRecord, RepositoryApplicationState,
         RepositoryBaseline,
         deletion::{Delete, RESTORE_WINDOW_MS, Restore},
     },
@@ -120,7 +121,7 @@ async fn access(
     server: &Server,
     document: &CatalogDocument,
     record: &CatalogRecord,
-    actor: &MembershipActor,
+    actor: &AccountActor,
 ) -> Result<SourceAccess> {
     if record.organization_id().is_none() {
         return Err(Error::NotFound);
@@ -153,7 +154,7 @@ async fn status(
     Extension(principal): Extension<Principal>,
     Path(repository): Path<Uuid>,
 ) -> Result<Json<Status>> {
-    let actor = account(&principal)?;
+    let actor = app::catalog_actor(&server, &principal).await?;
     let catalog = server.catalog().ok_or(Error::NotFound)?;
     let (document, _) = catalog.load_snapshot().await.map_err(catalog_error)?;
     let record = document
@@ -188,7 +189,7 @@ async fn delete(
     Path(repository): Path<Uuid>,
     Json(input): Json<DeleteInput>,
 ) -> Result<Json<Deleted>> {
-    let actor = account(&principal)?;
+    let actor = app::catalog_actor(&server, &principal).await?;
     if input.request_id.is_nil() {
         return Err(Error::Invalid("A deletion submission ID is required"));
     }
@@ -236,7 +237,7 @@ async fn delete(
             let repository = source_repository(service, document, related).await?;
             settings::require_no_issue_reservations(service, &repository).await?;
         }
-        account(&principal)?;
+        app::catalog_actor(service, &principal).await?;
         if cancel.is_cancelled() {
             return Err(Error::MergeBusy);
         }
@@ -269,7 +270,7 @@ async fn list(
     Path(organization): Path<Uuid>,
     Query(query): Query<List>,
 ) -> Result<Json<Page>> {
-    let actor = account(&principal)?;
+    let actor = app::catalog_actor(&server, &principal).await?;
     if !organization_owner(&server, organization, &actor).await? {
         return Err(Error::NotFound);
     }
@@ -329,7 +330,7 @@ async fn restore(
     Path((organization, repository)): Path<(Uuid, Uuid)>,
     Json(input): Json<RestoreInput>,
 ) -> Result<Json<RepositoryView>> {
-    let actor = account(&principal)?;
+    let actor = app::catalog_actor(&server, &principal).await?;
     if !organization_owner(&server, organization, &actor).await? {
         return Err(Error::NotFound);
     }
@@ -343,7 +344,7 @@ async fn restore(
             if !organization_owner(service, organization, &actor).await? {
                 return Err(Error::NotFound);
             }
-            account(&principal)?;
+            app::catalog_actor(service, &principal).await?;
             if cancel.is_cancelled() {
                 return Err(Error::MergeBusy);
             }

@@ -3,8 +3,8 @@ use crate::{
     auth::Principal,
     cells::{
         Address,
-        directory::{ActorSummary, IdentityKey, LookupAccounts, LookupProfiles, RegisterAccounts},
-        repository::RepositoryAuthor,
+        directory::{AccountsExist, ActorSummary, LookupProfiles},
+        repository::RepositoryActor,
     },
     repository::Repository,
     server::Server,
@@ -26,47 +26,18 @@ pub(in crate::api) async fn members(
     membership: &app::Membership,
 ) -> Result<Vec<crate::RepositoryMember>> {
     if membership.principal.is_local() {
+        let Some(account) =
+            crate::repository::access::credential_account(server, &membership.principal).await?
+        else {
+            return Ok(Vec::new());
+        };
         return Ok(vec![crate::RepositoryMember {
-            subject: "operator".into(),
+            account,
             name: "Local operator".into(),
             access: crate::RepositoryAccess::Admin,
         }]);
     }
     membership.durable_members(server).await
-}
-pub(in crate::api) fn identities(
-    principal: &Principal,
-    members: &[crate::RepositoryMember],
-) -> Result<Vec<IdentityKey>> {
-    let actor = app::actor(principal)?;
-    Ok(members
-        .iter()
-        .map(|member| IdentityKey {
-            issuer: actor.issuer.clone(),
-            subject: member.subject.clone(),
-        })
-        .collect())
-}
-pub(in crate::api) async fn accounts(
-    server: &Server,
-    keys: &[IdentityKey],
-) -> Result<Vec<Option<Uuid>>> {
-    let cells = server.cells().ok_or(Error::CellUnavailable)?;
-    let mut result = Vec::with_capacity(keys.len());
-    for chunk in keys.chunks(100) {
-        let ids = app::query_output(
-            cells
-                .query::<LookupAccounts>(Address::Directory, None, chunk.to_vec())
-                .await,
-        )?;
-        if ids.len() != chunk.len() {
-            return Err(Error::CellContract(
-                "Account lookup returned an invalid result count",
-            ));
-        }
-        result.extend(ids);
-    }
-    Ok(result)
 }
 pub(in crate::api) async fn profiles(
     server: &Server,
@@ -98,7 +69,7 @@ pub(in crate::api) async fn profiles(
     Ok(result)
 }
 pub(crate) struct Roster {
-    identities: BTreeMap<Uuid, RepositoryAuthor>,
+    identities: BTreeMap<Uuid, RepositoryActor>,
     pub items: Vec<Candidate>,
     pub membership: app::Membership,
 }
@@ -106,58 +77,46 @@ impl Roster {
     pub async fn load(server: &Server, principal: &Principal, repo: &Repository) -> Result<Self> {
         let initial = app::membership(server, principal, repo).await?;
         let initial_members = members(server, &initial).await?;
-        let keys = identities(principal, &initial_members)?;
-        let mut ids = accounts(server, &keys).await?;
-        let missing: Vec<_> = ids
+        let ids: Vec<_> = initial_members
             .iter()
-            .enumerate()
-            .filter_map(|(i, id)| id.is_none().then_some(i))
+            .map(|member| member.account)
             .collect();
         let cells = server.cells().ok_or(Error::CellUnavailable)?;
-        for chunk in missing.chunks(100) {
-            let input = chunk.iter().map(|i| keys[*i].clone()).collect();
-            // Registration allocates private identity only, never a public handle
-            // or grant. Idempotence permits harmless orphan IDs after revocation.
-            let registered = app::command_output(
+        for chunk in ids.chunks(100) {
+            let exists = app::query_output(
                 cells
-                    .command::<RegisterAccounts>(
-                        Address::Directory,
-                        app::mutation_identity()?,
-                        input,
-                    )
+                    .query::<AccountsExist>(Address::Directory, None, chunk.to_vec())
                     .await,
             )?;
-            if registered.len() != chunk.len() {
+            if exists.len() != chunk.len() || exists.iter().any(|exists| !exists) {
                 return Err(Error::CellContract(
-                    "Account registration returned an invalid result count",
+                    "Repository member is missing a Directory account",
                 ));
             }
-            for (i, id) in chunk.iter().zip(registered) {
-                ids[*i] = Some(id);
-            }
         }
-        let profiles = profiles(server, &ids.iter().flatten().copied().collect()).await?;
+        let selected = ids.iter().copied().collect();
+        let profiles = profiles(server, &selected).await?;
         let current = app::membership(server, principal, repo).await?;
         let mut items = Vec::new();
         let mut identities = BTreeMap::new();
         for member in members(server, &current).await? {
-            let position = initial_members
+            if !initial_members
                 .iter()
-                .position(|m| m.subject == member.subject)
-                .ok_or(Error::Conflict)?;
-            let id = ids[position].ok_or(Error::CellContract("Registered account is missing"))?;
+                .any(|initial| initial.account == member.account)
+            {
+                return Err(Error::Conflict);
+            }
+            let id = member.account;
             let profile = profiles.get(&id).cloned();
-            // Bind only final current members. A public profile never supplies authority
-            // or changes the qualified account selected by this UUID.
-            identities.insert(
-                id,
-                RepositoryAuthor {
-                    issuer: keys[position].issuer.clone(),
-                    subject: member.subject,
-                    name: member.name.clone(),
-                },
-            );
             let name = profile.as_ref().map_or(member.name, |p| p.name.clone());
+            // A selected recipient is an account reference, not proof that a
+            // particular provider authenticated them. Local keeps its own authority.
+            let actor = if current.principal.is_local() {
+                app::repository_actor(&current.principal)?
+            } else {
+                RepositoryActor::account_recipient(id, name.clone()).map_err(Error::Cell)?
+            };
+            identities.insert(id, actor);
             items.push(Candidate { id, name, profile });
         }
         Ok(Self {
@@ -166,13 +125,14 @@ impl Roster {
             membership: current,
         })
     }
-    pub fn author(&self, id: Uuid) -> Option<&RepositoryAuthor> {
+    pub fn author(&self, id: Uuid) -> Option<&RepositoryActor> {
         self.identities.get(&id)
     }
-    pub fn candidate(&self, author: &RepositoryAuthor) -> Option<&Candidate> {
-        let id = self.identities.iter().find_map(|(id, bound)| {
-            (bound.issuer == author.issuer && bound.subject == author.subject).then_some(id)
-        })?;
+    pub fn candidate(&self, author: &RepositoryActor) -> Option<&Candidate> {
+        let id = self
+            .identities
+            .iter()
+            .find_map(|(id, bound)| (bound.authority == author.authority).then_some(id))?;
         self.items.iter().find(|candidate| candidate.id == *id)
     }
 }

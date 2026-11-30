@@ -5,7 +5,7 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use super::{
-    CatalogDocument, CatalogError, CatalogRecord, CatalogStore, MembershipActor, StorageError,
+    AccountActor, CatalogDocument, CatalogError, CatalogRecord, CatalogStore, StorageError,
     audit::{AccessAudit, OutsideRemovalAudit, Position},
 };
 
@@ -28,9 +28,9 @@ pub(crate) struct Impact {
 pub(crate) struct Confirmed {
     pub position: Position,
     pub organization: Uuid,
-    pub actor: MembershipActor,
+    pub actor: AccountActor,
     pub confirmation: String,
-    pub subjects: BTreeSet<String>,
+    pub accounts: BTreeSet<Uuid>,
 }
 
 impl CatalogStore {
@@ -45,9 +45,10 @@ impl CatalogStore {
             return Ok(None);
         }
         match self.audit_record(snapshot, position).await {
-            Ok(AccessAudit::OutsideRemoval(event))
-                if event.organization == organization && event.confirmation == confirmation =>
-            {
+            Ok(super::audit::CapturedAudit {
+                event: AccessAudit::OutsideRemoval(event),
+                ..
+            }) if event.organization == organization && event.confirmation == confirmation => {
                 Ok(Some(Impact {
                     collaborators: event.collaborators,
                     repositories: event.repositories.len(),
@@ -85,12 +86,12 @@ impl CatalogStore {
             if repo
                 .members
                 .iter()
-                .any(|grant| input.subjects.contains(&grant.subject))
+                .any(|grant| input.accounts.contains(&grant.account))
             {
                 before.insert(repo.id, repo.membership_digest()?);
                 let count = repo.members.len();
                 repo.members
-                    .retain(|grant| !input.subjects.contains(&grant.subject));
+                    .retain(|grant| !input.accounts.contains(&grant.account));
                 grants += count - repo.members.len();
             }
         }
@@ -99,29 +100,33 @@ impl CatalogStore {
         }
         let repositories: Vec<_> = before.keys().copied().collect();
         let impact = Impact {
-            collaborators: input.subjects.len(),
+            collaborators: input.accounts.len(),
             repositories: repositories.len(),
             grants,
         };
         let after = audit_digest(&document, input.organization, &repositories)?;
         document.version = input.position.revision;
-        document.queue_membership_audit(AccessAudit::OutsideRemoval(OutsideRemovalAudit {
-            position: input.position,
-            previous: document.membership_audit_head.clone(),
-            organization: input.organization,
-            previous_organization: None,
-            actor: input.actor,
-            occurred_at: std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_err(|_| CatalogError::Invalid("system clock is before epoch"))?
-                .as_secs(),
-            confirmation: input.confirmation,
-            repositories,
-            before: digest(before),
-            after,
-            collaborators: impact.collaborators,
-            grants: impact.grants,
-        }));
+        let authority = input.actor.authority;
+        document.queue_membership_audit(
+            AccessAudit::OutsideRemoval(OutsideRemovalAudit {
+                position: input.position,
+                previous: document.membership_audit_head.clone(),
+                organization: input.organization,
+                previous_organization: None,
+                actor: input.actor.identity,
+                occurred_at: std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_err(|_| CatalogError::Invalid("system clock is before epoch"))?
+                    .as_secs(),
+                confirmation: input.confirmation,
+                repositories,
+                before: digest(before),
+                after,
+                collaborators: impact.collaborators,
+                grants: impact.grants,
+            }),
+            authority,
+        );
         document.validate(&self.root)?;
         // The exact revision and outbox entry fence retries even when the
         // object-store response or immutable audit flush is interrupted.

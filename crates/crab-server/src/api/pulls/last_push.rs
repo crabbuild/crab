@@ -4,7 +4,7 @@ use serde::Serialize;
 
 use crate::cells::repository::{
     ReviewComparison,
-    push_attribution::{self, Latest, LatestInput, RefVersion},
+    push_attribution::{Latest, LatestInput, RefVersion},
 };
 
 use super::{Error, MergeReviewers, PullRequest, PullState, Repository, Result, Server, app, git};
@@ -121,8 +121,8 @@ pub(super) async fn evaluate(
         (decision.state == super::storage::ReviewState::Approved
             && decision.commit_oid == head_oid
             && comparison.head == version
-            && reviewers.contains(&author.issuer, &author.subject)
-            && push_attribution::actor(&author.issuer, &author.subject) != pusher)
+            && reviewers.contains(author.authority)
+            && author.authority != pusher)
             .then_some(comparison)
     });
     let Some(first) = approvals.next() else {

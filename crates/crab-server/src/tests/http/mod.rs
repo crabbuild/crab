@@ -1,5 +1,8 @@
 pub(crate) mod browser;
+pub(crate) mod credential_authority;
+pub(crate) mod management;
 pub(crate) mod organizations;
+pub(crate) mod search;
 use crate::{
     RepositoryConfig,
     auth::Authentication,
@@ -23,7 +26,12 @@ use std::{
 use url::Url;
 use uuid::Uuid;
 
+mod auth;
+pub(crate) use auth::distinct_application;
+mod connections;
 mod provider;
+pub(crate) mod tenant_credentials;
+pub(crate) mod tenant_sso;
 pub(crate) use provider::{KEY_ONE, KEY_TWO, Provider, start_provider};
 
 pub(crate) const TEST_SCIM_TOKEN: &str = "crab-fixture-user-provisioning-token-only";
@@ -64,6 +72,30 @@ struct TestAuthFiles {
 
 type TestGitHubActions = Box<dyn FnOnce(Uuid) -> crate::api::GitHubActions + Send>;
 
+struct TestOptions<'a> {
+    auth_files: Option<TestAuthFiles>,
+    github_actions: Option<TestGitHubActions>,
+    email_endpoint: Option<Url>,
+    webhook_endpoints: Option<(Vec<Url>, Option<Uuid>)>,
+    directory_prepared: bool,
+    retained_accounts: &'a [&'a str],
+    native_client: Option<Arc<crate::cells::CellClient>>,
+}
+
+impl Default for TestOptions<'_> {
+    fn default() -> Self {
+        Self {
+            auth_files: Some(TestAuthFiles::default()),
+            github_actions: None,
+            email_endpoint: None,
+            webhook_endpoints: None,
+            directory_prepared: true,
+            retained_accounts: &[],
+            native_client: None,
+        }
+    }
+}
+
 pub(crate) struct Harness {
     pub(crate) origin: String,
     pub(crate) http: reqwest::Client,
@@ -78,6 +110,9 @@ pub(crate) struct Harness {
     // HEAD and GET arrivals at the logical-file origin, before cache delivery.
     pub(crate) download_requests: Arc<[AtomicU64; 2]>,
     tasks: Vec<tokio::task::JoinHandle<()>>,
+    auth_files: Vec<tempfile::NamedTempFile>,
+    initial_connection_id: Option<Uuid>,
+    bootstrap_operator: Option<Uuid>,
 }
 
 pub(crate) async fn github_workflow_delivery(
@@ -115,6 +150,145 @@ pub(crate) fn github_workflow_request(
 }
 
 impl Harness {
+    pub(crate) async fn repository_actor(
+        &self,
+        subject: &str,
+        name: &str,
+    ) -> crate::cells::repository::RepositoryActor {
+        crate::cells::repository::RepositoryActor {
+            authority: crate::auth::ActorAuthority::Account {
+                account: self.account_id(subject).await,
+            },
+            attribution: crate::cells::repository::RepositoryAuthor {
+                issuer: self.provider.issuer.clone(),
+                subject: subject.into(),
+                name: name.into(),
+            },
+        }
+    }
+
+    pub(crate) async fn account_id(&self, subject: &str) -> Uuid {
+        use crate::cells::{
+            Address,
+            directory::{IdentityKey, identities},
+        };
+        let connection = self
+            .initial_connection_id
+            .expect("fixture requires a prepared original connection");
+        let identity = identities::Identity {
+            connection,
+            identity: IdentityKey {
+                issuer: self
+                    .server
+                    .auth
+                    .as_ref()
+                    .unwrap()
+                    .original_client()
+                    .issuer()
+                    .into(),
+                subject: subject.into(),
+            },
+        };
+        self.server
+            .cells()
+            .unwrap()
+            .query::<identities::LookupIdentity>(Address::Directory, None, identity)
+            .await
+            .unwrap()
+            .output
+            .expect("fixture identity must be explicitly enrolled before assigning a grant")
+            .account
+    }
+
+    // Explicit retained-source tests inspect origins; serving fixture lookups
+    // must use the qualified fixed binding, including accounts with no origin.
+    pub(crate) async fn retained_account_id(&self, subject: &str) -> Uuid {
+        use crate::cells::{
+            Address,
+            directory::{IdentityKey, LookupAccounts},
+        };
+        let accounts = self
+            .server
+            .cells()
+            .unwrap()
+            .query::<LookupAccounts>(
+                Address::Directory,
+                None,
+                vec![IdentityKey {
+                    issuer: self
+                        .server
+                        .auth
+                        .as_ref()
+                        .unwrap()
+                        .original_client()
+                        .issuer()
+                        .into(),
+                    subject: subject.into(),
+                }],
+            )
+            .await
+            .unwrap()
+            .output;
+        match accounts.as_slice() {
+            [Some(account)] => *account,
+            _ => panic!("retained fixture origin must be explicitly seeded before preparation"),
+        }
+    }
+
+    /// Changes tested participants without making either the required administrator.
+    pub(crate) async fn set_participant_access(
+        &self,
+        participants: &[Uuid],
+        access: crate::RepositoryAccess,
+    ) {
+        // Verify a separate account through the real login path. The tested
+        // author and collision account must stay Read/Write, not gain Admin.
+        let previous = {
+            let mut claims = self.provider.claims.lock().await;
+            let previous = claims.clone();
+            claims.insert(
+                "sub".into(),
+                serde_json::json!("fixture-roster-administrator"),
+            );
+            claims.insert(
+                "preferred_username".into(),
+                serde_json::json!("Fixture administrator"),
+            );
+            claims.insert("groups".into(), serde_json::json!([]));
+            previous
+        };
+        let cookie = self.login().await;
+        *self.provider.claims.lock().await = previous;
+        let session = self.json("/api/session", &cookie).await;
+        let administrator: Uuid = serde_json::from_value(session["account"].clone()).unwrap();
+        assert!(!participants.contains(&administrator));
+        let catalog = self.server.catalog().unwrap();
+        // A later Read→Write setup must preserve this administrator rather
+        // than replacing the roster from the routing config's older snapshot.
+        let mut members = catalog.membership("team", "private").await.unwrap().members;
+        assert!(
+            participants
+                .iter()
+                .all(|id| members.iter().any(|member| member.account == *id))
+        );
+        for member in &mut members {
+            if participants.contains(&member.account) {
+                member.access = access;
+            }
+        }
+        if !members.iter().any(|member| member.account == administrator) {
+            members.push(crate::RepositoryMember {
+                account: administrator,
+                name: "Fixture administrator".into(),
+                access: crate::RepositoryAccess::Admin,
+            });
+        }
+        catalog
+            .set_members("team", "private", members, true)
+            .await
+            .unwrap();
+    }
+
     pub(crate) async fn deliver_notifications(&self, owner: &str, name: &str) {
         let repo = self
             .server
@@ -127,12 +301,17 @@ impl Harness {
     }
 
     pub(crate) async fn add_repository(&self, name: &str) {
+        self.add_repository_in_namespace("team", name).await;
+    }
+
+    pub(crate) async fn add_repository_in_namespace(&self, owner: &str, name: &str) {
         let primary = self
             .server
             .repositories
             .get(&("team".into(), "private".into()))
             .unwrap();
         let mut config = primary.config.clone();
+        config.owner = owner.into();
         config.name = name.into();
         config.prefix = format!("test-{name}");
         let layout = StoreLayout::new(primary.store.clone(), config.prefix.clone());
@@ -159,6 +338,8 @@ impl Harness {
             .initialize(record.id)
             .await
             .unwrap();
+        super::storage::prepare_empty_locks(layout.store(), layout.repo_prefix()).await;
+        super::storage::prepare_empty_publications(layout.store(), &layout, record.id).await;
         catalog.mark_cell_ready(primary.id).await.unwrap();
         catalog.mark_cell_ready(record.id).await.unwrap();
         let repository = Repository::new(
@@ -255,15 +436,72 @@ impl Harness {
 
     pub(crate) async fn local() -> Self {
         let store = Store::new(Arc::new(object_store::memory::InMemory::new()));
-        let harness = Self::configured(false, false, store, "", None, None, None, None).await;
+        let harness = Self::configured(
+            false,
+            false,
+            store,
+            "",
+            TestOptions {
+                auth_files: None,
+                ..TestOptions::default()
+            },
+        )
+        .await;
         harness.initialize_directory().await;
         harness
     }
 
     pub(crate) async fn new(confidential: bool) -> Self {
-        let harness = Self::new_unprepared(confidential).await;
-        harness.initialize_directory().await;
-        harness
+        Self::new_with_auth(confidential, false).await
+    }
+
+    /// Runs the full fixture qualification against a caller-owned native Host.
+    pub(crate) async fn with_native_cells(
+        store: Store,
+        catalog_prefix: &str,
+        client: Arc<crate::cells::CellClient>,
+        retained_accounts: &[&str],
+    ) -> Self {
+        Self::configured(
+            false,
+            false,
+            store,
+            catalog_prefix,
+            TestOptions {
+                retained_accounts,
+                native_client: Some(client),
+                ..TestOptions::default()
+            },
+        )
+        .await
+    }
+
+    pub(crate) async fn with_retained_accounts(confidential: bool, subjects: &[&str]) -> Self {
+        Self::configured(
+            confidential,
+            false,
+            Store::new(Arc::new(object_store::memory::InMemory::new())),
+            "",
+            TestOptions {
+                retained_accounts: subjects,
+                ..TestOptions::default()
+            },
+        )
+        .await
+    }
+
+    pub(crate) async fn new_unprepared(confidential: bool, github: bool) -> Self {
+        Self::configured(
+            confidential,
+            github,
+            Store::new(Arc::new(object_store::memory::InMemory::new())),
+            "",
+            TestOptions {
+                directory_prepared: false,
+                ..TestOptions::default()
+            },
+        )
+        .await
     }
 
     pub(crate) async fn with_downloads(viewer: Url) -> Self {
@@ -279,22 +517,18 @@ impl Harness {
             false,
             store,
             "",
-            Some(TestAuthFiles {
-                state_key: Some(key.path().to_owned()),
-                download_url: Some(viewer),
-                ..Default::default()
-            }),
-            None,
-            None,
-            None,
+            TestOptions {
+                auth_files: Some(TestAuthFiles {
+                    state_key: Some(key.path().to_owned()),
+                    download_url: Some(viewer),
+                    ..Default::default()
+                }),
+                ..TestOptions::default()
+            },
         )
         .await;
         harness.initialize_directory().await;
         harness
-    }
-
-    pub(crate) async fn new_unprepared(confidential: bool) -> Self {
-        Self::new_with_auth(confidential, false).await
     }
 
     pub(crate) async fn new_github() -> Self {
@@ -316,17 +550,16 @@ impl Harness {
         store: Store,
         catalog_prefix: &str,
     ) -> Self {
-        Self::configured(
+        let harness = Self::configured(
             confidential,
             github,
             store,
             catalog_prefix,
-            Some(TestAuthFiles::default()),
-            None,
-            None,
-            None,
+            TestOptions::default(),
         )
-        .await
+        .await;
+        harness.initialize_directory().await;
+        harness
     }
 
     pub(crate) async fn with_ci_key(catalog_prefix: &str) -> Self {
@@ -340,20 +573,22 @@ impl Harness {
         let file = tempfile::NamedTempFile::new().unwrap();
         std::fs::write(file.path(), [42_u8; 32]).unwrap();
         let store = Store::new(Arc::new(object_store::memory::InMemory::new()));
-        let harness = Self::configured(
+        let mut harness = Self::configured(
             false,
             false,
             store,
             catalog_prefix,
-            Some(TestAuthFiles {
-                state_key: Some(file.path().to_owned()),
-                ..Default::default()
-            }),
-            github_actions,
-            None,
-            None,
+            TestOptions {
+                auth_files: Some(TestAuthFiles {
+                    state_key: Some(file.path().to_owned()),
+                    ..Default::default()
+                }),
+                github_actions,
+                ..TestOptions::default()
+            },
         )
         .await;
+        harness.auth_files.push(file);
         harness.initialize_directory().await;
         harness
     }
@@ -365,10 +600,32 @@ impl Harness {
             github,
             store,
             "",
-            Some(TestAuthFiles::default()),
-            None,
-            Some(endpoint),
-            None,
+            TestOptions {
+                email_endpoint: Some(endpoint),
+                ..TestOptions::default()
+            },
+        )
+        .await;
+        harness.initialize_directory().await;
+        harness
+    }
+
+    pub(crate) async fn with_scim_notification_email(endpoint: Url) -> Self {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), format!("{TEST_SCIM_TOKEN}\n")).unwrap();
+        let harness = Self::configured(
+            false,
+            false,
+            Store::new(Arc::new(object_store::memory::InMemory::new())),
+            "",
+            TestOptions {
+                auth_files: Some(TestAuthFiles {
+                    scim_token: Some(file.path().to_owned()),
+                    ..Default::default()
+                }),
+                email_endpoint: Some(endpoint),
+                ..TestOptions::default()
+            },
         )
         .await;
         harness.initialize_directory().await;
@@ -392,13 +649,14 @@ impl Harness {
             false,
             store,
             catalog_prefix,
-            Some(TestAuthFiles {
-                state_key: Some(file.path().to_owned()),
-                ..Default::default()
-            }),
-            None,
-            None,
-            Some((endpoints.into_iter().collect(), repository)),
+            TestOptions {
+                auth_files: Some(TestAuthFiles {
+                    state_key: Some(file.path().to_owned()),
+                    ..Default::default()
+                }),
+                webhook_endpoints: Some((endpoints.into_iter().collect(), repository)),
+                ..TestOptions::default()
+            },
         )
         .await;
         harness.initialize_directory().await;
@@ -409,20 +667,21 @@ impl Harness {
         let file = tempfile::NamedTempFile::new().unwrap();
         std::fs::write(file.path(), format!("{TEST_SCIM_TOKEN}\n")).unwrap();
         let store = Store::new(Arc::new(object_store::memory::InMemory::new()));
-        let harness = Self::configured(
+        let mut harness = Self::configured(
             false,
             false,
             store,
             "",
-            Some(TestAuthFiles {
-                scim_token: Some(file.path().to_owned()),
-                ..Default::default()
-            }),
-            None,
-            None,
-            None,
+            TestOptions {
+                auth_files: Some(TestAuthFiles {
+                    scim_token: Some(file.path().to_owned()),
+                    ..Default::default()
+                }),
+                ..TestOptions::default()
+            },
         )
         .await;
+        harness.auth_files.push(file);
         harness.initialize_directory().await;
         harness
     }
@@ -432,11 +691,33 @@ impl Harness {
         github: bool,
         store: Store,
         catalog_prefix: &str,
-        auth_files: Option<TestAuthFiles>,
-        github_actions: Option<TestGitHubActions>,
-        email_endpoint: Option<Url>,
-        webhook_endpoints: Option<(Vec<Url>, Option<Uuid>)>,
+        options: TestOptions<'_>,
     ) -> Self {
+        let TestOptions {
+            auth_files,
+            github_actions,
+            email_endpoint,
+            webhook_endpoints,
+            directory_prepared,
+            retained_accounts,
+            native_client,
+        } = options;
+        let store = super::storage::bind_origin(store);
+        // General authentication now needs a stable key; only the existing
+        // explicitly keyed fixture requests the optional S3 listener.
+        let s3_enabled = auth_files
+            .as_ref()
+            .is_some_and(|files| files.state_key.is_some());
+        let mut auth_files = auth_files;
+        let mut owned_auth_files = Vec::new();
+        if let Some(files) = auth_files.as_mut()
+            && files.state_key.is_none()
+        {
+            let file = tempfile::NamedTempFile::new().unwrap();
+            std::fs::write(file.path(), [42_u8; 32]).unwrap();
+            files.state_key = Some(file.path().to_owned());
+            owned_auth_files.push(file);
+        }
         let (provider, provider_task) = start_provider(0).await;
         provider.confidential.store(confidential, Ordering::SeqCst);
         let secret_file = confidential.then(|| {
@@ -444,18 +725,73 @@ impl Harness {
             std::fs::write(file.path(), "fixture-only-secret\r\n").unwrap();
             file
         });
+        // OAuth material is reread at use, and replica constructors must read
+        // the same configured key files for the entire fixture lifetime.
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let origin = format!("http://{address}");
+        // The injecting peer fixture owns the native Host. Only ordinary
+        // harnesses allocate and shut down their own native runtime.
+        let owned_cells = if native_client.is_none() {
+            Some(crate::cells::runtime::TestRuntime::start(address).await)
+        } else {
+            None
+        };
+        let client = native_client.unwrap_or_else(|| owned_cells.as_ref().unwrap().client.clone());
+        let members = if directory_prepared {
+            use crate::cells::{
+                Address,
+                directory::{IdentityKey, RegisterAccounts},
+            };
+            client.initialize(Address::Directory).await.unwrap();
+            let mut identities = vec![
+                IdentityKey {
+                    issuer: provider.issuer.clone(),
+                    subject: if github { "4242" } else { "alice-id" }.into(),
+                },
+                IdentityKey {
+                    issuer: provider.issuer.clone(),
+                    subject: "bob-id".into(),
+                },
+            ];
+            identities.extend(retained_accounts.iter().map(|subject| IdentityKey {
+                issuer: provider.issuer.clone(),
+                subject: (*subject).into(),
+            }));
+            if auth_files.is_none() {
+                identities.push(crate::app::account(&crate::auth::Principal::local()).unwrap());
+            }
+            let accounts = client
+                .command::<RegisterAccounts>(
+                    Address::Directory,
+                    crate::app::mutation_identity().unwrap(),
+                    identities,
+                )
+                .await
+                .unwrap()
+                .output;
+            vec![
+                crate::RepositoryMember {
+                    account: accounts[0],
+                    name: "Alice".into(),
+                    access: crate::RepositoryAccess::Admin,
+                },
+                crate::RepositoryMember {
+                    account: accounts[1],
+                    name: "Bob".into(),
+                    access: crate::RepositoryAccess::Read,
+                },
+            ]
+        } else {
+            Vec::new()
+        };
+        let bootstrap_operator = members.first().map(|member| member.account);
         let root = crate::storage_root::StorageRoot::memory(store.clone(), catalog_prefix);
         // A shared state key is what S3 access needs; tests serve S3 themselves.
-        let s3 = auth_files
-            .as_ref()
-            .is_some_and(|files| files.state_key.is_some())
-            .then(|| crate::S3Config {
-                listen: std::net::SocketAddr::from(([127, 0, 0, 1], 0)),
-                url: None,
-            });
+        let s3 = s3_enabled.then(|| crate::S3Config {
+            listen: std::net::SocketAddr::from(([127, 0, 0, 1], 0)),
+            url: None,
+        });
         let download_url = auth_files
             .as_ref()
             .and_then(|files| files.download_url.clone());
@@ -487,7 +823,11 @@ impl Harness {
                     github: None,
                 }
             };
-            Some(Authentication::new(auth_config, &root).await.unwrap())
+            Some(
+                Authentication::new(auth_config, &root, client.clone())
+                    .await
+                    .unwrap(),
+            )
         } else {
             None
         };
@@ -523,18 +863,7 @@ impl Harness {
                 prefix: prefix.clone(),
                 default_branch: "main".into(),
                 description: "Private project".into(),
-                members: vec![
-                    crate::RepositoryMember {
-                        subject: "alice-id".into(),
-                        name: "Alice".into(),
-                        access: crate::RepositoryAccess::Admin,
-                    },
-                    crate::RepositoryMember {
-                        subject: "bob-id".into(),
-                        name: "Bob".into(),
-                        access: crate::RepositoryAccess::Read,
-                    },
-                ],
+                members,
                 protected_branches: protected_branches.clone(),
             },
             layout,
@@ -547,6 +876,9 @@ impl Harness {
         )
         .await
         .unwrap();
+        // Root initialization requires an empty repository prefix. Lock
+        // certificates are repository data and must follow that ownership claim.
+        super::storage::prepare_empty_locks(repository.layout.store(), &prefix).await;
         let catalog = CatalogStore::new(root);
         let record = catalog
             .adopt_repository(
@@ -559,15 +891,19 @@ impl Harness {
             .await
             .unwrap();
         repository.id = record.id;
-        let cells = crate::cells::runtime::TestRuntime::start(address).await;
-        cells
-            .client
+        client
             .repository(repository.id)
             .unwrap()
             .client
             .initialize(repository.id)
             .await
             .unwrap();
+        super::storage::prepare_empty_publications(
+            &repository.store,
+            &repository.layout,
+            repository.id,
+        )
+        .await;
         let server = Arc::new({
             let mut server = Server::for_test(
                 BTreeMap::from([(("team".into(), "private".into()), repository)]).into(),
@@ -578,9 +914,11 @@ impl Harness {
                 ),
             );
             server.download_url = download_url;
-            server.cells = Some(cells.client.clone());
-            server.cell_test_runtime = Some(cells);
+            server.cells = Some(client.clone());
+            server.cell_test_runtime =
+                owned_cells.map(|runtime| runtime as Arc<dyn crate::cells::runtime::TestShutdown>);
             server.cursor_key = [7; 32];
+            server.publication_preview_key = [8; 32];
             let webhook_key = auth.as_ref().and_then(|auth| auth.webhook_key().copied());
             server.auth = auth;
             server.s3 = s3;
@@ -682,7 +1020,8 @@ impl Harness {
         let task = tokio::spawn(async move {
             axum::serve(listener, app).await.unwrap();
         });
-        Self {
+        owned_auth_files.extend(secret_file);
+        let mut harness = Self {
             origin,
             http: reqwest::Client::builder()
                 .redirect(reqwest::redirect::Policy::none())
@@ -698,56 +1037,21 @@ impl Harness {
             drop_next_suggestion_reply,
             download_requests,
             tasks: vec![task, provider_task],
+            auth_files: owned_auth_files,
+            initial_connection_id: None,
+            bootstrap_operator,
+        };
+        if directory_prepared {
+            if harness.server.auth.is_some() {
+                harness.prepare_initial_connection().await;
+            }
+            let actor = harness.operator();
+            super::storage::prepare_resources(&harness.server, actor).await;
+            if let Some(connection) = harness.initial_connection_id {
+                harness.test_and_activate_connection(connection).await;
+            }
         }
-    }
-
-    pub(crate) async fn start_login(&self) -> (String, String) {
-        let response = self
-            .http
-            .get(format!(
-                "{}/auth/login?return_to=%2Fteam%2Fprivate",
-                self.origin
-            ))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::SEE_OTHER);
-        let cookie = cookie_pair(&response, "crab_login");
-        let response = self
-            .http
-            .get(response.headers()[header::LOCATION].to_str().unwrap())
-            .send()
-            .await
-            .unwrap();
-        (
-            response.headers()[header::LOCATION]
-                .to_str()
-                .unwrap()
-                .to_owned(),
-            cookie,
-        )
-    }
-
-    pub(crate) async fn login(&self) -> String {
-        let (callback, cookie) = self.start_login().await;
-        let response = self
-            .http
-            .get(callback)
-            .header(header::COOKIE, cookie)
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(response.headers()[header::LOCATION], "/team/private");
-        let full = response
-            .headers()
-            .get_all(header::SET_COOKIE)
-            .iter()
-            .find(|value| value.to_str().unwrap().starts_with("crab_session="))
-            .unwrap()
-            .to_str()
-            .unwrap();
-        assert!(full.contains("HttpOnly; SameSite=Lax"));
-        cookie_pair(&response, "crab_session")
+        harness
     }
 
     pub(crate) async fn json(&self, path: &str, cookie: &str) -> Value {

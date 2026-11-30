@@ -65,8 +65,9 @@ pub(super) async fn list(
         .map(decode)
         .transpose()?
         .unwrap_or_default();
-    let identity = app::account(&principal)?;
-    let Some(actor) = crate::repository::access::actor_id(&server, identity).await? else {
+    crate::api::notifications::account(&server, &principal).await?;
+    let Some(actor) = crate::repository::access::credential_account(&server, &principal).await?
+    else {
         return Ok(Json(Page::default()));
     };
     let cells = server.cells().ok_or(Error::CellUnavailable)?;
@@ -86,12 +87,23 @@ pub(super) async fn list(
     let mut batches = stream::iter(candidates.items.into_iter().enumerate())
         .map(|(index, candidate): (_, Candidate)| {
             let cells = &cells;
+            let server = &server;
+            let principal = &principal;
             let resume = cursor.resume.as_ref();
             async move {
                 if candidate.actor != actor {
                     return Err(Error::CellContract(
                         "Organization candidate has the wrong account",
                     ));
+                }
+                if !crate::auth::tenant_access::organization(
+                    server,
+                    principal,
+                    candidate.organization,
+                )
+                .await?
+                {
+                    return Ok((index, candidate, None));
                 }
                 let after = resume
                     .filter(|position| position.organization == candidate.organization)
@@ -171,7 +183,22 @@ pub(super) async fn list(
     page.next = next
         .map(|cursor| serde_json::to_vec(&cursor).map(|bytes| URL_SAFE_NO_PAD.encode(bytes)))
         .transpose()?;
-    app::account(&principal)?;
+    // Later organizations can await independently of an earlier result. Filter
+    // the complete response using the original per-request approval references.
+    let organizations = page
+        .items
+        .iter()
+        .map(|item| item.organization)
+        .collect::<std::collections::BTreeSet<_>>();
+    let mut visible = std::collections::BTreeSet::new();
+    for organization in organizations {
+        if crate::auth::tenant_access::organization(&server, &principal, organization).await? {
+            visible.insert(organization);
+        }
+    }
+    page.items
+        .retain(|item| visible.contains(&item.organization));
+    crate::api::notifications::account(&server, &principal).await?;
     Ok(Json(page))
 }
 

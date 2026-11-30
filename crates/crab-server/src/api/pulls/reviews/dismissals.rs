@@ -27,7 +27,7 @@ async fn dismiss(
 ) -> Result<axum::response::Response> {
     let repo = app::repository(&server, &principal, &(owner, name))?;
     let Json(input) = input?;
-    let actor = app::actor(&principal)?;
+    let actor = app::repository_actor(&principal)?;
     let body = match app::body(&input.body, true) {
         Ok(()) => input.body,
         Err(error) => return Ok(write::rejected(error)),
@@ -58,7 +58,7 @@ async fn dismiss(
                     let policy = if can_write {
                         settings::load_ref_policy(server, repo)
                             .await?
-                            .review_dismissal(server, repo, &grant, &actor, &pull.base_ref)
+                            .review_dismissal(server, repo, &grant, &pull.base_ref)
                             .await?
                     } else {
                         ReviewDismissalPolicy::default()
@@ -76,7 +76,7 @@ async fn dismiss(
                                     submission_id,
                                     key,
                                     version,
-                                    actor: (&actor).into(),
+                                    actor: actor.clone(),
                                     body,
                                     can_write,
                                     can_admin: grant.principal.can_admin(repo.id),

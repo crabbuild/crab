@@ -10,11 +10,15 @@ pub(crate) async fn fixture_without_cells() -> Arc<Server> {
 }
 
 pub(crate) async fn fixture_with_store(store: Store) -> Arc<Server> {
+    let store = super::storage::bind_origin(store);
     let admission_store = store.clone();
     let layout = StoreLayout::new(store.clone(), "maintenance".into());
     crab_write::capsule_protocol::initialize(&layout, &"1".repeat(64), "refs/heads/main")
         .await
         .unwrap();
+    // Lock preparation writes certificates; the capsule owner must claim the
+    // empty repository prefix before any dependent fixture metadata is stored.
+    super::storage::prepare_empty_locks(&store, "maintenance").await;
     Arc::new({
         Server::for_test(
             BTreeMap::from([(
@@ -85,4 +89,48 @@ pub(crate) async fn close(server: &Server) {
     server.cancellation.cancel();
     server.finish_maintenance().await.unwrap();
     server.shutdown_runtimes().await.unwrap();
+}
+
+pub(crate) fn lose_responses(
+    remaining: Arc<std::sync::atomic::AtomicUsize>,
+) -> Arc<dyn cellar::sdk::Application> {
+    let application = crate::cells::application::compiled().unwrap();
+    let cells = application.clone();
+    let mut registry = cellar::sdk::Registry::new(move |context, invocation| {
+        let application = application.clone();
+        let remaining = remaining.clone();
+        Box::pin(async move {
+            // Lose the reply after the actual Cell and its output durability gate
+            // succeed. A retry must recover the receipt, not apply another write.
+            let output = application.invoke(context.clone(), invocation).await?;
+            let lose_response = remaining
+                .try_update(
+                    std::sync::atomic::Ordering::SeqCst,
+                    std::sync::atomic::Ordering::SeqCst,
+                    |value| value.checked_sub(1),
+                )
+                .is_ok();
+            if lose_response {
+                return Ok(cellar::sdk::Output::Http(
+                    cellar::sdk::http::Response::new(503, "response lost", vec![])
+                        .into_http(&context)?,
+                ));
+            }
+            Ok(output)
+        })
+    });
+    for address in [
+        crate::cells::Address::Repository(uuid::Uuid::nil()),
+        crate::cells::Address::Directory,
+        crate::cells::Address::Organization(uuid::Uuid::nil()),
+        crate::cells::Address::Tenant(uuid::Uuid::nil()),
+    ] {
+        let cells = cells.clone();
+        registry = registry
+            .cell(address.class(), move |context, identity| {
+                cells.create_cell(context, identity)
+            })
+            .unwrap();
+    }
+    Arc::new(registry)
 }

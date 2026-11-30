@@ -8,27 +8,49 @@ fn registration(handle: &str) -> Value {
 }
 
 #[tokio::test]
-async fn profiles_require_preparation_session_and_csrf_and_expose_only_public_fields() {
-    let h = Harness::new_unprepared(false).await;
-    let alice = h.login().await;
-    let response = h
-        .http
-        .get(format!("{}/api/profile", h.origin))
-        .header(header::COOKIE, &alice)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+async fn an_unprepared_directory_cannot_offer_login_or_create_a_profile() {
+    let h = Harness::new_unprepared(false, false).await;
+    for path in [
+        "/auth/connections".to_owned(),
+        format!("/auth/connections/{}/login", uuid::Uuid::now_v7()),
+    ] {
+        let response = h
+            .http
+            .get(format!("{}{path}", h.origin))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(!response.headers().contains_key(header::SET_COOKIE));
+    }
     assert_eq!(
-        response.json::<Value>().await.unwrap()["error"]["code"],
-        "directory_unavailable"
+        h.provider
+            .exchanges
+            .load(std::sync::atomic::Ordering::SeqCst),
+        0
     );
-    h.server
-        .cells()
-        .unwrap()
-        .initialize(Address::Directory)
-        .await
-        .unwrap();
+    assert_eq!(h.json("/api/session", "").await["authenticated"], false);
+    assert!(
+        !h.write(Method::POST, "/api/profile", "", registration("alice"))
+            .await
+            .status()
+            .is_success()
+    );
+    assert!(matches!(
+        h.server
+            .cells()
+            .unwrap()
+            .query::<crate::cells::directory::GetDirectoryState>(Address::Directory, None, ())
+            .await,
+        Err(crate::cells::Error::NotInitialized)
+    ));
+    h.close().await;
+}
+
+#[tokio::test]
+async fn profiles_require_session_and_csrf_and_expose_only_public_fields() {
+    let h = Harness::new(false).await;
+    let alice = h.login().await;
     assert_eq!(
         h.json("/api/profile", &alice).await,
         json!({"profile":null})
@@ -335,4 +357,81 @@ async fn avatar_persists_before_and_after_profile_enrollment_and_validates_input
             .is_none()
     );
     h.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn explicit_local_profile_enrollment_keeps_one_account_and_recovers_the_submission() {
+    use crate::cells::directory::GetDirectoryRevision;
+    use axum::{body::Body, http::Request};
+    use http_body_util::BodyExt;
+    use tower::ServiceExt;
+    let server = crate::tests::server::fixture().await;
+    let client = server.cells().unwrap();
+    client.initialize(Address::Directory).await.unwrap();
+    let router = crate::server::http::router(server.clone());
+    let response = router
+        .clone()
+        .oneshot(
+            Request::get("/api/profile")
+                .header("host", "localhost:8788")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(
+        serde_json::from_slice::<Value>(&bytes).unwrap()["profile"],
+        Value::Null
+    );
+    assert_eq!(
+        client
+            .query::<GetDirectoryRevision>(Address::Directory, None, ())
+            .await
+            .unwrap()
+            .output,
+        0
+    );
+    let input = registration("local-operator");
+    let mut first = None;
+    for _ in 0..2 {
+        let response = router
+            .clone()
+            .oneshot(
+                Request::post("/api/profile")
+                    .header("host", "localhost:8788")
+                    .header("content-type", "application/json")
+                    .body(Body::from(input.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::CREATED);
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        let profile: Value = serde_json::from_slice(&bytes).unwrap();
+        let revision = client
+            .query::<GetDirectoryRevision>(Address::Directory, None, ())
+            .await
+            .unwrap()
+            .output;
+        if let Some((saved, saved_revision)) = &first {
+            assert_eq!((&profile, revision), (saved, *saved_revision));
+        } else {
+            first = Some((profile, revision));
+        }
+    }
+    let response = router
+        .oneshot(
+            Request::get("/api/profile")
+                .header("host", "localhost:8788")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    let own: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(own["profile"], first.unwrap().0);
+    crate::tests::server::close(&server).await;
 }

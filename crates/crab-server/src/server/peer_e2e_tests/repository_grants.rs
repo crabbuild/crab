@@ -12,9 +12,14 @@ use tower::ServiceExt;
 
 use super::*;
 use crate::{
-    auth::Authentication,
     catalog::CatalogStore,
-    cells::Address,
+    cells::{
+        Address,
+        directory::{
+            GetDirectoryRevision, IdentityKey, RegisterAccounts,
+            connections::platform::lifecycle::GetRuntime,
+        },
+    },
     server::Server,
     tests::http::{Harness, organizations::bootstrap_on},
 };
@@ -23,21 +28,16 @@ async fn replica(h: &Harness, host: &Host) -> (Arc<Server>, String, tokio::task:
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let origin = format!("http://{}", listener.local_addr().unwrap());
     let root = h.server.catalog().unwrap().root().clone();
-    let auth = Authentication::new(
-        crate::OidcConfig {
-            provider: crate::AuthProvider::Oidc,
-            issuer: openidconnect::IssuerUrl::new(h.provider.issuer.clone()).unwrap(),
-            public_url: url::Url::parse(&origin).unwrap(),
-            client_id: "crab-browser".into(),
-            client_secret_file: None,
-            state_key_file: None,
-            scim_token_file: None,
-            github: None,
-        },
-        &root,
-    )
-    .await
-    .unwrap();
+    // Replicas share the canonical public origin, configured key and native
+    // Directory; their direct test transport address is not a new callback.
+    let auth = h
+        .server
+        .auth
+        .as_ref()
+        .unwrap()
+        .replica(&root, host.cells.client.clone())
+        .await
+        .unwrap();
     let repo = h.server.repositories.values()[0].clone();
     let mut server = Server::for_test(
         BTreeMap::from([((repo.config.owner.clone(), repo.config.name.clone()), repo)]).into(),
@@ -66,23 +66,34 @@ async fn write(
     path: &str,
     input: Value,
 ) -> Response {
-    let session = h.json("/api/session", cookie).await;
+    let response = h
+        .http
+        .get(format!("{origin}/api/session"))
+        .header("cookie", cookie)
+        .header("host", h.origin.strip_prefix("http://").unwrap())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()["cache-control"], "no-store");
+    let session: Value = response.json().await.unwrap();
     h.http
         .request(method, format!("{origin}{path}"))
         .header("cookie", cookie)
-        .header("origin", origin)
+        .header("origin", &h.origin)
         .header("x-csrf-token", session["csrf"].as_str().unwrap())
         .header(
             "x-crab-repository-id",
             h.server.repositories.values()[0].id.to_string(),
         )
         .json(&input)
+        .header("host", h.origin.strip_prefix("http://").unwrap())
         .send()
         .await
         .unwrap()
 }
 
-async fn publication(origin: &str, credential: &str) {
+async fn publication(h: &Harness, origin: &str, credential: &str) {
     let workspace = tempfile::tempdir().unwrap();
     let remote = format!("{origin}/git/team/private.git");
     let authorization = format!(
@@ -109,11 +120,16 @@ async fn publication(origin: &str, credential: &str) {
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_TERMINAL_PROMPT", "0")
-            .env("GIT_CONFIG_COUNT", "2")
+            .env("GIT_CONFIG_COUNT", "3")
             .env("GIT_CONFIG_KEY_0", "http.extraHeader")
             .env("GIT_CONFIG_VALUE_0", &authorization)
             .env("GIT_CONFIG_KEY_1", "protocol.version")
             .env("GIT_CONFIG_VALUE_1", "2")
+            .env("GIT_CONFIG_KEY_2", "http.extraHeader")
+            .env(
+                "GIT_CONFIG_VALUE_2",
+                format!("Host: {}", h.origin.strip_prefix("http://").unwrap()),
+            )
             .output()
             .await
             .unwrap();
@@ -128,7 +144,6 @@ async fn publication(origin: &str, credential: &str) {
 #[tokio::test(flavor = "multi_thread")]
 async fn organization_team_removal_revokes_existing_browser_git_and_lfs_access_across_replicas() {
     let store = crab_storage::Store::new(Arc::new(object_store::memory::InMemory::new()));
-    let h = Harness::new_with_store_and_prefix(false, false, store, "repository-grants").await;
     let local = tempfile::TempDir::new().unwrap();
     let files = crate::tests::tls::IdentityFiles::generate();
     let bucket = Bucket::open_dev(&local.path().join("objects.sqlite")).unwrap();
@@ -148,26 +163,31 @@ async fn organization_team_removal_revokes_existing_browser_git_and_lfs_access_a
         crate::CellDurabilityMode::Object,
     )
     .await;
-    first
-        .cells
-        .client
-        .initialize(Address::Directory)
-        .await
-        .unwrap();
-    let (organization, _, member) = bootstrap_on(&h, &first.cells.client).await;
-    let alice = h.login().await;
-    *h.provider.mode.lock().await = "member".into();
-    let bob = h.login().await;
+    // The HTTP fixture must prepare the same native Directory used by both
+    // peers. A receipt from its former private runtime cannot qualify this Host.
+    let h = Harness::with_native_cells(
+        store,
+        "repository-grants",
+        first.cells.client.clone(),
+        &["other-admin"],
+    )
+    .await;
+    assert!(h.server.cell_test_runtime.is_none());
+    let initial = h.initial_connection().await;
+    assert_eq!(
+        second
+            .cells
+            .client
+            .query::<GetRuntime>(Address::Directory, None, initial.connection)
+            .await
+            .unwrap()
+            .output,
+        Some(initial.clone())
+    );
+    let (organization, owner, member) = bootstrap_on(&h, &first.cells.client).await;
     let repo = h.server.repositories.values()[0].clone();
-    first
-        .cells
-        .client
-        .repository(repo.id)
-        .unwrap()
-        .client
-        .initialize(repo.id)
-        .await
-        .unwrap();
+    // This subject was explicitly seeded before the original-source fence.
+    let other_admin = h.account_id("other-admin").await;
     let catalog = h.server.catalog().unwrap();
     catalog.mark_cell_ready(repo.id).await.unwrap();
     catalog
@@ -175,7 +195,7 @@ async fn organization_team_removal_revokes_existing_browser_git_and_lfs_access_a
             "team",
             "private",
             vec![crate::RepositoryMember {
-                subject: "other-admin".into(),
+                account: other_admin,
                 name: "Other Admin".into(),
                 access: crate::RepositoryAccess::Admin,
             }],
@@ -201,6 +221,110 @@ async fn organization_team_removal_revokes_existing_browser_git_and_lfs_access_a
     let (document, _) = catalog.load().await.unwrap();
     server_b.install_catalog(document).await.unwrap();
     let org_path = format!("/api/organizations/{organization}");
+    // Authentication and resource grants must use the same canonical Directory
+    // across both serving replicas; each callback exercises its native client.
+    let alice = h.login_at(&origin_a).await;
+    *h.provider.mode.lock().await = "member".into();
+    let bob = h.login_at(&origin_b).await;
+    for (server, cookie, expected) in [(&server_a, &alice, owner), (&server_b, &bob, member)] {
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert("cookie", cookie.parse().unwrap());
+        assert_eq!(
+            server
+                .auth
+                .as_ref()
+                .unwrap()
+                .principal(&headers)
+                .await
+                .unwrap()
+                .account_id(),
+            Some(expected)
+        );
+    }
+    // An independently initialized Directory has equal original claims but
+    // no active qualified connection. The real peer cookie must not be adopted
+    // as that Directory's different account or mutate the shared source proof.
+    let foreign_bucket = Bucket::open_dev(&local.path().join("foreign-objects.sqlite")).unwrap();
+    let foreign = Host::start(
+        local.path(),
+        "grant-foreign",
+        &files,
+        foreign_bucket,
+        crate::CellDurabilityMode::Object,
+    )
+    .await;
+    foreign
+        .cells
+        .client
+        .initialize(Address::Directory)
+        .await
+        .unwrap();
+    let foreign_account = foreign
+        .cells
+        .client
+        .command::<RegisterAccounts>(
+            Address::Directory,
+            crate::app::mutation_identity().unwrap(),
+            vec![IdentityKey {
+                issuer: h.provider.issuer.clone(),
+                subject: "alice-id".into(),
+            }],
+        )
+        .await
+        .unwrap()
+        .output[0];
+    assert_ne!(foreign_account, owner);
+    let (foreign_server, foreign_origin, foreign_task) = replica(&h, &foreign).await;
+    let auth_a = server_a.auth.as_ref().unwrap();
+    let original_source =
+        serde_json::to_value(auth_a.original_source_status().await.unwrap()).unwrap();
+    let before = foreign
+        .cells
+        .client
+        .query::<GetDirectoryRevision>(Address::Directory, None, ())
+        .await
+        .unwrap()
+        .output;
+    let mut headers = axum::http::HeaderMap::new();
+    headers.insert("cookie", alice.parse().unwrap());
+    // Missing active native context is an invalid credential, not an authority
+    // outage. Genuine native/source errors must still propagate as errors.
+    assert!(
+        foreign_server
+            .auth
+            .as_ref()
+            .unwrap()
+            .principal(&headers)
+            .await
+            .unwrap()
+            .is_anonymous()
+    );
+    let denied = h
+        .http
+        .get(format!("{foreign_origin}{org_path}"))
+        .header("cookie", &alice)
+        .header("host", h.origin.strip_prefix("http://").unwrap())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(denied.status(), StatusCode::UNAUTHORIZED);
+    let body: Value = denied.json().await.unwrap();
+    assert_eq!(body["error"]["code"], "sign_in_required");
+    assert_eq!(
+        foreign
+            .cells
+            .client
+            .query::<GetDirectoryRevision>(Address::Directory, None, ())
+            .await
+            .unwrap()
+            .output,
+        before
+    );
+    assert_eq!(
+        serde_json::to_value(auth_a.original_source_status().await.unwrap()).unwrap(),
+        original_source
+    );
+
     let offer: Value = write(
         &h,
         &origin_a,
@@ -276,7 +400,7 @@ async fn organization_team_removal_revokes_existing_browser_git_and_lfs_access_a
     .await
     .unwrap();
     let token = token["token"].as_str().unwrap();
-    publication(&origin_b, token).await;
+    publication(&h, &origin_b, token).await;
     let probes = |origin: &str| {
         [
             h.http
@@ -301,12 +425,21 @@ async fn organization_team_removal_revokes_existing_browser_git_and_lfs_access_a
     };
     for origin in [&origin_a, &origin_b] {
         for request in probes(origin) {
-            assert_eq!(request.send().await.unwrap().status(), StatusCode::OK);
+            assert_eq!(
+                request
+                    .header("host", h.origin.strip_prefix("http://").unwrap())
+                    .send()
+                    .await
+                    .unwrap()
+                    .status(),
+                StatusCode::OK
+            );
         }
         let visible: Value = h
             .http
             .get(format!("{origin}/api/repos"))
             .header("cookie", &bob)
+            .header("host", h.origin.strip_prefix("http://").unwrap())
             .send()
             .await
             .unwrap()
@@ -326,6 +459,7 @@ async fn organization_team_removal_revokes_existing_browser_git_and_lfs_access_a
         h.http
             .get(format!("{origin_b}{team_access}"))
             .header("cookie", &bob)
+            .header("host", h.origin.strip_prefix("http://").unwrap())
             .send()
             .await
             .unwrap()
@@ -352,7 +486,12 @@ async fn organization_team_removal_revokes_existing_browser_git_and_lfs_access_a
     for origin in [&origin_b, &origin_a] {
         for request in probes(origin) {
             assert_eq!(
-                request.send().await.unwrap().status(),
+                request
+                    .header("host", h.origin.strip_prefix("http://").unwrap())
+                    .send()
+                    .await
+                    .unwrap()
+                    .status(),
                 StatusCode::NOT_FOUND
             );
         }
@@ -360,6 +499,7 @@ async fn organization_team_removal_revokes_existing_browser_git_and_lfs_access_a
             .http
             .get(format!("{origin}/api/repos"))
             .header("cookie", &bob)
+            .header("host", h.origin.strip_prefix("http://").unwrap())
             .send()
             .await
             .unwrap()
@@ -398,6 +538,7 @@ async fn organization_team_removal_revokes_existing_browser_git_and_lfs_access_a
         .http
         .get(format!("{origin_b}{deploy_path}"))
         .header("cookie", &alice)
+        .header("host", h.origin.strip_prefix("http://").unwrap())
         .send()
         .await
         .unwrap()
@@ -407,7 +548,12 @@ async fn organization_team_removal_revokes_existing_browser_git_and_lfs_access_a
         .await
         .unwrap();
     assert_eq!(
-        checkout(&origin_b).send().await.unwrap().status(),
+        checkout(&origin_b)
+            .header("host", h.origin.strip_prefix("http://").unwrap())
+            .send()
+            .await
+            .unwrap()
+            .status(),
         StatusCode::OK
     );
     write(
@@ -422,7 +568,12 @@ async fn organization_team_removal_revokes_existing_browser_git_and_lfs_access_a
     .error_for_status()
     .unwrap();
     assert_eq!(
-        checkout(&origin_b).send().await.unwrap().status(),
+        checkout(&origin_b)
+            .header("host", h.origin.strip_prefix("http://").unwrap())
+            .send()
+            .await
+            .unwrap()
+            .status(),
         StatusCode::UNAUTHORIZED
     );
     let automation = format!("{org_path}/automation");
@@ -469,6 +620,7 @@ async fn organization_team_removal_revokes_existing_browser_git_and_lfs_access_a
     };
     assert_eq!(
         automation_checkout(&origin_b)
+            .header("host", h.origin.strip_prefix("http://").unwrap())
             .send()
             .await
             .unwrap()
@@ -488,19 +640,33 @@ async fn organization_team_removal_revokes_existing_browser_git_and_lfs_access_a
     .unwrap();
     assert_eq!(
         automation_checkout(&origin_b)
+            .header("host", h.origin.strip_prefix("http://").unwrap())
             .send()
             .await
             .unwrap()
             .status(),
         StatusCode::UNAUTHORIZED,
     );
-    for task in [task_a, task_b] {
+    for task in [task_a, task_b, foreign_task] {
         task.abort();
         let _ = task.await;
     }
+    crate::tests::server::close(&foreign_server).await;
     crate::tests::server::close(&server_b).await;
     crate::tests::server::close(&server_a).await;
+    h.close().await;
+    // Closing the shared HTTP fixture must not stop its caller-owned Host.
+    assert_eq!(
+        second
+            .cells
+            .client
+            .query::<GetRuntime>(Address::Directory, None, initial.connection)
+            .await
+            .unwrap()
+            .output,
+        Some(initial)
+    );
+    foreign.stop(ShutdownMode::Preserve).await;
     second.stop(ShutdownMode::Preserve).await;
     first.stop(ShutdownMode::Preserve).await;
-    h.close().await;
 }

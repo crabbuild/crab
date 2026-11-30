@@ -3,7 +3,7 @@ import { Link } from "@/components/navigation/link";
 import { Result } from "@/components/request/result";
 import { Button } from "@/components/ui/button";
 import { offerHref } from "@/features/settings/transfer";
-import { useRequest } from "@/lib/api";
+import { privateRequest, useRequest } from "@/lib/api";
 
 type Address = { owner: string; name: string };
 type Offer = { id: string; from: Address; to: Address; expires_at_ms: number };
@@ -21,6 +21,8 @@ export function IncomingTransfers({ before }: { before: string | null }) {
   const path = "/api/repository-transfers/incoming";
   const request = useRequest<Page>(
     before ? `${path}?${new URLSearchParams({ before })}` : path,
+    undefined,
+    privateRequest,
   );
   return (
     <section aria-labelledby="incoming-transfers" className="grid gap-3">

@@ -31,20 +31,20 @@ impl CreatePullReview {
             return Ok(MutationResult::Rejected(CreatePullReviewOutcome::Archived));
         }
         validate_number(input.pull)?;
-        validate_author(&input.author)?;
+        actors::validate(&input.author)?;
         validate_body(
             &input.body,
             input.state != ReviewState::Approved && !has_comments,
         )?;
         validate_oid(&input.commit_oid)?;
         let digest = pull_child_digest(
-            b"crab.repository.pull-review-submission.v1\0",
+            b"crab.repository.pull-review-submission.v2\0",
             input.pull,
             &input.author,
             &input.body,
             Some(input.state.code()),
             Some(&input.commit_oid),
-        );
+        )?;
         let digest = if let Some(revision) = input.base_revision {
             let mut hasher = blake3::Hasher::new();
             hasher.update(digest.as_bytes());
@@ -71,7 +71,7 @@ impl CreatePullReview {
                 "repository pull review submission has no review",
             ))?;
             return Ok(MutationResult::Success(CreatePullReviewOutcome::Created(
-                record,
+                Box::new(record),
             )));
         }
         if locks::blocked(
@@ -129,6 +129,16 @@ impl CreatePullReview {
             created_at_ms: now,
             updated_at_ms: now,
         };
+        actors::bind(
+            context,
+            &actors::ActorAddress::Resource {
+                target: Target::PullReview {
+                    pull: record.pull,
+                    number: record.number,
+                },
+            },
+            &record.author,
+        )?;
         let mut statements = vec![
             statement(
                 "INSERT INTO repository_pull_review_submissions(pull_number, request_id, payload_digest, review_number) VALUES (?, ?, ?, ?)",
@@ -144,9 +154,9 @@ impl CreatePullReview {
                 vec![
                     integer(record.pull)?,
                     integer(record.number)?,
-                    SqlValue::Text(record.author.issuer.clone()),
-                    SqlValue::Text(record.author.subject.clone()),
-                    SqlValue::Text(record.author.name.clone()),
+                    SqlValue::Text(record.author.attribution.issuer.clone()),
+                    SqlValue::Text(record.author.attribution.subject.clone()),
+                    SqlValue::Text(record.author.attribution.name.clone()),
                     SqlValue::Text(record.body.clone()),
                     SqlValue::Integer(i64::from(record.state.code())),
                     SqlValue::Text(record.commit_oid.clone()),
@@ -159,9 +169,6 @@ impl CreatePullReview {
         let fulfilled_request = review_requests::fulfill(context, &record)?;
         let fulfilled_team =
             review_requests::teams::fulfill_teams(context, &pull, &record, &input.review_teams)?;
-        if record.state != ReviewState::Commented {
-            statements.push(statement("INSERT INTO repository_pull_review_decisions(pull_number, author_issuer, author_subject, review_number, author_name, state, commit_oid) VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(pull_number, author_issuer, author_subject) DO UPDATE SET review_number = excluded.review_number, author_name = excluded.author_name, state = excluded.state, commit_oid = excluded.commit_oid", vec![integer(record.pull)?, SqlValue::Text(record.author.issuer.clone()), SqlValue::Text(record.author.subject.clone()), integer(record.number)?, SqlValue::Text(record.author.name.clone()), SqlValue::Integer(i64::from(record.state.code())), SqlValue::Text(record.commit_oid.clone())]));
-        }
         if record.state == ReviewState::Approved
             && let Some(comparison) = input.comparison
         {
@@ -173,6 +180,9 @@ impl CreatePullReview {
             statements.push(statement("UPDATE repository_pulls SET version = ?, updated_at_ms = ? WHERE number = ? AND version = ?", vec![integer(pull.version)?, integer(now)?, integer(pull.number)?, integer(pull.version - 1)?]));
         }
         context.sql(&SqlBatch { statements })?;
+        if record.state != ReviewState::Commented {
+            storage::prepare_decision(context, record.pull, record.number, &record.author)?;
+        }
         // Comment-only reviews count as participation and fulfill requests too.
         // Record this after submission replay, in the review transaction.
         super::super::search::reviews::reviewed(
@@ -213,7 +223,7 @@ impl CreatePullReview {
             webhooks::ReviewAction::Submitted,
         )?;
         Ok(MutationResult::Success(CreatePullReviewOutcome::Created(
-            record,
+            Box::new(record),
         )))
     }
 }
@@ -236,7 +246,7 @@ impl Mutation for UpdatePullReview {
         validate_number(input.key.pull)?;
         validate_number(input.key.number)?;
         validate_number(input.version)?;
-        validate_author(&input.actor)?;
+        actors::validate(&input.actor)?;
         let Some(mut record) = load_review(context, input.key)? else {
             return Ok(MutationResult::Rejected(UpdatePullReviewOutcome::NotFound));
         };
@@ -283,7 +293,7 @@ impl Mutation for UpdatePullReview {
             )?;
         }
         Ok(MutationResult::Success(UpdatePullReviewOutcome::Updated(
-            record,
+            Box::new(record),
         )))
     }
 }
@@ -322,7 +332,7 @@ impl Read for ListPullReviews {
         )?;
         let items = rows
             .iter()
-            .map(|row| review_from_row(row))
+            .map(|row| review_from_row(context, row))
             .collect::<crate::cells::Result<Vec<_>>>()?;
         let (items, next) = bounded_child_page(items, input.limit, |item| item.number)?;
         Ok(Some(PullReviewPage { items, next }))

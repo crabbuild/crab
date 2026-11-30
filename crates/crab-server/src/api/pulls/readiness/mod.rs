@@ -44,7 +44,7 @@ async fn set(
     input: std::result::Result<Json<Input>, JsonRejection>,
 ) -> Result<Json<Value>> {
     let repo = app::repository(&server, &principal, &(owner, name))?;
-    let actor = app::actor(&principal)?;
+    let actor = app::repository_actor(&principal)?;
     let Json(input) = input?;
     let cell = app::repository_cell(&server, &repo)?;
     let state = if input.draft {
@@ -90,7 +90,7 @@ async fn set(
                     code_owner_requests,
                     version,
                     state,
-                    actor: (&actor).into(),
+                    actor: actor.clone(),
                     can_manage,
                 },
             )

@@ -24,13 +24,13 @@ async fn schema(
     Extension(principal): Extension<Principal>,
     Path(id): Path<Uuid>,
 ) -> Result<Json<Schema>> {
-    let actor = actor(&server, &principal).await?;
+    let actor = actor(&server, &principal, id).await?;
     let cells = server.cells().ok_or(Error::CellUnavailable)?;
     let reply = cells
         .query::<Get>(target(id)?, None, Caller { actor })
         .await
         .map_err(read_error)?;
-    app::account(&principal)?;
+    super::actor(&server, &principal, id).await?;
     Ok(Json(reply.output))
 }
 
@@ -47,12 +47,12 @@ async fn replace(
     Path(id): Path<Uuid>,
     Json(input): Json<ReplaceRequest>,
 ) -> Result<Json<Schema>> {
-    let actor = actor(&server, &principal).await?;
+    let actor = actor(&server, &principal, id).await?;
     let cells = server.cells().ok_or(Error::CellUnavailable)?;
     require_owner(&cells, target(id)?, actor).await?;
     let identity = app::mutation_identity()?;
     let output = properties::policy_write(server, id, move |server, address, cancel| async move {
-        app::account(&principal)?;
+        super::actor(&server, &principal, id).await?;
         if cancel.is_cancelled() {
             return Err(Error::MergeBusy);
         }

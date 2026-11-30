@@ -26,9 +26,11 @@ try {
     request.method() === "POST" && new URL(request.url()).pathname === path;
 
   await page.goto(navigation);
-  await page
-    .getByRole("link", { name: "Continue to sign in", exact: true })
-    .click();
+  const connection = page.locator(
+    'a[href^="/auth/connections/"][href*="/login?"]:not([href*="sign_up=true"])',
+  );
+  await expect(connection).toHaveCount(1);
+  await connection.click();
   switch (action) {
     case "create": {
       await page

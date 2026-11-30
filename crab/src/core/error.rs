@@ -306,6 +306,9 @@ pub enum CrabError {
     #[error("file locked by {owner} [CRAB-E0103]: {path}")]
     LfsLockConflict { path: String, owner: String },
 
+    #[error("LFS lock authority or metadata failed [CRAB-E0103]: {0}")]
+    LfsLockMetadata(#[source] crab_lfs::LfsLockError),
+
     // LFS transfer agent protocol error.
     #[error("LFS transfer protocol error [CRAB-E0104]: {0}")]
     LfsTransferProtocol(String),
@@ -2064,6 +2067,29 @@ impl From<crab_write::WriteError> for CrabError {
     }
 }
 
+impl From<crab_lfs::lock::preparation::Error> for CrabError {
+    fn from(source: crab_lfs::lock::preparation::Error) -> Self {
+        Self::LfsLockMetadata(crab_lfs::LfsLockError::Preparation(Box::new(source)))
+    }
+}
+
+impl From<crab_lfs::LfsLockError> for CrabError {
+    fn from(error: crab_lfs::LfsLockError) -> Self {
+        match error {
+            crab_lfs::LfsLockError::Conflict { path, owner } => {
+                Self::LfsLockConflict { path, owner }
+            }
+            crab_lfs::LfsLockError::NotFound { path } => Self::NotFound { path },
+            crab_lfs::LfsLockError::IdMismatch { path } => Self::Configuration {
+                key: "lfs unlock".into(),
+                origin: format!("lock ID does not match the current lock for {path}"),
+            },
+            crab_lfs::LfsLockError::Storage(source) => Self::from(source),
+            source => Self::LfsLockMetadata(source),
+        }
+    }
+}
+
 impl From<crab_lfs::LfsError> for CrabError {
     fn from(error: crab_lfs::LfsError) -> Self {
         match error {
@@ -2369,6 +2395,10 @@ impl CrabError {
             | Self::OptimizeXorbsAlreadyInProgress { .. }
             | Self::ConcurrentMaintenance { .. } => 3,
 
+            Self::LfsLockMetadata(
+                crab_lfs::LfsLockError::Corrupt { .. } | crab_lfs::LfsLockError::Serialization(_),
+            ) => 4,
+
             Self::CorruptObject { .. }
             | Self::GitPackCorrupt(_)
             | Self::WorkflowMetadataCorrupt(_)
@@ -2484,6 +2514,7 @@ impl CrabError {
             | Self::InvalidLfsPointer { .. }
             | Self::LfsObjectMissing { .. }
             | Self::LfsLockConflict { .. }
+            | Self::LfsLockMetadata(_)
             | Self::LfsTransferProtocol(_)
             | Self::LfsMigrationFailed { .. }
             | Self::LfsUnsupported { .. }
@@ -2607,7 +2638,7 @@ impl CrabError {
             Self::InvalidLfsPointer { .. } => "CRAB-E0100",
             Self::LfsObjectCorrupt { .. } => "CRAB-E0101",
             Self::LfsObjectMissing { .. } => "CRAB-E0102",
-            Self::LfsLockConflict { .. } => "CRAB-E0103",
+            Self::LfsLockConflict { .. } | Self::LfsLockMetadata(_) => "CRAB-E0103",
             Self::LfsTransferProtocol(_) => "CRAB-E0104",
             Self::LfsMigrationFailed { .. } => "CRAB-E0105",
             Self::LfsUnsupported { .. } => "CRAB-E0106",
@@ -2774,6 +2805,10 @@ impl CrabError {
             | Self::PushIntegrationFailed { .. }
             | Self::FileChangedDuringStaging { .. } => ErrorCategory::Conflict,
 
+            Self::LfsLockMetadata(
+                crab_lfs::LfsLockError::Corrupt { .. } | crab_lfs::LfsLockError::Serialization(_),
+            ) => ErrorCategory::Integrity,
+
             Self::CorruptObject { .. }
             | Self::GitPackCorrupt(_)
             | Self::WorkflowMetadataCorrupt(_)
@@ -2832,6 +2867,7 @@ impl CrabError {
             Self::InvalidLfsPointer { .. }
             | Self::LfsObjectMissing { .. }
             | Self::LfsLockConflict { .. }
+            | Self::LfsLockMetadata(_)
             | Self::LfsTransferProtocol(_)
             | Self::LfsMigrationFailed { .. }
             | Self::LfsUnsupported { .. } => ErrorCategory::Lfs,
@@ -3027,6 +3063,7 @@ impl CrabError {
             | Self::LfsObjectCorrupt { .. }
             | Self::LfsObjectMissing { .. }
             | Self::LfsLockConflict { .. }
+            | Self::LfsLockMetadata(_)
             | Self::LfsTransferProtocol(_)
             | Self::LfsMigrationFailed { .. }
             | Self::LfsUnsupported { .. }
@@ -3391,6 +3428,7 @@ impl CrabError {
                     "reason": reason,
                 })
             }
+            Self::LfsLockMetadata(source) => serde_json::json!({"source":source.to_string()}),
             Self::LfsLockConflict { path, owner } => {
                 serde_json::json!({
                     "path": path,
@@ -3938,6 +3976,9 @@ impl CrabError {
     pub fn hint(&self) -> Option<&'static str> {
         match self {
             Self::Read(error) => error.hint(),
+            Self::LfsLockMetadata(_) => Some(
+                "Drain HTTP and direct-storage writers, inspect lock authority with crab doctor, and complete explicit lock preparation before retrying.",
+            ),
             Self::HydrationFailed { source, .. } => source.hint(),
             Self::NotFound { .. } => Some(
                 "Check the requested path and remote. For a new repository, run `crab configure <REMOTE>`; otherwise run `crab doctor`.",
@@ -6158,5 +6199,34 @@ mod tests {
 
         assert_eq!(err.category(), ErrorCategory::Transient);
         assert!(err.is_retryable());
+    }
+}
+
+#[cfg(test)]
+mod lfs_lock_contract_tests {
+    use super::*;
+    use std::error::Error;
+
+    #[test]
+    fn shared_lock_metadata_retains_object_key_json_source_and_actionable_recovery() {
+        let source = serde_json::from_slice::<crab_lfs::LockRecord>(b"{\n").unwrap_err();
+        let error = CrabError::from(crab_lfs::LfsLockError::Corrupt {
+            path: "repo/lfs/locks/source".into(),
+            source,
+        });
+        let shared = error
+            .source()
+            .unwrap()
+            .downcast_ref::<crab_lfs::LfsLockError>()
+            .unwrap();
+        let crab_lfs::LfsLockError::Corrupt { path, source } = shared else {
+            panic!("typed metadata cause must survive the CLI boundary");
+        };
+        assert_eq!(
+            (path.as_str(), source.classify()),
+            ("repo/lfs/locks/source", serde_json::error::Category::Eof)
+        );
+        assert_eq!(error.code(), "CRAB-E0103");
+        assert!(error.hint().unwrap().contains("preparation"));
     }
 }

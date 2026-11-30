@@ -97,7 +97,8 @@ async fn current_grants_apply_before_routing_refresh_and_removal_hides_all_reads
     assert_eq!(created.status(), StatusCode::CREATED);
     let visible = h.json("/api/repos", &bob).await;
     assert_eq!(visible["repositories"][0]["access"], "write");
-    members.retain(|member| member.subject != "bob-id");
+    let bob_account = h.account_id("bob-id").await;
+    members.retain(|member| member.account != bob_account);
     catalog
         .set_members("team", "private", members, true)
         .await

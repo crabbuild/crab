@@ -12,11 +12,14 @@ use tracing_subscriber::{
     util::SubscriberInitExt as _,
 };
 
+mod accounts;
 mod assignments;
 mod ecs;
+mod identities;
 mod lifecycle;
 mod setup;
 mod teams;
+mod tenants;
 
 #[derive(Parser)]
 #[command(version, about = "Serve and administer Crab repositories")]
@@ -67,7 +70,17 @@ enum Command {
     /// Inspect or change an account's sign-in and Git access through private management.
     Accounts {
         #[command(subcommand)]
-        command: AccountCommand,
+        command: accounts::Command,
+    },
+    /// Bootstrap and administer native customer authority through private management.
+    Tenants {
+        #[command(subcommand)]
+        command: tenants::Command,
+    },
+    /// Explicitly prepare or recover account identity bindings through private management.
+    Identities {
+        #[command(subcommand)]
+        command: identities::Command,
     },
     /// Create, adopt, or list cataloged repositories.
     Repository {
@@ -90,29 +103,6 @@ enum Command {
 enum S3GatewayCommand {
     /// Initialize the hosted gateway's configured repository prefixes.
     Initialize,
-}
-
-#[derive(Subcommand)]
-enum AccountCommand {
-    /// Inspect suspension state for a subject from the configured identity provider.
-    Status {
-        #[arg(long)]
-        subject: String,
-    },
-    /// Revoke existing credentials and deny new sign-ins for a subject.
-    Suspend {
-        #[arg(long)]
-        subject: String,
-        #[arg(long)]
-        expected_revision: u64,
-    },
-    /// Permit a suspended subject to sign in again with new credentials.
-    Reactivate {
-        #[arg(long)]
-        subject: String,
-        #[arg(long)]
-        expected_revision: u64,
-    },
 }
 
 #[derive(Subcommand)]
@@ -397,7 +387,9 @@ pub(super) async fn run() -> crab_server::Result<()> {
         Command::Healthcheck => healthcheck(&config).await,
         Command::StorageProbe => crab_server::probe_storage(&config).await,
         Command::TeamPreflight => team_preflight(&config).await,
-        Command::Accounts { command } => accounts(&config, command).await,
+        Command::Accounts { command } => accounts::run(&config, command).await,
+        Command::Tenants { command } => tenants::run(&config, command).await,
+        Command::Identities { command } => identities::run(&config, command).await,
         Command::Repository { command } => repository(&config, command).await,
         Command::Cells { command } => cells(&config, command).await,
         Command::S3Gateway {
@@ -580,41 +572,6 @@ async fn team_preflight(config: &crab_server::Config) -> crab_server::Result<()>
     Ok(())
 }
 
-async fn accounts(
-    config: &crab_server::Config,
-    command: AccountCommand,
-) -> crab_server::Result<()> {
-    let (path, input) = match command {
-        AccountCommand::Status { subject } => (
-            "/internal/accounts/status",
-            serde_json::json!({"subject": subject}),
-        ),
-        AccountCommand::Suspend {
-            subject,
-            expected_revision,
-        } => (
-            "/internal/accounts/state",
-            serde_json::json!({"subject": subject, "expected_revision": expected_revision, "suspended": true}),
-        ),
-        AccountCommand::Reactivate {
-            subject,
-            expected_revision,
-        } => (
-            "/internal/accounts/state",
-            serde_json::json!({"subject": subject, "expected_revision": expected_revision, "suspended": false}),
-        ),
-    };
-    let response = management_request(config, reqwest::Method::POST, path, Some(&input)).await?;
-    println!(
-        "{}",
-        response
-            .text()
-            .await
-            .map_err(|source| crab_server::Error::Healthcheck { source })?
-    );
-    Ok(())
-}
-
 async fn live_capacity(config: &crab_server::Config) -> crab_server::Result<Vec<u8>> {
     management_body(config, "/capacity").await
 }
@@ -692,6 +649,11 @@ async fn migrate_directory(config: &crab_server::Config) -> crab_server::Result<
             crab_server::DirectoryState::Outdated { .. } => {
                 return Err(crab_server::Error::Config(
                     "Directory migration did not start",
+                ));
+            }
+            crab_server::DirectoryState::PriorMigrationPending { .. } => {
+                return Err(crab_server::Error::Config(
+                    "Finish the in-progress Directory format-2 migration with the previous binary before upgrading",
                 ));
             }
         }

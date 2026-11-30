@@ -7,7 +7,7 @@ use serde_json::Value;
 use std::sync::Arc;
 use uuid::Uuid;
 
-use super::{Address, Error, Result, directory, organization, repository};
+use super::{Address, Error, Result, directory, organization, repository, tenant};
 
 mod issue_transfer_recovery;
 mod project_issue_recovery;
@@ -74,6 +74,19 @@ impl Transaction<'_> {
             .get(key)
             .map_err(Error::sdk)?
             .map(decode_document)
+            .transpose()
+    }
+
+    pub(in crate::cells) fn raw_document(&self, key: &str) -> Result<Option<String>> {
+        self.storage
+            .get(key)
+            .map_err(Error::sdk)?
+            .map(|value| {
+                let cellar::storage::StoredValue::Json(json) = value else {
+                    return Err(Error::Invalid("Cell document is not JSON"));
+                };
+                Ok(json)
+            })
             .transpose()
     }
 
@@ -256,7 +269,7 @@ pub(crate) enum MutationResult<T> {
     Rejected(T),
 }
 
-#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct MutationIdentity {
     pub request_id: Uuid,
@@ -390,6 +403,7 @@ impl Cell for ApplicationCell {
                     Address::Organization(id) => {
                         organization::initialize(&transaction, id, create)?
                     }
+                    Address::Tenant(id) => tenant::initialize(&transaction, id, create)?,
                     Address::Directory => directory::initialize(
                         &transaction,
                         create,
@@ -440,8 +454,24 @@ impl Cell for ApplicationCell {
 }
 
 fn execute(context: &mut Transaction<'_>, request: &Request) -> Result<Reply> {
+    if matches!(request.target, Address::Tenant(_)) && request.operation != INITIALIZE {
+        tenant::authorize(
+            context,
+            request.operation,
+            request.mutation.is_some(),
+            &request.input,
+        )?;
+    }
     if matches!(request.target, Address::Organization(_)) && request.operation != INITIALIZE {
         organization::authorize(
+            context,
+            request.operation,
+            request.mutation.is_some(),
+            &request.input,
+        )?;
+    }
+    if matches!(request.target, Address::Directory) && request.operation != INITIALIZE {
+        directory::authorize(
             context,
             request.operation,
             request.mutation.is_some(),
@@ -470,6 +500,9 @@ fn execute(context: &mut Transaction<'_>, request: &Request) -> Result<Reply> {
             Address::Directory => {
                 directory::dispatch_read(context, request.operation, request.input.clone())?
             }
+            Address::Tenant(_) => {
+                tenant::dispatch_read(context, request.operation, request.input.clone())?
+            }
         };
         return Ok(Reply {
             revision: revision(context, request.target)?,
@@ -487,6 +520,7 @@ fn execute(context: &mut Transaction<'_>, request: &Request) -> Result<Reply> {
         Address::Repository(_) => "repository_command_receipts",
         Address::Directory => "directory_command_receipts",
         Address::Organization(_) => "organization_command_receipts",
+        Address::Tenant(_) => "tenant_command_receipts",
     };
     // Prune a bounded batch after the retry retention window so
     // receipts cannot grow forever or turn one command into an unbounded GC.
@@ -532,6 +566,9 @@ fn execute(context: &mut Transaction<'_>, request: &Request) -> Result<Reply> {
         Address::Directory => {
             directory::dispatch_mutation(application, request.operation, request.input.clone())
         }
+        Address::Tenant(_) => {
+            tenant::dispatch_mutation(application, request.operation, request.input.clone())
+        }
     })?;
     let (rejected, output) = match result {
         MutationResult::Success(value) => (false, value),
@@ -562,6 +599,7 @@ fn revision(context: &Transaction<'_>, target: Address) -> Result<u64> {
         Address::Organization(_) => {
             "SELECT app_revision FROM organization_identity WHERE singleton = 1"
         }
+        Address::Tenant(_) => "SELECT app_revision FROM tenant_identity WHERE singleton = 1",
     };
     let result = context.sql(&SqlBatch {
         statements: vec![SqlStatement {
@@ -614,6 +652,12 @@ pub(crate) fn compiled() -> Result<Arc<dyn Application>> {
     })
     .map_err(Error::sdk)?;
     let registry = registry
+        .cell(tenant::CLASS, |_, _| {
+            Ok(Arc::new(ApplicationCell {
+                class: tenant::CLASS,
+            }))
+        })
+        .map_err(Error::sdk)?
         .cell(organization::CLASS, |_, _| {
             Ok(Arc::new(ApplicationCell {
                 class: organization::CLASS,

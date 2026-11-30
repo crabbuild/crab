@@ -16,8 +16,16 @@ test("SSO group access edits are revisioned, persist after reload and preserve g
   let revision = 1;
   let groups: RepositoryGroup[] = [{ group: "team-admins", access: "admin" }];
   let members = [
-    { subject: "alice-id", name: "Alice", access: "admin" },
-    { subject: "recovery-id", name: "Recovery", access: "admin" },
+    {
+      account: "00000000-0000-4000-8000-000000000001",
+      name: "Alice",
+      access: "admin",
+    },
+    {
+      account: "00000000-0000-4000-8000-000000000004",
+      name: "Recovery",
+      access: "admin",
+    },
   ];
   const writes: unknown[] = [];
   await page.route(
@@ -46,7 +54,8 @@ test("SSO group access edits are revisioned, persist after reload and preserve g
     route.fulfill({
       json: {
         authenticated: true,
-        mode: "oidc",
+        account: "01900000-0000-7000-8000-000000000501",
+        mode: "account",
         csrf: "test-csrf",
         user: {
           issuer: "https://issuer.test",

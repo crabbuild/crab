@@ -66,12 +66,74 @@ fn report_key(number: u64) -> String {
     format!("{ROOT}/reports/{number:016x}")
 }
 
-fn latest_key(head: &CheckRunRecord, oid: &str) -> String {
-    let mut digest = blake3::Hasher::new();
-    hash_text(&mut digest, &head.author.issuer);
-    hash_text(&mut digest, &head.author.subject);
+fn latest_key(head: &CheckRunRecord, oid: &str) -> crate::cells::Result<String> {
+    let mut digest = blake3::Hasher::new_derive_key("crab repository scan authority index v2");
+    actors::hash(&mut digest, head.author.authority)?;
     hash_text(&mut digest, &head.name.to_lowercase());
-    format!("{ROOT}/latest/{}/{oid}", digest.finalize().to_hex())
+    Ok(format!(
+        "{ROOT}/latest-v2/{}/{oid}",
+        digest.finalize().to_hex()
+    ))
+}
+
+fn latest_run(
+    context: &Transaction<'_>,
+    head: &CheckRunRecord,
+    oid: &str,
+) -> crate::cells::Result<Option<CheckRunDetail>> {
+    let Some(number) = context.document::<u64>(&latest_key(head, oid)?)? else {
+        return Ok(None);
+    };
+    let detail = load_check_version(context, number, 1)?;
+    if detail.run.oid != oid
+        || detail.run.author.authority != head.author.authority
+        || detail.run.name.to_lowercase() != head.name.to_lowercase()
+        || detail.scan.is_none()
+    {
+        return Err(crate::cells::Error::Invalid(
+            "Code scanning baseline belongs to another owner or scope",
+        ));
+    }
+    Ok(Some(detail))
+}
+
+/// Rebuilds the derived scan owner index after explicit retained actor binding.
+pub(in crate::cells::repository) fn prepare_owner(
+    context: &Transaction<'_>,
+    number: u64,
+    actor: &RepositoryActor,
+) -> crate::cells::Result<()> {
+    let detail = load_check_version(context, number, 1)?;
+    if detail.run.author != *actor {
+        return Err(crate::cells::Error::Invalid(
+            "Prepared scan owner does not match its immutable check",
+        ));
+    }
+    if detail.scan.is_some() {
+        // Preparation order must never let an older scan replace the latest one.
+        let latest = latest_run(context, &detail.run, &detail.run.oid)?;
+        if latest.is_none_or(|latest| latest.run.number < number) {
+            context.put_document(&latest_key(&detail.run, &detail.run.oid)?, &number)?;
+        }
+    }
+    Ok(())
+}
+
+/// Verifies a retained scan is covered by its canonical latest owner index.
+pub(in crate::cells::repository) fn owner_ready(
+    context: &Transaction<'_>,
+    number: u64,
+    authority: crate::auth::ActorAuthority,
+) -> crate::cells::Result<bool> {
+    let detail = load_check_version(context, number, 1)?;
+    if detail.run.author.authority != authority {
+        return Ok(false);
+    }
+    if detail.scan.is_none() {
+        return Ok(true);
+    }
+    Ok(latest_run(context, &detail.run, &detail.run.oid)?
+        .is_some_and(|latest| latest.run.number >= number))
 }
 
 fn commit_key(oid: &str) -> String {
@@ -91,7 +153,7 @@ pub(super) fn save(
     let mut reports = report_numbers(context, &run.oid)?;
     reports.push(run.number);
     context.put_document(&report_key(run.number), scan)?;
-    context.put_document(&latest_key(run, &run.oid), &run.number)?;
+    context.put_document(&latest_key(run, &run.oid)?, &run.number)?;
     context.put_document(&commit_key(&run.oid), &reports)
 }
 
@@ -151,7 +213,7 @@ pub(super) fn page(
     result
         .rows
         .iter()
-        .map(|row| check_run_from_row(row))
+        .map(|row| check_run_from_row(context, row))
         .collect()
 }
 
@@ -189,10 +251,10 @@ pub(super) fn compare(
     if !scan.complete {
         return Ok(Some(Comparison::Incomplete));
     }
-    let Some(number) = context.document::<u64>(&latest_key(&head.run, baseline))? else {
+    let Some(detail) = latest_run(context, &head.run, baseline)? else {
         return Ok(Some(Comparison::Missing));
     };
-    let base = load(context, number)?.ok_or(crate::cells::Error::Invalid(
+    let base = detail.scan.ok_or(crate::cells::Error::Invalid(
         "Code scanning baseline has no report",
     ))?;
     Ok(Some(compare_findings(scan, &base)))

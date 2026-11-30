@@ -10,7 +10,7 @@ use std::process::{Command, ExitCode, Stdio};
 use std::os::unix::fs::PermissionsExt;
 
 use crate::core::error::{CrabError, Result};
-use crate::lfs::lock::LockManager;
+use crab_lfs::{LfsLockManager, LockAuthority};
 
 use super::store_setup::{git_user_identity, resolve_lfs_remote_sync};
 
@@ -175,13 +175,18 @@ fn current_user_lock_paths() -> HashSet<String> {
         return HashSet::new();
     };
 
-    let lock_store = crate::storage::Store::from_storage(ctx.store.store().clone());
-    let mgr = LockManager::lfs(lock_store, &ctx.prefix);
+    let lock_store = ctx.store.store().clone();
+    let mgr = LfsLockManager::lfs(lock_store, &ctx.prefix);
     match super::block_on_runtime(async move {
         let records = mgr.list().await?;
         Ok(records
             .into_iter()
-            .filter(|record| record.owner == owner)
+            .filter(|record| {
+                record.authority
+                    == LockAuthority::DirectStorageAdvisory {
+                        identity: owner.clone(),
+                    }
+            })
             .map(|record| record.path)
             .collect())
     }) {

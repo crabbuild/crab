@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 use crate::{
     app::{self, Error, Result},
     auth::Principal,
-    cells::repository::{RepositoryAuthor, collaboration::edit_history as history},
+    cells::repository::{RepositoryActor, collaboration::edit_history as history},
     server::Server,
 };
 
@@ -34,19 +34,19 @@ struct Parameters {
     revision: Option<u64>,
 }
 
-fn revision_view(authors: &Authors, revision: &history::Revision) -> Value {
+fn revision_view(authors: &Authors, revision: &history::OwnedRevision) -> Value {
     json!({
         "number": revision.number,
         "editor": authors.view(&revision.editor),
         "edited_at": revision.edited_at,
-        "redaction": revision.redaction.as_ref().map(|removal| json!({
-            "author": authors.view(&removal.author), "at": removal.at,
+        "redaction": revision.redaction.as_ref().zip(revision.redactor.as_ref()).map(|(removal,actor)| json!({
+            "author": authors.view(actor), "at": removal.at,
         })),
     })
 }
 
-fn authors(revision: &history::Revision) -> impl Iterator<Item = &RepositoryAuthor> {
-    std::iter::once(&revision.editor).chain(revision.redaction.as_ref().map(|value| &value.author))
+fn authors(revision: &history::OwnedRevision) -> impl Iterator<Item = &RepositoryActor> {
+    std::iter::once(&revision.editor).chain(revision.redactor.as_ref())
 }
 
 async fn read(
@@ -58,9 +58,9 @@ async fn read(
     let repo = app::repository(&server, &principal, &(owner, name))?;
     let target = target(&path)?;
     let cell = app::repository_cell(&server, &repo)?;
-    let actor = app::actor(&principal)?;
-    let can_redact = |author: &RepositoryAuthor, archived: bool, writes: bool| {
-        !archived && (writes || author.issuer == actor.issuer && author.subject == actor.subject)
+    let actor = app::repository_actor(&principal)?;
+    let can_redact = |author: &RepositoryActor, archived: bool, writes: bool| {
+        !archived && (writes || author.authority == actor.authority)
     };
     if let Some(number) = params.revision {
         if params.before.is_some() {
@@ -116,7 +116,7 @@ async fn redact(
         target: target(&path)?,
         number: app::number(params.revision)?,
     };
-    let actor = app::actor(&principal)?;
+    let actor = app::repository_actor(&principal)?;
     let cell = app::repository_cell(&server, &repo)?;
     let membership = app::membership(&server, &principal, &repo).await?;
     let outcome = app::command_output(
@@ -126,7 +126,7 @@ async fn redact(
                 app::mutation_identity()?,
                 history::Removal {
                     key,
-                    actor: (&actor).into(),
+                    actor,
                     can_write: membership.principal.can_write(repo.id),
                 },
             )

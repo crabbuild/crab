@@ -11,7 +11,7 @@ import {
   DialogTitle,
   DialogTrigger,
 } from "@/components/ui/dialog";
-import { useRequest } from "@/lib/api";
+import { privateRequest, useRequest } from "@/lib/api";
 
 const path = "/api/notifications/email";
 
@@ -47,7 +47,11 @@ export function EmailNotifications({ csrf }: { csrf: string }) {
 
 export function EmailSettings({ csrf }: { csrf: string }) {
   const checkboxId = useId();
-  const settings = useRequest<Preference>(path);
+  const settings = useRequest<Preference>(
+    path,
+    undefined,
+    privateRequest<Preference>,
+  );
   const mutation = useMutation(csrf, null);
   const [draft, setDraft] = useState<boolean>();
   const [updated, setUpdated] = useState<Preference>();
@@ -67,7 +71,7 @@ export function EmailSettings({ csrf }: { csrf: string }) {
             <div className="grid gap-3 text-sm">
               <p>Sign in with a verified email address to enable delivery.</p>
               <Button asChild variant="outline" className="w-fit">
-                <a href="/auth/login?return_to=%2F-%2Fnotifications">
+                <a href="/-/sign-in?return_to=%2F-%2Fnotifications">
                   Sign in again
                 </a>
               </Button>

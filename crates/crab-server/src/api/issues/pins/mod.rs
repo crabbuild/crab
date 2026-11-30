@@ -59,7 +59,7 @@ pub(super) async fn set(
     let Json(input) = input
         .map_err(Error::from)
         .map_err(IntoResponse::into_response)?;
-    let actor = app::actor(&principal).map_err(IntoResponse::into_response)?;
+    let actor = app::repository_actor(&principal).map_err(IntoResponse::into_response)?;
     let submission_id =
         app::submission_id(&input.request_id).map_err(IntoResponse::into_response)?;
     let current = app::membership(&server, &principal, &repo)
@@ -75,7 +75,7 @@ pub(super) async fn set(
                 identity,
                 pins::Input {
                     submission_id,
-                    actor: (&actor).into(),
+                    actor: actor.clone(),
                     can_write: current.principal.can_write(repo.id),
                     version: input.version,
                     numbers: input.numbers,

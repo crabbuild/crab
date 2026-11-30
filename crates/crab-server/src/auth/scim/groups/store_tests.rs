@@ -43,6 +43,36 @@ async fn exercise_group_sync() -> (Harness, Uuid) {
     let alice_id = user(&h, "alice-id").await;
     let bob_id = user(&h, "bob-id").await;
     let outsider_id = user(&h, "outsider-id").await;
+    // A newly provisioned account is connection-qualified and deliberately has
+    // no raw origin; the real team projection below must still resolve it.
+    let auth = h.server.auth.as_ref().unwrap();
+    let qualified = auth.original_identity("outsider-id").await.unwrap();
+    let cells = h.server.cells().unwrap();
+    assert!(
+        cells
+            .query::<crate::cells::directory::identities::LookupIdentity>(
+                Address::Directory,
+                None,
+                qualified.clone()
+            )
+            .await
+            .unwrap()
+            .output
+            .is_some()
+    );
+    assert_eq!(
+        cells
+            .query::<crate::cells::directory::LookupAccounts>(
+                Address::Directory,
+                None,
+                vec![qualified.identity]
+            )
+            .await
+            .unwrap()
+            .output,
+        vec![None]
+    );
+
     let (org, alice_actor, bob_actor) = organizations::bootstrap(&h).await;
     let alice = h.login().await;
     *h.provider.mode.lock().await = "member".into();

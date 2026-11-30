@@ -1,8 +1,9 @@
 use super::*;
 use crate::cells::directory::{
-    ActorSummary, CompleteHandles, LookupIdentities, LookupProfiles,
-    notifications::filters::Author, validate_handle_prefix,
+    ActorSummary, CompleteHandles, LookupProfiles, notifications::filters::Author,
+    validate_handle_prefix,
 };
+use uuid::Uuid;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -21,7 +22,7 @@ pub(super) async fn complete(
     Extension(principal): Extension<Principal>,
     Query(input): Query<Search>,
 ) -> Result<Json<Matches>> {
-    app::account(&principal)?;
+    crate::api::notifications::account(&server, &principal).await?;
     let prefix = input
         .prefix
         .trim()
@@ -40,7 +41,7 @@ pub(super) async fn complete(
             .query::<CompleteHandles>(Address::Directory, None, prefix)
             .await,
     )?;
-    app::account(&principal)?;
+    crate::api::notifications::account(&server, &principal).await?;
     Ok(Json(Matches {
         items: result.items,
         truncated: result.truncated,
@@ -48,28 +49,27 @@ pub(super) async fn complete(
 }
 
 pub(super) struct BoundAuthor {
-    pub identity: IdentityKey,
+    pub account: Uuid,
     pub discussion: [u8; 32],
 }
 
 pub(super) async fn bind(
     server: &Server,
-    viewer: &IdentityKey,
+    viewer: &Uuid,
     author: Author,
 ) -> Result<Option<BoundAuthor>> {
-    let identity = match author {
-        Author::Me => viewer.clone(),
+    let account = match author {
+        Author::Me => *viewer,
         Author::Actor(id) => {
             let cells = server.cells().ok_or(Error::CellUnavailable)?;
-            let (profiles, identities) = tokio::join!(
-                cells.query::<LookupProfiles>(Address::Directory, None, vec![id]),
-                cells.query::<LookupIdentities>(Address::Directory, None, vec![id]),
-            );
-            let profiles = app::query_output(profiles)?;
-            let identities = app::query_output(identities)?;
-            match (profiles.as_slice(), identities.as_slice()) {
-                ([Some(_)], [Some(identity)]) => identity.clone(),
-                ([_], [_]) => return Ok(None),
+            let profiles = app::query_output(
+                cells
+                    .query::<LookupProfiles>(Address::Directory, None, vec![id])
+                    .await,
+            )?;
+            match profiles.as_slice() {
+                [Some(_)] => id,
+                [None] => return Ok(None),
                 _ => {
                     return Err(Error::CellContract(
                         "Author lookup returned an invalid result count",
@@ -79,10 +79,9 @@ pub(super) async fn bind(
         }
     };
     let discussion =
-        crate::cells::repository::search::people::identity(&identity.issuer, &identity.subject)
-            .map_err(Error::Cell)?;
+        crate::cells::repository::search::people::account(account).map_err(Error::Cell)?;
     Ok(Some(BoundAuthor {
-        identity,
+        account,
         discussion,
     }))
 }

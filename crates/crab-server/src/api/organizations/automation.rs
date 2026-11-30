@@ -59,7 +59,7 @@ async fn list(
     if !(principal.has_browser_session() || principal.is_local()) {
         return Err(Error::SessionRequired);
     }
-    let actor = actor(&server, &principal).await?;
+    let actor = actor(&server, &principal, id).await?;
     let cells = server.cells().ok_or(Error::CellUnavailable)?;
     let address = target(id)?;
     let snapshot = cells
@@ -102,7 +102,7 @@ async fn list(
         })
         .collect();
     require_owner(&cells, address, actor).await?;
-    app::account(&principal)?;
+    super::actor(&server, &principal, id).await?;
     Ok(Json(AutomationSnapshot {
         version: snapshot.version,
         identities,
@@ -168,7 +168,7 @@ async fn change(
     if !(principal.has_browser_session() || principal.is_local()) {
         return Err(Error::SessionRequired);
     }
-    let actor = actor(&server, &principal).await?;
+    let actor = actor(&server, &principal, id).await?;
     let address = target(id)?;
     let cells = server.cells().ok_or(Error::CellUnavailable)?;
     require_owner(&cells, address, actor).await?;
@@ -248,7 +248,7 @@ async fn change(
         }
         Edit::Revoke { identity, token } => (identity, stored::Edit::Revoke { token }, None),
     };
-    app::account(&principal)?;
+    super::actor(&server, &principal, id).await?;
     let result = app::command_output(
         cells
             .command::<stored::Change>(

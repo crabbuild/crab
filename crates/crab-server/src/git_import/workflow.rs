@@ -16,7 +16,7 @@ use super::{
 use crate::{
     RepositoryAccess, RepositoryMember,
     catalog::{
-        BrowserNamespace, CatalogRecord, CatalogStore, GitImportReservation, MembershipActor,
+        AccountActor, BrowserNamespace, CatalogRecord, CatalogStore, GitImportReservation,
         PullMirror, RepositoryApplicationState, RepositoryBaseline,
     },
     repository::{
@@ -37,7 +37,6 @@ pub(super) async fn run_import(
     job: Arc<jobs::Writer>,
     request: ValidatedImport,
     account: ImportAccount,
-    id: Uuid,
 ) {
     let finished = CancellationToken::new();
     let cancellation = server.cancellation.child_token();
@@ -45,8 +44,7 @@ pub(super) async fn run_import(
         let result = async {
             job.update(jobs::State::Running, "Checking import progress")
                 .await?;
-            let catalog = server.catalog().ok_or(ImportError::Unavailable)?;
-            let repository_id = account.jobs(catalog.root()).repository_id(id);
+            let repository_id = job.repository_id().await;
             import_repository(
                 &server,
                 &context,
@@ -484,6 +482,16 @@ pub(super) async fn open_destination(
         .initialize_git(record, &snapshot.default_branch, true)
         .await
         .map_err(ImportError::Catalog)?;
+    // Receive checks locks before committing the first ref. Prepare only this
+    // unpublished reservation after its capsule root owns the prefix; retained
+    // lock state still requires explicit drained preparation.
+    crate::server::identity_preparation::resources::initialize_repository(
+        catalog,
+        record.id,
+        RepositoryApplicationState::GitImportPending,
+    )
+    .await
+    .map_err(ImportError::Setup)?;
     crate::repository::catalog::materialize_record(catalog, record)
         .await
         .map(Arc::new)
@@ -625,35 +633,30 @@ pub(super) async fn reserve_destination(
     let personal_admin = server.auth.is_some()
         && matches!(
             &namespace,
-            BrowserNamespace::Personal(_) | BrowserNamespace::ManagedPersonal { .. }
+            BrowserNamespace::Unmanaged(_) | BrowserNamespace::ManagedPersonal { .. }
         );
-    let reserve = |creator: Option<crate::auth::Identity>| async move {
+    let reserve = |creator: Option<(AccountActor, String)>| async move {
         job.verify().await?;
         account.check(server).await?;
         let members = creator
             .iter()
-            .map(|actor| RepositoryMember {
-                subject: actor.subject.clone(),
-                name: actor.name.trim().into(),
-                access: RepositoryAccess::Admin,
+            .map(|(actor, name)| {
+                Ok(RepositoryMember {
+                    account: actor.authority.account().ok_or(ImportError::NotFound)?,
+                    name: name.trim().into(),
+                    access: RepositoryAccess::Admin,
+                })
             })
-            .collect();
-        let actor = creator.as_ref().unwrap_or(&account.identity);
+            .collect::<Result<Vec<_>, ImportError>>()?;
+        let actor = creator.as_ref().map_or(&account.actor, |(actor, _)| actor);
         catalog
-            .reserve_git_import(
-                namespace,
-                reservation,
-                MembershipActor {
-                    issuer: actor.issuer.clone(),
-                    subject: actor.subject.clone(),
-                },
-                members,
-            )
+            .reserve_git_import(namespace, reservation, actor.clone(), members)
             .await
             .map_err(ImportError::Catalog)
     };
     let Some(destination) = account.organization else {
-        let creator = personal_admin.then(|| account.identity.clone());
+        let creator =
+            personal_admin.then(|| (account.actor.clone(), account.identity.name.clone()));
         return reserve(creator).await;
     };
     with_ruleset_lease(
@@ -672,7 +675,20 @@ pub(super) async fn reserve_destination(
                         .map_err(ImportError::organization)?
                         .is_some()
                 {
-                    creator_identity = creator.member_identity;
+                    creator_identity = creator.member_identity.map(|identity| {
+                        (
+                            AccountActor {
+                                authority: crate::auth::AccountAuthority::Account {
+                                    account: creator.actor,
+                                },
+                                identity: crate::catalog::MembershipActor {
+                                    issuer: identity.issuer,
+                                    subject: identity.subject,
+                                },
+                            },
+                            identity.name,
+                        )
+                    });
                 }
                 if cancel.is_cancelled() {
                     return Err(ImportError::Cancelled);

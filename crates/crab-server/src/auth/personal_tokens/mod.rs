@@ -19,14 +19,14 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use super::{
-    AuthError, Authentication, Identity, Principal,
-    account_credentials::{Credential, Issuance, Issued, expired, manager},
+    AuthError, Authentication, Identity, IdentityContext, Principal,
+    account_credentials::{Credential, CredentialIssuer, Issuance, Issued, expired, manager},
     key, now_epoch,
 };
 use crate::{RepositoryAccess, server::Server};
 
 const PREFIX: &str = "crab_pat_";
-const RECORD_FORMAT: u8 = 1;
+const RECORD_FORMAT: u8 = 4;
 
 /// A GitHub classic OAuth scope that Crab enforces or explicitly accepts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize, Serialize)]
@@ -77,14 +77,26 @@ impl Scope {
 
 /// A verified token bound to one account and request.
 pub(crate) struct PersonalToken {
+    capture: super::CredentialCapture,
     identity: Identity,
     scopes: BTreeSet<Scope>,
-    expires_at: u64,
 }
 
 impl PersonalToken {
+    pub(in crate::auth) fn capture(&self) -> &super::CredentialCapture {
+        &self.capture
+    }
+
+    pub(super) fn identity_context(&self) -> &IdentityContext {
+        &self.capture.identity
+    }
+
+    pub(super) fn account(&self) -> Uuid {
+        self.capture.account
+    }
+
     pub(super) fn active(&self) -> bool {
-        now_epoch().is_ok_and(|now| now < self.expires_at)
+        !self.capture.account.is_nil() && now_epoch().is_ok_and(|now| now < self.capture.expires_at)
     }
 
     pub(super) fn identity(&self) -> &Identity {
@@ -113,20 +125,23 @@ impl PersonalToken {
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct StoredToken {
+pub(super) struct StoredToken {
     format: u8,
     id: Uuid,
+    account: Uuid,
     digest: String,
     issuer: String,
     subject: String,
     // The issuing session's display name, recorded as attribution fallback
     // like other credentials; Directory profiles still supply public names.
     account_name: String,
+    context: IdentityContext,
     name: String,
     scopes: BTreeSet<Scope>,
     created_at: u64,
     expires_at: u64,
     account_revision: u64,
+    provisioning_revision: u64,
 }
 
 /// What an account sees about one of its tokens; the secret is never stored.
@@ -154,19 +169,36 @@ impl From<&StoredToken> for TokenSummary {
 }
 
 impl Credential for StoredToken {
-    const RECORDS: &'static str = "personal-tokens";
-    const INDEX: &'static str = "identity-personal-tokens";
-    const INDEX_CONTEXT: &'static str = "crab identity personal tokens v1";
+    const RECORDS: &'static str = "connection-personal-tokens";
+    const INDEX: &'static str = "connection-personal-token-index";
+
+    fn personal_credential(&self) -> super::PersonalCredential {
+        super::PersonalCredential::PersonalToken { id: self.id }
+    }
+    fn repository_ceiling(&self) -> Option<RepositoryAccess> {
+        self.scopes
+            .contains(&Scope::Repo)
+            .then_some(RepositoryAccess::Admin)
+    }
+    fn organization_read(&self) -> bool {
+        self.scopes.contains(&Scope::ReadOrg)
+    }
+    fn capture_material(&self) -> Result<Vec<u8>, serde_json::Error> {
+        serde_json::to_vec(&(&self.scopes, &self.digest))
+    }
 
     fn issued(&self) -> Issued<'_> {
         Issued {
             current: self.format == RECORD_FORMAT,
             id: self.id,
+            account: self.account,
             issuer: &self.issuer,
             subject: &self.subject,
+            context: &self.context,
             created_at: self.created_at,
             expires_at: self.expires_at,
             account_revision: self.account_revision,
+            provisioning_revision: self.provisioning_revision,
         }
     }
 }
@@ -184,31 +216,40 @@ fn parse(token: &str) -> Option<Uuid> {
 impl Authentication {
     /// Verifies a presented token against its record and the account's
     /// current lifecycle revision.
-    pub(super) async fn verify_personal_token(&self, token: &str) -> Option<Principal> {
-        let record: StoredToken = self
-            .state
-            .live_credential(self.issuer(), parse(token)?)
-            .await
-            .ok()??;
+    pub(super) async fn verify_personal_token(
+        &self,
+        token: &str,
+    ) -> Result<Option<Principal>, AuthError> {
+        let Some(id) = parse(token) else {
+            return Ok(None);
+        };
+        let Some(record) = self.state.live_credential::<StoredToken>(id).await? else {
+            return Ok(None);
+        };
         // `blake3::Hash` equality is constant time.
-        if blake3::Hash::from_hex(&record.digest).ok()? != blake3::Hash::from_bytes(key(token)) {
-            return None;
+        if blake3::Hash::from_hex(&record.digest).ok() != Some(blake3::Hash::from_bytes(key(token)))
+        {
+            return Ok(None);
         }
+        let Some(capture) = super::CredentialCapture::from_record(&record, &self.cursor_key())?
+        else {
+            return Ok(None);
+        };
         let token = PersonalToken {
+            capture,
             identity: Identity {
                 issuer: record.issuer,
                 subject: record.subject,
                 name: record.account_name,
             },
             scopes: record.scopes,
-            expires_at: record.expires_at,
         };
-        Some(Principal::token(Arc::new(token)))
+        Ok(Some(Principal::token(Arc::new(token))))
     }
 
     async fn create_personal_token(
         &self,
-        identity: &Identity,
+        issuer: &CredentialIssuer<'_>,
         request: CreateRequest,
     ) -> Result<Created, AuthError> {
         let scopes: BTreeSet<Scope> = request
@@ -218,31 +259,37 @@ impl Authentication {
             .collect::<Result<_, _>>()?;
         let Issuance {
             id,
+            account,
             issuer,
             subject,
             account_name,
+            context,
             name,
             created_at,
             expires_at,
             account_revision,
+            provisioning_revision,
         } = self
             .state
-            .issue::<StoredToken>(identity, &request.name, request.expires_in_days)
+            .issue::<StoredToken>(issuer, &request.name, request.expires_in_days)
             .await?;
         let secret = blake3::Hash::from_bytes(rand::random());
         let token = format!("{PREFIX}{}.{secret}", id.simple());
         let record = StoredToken {
             format: RECORD_FORMAT,
             id,
+            account,
             digest: blake3::Hash::from_bytes(key(&token)).to_hex().to_string(),
             issuer,
             subject,
             account_name,
+            context,
             name,
             scopes,
             created_at,
             expires_at,
             account_revision,
+            provisioning_revision,
         };
         self.state.store_credential(&record).await?;
         Ok(Created {
@@ -280,10 +327,10 @@ async fn list(
     State(server): State<Arc<Server>>,
     Extension(principal): Extension<Principal>,
 ) -> Result<Json<Vec<TokenSummary>>, AuthError> {
-    let (auth, identity) = manager(&server, &principal)?;
+    let (auth, issuer) = manager(&server, &principal).await?;
     let tokens = auth
         .state
-        .list_credentials::<StoredToken>(&identity)
+        .list_credentials::<StoredToken>(issuer.account())
         .await?;
     Ok(Json(tokens.iter().map(TokenSummary::from).collect()))
 }
@@ -293,8 +340,8 @@ async fn create(
     Extension(principal): Extension<Principal>,
     Json(request): Json<CreateRequest>,
 ) -> Result<(StatusCode, Json<Created>), AuthError> {
-    let (auth, identity) = manager(&server, &principal)?;
-    let created = auth.create_personal_token(&identity, request).await?;
+    let (auth, issuer) = manager(&server, &principal).await?;
+    let created = auth.create_personal_token(&issuer, request).await?;
     Ok((StatusCode::CREATED, Json(created)))
 }
 
@@ -303,9 +350,12 @@ async fn revoke(
     Extension(principal): Extension<Principal>,
     Path(id): Path<Uuid>,
 ) -> Result<StatusCode, AuthError> {
-    let (auth, identity) = manager(&server, &principal)?;
+    let (auth, issuer) = manager(&server, &principal).await?;
     auth.state
-        .revoke_credential::<StoredToken>(&identity, id)
+        .revoke_credential::<StoredToken>(issuer.account(), id)
         .await?;
     Ok(StatusCode::NO_CONTENT)
 }
+
+#[cfg(test)]
+mod tests;

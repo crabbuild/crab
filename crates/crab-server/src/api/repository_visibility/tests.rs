@@ -76,7 +76,7 @@ async fn public_visibility_grants_anonymous_code_and_discussion_reads_until_revo
             owner,
             "library",
             vec![RepositoryMember {
-                subject: "bob-id".into(),
+                account: h.account_id("bob-id").await,
                 name: "Bob".into(),
                 access: RepositoryAccess::Admin,
             }],
@@ -175,9 +175,7 @@ async fn public_visibility_grants_anonymous_code_and_discussion_reads_until_revo
         .unwrap()
         .repository(Uuid::parse_str(id).unwrap())
         .unwrap();
-    use crate::cells::repository::{
-        CreatePull, CreatePullInput, CreatePullOutcome, RepositoryAuthor,
-    };
+    use crate::cells::repository::{CreatePull, CreatePullInput, CreatePullOutcome};
     let fork_pull = cell
         .client
         .command::<CreatePull>(
@@ -185,11 +183,7 @@ async fn public_visibility_grants_anonymous_code_and_discussion_reads_until_revo
             crate::app::mutation_identity().unwrap(),
             CreatePullInput {
                 submission_id: *Uuid::now_v7().as_bytes(),
-                author: RepositoryAuthor {
-                    issuer: h.provider.issuer.to_string(),
-                    subject: "alice-id".into(),
-                    name: "Alice".into(),
-                },
+                author: h.repository_actor("alice-id", "Alice").await,
                 title: "Previously linked pull".into(),
                 body: "Published discussion".into(),
                 base_ref: "refs/heads/main".into(),

@@ -22,7 +22,7 @@ pub(super) async fn list(
 ) -> Result<Json<Collection>> {
     let repo = app::repository(&server, &principal, &route)?;
     let scope = Scope {
-        identity: app::account(&principal)?,
+        account: app::registered_account(&server, &principal).await?,
         repository: repo.id,
     };
     app::membership(&server, &principal, &repo).await?;
@@ -32,7 +32,7 @@ pub(super) async fn list(
             .query::<ListViews>(Address::Directory, None, scope)
             .await,
     )?;
-    app::account(&principal)?;
+    app::registered_account(&server, &principal).await?;
     app::membership(&server, &principal, &repo).await?;
     Ok(Json(views))
 }
@@ -44,7 +44,7 @@ pub(super) async fn replace(
 ) -> Result<Json<Collection>> {
     let repo = app::repository(&server, &principal, &route)?;
     let scope = Scope {
-        identity: app::account(&principal)?,
+        account: app::registered_account(&server, &principal).await?,
         repository: repo.id,
     };
     app::membership(&server, &principal, &repo).await?;
@@ -60,7 +60,7 @@ pub(super) async fn replace(
             )
             .await,
     )?;
-    app::account(&principal)?;
+    app::registered_account(&server, &principal).await?;
     app::membership(&server, &principal, &repo).await?;
     match result {
         Outcome::Saved(views) => Ok(Json(views)),

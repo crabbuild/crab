@@ -15,12 +15,9 @@ use super::may_read;
 use crate::{
     app::{self, Error, Result},
     auth::Principal,
-    cells::{
-        directory::IdentityKey,
-        repository::collaboration::{
-            Subject,
-            watches::{SelectedThread, ThreadOutcome, ThreadSelection, UnsubscribeDiscussions},
-        },
+    cells::repository::collaboration::{
+        Subject,
+        watches::{SelectedThread, ThreadOutcome, ThreadSelection, UnsubscribeDiscussions},
     },
     server::Server,
 };
@@ -66,7 +63,7 @@ pub(in crate::api::notifications) async fn apply(
     input: std::result::Result<Json<Request>, JsonRejection>,
 ) -> Result<Json<Response>> {
     let Json(Request { items }) = input.map_err(Error::Body)?;
-    let actor = app::account(&principal)?;
+    let actor = crate::api::notifications::account(&server, &principal).await?;
     if !(1..=50).contains(&items.len()) {
         return Err(Error::Invalid("Select 1–50 discussions per request"));
     }
@@ -90,7 +87,7 @@ pub(in crate::api::notifications) async fn apply(
 
     let batches: Vec<_> = stream::iter(grouped)
         .map(|(id, items)| {
-            let (server, principal, actor) = (&server, &principal, actor.clone());
+            let (server, principal, actor) = (&server, &principal, actor);
             async move {
                 let statuses = match unsubscribe(server, principal, actor, id, &items).await {
                     Ok(statuses) => statuses,
@@ -119,7 +116,7 @@ pub(in crate::api::notifications) async fn apply(
 async fn unsubscribe(
     server: &Server,
     principal: &Principal,
-    actor: IdentityKey,
+    actor: Uuid,
     id: Uuid,
     items: &[(usize, Item)],
 ) -> Result<Vec<Status>> {

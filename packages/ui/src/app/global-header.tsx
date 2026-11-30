@@ -60,7 +60,7 @@ import {
   TooltipContent,
   TooltipTrigger,
 } from "@/components/ui/tooltip";
-import { signInHref } from "@/features/auth/sign-in";
+import { signInHref } from "@/features/auth/navigation";
 import { NotificationLink } from "@/features/notifications";
 import { navigate, useRequest, type Repository } from "@/lib/api";
 import type { AvatarConfig, Organization, Session } from "@/lib/contracts";

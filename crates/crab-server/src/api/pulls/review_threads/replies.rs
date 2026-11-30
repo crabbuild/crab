@@ -1,3 +1,4 @@
+use crate::cells::repository::RepositoryActor;
 use std::sync::Arc;
 
 use axum::{
@@ -14,7 +15,7 @@ use super::{MAX_NUMBER, load_pull, same_author, storage, validate_text};
 use crate::{
     api::{profiles::attribution::Authors, reactions},
     app::{self, Error, Result},
-    auth::{Identity, Principal},
+    auth::Principal,
     cells::repository::collaboration::Target,
     server::Server,
 };
@@ -48,7 +49,7 @@ struct ReplyEdit {
 fn reply_view(
     authors: &Authors,
     reply: &storage::PullReviewReply,
-    actor: &Identity,
+    actor: &RepositoryActor,
     reactions: &reactions::View,
 ) -> Value {
     json!({
@@ -94,7 +95,7 @@ async fn list_replies(
 ) -> Result<Json<Value>> {
     let repo = app::repository(&server, &principal, &(owner, name))?;
     let repo = repo.as_ref();
-    let actor = app::actor(&principal)?;
+    let actor = app::repository_actor(&principal)?;
     let pull = load_pull(&server, repo, app::number(id)?).await?;
     let page = storage::replies(
         &server,
@@ -117,7 +118,7 @@ async fn list_replies(
             number: reply.number,
         })
         .collect();
-    let reactions = reactions::read(&server, repo, &actor, targets).await?;
+    let reactions = reactions::read(&server, repo, Some(&actor), targets).await?;
     let authors =
         Authors::load(&server, &principal, page.0.iter().map(|item| &item.author)).await?;
     app::membership(&server, &principal, repo).await?;
@@ -137,7 +138,7 @@ async fn create_reply(
     let repo = repo.as_ref();
     let Json(input) = input?;
     validate_text(&input.body, true)?;
-    let actor = app::actor(&principal)?;
+    let actor = app::repository_actor(&principal)?;
     let pull = load_pull(&server, repo, app::number(id)?).await?;
     let thread = app::number(thread)?;
     let request_id = app::submission(&input.request_id)?;
@@ -150,7 +151,7 @@ async fn create_reply(
         let reaction = reactions::one(
             &server,
             repo,
-            &actor,
+            Some(&actor),
             Target::PullReply {
                 pull: pull.number,
                 thread,
@@ -181,7 +182,7 @@ async fn create_reply(
     let reaction = reactions::one(
         &server,
         repo,
-        &actor,
+        Some(&actor),
         Target::PullReply {
             pull: pull.number,
             thread,
@@ -204,7 +205,7 @@ async fn reply_detail(
 ) -> Result<Json<Value>> {
     let repo = app::repository(&server, &principal, &(owner, name))?;
     let repo = repo.as_ref();
-    let actor = app::actor(&principal)?;
+    let actor = app::repository_actor(&principal)?;
     let pull = load_pull(&server, repo, app::number(id)?).await?;
     let reply = storage::reply(
         &server,
@@ -218,7 +219,7 @@ async fn reply_detail(
     let reaction = reactions::one(
         &server,
         repo,
-        &actor,
+        Some(&actor),
         Target::PullReply {
             pull: pull.number,
             thread,
@@ -241,7 +242,7 @@ async fn edit_reply(
     let repo = repo.as_ref();
     let Json(input) = input?;
     validate_text(&input.body, true)?;
-    let actor = app::actor(&principal)?;
+    let actor = app::repository_actor(&principal)?;
     let pull = load_pull(&server, repo, app::number(id)?).await?;
     let reply = storage::update_reply(
         &server,
@@ -258,7 +259,7 @@ async fn edit_reply(
     let reaction = reactions::one(
         &server,
         repo,
-        &actor,
+        Some(&actor),
         Target::PullReply {
             pull: pull.number,
             thread,

@@ -1,14 +1,10 @@
 use super::*;
 
-pub(super) fn same_author(left: &RepositoryAuthor, right: &RepositoryAuthor) -> bool {
-    left.issuer == right.issuer && left.subject == right.subject
-}
-
 pub(super) fn validate_create_thread(
     input: &CreatePullReviewThreadInput,
 ) -> crate::cells::Result<()> {
     validate_number(input.pull)?;
-    validate_author(&input.author)?;
+    actors::validate(&input.author)?;
     validate_body(&input.body, true)?;
     validate_oid(&input.base_oid)?;
     validate_oid(&input.head_oid)?;
@@ -135,7 +131,7 @@ pub(super) fn validate_suggested_text(value: Option<&str>) -> crate::cells::Resu
 pub(super) fn validate_thread_record(record: &PullReviewThreadRecord) -> crate::cells::Result<()> {
     validate_number(record.pull)?;
     validate_number(record.number)?;
-    validate_author(&record.author)?;
+    actors::validate(&record.author)?;
     validate_body(&record.body, true)?;
     validate_suggested_text(record.suggested_text.as_deref())?;
     validate_oid(&record.base_oid)?;
@@ -163,7 +159,7 @@ pub(super) fn validate_thread_record(record: &PullReviewThreadRecord) -> crate::
         ));
     }
     if let Some(author) = &record.resolved_by {
-        validate_author(author)?;
+        actors::validate(author)?;
     }
     Ok(())
 }

@@ -43,7 +43,7 @@ impl Status {
             state: record.state,
             updated_at: record.created_at_ms,
             evidence: include_evidence.then_some(Evidence {
-                author: record.author.name,
+                author: record.author.attribution.name,
                 description: record.description,
                 target_url: record.target_url,
             }),
@@ -73,7 +73,7 @@ impl Run {
             conclusion: record.conclusion,
             updated_at: record.updated_at_ms,
             evidence: include_evidence.then_some(Evidence {
-                author: record.author.name,
+                author: record.author.attribution.name,
                 description: Some(record.output_title),
                 target_url: record.details_url,
             }),
@@ -169,7 +169,7 @@ fn reports(
         .into_iter()
         .filter(|run| {
             let name = run.name.to_lowercase();
-            integrations::github_connection(&run.author.issuer, &run.author.subject).is_none()
+            integrations::github_connection(run.author.authority).is_none()
                 && names.contains(&name)
                 && seen.insert(name)
         })

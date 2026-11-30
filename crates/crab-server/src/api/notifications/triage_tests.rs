@@ -229,7 +229,8 @@ async fn saved_threads_survive_history_eviction_and_done_tracks_the_seen_activit
     .error_for_status()
     .unwrap();
     let mut members = repo.config.members.clone();
-    members.retain(|member| member.subject != "bob-id");
+    let bob_account = h.account_id("bob-id").await;
+    members.retain(|member| member.account != bob_account);
     h.server
         .catalog()
         .unwrap()
@@ -362,11 +363,10 @@ async fn native_browser_saves_completes_and_restores_an_inbox_conversation() {
         ])
         .await;
     browser
-        .run(&[
-            "select",
-            "select[aria-label='Bulk notification action']",
+        .choose_select(
+            "button[role=combobox][aria-label='Bulk notification action']",
             "done",
-        ])
+        )
         .await;
     click("button", "Apply to selected").await;
     browser

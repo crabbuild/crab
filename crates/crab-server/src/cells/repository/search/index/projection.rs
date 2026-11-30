@@ -39,7 +39,7 @@ pub(super) fn refresh(context: &Transaction<'_>, subject: Subject) -> crate::cel
         ),
     };
     let query = format!(
-        "SELECT title, body, state, label_ids, assignees, created_at_ms, updated_at_ms, author_issuer, author_subject FROM {table} WHERE number = ?"
+        "SELECT title, body, state, label_ids, assignees, created_at_ms, updated_at_ms, author_issuer, author_subject, author_name FROM {table} WHERE number = ?"
     );
     let rows = context.sql(&SqlBatch {
         statements: vec![statement(&query, vec![integer(subject.number)?])],
@@ -58,7 +58,16 @@ pub(super) fn refresh(context: &Transaction<'_>, subject: Subject) -> crate::cel
     let updated = result_u64_from_row(row, 6)?;
     let issuer = result_text(row, 7)?;
     let subject_key = result_text(row, 8)?;
-    let author_identity = super::super::people::identity(&issuer, &subject_key)?;
+    let author = crate::cells::repository::actors::load(
+        context,
+        &crate::cells::repository::actors::ActorAddress::Resource { target },
+        &crate::cells::repository::RepositoryAuthor {
+            issuer,
+            subject: subject_key,
+            name: result_text(row, 9)?,
+        },
+    )?;
+    let author_identity = crate::cells::repository::actors::identity(author.authority)?;
     let draft = subject.kind == SubjectKind::Pull
         && crate::cells::repository::pulls::readiness::load(context, subject.number)?
             == crate::cells::repository::PullReadiness::Draft;

@@ -369,7 +369,7 @@ pub(crate) async fn inherited_rulesets(server: &Server, repo: &Repository) -> Re
 pub(crate) async fn check_rename(
     server: &Server,
     record: &crate::catalog::CatalogRecord,
-    administrator: crate::cells::directory::IdentityKey,
+    administrator: crate::auth::AccountAuthority,
 ) -> Result<()> {
     use crate::cells::{Address, organization::rulesets::NameProtection};
 
@@ -392,7 +392,10 @@ pub(crate) async fn check_rename(
     if protections.iter().any(Vec::is_empty) {
         return Err(Error::RepositoryNameProtected);
     }
-    let grant = super::access::organization_grants_for_identity(
+    let administrator = super::access::authority_account(server, administrator)
+        .await?
+        .ok_or(Error::NotFound)?;
+    let grant = super::access::organization_grants_for_account(
         server,
         administrator,
         [(organization, true)].into(),
@@ -509,7 +512,6 @@ impl RefPolicy {
         server: &Server,
         repo: &Repository,
         grant: &crate::app::Membership,
-        actor: &crate::auth::Identity,
         reference: &str,
     ) -> Result<ReviewDismissalPolicy> {
         let default_ref = self.default_ref(repo).await?;
@@ -521,14 +523,7 @@ impl RefPolicy {
                 .any(|entry| matches!(entry, ReviewDismissalActor::User { .. }))
         });
         let actor_id = if allows_user {
-            super::access::actor_id(
-                server,
-                crate::cells::directory::IdentityKey {
-                    issuer: actor.issuer.clone(),
-                    subject: actor.subject.clone(),
-                },
-            )
-            .await?
+            super::access::credential_account(server, &grant.principal).await?
         } else {
             None
         };

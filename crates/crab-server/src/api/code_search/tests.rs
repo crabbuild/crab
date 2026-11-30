@@ -1,5 +1,9 @@
 use super::*;
-use crate::tests::{git, http::Harness};
+use crate::tests::{
+    git,
+    git::push_workspace_fixture,
+    http::{Harness, search::searchable_repository},
+};
 use reqwest::Method;
 use serde_json::{Value, json};
 
@@ -119,7 +123,8 @@ async fn code_search_pins_its_pages_and_requires_current_repository_access() {
 
     let catalog = h.server.catalog().unwrap();
     let mut access = catalog.membership("team", "private").await.unwrap().members;
-    access.retain(|member| member.subject != "bob-id");
+    let bob_account = h.account_id("bob-id").await;
+    access.retain(|member| member.account != bob_account);
     catalog
         .set_members("team", "private", access, true)
         .await
@@ -129,57 +134,6 @@ async fn code_search_pins_its_pages_and_requires_current_repository_access() {
         StatusCode::NOT_FOUND
     );
     h.close().await;
-}
-
-async fn searchable_repository(
-    h: &Harness,
-    account: &str,
-    owner: &str,
-    name: &str,
-    files: impl IntoIterator<Item = (String, String)>,
-) -> (tempfile::TempDir, url::Url, String) {
-    let token: Value = h
-        .write(
-            Method::POST,
-            "/api/git-token",
-            account,
-            json!({"owner":owner,"repository":name,"access":"write"}),
-        )
-        .await
-        .error_for_status()
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    let mut remote = url::Url::parse(&format!("{}/git/{owner}/{name}.git", h.origin)).unwrap();
-    remote.set_username("crab").unwrap();
-    remote.set_password(token["token"].as_str()).unwrap();
-    let source = tempfile::tempdir().unwrap();
-    let path = source.path();
-    git::success(
-        path,
-        &["init", "--initial-branch=main", "--object-format=sha1", "."],
-    )
-    .await;
-    for (filename, data) in files {
-        let file = path.join(filename);
-        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
-        std::fs::write(file, data).unwrap();
-    }
-    git::success(path, &["add", "."]).await;
-    git::success(path, &["commit", "-m", "Make code searchable"]).await;
-    push_workspace_fixture(path, &remote).await;
-    let oid = git::success(path, &["rev-parse", "HEAD"]).await;
-    (source, remote, oid)
-}
-
-async fn push_workspace_fixture(path: &std::path::Path, remote: &url::Url) {
-    let result = git::git(path, &["push", remote.as_str(), "main"]).await;
-    assert!(
-        result.status.success(),
-        "Fixture push failed: {}",
-        String::from_utf8_lossy(&result.stderr).replace(remote.password().unwrap(), "[redacted]")
-    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -233,7 +187,8 @@ async fn workspace_search_pins_current_repository_and_invalidates_pages_after_re
     let remove_reader = async |repo: &str| {
         let catalog = h.server.catalog().unwrap();
         let mut access = catalog.membership("team", repo).await.unwrap().members;
-        access.retain(|member| member.subject != "bob-id");
+        let bob_account = h.account_id("bob-id").await;
+        access.retain(|member| member.account != bob_account);
         catalog
             .set_members("team", repo, access, true)
             .await
@@ -447,7 +402,8 @@ async fn code_search_qualifiers_filter_pinned_results_without_widening_access() 
         .await
         .unwrap()
         .members;
-    members.retain(|member| member.subject != "bob-id");
+    let bob_account = h.account_id("bob-id").await;
+    members.retain(|member| member.account != bob_account);
     catalog
         .set_members("team", "restricted", members, true)
         .await
@@ -1110,7 +1066,8 @@ async fn boolean_code_search_agrees_between_git_and_the_index_and_respects_scope
         .await
         .unwrap()
         .members;
-    members.retain(|member| member.subject != "bob-id");
+    let bob_account = h.account_id("bob-id").await;
+    members.retain(|member| member.account != bob_account);
     catalog
         .set_members("team", "restricted", members, true)
         .await

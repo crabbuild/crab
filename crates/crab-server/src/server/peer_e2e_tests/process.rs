@@ -30,6 +30,7 @@ pub(super) struct ProcessFixture {
     binary: PathBuf,
     pub(super) local: tempfile::TempDir,
     pub(super) provider: Arc<Provider>,
+    pub(super) bob: Uuid,
     pub(super) client: Client,
     pub(super) first: Replica,
     pub(super) second: Replica,
@@ -55,20 +56,6 @@ impl ProcessFixture {
         std::fs::write(&state_key, [42_u8; 32]).unwrap();
         std::fs::write(&scim_key, TEST_SCIM_TOKEN).unwrap();
         let members = local.path().join("members.toml");
-        std::fs::write(
-            &members,
-            r#"
-[[members]]
-subject = "alice-id"
-name = "Alice"
-access = "admin"
-[[members]]
-subject = "bob-id"
-name = "Bob"
-access = "read"
-"#,
-        )
-        .unwrap();
 
         let listeners: [TcpListener; 4] =
             std::array::from_fn(|_| TcpListener::bind("127.0.0.1:0").unwrap());
@@ -122,6 +109,56 @@ scim_token_file = {scim_key:?}
         let second = config("second", api_b, management_b, &origin_b);
         drop(listeners);
 
+        let client = Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .no_proxy()
+            .timeout(Duration::from_secs(15))
+            .build()
+            .unwrap();
+        // Grants must use IDs allocated by this deployment's real Directory.
+        // Bootstrap it without repositories, drain, then create the catalog.
+        let bootstrap = start(&binary, &first.config, &client, &first.origin).await;
+        run(server_command(&binary, &first.config).args(["cells", "initialize-directory"])).await;
+        let identities = local.path().join("identities.json");
+        std::fs::write(
+            &identities,
+            serde_json::to_vec(&json!([
+                {"issuer":provider.issuer,"subject":"alice-id"},
+                {"issuer":provider.issuer,"subject":"bob-id"},
+            ]))
+            .unwrap(),
+        )
+        .unwrap();
+        let accounts: Value = serde_json::from_str(
+            &run(server_command(&binary, &first.config)
+                .args(["cells", "register-accounts", "--identities-file"])
+                .arg(&identities))
+            .await,
+        )
+        .unwrap();
+        let ids: Vec<Uuid> = serde_json::from_value(accounts["ids"].clone()).unwrap();
+        let [alice, bob] = ids.as_slice() else {
+            panic!("expected two fixture Directory accounts");
+        };
+        let (alice, bob) = (*alice, *bob);
+        assert!(!alice.is_nil() && !bob.is_nil() && alice != bob);
+        stop(bootstrap).await;
+        std::fs::write(
+            &members,
+            format!(
+                r#"
+[[members]]
+account = "{alice}"
+name = "Alice"
+access = "admin"
+[[members]]
+account = "{bob}"
+name = "Bob"
+access = "read"
+"#,
+            ),
+        )
+        .unwrap();
         run(server_command(&binary, &first.config)
             .args([
                 "repository",
@@ -136,16 +173,11 @@ scim_token_file = {scim_key:?}
             ])
             .arg(&members))
         .await;
-        let client = Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .no_proxy()
-            .timeout(Duration::from_secs(15))
-            .build()
-            .unwrap();
         Self {
             binary,
             local,
             provider,
+            bob,
             client,
             first,
             second,

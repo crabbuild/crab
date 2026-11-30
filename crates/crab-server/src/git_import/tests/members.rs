@@ -1,12 +1,5 @@
 use super::*;
-use crate::{
-    cells::{
-        Address,
-        directory::{IdentityKey, RegisterAccounts},
-    },
-    git_import::workflow::reserve_destination,
-    tests::http::organizations::bootstrap,
-};
+use crate::{git_import::workflow::reserve_destination, tests::http::organizations::bootstrap};
 use reqwest::Method;
 
 #[tokio::test(flavor = "multi_thread")]
@@ -19,20 +12,9 @@ async fn member_import_preserves_destination_policy_and_creator_during_owner_rec
         .mark_cell_ready(h.server.repositories.values()[0].id)
         .await
         .unwrap();
-    let (organization, _, bob_actor) = bootstrap(&h).await;
-    let cells = h.server.cells().unwrap();
-    let peer_actor = cells
-        .command::<RegisterAccounts>(
-            Address::Directory,
-            app::mutation_identity().unwrap(),
-            vec![IdentityKey {
-                issuer: h.provider.issuer.clone(),
-                subject: "outsider-id".into(),
-            }],
-        )
-        .await
-        .unwrap()
-        .output[0];
+    let (organization, alice_actor, bob_actor) = bootstrap(&h).await;
+    h.login_identity("outsider-id", "Peer").await;
+    let peer_actor = h.account_id("outsider-id").await;
     let alice = h.login().await;
     *h.provider.mode.lock().await = "member".into();
     let bob = h.login().await;
@@ -114,7 +96,7 @@ async fn member_import_preserves_destination_policy_and_creator_during_owner_rec
     let auth = h.server.auth.as_ref().unwrap();
     let mut headers = axum::http::HeaderMap::new();
     headers.insert(axum::http::header::COOKIE, alice.parse().unwrap());
-    let principal = auth.principal(&headers).await;
+    let principal = auth.principal(&headers).await.unwrap();
     let account = ImportAccount::resolve(&h.server, &principal, Some(organization))
         .await
         .unwrap();
@@ -132,7 +114,7 @@ async fn member_import_preserves_destination_policy_and_creator_during_owner_rec
     let refs = mirror_refs(&mirror, &cancellation).await.unwrap();
     let snapshot = jobs::Snapshot::new("trunk".into(), &refs);
     writer.pin(&snapshot).await.unwrap();
-    let repository_id = jobs.repository_id(id);
+    let repository_id = writer.repository_id().await;
     let record = reserve_destination(
         &h.server,
         &account,
@@ -154,7 +136,7 @@ async fn member_import_preserves_destination_policy_and_creator_during_owner_rec
     .await
     .unwrap();
     headers.insert(axum::http::header::COOKIE, bob.parse().unwrap());
-    let principal = auth.principal(&headers).await;
+    let principal = auth.principal(&headers).await.unwrap();
     let member = ImportAccount::resolve(&h.server, &principal, Some(organization))
         .await
         .unwrap()
@@ -176,6 +158,60 @@ async fn member_import_preserves_destination_policy_and_creator_during_owner_rec
     )
     .await
     .unwrap();
+    member
+        .authorize_publication(&h.server, repository_id, &snapshot, 0)
+        .await
+        .unwrap();
+    let tenant = Uuid::now_v7();
+    let private_root = format!("/internal/tenants/{tenant}");
+    let (status, created) = crate::tests::http::management::request(
+        &h.server,
+        "POST",
+        &private_root,
+        json!({"owner":{"issuer":h.provider.issuer,"subject":"alice-id"},"name":"Import tenant"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{created}");
+    let (status, bound) = crate::tests::http::management::request(
+        &h.server,
+        "POST",
+        &format!("{private_root}/organizations/{organization}"),
+        json!({"actor":alice_actor}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{bound}");
+    let (status, enrolled) = crate::tests::http::management::request(
+        &h.server,
+        "PUT",
+        &format!("{private_root}/accounts/{bob_actor}"),
+        json!({"actor":alice_actor,"expected_version":0,"active":true,"administrator":false}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{enrolled}");
+    member
+        .authorize_publication(&h.server, repository_id, &snapshot, 0)
+        .await
+        .unwrap();
+    let (status, stopped) = crate::tests::http::management::request(&h.server, "PUT", &format!("{private_root}/availability"), json!({"actor":alice_actor,"expected_revision":2,"enabled":false,"reason":"Stop already captured import worker"})).await;
+    assert_eq!(status, StatusCode::OK, "{stopped}");
+    let before = catalog.load().await.unwrap().0;
+    assert!(matches!(
+        finish_destination(
+            &h.server,
+            &catalog,
+            &writer,
+            repository_id,
+            Some(member),
+            None,
+            &snapshot
+        )
+        .await,
+        Err(ImportError::NotFound)
+    ));
+    assert_eq!(catalog.load().await.unwrap().0, before);
+    assert!(h.server.repositories.by_id(repository_id).is_none());
+    let (status, resumed) = crate::tests::http::management::request(&h.server, "PUT", &format!("{private_root}/availability"), json!({"actor":alice_actor,"expected_revision":stopped["revision"],"enabled":true,"reason":"Resume captured import worker"})).await;
+    assert_eq!(status, StatusCode::OK, "{resumed}");
     member
         .authorize_publication(&h.server, repository_id, &snapshot, 0)
         .await
@@ -222,5 +258,92 @@ async fn member_import_preserves_destination_policy_and_creator_during_owner_rec
     assert_eq!(listing["repositories"][0]["can_admin"], true);
     let imported = h.server.repositories.by_id(repository_id).unwrap();
     assert_eq!(imported.open_ref_view().await.unwrap().refs(), &refs);
+    h.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn binding_a_tenant_rejects_captured_local_import_authority_and_new_submissions() {
+    use crate::tests::http::{management::request, organizations::bootstrap_local};
+
+    let h = Harness::local().await;
+    let (organization, actor) = bootstrap_local(&h, "local-import-owner").await;
+    let local = Principal::local();
+    let account = ImportAccount::resolve(&h.server, &local, Some(organization))
+        .await
+        .unwrap();
+    let captured = account.organization.unwrap();
+    assert_eq!(
+        captured.role(&h.server).await.unwrap(),
+        crate::cells::organization::Role::Owner
+    );
+    let repository = Uuid::now_v7();
+    let refs = BTreeMap::new();
+    let snapshot = jobs::Snapshot::new("main".into(), &refs);
+    captured
+        .authorize_publication(&h.server, repository, &snapshot, 0)
+        .await
+        .unwrap();
+
+    // The same enrolled UUID remains a native Organization owner and Tenant
+    // administrator. Its installation-local credential must remain distinct.
+    let tenant = Uuid::now_v7();
+    let (status, initialized) = request(
+        &h.server,
+        "POST",
+        &format!("/internal/tenants/{tenant}"),
+        json!({"owner":app::account(&local).unwrap(),"name":"Tenant bound after capture"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{initialized}");
+    assert_eq!(initialized["administrator"], json!(actor));
+    let (status, binding) = request(
+        &h.server,
+        "POST",
+        &format!("/internal/tenants/{tenant}/organizations/{organization}"),
+        json!({"actor":actor}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{binding}");
+
+    assert!(matches!(
+        captured.role(&h.server).await,
+        Err(ImportError::NotFound)
+    ));
+    assert!(matches!(
+        captured
+            .validate_properties(&h.server, &BTreeMap::new())
+            .await,
+        Err(ImportError::NotFound)
+    ));
+    // Replaying an already accepted publication cannot recover local authority
+    // after the organization acquires a customer boundary.
+    assert!(matches!(
+        captured
+            .authorize_publication(&h.server, repository, &snapshot, 0)
+            .await,
+        Err(ImportError::NotFound)
+    ));
+
+    let catalog = h.server.catalog().unwrap();
+    let before = catalog.load().await.unwrap().0;
+    let job = Uuid::now_v7();
+    let response = h
+        .write(
+            Method::POST,
+            &format!("/api/organizations/{organization}/repositories/imports/git"),
+            "",
+            json!({"request_id":job,"source":"https://127.0.0.1:1/offline-source.git", "name":"must-not-be-reserved","visibility":"private"}),
+        )
+        .await;
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    assert_eq!(
+        response.json::<serde_json::Value>().await.unwrap()["error"]["code"],
+        "not_found"
+    );
+    assert!(matches!(
+        account.jobs(catalog.root()).status(job).await,
+        Err(ImportError::NotFound)
+    ));
+    assert_eq!(catalog.load().await.unwrap().0, before);
     h.close().await;
 }

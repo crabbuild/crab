@@ -23,15 +23,14 @@ impl Workload {
 
 #[derive(Clone, Deserialize, Serialize)]
 pub(crate) struct HistoryQuery {
-    pub issuer: String,
-    pub workload: Vec<String>,
-    pub teams: BTreeMap<uuid::Uuid, Vec<String>>,
+    pub workload: Vec<uuid::Uuid>,
+    pub teams: BTreeMap<uuid::Uuid, Vec<uuid::Uuid>>,
 }
 
 #[derive(Debug, Default, Deserialize, Serialize)]
 pub(crate) struct History {
-    pub workload: BTreeMap<String, Workload>,
-    pub teams: BTreeMap<uuid::Uuid, BTreeMap<String, u64>>,
+    pub workload: BTreeMap<uuid::Uuid, Workload>,
+    pub teams: BTreeMap<uuid::Uuid, BTreeMap<uuid::Uuid, u64>>,
 }
 
 impl History {
@@ -73,7 +72,7 @@ impl Read for ReadHistory {
             super::super::super::search::index::ensure_ready(context)?;
             let since = timestamp(context.now_ms())?.saturating_sub(RECENT_WINDOW_MS);
             for subject in query.workload {
-                let load = workload(context, &query.issuer, &subject, since)?;
+                let load = workload(context, subject, since)?;
                 if load != Workload::default() {
                     history.workload.insert(subject, load);
                 }
@@ -83,8 +82,9 @@ impl Read for ReadHistory {
             let rotation = rotation_key(team);
             let mut assignments = BTreeMap::new();
             for subject in subjects {
-                let id = super::reviewer_identity_id(&query.issuer, &subject);
-                if let Some(time) = context.document::<u64>(&format!("{rotation}/last/{id}"))? {
+                if let Some(time) =
+                    context.document::<u64>(&format!("{rotation}/last-accounts/{subject}"))?
+                {
                     assignments.insert(subject, time);
                 }
             }
@@ -96,14 +96,8 @@ impl Read for ReadHistory {
     }
 }
 
-fn workload(
-    context: &Transaction<'_>,
-    issuer: &str,
-    subject: &str,
-    since: u64,
-) -> Result<Workload> {
-    let identity =
-        SqlValue::Blob(super::super::super::search::people::identity(issuer, subject)?.to_vec());
+fn workload(context: &Transaction<'_>, account: uuid::Uuid, since: u64) -> Result<Workload> {
+    let identity = SqlValue::Blob(super::super::super::search::people::account(account)?.to_vec());
     let rows = context.query(
         "SELECT COUNT(*) FROM discussion_index_reviewers r
          JOIN repository_pulls p ON p.number=r.pull
@@ -148,28 +142,23 @@ fn workload(
 pub(crate) struct Plan {
     pub algorithm: review_routing::Algorithm,
     pub reviewers: u8,
-    pub candidates: Vec<RepositoryAuthor>,
+    pub candidates: Vec<RepositoryActor>,
     // Count pending requests for eligible members who may be unavailable now.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub count_existing: Option<Vec<String>>,
+    pub count_existing: Option<Vec<uuid::Uuid>>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub keep_team: bool,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub other_workload: BTreeMap<String, Workload>,
+    pub other_workload: BTreeMap<uuid::Uuid, Workload>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub other_rotation: BTreeMap<String, u64>,
+    pub other_rotation: BTreeMap<uuid::Uuid, u64>,
 }
 
 fn rotation_key(team: uuid::Uuid) -> String {
-    format!("collaboration/v1/team-review-rotation/{team}")
+    format!("collaboration/v2/team-review-rotation/{team}")
 }
 
-fn remaining_slots(
-    context: &Transaction<'_>,
-    pull: u64,
-    issuer: &str,
-    plan: &Plan,
-) -> Result<usize> {
+fn remaining_slots(context: &Transaction<'_>, pull: u64, plan: &Plan) -> Result<usize> {
     let target = usize::from(plan.reviewers);
     let Some(subjects) = plan
         .count_existing
@@ -184,7 +173,7 @@ fn remaining_slots(
     let params = std::iter::once(Ok(integer(pull)?))
         .chain(subjects.iter().map(|subject| {
             Ok(SqlValue::Blob(
-                super::super::super::search::people::identity(issuer, subject)?.to_vec(),
+                super::super::super::search::people::account(*subject)?.to_vec(),
             ))
         }))
         .collect::<Result<Vec<_>>>()?;
@@ -200,11 +189,11 @@ fn remaining_slots(
 pub(super) fn assign(
     context: &Transaction<'_>,
     pull: &PullRecord,
-    actor: &RepositoryAuthor,
+    actor: &RepositoryActor,
     team: uuid::Uuid,
     plan: Plan,
     code_owner: bool,
-) -> Result<Vec<String>> {
+) -> Result<Vec<uuid::Uuid>> {
     use review_routing::Algorithm::{Disabled, FewestOpen};
     if plan.algorithm == Disabled
         || !(1..=review_routing::MAX_REVIEWERS).contains(&plan.reviewers)
@@ -213,7 +202,7 @@ pub(super) fn assign(
         return Err(Error::Invalid("invalid team reviewer routing plan"));
     }
     super::super::super::search::index::ensure_ready(context)?;
-    let slots = remaining_slots(context, pull.number, &actor.issuer, &plan)?;
+    let slots = remaining_slots(context, pull.number, &plan)?;
     if slots == 0 {
         return Ok(Vec::new());
     }
@@ -223,20 +212,22 @@ pub(super) fn assign(
     let mut candidates = Vec::new();
     let mut seen = std::collections::BTreeSet::new();
     for reviewer in plan.candidates {
-        validate_author(&reviewer)?;
-        let id = reviewer_id(&reviewer);
-        if reviewer.issuer != actor.issuer
-            || same_author(&reviewer, &pull.author)
+        actors::validate(&reviewer)?;
+        let account = reviewer
+            .authority
+            .account()
+            .ok_or(Error::Invalid("Routed reviewers must be accounts"))?;
+        let id = blake3::Hash::from_bytes(actors::identity(reviewer.authority)?)
+            .to_hex()
+            .to_string();
+        if same_author(&reviewer, &pull.author)
             || same_author(&reviewer, actor)
             || !seen.insert(id.clone())
-            || load(context, pull.number, &id)?.is_some()
+            || load_owner(context, pull.number, &reviewer)?.is_some()
         {
             continue;
         }
-        let identity = SqlValue::Blob(
-            super::super::super::search::people::identity(&reviewer.issuer, &reviewer.subject)?
-                .to_vec(),
-        );
+        let identity = SqlValue::Blob(actors::identity(reviewer.authority)?.to_vec());
         let reviewed = context.query(
             "SELECT 1 FROM discussion_index_reviewers WHERE pull=? AND identity=? AND reviewed=1",
             &[integer(pull.number)?, identity.clone()],
@@ -245,23 +236,19 @@ pub(super) fn assign(
             continue;
         }
         let score = if plan.algorithm == FewestOpen {
-            let mut load = workload(context, &reviewer.issuer, &reviewer.subject, since)?;
-            if let Some(other) = plan.other_workload.get(&reviewer.subject) {
+            let mut load = workload(context, account, since)?;
+            if let Some(other) = plan.other_workload.get(&account) {
                 load.add(*other);
             }
             load.score()
         } else {
             (0, 0)
         };
-        let key = format!("{rotation}/{id}");
-        let stamp = format!("{rotation}/last/{id}");
+        let key = format!("{rotation}/accounts/{account}");
+        let stamp = format!("{rotation}/last-accounts/{account}");
         let local_order = context.document::<u64>(&key)?.unwrap_or(0);
         let local_time = context.document::<u64>(&stamp)?.unwrap_or(0);
-        let remote_time = plan
-            .other_rotation
-            .get(&reviewer.subject)
-            .copied()
-            .unwrap_or(0);
+        let remote_time = plan.other_rotation.get(&account).copied().unwrap_or(0);
         candidates.push((
             (score, local_time.max(remote_time), local_order, key),
             stamp,
@@ -279,11 +266,19 @@ pub(super) fn assign(
     context.put_document(&rotation, &assigned_at)?;
     let mut selected = Vec::new();
     for ((_, _, _, key), stamp, reviewer) in candidates.into_iter().take(slots) {
-        selected.push(reviewer.subject.clone());
+        selected.push(
+            reviewer
+                .authority
+                .account()
+                .ok_or(Error::Invalid("Routed reviewers must be accounts"))?,
+        );
         project(
             context,
             pull.number,
             &Request {
+                id: blake3::Hash::from_bytes(actors::identity(reviewer.authority)?)
+                    .to_hex()
+                    .to_string(),
                 reviewer,
                 requested_by: actor.clone(),
                 code_owner,
@@ -296,4 +291,67 @@ pub(super) fn assign(
         context.put_document(&stamp, &rotation_time)?;
     }
     Ok(selected)
+}
+
+pub(in crate::cells::repository) fn prepare_rotation(
+    context: &Transaction<'_>,
+    team: uuid::Uuid,
+    reviewer_hash: &str,
+    authority: crate::auth::ActorAuthority,
+) -> Result<()> {
+    let account = authority
+        .account()
+        .ok_or(Error::Invalid("Retained routing owner must be an account"))?;
+    let address = actors::ActorAddress::Rotation {
+        team,
+        reviewer_hash: reviewer_hash.to_owned(),
+    };
+    let marker = blake3::Hash::from_hex(reviewer_hash).map_err(Error::sdk)?;
+    if actors::marker_authority(context, &address, *marker.as_bytes())? != authority {
+        return Err(Error::SchemaUnavailable);
+    }
+    let root = rotation_key(team);
+    let original = format!("collaboration/v1/team-review-rotation/{team}");
+    let order = context
+        .document::<u64>(&format!("{original}/{reviewer_hash}"))?
+        .unwrap_or(0);
+    let time = context
+        .document::<u64>(&format!("{original}/last/{reviewer_hash}"))?
+        .unwrap_or(0);
+    let counter = context.document::<u64>(&original)?.unwrap_or(0);
+    let current = context.document::<u64>(&root)?.unwrap_or(0);
+    context.put_document(&root, &counter.max(current))?;
+    for (location, value) in [
+        (format!("{root}/accounts/{account}"), order),
+        (format!("{root}/last-accounts/{account}"), time),
+    ] {
+        let current = context.document::<u64>(&location)?.unwrap_or(0);
+        context.put_document(&location, &current.max(value))?;
+    }
+    Ok(())
+}
+
+pub(in crate::cells::repository) fn rotation_ready(
+    context: &Transaction<'_>,
+    team: uuid::Uuid,
+    reviewer_hash: &str,
+    authority: crate::auth::ActorAuthority,
+) -> Result<bool> {
+    let account = authority
+        .account()
+        .ok_or(Error::Invalid("Retained routing owner must be an account"))?;
+    let root = rotation_key(team);
+    let original = format!("collaboration/v1/team-review-rotation/{team}");
+    let order = context
+        .document::<u64>(&format!("{original}/{reviewer_hash}"))?
+        .unwrap_or(0);
+    let time = context
+        .document::<u64>(&format!("{original}/last/{reviewer_hash}"))?
+        .unwrap_or(0);
+    Ok(context
+        .document::<u64>(&format!("{root}/accounts/{account}"))?
+        .is_some_and(|current| current >= order)
+        && context
+            .document::<u64>(&format!("{root}/last-accounts/{account}"))?
+            .is_some_and(|current| current >= time))
 }

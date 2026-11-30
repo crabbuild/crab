@@ -13,7 +13,7 @@ import {
   FieldLegend,
   FieldSet,
 } from "@/components/ui/field";
-import { useRequest } from "@/lib/api";
+import { privateRequest, useRequest } from "@/lib/api";
 import type { ActorProfile, OwnProfile } from "@/lib/contracts";
 
 export function ProfileForm({
@@ -35,6 +35,8 @@ export function ProfileForm({
   const submission = useSubmission();
   const latest = useRequest<OwnProfile>(
     mutation.conflict ? "/api/profile" : null,
+    undefined,
+    privateRequest,
   );
   const accept = (value: ActorProfile) => {
     setVersion(value.version);

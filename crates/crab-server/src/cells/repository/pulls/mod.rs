@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 
+use super::actors;
 use super::*;
 
 pub(crate) mod auto_merge;
@@ -97,7 +98,7 @@ impl MergeMethod {
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct PullMerge {
+pub(in crate::cells) struct StoredPullMerge {
     pub request_id: [u8; 16],
     pub author: RepositoryAuthor,
     pub method: MergeMethod,
@@ -117,9 +118,29 @@ pub(crate) struct PullMerge {
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
+pub(crate) struct PullMerge {
+    pub request_id: [u8; 16],
+    pub author: RepositoryActor,
+    pub method: MergeMethod,
+    pub pull_version: u64,
+    pub base_oid: String,
+    pub head_oid: String,
+    pub commit_oid: String,
+    pub message: String,
+    pub created_at_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub publication_plan: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bypass_rulesets: Vec<crate::cells::repository::rulesets::RulesetId>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub tested_candidate: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct PullReviewDecision {
     pub review: u64,
-    pub author: RepositoryAuthor,
+    pub author: RepositoryActor,
     pub state: ReviewState,
     pub commit_oid: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -136,17 +157,20 @@ pub(crate) struct ReviewComparison {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct MergeReviewers {
-    pub issuer: String,
-    pub subjects: Vec<String>,
+    pub accounts: Vec<uuid::Uuid>,
+    pub local: bool,
 }
 
 impl MergeReviewers {
-    pub(crate) fn contains(&self, issuer: &str, subject: &str) -> bool {
-        self.issuer == issuer
-            && self
-                .subjects
-                .binary_search_by(|entry| entry.as_str().cmp(subject))
-                .is_ok()
+    pub(crate) fn contains(&self, authority: crate::auth::ActorAuthority) -> bool {
+        match authority {
+            crate::auth::ActorAuthority::Account { account } => {
+                self.accounts.binary_search(&account).is_ok()
+            }
+            crate::auth::ActorAuthority::Local => self.local,
+            crate::auth::ActorAuthority::Automation { .. }
+            | crate::auth::ActorAuthority::Integration { .. } => false,
+        }
     }
 }
 
@@ -159,7 +183,7 @@ pub(crate) struct PullRecord {
     pub draft: bool,
     pub number: u64,
     pub create_submission_id: [u8; 16],
-    pub author: RepositoryAuthor,
+    pub author: RepositoryActor,
     pub title: String,
     pub body: String,
     pub state: PullState,
@@ -186,7 +210,7 @@ pub(crate) struct PullRecord {
 pub(crate) struct PullSummary {
     pub draft: bool,
     pub number: u64,
-    pub author: RepositoryAuthor,
+    pub author: RepositoryActor,
     pub title: String,
     pub state: PullState,
     pub base_ref: String,
@@ -214,7 +238,7 @@ impl super::search::index::Labelled for PullSummary {
 pub(crate) struct PullCommentRecord {
     pub pull: u64,
     pub number: u64,
-    pub author: RepositoryAuthor,
+    pub author: RepositoryActor,
     pub body: String,
     pub version: u64,
     pub created_at_ms: u64,
@@ -226,7 +250,7 @@ pub(crate) struct PullCommentRecord {
 pub(crate) struct PullReviewRecord {
     pub pull: u64,
     pub number: u64,
-    pub author: RepositoryAuthor,
+    pub author: RepositoryActor,
     pub body: String,
     pub state: ReviewState,
     pub commit_oid: String,
@@ -283,7 +307,7 @@ pub(crate) struct CreatePullInput {
     #[serde(default)]
     pub draft: bool,
     pub submission_id: [u8; 16],
-    pub author: RepositoryAuthor,
+    pub author: RepositoryActor,
     pub title: String,
     pub body: String,
     pub base_ref: String,
@@ -306,7 +330,7 @@ pub(crate) enum CreatePullOutcome {
 #[serde(deny_unknown_fields)]
 pub(crate) struct UpdatePullInput {
     pub number: u64,
-    pub actor: RepositoryAuthor,
+    pub actor: RepositoryActor,
     pub can_triage: bool,
     pub version: u64,
     pub title: Option<String>,
@@ -340,7 +364,7 @@ pub(crate) struct CreatePullCommentInput {
     pub can_mark_duplicate: bool,
     pub pull: u64,
     pub submission_id: [u8; 16],
-    pub author: RepositoryAuthor,
+    pub author: RepositoryActor,
     pub body: String,
 }
 
@@ -359,7 +383,7 @@ pub(crate) struct UpdatePullCommentInput {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub can_post_locked: bool,
     pub key: PullChildKey,
-    pub actor: RepositoryAuthor,
+    pub actor: RepositoryActor,
     pub version: u64,
     pub body: String,
 }
@@ -383,7 +407,7 @@ pub(crate) struct CreatePullReviewInput {
     pub review_teams: Vec<uuid::Uuid>,
     pub pull: u64,
     pub submission_id: [u8; 16],
-    pub author: RepositoryAuthor,
+    pub author: RepositoryActor,
     pub body: String,
     pub state: ReviewState,
     pub commit_oid: String,
@@ -397,7 +421,7 @@ pub(crate) struct CreatePullReviewInput {
 pub(crate) enum CreatePullReviewOutcome {
     Locked,
     Archived,
-    Created(PullReviewRecord),
+    Created(Box<PullReviewRecord>),
     PullNotFound,
     PullClosed,
     MergePending,
@@ -413,7 +437,7 @@ pub(crate) struct UpdatePullReviewInput {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub can_post_locked: bool,
     pub key: PullChildKey,
-    pub actor: RepositoryAuthor,
+    pub actor: RepositoryActor,
     pub version: u64,
     pub body: String,
 }
@@ -422,7 +446,7 @@ pub(crate) struct UpdatePullReviewInput {
 pub(crate) enum UpdatePullReviewOutcome {
     Locked,
     Archived,
-    Updated(PullReviewRecord),
+    Updated(Box<PullReviewRecord>),
     NotFound,
     Forbidden,
     Conflict,
@@ -498,12 +522,17 @@ pub(crate) use reviews::{
 };
 
 mod merge;
+#[cfg(test)]
+pub(crate) use merge::qualification_tests::{
+    MergeQualificationInput, MergeQualificationSnapshot, QualifyLegacyMergeReservation,
+    ReadMergeQualification, legacy_merge_digest,
+};
 pub(crate) use merge::{
     CaptureMergeEffects, CaptureMergeEffectsInput, GetPullMergeSubmission, ReservePullMerge,
     TransitionPullMerge,
 };
 
-pub(super) mod storage;
+pub(in crate::cells::repository) mod storage;
 use storage::{
     author_from_row, bounded_child_page, comment_from_row, decode_record, encode_record,
     insert_pull_statement, list_child_rows, load_comment, load_comment_query, load_pull,
@@ -536,7 +565,7 @@ pub(in crate::cells::repository) fn review_source(
     let row = rows.rows.first().ok_or(crate::cells::Error::Invalid(
         "pull review source is missing",
     ))?;
-    let merged: Option<PullMerge> = storage::decode_optional_record(&row[2])?;
+    let merged: Option<PullMerge> = storage::decode_optional_record(context, pull, &row[2])?;
     let head = branch::qualified_head(
         &result_text(row, 1)?,
         storage::head_repository(context, pull)?,
@@ -547,3 +576,6 @@ pub(in crate::cells::repository) fn review_source(
         merged.map(|value| value.head_oid),
     ))
 }
+
+#[cfg(test)]
+pub(in crate::cells::repository) mod authority_tests;

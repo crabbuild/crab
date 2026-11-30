@@ -12,7 +12,7 @@ use super::{super::may_read, subscriptions, valid_owner};
 use crate::{
     app::{self, Error, Result},
     auth::Principal,
-    cells::{directory::IdentityKey, repository::collaboration::watches::Preference},
+    cells::repository::collaboration::watches::Preference,
     server::Server,
 };
 
@@ -56,7 +56,7 @@ pub(in crate::api::notifications) async fn apply(
     input: std::result::Result<Json<Request>, JsonRejection>,
 ) -> Result<Json<Response>> {
     let Json(Request { owner, items }) = input.map_err(Error::Body)?;
-    let actor = app::account(&principal)?;
+    let actor = crate::api::notifications::account(&server, &principal).await?;
     valid_owner(&owner)?;
     if !(1..=50).contains(&items.len()) {
         return Err(Error::Invalid("Select 1–50 repository watches per request"));
@@ -72,7 +72,7 @@ pub(in crate::api::notifications) async fn apply(
 
     let items = stream::iter(items)
         .map(|item| {
-            let (server, principal, owner, actor) = (&server, &principal, &owner, actor.clone());
+            let (server, principal, owner, actor) = (&server, &principal, &owner, actor);
             async move {
                 let status = match unwatch(server, principal, owner, actor, item).await {
                     Ok(status) => status,
@@ -94,7 +94,7 @@ async fn unwatch(
     server: &Server,
     principal: &Principal,
     owner: &str,
-    actor: IdentityKey,
+    actor: Uuid,
     item: Selection,
 ) -> Result<Status> {
     let Some(repo) = server.repositories.by_id(item.id) else {

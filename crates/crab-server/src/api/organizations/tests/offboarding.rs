@@ -31,24 +31,13 @@ async fn offboarding_cancels_the_departing_senders_outstanding_invitations() {
         let alice = h.login().await;
         *h.provider.mode.lock().await = "member".into();
         let bob = h.login().await;
-        let actors = h
-            .server
-            .cells()
-            .unwrap()
-            .command::<RegisterAccounts>(
-                Address::Directory,
-                app::mutation_identity().unwrap(),
-                ["outsider-id", "independent-id"]
-                    .into_iter()
-                    .map(|subject| IdentityKey {
-                        issuer: h.provider.issuer.clone(),
-                        subject: subject.into(),
-                    })
-                    .collect(),
-            )
-            .await
-            .unwrap()
-            .output;
+        h.login_identity("outsider-id", "Outside invitee").await;
+        h.login_identity("independent-id", "Independent invitee")
+            .await;
+        let actors = vec![
+            h.account_id("outsider-id").await,
+            h.account_id("independent-id").await,
+        ];
         let [outsider_id, independent_id] = actors.as_slice() else {
             panic!("expected two registered invitees");
         };

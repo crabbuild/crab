@@ -1,3 +1,4 @@
+use crate::cells::repository::RepositoryActor;
 use crate::cells::repository::collaboration::activity::{ListActivity, Query};
 use crate::cells::repository::*;
 use crate::cells::{MutationIdentity, RepositoryCell};
@@ -5,11 +6,20 @@ use crate::tests::server as fixtures;
 use serde::Serialize;
 use uuid::Uuid;
 
-fn actor(name: &str) -> RepositoryAuthor {
-    RepositoryAuthor {
-        issuer: "https://identity.test".into(),
-        subject: name.into(),
-        name: name.into(),
+fn actor(name: &str) -> RepositoryActor {
+    RepositoryActor {
+        authority: crate::auth::ActorAuthority::Account {
+            account: uuid::Uuid::from_bytes(
+                blake3::hash(&serde_json::to_vec(name).unwrap()).as_bytes()[..16]
+                    .try_into()
+                    .unwrap(),
+            ),
+        },
+        attribution: RepositoryAuthor {
+            issuer: "https://identity.test".into(),
+            subject: name.into(),
+            name: name.into(),
+        },
     }
 }
 fn identity() -> MutationIdentity {
@@ -227,6 +237,18 @@ async fn every_fresh_pull_mutation_obeys_archive_while_committed_receipts_replay
         .unwrap()
         .output
         .unwrap();
+    let reserved_merge = merge(&pull);
+    assert!(matches!(
+        write::<ReservePullMerge>(
+            &cell,
+            ReservePullMergeInput {
+                pull: 1,
+                merge: reserved_merge.clone()
+            }
+        )
+        .await,
+        ReservePullMergeOutcome::Reserved(_)
+    ));
     let events = cell
         .client
         .query::<ListActivity>(
@@ -403,7 +425,7 @@ async fn every_fresh_pull_mutation_obeys_archive_while_committed_receipts_replay
         revision,
         TransitionPullMergeInput {
             pull: 1,
-            merge,
+            merge: reserved_merge,
             transition: PullMergeTransition::Begin,
         },
     )

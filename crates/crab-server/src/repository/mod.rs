@@ -29,7 +29,7 @@ pub(crate) struct Repository {
     pub(crate) id: Uuid,
     pub(crate) created_at_ms: Option<u64>,
     pub(crate) organization: Option<Uuid>,
-    pub(crate) personal_namespace: Option<String>,
+    pub(crate) personal_namespace: Option<crate::auth::AccountAuthority>,
     pub(crate) ownership_epoch: u32,
     pub(crate) property_seed: Option<Uuid>,
     pub(crate) forked_from: Option<Uuid>,
@@ -94,14 +94,13 @@ pub(crate) struct BrowseRepository {
 impl Repository {
     pub(crate) fn is_personal(&self) -> bool {
         self.personal_namespace.is_some()
-            || (self.organization.is_none()
-                && crate::catalog::is_personal_namespace(&self.config.owner))
     }
 
-    pub(crate) fn belongs_to_personal_namespace(&self, namespace: &str) -> bool {
-        self.owning_organization().is_none()
-            && (self.personal_namespace.as_deref() == Some(namespace)
-                || self.config.owner == namespace)
+    pub(crate) fn belongs_to_personal_namespace(
+        &self,
+        namespace: &crate::auth::AccountAuthority,
+    ) -> bool {
+        self.owning_organization().is_none() && self.personal_namespace.as_ref() == Some(namespace)
     }
 
     pub(crate) fn owning_organization(&self) -> Option<Uuid> {
@@ -620,3 +619,5 @@ impl Repository {
 
 #[cfg(test)]
 mod tests;
+
+pub(crate) mod publication_previews;

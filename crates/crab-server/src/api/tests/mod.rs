@@ -259,24 +259,27 @@ async fn history_http_continuations_cross_shared_key_replicas_and_restart_but_no
     async fn start(
         repositories: &BTreeMap<(String, String), Arc<Repository>>,
         store: &Store,
-        key_file: Option<&std::path::Path>,
+        key_file: &std::path::Path,
     ) -> (Arc<Server>, String, tokio::task::JoinHandle<()>) {
         let root = crate::storage_root::StorageRoot::memory(store.clone(), "");
         // Exercise the same configured state-key derivation as serve, without
         // introducing an identity-provider dependency into local Git reads.
+        let cells =
+            crate::cells::runtime::TestRuntime::start("127.0.0.1:8788".parse().unwrap()).await;
         let auth = Authentication::new(
             crate::OidcConfig {
-                provider: crate::AuthProvider::GitHub,
+                provider: crate::AuthProvider::Oidc,
                 issuer: openidconnect::IssuerUrl::new("https://identity.example.invalid".into())
                     .unwrap(),
                 public_url: url::Url::parse("http://localhost/").unwrap(),
                 client_id: "fixture".into(),
                 client_secret_file: None,
-                state_key_file: key_file.map(std::path::Path::to_path_buf),
+                state_key_file: Some(key_file.to_path_buf()),
                 scim_token_file: None,
                 github: None,
             },
             &root,
+            cells.client.clone(),
         )
         .await
         .unwrap();
@@ -305,6 +308,8 @@ async fn history_http_continuations_cross_shared_key_replicas_and_restart_but_no
                 4,
             ),
         );
+        server.cells = Some(cells.client.clone());
+        server.cell_test_runtime = Some(cells);
         server.cursor_key = auth.cursor_key();
         let server = Arc::new(server);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -371,9 +376,8 @@ async fn history_http_continuations_cross_shared_key_replicas_and_restart_but_no
     }
     let key = tempfile::NamedTempFile::new().unwrap();
     std::fs::write(key.path(), [7u8; 32]).unwrap();
-    let (a, a_url, a_task) = start(&repositories, &store, Some(key.path())).await;
-    let configured_key = a.cursor_key;
-    let (b, b_url, b_task) = start(&repositories, &store, Some(key.path())).await;
+    let (a, a_url, a_task) = start(&repositories, &store, key.path()).await;
+    let (b, b_url, b_task) = start(&repositories, &store, key.path()).await;
     let http = reqwest::Client::new();
     let request_path = format!(
         "/api/repos/team/repo/commits?rev={}&limit=1",
@@ -412,8 +416,7 @@ async fn history_http_continuations_cross_shared_key_replicas_and_restart_but_no
         .unwrap();
     assert_eq!(fork.status(), StatusCode::BAD_REQUEST);
     stop(a, a_task).await;
-    let (restarted, restarted_url, restarted_task) =
-        start(&repositories, &store, Some(key.path())).await;
+    let (restarted, restarted_url, restarted_task) = start(&repositories, &store, key.path()).await;
     let second: Value = http
         .get(format!("{restarted_url}{continuation}"))
         .send()
@@ -427,7 +430,7 @@ async fn history_http_continuations_cross_shared_key_replicas_and_restart_but_no
     assert_eq!(second["items"][0]["oid"], history.oids[1]);
     stop(restarted, restarted_task).await;
     std::fs::write(key.path(), [8u8; 32]).unwrap();
-    let (rotated, rotated_url, rotated_task) = start(&repositories, &store, Some(key.path())).await;
+    let (rotated, rotated_url, rotated_task) = start(&repositories, &store, key.path()).await;
     let rejected = http
         .get(format!("{rotated_url}{continuation}"))
         .send()
@@ -436,12 +439,4 @@ async fn history_http_continuations_cross_shared_key_replicas_and_restart_but_no
     assert_eq!(rejected.status(), StatusCode::BAD_REQUEST);
     stop(rotated, rotated_task).await;
     stop(b, b_task).await;
-
-    let (local_a, _, task_a) = start(&repositories, &store, None).await;
-    let (local_b, _, task_b) = start(&repositories, &store, None).await;
-    let cursor = decode_cursor(&configured_key, uuid::Uuid::from_u128(1), cursor).unwrap();
-    let local_cursor = encode_cursor(&local_a.cursor_key, uuid::Uuid::from_u128(1), cursor);
-    assert!(decode_cursor(&local_b.cursor_key, uuid::Uuid::from_u128(1), &local_cursor).is_err());
-    stop(local_a, task_a).await;
-    stop(local_b, task_b).await;
 }

@@ -192,9 +192,14 @@ async fn public_forks_keep_destination_grants_and_survive_upstream_changes() {
                 forked_from: Some(source_id),
                 mirror: None,
             },
-            MembershipActor {
-                issuer: h.provider.issuer.clone(),
-                subject: "bob-id".into(),
+            crate::catalog::AccountActor {
+                authority: crate::auth::AccountAuthority::Account {
+                    account: h.account_id("bob-id").await,
+                },
+                identity: MembershipActor {
+                    issuer: h.provider.issuer.clone(),
+                    subject: "bob-id".into(),
+                },
             },
             Vec::new(),
         )

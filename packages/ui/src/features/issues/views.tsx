@@ -48,7 +48,13 @@ import {
   DialogTitle,
   DialogTrigger,
 } from "@/components/ui/dialog";
-import { endpoint, navigate, useRequest, type Repository } from "@/lib/api";
+import {
+  endpoint,
+  navigate,
+  privateRequest,
+  useRequest,
+  type Repository,
+} from "@/lib/api";
 import { repoHref } from "@/lib/repository-route";
 
 const viewIcons = {
@@ -157,7 +163,11 @@ export function IssueViews({
 }) {
   const id = useId();
   const path = endpoint(repo, "issue-views");
-  const resource = useRequest<Collection>(account ? path : null, repo.id);
+  const resource = useRequest<Collection>(
+    account ? path : null,
+    repo.id,
+    privateRequest<Collection>,
+  );
   const mutation = useMutation(csrf, repo);
   const [saved, setSaved] = useState<Collection>();
   const [editor, setEditor] = useState<Editor>();

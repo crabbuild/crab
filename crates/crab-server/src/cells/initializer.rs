@@ -82,7 +82,11 @@ pub(crate) async fn prepare_repository(
         return Err(error.into());
     }
     initialized?;
-    wait_for_initializer_lease(config, &node_name).await
+    wait_for_initializer_lease(config, &node_name).await?;
+    crate::server::identity_preparation::resources::initialize_repository(
+        catalog, repository, pending,
+    )
+    .await
 }
 
 async fn wait_for_initializer_lease(config: &Config, node: &str) -> Result<()> {

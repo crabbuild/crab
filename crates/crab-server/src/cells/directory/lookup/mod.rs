@@ -63,7 +63,7 @@ impl Read for LookupAccounts {
             .map(|identity| {
                 identity.validate()?;
                 let rows = context.query(
-                    "SELECT id FROM accounts WHERE issuer = ? AND subject = ?",
+                    "SELECT account_id FROM account_origins WHERE issuer = ? AND subject = ?",
                     &[
                         SqlValue::Text(identity.issuer.clone()),
                         SqlValue::Text(identity.subject.clone()),
@@ -123,7 +123,7 @@ fn identities<T>(
     ids.into_iter()
         .map(|id| {
             let rows = context.query(
-                "SELECT issuer, subject FROM accounts WHERE id = ?",
+                "SELECT issuer, subject FROM account_origins WHERE account_id = ?",
                 &[SqlValue::Blob(id.as_bytes().to_vec())],
             )?;
             match rows.rows.first().map(Vec::as_slice) {
@@ -149,25 +149,44 @@ pub(crate) struct RoutingLookup {
 }
 
 #[derive(Deserialize, Serialize)]
-pub(crate) struct RoutingIdentity {
-    pub identity: IdentityKey,
+pub(crate) struct RoutingAccount {
+    pub account: Uuid,
     pub busy: bool,
 }
 
-pub(crate) struct LookupRoutingIdentities;
-impl Read for LookupRoutingIdentities {
+pub(crate) struct LookupRoutingAccounts;
+impl Read for LookupRoutingAccounts {
     const CLASS: &'static str = CLASS;
     const ID: u32 = 32;
     type Input = RoutingLookup;
-    type Output = Vec<Option<RoutingIdentity>>;
+    type Output = Vec<Option<RoutingAccount>>;
 
     fn execute(context: &mut Transaction<'_>, input: RoutingLookup) -> Result<Self::Output> {
-        identities(context, input.actors, |actor, identity| {
-            Ok(RoutingIdentity {
-                identity,
-                busy: input.check_availability && review_availability::busy(context, actor)?,
+        if input.actors.len() > 100 || input.actors.iter().any(Uuid::is_nil) {
+            return Err(Error::Invalid(
+                "Routing lookup requires at most 100 valid accounts",
+            ));
+        }
+        input
+            .actors
+            .into_iter()
+            .map(|account| {
+                let present = !context
+                    .query(
+                        "SELECT 1 FROM accounts WHERE id=?",
+                        &[SqlValue::Blob(account.as_bytes().to_vec())],
+                    )?
+                    .rows
+                    .is_empty();
+                if !present {
+                    return Ok(None);
+                }
+                Ok(Some(RoutingAccount {
+                    account,
+                    busy: input.check_availability && review_availability::busy(context, account)?,
+                }))
             })
-        })
+            .collect()
     }
 }
 

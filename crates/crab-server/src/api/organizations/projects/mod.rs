@@ -81,7 +81,7 @@ async fn default_access(
     Extension(principal): Extension<Principal>,
     Path(id): Path<Uuid>,
 ) -> Result<Json<projects::DefaultAccessPreview>> {
-    let actor = actor(&server, &principal).await?;
+    let actor = actor(&server, &principal, id).await?;
     let cells = server.cells().ok_or(Error::CellUnavailable)?;
     let preview = cells
         .query::<projects::GetDefaultAccess>(
@@ -92,7 +92,7 @@ async fn default_access(
         .await
         .map_err(read_error)?
         .output;
-    app::account(&principal)?;
+    super::actor(&server, &principal, id).await?;
     Ok(Json(preview))
 }
 async fn access(
@@ -100,7 +100,7 @@ async fn access(
     Extension(principal): Extension<Principal>,
     Path((id, project)): Path<(Uuid, Uuid)>,
 ) -> Result<Json<Value>> {
-    let actor = actor(&server, &principal).await?;
+    let actor = actor(&server, &principal, id).await?;
     let cells = server.cells().ok_or(Error::CellUnavailable)?;
     let read = || async {
         let actor = authority::viewer(&server, &principal, id, actor).await?;
@@ -127,7 +127,7 @@ async fn access(
         })
         .collect();
     if ids.is_empty() {
-        app::account(&principal)?;
+        super::actor(&server, &principal, id).await?;
         return Ok(Json(serde_json::to_value(initial)?));
     }
     let profiles = app::query_output(
@@ -172,7 +172,7 @@ async fn access(
             _ => (),
         }
     }
-    app::account(&principal)?;
+    super::actor(&server, &principal, id).await?;
     Ok(Json(serde_json::to_value(current)?))
 }
 #[derive(Default, Deserialize)]
@@ -223,7 +223,7 @@ async fn list(
     if let Some(repository) = input.repository {
         owned_repository(&server, &principal, id, repository).await?;
     }
-    app::account(&principal)?;
+    super::actor(&server, &principal, id).await?;
     if actor.guest()
         && !authority::viewer(&server, &principal, id, actor.id())
             .await?
@@ -313,7 +313,7 @@ async fn detail(
     Extension(principal): Extension<Principal>,
     Path((id, selected)): Path<(Uuid, Uuid)>,
 ) -> Result<Json<Value>> {
-    let actor = actor(&server, &principal).await?.into();
+    let actor = actor(&server, &principal, id).await?.into();
     let view = project(&server, &principal, id, actor, selected).await?;
     let profiles = app::query_output(
         server
@@ -386,7 +386,7 @@ async fn detail(
             Err(error) => return Err(error),
         }
     }
-    app::account(&principal)?;
+    super::actor(&server, &principal, id).await?;
     Ok(Json(
         json!({"project":public_project(&current.project),"can_manage":current.can_manage,"can_admin":current.can_admin,"repositories":repositories,"restricted_repositories":view.repositories.len()-repositories.len(),"lead":profiles.first().cloned().flatten(),"issue_types":types,"default_repository":default_repository,"default_repository_configured":configured.is_some()}),
     ))
@@ -441,7 +441,7 @@ async fn filter_repositories(
         .try_collect()
         .await?;
     let current = project(&server, &principal, organization, actor, selected).await?;
-    app::account(&principal)?;
+    super::actor(&server, &principal, organization).await?;
     if current.project.version != locations.project_version {
         return Err(Error::PageChanged);
     }
@@ -512,7 +512,7 @@ async fn items(
     }
     sources.recheck_moves(&server).await?;
     let current = project(&server, &principal, id, actor, selected).await?;
-    app::account(&principal)?;
+    super::actor(&server, &principal, id).await?;
     if current.project.version != page.view.project.version {
         return Err(Error::PageChanged);
     }
@@ -604,7 +604,7 @@ async fn candidates(
     Path((id, selected)): Path<(Uuid, Uuid)>,
     Query(input): Query<CandidateFilter>,
 ) -> Result<Json<Value>> {
-    let actor = actor(&server, &principal).await?.into();
+    let actor = actor(&server, &principal, id).await?.into();
     let view = project(&server, &principal, id, actor, selected).await?;
     if !view.can_manage || !view.repositories.contains(&input.repository) {
         return Err(Error::NotFound);
@@ -629,7 +629,7 @@ async fn candidates(
         .await?
         .ok_or(Error::NotFound)?;
     let current = project(&server, &principal, id, actor, selected).await?;
-    app::account(&principal)?;
+    super::actor(&server, &principal, id).await?;
     if current.project.version != view.project.version || !current.can_manage {
         return Err(Error::PageChanged);
     }
@@ -648,7 +648,7 @@ async fn submit(
     input: Submission,
     cancel: bool,
 ) -> Result<Json<projects::Outcome>> {
-    let actor = actor(&server, &principal).await?;
+    let actor = actor(&server, &principal, id).await?;
     if matches!(input.command, Command::CreateIssue { .. }) {
         return issue_creation::submit(server, principal, id, actor, input, cancel)
             .await
@@ -862,7 +862,7 @@ async fn submit_change(
         }
         _ => None,
     };
-    app::account(principal)?;
+    super::actor(server, principal, id).await?;
     if policy.is_some_and(tokio_util::sync::CancellationToken::is_cancelled) {
         return Err(Error::MergeBusy);
     }

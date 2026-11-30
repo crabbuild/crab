@@ -44,7 +44,7 @@ pub(crate) struct PrepareSuggestionsInput {
 
 #[derive(Deserialize, Serialize)]
 pub(crate) struct PreparedSuggestion {
-    pub author: RepositoryAuthor,
+    pub author: RepositoryActor,
     pub path: Vec<u8>,
     pub blob: String,
     pub start_line: u64,
@@ -101,8 +101,16 @@ impl Read for PrepareSuggestions {
                 return Ok(Outcome::Changed);
             }
             validate_suggested_text(Some(&text))?;
-            let author = storage::author_from_row(row, 7)?;
-            validate_author(&author)?;
+            let author = actors::load(
+                context,
+                &actors::ActorAddress::Resource {
+                    target: collaboration::Target::PullThread {
+                        pull: input.selection.pull,
+                        number: selected.number,
+                    },
+                },
+                &storage::author_from_row(row, 7)?,
+            )?;
             suggestions.push(PreparedSuggestion {
                 author,
                 path: result_blob(row, 10)?.to_vec(),
@@ -172,10 +180,15 @@ mod tests {
         let text = "\u{0001}".repeat(MAX_SUGGESTED_TEXT_BYTES);
         let suggestions = (0..MAX_SUGGESTIONS)
             .map(|_| PreparedSuggestion {
-                author: RepositoryAuthor {
-                    issuer: "𐐀".repeat(512),
-                    subject: "𐐁".repeat(512),
-                    name: "𐐂".repeat(160),
+                author: RepositoryActor {
+                    authority: crate::auth::ActorAuthority::Account {
+                        account: uuid::Uuid::now_v7(),
+                    },
+                    attribution: RepositoryAuthor {
+                        issuer: "𐐀".repeat(512),
+                        subject: "𐐁".repeat(512),
+                        name: "𐐂".repeat(160),
+                    },
                 },
                 path: vec![255; 1024],
                 blob: "a".repeat(40),

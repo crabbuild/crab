@@ -13,7 +13,7 @@ async fn verified_groups_survive_durable_session_reload_with_a_fifteen_minute_ce
     let mut headers = axum::http::HeaderMap::new();
     headers.insert(axum::http::header::COOKIE, cookie.parse().unwrap());
     let auth = h.server.auth.as_ref().unwrap();
-    let principal = auth.principal(&headers).await;
+    let principal = auth.principal(&headers).await.unwrap();
     let session = principal.user_session().unwrap();
     assert_eq!(session.groups, vec!["Engineering"]);
     assert!(session.expires_at <= super::super::now_epoch().unwrap() + 900);
@@ -21,6 +21,7 @@ async fn verified_groups_survive_durable_session_reload_with_a_fifteen_minute_ce
     assert_eq!(
         auth.principal(&headers)
             .await
+            .unwrap()
             .user_session()
             .unwrap()
             .groups,

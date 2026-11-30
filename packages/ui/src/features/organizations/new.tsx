@@ -14,7 +14,7 @@ import {
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
 import { OrganizationAvatar, UserAvatar } from "@/components/ui/user-avatar";
-import { navigate, useRequest } from "@/lib/api";
+import { navigate, privateRequest, useRequest } from "@/lib/api";
 import type {
   ActorSummary,
   Organization,
@@ -40,7 +40,7 @@ function deriveOrganizationHandle(name: string): string {
 
 // GitHub's two-step setup: name the organization, then add members.
 export function NewOrganization({ csrf }: { csrf: string }) {
-  const own = useRequest<OwnProfile>("/api/profile");
+  const own = useRequest<OwnProfile>("/api/profile", undefined, privateRequest);
   return (
     <section className="mx-auto grid w-full max-w-2xl gap-8 px-4 py-10 sm:px-8">
       <header className="grid gap-1 border-b pb-6">

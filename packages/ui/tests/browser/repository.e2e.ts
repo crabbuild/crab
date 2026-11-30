@@ -235,7 +235,13 @@ test.beforeEach(async ({ page }) => {
       );
     if (url.pathname === "/api/session")
       return route.fulfill({
-        json: { authenticated: true, mode: "local", user: null, csrf: null },
+        json: {
+          authenticated: true,
+          account: null,
+          mode: "local",
+          user: null,
+          csrf: null,
+        },
       });
     if (url.pathname === "/api/repos")
       return route.fulfill({
@@ -840,9 +846,11 @@ test("GitHub paths retain file context, pin permalinks, and restore browser hist
     "Pull requests",
     "Projects",
     "Activity",
-    "Security",
     "Settings",
   ]);
+  await expect(
+    navigation.getByRole("link", { name: "Settings", exact: true }),
+  ).toHaveAttribute("href", "/team/project/settings");
   await expect(
     navigation.getByRole("link", { name: "Pull requests" }),
   ).toHaveAttribute("href", "/team/project/pulls");
@@ -4381,8 +4389,16 @@ test("repository settings manage members with a revisioned CSRF-protected replac
   let revision = 42;
   let conflictNext = false;
   let members = [
-    { subject: "alice-id", name: "Alice", access: "admin" },
-    { subject: "bob-id", name: "Bob", access: "read" },
+    {
+      account: "00000000-0000-4000-8000-000000000001",
+      name: "Alice",
+      access: "admin",
+    },
+    {
+      account: "00000000-0000-4000-8000-000000000002",
+      name: "Bob",
+      access: "read",
+    },
   ];
   const updates: unknown[] = [];
 
@@ -4390,7 +4406,8 @@ test("repository settings manage members with a revisioned CSRF-protected replac
     route.fulfill({
       json: {
         authenticated: true,
-        mode: "oidc",
+        account: "01900000-0000-7000-8000-000000000501",
+        mode: "account",
         user: {
           issuer: "https://issuer.example",
           subject: "alice-id",
@@ -4410,7 +4427,9 @@ test("repository settings manage members with a revisioned CSRF-protected replac
             members,
             groups: [],
             can_admin: members.some(
-              (m) => m.subject === "alice-id" && m.access === "admin",
+              (m) =>
+                m.account === "00000000-0000-4000-8000-000000000001" &&
+                m.access === "admin",
             ),
             groups_supported: true,
           },
@@ -4427,8 +4446,16 @@ test("repository settings manage members with a revisioned CSRF-protected replac
         conflictNext = false;
         revision += 1;
         members = [
-          { subject: "alice-id", name: "Alice", access: "admin" },
-          { subject: "charlie-id", name: "Remote change", access: "write" },
+          {
+            account: "00000000-0000-4000-8000-000000000001",
+            name: "Alice",
+            access: "admin",
+          },
+          {
+            account: "00000000-0000-4000-8000-000000000003",
+            name: "Remote change",
+            access: "write",
+          },
         ];
         return route.fulfill({
           status: 409,
@@ -4459,7 +4486,9 @@ test("repository settings manage members with a revisioned CSRF-protected replac
           members,
           groups: [],
           can_admin: members.some(
-            (m) => m.subject === "alice-id" && m.access === "admin",
+            (m) =>
+              m.account === "00000000-0000-4000-8000-000000000001" &&
+              m.access === "admin",
           ),
           groups_supported: true,
         },
@@ -4472,13 +4501,28 @@ test("repository settings manage members with a revisioned CSRF-protected replac
     page.getByRole("link", { name: "Members", exact: true }),
   ).toHaveAttribute("aria-current", "page");
   await expect(page.getByRole("heading", { name: "Members" })).toBeVisible();
-  await expect(page.getByText("alice-id", { exact: true })).toBeVisible();
+  await expect(
+    page.getByText("00000000-0000-4000-8000-000000000001", { exact: true }),
+  ).toBeVisible();
 
   await page.getByRole("button", { name: "Add member", exact: true }).click();
   let form = page.locator(".member-form");
   await expect(form.locator("select")).toHaveCount(0);
-  await form.getByLabel("Subject").fill("charlie-id");
+  await form.getByLabel("Account ID").fill("provider|charlie-id");
   await form.getByLabel("Display name").fill("Charlie");
+  await form.getByRole("button", { name: "Add member", exact: true }).click();
+  expect(
+    await form
+      .getByLabel("Account ID")
+      .evaluate((input: HTMLInputElement) => input.validity.patternMismatch),
+  ).toBe(true);
+  await expect(page.getByRole("button", { name: "Edit Charlie" })).toHaveCount(
+    0,
+  );
+  await form
+    .getByLabel("Account ID")
+    .fill("00000000-0000-4000-8000-000000000003");
+  await expectNoAccessibilityViolations(page);
   await form.getByRole("button", { name: "Access" }).click();
   await page.getByRole("menuitemradio", { name: /^Read/ }).click();
   await form.getByRole("button", { name: "Add member", exact: true }).click();
@@ -4499,8 +4543,16 @@ test("repository settings manage members with a revisioned CSRF-protected replac
     expected_revision: 42,
     groups: [],
     members: [
-      { subject: "alice-id", name: "Alice", access: "admin" },
-      { subject: "charlie-id", name: "Charles", access: "triage" },
+      {
+        account: "00000000-0000-4000-8000-000000000001",
+        name: "Alice",
+        access: "admin",
+      },
+      {
+        account: "00000000-0000-4000-8000-000000000003",
+        name: "Charles",
+        access: "triage",
+      },
     ],
   });
   await expect(page.getByRole("status")).toContainText("Access updated.");
@@ -4613,6 +4665,7 @@ test("repository header places View forks to the right of Search code and stays 
       return route.fulfill({
         json: {
           authenticated: true,
+          account: null,
           mode: "local",
           user: {
             issuer: "https://auth.example",
@@ -4722,6 +4775,7 @@ test("Danger Zone renders compact grouped rows with clear section spacing in lig
       return route.fulfill({
         json: {
           authenticated: true,
+          account: null,
           mode: "local",
           user: {
             issuer: "https://auth.example",

@@ -114,7 +114,7 @@ async fn edit(
         return Err(Error::Invalid("Invalid dependency version"));
     }
     let pair = direction.pair(app::number(issue)?, app::number(other)?);
-    let actor = app::actor(&principal)?;
+    let actor = app::repository_actor(&principal)?;
     let cell = app::repository_cell(&server, &repo)?;
     if !app::membership(&server, &principal, &repo)
         .await?
@@ -130,7 +130,7 @@ async fn edit(
                 app::mutation_identity()?,
                 graph::Edit {
                     pair,
-                    actor: (&actor).into(),
+                    actor: actor.clone(),
                     active: input.active,
                     version: input.version,
                 },

@@ -1,8 +1,11 @@
 use std::sync::Arc;
 use uuid::Uuid;
 
-use super::{GitToken, Identity, Session};
+use super::{AccountAuthority, GitToken, Identity, PersonalCredential, Session};
 use crate::{RepositoryAccess, RepositoryConfig, RepositoryGroup, RepositoryMember};
+
+mod tenant;
+use tenant::Approvals;
 
 pub(super) fn group_access(
     claims: &[String],
@@ -24,9 +27,9 @@ enum Credential {
     S3(Arc<super::s3_keys::S3Key>),
     Git(Arc<GitToken>),
     Automation(Arc<super::automation::Credential>),
-    Deploy { expires_at: u64 },
+    Deploy(Arc<super::deploy_tokens::Credential>),
     Import(Arc<crate::git_import::ReceiveGrant>),
-    AutoMerge(Identity),
+    AutoMerge { account: Uuid, identity: Identity },
 }
 
 #[derive(Clone, Copy)]
@@ -46,6 +49,7 @@ enum RepositoryScope {
 #[derive(Clone)]
 pub(crate) struct Principal {
     credential: Credential,
+    tenant_approvals: Option<Arc<Approvals>>,
     grant: Option<Grant>,
     repository_scope: RepositoryScope,
     allow_public_reads: bool,
@@ -56,6 +60,7 @@ impl Principal {
     pub(crate) fn anonymous() -> Self {
         Self {
             credential: Credential::Anonymous,
+            tenant_approvals: None,
             grant: None,
             repository_scope: RepositoryScope::Unrestricted,
             allow_public_reads: false,
@@ -65,6 +70,7 @@ impl Principal {
     pub(crate) fn local() -> Self {
         Self {
             credential: Credential::Local,
+            tenant_approvals: None,
             grant: None,
             repository_scope: RepositoryScope::Unrestricted,
             allow_public_reads: false,
@@ -74,6 +80,7 @@ impl Principal {
     pub(super) fn user(session: Arc<Session>) -> Self {
         Self {
             credential: Credential::User(session),
+            tenant_approvals: None,
             grant: None,
             repository_scope: RepositoryScope::Unrestricted,
             allow_public_reads: false,
@@ -83,6 +90,7 @@ impl Principal {
     pub(super) fn token(token: Arc<super::personal_tokens::PersonalToken>) -> Self {
         Self {
             credential: Credential::Token(token),
+            tenant_approvals: Some(Arc::new(Approvals::default())),
             grant: None,
             repository_scope: RepositoryScope::Unrestricted,
             allow_public_reads: false,
@@ -93,6 +101,7 @@ impl Principal {
     pub(super) fn s3_key(key: Arc<super::s3_keys::S3Key>) -> Self {
         Self {
             credential: Credential::S3(key),
+            tenant_approvals: Some(Arc::new(Approvals::default())),
             grant: None,
             repository_scope: RepositoryScope::Unrestricted,
             allow_public_reads: false,
@@ -108,10 +117,39 @@ impl Principal {
         }
     }
 
+    /// The personal credential that authenticated this request.
+    ///
+    /// This names its validated record; it supplies no resource or tenant grant.
+    pub(crate) fn personal_credential(&self) -> Option<PersonalCredential> {
+        self.personal_capture().map(|capture| capture.credential)
+    }
+
+    pub(in crate::auth) fn personal_capture(&self) -> Option<&super::CredentialCapture> {
+        match &self.credential {
+            Credential::Token(token) if token.active() => Some(token.capture()),
+            Credential::S3(key) if key.active() => Some(key.capture()),
+            _ => None,
+        }
+    }
+
     /// Whether an interactive browser session made this request. Credential
     /// issuance requires one, so a leaked token cannot mint further tokens.
     pub(crate) fn has_browser_session(&self) -> bool {
         self.user_session().is_some()
+    }
+
+    /// The connection-qualified identity captured by this human credential.
+    ///
+    /// Transport verification must validate its current native authority before
+    /// a caller uses this context to authorize an action.
+    pub(crate) fn identity_context(&self) -> Option<&super::IdentityContext> {
+        match &self.credential {
+            Credential::User(session) if session.active() => Some(&session.context.identity),
+            Credential::Git(token) if token.active() => Some(&token.session.context.identity),
+            Credential::Token(token) if token.active() => Some(token.identity_context()),
+            Credential::S3(key) if key.active() => Some(key.identity_context()),
+            _ => None,
+        }
     }
 
     pub(crate) fn download_session(&self) -> Option<[u8; 32]> {
@@ -121,6 +159,7 @@ impl Principal {
     pub(super) fn git(token: Arc<GitToken>) -> Self {
         Self {
             credential: Credential::Git(token),
+            tenant_approvals: None,
             grant: None,
             repository_scope: RepositoryScope::Unrestricted,
             allow_public_reads: false,
@@ -130,6 +169,7 @@ impl Principal {
     pub(super) fn automation(credential: super::automation::Credential) -> Self {
         Self {
             credential: Credential::Automation(Arc::new(credential)),
+            tenant_approvals: None,
             grant: None,
             repository_scope: RepositoryScope::Unrestricted,
             allow_public_reads: false,
@@ -160,9 +200,11 @@ impl Principal {
         }
     }
 
-    pub(super) fn deploy(repository: Uuid, expires_at: u64) -> Self {
+    pub(super) fn deploy(credential: super::deploy_tokens::Credential) -> Self {
+        let repository = credential.repository;
         Self {
-            credential: Credential::Deploy { expires_at },
+            credential: Credential::Deploy(Arc::new(credential)),
+            tenant_approvals: None,
             grant: Some(Grant {
                 repository,
                 access: RepositoryAccess::Read,
@@ -173,13 +215,21 @@ impl Principal {
             public_read: None,
         }
     }
+    pub(crate) fn deploy_credential(&self) -> Option<&super::deploy_tokens::Credential> {
+        match &self.credential {
+            Credential::Deploy(credential) => Some(credential),
+            _ => None,
+        }
+    }
+
     pub(crate) fn is_deploy(&self) -> bool {
-        matches!(self.credential, Credential::Deploy { .. })
+        matches!(self.credential, Credential::Deploy(_))
     }
     pub(crate) fn import(grant: Arc<crate::git_import::ReceiveGrant>) -> Self {
         let repository = grant.repository.id;
         Self {
             credential: Credential::Import(grant),
+            tenant_approvals: None,
             grant: Some(Grant {
                 repository,
                 access: RepositoryAccess::Write,
@@ -196,9 +246,13 @@ impl Principal {
             _ => None,
         }
     }
-    pub(crate) fn auto_merge(repository: Uuid, actor: Identity) -> Self {
+    pub(crate) fn auto_merge(repository: Uuid, account: Uuid, actor: Identity) -> Self {
         Self {
-            credential: Credential::AutoMerge(actor),
+            credential: Credential::AutoMerge {
+                account,
+                identity: actor,
+            },
+            tenant_approvals: None,
             grant: None,
             repository_scope: RepositoryScope::Target(repository),
             allow_public_reads: false,
@@ -206,7 +260,7 @@ impl Principal {
         }
     }
     pub(crate) fn is_auto_merge(&self) -> bool {
-        matches!(self.credential, Credential::AutoMerge(_))
+        matches!(self.credential, Credential::AutoMerge { .. })
     }
     pub(crate) fn is_local(&self) -> bool {
         matches!(self.credential, Credential::Local)
@@ -229,6 +283,20 @@ impl Principal {
     pub(crate) fn with_public_visibility(mut self, repository: Uuid, public: bool) -> Self {
         self.public_read = (self.allow_public_reads && public).then_some(repository);
         self
+    }
+
+    pub(crate) fn public_only(&self) -> Self {
+        // A tenant refusal removes identity and grants without turning a scoped
+        // token into unrestricted anonymous authority, even on a later refresh.
+        Self {
+            repository_scope: if self.allow_public_reads {
+                self.repository_scope
+            } else {
+                RepositoryScope::Denied
+            },
+            allow_public_reads: self.allow_public_reads,
+            ..Self::anonymous()
+        }
     }
 
     pub(crate) fn is_public_reader(&self, repository: Uuid) -> bool {
@@ -272,7 +340,9 @@ impl Principal {
             Credential::Git(token) if token.close_related_issues && token.active() => {
                 Some(Self::user(Arc::clone(&token.session)).scoped_to_repository(Some(related)))
             }
-            Credential::AutoMerge(actor) => Some(Self::auto_merge(related, actor.clone())),
+            Credential::AutoMerge { account, identity } => {
+                Some(Self::auto_merge(related, *account, identity.clone()))
+            }
             _ => self.related_read(origin, related),
         }
     }
@@ -283,29 +353,31 @@ impl Principal {
         }
         // Resolve an independent grant from the browser credential. A Git
         // token or worker scoped to the origin cannot read another repository.
-        if let Some(session) = self.user_session() {
-            Some(Self::user(Arc::clone(session)))
+        let related = if let Some(session) = self.user_session() {
+            Self::user(Arc::clone(session))
         } else if let Credential::Token(token) = &self.credential {
-            Some(Self::token(Arc::clone(token)))
+            Self::token(Arc::clone(token))
         } else if let Credential::S3(key) = &self.credential {
-            Some(Self::s3_key(Arc::clone(key)))
+            Self::s3_key(Arc::clone(key))
         } else if self.is_local() {
-            Some(Self::local())
+            Self::local()
         } else {
-            None
-        }
+            return None;
+        };
+        Some(Self {
+            tenant_approvals: self.tenant_approvals.clone(),
+            ..related
+        })
     }
     /// Whether a human account is acting, through a browser session or one
     /// of its own personal access tokens or S3 access keys.
     pub(crate) fn is_user(&self) -> bool {
-        self.user_session().is_some()
-            || self.personal_token().is_some()
-            || matches!(&self.credential, Credential::S3(key) if key.active())
+        self.user_session().is_some() || self.personal_credential().is_some()
     }
     pub(crate) fn is_git(&self) -> bool {
         matches!(
             self.credential,
-            Credential::Git(_) | Credential::Deploy { .. } | Credential::Automation(_)
+            Credential::Git(_) | Credential::Deploy(_) | Credential::Automation(_)
         )
     }
     pub(crate) fn is_anonymous(&self) -> bool {
@@ -320,15 +392,14 @@ impl Principal {
     pub(crate) fn authenticated(&self) -> bool {
         match &self.credential {
             Credential::Anonymous => false,
-            Credential::Local | Credential::Import(_) | Credential::AutoMerge(_) => true,
+            Credential::Local | Credential::Import(_) => true,
+            Credential::AutoMerge { account, .. } => !account.is_nil(),
             Credential::User(session) => session.active(),
             Credential::Token(token) => token.active(),
             Credential::S3(key) => key.active(),
             Credential::Git(token) => token.active(),
             Credential::Automation(credential) => credential.active(),
-            Credential::Deploy { expires_at } => {
-                super::now_epoch().is_ok_and(|now| now < *expires_at)
-            }
+            Credential::Deploy(credential) => credential.active(),
         }
     }
     pub(crate) fn identity(&self) -> Option<Identity> {
@@ -340,19 +411,67 @@ impl Principal {
             Credential::Automation(credential) if credential.active() => {
                 Some(credential.identity())
             }
-            Credential::AutoMerge(actor) => Some(actor.clone()),
+            Credential::AutoMerge { account, identity } if !account.is_nil() => {
+                Some(identity.clone())
+            }
             Credential::Import(_) => Some(Identity {
                 issuer: "urn:crab:git-import".into(),
                 subject: "import-worker".into(),
                 name: "Git import worker".into(),
             }),
-            Credential::Local => Some(Identity {
-                issuer: "urn:crab:local".into(),
-                subject: "operator".into(),
-                name: "Local operator".into(),
-            }),
+            Credential::Local => Some(Identity::local()),
             _ => None,
         }
+    }
+
+    pub(crate) fn account_id(&self) -> Option<Uuid> {
+        match &self.credential {
+            Credential::User(session) if session.active() => Some(session.account),
+            Credential::Token(token) if token.active() => Some(token.account()),
+            Credential::S3(key) if key.active() => Some(key.account()),
+            Credential::Git(token) if token.active() => Some(token.session.account),
+            Credential::AutoMerge { account, .. } if !account.is_nil() => Some(*account),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn actor_authority(&self) -> Option<super::ActorAuthority> {
+        if self.is_local() {
+            return Some(super::ActorAuthority::Local);
+        }
+        if let Some(account) = self.account_id() {
+            return Some(super::ActorAuthority::Account { account });
+        }
+        match &self.credential {
+            Credential::Automation(credential) if credential.active() => {
+                Some(credential.actor_authority())
+            }
+            _ => None,
+        }
+    }
+
+    pub(crate) fn lfs_lock_authority(&self) -> Option<crab_lfs::LockAuthority> {
+        use super::ActorAuthority;
+        Some(match self.actor_authority()? {
+            ActorAuthority::Account { account } => crab_lfs::LockAuthority::Account { account },
+            ActorAuthority::Local => crab_lfs::LockAuthority::Local,
+            ActorAuthority::Automation {
+                organization,
+                identity,
+            } => crab_lfs::LockAuthority::Automation {
+                organization,
+                identity,
+            },
+            ActorAuthority::Integration { .. } => return None,
+        })
+    }
+
+    pub(crate) fn account_authority(&self) -> Option<AccountAuthority> {
+        if self.is_local() {
+            return Some(AccountAuthority::Local);
+        }
+        self.account_id()
+            .map(|account| AccountAuthority::Account { account })
     }
 
     #[cfg(test)]
@@ -360,27 +479,25 @@ impl Principal {
         &self,
         repository: Uuid,
         config: &RepositoryConfig,
-        issuer: &str,
         organization_access: Option<RepositoryAccess>,
     ) -> Self {
-        self.with_catalog_membership(repository, config, issuer, organization_access, false, None)
+        self.with_catalog_membership(repository, config, organization_access, false, None)
     }
 
     pub(crate) fn with_catalog_membership(
         &self,
         repository: Uuid,
         config: &RepositoryConfig,
-        issuer: &str,
         organization_access: Option<RepositoryAccess>,
         renamed: bool,
-        fork_owner: Option<&crate::catalog::MembershipActor>,
+        fork_owner: Option<&crate::catalog::AccountActor>,
     ) -> Self {
         let account = match &self.credential {
             // Deploy credentials are checked against the repository's Cell
             // on each transport request. Catalog refresh cannot widen their UUID scope.
-            Credential::Local | Credential::Deploy { .. } => return self.clone(),
+            Credential::Local | Credential::Deploy(_) => return self.clone(),
             Credential::User(session) if session.active() => Some((
-                &session.identity,
+                session.account,
                 session.groups.as_slice(),
                 RepositoryAccess::Admin,
             )),
@@ -388,10 +505,10 @@ impl Principal {
             // scope they hold no member grant and read only public data.
             Credential::Token(token) if token.active() => token
                 .ceiling()
-                .map(|ceiling| (token.identity(), &[][..], ceiling)),
+                .map(|ceiling| (token.account(), &[][..], ceiling)),
             // S3 keys carry no provider group evidence either; their scope
             // caps the account's current role.
-            Credential::S3(key) if key.active() => Some((key.identity(), &[][..], key.ceiling())),
+            Credential::S3(key) if key.active() => Some((key.account(), &[][..], key.ceiling())),
             Credential::Git(token)
                 if token.active()
                     && token.repository_id == repository
@@ -402,29 +519,38 @@ impl Principal {
                     && token.session.active() =>
             {
                 Some((
-                    &token.session.identity,
+                    token.session.account,
                     token.session.groups.as_slice(),
                     token.access,
                 ))
             }
             // A stored auto-merge can outlive the scheduling session. Only
             // current durable repository and organization grants qualify it.
-            Credential::AutoMerge(actor) => Some((actor, &[][..], RepositoryAccess::Write)),
+            Credential::AutoMerge { account, .. } if !account.is_nil() => {
+                Some((*account, &[][..], RepositoryAccess::Write))
+            }
             _ => None,
         };
-        let grant = account.and_then(|(identity, groups, ceiling)| {
-            if identity.issuer != issuer {
-                return None;
-            }
-            let owns_fork = fork_owner.is_some_and(|owner| {
-                owner.issuer == identity.issuer && owner.subject == identity.subject
-            });
+        let grant = account.and_then(|(account, groups, ceiling)| {
+            let owns_fork =
+                fork_owner.is_some_and(|owner| owner.authority.account() == Some(account));
             let individual = if fork_owner.is_none() || owns_fork {
-                RepositoryMember::access_for(&config.members, &identity.subject)
+                RepositoryMember::access_for(&config.members, account)
             } else {
                 None
             };
-            let group = group_access(groups, &config.groups);
+            // Retained group identifiers still belong to the original client.
+            // Account grants are provider-independent; group evidence is not.
+            let group = self
+                .identity_context()
+                .filter(|context| {
+                    context.connection.provider == crate::AuthProvider::Oidc
+                        && matches!(
+                            &context.source,
+                            super::IdentitySource::PreparedOriginal { .. }
+                        )
+                })
+                .and_then(|_| group_access(groups, &config.groups));
             individual
                 .into_iter()
                 .chain(group)

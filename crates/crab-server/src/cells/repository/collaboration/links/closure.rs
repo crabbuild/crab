@@ -88,7 +88,7 @@ pub(in crate::cells::repository) fn complete_closure(
     context: &mut Transaction<'_>,
     pull: u64,
     request_id: [u8; 16],
-    actor: &RepositoryAuthor,
+    actor: &RepositoryActor,
 ) -> crate::cells::Result<()> {
     let Some(captured) = context.document::<Closure>(&closure_key(pull))? else {
         return Ok(());

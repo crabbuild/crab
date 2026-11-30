@@ -13,7 +13,7 @@ use cellar::{
 };
 use tokio::net::TcpListener;
 
-use super::{CellClient, Error, Result, application, directory, organization, repository};
+use super::{CellClient, Error, Result, application, directory, organization, repository, tenant};
 use crate::{CellDurabilityMode, Config};
 
 pub(crate) struct RunningCells {
@@ -304,11 +304,13 @@ fn graph() -> DeploymentGraph {
                 repository::CLASS.into(),
                 directory::CLASS.into(),
                 organization::CLASS.into(),
+                tenant::CLASS.into(),
             ],
             bindings: vec![
                 (repository::NAMESPACE.into(), repository::CLASS.into()),
                 (directory::NAMESPACE.into(), directory::CLASS.into()),
                 (organization::NAMESPACE.into(), organization::CLASS.into()),
+                (tenant::NAMESPACE.into(), tenant::CLASS.into()),
             ],
             sql_bindings: Vec::new(),
             kv_bindings: Vec::new(),

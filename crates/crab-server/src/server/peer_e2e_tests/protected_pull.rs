@@ -204,7 +204,7 @@ async fn rustfs_protected_pull_enforces_exact_review_and_app_check_then_recovers
         let path = format!("{ROOT}/members");
         let mut page = alice.get(a, &path).await;
         for member in page["members"].as_array_mut().unwrap() {
-            if member["subject"] == "bob-id" {
+            if member["account"] == json!(fixture.bob) {
                 member["access"] = json!(access);
             }
         }

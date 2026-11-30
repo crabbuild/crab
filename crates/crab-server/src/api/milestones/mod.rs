@@ -151,7 +151,7 @@ async fn list(
 ) -> Result<Json<Value>> {
     let repo = app::repository(&server, &principal, &key)?;
     if !principal.is_public_reader(repo.id) {
-        app::actor(&principal)?;
+        app::repository_actor(&principal)?;
     }
     let state = match params.state.as_deref().unwrap_or("open") {
         "open" => Some(MilestoneState::Open),
@@ -191,7 +191,7 @@ async fn detail(
 ) -> Result<Json<Value>> {
     let repo = app::repository(&server, &principal, &(owner, name))?;
     if !principal.is_public_reader(repo.id) {
-        app::actor(&principal)?;
+        app::repository_actor(&principal)?;
     }
     let routed = app::repository_cell(&server, &repo)?;
     let value = app::query_output(
@@ -217,7 +217,7 @@ async fn create(
     if !principal.can_moderate(repo.id) {
         return Err(Error::MilestonePermission);
     }
-    let author = app::actor(&principal)?;
+    let author = app::repository_actor(&principal)?;
     let Json(input) = input?;
     let title = app::title(&input.title)?;
     validate(&title, &input.description, input.due_on.as_deref())?;
@@ -230,7 +230,7 @@ async fn create(
                 app::mutation_identity()?,
                 CreateMilestoneInput {
                     submission_id: app::submission_id(&input.request_id)?,
-                    author: (&author).into(),
+                    author: author.clone(),
                     title,
                     description: input.description,
                     due_on: input.due_on,
@@ -251,7 +251,7 @@ async fn edit(
     if !principal.can_moderate(repo.id) {
         return Err(Error::MilestonePermission);
     }
-    let actor = app::actor(&principal)?;
+    let actor = app::repository_actor(&principal)?;
     let Json(input) = input?;
     let title = app::title(&input.title)?;
     validate(&title, &input.description, input.due_on.as_deref())?;
@@ -265,7 +265,7 @@ async fn edit(
                 EditMilestoneInput {
                     number: app::number(number)?,
                     version: input.version,
-                    actor: (&actor).into(),
+                    actor: actor.clone(),
                     title,
                     description: input.description,
                     due_on: input.due_on,
@@ -284,7 +284,7 @@ async fn selection(
     Path((owner, name, number)): Path<(String, String, u64)>,
 ) -> Result<Json<Value>> {
     let repo = app::repository(&server, &principal, &(owner, name))?;
-    app::actor(&principal)?;
+    app::repository_actor(&principal)?;
     let subject = Subject {
         kind,
         number: app::number(number)?,
@@ -318,7 +318,7 @@ async fn assign(
     {
         return Err(Error::MilestonePermission);
     }
-    let actor = app::actor(&principal)?;
+    let actor = app::repository_actor(&principal)?;
     let Json(input) = input?;
     let routed = app::repository_cell(&server, &repo)?;
     let value = applied(app::command_output(
@@ -334,7 +334,7 @@ async fn assign(
                     },
                     milestone: input.milestone.map(app::number).transpose()?,
                     version: input.version,
-                    actor: (&actor).into(),
+                    actor: actor.clone(),
                 },
             )
             .await,
@@ -352,7 +352,7 @@ async fn items(
 ) -> Result<Json<Value>> {
     let repo = app::repository(&server, &principal, &(owner, name))?;
     if !principal.is_public_reader(repo.id) {
-        app::actor(&principal)?;
+        app::repository_actor(&principal)?;
     }
     let routed = app::repository_cell(&server, &repo)?;
     let input = ListMilestoneItemsInput {

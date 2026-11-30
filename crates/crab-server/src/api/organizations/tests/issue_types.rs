@@ -62,7 +62,7 @@ async fn issue_types_follow_organization_policy_and_live_repository_roles() {
             &members,
             &alice,
             repo,
-            json!({"expected_revision":acl["revision"],"members":[{"subject":"bob-id","name":"Bob","access":role}],"groups":[]}),
+            json!({"expected_revision":acl["revision"],"members":[{"account":h.account_id("bob-id").await,"name":"Bob","access":role}],"groups":[]}),
         )
         .await
         .error_for_status()
@@ -343,7 +343,7 @@ async fn bulk_issue_types_rollback_stale_assignments_and_recover_after_policy_ch
         let members = format!("{root}/members");
         let acl = h.json(&members, &alice).await;
         repository_write(&h, Method::PUT, &members, &alice, repo,
-            json!({"expected_revision":acl["revision"],"members":[{"subject":"bob-id","name":"Bob","access":access}],"groups":[]}))
+            json!({"expected_revision":acl["revision"],"members":[{"account":h.account_id("bob-id").await,"name":"Bob","access":access}],"groups":[]}))
             .await.error_for_status().unwrap();
     };
     role("triage").await;

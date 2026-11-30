@@ -371,6 +371,135 @@ test("private view preview and long names remain usable in dark mode on mobile",
   );
 });
 
+test("account switch cannot join a delayed private view response or replay its collection", async ({
+  page,
+}) => {
+  await fixture(page);
+  const firstAccount = "01900000-0000-7000-8000-000000000501";
+  const secondAccount = "01900000-0000-7000-8000-000000000502";
+  let account = firstAccount;
+  let releaseFirst: (() => Promise<void>) | undefined;
+  let secondReads = 0;
+  const writes: Collection[] = [];
+  const privateView = (name: string, suffix: string): View => ({
+    id: `01900000-0000-7000-8000-${suffix}`,
+    name,
+    icon: "bookmark",
+    query: "is:issue is:open",
+    sort: "updated",
+    direction: "desc",
+  });
+  let second: Collection = {
+    version: 7,
+    items: [privateView("Second account view", "000000000602")],
+  };
+  await page.route("**/api/session", (route) =>
+    route.fulfill({
+      json: {
+        authenticated: true,
+        account,
+        mode: "account",
+        user: {
+          issuer: "https://identity.test",
+          subject: "same-provider-subject",
+          name: account === firstAccount ? "First account" : "Second account",
+        },
+        csrf: `fixture-${account}`,
+      },
+    }),
+  );
+  await page.route("**/api/repos/team/project/issue-views*", (route) => {
+    expect(route.request().headers()["x-crab-repository-id"]).toBe(
+      "00000000-0000-4000-8000-000000000099",
+    );
+    if (route.request().method() === "PUT") {
+      const input = route.request().postDataJSON() as Collection;
+      expect(account).toBe(secondAccount);
+      expect(route.request().headers()["x-csrf-token"]).toBe(
+        `fixture-${secondAccount}`,
+      );
+      expect(input.version).toBe(second.version);
+      writes.push(input);
+      second = { version: input.version + 1, items: input.items };
+      return route.fulfill({ json: second });
+    }
+    if (account === firstAccount) {
+      releaseFirst = () =>
+        route.fulfill({
+          json: {
+            version: 42,
+            items: [
+              privateView("First account private search", "000000000601"),
+            ],
+          },
+        });
+      return;
+    }
+    secondReads += 1;
+    return route.fulfill({ json: second });
+  });
+  await page.goto("/team/project/issues/views");
+  await expect.poll(() => !!releaseFirst).toBe(true);
+  account = secondAccount;
+  await page.evaluate(() =>
+    window.dispatchEvent(new Event("crab-session-expired")),
+  );
+  await expect(
+    page.getByRole("button", { name: "Open user menu" }),
+  ).toHaveAttribute("title", "Second account");
+  // Flush the actual account-keyed remount before delivering A's old response.
+  await page.evaluate(
+    () =>
+      new Promise((resolve) =>
+        requestAnimationFrame(() => requestAnimationFrame(resolve)),
+      ),
+  );
+  await releaseFirst!();
+  const savedView = page.getByRole("combobox", {
+    name: "Saved view",
+    exact: true,
+  });
+  await expect(savedView).toBeVisible();
+  await expect.poll(() => secondReads).toBeGreaterThan(0);
+  await expect(
+    page.getByText("First account private search", { exact: true }),
+  ).toHaveCount(0);
+  await savedView.click();
+  await expect(
+    page.getByRole("option", {
+      name: "First account private search",
+      exact: true,
+    }),
+  ).toHaveCount(0);
+  await expect(
+    page.getByRole("option", { name: "Second account view", exact: true }),
+  ).toBeVisible();
+  await page
+    .getByRole("option", { name: "Second account view", exact: true })
+    .click();
+  await expect(savedView).toContainText("Second account view");
+  await page.getByRole("button", { name: "Save view", exact: true }).click();
+  await expect(page.getByLabel("View name", { exact: true })).toHaveValue(
+    "Second account view",
+  );
+  await page
+    .getByLabel("View name", { exact: true })
+    .fill("Second account edited view");
+  await page
+    .getByRole("dialog")
+    .getByRole("button", { name: "Save view", exact: true })
+    .click();
+  await expect(page.getByRole("dialog")).toHaveCount(0);
+  await expect(savedView).toContainText("Second account edited view");
+  await expect(
+    page.getByText("First account private search", { exact: true }),
+  ).toHaveCount(0);
+  expect(writes).toHaveLength(1);
+  expect(writes[0].items.map((view) => view.id)).toEqual([
+    "01900000-0000-7000-8000-000000000602",
+  ]);
+});
+
 test("icon picker supports keyboard selection and cancel leaves private views unchanged", async ({
   page,
 }) => {

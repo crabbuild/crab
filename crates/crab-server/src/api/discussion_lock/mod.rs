@@ -117,7 +117,7 @@ async fn write(
     if input.version >= app::MAX_NUMBER {
         return Err(Error::Invalid("Invalid conversation lock version"));
     }
-    let actor = app::actor(&principal)?;
+    let actor = app::repository_actor(&principal)?;
     let membership = app::membership(&server, &principal, &repo).await?;
     if !can_manage(&membership.principal, repo.id, kind) {
         return Err(Error::ConversationLockPermission);
@@ -130,7 +130,7 @@ async fn write(
                 app::mutation_identity()?,
                 locks::Input {
                     subject,
-                    actor: (&actor).into(),
+                    actor: actor.clone(),
                     version: input.version,
                     change: input.change,
                 },

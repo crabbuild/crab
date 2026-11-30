@@ -24,13 +24,22 @@ async fn lookup_preserves_input_order_qualified_identity_and_current_profile_wit
             issuer: issuer.into(),
             subject: "same-subject".into(),
         };
+        let account = client
+            .command::<RegisterAccounts>(
+                Address::Directory,
+                crate::app::mutation_identity().unwrap(),
+                vec![identity.clone()],
+            )
+            .await
+            .unwrap()
+            .output[0];
         let saved = client
             .command::<CreateProfile>(
                 Address::Directory,
                 crate::app::mutation_identity().unwrap(),
                 CreateProfileInput {
                     submission_id: Uuid::now_v7(),
-                    identity: identity.clone(),
+                    account,
                     handle: handle.into(),
                     name: "Chosen name".into(),
                 },
@@ -86,7 +95,7 @@ async fn lookup_preserves_input_order_qualified_identity_and_current_profile_wit
             Address::Directory,
             crate::app::mutation_identity().unwrap(),
             EditProfileInput {
-                identity: keys[0].clone(),
+                account: actors[0].id,
                 version: 1,
                 handle: "renamed-alice".into(),
                 name: "New name".into(),

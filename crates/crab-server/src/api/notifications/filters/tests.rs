@@ -2,7 +2,9 @@ use super::*;
 use crate::{
     cells::{
         directory::notifications::{Access, Deliver, Delivery, Notice, Recipient},
-        repository::{CreateIssue, CreateIssueInput, CreateIssueOutcome, RepositoryAuthor},
+        repository::{
+            CreateIssue, CreateIssueInput, CreateIssueOutcome, RepositoryActor, RepositoryAuthor,
+        },
     },
     tests::http::{Harness, browser::Browser, organizations::bootstrap},
 };
@@ -284,16 +286,28 @@ async fn inbox_author_matches_the_thread_opener_and_survives_handle_changes() {
 
 async fn click(browser: &Browser, name: &str) {
     let label = serde_json::to_string(name).unwrap();
+    let scope = if name == "Manage filters" {
+        "main button"
+    } else {
+        "[role=dialog][data-state=open] button"
+    };
+    let selector = serde_json::to_string(scope).unwrap();
     let ready = format!(
         concat!(
-            "Array.from(document.querySelectorAll('button')).some(button => ",
-            "!button.disabled && button.getClientRects().length && ",
-            "!button.closest('[aria-hidden=true], [inert]') && ",
-            "(button.getAttribute('aria-label') || button.textContent.trim()) === {})",
+            "Array.from(document.querySelectorAll({})).some(button => {{ ",
+            "if (button.disabled || !button.getClientRects().length || ",
+            "button.closest('[aria-hidden=true], [inert]') || ",
+            "(button.getAttribute('aria-label') || button.textContent.trim()) !== {}) return false; ",
+            "const rect = button.getBoundingClientRect(); ",
+            "const hit = document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2); ",
+            "return hit && button.contains(hit); }})",
         ),
-        label,
+        selector, label,
     );
     browser.run(&["wait", "--fn", &ready]).await;
+    // Opening/closing the modal replaces the accessible reference map. Wait for
+    // its real click surface, then refresh references before native interaction.
+    browser.run(&["snapshot"]).await;
     browser
         .run(&["find", "role", "button", "click", "--name", name, "--exact"])
         .await;
@@ -340,10 +354,13 @@ async fn inbox_combines_organization_type_reason_and_read_before_returning_a_pag
                 CreateIssueInput {
                     metadata: Default::default(),
                     submission_id: *Uuid::now_v7().as_bytes(),
-                    author: RepositoryAuthor {
-                        issuer: h.provider.issuer.clone(),
-                        subject: "alice-id".into(),
-                        name: "Alice".into(),
+                    author: RepositoryActor {
+                        authority: crate::auth::ActorAuthority::Account { account: actor },
+                        attribution: RepositoryAuthor {
+                            issuer: h.provider.issuer.clone(),
+                            subject: "alice-id".into(),
+                            name: "Alice".into(),
+                        },
                     },
                     title: title.into(),
                     body: String::new(),

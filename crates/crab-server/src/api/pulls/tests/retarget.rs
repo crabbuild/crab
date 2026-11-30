@@ -64,7 +64,7 @@ async fn retargeting_binds_tips_and_expires_approvals_without_removing_changes_r
         StatusCode::FORBIDDEN
     );
     let acl = h.json(&format!("{REPO}/members"), &alice).await;
-    h.write(Method::PUT, &format!("{REPO}/members"), &alice, json!({"expected_revision":acl["revision"],"groups":[],"members":[{"subject":"alice-id","name":"Alice","access":"admin"},{"subject":"bob-id","name":"Bob","access":"write"}]})).await.error_for_status().unwrap();
+    h.write(Method::PUT, &format!("{REPO}/members"), &alice, json!({"expected_revision":acl["revision"],"groups":[],"members":[{"account":h.account_id("alice-id").await,"name":"Alice","access":"admin"},{"account":h.account_id("bob-id").await,"name":"Bob","access":"write"}]})).await.error_for_status().unwrap();
 
     git(&[
         "commit",

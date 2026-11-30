@@ -13,6 +13,12 @@ import {
   DropdownMenuRadioItem,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
+import {
+  Field,
+  FieldDescription,
+  FieldGroup,
+  FieldLabel,
+} from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
 import { Separator } from "@/components/ui/separator";
 import type {
@@ -123,14 +129,14 @@ export function MemberSettings({
   const [removing, setRemoving] = useState<number>();
   const [redirecting, setRedirecting] = useState(false);
   const nextId = useRef(0);
-  const subjectInput = useRef<HTMLInputElement>(null);
+  const accountInput = useRef<HTMLInputElement>(null);
 
   function membersToDraft(members: RepositoryMember[]) {
     return members.map((member) => ({ ...member, id: nextId.current++ }));
   }
 
   function newMember() {
-    return { subject: "", name: "", access: "read" } as const;
+    return { account: "", name: "", access: "read" } as const;
   }
 
   function startNewMember() {
@@ -147,8 +153,8 @@ export function MemberSettings({
   }
 
   function normalizedMembers() {
-    return draft.map(({ id: _, subject, name, access }) => ({
-      subject: subject.trim(),
+    return draft.map(({ id: _, account, name, access }) => ({
+      account: account.trim(),
       name: name.trim(),
       access,
     }));
@@ -251,11 +257,11 @@ export function MemberSettings({
     event.preventDefault();
     if (!form) return;
     const member = {
-      subject: form.subject.trim(),
+      account: form.account.trim(),
       name: form.name.trim(),
       access: form.access,
     };
-    if (!member.subject || !member.name) return;
+    if (!member.account || !member.name) return;
     setDraft((members) =>
       editing === undefined
         ? [...members, { ...member, id: nextId.current++ }]
@@ -273,7 +279,7 @@ export function MemberSettings({
   function startEdit(member: DraftMember) {
     setEditing(member.id);
     setForm({
-      subject: member.subject,
+      account: member.account,
       name: member.name,
       access: member.access,
     });
@@ -281,7 +287,7 @@ export function MemberSettings({
   }
 
   const missingRequiredField = draft.some(
-    (member) => !member.subject.trim() || !member.name.trim(),
+    (member) => !member.account.trim() || !member.name.trim(),
   );
   if (loading)
     return (
@@ -340,18 +346,16 @@ export function MemberSettings({
             </div>
             <ul className="member-list" aria-label="Repository members">
               {draft.map((member) => {
-                const label = member.name || member.subject;
+                const label = member.name || member.account;
                 return (
                   <li className="member-row" key={member.id}>
                     <div className="member-identity">
                       <span className="member-avatar" aria-hidden="true">
                         <PersonIcon size={16} />
                       </span>
-                      <div className="member-subject">
+                      <div className="member-account">
                         <strong>{label}</strong>
-                        <span title="Identity provider subject">
-                          {member.subject}
-                        </span>
+                        <span title="Crab account ID">{member.account}</span>
                       </div>
                     </div>
                     <MemberAccess access={member.access} />
@@ -397,7 +401,7 @@ export function MemberSettings({
             className="sm:max-w-xl max-h-[calc(100dvh-2rem)] overflow-y-auto"
             onOpenAutoFocus={(event) => {
               event.preventDefault();
-              subjectInput.current?.focus();
+              accountInput.current?.focus();
             }}
           >
             <DialogHeader>
@@ -405,32 +409,37 @@ export function MemberSettings({
                 {editing === undefined ? "Add member" : "Edit member"}
               </DialogTitle>
               <DialogDescription>
-                Grant repository access to someone who can sign in with your
-                identity provider.
+                Grant repository access to an existing Crab account.
               </DialogDescription>
             </DialogHeader>
             <form className="member-form" onSubmit={saveMember}>
-              <div className="member-form-fields">
-                <label className="member-field">
-                  <span>Subject</span>
+              <FieldGroup className="member-form-fields">
+                <Field className="member-field">
+                  <FieldLabel htmlFor="member-account">Account ID</FieldLabel>
                   <Input
-                    ref={subjectInput}
-                    value={form.subject}
+                    ref={accountInput}
+                    id="member-account"
+                    value={form.account}
                     required
-                    placeholder="e.g. provider|user-id"
+                    pattern="[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
+                    placeholder="e.g. 550e8400-e29b-41d4-a716-446655440000"
                     autoComplete="off"
-                    aria-describedby="member-subject-help"
+                    aria-describedby="member-account-help"
                     onChange={(event) =>
-                      setForm({ ...form, subject: event.target.value })
+                      setForm({ ...form, account: event.target.value })
                     }
                   />
-                  <span id="member-subject-help" className="member-field-help">
-                    The stable identity-provider subject for this person.
-                  </span>
-                </label>
-                <label className="member-field">
-                  <span>Display name</span>
+                  <FieldDescription
+                    id="member-account-help"
+                    className="member-field-help"
+                  >
+                    Use the account ID from this person’s Crab profile URL.
+                  </FieldDescription>
+                </Field>
+                <Field className="member-field">
+                  <FieldLabel htmlFor="member-name">Display name</FieldLabel>
                   <Input
+                    id="member-name"
                     value={form.name}
                     required
                     placeholder="e.g. Ada Lovelace"
@@ -440,18 +449,22 @@ export function MemberSettings({
                       setForm({ ...form, name: event.target.value })
                     }
                   />
-                  <span id="member-name-help" className="member-field-help">
+                  <FieldDescription
+                    id="member-name-help"
+                    className="member-field-help"
+                  >
                     The name shown in this repository&apos;s member list.
-                  </span>
-                </label>
-                <div className="member-field">
-                  <span>Access</span>
+                  </FieldDescription>
+                </Field>
+                <Field className="member-field">
+                  <FieldLabel htmlFor="member-access">Access</FieldLabel>
                   <div className="member-access-control">
                     <DropdownMenu>
                       <DropdownMenuTrigger asChild>
                         <Button
                           variant="outline"
                           className="member-access-trigger"
+                          id="member-access"
                           aria-label="Access"
                           aria-describedby="member-access-help"
                         >
@@ -494,8 +507,8 @@ export function MemberSettings({
                       <MemberAccess access={form.access} />
                     </span>
                   </div>
-                </div>
-              </div>
+                </Field>
+              </FieldGroup>
               <div className="member-form-actions">
                 <Button variant="outline" type="button" onClick={closeForm}>
                   Cancel
@@ -545,7 +558,7 @@ export function MemberSettings({
       )}
       {missingRequiredField && (
         <p className="settings-help" role="status">
-          Every member needs a subject and display name before saving.
+          Every member needs an account ID and display name before saving.
         </p>
       )}
       {state?.groups_supported && (

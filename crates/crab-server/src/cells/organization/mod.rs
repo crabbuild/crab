@@ -28,6 +28,7 @@ mod reads;
 pub(crate) mod repositories;
 pub(crate) mod repository_policy;
 pub(crate) mod rulesets;
+pub(crate) mod tenant;
 use teams::repository_access::{
     CodeOwnerTeams, InspectMemberRepositoryRoles, RepositoryTeamNames, RepositoryTeamRoster,
     RepositoryTeamsForActor,
@@ -211,6 +212,9 @@ fn record(context: &Transaction<'_>) -> Result<Option<Organization>> {
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum Action {
     Created,
+    TenantBound {
+        tenant: Uuid,
+    },
     MemberConverted {
         member: Uuid,
         version: u64,
@@ -481,7 +485,8 @@ pub(in crate::cells) fn authorize(
             | properties::search::MatchRepositories::ID
             | properties::search::Fields::ID
             | issue_types::Active::ID
-            | automation::Verify::ID,
+            | automation::Verify::ID
+            | automation::IdentityExists::ID,
             false,
         ) => return Ok(()),
         // Linked work is governed by the two repository grants. The trusted
@@ -502,6 +507,9 @@ pub(in crate::cells) fn authorize(
         ) => {
             return Ok(());
         }
+        // Trusted admission reads only immutable ownership metadata here.
+        // A browser-supplied tenant ID must never select resource policy.
+        (tenant::GetBinding::ID, false) => return Ok(()),
         (discovery::GetLanding::ID, false) => return Ok(()),
         // Only trusted catalog recovery finalizes a prepared departure.
         // Self-removal may already have ended the original owner's access.
@@ -541,6 +549,7 @@ pub(in crate::cells) fn authorize(
             | automation::Change::ID,
             true,
         ) => true,
+        (tenant::Bind::ID, true) => true,
         (
             repositories::AuthorizeCreation::ID | repositories::InitializeCreationProperties::ID,
             true,
@@ -603,6 +612,7 @@ pub(in crate::cells) fn dispatch_read(
     input: Value,
 ) -> Result<Value> {
     match operation {
+        tenant::GetBinding::ID => invoke_read::<tenant::GetBinding>(context, input),
         teams::GetRepositoryTeamAccess::ID => {
             invoke_read::<teams::GetRepositoryTeamAccess>(context, input)
         }
@@ -675,6 +685,7 @@ pub(in crate::cells) fn dispatch_read(
         teams::MentionMembers::ID => invoke_read::<teams::MentionMembers>(context, input),
         automation::List::ID => invoke_read::<automation::List>(context, input),
         automation::Verify::ID => invoke_read::<automation::Verify>(context, input),
+        automation::IdentityExists::ID => invoke_read::<automation::IdentityExists>(context, input),
         GetOrganization::ID => invoke_read::<GetOrganization>(context, input),
         discovery::GetLanding::ID => invoke_read::<discovery::GetLanding>(context, input),
         ListMembers::ID => invoke_read::<ListMembers>(context, input),
@@ -695,6 +706,7 @@ pub(in crate::cells) fn dispatch_mutation(
     input: Value,
 ) -> Result<MutationResult<Value>> {
     match operation {
+        tenant::Bind::ID => invoke_mutation::<tenant::Bind>(context, input),
         #[cfg(test)]
         projects::tests::WithoutProjects::ID => {
             invoke_mutation::<projects::tests::WithoutProjects>(context, input)

@@ -1,5 +1,10 @@
 //! The S3 surface through a real listener, with SigV4-signed requests.
 
+mod credential_context;
+mod preparation;
+mod signature_binding;
+mod tenant_credentials;
+
 use axum::http::StatusCode;
 use hmac::{Hmac, Mac};
 use reqwest::Method;
@@ -610,7 +615,7 @@ async fn copies_within_a_repository_reuse_the_stored_object() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn organizations_can_turn_s3_access_off() {
-    use crate::catalog::{MembershipActor, OrganizationAccess};
+    use crate::catalog::{AccountActor, OrganizationAccess};
 
     let h = Harness::with_ci_key("s3").await;
     let (organization, _, _) = crate::tests::http::organizations::bootstrap(&h).await;
@@ -631,10 +636,7 @@ async fn organizations_can_turn_s3_access_off() {
                 id: organization,
                 teams: Vec::new(),
             },
-            MembershipActor {
-                issuer: h.provider.issuer.clone(),
-                subject: "test-operator".into(),
-            },
+            AccountActor::local(),
         )
         .await
         .unwrap();

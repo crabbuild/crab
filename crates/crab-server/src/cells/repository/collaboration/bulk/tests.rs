@@ -1,11 +1,17 @@
 use super::*;
+use crate::cells::repository::RepositoryActor;
 use crate::{cells::RepositoryCell, tests::server as fixtures};
 
-fn actor() -> RepositoryAuthor {
-    RepositoryAuthor {
-        issuer: "https://identity.test".into(),
-        subject: "alice".into(),
-        name: "Alice".into(),
+fn actor() -> RepositoryActor {
+    RepositoryActor {
+        authority: crate::auth::ActorAuthority::Account {
+            account: uuid::Uuid::from_u128(1),
+        },
+        attribution: RepositoryAuthor {
+            issuer: "https://identity.test".into(),
+            subject: "alice".into(),
+            name: "Alice".into(),
+        },
     }
 }
 async fn write<M: Mutation>(cell: &RepositoryCell, input: M::Input) -> M::Output {
@@ -215,7 +221,7 @@ async fn mixed_state_edits_rollback_on_stale_selection_and_recover_after_archive
     )
     .await;
     let mut replay = change.clone();
-    replay.actor.name = "Renamed".into();
+    replay.actor.attribution.name = "Renamed".into();
     replay.can_triage = false;
     assert_eq!(applied(write::<Edit>(&cell, replay).await), 2);
     let mut fresh = change;

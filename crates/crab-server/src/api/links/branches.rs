@@ -90,7 +90,7 @@ pub(super) async fn view(
     let mut pending = None;
     if can_manage
         && let Some(request) = view.pending
-        && app::account(&grant.principal).is_ok_and(|actor| actor == request.actor)
+        && grant.principal.actor_authority() == Some(request.authority)
         && let Some(target) = server.repositories.by_id(request.branch.repository)
         && let Some(reader) = principal.related_read(source.id, target.id)
         && can_read(server, &reader, &target).await?
@@ -136,7 +136,7 @@ pub(super) async fn set(
     if !principal.can_write(source.id) {
         return Err(Error::LinkPermission);
     }
-    app::actor(&principal)?;
+    app::attribution(&principal)?;
     let issue = app::number(issue)?;
     if input.version > app::MAX_NUMBER {
         return Err(Error::Invalid("Invalid development branch version"));
@@ -297,6 +297,7 @@ async fn admit_creation(
         },
         commit: input.source_oid,
         actor: app::account(principal)?,
+        authority: app::repository_actor(principal)?.authority,
         target_epoch: target.ownership_epoch,
     };
     let oid = request
