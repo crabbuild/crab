@@ -39,17 +39,22 @@ export function DiscussionSearch({
   placeholder,
   value,
   onSearch,
+  onDraftChange,
 }: {
   repo: Repository;
   label: string;
   placeholder: string;
   value: string;
   onSearch: (value: string) => void;
+  onDraftChange?: (value: string) => void;
 }) {
   const id = useId();
   const input = useRef<HTMLInputElement>(null);
   const highlight = useRef<HTMLDivElement>(null);
   const [draft, setDraft] = useState(value);
+  useEffect(() => {
+    onDraftChange?.(draft);
+  }, [draft, onDraftChange]);
   const [cursor, setCursor] = useState(value.length);
   const [focused, setFocused] = useState(false);
   const [dismissed, setDismissed] = useState(false);

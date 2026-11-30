@@ -1,4 +1,5 @@
 import { useState } from "react";
+import { CommentActions } from "./comment-actions";
 import { EditDiscussion } from "./edit";
 import { EditHistory } from "./edit-history";
 import { CommentVisibility } from "./comment-visibility";
@@ -6,7 +7,6 @@ import { useConversationLock } from "./lock";
 import { ReviewDismissal } from "@/features/pull-requests/reviews/dismissal";
 import { RelativeTime } from "../time";
 import { Badge } from "@/components/ui/badge";
-import { Button } from "@/components/ui/button";
 import { Author } from "../author";
 import { Reactions } from "../reactions";
 import { DiscussionMarkdown } from "../markdown";
@@ -71,52 +71,6 @@ export function ReviewCard({
         review.current && review.state !== "dismissed" && "current",
       )}
     >
-      <header>
-        <span className="review-icon" aria-hidden="true">
-          <Icon />
-        </span>
-        <strong>
-          <Author author={review.author} />
-        </strong>
-        <span> {action}</span>
-        {review.state === "dismissed" && (
-          <Badge variant="secondary">Dismissed</Badge>
-        )}
-        {review.current !== true && (
-          <span className="review-outdated">
-            {review.current === null ? "Head unavailable" : "Outdated"}
-          </span>
-        )}
-        <Link
-          className="muted"
-          aria-label={`Review #${review.number} permalink`}
-          href={`${href}#pullrequestreview-${review.number}`}
-        >
-          <time dateTime={new Date(review.created_at).toISOString()}>
-            {timestamp(review.created_at)}
-          </time>
-        </Link>
-        {review.has_edit_history && (
-          <EditHistory repo={repo} csrf={csrf} target={path} />
-        )}
-        <ReviewDismissal
-          repo={repo}
-          target={target}
-          csrf={csrf}
-          review={review}
-          onSaved={onDismissed}
-        />
-      </header>
-
-      {review.dismissal && (
-        <div className="review-dismissal mx-4 mb-4 rounded-md border p-3 text-sm">
-          <p className="mb-2 text-muted-foreground">
-            <Author author={review.dismissal.author} /> dismissed this review{" "}
-            <RelativeTime value={review.dismissal.created_at} />.
-          </p>
-          <DiscussionMarkdown>{review.dismissal.body}</DiscussionMarkdown>
-        </div>
-      )}
       <CommentVisibility
         repo={repo}
         csrf={csrf}
@@ -124,6 +78,78 @@ export function ReviewCard({
         minimization={review.minimization}
         onChanged={onVisibilityChanged}
         retainDraft={editing}
+        actionRef={edit}
+        header={(moderation, visible) => (
+          <>
+            <header>
+              <div className="comment-header-meta">
+                <span className="review-icon" aria-hidden="true">
+                  <Icon />
+                </span>
+                <strong>
+                  <Author author={review.author} />
+                </strong>
+                <span> {action}</span>
+                {review.state === "dismissed" && (
+                  <Badge variant="secondary">Dismissed</Badge>
+                )}
+                {review.current !== true && (
+                  <span className="review-outdated">
+                    {review.current === null ? "Head unavailable" : "Outdated"}
+                  </span>
+                )}
+                <Link
+                  className="muted"
+                  aria-label={`Review #${review.number} permalink`}
+                  href={`${href}#pullrequestreview-${review.number}`}
+                >
+                  <time dateTime={new Date(review.created_at).toISOString()}>
+                    {timestamp(review.created_at)}
+                  </time>
+                </Link>
+                {review.has_edit_history && (
+                  <EditHistory repo={repo} csrf={csrf} target={path} />
+                )}
+                <ReviewDismissal
+                  repo={repo}
+                  target={target}
+                  csrf={csrf}
+                  review={review}
+                  onSaved={onDismissed}
+                />
+              </div>
+              <CommentActions
+                href={`${href}#pullrequestreview-${review.number}`}
+                body={visible ? review.body : undefined}
+                label={`Review #${review.number} actions`}
+                triggerRef={edit}
+                disabled={mutation.pending}
+                moderation={moderation}
+                edit={
+                  visible && canEdit && !editing
+                    ? {
+                        label: "Edit review summary",
+                        run: () => {
+                          mutation.reset();
+                          setEditing(true);
+                        },
+                      }
+                    : undefined
+                }
+              />
+            </header>
+
+            {review.dismissal && (
+              <div className="review-dismissal mx-4 mb-4 rounded-md border p-3 text-sm">
+                <p className="mb-2 text-muted-foreground">
+                  <Author author={review.dismissal.author} /> dismissed this
+                  review <RelativeTime value={review.dismissal.created_at} />.
+                </p>
+                <DiscussionMarkdown>{review.dismissal.body}</DiscussionMarkdown>
+              </div>
+            )}
+          </>
+        )}
       >
         {editing ? (
           <div className="comment-edit">
@@ -149,20 +175,6 @@ export function ReviewCard({
           </div>
         ) : (
           <>
-            {canEdit && (
-              <Button
-                ref={edit}
-                variant="outline"
-                size="sm"
-                className="mx-4 mt-3"
-                onClick={() => {
-                  mutation.reset();
-                  setEditing(true);
-                }}
-              >
-                Edit review summary
-              </Button>
-            )}
             {review.body && (
               <DiscussionMarkdown>{review.body}</DiscussionMarkdown>
             )}

@@ -1,16 +1,30 @@
 import { useEffect, useRef, useState } from "react";
-import { BookmarkIcon, PlusIcon, Trash2Icon } from "lucide-react";
-import { Link } from "@/components/navigation/link";
+import {
+  BookmarkIcon,
+  LockKeyholeIcon,
+  PlusIcon,
+  Trash2Icon,
+} from "lucide-react";
 import { Result } from "@/components/request/result";
 import { useMutation } from "@/components/discussion/mutations";
 import {
   discussionFilters,
   discussionQuery,
-  discussionSortOptions,
 } from "@/components/discussion/list";
+import { DiscussionResults } from "@/components/discussion/results";
+import { DiscussionSearch } from "@/components/discussion/search";
 import { Button } from "@/components/ui/button";
 import { FieldSelect } from "@/components/ui/field-select";
 import { Input } from "@/components/ui/input";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+  DialogTrigger,
+} from "@/components/ui/dialog";
 import { endpoint, navigate, useRequest, type Repository } from "@/lib/api";
 import { repoHref } from "@/lib/repository-route";
 
@@ -42,16 +56,46 @@ export function IssueViews({
   const [editor, setEditor] = useState<Editor>();
   const initial = useRef(false);
   const collection = saved ?? resource.data;
-  function create(base: Collection) {
-    if (base.items.length >= 24) return;
-    const filters = discussionFilters(url);
+  const filters = discussionFilters(url);
+  const query = discussionQuery(url, "issues");
+  const [draft, setDraft] = useState(query);
+  const selected = collection?.items.find(
+    (item) => item.id === url.searchParams.get("saved"),
+  );
+  const changed =
+    selected &&
+    (selected.query !== query ||
+      selected.sort !== filters.sort ||
+      selected.direction !== filters.direction);
+  const unapplied = draft.trim() !== query;
+  const atLimit = !selected && (collection?.items.length ?? 0) >= 24;
+  function href(values: Record<string, string | undefined>) {
+    return repoHref(repo, {
+      view: "issue-views",
+      saved: selected?.id,
+      ...values,
+    });
+  }
+  function viewHref(view?: View) {
+    return repoHref(repo, {
+      view: "issue-views",
+      saved: view?.id,
+      q: view?.query,
+      sort: view?.sort,
+      direction: view?.direction,
+    });
+  }
+  function begin(base: Collection) {
+    if (!selected && base.items.length >= 24) return;
     mutation.reset();
+    // Capture exactly the applied search and collection version. Retrying a lost
+    // response must send the same identifier and write, rather than duplicate it.
     setEditor({
       base,
       value: {
-        id: crypto.randomUUID(),
-        name: "",
-        query: discussionQuery(url, "issues"),
+        id: selected?.id ?? crypto.randomUUID(),
+        name: selected?.name ?? "",
+        query,
         sort: filters.sort,
         direction: filters.direction,
       },
@@ -64,10 +108,10 @@ export function IssueViews({
       url.searchParams.get("new") === "1"
     ) {
       initial.current = true;
-      create(resource.data);
+      begin(resource.data);
     }
   }, [resource.data, url.search]);
-  async function update(base: Collection, items: View[]) {
+  async function update(base: Collection, items: View[], view?: View) {
     const result = await mutation.run<Collection>(path, "PUT", {
       version: base.version,
       items,
@@ -75,265 +119,261 @@ export function IssueViews({
     if (result) {
       setSaved(result);
       setEditor(undefined);
-      if (url.searchParams.get("new") === "1")
-        navigate(repoHref(repo, { view: "issue-views" }));
+      navigate(viewHref(view));
     }
   }
-  if (!account)
-    return (
-      <section className="issues-page">
-        <h2>Views</h2>
-        <p className="muted">Sign in to save personal issue searches.</p>
-      </section>
-    );
+  function discard() {
+    setSaved(undefined);
+    setEditor(undefined);
+    mutation.reset();
+    resource.retry();
+  }
+  const failure = mutation.error && (
+    <div className="notice error" role="alert">
+      <p>{mutation.error}</p>
+      {mutation.conflict && (
+        <Button variant="outline" onClick={discard}>
+          Discard draft and reload views
+        </Button>
+      )}
+    </div>
+  );
   return (
     <section className="issues-page">
-      <div className="issues-heading">
-        <div>
-          <h2>Views</h2>
-          <p className="mt-2 mb-0 text-sm text-muted-foreground">
-            Your saved issue searches for this repository. Only you can see
-            them.
-          </p>
-        </div>
-        <Button
-          disabled={
-            !collection || mutation.pending || collection.items.length >= 24
+      <Dialog
+        open={!!editor}
+        onOpenChange={(open) => {
+          if (!open && !mutation.pending) {
+            setEditor(undefined);
+            mutation.reset();
           }
-          onClick={() => collection && create(collection)}
-        >
-          <PlusIcon data-icon="inline-start" />
-          New view
-        </Button>
-      </div>
-      {collection?.items.length === 24 && (
-        <p role="status" className="notice">
-          You have 24 views. Delete a view before saving another.
-        </p>
-      )}
-      {mutation.error && (
-        <div className="notice error" role="alert">
-          <p>{mutation.error}</p>
-          {mutation.conflict && (
-            <Button
-              variant="outline"
-              onClick={() => {
-                setSaved(undefined);
-                setEditor(undefined);
-                mutation.reset();
-                resource.retry();
-              }}
-            >
-              Discard draft and reload views
-            </Button>
-          )}
-        </div>
-      )}
-      {editor && (
-        <form
-          className="panel mb-5 grid gap-4"
-          aria-label={
-            editor.base.items.some((v) => v.id === editor.value.id)
-              ? "Edit view"
-              : "New view"
-          }
-          onSubmit={(event) => {
-            event.preventDefault();
-            const view = {
-              ...editor.value,
-              name: editor.value.name.trim(),
-              query: editor.value.query.trim(),
-            };
-            const exists = editor.base.items.some(
-              (item) => item.id === view.id,
-            );
-            void update(
-              editor.base,
-              exists
-                ? editor.base.items.map((item) =>
-                    item.id === view.id ? view : item,
-                  )
-                : [...editor.base.items, view],
-            );
-          }}
-        >
-          <label className="grid gap-2 text-sm font-medium">
-            View name
-            <Input
-              autoFocus
-              required
-              maxLength={80}
-              value={editor.value.name}
-              disabled={mutation.pending}
-              placeholder="For example, Bugs to triage"
-              onChange={(event) =>
-                setEditor({
-                  ...editor,
-                  value: { ...editor.value, name: event.target.value },
-                })
-              }
-            />
-          </label>
-          <label className="grid gap-2 text-sm font-medium">
-            Issue filters
-            <Input
-              required
-              maxLength={256}
-              value={editor.value.query}
-              disabled={mutation.pending}
-              placeholder="is:issue is:open label:bug"
-              onChange={(event) =>
-                setEditor({
-                  ...editor,
-                  value: { ...editor.value, query: event.target.value },
-                })
-              }
-            />
-          </label>
-          <p className="m-0 text-xs text-muted-foreground">
-            Use the same search filters as Issues, including author:@me, labels,
-            and milestones.
-          </p>
-          <div className="flex flex-wrap gap-4">
-            <label className="grid gap-2 text-sm font-medium">
-              Sort by
-              <FieldSelect
-                label="Sort by"
-                value={editor.value.sort}
-                disabled={mutation.pending}
-                options={discussionSortOptions}
-                onValueChange={(sort) =>
-                  setEditor({ ...editor, value: { ...editor.value, sort } })
-                }
-              />
-            </label>
-            <label className="grid gap-2 text-sm font-medium">
-              Order
-              <FieldSelect
-                label="Order"
-                value={editor.value.direction}
-                disabled={mutation.pending}
-                options={[
-                  { value: "desc", label: "Descending" },
-                  { value: "asc", label: "Ascending" },
-                ]}
-                onValueChange={(direction) =>
-                  setEditor({
-                    ...editor,
-                    value: { ...editor.value, direction },
-                  })
-                }
-              />
-            </label>
-          </div>
-          <div className="flex gap-2">
-            <Button
-              type="submit"
-              disabled={
-                mutation.pending ||
-                mutation.conflict ||
-                !editor.value.name.trim() ||
-                !editor.value.query.trim()
-              }
-            >
-              Save view
-            </Button>
-            <Button
-              type="button"
-              variant="outline"
-              disabled={mutation.pending}
-              onClick={() => {
-                setEditor(undefined);
-                mutation.reset();
-              }}
-            >
-              Cancel
-            </Button>
-          </div>
-        </form>
-      )}
-      <Result
-        state={{ ...resource, data: collection }}
-        timingLabel="Issue views"
+        }}
       >
-        {(data) =>
-          data.items.length ? (
-            <ul
-              className="m-0 list-none divide-y rounded-md border p-0"
-              aria-label="Saved issue views"
+        <div className="issues-heading">
+          <div>
+            <h2>Views</h2>
+            <p className="mt-2 mb-0 text-sm text-muted-foreground">
+              Filter your issues, preview the results, then save a view for
+              later.
+            </p>
+          </div>
+          <div className="flex shrink-0 flex-wrap gap-2">
+            <Button
+              variant="outline"
+              disabled={mutation.pending}
+              onClick={() => {
+                mutation.reset();
+                navigate(viewHref());
+              }}
             >
-              {data.items.map((view) => (
-                <li
-                  key={view.id}
-                  className="flex flex-wrap items-center justify-between gap-3 p-4"
+              <PlusIcon data-icon="inline-start" />
+              New view
+            </Button>
+            <DialogTrigger asChild>
+              <Button
+                disabled={
+                  !account ||
+                  !collection ||
+                  mutation.pending ||
+                  mutation.conflict ||
+                  unapplied ||
+                  atLimit
+                }
+                onClick={() => collection && begin(collection)}
+              >
+                <BookmarkIcon data-icon="inline-start" />
+                Save view
+              </Button>
+            </DialogTrigger>
+          </div>
+        </div>
+        {account ? (
+          <Result
+            state={{ ...resource, data: collection }}
+            timingLabel="Issue views"
+          >
+            {(data) => (
+              <div className="my-5 flex min-w-0 flex-wrap items-center gap-3 rounded-lg border bg-muted/30 p-3">
+                <div className="grid min-w-0 flex-1 gap-1.5 sm:max-w-sm">
+                  <span className="text-xs font-medium text-muted-foreground">
+                    Saved view
+                  </span>
+                  <FieldSelect
+                    className="w-full"
+                    label="Saved view"
+                    value={selected?.id ?? "unsaved"}
+                    disabled={mutation.pending}
+                    options={[
+                      { value: "unsaved", label: "Unsaved view" },
+                      ...data.items.map((item) => ({
+                        value: item.id,
+                        label: item.name,
+                      })),
+                    ]}
+                    onValueChange={(id) => {
+                      mutation.reset();
+                      navigate(
+                        viewHref(data.items.find((item) => item.id === id)),
+                      );
+                    }}
+                  />
+                </div>
+                <span className="inline-flex items-center gap-1.5 text-xs text-muted-foreground">
+                  <LockKeyholeIcon className="size-3.5" aria-hidden="true" />
+                  Only you
+                </span>
+                {changed && (
+                  <span className="text-xs text-muted-foreground" role="status">
+                    Unsaved changes
+                  </span>
+                )}
+                {!data.items.length && (
+                  <span className="text-xs text-muted-foreground">
+                    No saved views yet
+                  </span>
+                )}
+                {selected && (
+                  <Button
+                    className="sm:ml-auto"
+                    variant="ghost"
+                    size="sm"
+                    aria-label={`Delete view ${selected.name}`}
+                    disabled={mutation.pending || mutation.conflict}
+                    onClick={() =>
+                      void update(
+                        data,
+                        data.items.filter((item) => item.id !== selected.id),
+                      )
+                    }
+                  >
+                    <Trash2Icon data-icon="inline-start" />
+                    Delete view
+                  </Button>
+                )}
+              </div>
+            )}
+          </Result>
+        ) : (
+          <p className="notice">Sign in to save personal issue searches.</p>
+        )}
+        {atLimit && (
+          <p role="status" className="notice">
+            You have 24 views. Delete a view before saving another.
+          </p>
+        )}
+        {!editor && failure}
+        <DiscussionSearch
+          repo={repo}
+          label="Search issues"
+          placeholder="Filter issues to build your view"
+          value={query}
+          onDraftChange={setDraft}
+          onSearch={(q) =>
+            navigate(href({ ...filters, q: q || "is:issue is:open" }))
+          }
+        />
+        {unapplied && (
+          <p className="mb-4 text-xs text-muted-foreground" role="status">
+            Press Enter or choose Search to apply your filters before saving.
+          </p>
+        )}
+        <DiscussionResults
+          repo={repo}
+          csrf={csrf}
+          url={url}
+          view="issues"
+          href={href}
+        />
+        {editor && (
+          <DialogContent showCloseButton={!mutation.pending}>
+            <form
+              className="grid min-w-0 gap-4"
+              onSubmit={(event) => {
+                event.preventDefault();
+                const view = {
+                  ...editor.value,
+                  name: editor.value.name.trim(),
+                };
+                const exists = editor.base.items.some(
+                  (item) => item.id === view.id,
+                );
+                void update(
+                  editor.base,
+                  exists
+                    ? editor.base.items.map((item) =>
+                        item.id === view.id ? view : item,
+                      )
+                    : [...editor.base.items, view],
+                  view,
+                );
+              }}
+            >
+              <DialogHeader>
+                <DialogTitle>
+                  {selected ? "Save changes to view" : "Save a view"}
+                </DialogTitle>
+                <DialogDescription>
+                  Save these applied filters and sort order. Only you can see
+                  this view.
+                </DialogDescription>
+              </DialogHeader>
+              <label className="grid min-w-0 gap-2 text-sm font-medium">
+                View name
+                <Input
+                  autoFocus
+                  required
+                  maxLength={80}
+                  value={editor.value.name}
+                  disabled={mutation.pending}
+                  placeholder="For example, Bugs to triage"
+                  onChange={(event) =>
+                    setEditor({
+                      ...editor,
+                      value: { ...editor.value, name: event.target.value },
+                    })
+                  }
+                />
+              </label>
+              <div className="min-w-0 rounded-md border bg-muted/30 p-3 text-xs text-muted-foreground">
+                <p className="mb-2 font-medium">Applied filters</p>
+                <p className="m-0 font-mono wrap-anywhere">
+                  {editor.value.query}
+                </p>
+                <p className="mt-2 mb-0">
+                  Sort: {editor.value.sort} ·{" "}
+                  {editor.value.direction === "asc"
+                    ? "Ascending"
+                    : "Descending"}
+                </p>
+              </div>
+              {failure}
+              <DialogFooter>
+                <Button
+                  type="button"
+                  variant="outline"
+                  disabled={mutation.pending}
+                  onClick={() => {
+                    setEditor(undefined);
+                    mutation.reset();
+                  }}
                 >
-                  <div className="min-w-0 flex-1">
-                    <Link
-                      className="inline-flex max-w-full items-center gap-2 font-semibold"
-                      href={repoHref(repo, {
-                        view: "issues",
-                        q: view.query,
-                        sort: view.sort,
-                        direction: view.direction,
-                      })}
-                    >
-                      <BookmarkIcon
-                        className="size-4 shrink-0"
-                        aria-hidden="true"
-                      />
-                      <span className="min-w-0 break-words">{view.name}</span>
-                    </Link>
-                    <p className="mt-1 mb-0 break-words text-sm text-muted-foreground">
-                      {view.query}
-                    </p>
-                  </div>
-                  <div className="flex gap-2">
-                    <Button
-                      variant="outline"
-                      size="sm"
-                      aria-label={`Edit view ${view.name}`}
-                      disabled={mutation.pending}
-                      onClick={() => {
-                        mutation.reset();
-                        setEditor({ base: data, value: { ...view } });
-                      }}
-                    >
-                      Edit
-                    </Button>
-                    <Button
-                      variant="ghost"
-                      size="sm"
-                      aria-label={`Delete view ${view.name}`}
-                      disabled={mutation.pending || mutation.conflict}
-                      onClick={() =>
-                        void update(
-                          data,
-                          data.items.filter((item) => item.id !== view.id),
-                        )
-                      }
-                    >
-                      <Trash2Icon data-icon="inline-start" />
-                      Delete
-                    </Button>
-                  </div>
-                </li>
-              ))}
-            </ul>
-          ) : (
-            <div className="panel py-10 text-center">
-              <BookmarkIcon
-                className="mx-auto mb-3 size-5 text-muted-foreground"
-                aria-hidden="true"
-              />
-              <h3>No views yet</h3>
-              <p className="text-sm text-muted-foreground">
-                Create a view here, or choose Save view after filtering your
-                issues.
-              </p>
-            </div>
-          )
-        }
-      </Result>
+                  Cancel
+                </Button>
+                <Button
+                  type="submit"
+                  disabled={
+                    mutation.pending ||
+                    mutation.conflict ||
+                    !editor.value.name.trim()
+                  }
+                >
+                  Save view
+                </Button>
+              </DialogFooter>
+            </form>
+          </DialogContent>
+        )}
+      </Dialog>
     </section>
   );
 }

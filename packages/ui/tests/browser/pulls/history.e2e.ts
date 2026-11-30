@@ -451,7 +451,10 @@ test("a pending card edit completes while another PR tab is visible", async ({
   await historyFixture(page);
   await page.goto("/team/project/pull/1");
   const card = page.locator("#issuecomment-65");
-  await card.getByRole("button", { name: "Edit comment" }).click();
+  await card.getByRole("button", { name: "Comment #65 actions" }).click();
+  await page
+    .getByRole("menuitem", { name: "Edit comment", exact: true })
+    .click();
   const editor = card.getByRole("textbox", {
     name: "Edit comment",
     exact: true,
@@ -486,7 +489,7 @@ test("a pending card edit completes while another PR tab is visible", async ({
   await page.getByRole("link", { name: "Conversation", exact: true }).click();
   await expect(card).toContainText("Edited while inspecting checks");
   await expect(
-    card.getByRole("button", { name: "Edit comment" }),
+    card.getByRole("button", { name: "Comment #65 actions" }),
   ).toBeEnabled();
   await expect(card.getByRole("textbox")).toHaveCount(0);
 });
@@ -520,7 +523,10 @@ test("a cached edit survives focused windows and requires explicit review of a n
   const model = await historyFixture(page);
   await page.goto("/team/project/pull/1");
   const card = page.locator("#issuecomment-65");
-  await card.getByRole("button", { name: "Edit comment" }).click();
+  await card.getByRole("button", { name: "Comment #65 actions" }).click();
+  await page
+    .getByRole("menuitem", { name: "Edit comment", exact: true })
+    .click();
   const editor = card.getByRole("textbox", {
     name: "Edit comment",
     exact: true,

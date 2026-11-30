@@ -202,7 +202,9 @@ async fn native_browser_moderator_edits_another_authors_issue_and_comment() {
     browser
         .run(&["wait", "--text", "Moderated in the browser"])
         .await;
-    click("Edit comment").await;
+    browser
+        .menu_item("Comment #1 actions", "Edit comment")
+        .await;
     browser
         .run(&[
             "find",

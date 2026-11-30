@@ -37,7 +37,6 @@ import {
   PopoverTrigger,
 } from "@/components/ui/popover";
 import { navigate, type Repository, type RepositoryLabel } from "@/lib/api";
-import { repoHref } from "@/lib/repository-route";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import {
   Tooltip,
@@ -119,6 +118,7 @@ export function DiscussionListControls({
   density,
   onDensityChange,
   selecting,
+  href,
 }: {
   repo: Repository;
   url: URL;
@@ -131,6 +131,7 @@ export function DiscussionListControls({
   density: "comfortable" | "compact";
   onDensityChange: (density: "comfortable" | "compact") => void;
   selecting: boolean;
+  href: (filters: Record<string, string | undefined>) => string;
 }) {
   const filters = discussionFilters(url);
   const [sortOpen, setSortOpen] = useState(false);
@@ -173,7 +174,7 @@ export function DiscussionListControls({
   const reactionSelected = reactionSorts.some(([key]) => key === filters.sort);
   const query = discussionQuery(url, view);
   const change = (values: Partial<typeof filters>) =>
-    navigate(repoHref(repo, { view, ...filters, ...values }));
+    navigate(href({ ...filters, ...values }));
   const sortText =
     filters.sort === "created"
       ? filters.direction === "asc"
@@ -250,7 +251,7 @@ export function DiscussionListControls({
                       aria-current={
                         navigation.selected === state ? "page" : undefined
                       }
-                      href={repoHref(repo, { view, ...filters, q: query })}
+                      href={href({ ...filters, q: query })}
                     >
                       {label}
                     </Link>

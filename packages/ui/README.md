@@ -31,6 +31,13 @@ Uploaded scan reports live under **Settings → Security** at
 reports; administration controls remain restricted. Crab displays uploaded SARIF
 reports from CI or external scanners and does not run scans automatically.
 
+Discussion comments keep their actions in the header’s ellipsis menu: Copy link,
+Copy Markdown, Edit, and moderator-only Hide/Unhide. The same menu serves issue
+and pull request comments, submitted reviews, inline review comments and replies.
+Hidden bodies require Show comment before copying Markdown or editing. Editors retain their existing version-conflict review. Keyboard users can
+dismiss menus with Escape and return from moderation dialogs to the menu or
+the hidden-comment disclosure.
+
 ## Design system
 
 `src/styles/globals.css` owns the theme for both product CSS and Tailwind/shadcn
@@ -552,3 +559,12 @@ automation and cross-organization/personal project discovery are
 separate features. Preparation and API contracts are in
 `crates/crab-server/CELLAR.md`; browser proof is
 `tests/browser/project-workspaces.e2e.ts`.
+
+Issue Views reuse the Issues search, filter menus, sort, and pagination to preview
+matching issues before saving. Apply a search with Enter or Search, then choose
+Save view to name it. The saved-view selector opens private account views in place;
+changes stay unsaved until explicitly saved. Cancel keeps the applied filters.
+Notification navigation groups inbox states and management links in a sidebar on
+desktop, with wrapping navigation on smaller screens. Active filter chips sit
+with Repository and Reason controls; clearing one preserves the other filters,
+and Clear filters preserves the selected inbox state.

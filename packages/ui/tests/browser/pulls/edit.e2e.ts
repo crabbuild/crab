@@ -126,9 +126,12 @@ test("review summary conflict preserves the draft and a lock prevents further ed
   await page.goto("/team/project/pull/1#pullrequestreview-1");
   const card = page.locator("#pullrequestreview-1");
   const show = card.getByRole("button", { name: "Show comment" });
-  const trigger = card.getByRole("button", { name: "Edit review summary" });
+  const trigger = card.getByRole("button", { name: "Review #1 actions" });
   await show.click();
   await trigger.click();
+  await page
+    .getByRole("menuitem", { name: "Edit review summary", exact: true })
+    .click();
   const summary = card.getByRole("textbox", { name: "Review summary" });
   const save = card.getByRole("button", { name: "Save changes" });
   await expect(summary).toBeFocused();
@@ -157,5 +160,8 @@ test("review summary conflict preserves the draft and a lock prevents further ed
   await page.reload();
   await expect(card.getByText("approved these changes")).toBeVisible();
   await show.click();
-  await expect(trigger).toHaveCount(0);
+  await trigger.click();
+  await expect(
+    page.getByRole("menuitem", { name: "Edit review summary", exact: true }),
+  ).toHaveCount(0);
 });

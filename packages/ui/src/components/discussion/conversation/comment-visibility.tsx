@@ -7,6 +7,7 @@ import {
   useRef,
   useState,
   type ReactNode,
+  type RefObject,
 } from "react";
 import { endpoint, type Repository } from "@/lib/api";
 import { Button } from "@/components/ui/button";
@@ -17,8 +18,9 @@ import {
   DialogFooter,
   DialogHeader,
   DialogTitle,
-  DialogTrigger,
 } from "@/components/ui/dialog";
+import { EyeIcon, EyeOffIcon } from "lucide-react";
+import { DropdownMenuItem } from "@/components/ui/dropdown-menu";
 import { Failure } from "../failure";
 import { useMutation } from "../mutations";
 import { useConversationLock } from "./lock";
@@ -91,6 +93,8 @@ export function CommentVisibility({
   onChanged,
   retainDraft = false,
   children,
+  header,
+  actionRef,
 }: {
   repo: Repository;
   csrf: string;
@@ -99,6 +103,8 @@ export function CommentVisibility({
   onChanged: () => void;
   retainDraft?: boolean;
   children: ReactNode;
+  header: (moderation: ReactNode, visible: boolean) => ReactNode;
+  actionRef: RefObject<HTMLButtonElement | null>;
 }) {
   const controls = useCommentVisibility();
   const saved = controls.current(target, minimization);
@@ -111,7 +117,6 @@ export function CommentVisibility({
   const [revealedVersion, setRevealedVersion] = useState<number>();
   const contentId = useId();
   const show = useRef<HTMLButtonElement>(null);
-  const hide = useRef<HTMLButtonElement>(null);
   const focusVersion = useRef<number | undefined>(undefined);
   const reason = saved?.reason;
   const visible = !reason || revealedVersion === version;
@@ -119,7 +124,7 @@ export function CommentVisibility({
   useLayoutEffect(() => {
     if (focusVersion.current === version) {
       focusVersion.current = undefined;
-      (reason ? show : hide).current?.focus();
+      (reason ? show : actionRef).current?.focus();
     }
   }, [reason, version]);
 
@@ -152,8 +157,24 @@ export function CommentVisibility({
     </Button>
   );
 
+  const moderationAction = canModerate && (
+    <DropdownMenuItem
+      disabled={mutation.pending || mutation.conflict}
+      onSelect={() =>
+        reason ? void change({ kind: "unhide" }) : setOpen(true)
+      }
+    >
+      {reason ? (
+        <EyeIcon aria-hidden="true" />
+      ) : (
+        <EyeOffIcon aria-hidden="true" />
+      )}
+      {reason ? "Unhide comment" : "Hide comment"}
+    </DropdownMenuItem>
+  );
   return (
     <>
+      {header(moderationAction, visible)}
       {reason && (
         <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-2 text-sm">
           <span>Comment hidden · {reasons[reason]}</span>
@@ -170,96 +191,72 @@ export function CommentVisibility({
           </Button>
         </div>
       )}
+      {!open && mutation.error && (
+        <div className="flex flex-wrap items-center gap-2 px-4 py-2">
+          <Failure message={mutation.error} />
+          {recover}
+        </div>
+      )}
       <div
         id={contentId}
         hidden={!visible}
         className={visible ? "contents" : undefined}
       >
-        {visible && (
-          <>
-            {canModerate && (
-              <div className="flex flex-wrap items-center justify-end gap-2 px-4">
-                {reason ? (
-                  <Button
-                    type="button"
-                    variant="ghost"
-                    size="sm"
-                    disabled={mutation.pending || mutation.conflict}
-                    onClick={() => void change({ kind: "unhide" })}
-                  >
-                    Unhide comment
-                  </Button>
-                ) : (
-                  <Dialog open={open} onOpenChange={setOpen}>
-                    <DialogTrigger asChild>
-                      <Button
-                        ref={hide}
-                        type="button"
-                        variant="ghost"
-                        size="sm"
-                      >
-                        Hide comment
-                      </Button>
-                    </DialogTrigger>
-                    <DialogContent>
-                      <DialogHeader>
-                        <DialogTitle>Hide comment</DialogTitle>
-                        <DialogDescription>
-                          Repository readers can choose to show this comment.
-                        </DialogDescription>
-                      </DialogHeader>
-                      <form
-                        className="grid gap-4"
-                        onSubmit={(event) => {
-                          event.preventDefault();
-                          if (choice)
-                            void change({ kind: "hide", reason: choice });
-                        }}
-                      >
-                        <label className="grid gap-1 text-sm">
-                          Reason
-                          <FieldSelect
-                            className="w-full max-w-xs"
-                            required
-                            value={choice}
-                            onValueChange={(nextValue) =>
-                              setChoice(nextValue as MinimizationReason | "")
-                            }
-                            options={[
-                              { value: "", label: "Choose a reason" },
-                              ...Object.entries(reasons).map(
-                                ([key, label]) => ({
-                                  value: key,
-                                  label: label,
-                                }),
-                              ),
-                            ]}
-                          />
-                        </label>
-                        <Failure message={mutation.error} />
-                        <DialogFooter>
-                          {recover}
-                          <Button
-                            type="submit"
-                            disabled={
-                              !choice || mutation.pending || mutation.conflict
-                            }
-                          >
-                            Hide comment
-                          </Button>
-                        </DialogFooter>
-                      </form>
-                    </DialogContent>
-                  </Dialog>
-                )}
-                {!open && <Failure message={mutation.error} />}
-                {!open && recover}
-              </div>
-            )}
-          </>
-        )}
         {(visible || retainDraft) && children}
       </div>
+      {/* Keep the dialog outside the menu so selecting Hide cannot unmount it. */}
+      <Dialog open={open} onOpenChange={setOpen}>
+        <DialogContent
+          onCloseAutoFocus={(event) => {
+            event.preventDefault();
+            (reason ? show : actionRef).current?.focus();
+          }}
+        >
+          <DialogHeader>
+            <DialogTitle>Hide comment</DialogTitle>
+            <DialogDescription>
+              Repository readers can choose to show this comment.
+            </DialogDescription>
+          </DialogHeader>
+          <form
+            className="grid gap-4"
+            onSubmit={(event) => {
+              event.preventDefault();
+              if (choice) void change({ kind: "hide", reason: choice });
+            }}
+          >
+            <label className="grid gap-1 text-sm">
+              Reason
+              <FieldSelect
+                label="Reason"
+                className="w-full max-w-xs"
+                required
+                value={choice}
+                onValueChange={(nextValue) =>
+                  setChoice(nextValue as MinimizationReason | "")
+                }
+                options={[
+                  { value: "", label: "Choose a reason" },
+                  ...Object.entries(reasons).map(([key, label]) => ({
+                    value: key,
+                    label: label,
+                  })),
+                ]}
+              />
+            </label>
+            <Failure message={mutation.error} />
+            <DialogFooter>
+              {recover}
+              <Button
+                type="submit"
+                disabled={!choice || mutation.pending || mutation.conflict}
+              >
+                Hide comment
+              </Button>
+            </DialogFooter>
+          </form>
+        </DialogContent>
+      </Dialog>
     </>
   );
 }

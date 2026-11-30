@@ -130,3 +130,71 @@ test("saved filters combine criteria and recover from a stale edit on mobile", a
     dialog.getByRole("button", { name: "Edit Shared review queue" }),
   ).toBeVisible();
 });
+
+for (const width of [1740, 375])
+  test(`notification filters stay grouped, clear individually, and preserve the inbox view at ${width}px`, async ({
+    page,
+  }) => {
+    await page.setViewportSize({ width, height: 1000 });
+    const { lifecycle } = await mockPullRequest(page);
+    const requests: URL[] = [];
+    await page.route(
+      (url) => url.pathname === "/api/notifications",
+      (route) => {
+        requests.push(new URL(route.request().url()));
+        return route.fulfill({ json: { items: [], next: null } });
+      },
+    );
+    await page.goto(
+      `/-/notifications?tab=all&repository=${lifecycle.repositoryId}&kind=issue&reason=mention&author=me`,
+    );
+    const active = page.getByRole("group", {
+      name: "Active notification filters",
+    });
+    await expect(
+      active.getByRole("link", { name: "Clear filters", exact: true }),
+    ).toBeVisible();
+    await expect(
+      active.getByRole("link", {
+        name: "Clear type filter (Issues)",
+        exact: true,
+      }),
+    ).toContainText("Issues");
+    await expectNoAccessibilityViolations(page);
+    await page.screenshot({
+      path: test.info().outputPath(`notification-filters-${width}.png`),
+      fullPage: true,
+    });
+    await active
+      .getByRole("link", { name: "Clear type filter (Issues)", exact: true })
+      .click();
+    await expect
+      .poll(() => requests.at(-1)?.searchParams.has("kind"))
+      .toBe(false);
+    expect(requests.at(-1)?.searchParams.get("repository")).toBe(
+      lifecycle.repositoryId,
+    );
+    expect(requests.at(-1)?.searchParams.get("reason")).toBe("mention");
+    expect(requests.at(-1)?.searchParams.get("author")).toBe("me");
+    expect(new URL(page.url()).searchParams.get("tab")).toBe("all");
+    await active
+      .getByRole("link", { name: "Clear filters", exact: true })
+      .click();
+    await expect(active).toHaveCount(0);
+    await expect
+      .poll(() => requests.at(-1)?.searchParams.toString())
+      .toBe("unread=false");
+    expect(new URL(page.url()).searchParams.get("tab")).toBe("all");
+    await expect(page.getByLabel("Repository", { exact: true })).toContainText(
+      "All repositories",
+    );
+    await expect(page.getByLabel("Reason", { exact: true })).toContainText(
+      "All reasons",
+    );
+    expect(
+      await page.evaluate(
+        () => document.documentElement.scrollWidth <= innerWidth,
+      ),
+    ).toBe(true);
+    await expectNoAccessibilityViolations(page);
+  });

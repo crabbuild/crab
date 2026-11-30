@@ -1,3 +1,14 @@
+import {
+  BellIcon,
+  BookmarkIcon,
+  CheckIcon,
+  GitForkIcon,
+  InboxIcon as InboxLucideIcon,
+  MailIcon,
+  RadioIcon,
+  UsersIcon,
+  Building2Icon,
+} from "lucide-react";
 import { FieldSelect } from "@/components/ui/field-select";
 import { InboxIcon } from "@primer/octicons-react";
 import { useEffect, useRef, useState } from "react";
@@ -7,13 +18,11 @@ import { Link } from "@/components/navigation/link";
 import { Result } from "@/components/request/result";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
-import { navigate, useRequest, type Repository } from "@/lib/api";
+import { useRequest, type Repository } from "@/lib/api";
 import {
   criteriaAt,
   inboxHref,
   inboxQuery,
-  isReason,
-  kinds,
   reasons,
   views,
   type Criteria,
@@ -21,6 +30,7 @@ import {
   type View,
 } from "./filters";
 import { SavedFilters } from "./saved-filters";
+import { NotificationFilters } from "./filter-bar";
 
 import {
   bulkActions,
@@ -138,139 +148,150 @@ export function Notifications({
   const teamRequests = tab === "team-requests";
   const discussions = !transfers && !invitations && !teamRequests;
   const criteria = criteriaAt(url);
-  const { view, repository, kind, organization, author } = criteria;
+  const { view } = criteria;
+  const viewIcons = {
+    unread: MailIcon,
+    all: InboxLucideIcon,
+    saved: BookmarkIcon,
+    done: CheckIcon,
+  };
   return (
     <section
-      className="mx-auto grid max-w-4xl gap-5 px-4 py-6 sm:px-8"
+      className="mx-auto grid w-full max-w-7xl gap-6 px-4 py-6 sm:px-6 lg:grid-cols-[224px_minmax(0,1fr)] lg:gap-8 lg:px-8"
       aria-labelledby="inbox-title"
     >
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <h1 id="inbox-title" className="text-2xl font-semibold tracking-tight">
+      <aside className="min-w-0 space-y-5 lg:border-r lg:pr-5">
+        <h1 id="inbox-title" className="text-xl font-semibold tracking-tight">
           Notifications
         </h1>
-        <nav className="flex flex-wrap gap-1" aria-label="Notification views">
-          {(["unread", "all", "saved", "done"] as const).map((item) => (
-            <Button
-              key={item}
-              asChild
-              variant={discussions && view === item ? "secondary" : "ghost"}
-            >
-              <Link
-                href={inboxHref({ ...criteria, view: item })}
-                aria-current={discussions && view === item ? "page" : undefined}
+        <nav
+          className="flex flex-wrap gap-1 lg:grid"
+          aria-label="Notification views"
+        >
+          {(["unread", "all", "saved", "done"] as const).map((item) => {
+            const Icon = viewIcons[item];
+            return (
+              <Button
+                key={item}
+                asChild
+                variant={discussions && view === item ? "secondary" : "ghost"}
+                className="justify-start"
               >
-                {views[item].label}
-              </Link>
-            </Button>
-          ))}
-          <Button asChild variant={transfers ? "secondary" : "ghost"}>
+                <Link
+                  href={inboxHref({ ...criteria, view: item })}
+                  aria-current={
+                    discussions && view === item ? "page" : undefined
+                  }
+                >
+                  <Icon data-icon="inline-start" />
+                  {views[item].label}
+                </Link>
+              </Button>
+            );
+          })}
+          <div className="my-2 basis-full border-t" />
+          <Button
+            asChild
+            variant={transfers ? "secondary" : "ghost"}
+            className="justify-start"
+          >
             <Link
               href={transfersHref()}
               aria-current={transfers ? "page" : undefined}
             >
+              <GitForkIcon data-icon="inline-start" />
               Repository transfers
             </Link>
           </Button>
-          <Button asChild variant={invitations ? "secondary" : "ghost"}>
+          <Button
+            asChild
+            variant={invitations ? "secondary" : "ghost"}
+            className="h-auto min-h-8 justify-start whitespace-normal text-left"
+          >
             <Link
               href={organizationInvitationsHref}
               aria-current={invitations ? "page" : undefined}
             >
+              <Building2Icon data-icon="inline-start" />
               Organization invitations
             </Link>
           </Button>
-          <Button asChild variant={teamRequests ? "secondary" : "ghost"}>
+          <Button
+            asChild
+            variant={teamRequests ? "secondary" : "ghost"}
+            className="justify-start"
+          >
             <Link
               href={teamRequestsHref()}
               aria-current={teamRequests ? "page" : undefined}
             >
+              <UsersIcon data-icon="inline-start" />
               Team requests
             </Link>
           </Button>
         </nav>
-      </div>
-      <div className="flex flex-wrap gap-2">
-        <Button asChild variant="outline" size="sm">
-          <Link href="/-/notifications/subscriptions">Subscriptions</Link>
-        </Button>
-        <Button asChild variant="outline" size="sm">
-          <Link href="/-/notifications/watched">Watched repositories</Link>
-        </Button>
-        {csrf && <EmailNotifications csrf={csrf} />}
-        {csrf && discussions && (
-          <SavedFilters
+        <div className="flex flex-wrap gap-1 border-t pt-4 lg:grid">
+          <p className="mb-2 basis-full text-xs font-medium text-muted-foreground">
+            Manage notifications
+          </p>
+          <Button asChild variant="ghost" size="sm" className="justify-start">
+            <Link href="/-/notifications/subscriptions">
+              <BellIcon data-icon="inline-start" />
+              Subscriptions
+            </Link>
+          </Button>
+          <Button asChild variant="ghost" size="sm" className="justify-start">
+            <Link href="/-/notifications/watched">
+              <RadioIcon data-icon="inline-start" />
+              Watched repositories
+            </Link>
+          </Button>
+          {csrf && <EmailNotifications csrf={csrf} />}
+        </div>
+      </aside>
+      <div className="grid min-w-0 content-start gap-5">
+        {discussions && (
+          <div className="flex min-w-0 flex-wrap items-start justify-between gap-3">
+            <div>
+              <h2 className="m-0 text-xl font-semibold">
+                {views[view].label === "All" ? "Inbox" : views[view].label}
+              </h2>
+              <p className="mt-1 mb-0 text-sm text-muted-foreground">
+                Updates from your repositories and conversations.
+              </p>
+            </div>
+            {csrf && (
+              <SavedFilters
+                csrf={csrf}
+                criteria={criteria}
+                preset={url.searchParams.get("preset")}
+                repositories={repositories}
+              />
+            )}
+          </div>
+        )}
+        {transfers && (
+          <IncomingTransfers before={url.searchParams.get("before")} />
+        )}
+        {invitations && <OrganizationDirectory invitations />}
+        {teamRequests && (
+          <IncomingTeamRequests after={url.searchParams.get("after")} />
+        )}
+        {discussions && view === "done" && (
+          <p className="text-sm text-muted-foreground">
+            Done shows the last 90 days. Bookmarks remain in Saved until you
+            unsave them.
+          </p>
+        )}
+        {discussions && (
+          <NotificationList
+            key={inboxHref(criteria)}
             csrf={csrf}
             criteria={criteria}
-            preset={url.searchParams.get("preset")}
             repositories={repositories}
           />
         )}
       </div>
-      {transfers && (
-        <IncomingTransfers before={url.searchParams.get("before")} />
-      )}
-      {invitations && <OrganizationDirectory invitations />}
-      {teamRequests && (
-        <IncomingTeamRequests after={url.searchParams.get("after")} />
-      )}
-      {discussions && view === "done" && (
-        <p className="text-sm text-muted-foreground">
-          Done shows the last 90 days. Bookmarks remain in Saved until you
-          unsave them.
-        </p>
-      )}
-      {discussions && repository && (
-        <Link
-          className="w-fit underline"
-          href={inboxHref({ ...criteria, repository: undefined })}
-        >
-          Clear repository filter
-        </Link>
-      )}
-      {discussions && (organization || kind || author || view === "read") && (
-        <div className="flex flex-wrap items-center gap-3 text-sm">
-          {organization && (
-            <Link
-              className="underline"
-              href={inboxHref({ ...criteria, organization: undefined })}
-            >
-              Clear organization filter
-            </Link>
-          )}
-          {kind && (
-            <Link
-              className="underline"
-              href={inboxHref({ ...criteria, kind: undefined })}
-            >
-              Clear type filter ({kinds[kind]})
-            </Link>
-          )}
-          {author && (
-            <Link
-              className="underline"
-              href={inboxHref({ ...criteria, author: undefined })}
-            >
-              Clear author filter
-            </Link>
-          )}
-          {view === "read" && (
-            <Link
-              className="underline"
-              href={inboxHref({ ...criteria, view: "all" })}
-            >
-              Clear read filter
-            </Link>
-          )}
-        </div>
-      )}
-      {discussions && (
-        <NotificationList
-          key={inboxHref(criteria)}
-          csrf={csrf}
-          criteria={criteria}
-          repositories={repositories}
-        />
-      )}
     </section>
   );
 }
@@ -284,7 +305,7 @@ function NotificationList({
   criteria: Criteria;
   repositories: Address[];
 }) {
-  const { view, repository, reason } = criteria;
+  const { view } = criteria;
   const [cursor, setCursor] = useState<string>();
   const [older, setOlder] = useState<Notice[]>([]);
   const [confirmed, setConfirmed] = useState<Record<string, NoticeState>>({});
@@ -403,53 +424,11 @@ function NotificationList({
         const reloadRequired = [400, 404, 409, 410].includes(bulk.status ?? 0);
         return (
           <div className="grid gap-4">
-            <div className="flex flex-wrap items-center gap-2">
-              <label htmlFor="inbox-repository" className="text-sm font-medium">
-                Repository
-              </label>
-              <FieldSelect
-                ref={repositoryFilter}
-                id="inbox-repository"
-                value={repository ?? ""}
-                onValueChange={(value) =>
-                  navigate(
-                    inboxHref({
-                      ...criteria,
-                      repository: value || undefined,
-                    }),
-                  )
-                }
-                options={[
-                  { value: "", label: "All repositories" },
-                  ...repositories.map((repo) => ({
-                    value: repo.id,
-                    label: titleOf(repo),
-                  })),
-                ]}
-              />
-              <label htmlFor="inbox-reason" className="text-sm font-medium">
-                Reason
-              </label>
-              <FieldSelect
-                id="inbox-reason"
-                value={reason ?? ""}
-                onValueChange={(value) => {
-                  navigate(
-                    inboxHref({
-                      ...criteria,
-                      reason: isReason(value) ? value : undefined,
-                    }),
-                  );
-                }}
-                options={[
-                  { value: "", label: "All reasons" },
-                  ...Object.entries(reasons).map(([value, { label }]) => ({
-                    value: value,
-                    label: label,
-                  })),
-                ]}
-              />
-            </div>
+            <NotificationFilters
+              criteria={criteria}
+              repositories={repositories}
+              repositoryRef={repositoryFilter}
+            />
             <p role="status" className="sr-only">
               {announcement}
             </p>
@@ -562,7 +541,7 @@ function NotificationList({
                 </div>
                 <ul
                   aria-label="Notifications"
-                  className="divide-y overflow-hidden rounded-lg border"
+                  className="m-0 list-none divide-y overflow-hidden rounded-lg border p-0"
                 >
                   {visible.map((item) => {
                     const checked = selection.has(item.updated.id);
@@ -616,9 +595,23 @@ function NotificationList({
                 </ul>
               </>
             ) : (
-              <p className="rounded-lg border px-4 py-8 text-center text-muted-foreground">
-                {views[view].empty}
-              </p>
+              <div className="grid min-h-56 content-center justify-items-center gap-3 rounded-lg border px-6 py-10 text-center">
+                <InboxLucideIcon
+                  className="size-8 text-muted-foreground"
+                  aria-hidden="true"
+                />
+                <p className="m-0 font-medium">{views[view].empty}</p>
+                <p className="m-0 text-sm text-muted-foreground">
+                  {criteria.repository ||
+                  criteria.organization ||
+                  criteria.kind ||
+                  criteria.author ||
+                  criteria.reason ||
+                  view === "read"
+                    ? "Try adjusting or clearing your filters."
+                    : "You’re all caught up. Updates will appear here."}
+                </p>
+              </div>
             )}
             {page.error && (
               <div className="notice error" role="alert">

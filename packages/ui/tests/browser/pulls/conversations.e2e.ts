@@ -1,3 +1,4 @@
+import { emptyReactions } from "../fixtures";
 import { expect, test } from "@playwright/test";
 import { expectNoAccessibilityViolations } from "../accessibility";
 import { mockPullRequest } from "./fixture";
@@ -92,4 +93,81 @@ test("a hidden inline comment keeps its anchor and reveals its suggestion on dem
   ).toHaveCount(0);
   await thread.getByRole("button", { name: "Collapse comment" }).click();
   await expect(page.getByText("Consider a clearer opening.")).toHaveCount(0);
+});
+
+test("inline review comments and replies edit through the same header menu", async ({
+  page,
+}) => {
+  const fixture = await mockPullRequest(page);
+  await page.route(
+    (url) => url.pathname === "/api/repos/team/project/pulls/1/threads/1",
+    async (route) => {
+      const thread = fixture.threads[0];
+      if (route.request().method() === "PATCH") {
+        const input = route.request().postDataJSON();
+        expect(input.version).toBe(thread.version);
+        thread.body = input.body;
+        thread.version = Number(thread.version) + 1;
+      }
+      await route.fulfill({ json: thread });
+    },
+  );
+  let reply = {
+    number: 1,
+    pull: 1,
+    thread: 1,
+    author: { name: "Alice", profile: null },
+    body: "Original reply",
+    version: 1,
+    created_at: 1700000000000,
+    updated_at: 1700000000000,
+    can_edit: true,
+    reactions: emptyReactions(),
+  };
+  await page.route(
+    (url) =>
+      url.pathname === "/api/repos/team/project/pulls/1/threads/1/replies",
+    (route) => route.fulfill({ json: { items: [reply], next: null } }),
+  );
+  await page.route(
+    (url) =>
+      url.pathname === "/api/repos/team/project/pulls/1/threads/1/replies/1",
+    async (route) => {
+      if (route.request().method() === "PATCH") {
+        const input = route.request().postDataJSON();
+        expect(input.version).toBe(reply.version);
+        reply = { ...reply, body: input.body, version: reply.version + 1 };
+      }
+      await route.fulfill({ json: reply });
+    },
+  );
+  await page.setViewportSize({ width: 375, height: 1000 });
+  await page.goto("/team/project/pull/1/files?thread=1");
+  const card = page.locator("#review-thread-1");
+  await card
+    .getByRole("button", { name: "Review comment #1 actions", exact: true })
+    .click();
+  await page
+    .getByRole("menuitem", { name: "Edit review comment", exact: true })
+    .click();
+  await card
+    .getByRole("textbox", { name: "Edit comment", exact: true })
+    .fill("Revised inline comment");
+  await card.getByRole("button", { name: "Save", exact: true }).click();
+  await expect(
+    card.getByText("Revised inline comment", { exact: true }),
+  ).toBeVisible();
+  await card
+    .getByRole("button", { name: "Reply #1 actions", exact: true })
+    .click();
+  await page.getByRole("menuitem", { name: "Edit reply", exact: true }).click();
+  await card
+    .getByRole("textbox", { name: "Edit reply", exact: true })
+    .fill("Revised reply");
+  await card.getByRole("button", { name: "Save", exact: true }).click();
+  await expect(card.getByText("Revised reply", { exact: true })).toBeVisible();
+  await expectNoAccessibilityViolations(page);
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(
+    375,
+  );
 });

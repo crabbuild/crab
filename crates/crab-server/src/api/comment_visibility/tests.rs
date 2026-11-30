@@ -284,9 +284,11 @@ async fn embedded_browser_hides_reveals_and_restores_an_issue_comment() {
             .await;
     };
     browser.sign_in().await;
-    click("Hide comment").await;
     browser
-        .run(&["select", "[role=dialog] select", "spam"])
+        .menu_item("Comment #1 actions", "Hide comment")
+        .await;
+    browser
+        .choose_select("[role=dialog] [role=combobox]", "spam")
         .await;
     click("Hide comment").await;
     browser
@@ -303,13 +305,17 @@ async fn embedded_browser_hides_reveals_and_restores_an_issue_comment() {
     browser.run(&["reload"]).await;
     click("Show comment").await;
     browser.run(&["wait", "--text", BODY]).await;
+    click("Comment #1 actions").await;
     assert!(!browser.run(&["snapshot"]).await.contains("Unhide comment"));
+    browser.run(&["press", "Escape"]).await;
 
     grant(&h, &owner, "moderate").await;
     browser.run(&["reload"]).await;
     click("Show comment").await;
-    click("Unhide comment").await;
-    browser.run(&["wait", "--text", "Hide comment"]).await;
+    browser
+        .menu_item("Comment #1 actions", "Unhide comment")
+        .await;
+    browser.run(&["wait", "--text", BODY]).await;
     assert_eq!(
         h.json(&format!("{ROOT}/{COMMENT}"), &member).await["minimization"],
         json!({"version":2,"reason":null})
