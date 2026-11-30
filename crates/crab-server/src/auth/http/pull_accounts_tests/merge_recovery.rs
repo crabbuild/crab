@@ -7,6 +7,7 @@ use crate::{
     },
     git::receive,
 };
+use std::sync::Arc;
 
 const PULL: &str = "/api/repos/team/private/pulls/1";
 
@@ -247,7 +248,7 @@ async fn historical_commit_receipt_can_finalize_metadata_without_requalifying_or
     let auth = f.h.server.auth.as_ref().unwrap();
     let mut headers = HeaderMap::new();
     headers.insert(header::COOKIE, f.original.parse().unwrap());
-    let principal = auth.principal(&headers).await;
+    let principal = auth.principal(&headers).await.unwrap();
     // Publish through the real receive path, deliberately leaving SQL completion
     // pending to model a lost completion reply after the Git marker committed.
     receive::fast_forward(

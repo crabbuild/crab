@@ -770,7 +770,7 @@ test("a selected suggestion batch recovers its original commit after reload", as
           account === "writer"
             ? "01900000-0000-7000-8000-000000000501"
             : "01900000-0000-7000-8000-000000000502",
-        mode: "oidc",
+        mode: "account",
         user: {
           issuer: "https://accounts.example",
           subject: account,

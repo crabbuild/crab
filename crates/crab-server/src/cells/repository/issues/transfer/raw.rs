@@ -18,15 +18,15 @@ impl From<&IssueRecord> for IssueSnapshot {
     fn from(value: &IssueRecord) -> Self {
         Self {
             author: value.author.attribution.clone(),
-            number: value.number.clone(),
+            number: value.number,
             title: value.title.clone(),
             body: value.body.clone(),
-            state: value.state.clone(),
+            state: value.state,
             label_ids: value.label_ids.clone(),
             assignees: value.assignees.clone(),
-            version: value.version.clone(),
-            created_at_ms: value.created_at_ms.clone(),
-            updated_at_ms: value.updated_at_ms.clone(),
+            version: value.version,
+            created_at_ms: value.created_at_ms,
+            updated_at_ms: value.updated_at_ms,
         }
     }
 }
@@ -63,12 +63,12 @@ impl From<&CommentRecord> for CommentSnapshot {
     fn from(value: &CommentRecord) -> Self {
         Self {
             author: value.author.attribution.clone(),
-            issue: value.issue.clone(),
-            number: value.number.clone(),
+            issue: value.issue,
+            number: value.number,
             body: value.body.clone(),
-            version: value.version.clone(),
-            created_at_ms: value.created_at_ms.clone(),
-            updated_at_ms: value.updated_at_ms.clone(),
+            version: value.version,
+            created_at_ms: value.created_at_ms,
+            updated_at_ms: value.updated_at_ms,
         }
     }
 }

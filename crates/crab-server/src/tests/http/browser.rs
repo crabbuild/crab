@@ -7,15 +7,10 @@ impl Browser {
         Self(format!("crab-test-{name}-{}", Uuid::now_v7().simple()))
     }
     pub(crate) async fn sign_in(&self) {
-        self.run(&["wait", "--text", "Continue to sign in"]).await;
+        let choice = format!("Continue with {}", super::auth::INITIAL_CONNECTION_NAME);
+        self.run(&["wait", "--text", &choice]).await;
         self.run(&[
-            "find",
-            "role",
-            "link",
-            "click",
-            "--name",
-            "Continue to sign in",
-            "--exact",
+            "find", "role", "link", "click", "--name", &choice, "--exact",
         ])
         .await;
     }

@@ -19,14 +19,14 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use super::{
-    AuthError, Authentication, Identity, Principal,
+    AuthError, Authentication, Identity, IdentityContext, Principal,
     account_credentials::{Credential, CredentialIssuer, Issuance, Issued, expired, manager},
     key, now_epoch,
 };
 use crate::{RepositoryAccess, server::Server};
 
 const PREFIX: &str = "crab_pat_";
-const RECORD_FORMAT: u8 = 3;
+const RECORD_FORMAT: u8 = 4;
 
 /// A GitHub classic OAuth scope that Crab enforces or explicitly accepts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize, Serialize)]
@@ -81,9 +81,14 @@ pub(crate) struct PersonalToken {
     identity: Identity,
     scopes: BTreeSet<Scope>,
     expires_at: u64,
+    context: IdentityContext,
 }
 
 impl PersonalToken {
+    pub(super) fn identity_context(&self) -> &IdentityContext {
+        &self.context
+    }
+
     pub(super) fn account(&self) -> Uuid {
         self.account
     }
@@ -128,6 +133,7 @@ struct StoredToken {
     // The issuing session's display name, recorded as attribution fallback
     // like other credentials; Directory profiles still supply public names.
     account_name: String,
+    context: IdentityContext,
     name: String,
     scopes: BTreeSet<Scope>,
     created_at: u64,
@@ -161,8 +167,8 @@ impl From<&StoredToken> for TokenSummary {
 }
 
 impl Credential for StoredToken {
-    const RECORDS: &'static str = "account-personal-tokens";
-    const INDEX: &'static str = "account-personal-token-index";
+    const RECORDS: &'static str = "connection-personal-tokens";
+    const INDEX: &'static str = "connection-personal-token-index";
 
     fn issued(&self) -> Issued<'_> {
         Issued {
@@ -171,6 +177,7 @@ impl Credential for StoredToken {
             account: self.account,
             issuer: &self.issuer,
             subject: &self.subject,
+            context: &self.context,
             created_at: self.created_at,
             expires_at: self.expires_at,
             account_revision: self.account_revision,
@@ -192,15 +199,20 @@ fn parse(token: &str) -> Option<Uuid> {
 impl Authentication {
     /// Verifies a presented token against its record and the account's
     /// current lifecycle revision.
-    pub(super) async fn verify_personal_token(&self, token: &str) -> Option<Principal> {
-        let record: StoredToken = self
-            .state
-            .live_credential(self.issuer(), parse(token)?)
-            .await
-            .ok()??;
+    pub(super) async fn verify_personal_token(
+        &self,
+        token: &str,
+    ) -> Result<Option<Principal>, AuthError> {
+        let Some(id) = parse(token) else {
+            return Ok(None);
+        };
+        let Some(record) = self.state.live_credential::<StoredToken>(id).await? else {
+            return Ok(None);
+        };
         // `blake3::Hash` equality is constant time.
-        if blake3::Hash::from_hex(&record.digest).ok()? != blake3::Hash::from_bytes(key(token)) {
-            return None;
+        if blake3::Hash::from_hex(&record.digest).ok() != Some(blake3::Hash::from_bytes(key(token)))
+        {
+            return Ok(None);
         }
         let token = PersonalToken {
             account: record.account,
@@ -209,10 +221,11 @@ impl Authentication {
                 subject: record.subject,
                 name: record.account_name,
             },
+            context: record.context,
             scopes: record.scopes,
             expires_at: record.expires_at,
         };
-        Some(Principal::token(Arc::new(token)))
+        Ok(Some(Principal::token(Arc::new(token))))
     }
 
     async fn create_personal_token(
@@ -231,6 +244,7 @@ impl Authentication {
             issuer,
             subject,
             account_name,
+            context,
             name,
             created_at,
             expires_at,
@@ -250,6 +264,7 @@ impl Authentication {
             issuer,
             subject,
             account_name,
+            context,
             name,
             scopes,
             created_at,

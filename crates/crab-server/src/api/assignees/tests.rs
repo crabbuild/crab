@@ -165,21 +165,8 @@ async fn current_membership_controls_candidates_and_issue_and_pull_assignments()
         .unwrap();
 
     let mut members = vec![repo.config.members[0].clone()];
-    let charlie = h
-        .server
-        .cells()
-        .unwrap()
-        .command::<crate::cells::directory::RegisterAccounts>(
-            crate::cells::Address::Directory,
-            crate::app::mutation_identity().unwrap(),
-            vec![crate::cells::directory::IdentityKey {
-                issuer: h.provider.issuer.clone(),
-                subject: "charlie-id".into(),
-            }],
-        )
-        .await
-        .unwrap()
-        .output[0];
+    h.login_identity("charlie-id", "Charlie").await;
+    let charlie = h.account_id("charlie-id").await;
     members.push(crate::RepositoryMember {
         account: charlie,
         name: "Charlie".into(),

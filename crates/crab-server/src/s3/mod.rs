@@ -175,8 +175,9 @@ impl S3Auth for SharedKeys {
         let (secret, principal) = auth
             .s3_credential(access_key)
             .await
-            .map_err(|_| {
+            .map_err(|source| {
                 s3_error!(
+                    source,
                     ServiceUnavailable,
                     "Access keys are temporarily unavailable"
                 )

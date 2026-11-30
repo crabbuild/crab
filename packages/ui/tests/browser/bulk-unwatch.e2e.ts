@@ -30,7 +30,7 @@ test("unwatch all previews an owner's full selection and retries the same versio
       json: {
         authenticated: true,
         account: "01900000-0000-7000-8000-000000000502",
-        mode: "oidc",
+        mode: "account",
         user: { name: "Bob", subject: "bob", issuer: "https://issuer.test" },
         csrf: "fixture-csrf",
       },

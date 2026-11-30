@@ -106,7 +106,14 @@ async fn tenant_revocation_caps_direct_admin_and_old_git_credentials_without_rev
 
     let mut headers = axum::http::HeaderMap::new();
     headers.insert(header::COOKIE, alice_cookie.parse().unwrap());
-    let principal = h.server.auth.as_ref().unwrap().principal(&headers).await;
+    let principal = h
+        .server
+        .auth
+        .as_ref()
+        .unwrap()
+        .principal(&headers)
+        .await
+        .unwrap();
     let actor: AccountActor = app::catalog_actor(&h.server, &principal).await.unwrap();
     let other_id = Uuid::now_v7();
     let other = catalog

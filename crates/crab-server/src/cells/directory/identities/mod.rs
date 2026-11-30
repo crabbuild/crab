@@ -1,6 +1,10 @@
 use super::*;
 
+pub(crate) mod linking;
+pub(crate) mod login;
 pub(crate) mod preparation;
+mod provisioned;
+pub(crate) use provisioned::{ProvisioningInput, ProvisioningOutcome, RegisterProvisioned};
 
 const IDENTITIES: &str = "directory/v1/external-identities/";
 const BINDINGS: &str = "directory/v1/identity-bindings/";
@@ -124,6 +128,50 @@ fn record(context: &Transaction<'_>, id: Uuid) -> Result<Option<Binding>> {
         binding.identity.identity.validate()?;
     }
     Ok(binding)
+}
+
+// Both enrollment sources resolve the same fixed platform binding. Provider
+// verification and connector qualification stay with their respective callers.
+fn resolve_platform_binding(
+    context: &mut Transaction<'_>,
+    identity: Identity,
+) -> Result<(Binding, bool)> {
+    let key = identity_key(&identity)?;
+    if let Some(binding) = LookupIdentity::execute(context, identity.clone())? {
+        if binding.owner != connections::Owner::Platform {
+            return Err(Error::Invalid(
+                "Identity binding owner differs from its connection",
+            ));
+        }
+        accounts::require(context, binding.account)?;
+        return Ok((binding, false));
+    }
+    let account = Uuid::now_v7();
+    context.query(
+        "INSERT INTO accounts(id, created_at_ms) VALUES (?, ?)",
+        &[
+            SqlValue::Blob(account.as_bytes().to_vec()),
+            SqlValue::Integer(context.now_ms()),
+        ],
+    )?;
+    let binding = Binding {
+        id: Uuid::now_v7(),
+        account,
+        owner: connections::Owner::Platform,
+        identity,
+        active: true,
+        version: 1,
+        incarnation: 1,
+    };
+    // Origin rows belong to the retained source. Qualified enrollment cannot
+    // add one or select an account by raw issuer/subject from another connection.
+    context.put_document(&key, &binding.id)?;
+    context.put_document(&format!("{BINDINGS}{}", binding.id), &binding)?;
+    context.put_document(
+        &format!("{ACCOUNTS}{}/{}", account, binding.id),
+        &binding.id,
+    )?;
+    Ok((binding, true))
 }
 
 pub(crate) struct GetBinding;

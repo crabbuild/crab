@@ -89,13 +89,13 @@ impl Mutation for SetTeamReviewRequest {
             owner: input.actor.authority,
         };
         let receipt = actors::load_location(context, &receipt_owner)?;
-        if input.recipients.is_some() {
-            if let Some(receipt) = &receipt {
-                if context.document::<bool>(receipt)? != Some(true) {
-                    return Err(Error::SchemaUnavailable);
-                }
-                return Ok(MutationResult::Success(Applied));
+        if input.recipients.is_some()
+            && let Some(receipt) = &receipt
+        {
+            if context.document::<bool>(receipt)? != Some(true) {
+                return Err(Error::SchemaUnavailable);
             }
+            return Ok(MutationResult::Success(Applied));
         }
         if pull.state != PullState::Open {
             return Ok(MutationResult::Rejected(Closed));

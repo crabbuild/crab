@@ -29,6 +29,8 @@ import { codeThemeChoices, type CodeTheme } from "@/lib/code-theme";
 import type { Session } from "@/lib/contracts";
 import { cn } from "@/lib/utils";
 
+import { AccountIdentitiesSettings } from "./account-identities";
+
 const PINNED_TAB_KEY = "crab-home-pinned-tab";
 
 export function AccountSettings({
@@ -73,7 +75,11 @@ export function AccountSettings({
             <dt className="text-xs font-medium text-muted-foreground">
               Session mode
             </dt>
-            <dd className="m-0 mt-1 font-medium capitalize">{session.mode}</dd>
+            <dd className="m-0 mt-1 font-medium">
+              {session.mode === "local"
+                ? "Local installation"
+                : "Account sign-in"}
+            </dd>
           </div>
           <div>
             <dt className="text-xs font-medium text-muted-foreground">
@@ -105,6 +111,8 @@ export function AccountSettings({
           )}
         </dl>
       </div>
+
+      <AccountIdentitiesSettings session={session} />
 
       <div className="grid gap-3 rounded-lg border border-border bg-card p-4">
         <div className="flex items-center gap-2">

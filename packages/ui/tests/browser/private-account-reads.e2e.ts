@@ -69,7 +69,7 @@ for (const surface of [
         json: {
           authenticated: true,
           account,
-          mode: "oidc",
+          mode: "account",
           csrf: `fixture-${account}`,
           user: {
             issuer: "https://identity.test",
@@ -155,7 +155,7 @@ test("switching accounts disposes a revealed credential and its unsaved form", a
       json: {
         authenticated: true,
         account,
-        mode: "oidc",
+        mode: "account",
         csrf: `fixture-${account}`,
         user: {
           issuer: "https://identity.test",

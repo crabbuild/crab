@@ -15,9 +15,7 @@ use crate::{
     auth::{GroupEvidence, Principal},
     cells::{
         Address,
-        directory::{
-            ActorSummary, LookupProfiles, MentionCandidate, MentionCandidates, MentionSearch,
-        },
+        directory::{ActorSummary, LookupProfiles, MentionCandidates},
         repository::{
             collaboration::{SubjectKind, SubjectSummary},
             search::index::references::{FindReferences, ReferenceInput},
@@ -189,10 +187,10 @@ pub(super) async fn mentions(
             group_matches
                 .into_iter()
                 .filter_map(|(candidate, evidence)| {
-                    (current_accounts.contains(&candidate.actor.id)
-                        || (evidence.account_id() == candidate.actor.id
+                    (current_accounts.contains(&candidate.id)
+                        || (evidence.account_id() == candidate.id
                             && evidence.can_read(&current.groups)))
-                    .then_some(candidate.actor)
+                    .then_some(candidate)
                 }),
         )
         .collect();
@@ -216,8 +214,8 @@ async fn group_mentions(
     server: &Server,
     membership: &app::Membership,
     search: &str,
-) -> Result<Vec<(MentionCandidate, GroupEvidence)>> {
-    let Some(auth) = server.auth.as_ref().filter(|auth| auth.is_oidc()) else {
+) -> Result<Vec<(ActorSummary, GroupEvidence)>> {
+    let Some(auth) = server.auth.as_ref() else {
         return Ok(Vec::new());
     };
     if membership.groups.is_empty() {
@@ -226,14 +224,7 @@ async fn group_mentions(
     let cells = server.cells().ok_or(Error::CellUnavailable)?;
     let candidates = app::query_output(
         cells
-            .query::<MentionCandidates>(
-                Address::Directory,
-                None,
-                MentionSearch {
-                    issuer: auth.issuer().to_owned(),
-                    search: search.to_owned(),
-                },
-            )
+            .query::<MentionCandidates>(Address::Directory, None, search.to_owned())
             .await,
     )?;
     let direct: BTreeSet<_> = membership
@@ -243,15 +234,18 @@ async fn group_mentions(
         .collect();
     let candidates: Vec<_> = candidates
         .into_iter()
-        .filter(|candidate| !direct.contains(&candidate.actor.id))
+        .filter(|candidate| !direct.contains(&candidate.id))
         .collect();
     let groups = &membership.groups;
     let mut checks = stream::iter(candidates)
         .map(|candidate| async move {
-            let evidence = auth.mention_group(&candidate.subject, groups).await?;
+            let evidence = auth
+                .mention_group(candidate.id, groups)
+                .await
+                .map_err(|error| Error::IdentityAuthority(Box::new(error)))?;
             Ok::<_, Error>(
                 evidence
-                    .filter(|proof| proof.account_id() == candidate.actor.id)
+                    .filter(|proof| proof.account_id() == candidate.id)
                     .map(|proof| (candidate, proof)),
             )
         })

@@ -36,7 +36,7 @@ test("an administrator creates an offer that the recipient can find and confirm"
           account: recipient
             ? "01900000-0000-7000-8000-000000000502"
             : "01900000-0000-7000-8000-000000000501",
-          mode: "oidc",
+          mode: "account",
           csrf: "fixture-csrf",
           user: {
             issuer: "https://example.test",
@@ -195,7 +195,7 @@ test("an organization owner sets destination properties when accepting", async (
         authenticated: true,
         account: "01900000-0000-7000-8000-000000000501",
         csrf: "fixture-csrf",
-        mode: "oidc",
+        mode: "account",
         user: { issuer: "fixture", subject: "alex", name: "Alex" },
       },
     }),
@@ -260,7 +260,7 @@ for (const method of ["directory", "link"] as const) {
         json: {
           authenticated: true,
           account: "01900000-0000-7000-8000-000000000501",
-          mode: "oidc",
+          mode: "account",
           csrf: "fixture-csrf",
           user: { issuer: "fixture", subject: "alice", name: "Alice" },
         },

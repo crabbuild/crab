@@ -3,21 +3,35 @@ use std::sync::Arc;
 
 use axum::{
     body::Bytes,
-    extract::{State, rejection::BytesRejection},
+    extract::{Path, State, rejection::BytesRejection},
     http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
 };
 use jsonwebtoken::{
     Algorithm, DecodingKey, Validation, decode, decode_header,
-    jwk::{JwkSet, KeyAlgorithm, KeyOperations, PublicKeyUse},
+    jwk::{KeyAlgorithm, KeyOperations, PublicKeyUse},
 };
-use openidconnect::core::CoreProviderMetadata;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use super::{AuthError, Authentication, now_epoch, transport::bounded_http};
-use crate::{AuthProvider, server::Server};
+use super::{
+    AuthError, Authentication, IdentitySource,
+    connections::{ClientConfig, RuntimeSnapshot, provider},
+    now_epoch,
+};
+use crate::cells::{
+    Address,
+    directory::{
+        IdentityKey,
+        connections::platform::lifecycle::GetRuntime,
+        identities::{Identity as QualifiedIdentity, preparation::Status},
+    },
+};
+use crate::server::Server;
 use crab_storage::StorageError;
+use uuid::Uuid;
+
+pub(in crate::auth) mod link_proof;
 
 const BACKCHANNEL_EVENT: &str = "http://schemas.openid.net/event/backchannel-logout";
 
@@ -51,6 +65,7 @@ fn invalid() -> Response {
 
 pub(crate) async fn backchannel_logout(
     State(server): State<Arc<Server>>,
+    Path(connection): Path<Uuid>,
     headers: HeaderMap,
     body: Result<Bytes, BytesRejection>,
 ) -> Response {
@@ -79,43 +94,47 @@ pub(crate) async fn backchannel_logout(
     let Some(auth) = server.auth.as_ref() else {
         return invalid();
     };
-    if auth.config.provider != AuthProvider::Oidc {
-        return invalid();
-    }
     let Ok(_permit) = auth.logout_admission.try_acquire() else {
         return invalid();
     };
-    match process(auth, &token).await {
+    match process(auth, connection, &token).await {
         Ok(()) => StatusCode::OK.into_response(),
         Err(error) => {
-            let category = match error {
+            let category = match &error {
                 AuthError::Storage(_) | AuthError::Json(_) => "state",
                 AuthError::Provider(_) => "provider",
                 _ => "validation",
             };
             tracing::warn!(category, "back-channel logout rejected");
-            invalid()
+            match error {
+                AuthError::Invalid | AuthError::Verification(_) | AuthError::Disabled => invalid(),
+                error => error.into_response(),
+            }
         }
     }
 }
 
-async fn process(auth: &Authentication, token: &str) -> Result<(), AuthError> {
-    let claims = verify(auth, token).await?;
+async fn process(auth: &Authentication, connection: Uuid, token: &str) -> Result<(), AuthError> {
+    let snapshot = auth
+        .state
+        .cells
+        .query::<GetRuntime>(Address::Directory, None, connection)
+        .await?
+        .output
+        .ok_or(AuthError::Disabled)?;
+    let claims = verify(auth, &snapshot, token).await?;
+    let current = auth
+        .state
+        .cells
+        .query::<GetRuntime>(Address::Directory, None, connection)
+        .await?
+        .output
+        .ok_or(AuthError::Disabled)?;
+    if current != snapshot {
+        return Err(AuthError::Invalid);
+    }
     let state = &auth.state;
-    let mut hasher = blake3::Hasher::new();
-    hasher.update(b"crab logout replay v1\0");
-    hasher.update(claims.iss.as_bytes());
-    hasher.update(b"\0");
-    hasher.update(claims.jti.as_bytes());
-    // Authentication's 24-hour lifecycle must not delete replay protection for
-    // a provider token whose signed expiry is later than that lifecycle.
-    // This is the shipped issuer/JTI fence, independent of session storage.
-    // Moving it would let a completed old token revoke newly issued sessions.
-    let path = object_store::path::Path::from(format!(
-        "{}/{}",
-        state.logout_prefix,
-        hasher.finalize().to_hex()
-    ));
+    let (path, replay_key) = replay_path(auth, &snapshot, &claims).await?;
     let mut replay = Replay {
         token_digest: blake3::hash(token.as_bytes()).to_hex().to_string(),
         expires_at: claims.exp,
@@ -142,9 +161,17 @@ async fn process(auth: &Authentication, token: &str) -> Result<(), AuthError> {
         }
         Err(error) => return Err(error.into()),
     };
-    // Pending records allow delivery retries to finish interrupted revocation;
-    // completed records cannot revoke a new session on a duplicate delivery.
-    let revoked = auth.revoke_identity(&claims.iss, &claims.sub).await?;
+    let identity = QualifiedIdentity {
+        connection,
+        identity: IdentityKey {
+            issuer: claims.iss.clone(),
+            subject: claims.sub.clone(),
+        },
+    };
+    // Advance before cleanup so an interrupted revocation cannot leave action
+    // proof live. Pending retries may advance again; completed replay never does.
+    state.retire_link_proof(&identity).await?;
+    let revoked = auth.revoke_identity(&identity).await?;
     replay.completed = true;
     match state
         .store
@@ -152,14 +179,60 @@ async fn process(auth: &Authentication, token: &str) -> Result<(), AuthError> {
         .await
     {
         Ok(_) | Err(StorageError::StateConflict { .. }) => {
-            tracing::info!(replay_key = %hasher.finalize().to_hex(), issuer = %claims.iss, subject = %claims.sub, revoked, "back-channel logout completed");
+            tracing::info!(replay_key = %replay_key.to_hex(), issuer = %claims.iss, subject = %claims.sub, revoked, "back-channel logout completed");
             Ok(())
         }
         Err(error) => Err(error.into()),
     }
 }
 
-async fn verify(auth: &Authentication, token: &str) -> Result<Claims, AuthError> {
+async fn replay_path(
+    auth: &Authentication,
+    snapshot: &RuntimeSnapshot,
+    claims: &Claims,
+) -> Result<(object_store::path::Path, blake3::Hash), AuthError> {
+    let state = &auth.state;
+    let progress = state
+        .cells
+        .query::<Status>(Address::Directory, None, ())
+        .await?
+        .output
+        .ok_or(AuthError::PreparationRequired)?;
+    // Only the explicitly prepared, physically qualified original connection
+    // owns shipped replay receipts. Equal issuer claims cannot adopt that owner.
+    state.original_namespace(&progress).await?;
+    let source = IdentitySource::for_connection(snapshot, &progress)?;
+    let mut hasher = blake3::Hasher::new();
+    let prefix = match source {
+        IdentitySource::PreparedOriginal { .. } => {
+            hasher.update(b"crab logout replay v1\0");
+            state.logout_prefix.clone()
+        }
+        IdentitySource::Independent { .. } => {
+            hasher.update(b"crab connection logout replay v1\0");
+            hasher.update(snapshot.connection.as_bytes());
+            let root = state
+                .prefix
+                .strip_suffix("/auth")
+                .ok_or(AuthError::Invalid)?;
+            format!("{root}/connection-logout-replays/{}", snapshot.connection)
+        }
+    };
+    hasher.update(claims.iss.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(claims.jti.as_bytes());
+    let key = hasher.finalize();
+    // Both owners retain replay protection beyond auth's 24-hour lifecycle.
+    // Choose one namespace from proof; never probe or copy another on a miss.
+    let path = object_store::path::Path::from(format!("{prefix}/{}", key.to_hex()));
+    Ok((path, key))
+}
+
+async fn verify(
+    auth: &Authentication,
+    snapshot: &RuntimeSnapshot,
+    token: &str,
+) -> Result<Claims, AuthError> {
     let header = decode_header(token).map_err(AuthError::verification)?;
     let kid = header
         .kid
@@ -186,26 +259,17 @@ async fn verify(auth: &Authentication, token: &str) -> Result<Claims, AuthError>
     {
         return Err(AuthError::Invalid);
     }
-    let discovery_url = auth
-        .config
-        .issuer
-        .join(".well-known/openid-configuration")
-        .map_err(AuthError::provider)?;
-    let metadata: CoreProviderMetadata = provider_json(auth, discovery_url.as_str()).await?;
-    if metadata.issuer() != &auth.config.issuer {
+    let ClientConfig::Oidc {
+        issuer, client_id, ..
+    } = &snapshot.evidence.client
+    else {
+        return Err(AuthError::Disabled);
+    };
+    let verification = provider::logout_verification(snapshot, &auth.config.public_url).await?;
+    if !verification.algorithms.contains(&header.alg) {
         return Err(AuthError::Invalid);
     }
-    let algorithm = serde_json::to_value(header.alg)?;
-    if !metadata
-        .id_token_signing_alg_values_supported()
-        .iter()
-        .any(|allowed| serde_json::to_value(allowed).ok().as_ref() == Some(&algorithm))
-    {
-        return Err(AuthError::Invalid);
-    }
-    // Preserve JWK key_ops and unsupported entries: the login library's typed
-    // JWK round-trip drops those fields before we can enforce key selection.
-    let keys: JwkSet = provider_json(auth, metadata.jwks_uri().as_str()).await?;
+    let keys = verification.keys;
     let mut matching = keys
         .keys
         .iter()
@@ -231,16 +295,20 @@ async fn verify(auth: &Authentication, token: &str) -> Result<Claims, AuthError>
     }
     let decoding = DecodingKey::try_from(key).map_err(AuthError::verification)?;
     let mut validation = Validation::new(header.alg);
-    validation.set_issuer(&[auth.config.issuer.as_str()]);
-    validation.set_audience(&[auth.config.client_id.as_str()]);
+    validation.set_issuer(&[issuer.as_str()]);
+    validation.set_audience(&[client_id.as_str()]);
     validation.set_required_spec_claims(&["exp", "iss", "aud", "sub"]);
     validation.leeway = 0;
     let claims = decode::<Claims>(token, &decoding, &validation)
         .map_err(AuthError::verification)?
         .claims;
-    if [&claims.sub, &claims.jti].iter().any(|value| {
-        value.is_empty() || value.chars().count() > 512 || value.chars().any(char::is_control)
-    }) || claims.iat > now_epoch()? + 60
+    if claims.sub.is_empty()
+        || claims.sub.chars().count() > 1024
+        || claims.sub.chars().any(char::is_control)
+        || claims.jti.is_empty()
+        || claims.jti.chars().count() > 512
+        || claims.jti.chars().any(char::is_control)
+        || claims.iat > now_epoch()? + 60
         || claims.iat >= claims.exp
         || claims.extra.contains_key("nonce")
         || !matches!(claims.events.get(BACKCHANNEL_EVENT), Some(Value::Object(_)))
@@ -248,27 +316,6 @@ async fn verify(auth: &Authentication, token: &str) -> Result<Claims, AuthError>
         return Err(AuthError::Invalid);
     }
     Ok(claims)
-}
-
-async fn provider_json<T: serde::de::DeserializeOwned>(
-    auth: &Authentication,
-    url: &str,
-) -> Result<T, AuthError> {
-    let request = axum::http::Request::builder()
-        .uri(url)
-        .header(header::ACCEPT, "application/json")
-        .body(Vec::new())
-        .map_err(AuthError::provider)?;
-    let response = bounded_http(
-        auth.http.clone(),
-        request,
-        auth.config.public_url.scheme() == "http",
-    )
-    .await?;
-    if response.status() != StatusCode::OK {
-        return Err(AuthError::Invalid);
-    }
-    serde_json::from_slice(response.body()).map_err(AuthError::provider)
 }
 
 #[cfg(test)]

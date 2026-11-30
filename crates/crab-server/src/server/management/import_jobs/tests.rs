@@ -292,7 +292,14 @@ async fn a_prepared_import_resumes_the_original_published_repository() {
     let account = h.account_id("alice-id").await;
     let mut headers = axum::http::HeaderMap::new();
     headers.insert(axum::http::header::COOKIE, alice.parse().unwrap());
-    let principal = h.server.auth.as_ref().unwrap().principal(&headers).await;
+    let principal = h
+        .server
+        .auth
+        .as_ref()
+        .unwrap()
+        .principal(&headers)
+        .await
+        .unwrap();
     let actor = app::catalog_actor(&h.server, &principal).await.unwrap();
     let record = catalog
         .reserve_git_import(

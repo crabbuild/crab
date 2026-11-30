@@ -210,7 +210,14 @@ async fn retained_unsigned_candidate_receipt_cannot_recreate_a_removed_ref_after
         .unwrap();
     let mut headers = HeaderMap::new();
     headers.insert(header::COOKIE, cookie.parse().unwrap());
-    let principal: Principal = h.server.auth.as_ref().unwrap().principal(&headers).await;
+    let principal: Principal = h
+        .server
+        .auth
+        .as_ref()
+        .unwrap()
+        .principal(&headers)
+        .await
+        .unwrap();
     let principal = app::membership(&h.server, &principal, &repo)
         .await
         .unwrap()

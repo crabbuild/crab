@@ -69,19 +69,20 @@ pub(in crate::api) async fn management_access(
     operation: Management,
 ) -> Result<SourceAccess> {
     let auth = server.auth.as_ref();
-    if let Some(auth) = auth
-        && (actor.authority.account().is_none()
-            || actor.identity.issuer != auth.issuer()
-            || auth
-                .account_suspended(
-                    actor.authority.account().ok_or(Error::NotFound)?,
-                    &actor.identity.issuer,
-                    &actor.identity.subject,
-                )
-                .await
-                .map_err(|error| Error::IdentityAuthority(Box::new(error)))?)
-    {
-        return Ok(SourceAccess::None);
+    if let Some(auth) = auth {
+        let Some(account) = actor.authority.account() else {
+            return Ok(SourceAccess::None);
+        };
+        // Stored offer actors retain attribution, not a credential source.
+        // Current API principals are independently qualified before this check.
+        if auth
+            .account_state(account)
+            .await
+            .map_err(|error| Error::IdentityAuthority(Box::new(error)))?
+            .suspended
+        {
+            return Ok(SourceAccess::None);
+        }
     }
     let local_operator = auth.is_none() && actor.authority == AccountAuthority::Local;
     let account = if local_operator && record.organization.is_none() {
@@ -134,11 +135,12 @@ pub(in crate::api) async fn management_access(
     if !has_admin
         && let Some(auth) = auth
         && !admin_groups.is_empty()
-        && auth.is_oidc()
+        && let Some(account) = account
         && auth
-            .mention_group(&actor.identity.subject, &admin_groups)
-            .await?
-            .is_some_and(|evidence| Some(evidence.account_id()) == account)
+            .mention_group(account, &admin_groups)
+            .await
+            .map_err(|error| Error::IdentityAuthority(Box::new(error)))?
+            .is_some_and(|evidence| evidence.account_id() == account)
     {
         has_admin = true;
     }

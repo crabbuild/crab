@@ -71,7 +71,7 @@ export function EmailSettings({ csrf }: { csrf: string }) {
             <div className="grid gap-3 text-sm">
               <p>Sign in with a verified email address to enable delivery.</p>
               <Button asChild variant="outline" className="w-fit">
-                <a href="/auth/login?return_to=%2F-%2Fnotifications">
+                <a href="/-/sign-in?return_to=%2F-%2Fnotifications">
                   Sign in again
                 </a>
               </Button>

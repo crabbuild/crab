@@ -284,14 +284,12 @@ mod tests {
             .client
             .command::<Record>(target, crate::app::mutation_identity().unwrap(), input())
             .await
-            .unwrap()
-            .output;
+            .unwrap();
         runtime
             .client
             .command::<Record>(target, crate::app::mutation_identity().unwrap(), input())
             .await
-            .unwrap()
-            .output;
+            .unwrap();
         let mut collision = input();
         collision.actor = ActorAuthority::Account {
             account: Uuid::now_v7(),

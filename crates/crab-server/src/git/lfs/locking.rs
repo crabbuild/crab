@@ -282,7 +282,7 @@ pub(crate) async fn list_locks(
     let (records, next_cursor) = page(&server, &manager, path, id, cursor, limit).await?;
     let locks = records
         .into_iter()
-        .map(|record| api_lock(record))
+        .map(api_lock)
         .collect::<Result<Vec<_>>>()?;
     Ok((
         [(header::CONTENT_TYPE, CONTENT_TYPE)],

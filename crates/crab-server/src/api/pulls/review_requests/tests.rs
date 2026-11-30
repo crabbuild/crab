@@ -460,3 +460,6 @@ async fn a_read_only_pull_author_cannot_manage_reviewer_requests_after_downgrade
     );
     h.close().await;
 }
+
+#[path = "tests/account_recipients.rs"]
+mod account_recipients;

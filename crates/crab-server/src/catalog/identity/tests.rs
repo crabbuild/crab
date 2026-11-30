@@ -52,7 +52,7 @@ async fn legacy(catalog: &CatalogStore) -> Legacy {
         .await
         .unwrap()
     {
-        Snapshot::Legacy(raw) => raw,
+        Snapshot::Legacy(raw) => *raw,
         Snapshot::Prepared(_) => panic!("fixture unexpectedly prepared"),
     }
 }
@@ -334,7 +334,7 @@ async fn preparation_pages_pin_the_complete_raw_document_and_original_client() {
         .await
         .unwrap()
     {
-        Snapshot::Legacy(raw) => raw,
+        Snapshot::Legacy(raw) => *raw,
         _ => panic!(),
     };
     assert!(matches!(
@@ -380,7 +380,7 @@ async fn local_owner_has_explicit_authority_and_does_not_enroll_a_directory_acco
     value["repositories"][0]["groups"] = json!([]);
     let catalog = stored(value).await;
     let raw = match catalog.identity_source(SOURCE, None, &[]).await.unwrap() {
-        Snapshot::Legacy(raw) => raw,
+        Snapshot::Legacy(raw) => *raw,
         _ => panic!(),
     };
     assert!(raw.requirements().is_empty());
@@ -478,7 +478,7 @@ async fn explicit_personal_owner_recovery_preserves_the_namespace_without_recrea
         .await
         .unwrap()
     {
-        Snapshot::Legacy(raw) => raw,
+        Snapshot::Legacy(raw) => *raw,
         _ => panic!("fixture unexpectedly prepared"),
     };
     let mut accounts = mappings();
@@ -596,7 +596,7 @@ async fn owner_claims_are_canonical_and_bound_to_the_reviewed_catalog_digest() {
         .await
         .unwrap()
     {
-        Snapshot::Legacy(raw) => raw,
+        Snapshot::Legacy(raw) => *raw,
         _ => panic!("fixture unexpectedly prepared"),
     };
     assert_ne!(automatic.digest, explicit.digest);

@@ -77,7 +77,6 @@ impl Transaction<'_> {
             .transpose()
     }
 
-    #[cfg(test)]
     pub(in crate::cells) fn raw_document(&self, key: &str) -> Result<Option<String>> {
         self.storage
             .get(key)
@@ -270,7 +269,7 @@ pub(crate) enum MutationResult<T> {
     Rejected(T),
 }
 
-#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct MutationIdentity {
     pub request_id: Uuid,
@@ -465,6 +464,14 @@ fn execute(context: &mut Transaction<'_>, request: &Request) -> Result<Reply> {
     }
     if matches!(request.target, Address::Organization(_)) && request.operation != INITIALIZE {
         organization::authorize(
+            context,
+            request.operation,
+            request.mutation.is_some(),
+            &request.input,
+        )?;
+    }
+    if matches!(request.target, Address::Directory) && request.operation != INITIALIZE {
+        directory::authorize(
             context,
             request.operation,
             request.mutation.is_some(),

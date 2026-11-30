@@ -634,6 +634,7 @@ impl CatalogStore {
         Ok(state)
     }
 
+    #[cfg(test)]
     pub(crate) async fn initialize_canonical_audit_preparation(
         &self,
         cancel: &CancellationToken,

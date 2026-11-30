@@ -17,7 +17,7 @@ use crate::{
     cells::{
         Address, CellClient,
         directory::{
-            AccountsExist, GetActor, IdentityKey, LookupAccounts, LookupIdentities, LookupProfiles,
+            AccountsExist, GetActor, IdentityKey, LookupAccounts, LookupProfiles,
             LookupRoutingAccounts, RoutingLookup,
         },
         organization::{
@@ -33,7 +33,7 @@ use crate::{
             },
         },
         repository::{
-            MergeReviewers, RepositoryAuthor,
+            MergeReviewers,
             review_requests::{automatic::TeamRecipients, routing},
         },
     },
@@ -198,7 +198,6 @@ pub(crate) fn snapshot_organization_access(
     grants: &HashMap<Uuid, ActorTeams>,
     principal: &Principal,
     config: &crate::RepositoryConfig,
-    issuer: &str,
 ) -> Option<RepositoryAccess> {
     if snapshot
         .fork_destination
@@ -235,7 +234,6 @@ pub(crate) fn snapshot_organization_access(
         .with_catalog_membership(
             snapshot.repository_id,
             &source_acl,
-            issuer,
             upstream,
             snapshot.renamed,
             None,
@@ -286,12 +284,9 @@ pub(crate) async fn fork_creator_grant(
     if organization_access(&source_grant, teams, creator.source_baseline).is_some() {
         return Ok(Some((actor, ForkCreatorGrant::Durable)));
     }
-    Ok((server
-        .auth
-        .as_ref()
-        .is_some_and(|auth| auth.is_oidc() && auth.issuer() == creator.actor.identity.issuer)
-        && !creator.source_groups.is_empty())
-    .then_some((actor, ForkCreatorGrant::Group)))
+    // This classifies a potential creator-only group notice. Current group
+    // authority comes from the canonical account's verified original session.
+    Ok((!creator.source_groups.is_empty()).then_some((actor, ForkCreatorGrant::Group)))
 }
 
 pub(crate) async fn organization_grants(
@@ -544,31 +539,7 @@ pub(crate) async fn team_review_plan(
             routing: None,
         });
     }
-    let mut original = BTreeMap::new();
-    for chunk in members.chunks(100) {
-        let ids = chunk
-            .iter()
-            .map(|(account, _)| *account)
-            .collect::<Vec<_>>();
-        let values = app::query_output(
-            cells
-                .query::<LookupIdentities>(Address::Directory, None, ids.clone())
-                .await,
-        )?;
-        if values.len() != ids.len() {
-            return Err(Error::CellContract(
-                "Routing attribution lookup returned an invalid count",
-            ));
-        }
-        for (account, identity) in ids.into_iter().zip(values) {
-            original.insert(
-                account,
-                identity.ok_or(Error::CellContract(
-                    "Routing account attribution is missing",
-                ))?,
-            );
-        }
-    }
+    let display_members = membership.durable_members(server).await?;
     let options = roster.settings.options;
     let mut count_existing = options.count_existing.then(Vec::new);
     let mut candidates = Vec::new();
@@ -579,25 +550,16 @@ pub(crate) async fn team_review_plan(
         if busy || roster.settings.excluded.binary_search(&actor).is_ok() {
             continue;
         }
-        let name = membership
-            .members
+        let name = display_members
             .iter()
             .find(|member| member.account == actor)
-            .map_or_else(
-                || "Organization member".into(),
-                |member| member.name.clone(),
-            );
-        let attribution = original.remove(&actor).ok_or(Error::CellContract(
-            "Routing account attribution is missing",
-        ))?;
-        candidates.push(crate::cells::repository::RepositoryActor {
-            authority: crate::auth::ActorAuthority::Account { account: actor },
-            attribution: RepositoryAuthor {
-                issuer: attribution.issuer,
-                subject: attribution.subject,
-                name,
-            },
-        });
+            .ok_or(Error::Conflict)?
+            .name
+            .clone();
+        candidates.push(
+            crate::cells::repository::RepositoryActor::account_recipient(actor, name)
+                .map_err(Error::Cell)?,
+        );
     }
     Ok(TeamRecipients {
         team,
@@ -677,10 +639,10 @@ pub(crate) async fn add_review_history(
         plan.other_rotation = history.teams.remove(&team).unwrap_or_default();
         if plan.algorithm == Algorithm::FewestOpen {
             for candidate in &plan.candidates {
-                if let Some(account) = candidate.authority.account() {
-                    if let Some(load) = history.workload.get(&account) {
-                        plan.other_workload.insert(account, *load);
-                    }
+                if let Some(account) = candidate.authority.account()
+                    && let Some(load) = history.workload.get(&account)
+                {
+                    plan.other_workload.insert(account, *load);
                 }
             }
         }

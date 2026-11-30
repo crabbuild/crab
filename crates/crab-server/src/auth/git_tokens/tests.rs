@@ -25,6 +25,7 @@ async fn principal(h: &Harness, token: &str) -> auth::Principal {
         .unwrap()
         .git_principal(&h.server, &headers, true)
         .await
+        .unwrap()
 }
 
 async fn issue_token(h: &Harness, identity: &str, access: &str) -> String {
@@ -128,7 +129,7 @@ async fn token_permissions_intersect_repository_membership_and_requested_scope()
             .unwrap()
             .config
             .clone();
-        let resolved = principal.with_membership(repository_id, &config, &h.provider.issuer, None);
+        let resolved = principal.with_membership(repository_id, &config, None);
         assert_eq!(
             (
                 resolved.can_read(repository_id),
@@ -139,7 +140,7 @@ async fn token_permissions_intersect_repository_membership_and_requested_scope()
         for member in &mut config.members {
             member.access = crate::RepositoryAccess::Read;
         }
-        let resolved = principal.with_membership(repository_id, &config, &h.provider.issuer, None);
+        let resolved = principal.with_membership(repository_id, &config, None);
         assert_eq!(
             (
                 resolved.can_read(repository_id),
@@ -150,21 +151,21 @@ async fn token_permissions_intersect_repository_membership_and_requested_scope()
         config.name = "another".into();
         assert!(
             !principal
-                .with_membership(repository_id, &config, &h.provider.issuer, None)
+                .with_membership(repository_id, &config, None)
                 .can_read(repository_id)
         );
         config.name = "private".into();
         config.owner = "another".into();
         assert!(
             !principal
-                .with_membership(repository_id, &config, &h.provider.issuer, None)
+                .with_membership(repository_id, &config, None)
                 .can_read(repository_id)
         );
         config.owner = "team".into();
         config.members.clear();
         assert!(
             !principal
-                .with_membership(repository_id, &config, &h.provider.issuer, None)
+                .with_membership(repository_id, &config, None)
                 .can_read(repository_id)
         );
     }
@@ -644,7 +645,7 @@ async fn tokens_without_current_repository_identity_are_rejected_and_remain_revo
     let token = issue_token(&h, "valid", "write").await;
     let auth = h.server.auth.as_ref().unwrap();
     let token_key = auth::key(&token);
-    let path = auth.state.path("git-tokens", &token_key);
+    let path = auth.state.path("connection-git-tokens", &token_key);
     let (bytes, _) = auth
         .state
         .store
@@ -676,7 +677,7 @@ async fn tokens_without_current_repository_identity_are_rejected_and_remain_revo
             .unwrap();
         assert!(!principal(&h, &token).await.authenticated(), "{invalid}");
     }
-    let session = auth.load_session(session_key).await.unwrap();
+    let session = auth.load_session(session_key).await.unwrap().unwrap();
     auth.remove_git_tokens(&session).await.unwrap();
     assert!(!principal(&h, &token).await.authenticated());
     h.close().await;

@@ -1,7 +1,6 @@
 use super::*;
-use crate::cells::{
-    directory::{IdentityKey, RegisterAccounts},
-    organization::{ChangeOutcome, DecideInvitation, Decision, Invite, InviteInput, Role},
+use crate::cells::organization::{
+    ChangeOutcome, DecideInvitation, Decision, Invite, InviteInput, Role,
 };
 use crate::tests::http::Harness;
 use reqwest::Method;
@@ -187,19 +186,8 @@ async fn bulk_project_planning_rechecks_access_to_every_source() {
         assert_eq!(submit(alice.clone(), command).await["outcome"], "applied");
     }
     let cells = h.server.cells().unwrap();
-    let guest = app::command_output(
-        cells
-            .command::<RegisterAccounts>(
-                Address::Directory,
-                app::mutation_identity().unwrap(),
-                vec![IdentityKey {
-                    issuer: h.provider.issuer.clone(),
-                    subject: "outsider-id".into(),
-                }],
-            )
-            .await,
-    )
-    .unwrap()[0];
+    h.login_identity("outsider-id", "Guest").await;
+    let guest = h.account_id("outsider-id").await;
     let address = Address::Organization(organization);
     let ChangeOutcome::Applied(offer) = app::command_output(
         cells
@@ -493,19 +481,8 @@ async fn shared_work_is_live_for_repository_readers_and_redacted_for_other_organ
     );
     assert_eq!(visible["page"]["items"][0]["blocked"], true);
     let cells = h.server.cells().unwrap();
-    let guest = app::command_output(
-        cells
-            .command::<RegisterAccounts>(
-                Address::Directory,
-                app::mutation_identity().unwrap(),
-                vec![IdentityKey {
-                    issuer: h.provider.issuer.clone(),
-                    subject: "outsider-id".into(),
-                }],
-            )
-            .await,
-    )
-    .unwrap()[0];
+    h.login_identity("outsider-id", "Guest").await;
+    let guest = h.account_id("outsider-id").await;
     let offer = app::command_output(
         cells
             .command::<Invite>(

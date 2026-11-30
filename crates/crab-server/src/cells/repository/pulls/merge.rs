@@ -9,17 +9,17 @@ impl From<&PullMerge> for StoredPullMerge {
     fn from(merge: &PullMerge) -> Self {
         Self {
             author: merge.author.attribution.clone(),
-            request_id: merge.request_id.clone(),
-            method: merge.method.clone(),
-            pull_version: merge.pull_version.clone(),
+            request_id: merge.request_id,
+            method: merge.method,
+            pull_version: merge.pull_version,
             base_oid: merge.base_oid.clone(),
             head_oid: merge.head_oid.clone(),
             commit_oid: merge.commit_oid.clone(),
             message: merge.message.clone(),
-            created_at_ms: merge.created_at_ms.clone(),
+            created_at_ms: merge.created_at_ms,
             publication_plan: merge.publication_plan.clone(),
             bypass_rulesets: merge.bypass_rulesets.clone(),
-            tested_candidate: merge.tested_candidate.clone(),
+            tested_candidate: merge.tested_candidate,
         }
     }
 }

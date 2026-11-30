@@ -1639,21 +1639,8 @@ async fn native_browser_saves_repository_team_access_and_review_requests() {
 
     // Add another eligible reviewer. Re-requesting the team should reuse
     // Bob's pending individual request and leave the new member unassigned.
-    let alternate = h
-        .server
-        .cells()
-        .unwrap()
-        .command::<crate::cells::directory::RegisterAccounts>(
-            crate::cells::Address::Directory,
-            crate::app::mutation_identity().unwrap(),
-            vec![crate::cells::directory::IdentityKey {
-                issuer: h.provider.issuer.clone(),
-                subject: "outsider-id".into(),
-            }],
-        )
-        .await
-        .unwrap()
-        .output[0];
+    h.login_identity("outsider-id", "Alternate reviewer").await;
+    let alternate = h.account_id("outsider-id").await;
     *h.provider.mode.lock().await = "outsider".into();
     let outsider = h.login().await;
     *h.provider.mode.lock().await = "valid".into();

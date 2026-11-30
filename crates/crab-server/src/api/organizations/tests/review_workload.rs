@@ -1,14 +1,11 @@
 use super::{repositories::repository_write, *};
 use crate::{
     auth::ActorAuthority,
-    cells::{
-        Address,
-        repository::{
-            RepositoryActor, RepositoryAuthor,
-            review_requests::{
-                routing::{HistoryQuery, ReadHistory},
-                tests::ByOwner,
-            },
+    cells::repository::{
+        RepositoryActor, RepositoryAuthor,
+        review_requests::{
+            routing::{HistoryQuery, ReadHistory},
+            tests::ByOwner,
         },
     },
     tests::git,
@@ -28,21 +25,8 @@ async fn team_review_routing_balances_and_rotates_across_organization_repositori
         .unwrap();
     let (organization, _, bob_id) = crate::tests::http::organizations::bootstrap(&h).await;
     let issuer = h.provider.issuer.clone();
-    let carol_id = h
-        .server
-        .cells()
-        .unwrap()
-        .command::<RegisterAccounts>(
-            Address::Directory,
-            app::mutation_identity().unwrap(),
-            vec![IdentityKey {
-                issuer: issuer.clone(),
-                subject: "carol-id".into(),
-            }],
-        )
-        .await
-        .unwrap()
-        .output[0];
+    h.login_identity("carol-id", "Carol").await;
+    let carol_id = h.account_id("carol-id").await;
     let alice = h.login().await;
     *h.provider.mode.lock().await = "member".into();
     let bob = h.login().await;

@@ -207,7 +207,7 @@ pub(crate) struct Selection {
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub(crate) enum Outcome {
-    Applied(Request),
+    Applied(Box<Request>),
     Archived,
     NotFound,
     Forbidden,
@@ -254,7 +254,9 @@ impl Mutation for SetReviewRequest {
         let existing = load_owner(context, pull.number, &input.reviewer)?;
         if let Some(request) = &existing {
             if (request.state == State::Requested) == input.requested {
-                return Ok(MutationResult::Success(Outcome::Applied(request.clone())));
+                return Ok(MutationResult::Success(Outcome::Applied(Box::new(
+                    request.clone(),
+                ))));
             }
         } else if !input.requested {
             return Ok(MutationResult::Rejected(Outcome::NotFound));
@@ -317,7 +319,7 @@ impl Mutation for SetReviewRequest {
             )?;
         }
         advance_revision(context)?;
-        Ok(MutationResult::Success(Outcome::Applied(request)))
+        Ok(MutationResult::Success(Outcome::Applied(Box::new(request))))
     }
 }
 

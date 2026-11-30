@@ -1287,13 +1287,14 @@ pub(crate) async fn membership(
         // Queued human work has no live session. Recheck retained lifecycle
         // authority before composing current catalog grants.
         let auth = server.auth.as_ref().ok_or(Error::NotFound)?;
-        let actor = principal.identity().ok_or(Error::NotFound)?;
         let account = principal.account_id().ok_or(Error::NotFound)?;
-        if actor.issuer != auth.issuer()
-            || auth
-                .account_suspended(account, &actor.issuer, &actor.subject)
-                .await
-                .map_err(|error| Error::IdentityAuthority(Box::new(error)))?
+        // Historical display claims do not identify the scheduling connection.
+        // UUID holds and live durable grants remain account-wide execution gates.
+        if auth
+            .account_state(account)
+            .await
+            .map_err(|error| Error::IdentityAuthority(Box::new(error)))?
+            .suspended
         {
             return Err(Error::NotFound);
         }
@@ -1452,7 +1453,6 @@ pub(crate) async fn membership_for_config(
     } else {
         &public_only
     };
-    let issuer = server.auth.as_ref().ok_or(Error::NotFound)?.issuer();
     let mut organizations = std::collections::HashMap::new();
     if !principal.is_anonymous()
         && !principal.is_deploy()
@@ -1468,7 +1468,7 @@ pub(crate) async fn membership_for_config(
     let mut grants =
         crate::repository::access::organization_grants(server, principal, organizations).await?;
     let inherited = crate::repository::access::snapshot_organization_access(
-        &snapshot, &grants, principal, config, issuer,
+        &snapshot, &grants, principal, config,
     );
     let teams = snapshot
         .organization
@@ -1491,7 +1491,6 @@ pub(crate) async fn membership_for_config(
             .with_catalog_membership(
                 snapshot.repository_id,
                 &config,
-                issuer,
                 inherited,
                 snapshot.renamed,
                 snapshot.fork_owner.as_ref(),

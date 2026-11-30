@@ -12,7 +12,10 @@ use crate::{
     auth::{Authentication, accounts::Managed},
     cells::{
         Address,
-        directory::{IdentityKey, RegisterAccounts},
+        directory::{
+            connections::Owner,
+            identities::{ProvisioningInput, ProvisioningOutcome, RegisterProvisioned},
+        },
     },
     server::Server,
 };
@@ -58,7 +61,7 @@ impl<'a> Directory<'a> {
     }
 
     fn path(&self) -> Path {
-        let issuer = blake3::hash(self.auth.issuer().as_bytes());
+        let issuer = blake3::hash(self.auth.original_client().issuer().as_bytes());
         Path::from(format!(
             "{}/scim/{issuer}/directory",
             self.auth.state.scim_prefix
@@ -66,6 +69,7 @@ impl<'a> Directory<'a> {
     }
 
     async fn load(&self) -> Result<(Snapshot, Option<ETag>)> {
+        super::source(self.auth).await?;
         match self
             .auth
             .state
@@ -83,6 +87,7 @@ impl<'a> Directory<'a> {
     }
 
     async fn save(&self, snapshot: &Snapshot, etag: Option<ETag>) -> Result<bool> {
+        super::source(self.auth).await?;
         let body = serde_json::to_vec(snapshot).map_err(Error::unavailable)?;
         if body.len() > DIRECTORY_BYTES || snapshot.users.len() > DIRECTORY_USERS {
             return Err(Error::capacity());
@@ -116,24 +121,36 @@ impl<'a> Directory<'a> {
             // The pending entry survives a lost reply and survives restarts. The
             // identity and credential writes are idempotent, and the SCIM CAS
             // prevents an older reconciler from clearing a newer user update.
+            let identity = self
+                .auth
+                .original_identity(&user.external_id)
+                .await
+                .map_err(Error::unavailable)?;
             if user.version == 1 {
-                let identity = IdentityKey {
-                    issuer: self.auth.issuer().into(),
-                    subject: user.external_id.clone(),
-                };
+                let source = super::source(self.auth).await?;
+                let expected_preparation = source.completed_digest().map_err(Error::unavailable)?;
                 let cells = self.server.cells().ok_or_else(Error::busy)?;
-                cells
-                    .command::<RegisterAccounts>(
+                let outcome = cells
+                    .command::<RegisterProvisioned>(
                         Address::Directory,
                         app::mutation_identity().map_err(Error::unavailable)?,
-                        vec![identity],
+                        ProvisioningInput {
+                            identity: identity.clone(),
+                            expected_preparation,
+                        },
                     )
                     .await
-                    .map_err(Error::unavailable)?;
+                    .map_err(Error::unavailable)?
+                    .output;
+                match outcome {
+                    ProvisioningOutcome::Applied(binding)
+                        if binding.owner == Owner::Platform && binding.identity == identity => {}
+                    _ => return Err(Error::busy()),
+                }
             }
             self.auth
                 .apply_managed(
-                    &user.external_id,
+                    &identity,
                     Managed {
                         id,
                         version: user.version,
@@ -182,11 +199,12 @@ mod tests {
         };
         let id = Uuid::now_v7();
         let subject = "unreconciled";
+        let identity = directory.auth.original_identity(subject).await.unwrap();
         let profile = Profile::new("retired@example.test".into());
         directory
             .auth
             .apply_managed(
-                subject,
+                &identity,
                 Managed {
                     id,
                     version: 1,
@@ -218,7 +236,7 @@ mod tests {
         assert!(
             !directory
                 .auth
-                .provisioning_state(subject)
+                .provisioning_state(&identity)
                 .await
                 .unwrap()
                 .suspended(true)
@@ -231,7 +249,7 @@ mod tests {
         assert!(
             restarted
                 .auth
-                .provisioning_state(subject)
+                .provisioning_state(&identity)
                 .await
                 .unwrap()
                 .suspended(true)

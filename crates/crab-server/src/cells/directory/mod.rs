@@ -16,6 +16,8 @@ const COLUMNS: &str = "p.id, p.handle, p.name, p.version, p.created_at_ms, p.upd
 mod accounts;
 pub(crate) mod connections;
 pub(crate) mod identities;
+#[cfg(test)]
+pub(crate) mod testing;
 pub(crate) use accounts::RegisterAccounts;
 pub(crate) mod avatar;
 mod migration;
@@ -24,8 +26,7 @@ pub(crate) use migration::{GetDirectoryState, MigrateDirectory};
 mod lookup;
 mod search;
 pub(crate) use search::{
-    CompleteHandles, MentionCandidate, MentionCandidates, MentionSearch, ResolveHandleAccounts,
-    validate_handle_prefix,
+    CompleteHandles, MentionCandidates, ResolveHandleAccounts, validate_handle_prefix,
 };
 pub(crate) mod issue_views;
 pub(crate) mod notifications;
@@ -286,6 +287,24 @@ pub(in crate::cells) fn dispatch_read(
         identities::preparation::Status::ID => {
             invoke_read::<identities::preparation::Status>(context, input)
         }
+        connections::platform::lifecycle::GetTestReceipt::ID => {
+            invoke_read::<connections::platform::lifecycle::GetTestReceipt>(context, input)
+        }
+        connections::platform::lifecycle::GetTestCandidate::ID => {
+            invoke_read::<connections::platform::lifecycle::GetTestCandidate>(context, input)
+        }
+        connections::platform::lifecycle::ListRuntime::ID => {
+            invoke_read::<connections::platform::lifecycle::ListRuntime>(context, input)
+        }
+        connections::platform::lifecycle::GetRuntime::ID => {
+            invoke_read::<connections::platform::lifecycle::GetRuntime>(context, input)
+        }
+        connections::platform::lifecycle::GetLifecycle::ID => {
+            invoke_read::<connections::platform::lifecycle::GetLifecycle>(context, input)
+        }
+        connections::platform::lifecycle::ReadLifecycleAudit::ID => {
+            invoke_read::<connections::platform::lifecycle::ReadLifecycleAudit>(context, input)
+        }
         connections::platform::GetDraft::ID => {
             invoke_read::<connections::platform::GetDraft>(context, input)
         }
@@ -296,6 +315,12 @@ pub(in crate::cells) fn dispatch_read(
         identities::LookupIdentity::ID => invoke_read::<identities::LookupIdentity>(context, input),
         identities::ListAccountBindings::ID => {
             invoke_read::<identities::ListAccountBindings>(context, input)
+        }
+        identities::linking::ReadLinkResult::ID => {
+            invoke_read::<identities::linking::ReadLinkResult>(context, input)
+        }
+        identities::linking::ReadLinkAudit::ID => {
+            invoke_read::<identities::linking::ReadLinkAudit>(context, input)
         }
         identities::ReadAudit::ID => invoke_read::<identities::ReadAudit>(context, input),
         connections::GetConnectionOwner::ID => {
@@ -365,6 +390,10 @@ pub(in crate::cells) fn dispatch_mutation(
     input: Value,
 ) -> Result<MutationResult<Value>> {
     match id {
+        #[cfg(test)]
+        testing::RemoveAccountRow::ID => {
+            invoke_mutation::<testing::RemoveAccountRow>(context, input)
+        }
         notifications::email::preparation::Prepare::ID => {
             invoke_mutation::<notifications::email::preparation::Prepare>(context, input)
         }
@@ -382,8 +411,26 @@ pub(in crate::cells) fn dispatch_mutation(
         identities::preparation::Prepare::ID => {
             invoke_mutation::<identities::preparation::Prepare>(context, input)
         }
+        connections::platform::lifecycle::RecordTest::ID => {
+            invoke_mutation::<connections::platform::lifecycle::RecordTest>(context, input)
+        }
+        connections::platform::lifecycle::Activate::ID => {
+            invoke_mutation::<connections::platform::lifecycle::Activate>(context, input)
+        }
+        connections::platform::lifecycle::Disable::ID => {
+            invoke_mutation::<connections::platform::lifecycle::Disable>(context, input)
+        }
         connections::platform::SetDraft::ID => {
             invoke_mutation::<connections::platform::SetDraft>(context, input)
+        }
+        identities::login::RegisterVerified::ID => {
+            invoke_mutation::<identities::login::RegisterVerified>(context, input)
+        }
+        identities::RegisterProvisioned::ID => {
+            invoke_mutation::<identities::RegisterProvisioned>(context, input)
+        }
+        identities::linking::LinkVerified::ID => {
+            invoke_mutation::<identities::linking::LinkVerified>(context, input)
         }
         identities::OperatorSetBinding::ID => {
             invoke_mutation::<identities::OperatorSetBinding>(context, input)
@@ -460,3 +507,15 @@ pub(in crate::cells) fn dispatch_mutation(
 
 #[cfg(test)]
 mod tests;
+
+pub(in crate::cells) fn authorize(
+    context: &mut Transaction<'_>,
+    operation: u32,
+    mutation: bool,
+    input: &Value,
+) -> Result<()> {
+    if mutation && operation == identities::linking::LinkVerified::ID {
+        identities::linking::authorize(context, &serde_json::from_value(input.clone())?)?;
+    }
+    Ok(())
+}

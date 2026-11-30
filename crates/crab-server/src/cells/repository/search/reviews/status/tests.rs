@@ -88,7 +88,7 @@ async fn review(
     else {
         panic!("review rejected")
     };
-    record
+    *record
 }
 async fn refs(cell: &RepositoryCell, generation: u64, heads: &[(u64, &str)]) -> String {
     use crate::cells::repository::projection::*;

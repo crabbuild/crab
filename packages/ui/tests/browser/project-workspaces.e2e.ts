@@ -114,7 +114,7 @@ async function fixture(page: Page, movedIssue = false) {
         json: {
           authenticated: true,
           account: actor,
-          mode: "oidc",
+          mode: "account",
           user: { issuer: "test", subject: "alice", name: "Alice" },
           csrf,
         },
@@ -895,7 +895,7 @@ test("an unfinished item draft survives reload and account changes without adopt
       json: {
         authenticated: true,
         account: "01900000-0000-7000-8000-000000000502",
-        mode: "oidc",
+        mode: "account",
         csrf: "bob-csrf",
         user: { issuer: "test", subject: "alice", name: "Bob" },
       },
@@ -1212,7 +1212,7 @@ test("a lost submission survives reload and stays bound to its original account"
       json: {
         authenticated: true,
         account: actor,
-        mode: "github",
+        mode: "account",
         csrf: "linked-csrf",
         user: { issuer: "https://github.test", subject: "4242", name: "Alice" },
       },
@@ -1238,7 +1238,7 @@ test("a lost submission survives reload and stays bound to its original account"
       json: {
         authenticated: true,
         account: "01900000-0000-7000-8000-000000000502",
-        mode: "oidc",
+        mode: "account",
         csrf: "bob-csrf",
         user: { issuer: "https://github.test", subject: "4242", name: "Bob" },
       },
@@ -1723,7 +1723,7 @@ test("an authenticated session without an account UUID cannot send account-owned
       json: {
         authenticated: true,
         account: null,
-        mode: "oidc",
+        mode: "account",
         csrf: "fixture-csrf",
         user: { issuer: "test", subject: "alice", name: "Alice" },
       },

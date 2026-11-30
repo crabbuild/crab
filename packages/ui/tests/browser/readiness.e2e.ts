@@ -123,7 +123,7 @@ async function setup(
         json: {
           authenticated: true,
           account: "01900000-0000-7000-8000-000000000501",
-          mode: "oidc",
+          mode: "account",
           user: { issuer: "test", subject: "alice", name: "Alice" },
           csrf: "csrf",
         },

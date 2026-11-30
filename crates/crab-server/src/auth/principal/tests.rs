@@ -21,7 +21,39 @@ fn member_repository(access: RepositoryAccess) -> RepositoryConfig {
 }
 
 fn active_session() -> Arc<Session> {
+    // Pure grant composition uses explicit source evidence. Persistence and
+    // transport tests obtain it through the real native authentication fixture.
+    let connection = Uuid::from_u128(12);
+    let context = crate::auth::SessionContext {
+        identity: crate::auth::IdentityContext {
+            connection: crate::auth::ConnectionContext {
+                connection,
+                owner: crate::cells::directory::connections::Owner::Platform,
+                generation: 1,
+                draft_version: 1,
+                provider: crate::AuthProvider::Oidc,
+                callback: format!("https://git.example/auth/connections/{connection}/callback"),
+                snapshot_digest: [3; 32],
+            },
+            source: crate::auth::IdentitySource::PreparedOriginal {
+                connection,
+                preparation_digest: [4; 32],
+            },
+            binding: crate::auth::BindingContext {
+                id: Uuid::from_u128(13),
+                version: 1,
+                incarnation: 1,
+            },
+        },
+        authentication: crate::auth::AuthenticationEvidence {
+            verified_at: now_epoch().unwrap(),
+            auth_time: None,
+            acr: None,
+            amr: Vec::new(),
+        },
+    };
     Arc::new(Session {
+        context,
         account: uuid::Uuid::from_u128(1),
         groups: Vec::new(),
         identity: Identity {
@@ -152,11 +184,7 @@ fn oidc_groups_union_exact_current_grants_without_exceeding_the_token_scope() {
         access: RepositoryAccess::Admin,
     }];
     let browser = Principal::user(session.clone());
-    assert!(
-        browser
-            .with_membership(id, &config, "https://identity.example", None)
-            .can_admin(id)
-    );
+    assert!(browser.with_membership(id, &config, None).can_admin(id));
     let git = Principal::git(Arc::new(GitToken {
         repository_id: id,
         session,
@@ -166,22 +194,26 @@ fn oidc_groups_union_exact_current_grants_without_exceeding_the_token_scope() {
         close_related_issues: false,
         revoked: AtomicBool::new(false),
     }));
-    let scoped = git.with_membership(id, &config, "https://identity.example", None);
+    let scoped = git.with_membership(id, &config, None);
     assert!(scoped.can_read(id));
     assert!(!scoped.can_triage(id));
     config.groups[0].access = RepositoryAccess::Maintain;
-    let maintainer = browser.with_membership(id, &config, "https://identity.example", None);
+    let maintainer = browser.with_membership(id, &config, None);
     assert!(maintainer.can_maintain(id));
     assert!(!maintainer.can_admin(id));
     config.groups[0].group = "/engineering".into();
-    assert!(
-        !browser
-            .with_membership(id, &config, "https://identity.example", None)
-            .can_triage(id)
-    );
-    let other_issuer = browser.with_membership(id, &config, "https://other.example", None);
-    assert!(other_issuer.can_read(id));
-    assert!(!other_issuer.can_triage(id));
+    assert!(!browser.with_membership(id, &config, None).can_triage(id));
+    let mut independent = active_session();
+    let session = Arc::get_mut(&mut independent).unwrap();
+    session.groups = vec!["engineering".into()];
+    session.context.identity.source = crate::auth::IdentitySource::Independent {
+        original_connection: Uuid::from_u128(99),
+        preparation_digest: [4; 32],
+    };
+    config.groups[0].group = "engineering".into();
+    let independent = Principal::user(independent).with_membership(id, &config, None);
+    assert!(independent.can_read(id));
+    assert!(!independent.can_triage(id));
 }
 
 #[test]
@@ -191,11 +223,11 @@ fn request_scope_cannot_widen_when_browser_or_local_grants_refresh() {
     let config = member_repository(RepositoryAccess::Admin);
     for principal in [Principal::local(), Principal::user(active_session())] {
         let admitted = principal
-            .with_membership(original, &config, "https://identity.example", None)
+            .with_membership(original, &config, None)
             .scoped_to_repository(Some(original));
         assert!(admitted.can_admin(original));
         let rebound = admitted
-            .with_membership(replacement, &config, "https://identity.example", None)
+            .with_membership(replacement, &config, None)
             .scoped_to_repository(Some(replacement));
         assert!(!rebound.can_read(replacement));
     }
@@ -208,7 +240,6 @@ fn repository_administration_stays_out_of_write_scoped_git_tokens() {
     let browser = Principal::user(Arc::clone(&session)).with_membership(
         Uuid::from_u128(1),
         &repository,
-        "https://identity.example",
         None,
     );
     assert!(browser.can_read(Uuid::from_u128(1)));
@@ -224,12 +255,7 @@ fn repository_administration_stays_out_of_write_scoped_git_tokens() {
         close_related_issues: false,
         revoked: AtomicBool::new(false),
     }));
-    let git = git.with_membership(
-        Uuid::from_u128(1),
-        &repository,
-        "https://identity.example",
-        None,
-    );
+    let git = git.with_membership(Uuid::from_u128(1), &repository, None);
     assert!(git.can_write(Uuid::from_u128(1)));
     assert!(!git.can_maintain(Uuid::from_u128(1)));
     assert!(!git.can_admin(Uuid::from_u128(1)));
@@ -238,7 +264,6 @@ fn repository_administration_stays_out_of_write_scoped_git_tokens() {
             .with_membership(
                 Uuid::from_u128(1),
                 &member_repository(RepositoryAccess::Write),
-                "https://identity.example",
                 None
             )
             .can_admin(Uuid::from_u128(1))
@@ -257,8 +282,7 @@ fn triage_manages_collaboration_without_code_write_or_repository_administration(
         (RepositoryAccess::Admin, true, true, true, true),
     ] {
         let repo = member_repository(access);
-        let principal =
-            principal.with_membership(Uuid::from_u128(1), &repo, "https://identity.example", None);
+        let principal = principal.with_membership(Uuid::from_u128(1), &repo, None);
         assert_eq!(
             (
                 principal.can_read(Uuid::from_u128(1)),
@@ -285,7 +309,6 @@ fn triage_manages_collaboration_without_code_write_or_repository_administration(
             .with_membership(
                 Uuid::from_u128(1),
                 &member_repository(RepositoryAccess::Triage),
-                "https://identity.example",
                 None
             )
             .can_triage(Uuid::from_u128(1))
@@ -297,12 +320,7 @@ fn credentials_need_a_grant_and_grants_cannot_retarget_another_repository_uuid()
     let principal = Principal::user(active_session());
     let id = Uuid::from_u128(1);
     assert!(!principal.can_read(id));
-    let admitted = principal.with_membership(
-        id,
-        &member_repository(RepositoryAccess::Admin),
-        "https://identity.example",
-        None,
-    );
+    let admitted = principal.with_membership(id, &member_repository(RepositoryAccess::Admin), None);
     assert_eq!(
         (admitted.can_read(id), admitted.can_read(Uuid::from_u128(2))),
         (true, false)
@@ -319,14 +337,14 @@ fn repository_grants_follow_account_uuid_without_borrowing_matching_provider_cla
     session.identity.subject = "another-subject".into();
     assert!(
         Principal::user(same_account)
-            .with_membership(id, &config, "https://identity.example", None)
+            .with_membership(id, &config, None)
             .can_admin(id)
     );
     let mut another_account = active_session();
     Arc::get_mut(&mut another_account).unwrap().account = Uuid::from_u128(2);
     assert!(
         !Principal::user(another_account)
-            .with_membership(id, &config, "https://identity.example", None)
+            .with_membership(id, &config, None)
             .can_read(id)
     );
 }
@@ -343,12 +361,8 @@ fn a_write_token_cannot_raise_a_triage_member_to_code_write_access() {
         revoked: AtomicBool::new(false),
     }));
     let id = Uuid::from_u128(1);
-    let admitted = principal.with_membership(
-        id,
-        &member_repository(RepositoryAccess::Triage),
-        "https://identity.example",
-        None,
-    );
+    let admitted =
+        principal.with_membership(id, &member_repository(RepositoryAccess::Triage), None);
     assert_eq!(
         (
             admitted.can_triage(id),
@@ -364,12 +378,7 @@ fn revoking_a_session_invalidates_its_already_admitted_grant() {
     let session = active_session();
     let principal = Principal::user(Arc::clone(&session));
     let id = Uuid::from_u128(1);
-    let admitted = principal.with_membership(
-        id,
-        &member_repository(RepositoryAccess::Admin),
-        "https://identity.example",
-        None,
-    );
+    let admitted = principal.with_membership(id, &member_repository(RepositoryAccess::Admin), None);
     assert!(admitted.can_read(id));
     session.revoked.store(true, Ordering::Release);
     assert!(!admitted.can_read(id));
@@ -390,7 +399,6 @@ fn a_token_cannot_resolve_new_scope_for_a_repository_that_reuses_its_name() {
     let admitted = principal.with_membership(
         replacement,
         &member_repository(RepositoryAccess::Admin),
-        "https://identity.example",
         None,
     );
     assert!(!admitted.can_read(replacement));
@@ -401,12 +409,7 @@ fn public_projection_removes_identity_and_grants_without_widening_the_repository
     let id = Uuid::from_u128(1);
     let other = Uuid::from_u128(2);
     let mut principal = Principal::user(active_session())
-        .with_membership(
-            id,
-            &member_repository(RepositoryAccess::Admin),
-            "https://identity.example",
-            None,
-        )
+        .with_membership(id, &member_repository(RepositoryAccess::Admin), None)
         .scoped_to_repository(Some(id));
     principal.allow_public_reads();
     let public = principal.public_only().with_public_visibility(id, true);

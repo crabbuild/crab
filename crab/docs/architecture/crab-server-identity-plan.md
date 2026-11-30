@@ -1,7 +1,6 @@
 # Crab server identity implementation plan
 
-Status: implementation started; Phase 0 and Phase 1 in progress, later phases
-pending. Date: 2026-11-29. See the [delivery evidence](crab-server-identity-progress.md)
+Status: Phase 0/1 under qualification; Phase 2 platform runtime staged, later phases pending. Date: 2026-11-29. See the [delivery evidence](crab-server-identity-progress.md)
 for implemented boundaries, receipts and open gates.
 Baseline: `origin/crab-v2` at `e72221ba78aaf07b940817321bcc16788fa73cac`.
 Contract: [authentication and authorization design](crab-server-identity.md).
@@ -231,6 +230,16 @@ publication suites together. The existing local-mode LFS smoke is useful but
 does not prove managed account or tenant isolation.
 
 ## Phase 2: connection-aware GitHub and Okta login
+
+Staged scope: one native platform runtime for OIDC/GitHub, private
+`draft → actual browser test → activate/disable`, a redacted chooser, strict
+connection-aware flows/credentials and exact original lifecycle-source
+qualification. The configured-provider exchange path is removed in that packet.
+See the [operator sequence](crab-server-identity-preparation.md#platform-connection-runtime-cutover-staged).
+These are source contracts, not completed Phase 2 acceptance. Tenant-owned login,
+public account linking, tenant approvals, live Okta/GitHub qualification and
+release-image/chart validation remain open. No additional connection becomes
+trusted merely because its issuer matches the original client.
 
 ### Work packets
 

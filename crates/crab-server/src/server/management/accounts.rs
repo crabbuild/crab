@@ -9,14 +9,17 @@ use axum::{
     Json, Router,
     extract::{DefaultBodyLimit, State},
     response::{IntoResponse, Response},
-    routing::post,
+    routing::{get, post},
 };
 use serde::Deserialize;
 use uuid::Uuid;
 
 use crate::{
     app::{self, Error},
-    auth::{AccountState, AuthError, accounts::preparation},
+    auth::{
+        AccountState, AuthError,
+        accounts::{original_source, preparation},
+    },
     cells::{Address, directory::AccountsExist},
     server::Server,
 };
@@ -37,6 +40,10 @@ struct Change {
 
 pub(super) fn routes() -> Router<Arc<Server>> {
     Router::new()
+        .route(
+            "/internal/accounts/original-source",
+            get(original_source_status).put(qualify_original_source),
+        )
         .route("/internal/accounts/status", post(status))
         .route("/internal/accounts/state", post(change))
         .route(
@@ -141,6 +148,35 @@ async fn certify(
     server
         .preparation
         .certify_accounts(&server, input)
+        .await
+        .map(Json)
+        .map_err(IntoResponse::into_response)
+}
+
+async fn original_source_status(
+    State(server): State<Arc<Server>>,
+) -> Result<Json<original_source::Inspection>, Response> {
+    let _permit = super::admit(&server).map_err(IntoResponse::into_response)?;
+    let auth = server
+        .auth
+        .as_ref()
+        .ok_or_else(|| Error::Invalid("Sign-in is not configured").into_response())?;
+    auth.original_source_status()
+        .await
+        .map(Json)
+        .map_err(IntoResponse::into_response)
+}
+
+async fn qualify_original_source(
+    State(server): State<Arc<Server>>,
+    Json(input): Json<original_source::Input>,
+) -> Result<Json<original_source::Qualification>, Response> {
+    let _permit = super::admit(&server).map_err(IntoResponse::into_response)?;
+    let auth = server
+        .auth
+        .as_ref()
+        .ok_or_else(|| Error::Invalid("Sign-in is not configured").into_response())?;
+    auth.qualify_original_source(input)
         .await
         .map(Json)
         .map_err(IntoResponse::into_response)

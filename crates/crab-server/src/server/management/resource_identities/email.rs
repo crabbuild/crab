@@ -40,13 +40,7 @@ async fn prepare(
     let configured = server
         .auth
         .as_ref()
-        .map(|auth| {
-            let client = auth
-                .configured_client_for_import()
-                .map_err(|error| Error::IdentityAuthority(Box::new(error)))?;
-            Ok::<_, Error>(client)
-        })
-        .transpose()?;
+        .map(|auth| auth.original_client().clone());
     let client = configured
         .as_ref()
         .map(email::client_fingerprint)
@@ -61,29 +55,82 @@ async fn prepare(
             .query::<native::Inspect>(Address::Directory, None, input.query.clone())
             .await,
     )?;
-    // Verification can omit mappings, so qualify already-copied companions too.
-    for consent in input
+    // Existing canonical independent records keep their own owner. Only new
+    // retained mappings can claim original consent, with physical source proof.
+    let auth = server.auth.as_ref();
+    for (account, consent, new_mapping) in input
         .mappings
         .iter()
-        .filter_map(|mapping| mapping.consent.as_ref())
-        .chain(
-            page.entries
-                .iter()
-                .filter_map(|entry| entry.consent.as_ref()),
-        )
+        .filter_map(|mapping| {
+            mapping.consent.as_ref().map(|consent| {
+                (
+                    mapping.account,
+                    consent,
+                    page.entries
+                        .iter()
+                        .find(|entry| entry.account == mapping.account)
+                        .is_none_or(|entry| entry.consent.is_none()),
+                )
+            })
+        })
+        .chain(page.entries.iter().filter_map(|entry| {
+            entry
+                .consent
+                .as_ref()
+                .map(|consent| (entry.account, consent, false))
+        }))
     {
-        let configured = configured.as_ref().ok_or(Error::Invalid(
-            "Local email preparation cannot invent original provider consent",
+        let email::ConsentSource::Original { .. } = &consent.source else {
+            if new_mapping {
+                return Err(Error::Invalid(
+                    "New connection consent requires a verified browser login",
+                ));
+            }
+            continue;
+        };
+        let auth = auth.ok_or(Error::Invalid(
+            "Local email preparation cannot invent provider consent",
         ))?;
-        let expected =
-            email::Consent::original(configured, consent.identity.clone()).map_err(|error| {
-                match error {
-                    crate::cells::Error::Invalid(message) => Error::Invalid(message),
-                    error => Error::Cell(error),
-                }
-            })?;
-        if *consent != expected {
+        let cells = server.cells().ok_or(Error::CellUnavailable)?;
+        let progress = app::query_output(
+            cells
+                .query::<crate::cells::directory::identities::preparation::Status>(
+                    Address::Directory,
+                    None,
+                    (),
+                )
+                .await,
+        )?
+        .ok_or(Error::Invalid("Original identity preparation is required"))?;
+        let expected = email::Consent::original(
+            &progress,
+            consent.binding.clone(),
+            consent.account_revision,
+            consent.provisioning_revision,
+        )
+        .map_err(|error| match error {
+            crate::cells::Error::Invalid(message) => Error::Invalid(message),
+            error => Error::Cell(error),
+        })?;
+        if expected != *consent || consent.binding.account != account {
             return Err(Error::Conflict);
+        }
+        // This qualified API proves the immutable physical lifecycle namespace;
+        // equal issuer/subject claims from another connection cannot cite it.
+        let provisioning = auth
+            .provisioning_state(&consent.binding.identity)
+            .await
+            .map_err(|source| Error::IdentityAuthority(Box::new(source)))?;
+        if new_mapping {
+            let current = auth
+                .account_state(account)
+                .await
+                .map_err(|source| Error::IdentityAuthority(Box::new(source)))?;
+            if current.revision != consent.account_revision
+                || provisioning.revision() != consent.provisioning_revision
+            {
+                return Err(Error::Conflict);
+            }
         }
     }
     match app::command_output(

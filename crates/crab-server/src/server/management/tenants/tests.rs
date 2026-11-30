@@ -349,7 +349,13 @@ async fn platform_import_preserves_references_and_separates_customer_connection_
             crate::tests::http::Harness::new(false).await
         };
         let server = &harness.server;
-        let issuer = server.auth.as_ref().unwrap().issuer().to_owned();
+        let issuer = server
+            .auth
+            .as_ref()
+            .unwrap()
+            .original_client()
+            .issuer()
+            .to_owned();
         let subject = if github { "4242" } else { "alice-id" };
         let tenant = Uuid::now_v7();
         let (status, created) = request(
@@ -404,20 +410,9 @@ async fn platform_import_preserves_references_and_separates_customer_connection_
         )
         .await;
         assert_eq!(status, StatusCode::OK, "{draft}");
-        let bob = server
-            .cells()
-            .unwrap()
-            .command::<RegisterAccounts>(
-                Address::Directory,
-                app::mutation_identity().unwrap(),
-                vec![IdentityKey {
-                    issuer: issuer.clone(),
-                    subject: if github { "7777" } else { "bob-id" }.into(),
-                }],
-            )
-            .await
-            .unwrap()
-            .output[0];
+        let other_subject = if github { "7777" } else { "bob-id" };
+        harness.login_identity(other_subject, "Customer Bob").await;
+        let bob = harness.account_id(other_subject).await;
         let mut mapping = mapping;
         mapping["account"] = json!(bob);
         mapping["identity"]["connection"] = json!(customer_connection);

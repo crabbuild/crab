@@ -1,12 +1,76 @@
 # Server identity delivery evidence
 
-Status: implementation in progress. Updated: 2026-11-29.
+Status: implementation in progress. Updated: 2026-11-30.
 Design baseline: `e72221ba78aaf07b940817321bcc16788fa73cac` on `crab-v2`.
 Contract: [identity design](crab-server-identity.md).
 Execution: [phased plan](crab-server-identity-plan.md).
 
 Current working tree: **implementation in progress; not deployable or qualified
 for enterprise support**.
+
+## Latest source and qualification
+
+The latest integrated base is `crab-v2` at `298bf8907a5`. Native04 froze
+`fed8c93b54affc05087742ebadf4829ce34c57db` and its embedded UI. The combined
+server/CLI/LFS library test build passed in 487.448s; the server executable test
+build passed in 281.644s. Its finite main run recorded **510 passed, zero failed,
+34 ignored**, including the actual native member-editor grant/write/revoke
+browser journey in 9.571s. The normal combined product build passed in 968.518s;
+both normal `crab` and `crab-server` help commands passed. The server test
+executable SHA-256 is
+`bd6a1876786dc9423164269b04b31c95d5332f53e4151d89de67a1c7c5722ce6`;
+the normal server executable SHA-256 is
+`c5312c794d978c066b03867fc88e9730e30e2b4928dcad185dbf9e4eb77afbd4`.
+
+Supplemental native-owner execution on that same binary recorded **104 passed,
+one failed, zero ignored**. It covers Directory preferences/preparation, account
+binding/migration, Organization authority, catalog and Git/logout consumers. The
+failure exposed a real upgrade bug: the new session namespace moved the shipped
+logout replay fence. The correction preserves the released v1 key/hash/payload
+independently of sessions. New pending/completed/conflicting-token and reopen
+regressions are authored; this correction still requires combined execution.
+
+The latest private issue-view implementation uses UUID ownership without origin
+lookup or read-time enrollment. Its new native/HTTP cases pass Native04. Browser
+regressions separately reproduced delayed responses crossing an account switch
+in views, saved replies, filters and inbox. The correction gives verified
+account-private readers independent abortable transports while retaining one
+shared fetch/error/header/timing implementation and public read coalescing.
+Twenty-eight focused mocked-HTTP browser cases, eight request unit tests, full
+UI typecheck and formatting passed; the corrected UI production build passed.
+These are browser-source checks, not new embedded-native qualification.
+
+Connection-aware platform GitHub/OIDC login, native test/activate/disable,
+revision-bound callbacks, source-qualified sessions/credentials/logout, strict
+fresh-OIDC identity linking and exact uncertain-commit recovery are implemented
+in the next combined source. GitHub-only accounts require audited operator
+recovery. The prepared original source retains the tagged logout reservation;
+independent connections use qualified reservations. The combined current-source `cargo check -p crab-server -p crab-lfs -p crab
+--locked --tests` passed in 283.906s with all 6,131 captured inputs unchanged.
+Canonical Rust contract export and actual protocol/native/browser execution are
+still pending. The composed UI additionally passed 29 mocked-HTTP browser cases
+and nine request units; full typecheck remains blocked by the unexported new
+Rust declarations and must pass after canonical generation. Earlier binaries
+do not qualify this implementation.
+
+The server all-target Clippy gate found implementation diagnostics, now
+corrected in source; its successor run remains required. Existing server
+diagnostics also remain in unchanged S3 content layout, native runtime
+shutdown-test layout/macro expansion and a download-test path borrow. The dependency-inclusive
+gate also reports four `double_must_use` diagnostics from `async_trait` expansion
+in unchanged `crab-storage` traits on Rust 1.99.1. Those source files and the
+locked macro dependencies match the integrated `origin/crab-v2` base. No
+dependency override or lint suppression has been added.
+
+Tenant SSO/assurance, tenant credential approvals, scoped SCIM, self-hosted
+operational delivery, managed administration/isolation and release qualification
+remain open. No live GitHub/Okta deployment has been supplied. Keep the PR draft;
+these local receipts do not establish enterprise or managed-service support.
+
+## Historical snapshot receipts
+
+The following receipts belong to their named older snapshots. Statements that
+work was pending describe those snapshots; the current boundary is above.
 
 After resolving `crab-v2` through `6e979d2aa35`, the combined server/CLI/LFS
 library test build passed in 378.827s at merge `78828227478`. Its finite selected
@@ -62,6 +126,25 @@ and new credential/email regressions still require native execution.
 A normal product-binary build remains required. Connection lifecycle and
 login-context work is staged separately and does not yet enable multi-provider
 login in this checkout. Earlier receipts below belong to their named snapshots.
+
+The offline Phase 2 assembly now contains native platform connection lifecycle,
+actual provider-test callbacks, redacted login choices and the canonical
+`/auth/connections/{UUID}/login`, `/callback` and `/backchannel-logout` paths.
+`[auth]` supplies original-client metadata and application origin/key references;
+a persistent `state_key_file` is mandatory even on loopback. Flows and human
+credentials use new connection-qualified formats with explicit reissuance,
+positive original/independent source proof and UUID-global lifecycle checks.
+Retained SCIM remains original-client-only; new SCIM accounts use qualified native
+bindings without raw-origin enrollment. Email/issuer equality never links users.
+
+This assembly is staged/source-only. The current Phase 1 build reached code
+generation but has no completion receipt; it is not proof for Phase 2. Executed
+Phase 1 receipts below remain limited to their named snapshots. The
+[operator sequence](crab-server-identity-preparation.md#platform-connection-runtime-cutover-staged)
+documents the staged API, not a deployment recommendation. Tenant SSO/credential
+policy and captured worker source reapproval (Phase 3), tenant-scoped SCIM
+(Phase 4), live isolated GitHub/Okta deployment (Phase 5), managed isolation and
+release/image/chart qualification (Phases 6/7) remain release gates.
 
 An earlier frozen source snapshot passed `cargo check -p crab-server --locked
 --tests` (17m25s) and native library test construction (30m21s). Its exact
@@ -332,112 +415,29 @@ an independent unenrolled identity because the canonical member harness register
 Bob. Do not open this tree for retained traffic. The running catalog snapshot
 predates these packets and does not qualify them.
 
-## Current boundary
+## Implemented authority boundary
 
-Phase 0 source/release inventory and Phase 1 native Tenant authority are in
-progress. Tenant bootstrap/account administration is private management work.
-A later source packet now uses active Tenant accounts in shared repository
-admission and discovery, as detailed below. It passes the current compilation
-check but remains unqualified at runtime and
-does not complete tenant authorization across every action or credential.
-Directory format-3 preparation separates account UUID storage from retained
-qualified provenance. Private immutable organization binding is wired through
-tenant administration and native organization ownership. Tenant/platform connection
-drafts and immutable connection UUID ownership have private administration.
-Connection-qualified account bindings have an explicit operator preparation/recovery
-path and bounded retained-origin copy with an explicit maintenance fence.
-Verified browser linking,
-account-based grant conversion, connection-aware login, tenant SSO, scoped
-provisioning and credential enforcement remain implementation work.
-No self-hosted enterprise or managed multi-tenant support claim follows
-from this first substrate change.
+Directory UUIDs own human grants, authors, self edits, review/queue identities,
+preferences, notification recipients and shared hosted LFS locks. Provider claims
+remain attribution. Explicit retained preparation preserves source objects and
+immutable receipts, refuses ambiguity and fences serving until certification.
+Private Tenant bootstrap, organization binding, availability and current account
+eligibility cap repository/organization admission; they do not supply required
+SSO or machine approvals.
 
-The native admission audit led to `tenant::GetEligibility` (read operation 5),
-which returns only the supplied credential account's active boolean.
-`tenant::GetAccount` remains administrator-only. `auth::tenant_access` reads the
-immutable Organization binding and that narrow eligibility result; shared
-membership and independent catalog listing both cap human grants with it.
-Private fork snapshots check their source and distinct destination organizations;
-public fork snapshots already carry their own governing organization. Missing
-authority refuses rather than inventing an unbound tenant. The HTTP boundary no
-longer skips membership for local trust. Public-only projection removes identity
-and grants while preserving repository scope and the original public-read
-ceiling, including across a later refresh. Import role/property/publication
-checkpoints also validate their captured account and current eligibility.
+Platform runtime connections replace configured-single-client sign-in. Native
+revision/generation and fixed qualified bindings fence callbacks, sessions and
+derived credentials. Public linking verifies an existing same-account OIDC
+method with signed fresh authentication time before target identity possession;
+it cannot enroll by email, retarget a reservation or upgrade the parent session's
+assurance. Durable recovery retains its original input and native transport
+identity; current own-account reads can recover committed facts after expiry.
 
-New native tests cover ordinary eligibility versus protected admin reads,
-unknown-account no-enrollment and independent tenant revocation. Principal tests
-cover public projection and Git-token scope refusal. Real private/native HTTP
-tests create two tenants/repositories and check direct Admin denial, enrollment,
-native writes, old Git credential denial, hidden discovery and continued writes
-in the other tenant. A public-repository case checks anonymous reads, removal of
-the ineligible admin's mutation authority and hidden member settings. All are
-authored and pass the compilation check, but remain unexecuted; they are not
-runtime qualification receipts.
-
-A subsequent dispatch audit found the initial eligibility ID collided with the
-existing Tenant connection-draft read. Eligibility now has distinct read ID 5;
-draft reads retain ID 4 and their admin check. Tenant dispatch denies unreachable
-patterns at compilation so a later ID collision cannot silently select another
-authorization boundary. The native regression now writes a real draft, checks
-ordinary eligibility while refusing the non-admin's draft read, and verifies the
-administrator still reads the exact draft. An isolated compiler probe extracted
-the current Tenant IDs and dispatch arms: the distinct IDs compile and dispatch
-separately; restoring the collision fails compilation under the new lint. The
-probe preserves the source's type visibility and is static compiler evidence,
-not a native-runtime receipt. A source inventory of literal operation IDs found
-no other production candidates sharing a read or mutation ID within the four
-native owners; it does not cover nonliteral IDs or replace runtime tests.
-The complete crate fix and extended regression pass the compilation check but remain unexecuted;
-the archived build predates the eligibility operation.
-
-The next source packet applies that eligibility cap to UUID-addressed repository
-visibility, deletion and transfer authority. Transfer consent checks the source
-tenant and any organization recipient's tenant; incoming offers and the pending
-badge apply the same checks after recipient authority. Shared lifecycle policy
-now lives in `api/repository_transfer/authorization.rs`. Native HTTP regressions
-are authored for an ineligible Organization Owner/direct repository Admin and a
-deactivated personal transfer recipient. These changes pass the compilation check
-but remain unexecuted; the archived test build does not qualify them.
-
-Organization HTTP authority now requires the governing organization UUID and
-checks current tenant eligibility without supplying a role. Its callers include
-profile/member/invitation administration, teams, projects, properties, policy,
-automation administration, audit, creation and review-team lookups. The project
-viewer rechecks the captured account before either member or guest authority;
-discovery filters native member/invitation landings before returning associations.
-Local installation trust cannot acquire bound-tenant authority through its
-registered operator profile. Selected queued policy/team/member/creation writes
-also repeat the check after acquiring their lease. This is admission and late
-checkpoint enforcement, not atomic cancellation across native Cells.
-
-The two-tenant native HTTP test now first creates a real team as an eligible
-Organization Owner and confirms eighteen organization surfaces return 200. After
-tenant deactivation, those same paths, handle lookup, an exact team submission
-replay and a profile edit must refuse. Alice's independent eligible session reads
-unchanged durable organization/team state, while Bob still writes in the other
-tenant. The transfer regression also hands off tenant administration and checks
-that the original requester loses historical offer access after deactivation.
-All these additions pass the compilation check; execution still requires the
-current-source native executable being built.
-
-Notification delivery, tenant SSO/credential approvals and scoped SCIM remain
-incomplete. Independent machine grants retain their
-existing lifecycle pending tenant service policy. Reactivation does not yet
-require fresh tenant credential approvals. The entire working tree remains
-unqualified; the running archived binary predates this packet.
-
-Current source also carries account UUIDs in human sessions and Git/PAT/S3
-credentials, with UUID-owned PAT/S3 indexes. Its earlier snapshot passed scoped
-authentication qualification. The later grant/preference packet passed its
-affected suites, and UUID-native profile writes passed their scoped checks.
-Saved inbox filters follow the same UUID authority and passed their scoped
-qualification. The subsequent direct catalog grant conversion is in progress;
-lifecycle revisions still retain provider-key dependencies.
-
-There is no isolated live GitHub/Okta test deployment available for this goal.
-Local implementation and protocol/native qualification continue; live provider
-and production release gates remain open.
+Original-source qualification binds client/preparation and each retained
+authority namespace to its physical storage target. Original-only SCIM/group
+reconciliation remains separate from future tenant-scoped provisioning. The
+private Tenant connection drafts do not yet enable tenant-specific login policy.
+No live provider or deployment support claim follows from source review.
 
 ## Remaining priorities and completion criteria
 
@@ -446,8 +446,8 @@ row does not close later rows or establish enterprise support.
 
 | Priority | Remaining work | Completion evidence |
 | --- | --- | --- |
-| 1: qualify the current source | Archived build/tests and canonical browser contracts/UI checks are recorded above. Complete the stable current-source check, correct any remaining failures, then run the later native and real browser cases | Exact source/artifact receipts; native catalog/member/lifecycle/transfer/import tests; real member-editor save, durable reload and another user's native write/denial |
-| 2: complete account authority and cutover | Convert remaining author/reviewer/edit/queue, notification/email/watch, LFS lock and browser-draft authority; separate lifecycle/logout from provider keys. Finish the aggregate retained-source certificate and serving admission gate | Fresh and retained installs preserve account/resource UUIDs and historical attribution; interrupted preparation resumes; incomplete or ambiguous inventory keeps serving closed |
+| 1: qualify the combined source | Native04 and supplemental results are recorded above. Compile the new runtime, generate canonical contracts, rebuild UI and execute all affected native/protocol/browser cases, including the shipped logout correction | Exact source/artifact receipts; native catalog/member/lifecycle/transfer/import tests; real member-editor save, durable reload and another user's native write/denial |
+| 2: close account cutover qualification | Account-owned resource, notification/watch, shared-lock and browser-draft implementations are present. Qualify their newer combined source, retained preparation and interrupted recovery; verify private-read isolation and tagged logout replay preservation | Fresh and retained installs preserve account/resource UUIDs and historical attribution; interrupted preparation resumes; incomplete or ambiguous inventory keeps serving closed |
 | 3: activate connection-aware authentication | One runtime login path for platform GitHub OAuth and tenant Okta/generic OIDC, revision-bound flows, explicit verified linking, connection activation/disable and session trust scope | Controlled-provider protocol tests plus real GitHub/Okta callbacks, key rotation and restart; colliding subjects/email and callback substitutions cannot merge or swap authority |
 | 4: finish tenant policy on every path | Required SSO and freshness, organization administration, discovery and delivery, PAT/S3 tenant approvals, narrow Git credentials, deploy/automation policy and execution-time worker checks | Browser, GitHub API, Git/LFS, SigV4 S3 and delayed workers obey the same tenant restriction; A's revocation leaves B usable; reactivation cannot revive retired approvals |
 | 5: replace global provisioning with scoped SCIM | Tenant/connection-bound credentials, explicit OIDC/provisioning mapping, enrollment and managed teams, durable deactivation fences and resumable reconciliation | Okta assignment, PUT/PATCH, Group Push, deactivation/reactivation and retry after crash; guessed IDs/paths and colliding external IDs cannot cross tenants |

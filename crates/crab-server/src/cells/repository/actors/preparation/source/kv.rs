@@ -372,20 +372,19 @@ pub(super) fn entries(
                 key,
                 raw,
             )?
+            && !attempt.canonical
         {
-            if !attempt.canonical {
-                // Retained attempts cannot acquire a fresh publication plan during cutover.
-                entries.push(Entry {
-                    address: SourceAddress::Receipt {
-                        family: kind,
-                        key: key.to_owned(),
-                    },
-                    evidence: Evidence::OpaqueReceipt {
-                        digest: attempt.source_digest,
-                    },
-                    authority: None,
-                });
-            }
+            // Retained attempts cannot acquire a fresh publication plan during cutover.
+            entries.push(Entry {
+                address: SourceAddress::Receipt {
+                    family: kind,
+                    key: key.to_owned(),
+                },
+                evidence: Evidence::OpaqueReceipt {
+                    digest: attempt.source_digest,
+                },
+                authority: None,
+            });
         }
         return Ok(entries);
     }

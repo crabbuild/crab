@@ -141,7 +141,7 @@ pub(super) async fn list(
                     &cell.target,
                     None,
                     DiscussionQuery {
-                        actor: actor,
+                        actor,
                         kind: params.kind,
                         reason: params.reason,
                         after: after

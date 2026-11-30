@@ -1,4 +1,3 @@
-use crate::auth::Authentication;
 use crate::tests::http::Harness;
 use crate::tests::http::KEY_ONE;
 use crate::tests::http::KEY_TWO;
@@ -10,7 +9,6 @@ use serde_json::json;
 use std::sync::atomic::Ordering;
 use std::time::SystemTime;
 use std::time::UNIX_EPOCH;
-use url::Url;
 
 use jsonwebtoken::{Algorithm, EncodingKey, Header};
 
@@ -41,7 +39,11 @@ async fn post(h: &Harness, token: &str) -> reqwest::Response {
         .append_pair("provider_extension", "ignored")
         .finish();
     h.http
-        .post(format!("{}/auth/backchannel-logout", h.origin))
+        .post(format!(
+            "{}/auth/connections/{}/backchannel-logout",
+            h.origin,
+            h.initial_connection().await.connection
+        ))
         .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
         .body(body)
         .send()
@@ -49,43 +51,118 @@ async fn post(h: &Harness, token: &str) -> reqwest::Response {
         .unwrap()
 }
 
-fn shipped_replay_path(h: &Harness, claims: &Value) -> object_store::path::Path {
-    // Freeze the alpha.1 address independently of today's session namespace.
-    let mut hasher = blake3::Hasher::new();
-    hasher.update(b"crab logout replay v1\0");
-    hasher.update(h.provider.issuer.as_bytes());
-    hasher.update(b"\0");
-    hasher.update(claims["jti"].as_str().unwrap().as_bytes());
+fn shipped_path(h: &Harness, claims: &Value) -> object_store::path::Path {
+    let mut hash = blake3::Hasher::new();
+    hash.update(b"crab logout replay v1\0");
+    hash.update(claims["iss"].as_str().unwrap().as_bytes());
+    hash.update(b"\0");
+    hash.update(claims["jti"].as_str().unwrap().as_bytes());
     h.server.catalog.as_ref().unwrap().root().path(&format!(
         ".crab/http-server/v1/logout-replays/{}",
-        hasher.finalize().to_hex(),
+        hash.finalize().to_hex()
     ))
 }
-
-async fn reopened_auth(h: &Harness) -> Authentication {
-    Authentication::new(
-        h.server.auth.as_ref().unwrap().config.clone(),
-        h.server.catalog.as_ref().unwrap().root(),
-    )
-    .await
-    .unwrap()
+fn qualified_path(h: &Harness, connection: uuid::Uuid, claims: &Value) -> object_store::path::Path {
+    let mut hash = blake3::Hasher::new();
+    hash.update(b"crab connection logout replay v1\0");
+    hash.update(connection.as_bytes());
+    hash.update(claims["iss"].as_str().unwrap().as_bytes());
+    hash.update(b"\0");
+    hash.update(claims["jti"].as_str().unwrap().as_bytes());
+    h.server.catalog.as_ref().unwrap().root().path(&format!(
+        ".crab/http-server/v2/connection-logout-replays/{connection}/{}",
+        hash.finalize().to_hex()
+    ))
+}
+async fn post_connection(h: &Harness, connection: uuid::Uuid, token: &str) -> reqwest::Response {
+    h.http
+        .post(format!(
+            "{}/auth/connections/{connection}/backchannel-logout",
+            h.origin
+        ))
+        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+        .body(
+            url::form_urlencoded::Serializer::new(String::new())
+                .append_pair("logout_token", token)
+                .finish(),
+        )
+        .send()
+        .await
+        .unwrap()
+}
+async fn source_binding(
+    h: &Harness,
+    connection: uuid::Uuid,
+) -> crate::cells::directory::identities::Binding {
+    h.server
+        .cells()
+        .unwrap()
+        .query::<crate::cells::directory::identities::LookupIdentity>(
+            crate::cells::Address::Directory,
+            None,
+            crate::cells::directory::identities::Identity {
+                connection,
+                identity: crate::cells::directory::IdentityKey {
+                    issuer: h.provider.issuer.clone(),
+                    subject: "alice-id".into(),
+                },
+            },
+        )
+        .await
+        .unwrap()
+        .output
+        .unwrap()
 }
 
 #[tokio::test]
-async fn pending_delivery_resumes_after_restart_and_already_logged_out_succeeds() {
+async fn shipped_pending_delivery_finishes_qualified_cleanup_and_retains_its_replay() {
     let h = Harness::new(false).await;
     let cookie = h.login().await;
     let claims = claims(&h);
     let token = signed(&h, &claims);
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"crab logout replay v1\0");
+    let connection = h.initial_connection().await.connection;
+    hasher.update(h.provider.issuer.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(claims["jti"].as_str().unwrap().as_bytes());
     let root = h.server.catalog.as_ref().unwrap().root();
-    let path = shipped_replay_path(&h, &claims);
+    let path = root.path(&format!(
+        ".crab/http-server/v1/logout-replays/{}",
+        hasher.finalize().to_hex()
+    ));
     root.store.create_strict(&path,bytes::Bytes::from(json!({"token_digest":blake3::hash(token.as_bytes()).to_hex().to_string(),"expires_at":claims["exp"],"completed":false}).to_string())).await.unwrap();
-    // Reopen the auth component over durable state, with no producer cache.
-    let restored = reopened_auth(&h).await;
+    let auth = h.server.auth.as_ref().unwrap();
+    let binding = h
+        .server
+        .cells()
+        .unwrap()
+        .query::<crate::cells::directory::identities::LookupIdentity>(
+            crate::cells::Address::Directory,
+            None,
+            crate::cells::directory::identities::Identity {
+                connection,
+                identity: crate::cells::directory::IdentityKey {
+                    issuer: h.provider.issuer.clone(),
+                    subject: "alice-id".into(),
+                },
+            },
+        )
+        .await
+        .unwrap()
+        .output
+        .unwrap();
+    let proof = auth.state.begin_link_proof(&binding).await.unwrap();
+    // Retained pending delivery must finish over durable state after reopening,
+    // without borrowing the producer's session or provider cache.
+    let restored = auth.replica(root, h.server.cells().unwrap()).await.unwrap();
     let mut headers = axum::http::HeaderMap::new();
     headers.insert(header::COOKIE, cookie.parse().unwrap());
-    assert!(restored.principal(&headers).await.authenticated());
-    super::process(&restored, &token).await.unwrap();
+    assert!(restored.principal(&headers).await.unwrap().authenticated());
+    super::process(&restored, connection, &token).await.unwrap();
+    assert!(!restored.principal(&headers).await.unwrap().authenticated());
+    assert!(restored.state.validate_link_proof(&proof).await.is_err());
+
     assert_eq!(
         h.json("/api/session", &cookie).await["authenticated"],
         false
@@ -121,21 +198,17 @@ async fn logout_revokes_all_sessions_and_completed_replay_preserves_new_login() 
         .unwrap();
     assert_eq!(issued.status(), StatusCode::OK);
     let issued: Value = serde_json::from_slice(&issued.bytes().await.unwrap()).unwrap();
-    let replica = Authentication::new(
-        crate::OidcConfig {
-            provider: crate::AuthProvider::Oidc,
-            issuer: openidconnect::IssuerUrl::new(h.provider.issuer.clone()).unwrap(),
-            public_url: Url::parse(&h.origin).unwrap(),
-            client_id: "crab-browser".into(),
-            client_secret_file: None,
-            state_key_file: None,
-            scim_token_file: None,
-            github: None,
-        },
-        h.server.catalog.as_ref().unwrap().root(),
-    )
-    .await
-    .unwrap();
+    let replica = h
+        .server
+        .auth
+        .as_ref()
+        .unwrap()
+        .replica(
+            h.server.catalog.as_ref().unwrap().root(),
+            h.server.cells().unwrap(),
+        )
+        .await
+        .unwrap();
     h.provider.rotated.store(true, Ordering::SeqCst);
     let token = signed(&h, &claims(&h));
     assert_eq!(post(&h, &token).await.status(), StatusCode::OK);
@@ -143,7 +216,7 @@ async fn logout_revokes_all_sessions_and_completed_replay_preserves_new_login() 
         assert_eq!(h.json("/api/session", cookie).await["authenticated"], false);
         let mut headers = axum::http::HeaderMap::new();
         headers.insert(header::COOKIE, cookie.parse().unwrap());
-        assert!(!replica.principal(&headers).await.authenticated());
+        assert!(!replica.principal(&headers).await.unwrap().authenticated());
     }
     assert_eq!(
         h.http
@@ -283,7 +356,11 @@ async fn invalid_headers_signatures_and_transport_have_no_side_effect() {
     ] {
         assert_eq!(
             h.http
-                .post(format!("{}/auth/backchannel-logout", h.origin))
+                .post(format!(
+                    "{}/auth/connections/{}/backchannel-logout",
+                    h.origin,
+                    h.initial_connection().await.connection
+                ))
                 .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
                 .body(body)
                 .send()
@@ -298,79 +375,197 @@ async fn invalid_headers_signatures_and_transport_have_no_side_effect() {
 }
 
 #[tokio::test]
-async fn a_shipped_completed_token_cannot_revoke_a_fresh_session_after_auth_reopen() {
+async fn signed_logout_revokes_a_subject_at_the_accepted_identity_boundary() {
     let h = Harness::new(false).await;
-    let claims = claims(&h);
-    let token = signed(&h, &claims);
-    let root = h.server.catalog.as_ref().unwrap().root();
-    let path = shipped_replay_path(&h, &claims);
-    root.store
-        .create_strict(
-            &path,
-            bytes::Bytes::from(
-                json!({
-                    "token_digest":blake3::hash(token.as_bytes()).to_hex().to_string(),
-                    "expires_at":claims["exp"],"completed":true,
-                })
-                .to_string(),
-            ),
-        )
+    let subject = "s".repeat(1024);
+    h.provider
+        .claims
+        .lock()
         .await
-        .unwrap();
-    let original = root.store.get_with_etag_bounded(&path, 1024).await.unwrap();
-    // This session belongs to the new format, after the old token completed.
-    let fresh = h.login().await;
-    let restored = reopened_auth(&h).await;
-    let mut headers = axum::http::HeaderMap::new();
-    headers.insert(header::COOKIE, fresh.parse().unwrap());
-    assert!(restored.principal(&headers).await.authenticated());
-    super::process(&restored, &token).await.unwrap();
-    assert!(restored.principal(&headers).await.authenticated());
-    assert_eq!(h.json("/api/session", &fresh).await["authenticated"], true);
+        .insert("sub".into(), json!(subject));
+    let cookie = h.login().await;
+    let mut logout = claims(&h);
+    logout["sub"] = json!(subject);
     assert_eq!(
-        root.store.get_with_etag_bounded(&path, 1024).await.unwrap(),
-        original
+        post(&h, &signed(&h, &logout)).await.status(),
+        StatusCode::OK
     );
-    assert_eq!(post(&h, &token).await.status(), StatusCode::OK);
-    assert_eq!(h.json("/api/session", &fresh).await["authenticated"], true);
+    assert_eq!(
+        h.json("/api/session", &cookie).await["authenticated"],
+        false
+    );
     h.close().await;
 }
 
-#[tokio::test]
-async fn shipped_pending_and_completed_fences_reject_digest_or_expiry_substitution_without_effects()
+#[tokio::test(flavor = "multi_thread")]
+async fn shipped_completed_replay_and_conflicting_pending_or_completed_records_preserve_authority()
 {
     let h = Harness::new(false).await;
     let cookie = h.login().await;
+    let connection = h.initial_connection().await.connection;
+    let auth = h.server.auth.as_ref().unwrap();
+    let binding = source_binding(&h, connection).await;
+    let proof = auth.state.begin_link_proof(&binding).await.unwrap();
     let root = h.server.catalog.as_ref().unwrap().root();
-    for completed in [false, true] {
-        for wrong_digest in [false, true] {
-            let claims = claims(&h);
-            let token = signed(&h, &claims);
-            let path = shipped_replay_path(&h, &claims);
-            let digest = if wrong_digest {
-                "0".repeat(64)
+    let store = &root.store;
+    let proof_path = root.path(&format!(
+        ".crab/http-server/v2/identity-link-proof-fences/{}/{}/{}.json",
+        proof.account, proof.connection, proof.binding
+    ));
+    let proof_before = store
+        .get_with_etag_bounded(&proof_path, 1024)
+        .await
+        .unwrap();
+    let mut headers = axum::http::HeaderMap::new();
+    headers.insert(header::COOKIE, cookie.parse().unwrap());
+    let principal = auth.principal(&headers).await.unwrap();
+    let session = principal.user_session().unwrap();
+    let session_path = auth.state.path("connection-sessions", &session.session_key);
+    let session_before = store
+        .get_with_etag_bounded(&session_path, 64 * 1024)
+        .await
+        .unwrap();
+    for (completed, wrong_digest, wrong_expiry) in [
+        (true, false, false),
+        (false, true, false),
+        (false, false, true),
+        (true, true, false),
+        (true, false, true),
+    ] {
+        let conflict = wrong_digest || wrong_expiry;
+        let claims = claims(&h);
+        let token = signed(&h, &claims);
+        let path = shipped_path(&h, &claims);
+        let digest = if wrong_digest {
+            "00".repeat(32)
+        } else {
+            blake3::hash(token.as_bytes()).to_hex().to_string()
+        };
+        let expiry = claims["exp"].as_u64().unwrap() + u64::from(wrong_expiry);
+        let record = json!({"token_digest":digest,"expires_at":expiry,"completed":completed});
+        store
+            .create_strict(&path, bytes::Bytes::from(record.to_string()))
+            .await
+            .unwrap();
+        let before = store.get_with_etag_bounded(&path, 1024).await.unwrap();
+        let response = post(&h, &token).await;
+        assert_eq!(
+            response.status(),
+            if conflict {
+                StatusCode::BAD_REQUEST
             } else {
-                blake3::hash(token.as_bytes()).to_hex().to_string()
-            };
-            let expiry = claims["exp"].as_u64().unwrap() + u64::from(!wrong_digest);
-            root.store
-                .create_strict(
-                    &path,
-                    bytes::Bytes::from(
-                        json!({"token_digest":digest,"expires_at":expiry,"completed":completed})
-                            .to_string(),
-                    ),
-                )
-                .await
-                .unwrap();
-            let original = root.store.get_with_etag_bounded(&path, 1024).await.unwrap();
-            assert_eq!(post(&h, &token).await.status(), StatusCode::BAD_REQUEST);
-            assert_eq!(h.json("/api/session", &cookie).await["authenticated"], true);
-            assert_eq!(
-                root.store.get_with_etag_bounded(&path, 1024).await.unwrap(),
-                original
-            );
+                StatusCode::OK
+            }
+        );
+        let after = store.get_with_etag_bounded(&path, 1024).await.unwrap();
+        assert_eq!(after.0, before.0);
+        assert_eq!(after.1.e_tag, before.1.e_tag);
+        assert_eq!(after.1.version, before.1.version);
+        assert!(matches!(
+            store
+                .get_with_etag_bounded(&qualified_path(&h, connection, &claims), 1024)
+                .await,
+            Err(crab_storage::StorageError::NotFound { .. })
+        ));
+        auth.state.validate_link_proof(&proof).await.unwrap();
+        assert_eq!(h.json("/api/session", &cookie).await["authenticated"], true);
+        for (path, before) in [
+            (&proof_path, &proof_before),
+            (&session_path, &session_before),
+        ] {
+            let after = store.get_with_etag_bounded(path, 64 * 1024).await.unwrap();
+            assert_eq!(after.0, before.0);
+            assert_eq!(after.1.e_tag, before.1.e_tag);
+            assert_eq!(after.1.version, before.1.version);
         }
     }
+    h.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn equal_issuer_and_jti_connections_keep_distinct_original_and_new_replay_owners() {
+    use crate::tests::http::credential_authority::independent_connection;
+    let h = Harness::new(false).await;
+    let original = h.login().await;
+    let auth = h.server.auth.as_ref().unwrap();
+    let mut headers = axum::http::HeaderMap::new();
+    headers.insert(header::COOKIE, original.parse().unwrap());
+    let principal = auth.principal(&headers).await.unwrap();
+    let account = principal.account_id().unwrap();
+    let identity = principal.identity().unwrap();
+    let original_connection = h.initial_connection().await.connection;
+    let original_binding = source_binding(&h, original_connection).await;
+    let original_proof = auth
+        .state
+        .begin_link_proof(&original_binding)
+        .await
+        .unwrap();
+    let mut independently_owned = Vec::new();
+    for _ in 0..2 {
+        let connection = independent_connection(&h, account, &identity).await;
+        let cookie = h.login_connection(connection).await;
+        let binding = source_binding(&h, connection).await;
+        let proof = auth.state.begin_link_proof(&binding).await.unwrap();
+        independently_owned.push((connection, cookie, proof));
+    }
+    let claims = claims(&h);
+    let token = signed(&h, &claims);
+    let store = &h.server.catalog.as_ref().unwrap().root().store;
+    let legacy = shipped_path(&h, &claims);
+    store.create_strict(&legacy,bytes::Bytes::from(json!({"token_digest":blake3::hash(token.as_bytes()).to_hex().to_string(),"expires_at":claims["exp"],"completed":true}).to_string())).await.unwrap();
+    let before = store.get_with_etag_bounded(&legacy, 1024).await.unwrap();
+    assert_eq!(post(&h, &token).await.status(), StatusCode::OK);
+    let mut fresh = Vec::new();
+    for (connection, cookie, proof) in &independently_owned {
+        assert_eq!(h.json("/api/session", cookie).await["authenticated"], true);
+        auth.state.validate_link_proof(proof).await.unwrap();
+        assert_eq!(
+            post_connection(&h, *connection, &token).await.status(),
+            StatusCode::OK
+        );
+        assert_eq!(h.json("/api/session", cookie).await["authenticated"], false);
+        assert!(auth.state.validate_link_proof(proof).await.is_err());
+        let current = h.login_connection(*connection).await;
+        let binding = source_binding(&h, *connection).await;
+        let current_proof = auth.state.begin_link_proof(&binding).await.unwrap();
+        assert_eq!(
+            post_connection(&h, *connection, &token).await.status(),
+            StatusCode::OK
+        );
+        auth.state
+            .validate_link_proof(&current_proof)
+            .await
+            .unwrap();
+        fresh.push(current);
+        for cookie in &fresh {
+            assert_eq!(h.json("/api/session", cookie).await["authenticated"], true);
+        }
+        assert_eq!(
+            h.json("/api/session", &original).await["authenticated"],
+            true
+        );
+        auth.state
+            .validate_link_proof(&original_proof)
+            .await
+            .unwrap();
+        let (body, _) = store
+            .get_with_etag_bounded(&qualified_path(&h, *connection, &claims), 1024)
+            .await
+            .unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&body).unwrap()["completed"],
+            true
+        );
+    }
+    let after = store.get_with_etag_bounded(&legacy, 1024).await.unwrap();
+    assert_eq!(after.0, before.0);
+    assert_eq!(after.1.e_tag, before.1.e_tag);
+    assert_eq!(after.1.version, before.1.version);
+    assert!(matches!(
+        store
+            .get_with_etag_bounded(&qualified_path(&h, original_connection, &claims), 1024)
+            .await,
+        Err(crab_storage::StorageError::NotFound { .. })
+    ));
     h.close().await;
 }

@@ -114,6 +114,20 @@ impl Principal {
         self.user_session().is_some()
     }
 
+    /// The connection-qualified identity captured by this human credential.
+    ///
+    /// Transport verification must validate its current native authority before
+    /// a caller uses this context to authorize an action.
+    pub(crate) fn identity_context(&self) -> Option<&super::IdentityContext> {
+        match &self.credential {
+            Credential::User(session) if session.active() => Some(&session.context.identity),
+            Credential::Git(token) if token.active() => Some(&token.session.context.identity),
+            Credential::Token(token) if token.active() => Some(token.identity_context()),
+            Credential::S3(key) if key.active() => Some(key.identity_context()),
+            _ => None,
+        }
+    }
+
     pub(crate) fn download_session(&self) -> Option<[u8; 32]> {
         self.user_session().map(|session| session.session_key)
     }
@@ -428,17 +442,15 @@ impl Principal {
         &self,
         repository: Uuid,
         config: &RepositoryConfig,
-        issuer: &str,
         organization_access: Option<RepositoryAccess>,
     ) -> Self {
-        self.with_catalog_membership(repository, config, issuer, organization_access, false, None)
+        self.with_catalog_membership(repository, config, organization_access, false, None)
     }
 
     pub(crate) fn with_catalog_membership(
         &self,
         repository: Uuid,
         config: &RepositoryConfig,
-        issuer: &str,
         organization_access: Option<RepositoryAccess>,
         renamed: bool,
         fork_owner: Option<&crate::catalog::AccountActor>,
@@ -449,7 +461,6 @@ impl Principal {
             Credential::Local | Credential::Deploy { .. } => return self.clone(),
             Credential::User(session) if session.active() => Some((
                 session.account,
-                &session.identity,
                 session.groups.as_slice(),
                 RepositoryAccess::Admin,
             )),
@@ -457,12 +468,10 @@ impl Principal {
             // scope they hold no member grant and read only public data.
             Credential::Token(token) if token.active() => token
                 .ceiling()
-                .map(|ceiling| (token.account(), token.identity(), &[][..], ceiling)),
+                .map(|ceiling| (token.account(), &[][..], ceiling)),
             // S3 keys carry no provider group evidence either; their scope
             // caps the account's current role.
-            Credential::S3(key) if key.active() => {
-                Some((key.account(), key.identity(), &[][..], key.ceiling()))
-            }
+            Credential::S3(key) if key.active() => Some((key.account(), &[][..], key.ceiling())),
             Credential::Git(token)
                 if token.active()
                     && token.repository_id == repository
@@ -474,19 +483,18 @@ impl Principal {
             {
                 Some((
                     token.session.account,
-                    &token.session.identity,
                     token.session.groups.as_slice(),
                     token.access,
                 ))
             }
             // A stored auto-merge can outlive the scheduling session. Only
             // current durable repository and organization grants qualify it.
-            Credential::AutoMerge { account, identity } if !account.is_nil() => {
-                Some((*account, identity, &[][..], RepositoryAccess::Write))
+            Credential::AutoMerge { account, .. } if !account.is_nil() => {
+                Some((*account, &[][..], RepositoryAccess::Write))
             }
             _ => None,
         };
-        let grant = account.and_then(|(account, identity, groups, ceiling)| {
+        let grant = account.and_then(|(account, groups, ceiling)| {
             let owns_fork =
                 fork_owner.is_some_and(|owner| owner.authority.account() == Some(account));
             let individual = if fork_owner.is_none() || owns_fork {
@@ -496,9 +504,16 @@ impl Principal {
             };
             // Retained group identifiers still belong to the original client.
             // Account grants are provider-independent; group evidence is not.
-            let group = (identity.issuer == issuer)
-                .then(|| group_access(groups, &config.groups))
-                .flatten();
+            let group = self
+                .identity_context()
+                .filter(|context| {
+                    context.connection.provider == crate::AuthProvider::Oidc
+                        && matches!(
+                            &context.source,
+                            super::IdentitySource::PreparedOriginal { .. }
+                        )
+                })
+                .and_then(|_| group_access(groups, &config.groups));
             individual
                 .into_iter()
                 .chain(group)

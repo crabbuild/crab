@@ -393,10 +393,9 @@ pub(super) fn binding(
     if let ActorAuthority::Integration {
         repository: scope, ..
     } = authority
+        && scope != repository(context)?
     {
-        if scope != repository(context)? {
-            return Err(Error::SchemaUnavailable);
-        }
+        return Err(Error::SchemaUnavailable);
     }
     let source = source
         .as_slice()
@@ -405,6 +404,7 @@ pub(super) fn binding(
     Ok(Some((authority, source)))
 }
 
+#[cfg(test)]
 pub(crate) fn authority(
     context: &Transaction<'_>,
     address: &ActorAddress,
@@ -496,12 +496,11 @@ pub(in crate::cells::repository) fn replace_attribution(
             if let ActorAuthority::Integration {
                 repository: owner, ..
             } = actor.authority
+                && repository(context)? != owner
             {
-                if repository(context)? != owner {
-                    return Err(Error::Invalid(
-                        "Integration attribution belongs to another repository",
-                    ));
-                }
+                return Err(Error::Invalid(
+                    "Integration attribution belongs to another repository",
+                ));
             }
             context.query("INSERT INTO repository_actor_authorities(address,authority,source) VALUES (?,?,?) ON CONFLICT(address) DO UPDATE SET authority=excluded.authority,source=excluded.source WHERE repository_actor_authorities.location IS NULL", &[SqlValue::Text(address.key()?), SqlValue::Blob(serde_json::to_vec(&actor.authority)?), SqlValue::Blob(source(&actor.attribution)?.to_vec())])?;
         }

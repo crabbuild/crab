@@ -86,10 +86,7 @@ async fn time_order_merges_repositories_without_losing_equal_dates_or_undated_fo
             .command::<SetFollowTimes>(
                 &cell.target,
                 app::mutation_identity().unwrap(),
-                FollowTimes {
-                    actor: actor,
-                    times,
-                },
+                FollowTimes { actor, times },
             )
             .await
             .unwrap();

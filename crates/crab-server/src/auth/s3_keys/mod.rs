@@ -22,13 +22,13 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use super::{
-    AuthError, Authentication, Identity, Principal,
+    AuthError, Authentication, Identity, IdentityContext, Principal,
     account_credentials::{Credential, CredentialIssuer, Issuance, Issued, expired, manager},
     now_epoch,
 };
 use crate::{RepositoryAccess, server::Server};
 
-const RECORD_FORMAT: u8 = 3;
+const RECORD_FORMAT: u8 = 4;
 const ACCESS_KEY_PREFIX: &str = "CRAB";
 const SECRET_BYTES: usize = 20;
 
@@ -46,9 +46,14 @@ pub(crate) struct S3Key {
     identity: Identity,
     scope: Scope,
     expires_at: u64,
+    context: IdentityContext,
 }
 
 impl S3Key {
+    pub(super) fn identity_context(&self) -> &IdentityContext {
+        &self.context
+    }
+
     pub(super) fn account(&self) -> Uuid {
         self.account
     }
@@ -82,6 +87,7 @@ struct StoredKey {
     issuer: String,
     subject: String,
     account_name: String,
+    context: IdentityContext,
     name: String,
     scope: Scope,
     created_at: u64,
@@ -91,8 +97,8 @@ struct StoredKey {
 }
 
 impl Credential for StoredKey {
-    const RECORDS: &'static str = "account-s3-keys";
-    const INDEX: &'static str = "account-s3-key-index";
+    const RECORDS: &'static str = "connection-s3-keys";
+    const INDEX: &'static str = "connection-s3-key-index";
 
     fn issued(&self) -> Issued<'_> {
         Issued {
@@ -101,6 +107,7 @@ impl Credential for StoredKey {
             account: self.account,
             issuer: &self.issuer,
             subject: &self.subject,
+            context: &self.context,
             created_at: self.created_at,
             expires_at: self.expires_at,
             account_revision: self.account_revision,
@@ -170,11 +177,7 @@ impl Authentication {
         else {
             return Ok(None);
         };
-        let Some(record) = self
-            .state
-            .live_credential::<StoredKey>(self.issuer(), id)
-            .await?
-        else {
+        let Some(record) = self.state.live_credential::<StoredKey>(id).await? else {
             return Ok(None);
         };
         let secret = secret(derivation, &record);
@@ -185,6 +188,7 @@ impl Authentication {
                 subject: record.subject,
                 name: record.account_name,
             },
+            context: record.context,
             scope: record.scope,
             expires_at: record.expires_at,
         };
@@ -203,6 +207,7 @@ impl Authentication {
             issuer,
             subject,
             account_name,
+            context,
             name,
             created_at,
             expires_at,
@@ -221,6 +226,7 @@ impl Authentication {
             issuer,
             subject,
             account_name,
+            context,
             name,
             scope: request.scope,
             created_at,
@@ -325,259 +331,4 @@ async fn revoke(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::tests::http::Harness;
-    use axum::http::{HeaderMap, header};
-
-    #[tokio::test]
-    async fn browser_issued_credentials_keep_their_own_lifetime_ownership_and_revocation() {
-        let h = Harness::with_ci_key("issuance-s3").await;
-        let auth = h.server.auth.as_ref().unwrap();
-        let cookie = h.login().await;
-        let mut headers = HeaderMap::new();
-        headers.insert(header::COOKIE, cookie.parse().unwrap());
-        let principal = auth.principal(&headers).await;
-        let account = principal.account_id().unwrap();
-        let (_, issuer) = manager(&h.server, &principal).await.unwrap();
-        let created = auth
-            .create_s3_key(
-                &issuer,
-                CreateRequest {
-                    name: "client".into(),
-                    scope: Scope::Write,
-                    expires_in_days: Some(90),
-                },
-            )
-            .await
-            .unwrap();
-        assert_eq!(
-            created.summary.expires_at - created.summary.created_at,
-            90 * 86400
-        );
-        let (secret, verified) = auth
-            .s3_credential(&created.summary.access_key_id)
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(
-            (secret, verified.account_id()),
-            (created.secret_access_key.clone(), Some(account))
-        );
-        let id = parse_access_key_id(&created.summary.access_key_id).unwrap();
-        assert_eq!(
-            auth.state
-                .list_credentials::<StoredKey>(account)
-                .await
-                .unwrap()
-                .len(),
-            1
-        );
-        let other = Uuid::now_v7();
-        assert!(
-            auth.state
-                .list_credentials::<StoredKey>(other)
-                .await
-                .unwrap()
-                .is_empty()
-        );
-        auth.state
-            .revoke_credential::<StoredKey>(other, id)
-            .await
-            .unwrap();
-        assert!(
-            auth.s3_credential(&created.summary.access_key_id)
-                .await
-                .unwrap()
-                .is_some()
-        );
-        // A long-lived credential survives browser logout, but that browser can
-        // no longer issue another credential from its captured request authority.
-        auth.remove_session(principal.user_session().unwrap().session_key)
-            .await
-            .unwrap();
-        assert!(manager(&h.server, &principal).await.is_err());
-        assert!(matches!(
-            auth.create_s3_key(
-                &issuer,
-                CreateRequest {
-                    name: "client".into(),
-                    scope: Scope::Write,
-                    expires_in_days: Some(90)
-                }
-            )
-            .await,
-            Err(AuthError::AccountChanged)
-        ));
-        assert!(
-            auth.s3_credential(&created.summary.access_key_id)
-                .await
-                .unwrap()
-                .is_some()
-        );
-        auth.state
-            .revoke_credential::<StoredKey>(account, id)
-            .await
-            .unwrap();
-        assert!(
-            auth.s3_credential(&created.summary.access_key_id)
-                .await
-                .unwrap()
-                .is_none()
-        );
-        h.close().await;
-    }
-
-    #[tokio::test]
-    async fn captured_browser_authority_cannot_mint_after_account_or_provisioning_reactivation() {
-        let h = Harness::with_ci_key("issuance-s3").await;
-        let auth = h.server.auth.as_ref().unwrap();
-        let managed_id = Uuid::now_v7();
-        let mut managed_version = 0;
-        for provisioning in [false, true] {
-            for after_manager in [false, true] {
-                let cookie = h.login().await;
-                let mut headers = HeaderMap::new();
-                headers.insert(header::COOKIE, cookie.parse().unwrap());
-                let principal = auth.principal(&headers).await;
-                let account = principal.account_id().unwrap();
-                let issuer = if after_manager {
-                    Some(manager(&h.server, &principal).await.unwrap().1)
-                } else {
-                    None
-                };
-                if provisioning {
-                    for active in [false, true] {
-                        managed_version += 1;
-                        auth.apply_managed(
-                            &principal.identity().unwrap().subject,
-                            super::super::accounts::Managed {
-                                id: managed_id,
-                                version: managed_version,
-                                active,
-                            },
-                        )
-                        .await
-                        .unwrap();
-                    }
-                } else {
-                    let current = auth.account_state(account).await.unwrap();
-                    let held = auth
-                        .set_account_suspended(account, current.revision, true)
-                        .await
-                        .unwrap();
-                    auth.set_account_suspended(account, held.revision, false)
-                        .await
-                        .unwrap();
-                }
-                if let Some(issuer) = issuer {
-                    assert!(
-                        matches!(
-                            auth.create_s3_key(
-                                &issuer,
-                                CreateRequest {
-                                    name: "client".into(),
-                                    scope: Scope::Write,
-                                    expires_in_days: Some(90)
-                                }
-                            )
-                            .await,
-                            Err(AuthError::AccountChanged)
-                        ),
-                        "provisioning={provisioning}"
-                    );
-                } else {
-                    assert!(
-                        matches!(
-                            manager(&h.server, &principal).await,
-                            Err(AuthError::Invalid)
-                        ),
-                        "provisioning={provisioning}"
-                    );
-                }
-                assert!(
-                    auth.state
-                        .list_credentials::<StoredKey>(account)
-                        .await
-                        .unwrap()
-                        .is_empty()
-                );
-            }
-        }
-        // A newly authenticated browser pins the resumed revisions and can issue.
-        let cookie = h.login().await;
-        let mut headers = HeaderMap::new();
-        headers.insert(header::COOKIE, cookie.parse().unwrap());
-        let principal = auth.principal(&headers).await;
-        let (_, issuer) = manager(&h.server, &principal).await.unwrap();
-        let created = auth
-            .create_s3_key(
-                &issuer,
-                CreateRequest {
-                    name: "client".into(),
-                    scope: Scope::Write,
-                    expires_in_days: Some(90),
-                },
-            )
-            .await
-            .unwrap();
-        assert!(
-            auth.s3_credential(&created.summary.access_key_id)
-                .await
-                .unwrap()
-                .is_some()
-        );
-        let account = principal.account_id().unwrap();
-        assert_eq!(
-            auth.state
-                .list_credentials::<StoredKey>(account)
-                .await
-                .unwrap()
-                .len(),
-            1
-        );
-        h.close().await;
-    }
-    #[test]
-    fn access_key_ids_round_trip_only_in_canonical_form() {
-        let id = Uuid::now_v7();
-        let access_key_id = access_key_id(id);
-        assert_eq!(access_key_id.len(), 36);
-        assert_eq!(parse_access_key_id(&access_key_id), Some(id));
-        for invalid in [
-            String::new(),
-            ACCESS_KEY_PREFIX.to_owned(),
-            access_key_id.to_ascii_lowercase(),
-            format!("AKIA{}", &access_key_id[4..]),
-            format!("{ACCESS_KEY_PREFIX}{}", Uuid::nil().simple()),
-            format!("{access_key_id}0"),
-        ] {
-            assert_eq!(parse_access_key_id(&invalid), None, "{invalid}");
-        }
-    }
-
-    #[test]
-    fn secrets_depend_on_the_server_key_and_the_salt() {
-        let mut key = StoredKey {
-            format: RECORD_FORMAT,
-            id: Uuid::now_v7(),
-            account: Uuid::now_v7(),
-            salt: "00".repeat(32),
-            issuer: "issuer".into(),
-            subject: "subject".into(),
-            account_name: "Alice".into(),
-            name: "laptop".into(),
-            scope: Scope::Read,
-            created_at: 0,
-            expires_at: 1,
-            account_revision: 0,
-            provisioning_revision: 0,
-        };
-        let original = secret(&[1; 32], &key);
-        assert_eq!(original.len(), 40);
-        assert_eq!(original, secret(&[1; 32], &key));
-        assert_ne!(original, secret(&[2; 32], &key));
-        key.salt = "01".repeat(32);
-        assert_ne!(original, secret(&[1; 32], &key));
-    }
-}
+mod tests;

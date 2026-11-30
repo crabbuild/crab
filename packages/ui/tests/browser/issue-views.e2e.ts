@@ -271,7 +271,7 @@ test("account switch cannot join a delayed private view response or replay its c
       json: {
         authenticated: true,
         account,
-        mode: "oidc",
+        mode: "account",
         user: {
           issuer: "https://identity.test",
           subject: "same-provider-subject",

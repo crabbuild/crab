@@ -1,3 +1,5 @@
+mod qualification;
+
 use axum::http::{StatusCode, header};
 use reqwest::{Method, RequestBuilder};
 use serde_json::{Value, json};
@@ -102,19 +104,25 @@ async fn only_managed_active_subjects_can_sign_in_and_deactivation_retires_crede
     let path = format!("/Users/{}", user["id"].as_str().unwrap());
     let cookie = h.login().await;
     let token = git_token(&h, &cookie).await;
-    let token_file = tempfile::NamedTempFile::new().unwrap();
-    std::fs::write(token_file.path(), TEST_SCIM_TOKEN).unwrap();
-    let mut config = h.server.auth.as_ref().unwrap().config.clone();
-    config.scim_token_file = Some(token_file.path().to_owned());
-    let replica =
-        crate::auth::Authentication::new(config, h.server.catalog.as_ref().unwrap().root())
-            .await
-            .unwrap();
+    let config = h.server.auth.as_ref().unwrap().config.clone();
+    let replica = crate::auth::Authentication::new(
+        config,
+        h.server.catalog.as_ref().unwrap().root(),
+        h.server.cells().unwrap(),
+    )
+    .await
+    .unwrap();
     let session_headers =
         axum::http::HeaderMap::from_iter([(header::COOKIE, cookie.parse().unwrap())]);
     let key = crate::auth::key(&token);
-    assert!(replica.principal(&session_headers).await.authenticated());
-    assert!(replica.load_git_token(key).await.is_some());
+    assert!(
+        replica
+            .principal(&session_headers)
+            .await
+            .unwrap()
+            .authenticated()
+    );
+    assert!(replica.load_git_token(key).await.unwrap().is_some());
     assert_eq!(git_status(&h, &token).await, StatusCode::OK);
 
     let edited = patch(
@@ -139,8 +147,14 @@ async fn only_managed_active_subjects_can_sign_in_and_deactivation_retires_crede
         false
     );
     assert_eq!(git_status(&h, &token).await, StatusCode::UNAUTHORIZED);
-    assert!(!replica.principal(&session_headers).await.authenticated());
-    assert!(replica.load_git_token(key).await.is_none());
+    assert!(
+        !replica
+            .principal(&session_headers)
+            .await
+            .unwrap()
+            .authenticated()
+    );
+    assert!(replica.load_git_token(key).await.unwrap().is_none());
     assert_sign_in_blocked(&h).await;
 
     let enabled = patch(

@@ -21,7 +21,6 @@ pub(in crate::server) async fn recipient_has_grant(
     server: &Server,
     grants: &MembershipSnapshot,
     actor: Uuid,
-    identity: Option<&IdentityKey>,
 ) -> Result<bool> {
     if !recipient_eligible(server, grants, actor).await? {
         return Ok(false);
@@ -52,14 +51,7 @@ pub(in crate::server) async fn recipient_has_grant(
             return Ok(true);
         }
     }
-    let Some(identity) = identity else {
-        return Ok(false);
-    };
-    let Some(auth) = server
-        .auth
-        .as_ref()
-        .filter(|auth| auth.issuer() == identity.issuer)
-    else {
+    let Some(auth) = server.auth.as_ref() else {
         return Ok(false);
     };
     if let Some(creator) = &grants.fork_creator
@@ -68,18 +60,19 @@ pub(in crate::server) async fn recipient_has_grant(
         && grant.actor == actor
         && (grant.access == Access::Direct
             || auth
-                .mention_group(&identity.subject, &grant.groups)
-                .await?
-                .is_some_and(|proof| proof.account_id() == actor))
+                .mention_group(actor, &grant.groups)
+                .await
+                .map_err(|error| Error::IdentityAuthority(Box::new(error)))?
+                .is_some())
     {
         return Ok(true);
     }
-    Ok(auth.is_oidc()
-        && !grants.groups.is_empty()
+    Ok(!grants.groups.is_empty()
         && auth
-            .mention_group(&identity.subject, &grants.groups)
-            .await?
-            .is_some_and(|proof| proof.account_id() == actor))
+            .mention_group(actor, &grants.groups)
+            .await
+            .map_err(|error| Error::IdentityAuthority(Box::new(error)))?
+            .is_some())
 }
 
 pub(in crate::server) async fn recipient_eligible(
@@ -116,7 +109,6 @@ pub(in crate::server) async fn recipient_eligible(
 
 pub(super) struct DeliveryScope {
     pub(super) grants: MembershipSnapshot,
-    pub(super) issuer: String,
     pub(super) direct: BTreeSet<Uuid>,
     pub(super) revision: u64,
     pub(super) groups: Vec<RepositoryGroup>,
@@ -125,7 +117,6 @@ pub(super) struct DeliveryScope {
 
 #[derive(PartialEq, Eq)]
 pub(super) struct ForkCreatorDelivery {
-    pub(super) identity: IdentityKey,
     pub(super) actor: Uuid,
     pub(super) access: Access,
     pub(super) groups: Vec<RepositoryGroup>,
@@ -156,10 +147,6 @@ pub(super) async fn fork_creator_delivery(
         ForkCreatorGrant::Group => (Access::Group, creator.source_groups.clone()),
     };
     Ok(Some(ForkCreatorDelivery {
-        identity: IdentityKey {
-            issuer: creator.actor.identity.issuer.clone(),
-            subject: creator.actor.identity.subject.clone(),
-        },
         actor,
         access,
         groups,
@@ -167,9 +154,8 @@ pub(super) async fn fork_creator_delivery(
 }
 
 impl DeliveryScope {
-    pub(super) fn access(&self, account: Uuid, identity: Option<&IdentityKey>) -> Option<Access> {
-        // Public retention is account-addressed. Current UUID/tenant eligibility
-        // is checked before delivery; historical provider claims grant nothing.
+    pub(super) fn access(&self, account: Uuid) -> Option<Access> {
+        // Public retention remains subject to current UUID and tenant eligibility.
         if self.grants.visibility.is_public()
             || self.direct.contains(&account)
             || self
@@ -178,22 +164,21 @@ impl DeliveryScope {
                 .is_some_and(|creator| creator.actor == account && creator.access == Access::Direct)
         {
             Some(Access::Direct)
-        } else if identity.is_none_or(|identity| identity.issuer != self.issuer) {
-            None
         } else if let Some(creator) = &self.creator
             && creator.actor == account
-            && Some(&creator.identity) == identity
         {
             Some(creator.access)
         } else {
+            // This is addressed retention, not a group grant. Offline accounts
+            // still need a current original session to read or auto-follow.
             (!self.groups.is_empty()).then_some(Access::Group)
         }
     }
 
-    pub(super) fn group_grants(&self, identity: &IdentityKey) -> &[RepositoryGroup] {
-        // An upstream group can qualify only the recorded fork creator here.
+    pub(super) fn group_grants(&self, account: Uuid) -> &[RepositoryGroup] {
+        // An upstream group can qualify only the canonical recorded creator.
         match &self.creator {
-            Some(creator) if &creator.identity == identity && creator.access == Access::Group => {
+            Some(creator) if creator.actor == account && creator.access == Access::Group => {
                 &creator.groups
             }
             _ => &self.groups,

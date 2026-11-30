@@ -1,26 +1,9 @@
-use super::super::{Identity, Session, key, now_epoch};
 use crate::{RepositoryAccess, tests::http::Harness};
 use axum::http::{HeaderMap, StatusCode, header};
 use reqwest::Method;
 use serde_json::{Value, json};
-use std::sync::{Arc, atomic::AtomicBool};
-use uuid::Uuid;
 
-async fn stored_session(h: &Harness, token: &str, account: Uuid, identity: Identity) -> String {
-    let auth = h.server.auth.as_ref().unwrap();
-    auth.store_session(Arc::new(Session {
-        account,
-        identity,
-        groups: vec![],
-        csrf: format!("{token}-csrf"),
-        expires_at: now_epoch().unwrap() + 60,
-        session_key: key(token),
-        revoked: AtomicBool::new(false),
-    }))
-    .await
-    .unwrap();
-    format!("{}={token}", auth.cookie_name(false))
-}
+use uuid::Uuid;
 
 #[tokio::test(flavor = "multi_thread")]
 async fn issue_and_comment_http_self_permissions_follow_accounts_and_preserve_history() {
@@ -29,7 +12,7 @@ async fn issue_and_comment_http_self_permissions_follow_accounts_and_preserve_hi
     let auth = h.server.auth.as_ref().unwrap();
     let mut headers = HeaderMap::new();
     headers.insert(header::COOKIE, original.parse().unwrap());
-    let principal = auth.principal(&headers).await;
+    let principal = auth.principal(&headers).await.unwrap();
     let account = principal.account_id().unwrap();
     let identity = principal.identity().unwrap();
     let other_account = h.account_id("bob-id").await;
@@ -47,25 +30,14 @@ async fn issue_and_comment_http_self_permissions_follow_accounts_and_preserve_hi
         .await
         .unwrap();
     let issue_path = format!("{path}/{}", first["number"]);
-    // These durable aliases test authority, not live provider linking.
-    let alias = stored_session(
-        &h,
-        "issue-same-account-alias",
-        account,
-        Identity {
-            issuer: identity.issuer.clone(),
-            subject: "another-issue-login".into(),
-            name: "Alias display".into(),
-        },
-    )
-    .await;
-    let other = stored_session(
-        &h,
-        "issue-other-account-colliding-provenance",
-        other_account,
-        identity,
-    )
-    .await;
+    // Explicit native bindings and real provider callbacks preserve authority
+    // while changing the recorded login subject.
+    let alias = h
+        .login_bound_account(account, "another-issue-login", "Alias display")
+        .await;
+    let other = h
+        .login_bound_account(other_account, &identity.subject, &identity.name)
+        .await;
     assert_eq!(h.json(&issue_path, &alias).await["can_edit"], true);
     assert_eq!(h.json(&issue_path, &other).await["can_edit"], false);
     assert_eq!(h.json(&issue_path, &other).await["can_close"], false);
@@ -196,21 +168,17 @@ async fn private_issue_views_follow_account_aliases_and_never_enroll_provider_cl
     let auth = h.server.auth.as_ref().unwrap();
     let mut headers = HeaderMap::new();
     headers.insert(header::COOKIE, original.parse().unwrap());
-    let principal = auth.principal(&headers).await;
+    let principal = auth.principal(&headers).await.unwrap();
     let account = principal.account_id().unwrap();
     let identity = principal.identity().unwrap();
     let other_account = h.account_id("bob-id").await;
     assert_ne!(account, other_account);
     h.set_participant_access(&[account, other_account], RepositoryAccess::Read)
         .await;
-    let alias_identity = Identity {
-        issuer: identity.issuer.clone(),
-        subject: "approved-issue-view-alias".into(),
-        name: "Alias display".into(),
-    };
+    let alias_subject = "approved-issue-view-alias";
     let alias_key = IdentityKey {
-        issuer: alias_identity.issuer.clone(),
-        subject: alias_identity.subject.clone(),
+        issuer: identity.issuer.clone(),
+        subject: alias_subject.into(),
     };
     let cells = h.server.cells().unwrap();
     assert_eq!(
@@ -221,16 +189,14 @@ async fn private_issue_views_follow_account_aliases_and_never_enroll_provider_cl
             .output,
         vec![None]
     );
-    // Controlled durable aliases isolate UUID ownership; this is not proof of
-    // provider linking and must not create a Directory origin while saving views.
-    let alias = stored_session(&h, "issue-view-account-alias", account, alias_identity).await;
-    let other = stored_session(
-        &h,
-        "issue-view-colliding-provenance",
-        other_account,
-        identity,
-    )
-    .await;
+    // Explicit private recovery bindings plus real provider callbacks exercise
+    // canonical owners without enrolling a provider origin or claiming self-linking.
+    let alias = h
+        .login_bound_account(account, alias_subject, "Alias display")
+        .await;
+    let other = h
+        .login_bound_account(other_account, &identity.subject, &identity.name)
+        .await;
     let route = "/api/repos/team/private/issue-views";
     let item = json!({"id":Uuid::now_v7(),"name":"Account-owned view","query":"is:issue is:open","sort":"updated","direction":"desc"});
     let create = json!({"version":0,"items":[item]});

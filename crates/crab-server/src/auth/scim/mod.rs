@@ -80,17 +80,39 @@ async fn authenticate(State(server): State<Arc<Server>>, request: Request, next:
         )
             .into_response();
     }
+    let Ok(_permit) = auth.scim_admission.try_acquire() else {
+        return Error::busy().into_response();
+    };
+    if let Err(error) = source(auth).await {
+        return error.into_response();
+    }
+    next.run(request).await
+}
+
+async fn source(
+    auth: &Authentication,
+) -> Result<crate::cells::directory::identities::preparation::Progress> {
+    use crate::cells::{Address, directory::identities::preparation::Status};
     if !auth
         .state
         .accounts_prepared
         .load(std::sync::atomic::Ordering::Acquire)
     {
-        return Error::busy().into_response();
+        return Err(Error::busy());
     }
-    let Ok(_permit) = auth.scim_admission.try_acquire() else {
-        return Error::busy().into_response();
-    };
-    next.run(request).await
+    let progress = auth
+        .state
+        .cells
+        .query::<Status>(Address::Directory, None, ())
+        .await
+        .map_err(Error::unavailable)?
+        .output
+        .ok_or_else(Error::busy)?;
+    auth.state
+        .original_namespace(&progress)
+        .await
+        .map_err(Error::unavailable)?;
+    Ok(progress)
 }
 
 #[derive(Debug)]

@@ -38,7 +38,14 @@ pub(super) struct MembershipState {
 }
 
 fn groups_supported(server: &Server) -> bool {
-    server.auth.as_ref().is_none_or(|auth| auth.is_oidc())
+    // Retained group ACLs belong to the original OIDC namespace. The editor's
+    // current login provider does not change that namespace or its UUID grants.
+    server.auth.as_ref().is_none_or(|auth| {
+        matches!(
+            auth.original_client(),
+            crate::auth::connections::ClientConfig::Oidc { .. }
+        )
+    })
 }
 
 fn error(status: StatusCode, code: &'static str, message: &'static str) -> Response {
@@ -272,7 +279,7 @@ async fn replace_authorized(
         return error(
             StatusCode::UNPROCESSABLE_ENTITY,
             "oidc_required",
-            "SSO group grants require an OpenID Connect provider.",
+            "SSO group grants require an original OpenID Connect source.",
         );
     }
     // Bind the authorization decision to exactly the caller's revision. Otherwise

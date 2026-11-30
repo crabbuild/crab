@@ -1,12 +1,38 @@
 use std::collections::BTreeMap;
 
 use openidconnect::{
-    EmptyExtraTokenFields, EndpointMaybeSet, EndpointNotSet, EndpointSet, IdTokenFields,
-    StandardErrorResponse, StandardTokenResponse, core::*,
+    AdditionalProviderMetadata, EmptyExtraTokenFields, EndpointMaybeSet, EndpointNotSet,
+    EndpointSet, IdTokenFields, ProviderMetadata, StandardErrorResponse, StandardTokenResponse,
+    core::*,
 };
 use serde::{Deserialize, Serialize};
 
 use super::AuthError;
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub(in crate::auth) struct RegistrationMetadata {
+    #[serde(default)]
+    pub(in crate::auth) prompt_values_supported: Vec<String>,
+    #[serde(default)]
+    pub(in crate::auth) authorization_response_iss_parameter_supported: bool,
+}
+
+impl AdditionalProviderMetadata for RegistrationMetadata {}
+
+pub(in crate::auth) type OidcProvider = ProviderMetadata<
+    RegistrationMetadata,
+    CoreAuthDisplay,
+    CoreClientAuthMethod,
+    CoreClaimName,
+    CoreClaimType,
+    CoreGrantType,
+    CoreJweContentEncryptionAlgorithm,
+    CoreJweKeyManagementAlgorithm,
+    CoreJsonWebKey,
+    CoreResponseMode,
+    CoreResponseType,
+    CoreSubjectIdentifierType,
+>;
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub(super) struct Claims {

@@ -3,125 +3,117 @@ use crate::{
     app::mutation_identity,
     cells::{
         Address,
-        directory::{LookupAccounts, RegisterAccounts},
-        runtime,
+        directory::{
+            IdentityKey, LookupAccounts,
+            identities::{self, LookupIdentity},
+        },
     },
+    tests::http::Harness,
 };
+use serde_json::json;
 
-#[tokio::test(flavor = "multi_thread")]
-async fn a_new_verified_source_for_the_same_address_requires_new_opt_in_and_never_enrolls_identity()
-{
-    let runtime = runtime::TestRuntime::start("127.0.0.1:8788".parse().unwrap()).await;
-    let target = Address::Directory;
-    runtime.client.initialize(target).await.unwrap();
-    let identity = IdentityKey {
-        issuer: "https://first.example".into(),
-        subject: "first-subject".into(),
-    };
-    let account = runtime
-        .client
-        .command::<RegisterAccounts>(target, mutation_identity().unwrap(), vec![identity.clone()])
-        .await
+async fn account(h: &Harness, cookie: &str) -> Uuid {
+    serde_json::from_value(h.json("/api/session", cookie).await["account"].clone()).unwrap()
+}
+
+async fn captured(h: &Harness, account: Uuid) -> Consent {
+    h.server
+        .cells()
         .unwrap()
-        .output[0];
-    let first = Consent {
-        client: "1".repeat(64),
-        identity: identity.clone(),
-    };
-    runtime
-        .client
-        .command::<BindEmail>(
-            target,
-            mutation_identity().unwrap(),
-            Binding {
-                account,
-                consent: first,
-                address: Some("private@example.test".into()),
-            },
-        )
-        .await
-        .unwrap();
-    let enabled = runtime
-        .client
-        .command::<SetEmail>(
-            target,
-            mutation_identity().unwrap(),
-            PreferenceChange {
-                account,
-                enabled: true,
-                version: 1,
-            },
-        )
+        .query::<GetConsent>(Address::Directory, None, account)
         .await
         .unwrap()
         .output
-        .unwrap();
-    let second = Consent {
-        client: "2".repeat(64),
-        identity,
-    };
-    runtime
-        .client
-        .command::<BindEmail>(
-            target,
-            mutation_identity().unwrap(),
-            Binding {
-                account,
-                consent: second.clone(),
-                address: Some("private@example.test".into()),
-            },
-        )
-        .await
-        .unwrap();
-    let current = runtime
-        .client
-        .query::<ReadEmail>(target, None, account)
-        .await
         .unwrap()
-        .output;
-    assert_eq!(
-        (current.address.as_deref(), current.enabled, current.version),
-        (Some("private@example.test"), false, enabled.version + 1)
+}
+
+async fn member_claims(h: &Harness, address: &str) {
+    *h.provider.mode.lock().await = "member".into();
+    *h.provider.claims.lock().await = json!({"email":address,"email_verified":true})
+        .as_object()
+        .unwrap()
+        .clone();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn zero_origin_consent_is_bound_to_its_actual_account_and_connection() {
+    let h = Harness::with_notification_email(
+        false,
+        url::Url::parse("http://127.0.0.1:1/emails").unwrap(),
+    )
+    .await;
+    let retained = h.account_id("bob-id").await;
+    member_claims(&h, "same@example.test").await;
+    let client = h.server.auth.as_ref().unwrap().original_client().clone();
+    let connection = h.configure_connection(client).await.connection;
+    let qualified = identities::Identity {
+        connection,
+        identity: IdentityKey {
+            issuer: h.provider.issuer.clone(),
+            subject: "bob-id".into(),
+        },
+    };
+    assert!(
+        h.server
+            .cells()
+            .unwrap()
+            .query::<LookupIdentity>(Address::Directory, None, qualified.clone())
+            .await
+            .unwrap()
+            .output
+            .is_none()
     );
+    let cookie = h.login_connection(connection).await;
+    let account = account(&h, &cookie).await;
+    assert_ne!(account, retained);
+    let consent = captured(&h, account).await;
+    assert_eq!(consent.binding.identity, qualified);
+    assert_eq!(consent.binding.account, account);
+    assert!(matches!(&consent.source, ConsentSource::Connection { .. }));
     assert_eq!(
-        runtime
-            .client
-            .query::<GetConsent>(target, None, account)
+        h.server
+            .cells()
+            .unwrap()
+            .query::<LookupAccounts>(
+                Address::Directory,
+                None,
+                vec![consent.binding.identity.identity.clone()]
+            )
             .await
             .unwrap()
             .output,
-        Some(second)
+        [Some(retained)]
     );
-    let unknown = IdentityKey {
-        issuer: "https://first.example".into(),
-        subject: "not-enrolled".into(),
-    };
+    // Equal raw claims exist, but this account has no origin and cannot bind
+    // its consent to the original claim owner's UUID.
+    let origins = h
+        .server
+        .cells()
+        .unwrap()
+        .query::<crate::cells::directory::LookupIdentities>(Address::Directory, None, vec![account])
+        .await
+        .unwrap()
+        .output;
+    assert_eq!(origins, [None]);
     assert!(
-        runtime
-            .client
+        h.server
+            .cells()
+            .unwrap()
             .command::<BindEmail>(
-                target,
+                Address::Directory,
                 mutation_identity().unwrap(),
                 Binding {
-                    account,
-                    consent: Consent {
-                        client: "3".repeat(64),
-                        identity: unknown.clone()
-                    },
-                    address: Some("private@example.test".into())
+                    account: retained,
+                    consent: consent.clone(),
+                    address: Some("same@example.test".into())
                 }
             )
             .await
             .is_err()
     );
-    assert_eq!(
-        runtime
-            .client
-            .query::<LookupAccounts>(target, None, vec![unknown])
-            .await
-            .unwrap()
-            .output,
-        vec![None]
-    );
-    runtime.shutdown().await.unwrap();
+    assert_eq!(captured(&h, account).await, consent);
+    let settings = h.json("/api/notifications/email", &cookie).await;
+    assert_eq!(settings["enabled"], false);
+    assert_eq!(settings["address"], "same@example.test");
+    h.close().await;
 }

@@ -1,10 +1,12 @@
 use super::*;
 use serde_json::Value;
 
-const KEY: &str = "notifications/v3/email/preparation";
+const KEY: &str = "notifications/v4/email/preparation";
 const PREFIX: &str = "notifications/v1/email/preference/";
-const FRAME: usize = 8;
+const LEGACY: &str = "notifications/v2/email/consents/";
+const CANONICAL: &str = "notifications/v3/email/consents/";
 const JOBS: &str = "notifications/v1/email/jobs/";
+const FRAME: usize = 8;
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 pub(crate) struct Summary {
@@ -20,16 +22,17 @@ fn seed(source: &str) -> Summary {
 impl Summary {
     fn absorb(
         &mut self,
-        key: &str,
-        preference: &Value,
-        has_jobs: bool,
+        row: &Row,
+        canonical: Option<String>,
         consent: &Option<Consent>,
     ) -> Result<()> {
         self.digest = blake3::hash(&serde_json::to_vec(&(
             &self.digest,
-            key,
-            preference,
-            has_jobs,
+            row.account,
+            &row.preference,
+            &row.legacy,
+            row.has_jobs,
+            canonical,
             consent,
         ))?)
         .to_hex()
@@ -138,7 +141,25 @@ pub(crate) struct Entry {
     pub enabled: bool,
     pub has_address: bool,
     pub consent: Option<Consent>,
+    pub legacy: Option<LegacyConsent>,
 }
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct LegacyConsent {
+    pub client: String,
+    pub identity: crate::cells::directory::IdentityKey,
+}
+
+#[derive(Serialize)]
+struct Row {
+    account: Uuid,
+    preference: String,
+    legacy: Option<String>,
+    canonical: Option<String>,
+    has_jobs: bool,
+}
+
 #[derive(Deserialize, Serialize)]
 pub(crate) struct Page {
     pub query: Query,
@@ -146,17 +167,30 @@ pub(crate) struct Page {
     pub entries: Vec<Entry>,
     pub next: Option<Uuid>,
 }
-fn account(key: &str) -> Result<Uuid> {
-    let tail = key
-        .strip_prefix(PREFIX)
-        .ok_or(Error::Invalid("Email preference escaped its prefix"))?;
-    let account = Uuid::parse_str(tail)
-        .map_err(|_| Error::Invalid("Retained email preference owner is invalid"))?;
+fn account(key: &str, prefix: &str) -> Result<Uuid> {
+    let tail = key.strip_prefix(prefix).ok_or(Error::SchemaUnavailable)?;
+    let account =
+        Uuid::parse_str(tail).map_err(|_| Error::Invalid("Retained email owner is invalid"))?;
     if account.is_nil() || account.to_string() != tail {
-        return Err(Error::Invalid("Retained email preference owner is invalid"));
+        return Err(Error::Invalid("Retained email owner is invalid"));
     }
     Ok(account)
 }
+
+fn legacy(raw: &Option<String>) -> Result<Option<LegacyConsent>> {
+    let value: Option<LegacyConsent> = raw
+        .as_ref()
+        .map(|raw| serde_json::from_str(raw))
+        .transpose()?;
+    if let Some(value) = &value {
+        value.identity.validate()?;
+        if !hash(&value.client) {
+            return Err(Error::Invalid("Retained email consent source is invalid"));
+        }
+    }
+    Ok(value)
+}
+
 fn job_owners(
     context: &Transaction<'_>,
     after: Option<Uuid>,
@@ -184,37 +218,58 @@ fn job_owners(
     Ok(owners)
 }
 
-fn page(context: &Transaction<'_>, query: Query) -> Result<(Page, Vec<(String, Value, bool)>)> {
+fn page(context: &Transaction<'_>, query: Query) -> Result<(Page, Vec<Row>)> {
     if query.after.is_some_and(|id| id.is_nil()) {
         return Err(Error::Invalid("Email preparation cursor is invalid"));
     }
-    let jobs = job_owners(context, query.after)?;
-    let mut owners = jobs.clone();
-    let after = query.after.map(|id| format!("{PREFIX}{id}"));
-    for (key, _) in context.documents_after::<Value>(PREFIX, after.as_deref(), FRAME + 1)? {
-        owners.insert(account(&key)?);
+    // Merge every owner source. An orphan job could otherwise become deliverable
+    // after a later first opt-in reaches its captured preference version.
+    let job_owners = job_owners(context, query.after)?;
+    let mut owners = job_owners.clone();
+    for prefix in [PREFIX, LEGACY, CANONICAL] {
+        let after = query.after.map(|id| format!("{prefix}{id}"));
+        for (key, _) in context.documents_after::<Value>(prefix, after.as_deref(), FRAME + 1)? {
+            owners.insert(account(&key, prefix)?);
+        }
     }
     let more = owners.len() > FRAME;
     let owners = owners.into_iter().take(FRAME).collect::<Vec<_>>();
     let next = more.then(|| owners.last().copied()).flatten();
-    let mut rows = Vec::with_capacity(owners.len());
     let mut entries = Vec::with_capacity(owners.len());
-    for owner in owners {
-        // An orphan job could otherwise become deliverable after a later first
-        // opt-in reaches its captured preference version.
-        let key = preference_key(owner);
-        let value = context
-            .document::<Value>(&key)?
-            .ok_or(Error::Invalid("Retained email job has no preference owner"))?;
-        let preference: Preference = serde_json::from_value(value.clone())?;
+    let mut rows = Vec::with_capacity(owners.len());
+    for account in owners {
+        let raw = context
+            .raw_document(&preference_key(account))?
+            .ok_or(Error::Invalid("Email consent has no preference owner"))?;
+        let preference: Preference = serde_json::from_str(&raw)?;
+        if preference.version > super::super::MAX_VERSION
+            || preference
+                .address
+                .as_deref()
+                .is_some_and(|address| !valid_address(address))
+        {
+            return Err(Error::Invalid("Retained email preference is invalid"));
+        }
+        let row = Row {
+            account,
+            preference: raw,
+            legacy: context.raw_document(&format!("{LEGACY}{account}"))?,
+            canonical: context.raw_document(&consent_key(account))?,
+            has_jobs: job_owners.contains(&account),
+        };
         entries.push(Entry {
-            account: owner,
+            account,
             preference_version: preference.version,
             enabled: preference.enabled,
             has_address: preference.address.is_some(),
-            consent: context.document(&consent_key(owner))?,
+            consent: row
+                .canonical
+                .as_ref()
+                .map(|raw| serde_json::from_str(raw))
+                .transpose()?,
+            legacy: legacy(&row.legacy)?,
         });
-        rows.push((key, value, jobs.contains(&owner)));
+        rows.push(row);
     }
     let digest = blake3::hash(&serde_json::to_vec(&(
         "crab retained email consent frame v2",
@@ -233,6 +288,51 @@ fn page(context: &Transaction<'_>, query: Query) -> Result<(Page, Vec<(String, V
         rows,
     ))
 }
+
+fn original_mapping(
+    context: &mut Transaction<'_>,
+    account: Uuid,
+    consent: &Consent,
+    raw: &Option<String>,
+    client: &Option<String>,
+) -> Result<()> {
+    let ConsentSource::Original {
+        client: selected, ..
+    } = &consent.source
+    else {
+        return Err(Error::Invalid(
+            "Only reviewed original consent can be migrated",
+        ));
+    };
+    if Some(selected) != client.as_ref() {
+        return Err(Error::Invalid(
+            "Email consent is not from the reviewed original client",
+        ));
+    }
+    let current = consent::owner(context, account, consent)?;
+    if current != consent.binding {
+        return Err(Error::Invalid(
+            "New retained consent must capture its exact existing binding",
+        ));
+    }
+    // This is the private retained-source bridge only. Serving new consent never
+    // queries origins; the immutable old origin proves which subject verified it.
+    let origins = crate::cells::directory::LookupIdentities::execute(context, vec![account])?;
+    if origins.as_slice() != [Some(consent.binding.identity.identity.clone())] {
+        return Err(Error::Invalid(
+            "Retained email identity does not match its original owner",
+        ));
+    }
+    if let Some(legacy) = legacy(raw)?
+        && (legacy.client != *selected || legacy.identity != consent.binding.identity.identity)
+    {
+        return Err(Error::Invalid(
+            "Retained consent conflicts with its exact original companion",
+        ));
+    }
+    Ok(())
+}
+
 pub(crate) struct Inspect;
 impl Read for Inspect {
     const CLASS: &'static str = CLASS;
@@ -294,7 +394,7 @@ impl Mutation for Prepare {
             .to_hex()
             .to_string();
         let receipt_key = format!(
-            "notifications/v3/email/preparation-receipts/{:016x}",
+            "notifications/v4/email/preparation-receipts/{:016x}",
             input.expected_revision
         );
         if let Some(receipt) = context.document::<Receipt>(&receipt_key)? {
@@ -337,32 +437,48 @@ impl Mutation for Prepare {
         {
             return Ok(MutationResult::Rejected(Outcome::Conflict));
         }
-        for (key, value, has_jobs) in rows {
-            let owner = account(&key)?;
+        for row in rows {
+            let owner = row.account;
             crate::cells::directory::accounts::require(context, owner)?;
-            let preference: Preference = serde_json::from_value(value.clone())?;
+            let preference: Preference = serde_json::from_str(&row.preference)?;
+            let existing: Option<Consent> = row
+                .canonical
+                .as_ref()
+                .map(|raw| serde_json::from_str(raw))
+                .transpose()?;
+            let supplied = input
+                .mappings
+                .iter()
+                .find(|mapping| mapping.account == owner);
             let consent = if current.verifying {
-                context
+                let proof = context
                     .document::<Option<Consent>>(&proof_key(owner))?
-                    .ok_or(Error::SchemaUnavailable)?
+                    .ok_or(Error::SchemaUnavailable)?;
+                if supplied.is_some_and(|mapping| mapping.consent != proof) {
+                    return Ok(MutationResult::Rejected(Outcome::Conflict));
+                }
+                proof
+            } else if let Some(existing) = existing {
+                if supplied.is_some_and(|mapping| mapping.consent.as_ref() != Some(&existing)) {
+                    return Ok(MutationResult::Rejected(Outcome::Conflict));
+                }
+                Some(existing)
             } else {
-                input
-                    .mappings
-                    .iter()
-                    .find(|m| m.account == owner)
+                let selected = supplied
                     .ok_or(Error::Invalid(
                         "Every retained email preference needs an explicit consent decision",
                     ))?
                     .consent
-                    .clone()
+                    .clone();
+                if let Some(selected) = &selected {
+                    original_mapping(context, owner, selected, &row.legacy, &current.client)?;
+                }
+                selected
             };
             if let Some(consent) = &consent {
-                if Some(&consent.client) != current.client.as_ref() {
-                    return Err(Error::Invalid(
-                        "Email consent is not from the reviewed original client",
-                    ));
-                }
-                validate_consent(context, owner, consent)?;
+                // Existing canonical bindings are immutable account evidence,
+                // including independent sources and security-retired generations.
+                consent::owner(context, owner, consent)?;
                 exact(
                     context,
                     &consent_key(owner),
@@ -380,12 +496,13 @@ impl Mutation for Prepare {
                 &serde_json::to_value(&consent)?,
                 current.verifying,
             )?;
+            let canonical = context.raw_document(&consent_key(owner))?;
             let summary = if current.verifying {
                 &mut current.verified
             } else {
                 &mut current.captured
             };
-            summary.absorb(&key, &value, has_jobs, &consent)?;
+            summary.absorb(&row, canonical, &consent)?;
         }
         current.after = page.next;
         if current.after.is_none() {
@@ -415,7 +532,7 @@ impl Mutation for Prepare {
     }
 }
 fn proof_key(account: Uuid) -> String {
-    format!("notifications/v2/email/prepared-consents/{account}")
+    format!("notifications/v4/email/prepared-consents/{account}")
 }
 fn exact(context: &Transaction<'_>, key: &str, value: &Value, verify: bool) -> Result<()> {
     match context.document::<Value>(key)? {

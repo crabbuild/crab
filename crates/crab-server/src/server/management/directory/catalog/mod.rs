@@ -112,7 +112,7 @@ async fn legacy(
         .await
         .map_err(app::repository_access_error)?
     {
-        Snapshot::Legacy(source) => Ok(source),
+        Snapshot::Legacy(source) => Ok(*source),
         Snapshot::Prepared(_) => Err(app::Error::Invalid(
             "Catalog already uses account UUIDs; read its preparation receipt",
         )),
@@ -204,12 +204,12 @@ async fn prepare(
                 .cloned()
                 .ok_or(app::Error::Conflict)?;
             server
-                .install_catalog(document)
+                .install_catalog(*document)
                 .await
                 .map_err(|error| app::Error::RepositorySetup(Box::new(error)))?;
             return Ok(Json(receipt));
         }
-        Snapshot::Legacy(raw) => raw,
+        Snapshot::Legacy(raw) => *raw,
     };
     if raw.digest != input.expected_catalog {
         return Err(app::Error::Conflict);

@@ -369,7 +369,7 @@ impl Transfer<'_> {
                 .await,
         )?;
         let reservation = match prepared {
-            PrepareOutcome::Reserved { reservation } => reservation,
+            PrepareOutcome::Reserved { reservation } => *reservation,
             PrepareOutcome::Archived => return Err(Error::Archived),
             PrepareOutcome::Expired => return Err(Error::IssueTransferExpired),
             PrepareOutcome::Conflict => return Err(Error::RequestConflict),

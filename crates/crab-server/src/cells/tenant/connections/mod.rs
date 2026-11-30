@@ -55,6 +55,12 @@ impl Mutation for SetDraft {
         if input.expected_version != version {
             return Ok(MutationResult::Rejected(Change::Conflict));
         }
+        if let Some(previous) = &previous {
+            input
+                .client
+                .validate_replacement(&previous.client)
+                .map_err(Error::Invalid)?;
+        }
         if let Some(previous) = previous
             && previous.name == input.name
             && previous.client == input.client

@@ -36,6 +36,20 @@ Uploaded scan reports live under **Settings → Security** at
 reports; administration controls remain restricted. Crab displays uploaded SARIF
 reports from CI or external scanners and does not run scans automatically.
 
+Account settings show your connected sign-in identities, including retired and
+unavailable methods. Connecting another identity first confirms an existing,
+available OpenID Connect method and then verifies the new provider identity.
+A GitHub session can use an already-connected OpenID Connect method for that
+confirmation; an account without one needs audited administrator recovery.
+Names and email addresses never connect accounts automatically. Local access
+does not use provider identity linking.
+
+An interrupted confirmed request shows its actual server status. **Retry
+completion** replays that saved intent; an uncertain start retry keeps its
+original request and selected methods. Success refreshes the connected identity
+list. Browser coverage in `tests/browser/account-identities.e2e.ts` uses mocked
+HTTP and does not replace native/provider round-trip qualification.
+
 ## Design system
 
 `src/styles/globals.css` owns the theme for both product CSS and Tailwind/shadcn
@@ -101,7 +115,7 @@ Vite proxies `/api` and `/auth` to the local server on port 8788, preserving
 the browser's Host and Origin. For authenticated development, configure Crab's
 `auth.public_url` as `http://127.0.0.1:5175/` and start Vite with
 `npm run dev -- --port 5175 --strictPort`. The exact IdP callback is
-`http://127.0.0.1:5175/auth/callback`. See the
+`http://127.0.0.1:5175/auth/connections/CONNECTION_UUID/callback`. See the
 [local SSO fixture](../../crates/crab-server/deploy/oidc/README.md) for sample users
 and signed group claims. Browser tests use port
 5175, mock transport per scenario, and check both interactions and accessibility.

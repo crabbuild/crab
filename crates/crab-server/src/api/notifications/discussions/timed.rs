@@ -44,7 +44,6 @@ pub(super) async fn list(
     // authorized Repository Cell. The global cutoff is applied in each Cell.
     let candidates = stream::iter(repositories.iter().cloned())
         .map(|repo| {
-            let actor = actor;
             let bound = after.as_ref().map(|cursor| cursor.bound(repo.id));
             async move {
                 let cell = app::repository_cell(server, &repo)?;

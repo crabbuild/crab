@@ -231,6 +231,7 @@ async fn maintenance_denies_all_public_effect_paths_before_authentication_and_ke
                 headers
             })
             .await
+            .unwrap()
             .is_anonymous()
     );
     assert_eq!(

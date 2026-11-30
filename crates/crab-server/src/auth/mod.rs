@@ -10,20 +10,32 @@ mod backchannel_logout;
 pub(crate) mod connections;
 pub(crate) mod deploy_tokens;
 mod git_tokens;
+mod identity_links;
+#[cfg(test)]
+pub(crate) use identity_links::dto::{LinkFailure, LinkRequest, LinkStarted, LinkStatus};
+#[cfg(test)]
+pub(crate) use identity_links::{AccountIdentities, AccountIdentity, IdentityConnection};
 mod http;
+mod notification_email;
 pub(crate) mod personal_tokens;
 pub(crate) mod s3_keys;
 pub(crate) mod scim;
 mod state;
 pub(crate) mod tenant_access;
-mod transport;
 pub(crate) use accounts::AccountState;
 use backchannel_logout::backchannel_logout;
 use git_tokens::{issue_git_token, revoke_git_tokens};
 #[cfg(test)]
+pub(crate) use http::choices::{AuthChoice, AuthChoices};
+#[cfg(test)]
 pub(crate) use http::{SessionIdentity, SessionMode, SessionResponse};
-use http::{callback, login, logout, session};
-pub(crate) use state::GroupEvidence;
+use http::{begin_test, callback, connection_choices, login, logout, session};
+#[cfg(test)]
+pub(crate) use state::BindingContext;
+pub(crate) use state::{
+    AuthenticationEvidence, ConnectionContext, FlowPurpose, GroupEvidence, IdentityContext,
+    IdentitySource, OAuthState, SessionContext, SignInContext, TestFlowContext,
+};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::{AuthProvider, OidcConfig, RepositoryAccess};
@@ -33,14 +45,12 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use crab_storage::{StorageError, Store};
-use openidconnect::{ClientSecret, Nonce, PkceCodeVerifier};
+use openidconnect::{Nonce, PkceCodeVerifier};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio::sync::{Mutex, Semaphore};
-use transport::{DiscoveredOidc, discover};
 
 mod oidc;
-use oidc::Client;
 
 type Key = [u8; 32];
 const FLOW_LIFETIME: Duration = Duration::from_secs(600);
@@ -54,6 +64,10 @@ pub(crate) enum AuthError {
     Suspended,
     #[error("account lifecycle preparation required")]
     PreparationRequired,
+    #[error(
+        "original identity source differs; restore the matching storage root and prepared connection before continuing"
+    )]
+    OriginalSourceMismatch,
     #[error("account state changed")]
     AccountChanged,
     #[error("credential account is missing")]
@@ -70,6 +84,13 @@ pub(crate) enum AuthError {
     Disabled,
     #[error("repository authorization unavailable")]
     Authority(#[source] Box<crate::app::Error>),
+    #[error("native identity authority unavailable")]
+    NativeAuthority(#[from] crate::cells::Error),
+    #[error("session authority verification failed")]
+    SessionVerification {
+        #[source]
+        source: Arc<AuthError>,
+    },
     #[error("identity provider request failed")]
     Provider(#[source] Box<dyn std::error::Error + Send + Sync>),
     #[error("shared identity state storage failed")]
@@ -101,6 +122,11 @@ impl IntoResponse for AuthError {
                 "account_preparation_required",
                 "Complete private account lifecycle preparation before sign-in.",
             ),
+            Self::OriginalSourceMismatch => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "identity_preparation_required",
+                "The identity source changed. An administrator must restore the matching storage root and prepared connection before continuing.",
+            ),
             Self::AccountChanged => (
                 StatusCode::CONFLICT,
                 "account_changed",
@@ -130,6 +156,11 @@ impl IntoResponse for AuthError {
                 StatusCode::NOT_FOUND,
                 "not_enabled",
                 "This feature is not enabled on this server.",
+            ),
+            Self::NativeAuthority(_) | Self::SessionVerification { .. } => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "identity_authority_unavailable",
+                "Sign-in authority is temporarily unavailable. Try again.",
             ),
             Self::Authority(_) => (
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -185,6 +216,7 @@ impl AccountAuthority {
 }
 
 pub(crate) struct Session {
+    context: SessionContext,
     account: uuid::Uuid,
     identity: Identity,
     groups: Vec<String>,
@@ -195,8 +227,50 @@ pub(crate) struct Session {
 }
 
 impl Session {
+    pub(crate) fn new(
+        context: SessionContext,
+        account: uuid::Uuid,
+        identity: Identity,
+        groups: Vec<String>,
+        expires_at: u64,
+        session_key: Key,
+    ) -> Result<Self, AuthError> {
+        let now = now_epoch()?;
+        context.identity.validate_shape()?;
+        context
+            .authentication
+            .validate(context.identity.connection.provider, now)?;
+        let key = crate::cells::directory::IdentityKey {
+            issuer: identity.issuer.clone(),
+            subject: identity.subject.clone(),
+        };
+        key.validate().map_err(|_| AuthError::Invalid)?;
+        let groups = oidc::groups(groups)?;
+        if account.is_nil()
+            || identity.name.is_empty()
+            || identity.name.chars().any(char::is_control)
+            || expires_at <= now
+            || expires_at > context.expires_at_limit(&groups)
+            || context.identity.connection.provider == AuthProvider::GitHub && !groups.is_empty()
+        {
+            return Err(AuthError::Invalid);
+        }
+        Ok(Self {
+            context,
+            account,
+            identity,
+            groups,
+            csrf: openidconnect::CsrfToken::new_random_len(32)
+                .secret()
+                .clone(),
+            expires_at,
+            session_key,
+            revoked: AtomicBool::new(false),
+        })
+    }
     fn active(&self) -> bool {
         !self.account.is_nil()
+            && self.expires_at <= self.context.expires_at_limit(&self.groups)
             && self.expires_at > now_epoch().unwrap_or(u64::MAX)
             && !self.revoked.load(Ordering::Acquire)
     }
@@ -222,18 +296,20 @@ mod principal;
 pub(crate) use principal::Principal;
 
 struct Flow {
-    provider: AuthProvider,
+    provider: connections::provider::ProviderSnapshot,
+    purpose: FlowPurpose,
     nonce: Nonce,
     verifier: PkceCodeVerifier,
-    return_to: String,
     expires_at: u64,
 }
 
 #[derive(Clone)]
 struct AuthState {
+    cells: Arc<crate::cells::CellClient>,
+    public_url: url::Url,
+    original_client: connections::ClientConfig,
     store: Store,
     prefix: String,
-    // Signed token replay reservations survive session-format namespace changes.
     logout_prefix: String,
     account_prefix: String,
     retained_account_prefix: String,
@@ -246,9 +322,10 @@ struct AuthState {
 // Shared verification must not publish a mutable cache entry. A newer check
 // can revoke a cached session while an earlier batch still has waiting callers.
 struct VerifiedSession {
+    context: SessionContext,
+    account: uuid::Uuid,
     account_revision: u64,
     provisioning_revision: u64,
-    account: uuid::Uuid,
     identity: Identity,
     groups: Vec<String>,
     csrf: String,
@@ -256,25 +333,38 @@ struct VerifiedSession {
     git_tokens: Vec<Key>,
 }
 
-type SessionCheck = futures_util::future::BoxFuture<'static, Option<Arc<VerifiedSession>>>;
+type SessionCheck =
+    futures_util::future::BoxFuture<'static, Result<Option<Arc<VerifiedSession>>, Arc<AuthError>>>;
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+enum FlowPhase {
+    AwaitingBrowser,
+    AwaitingProvider,
+    Consumed,
+    LinkCommitting,
+    LinkCompleted,
+    LinkFailed,
+}
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct StoredFlow {
     format: u8,
-    client_binding: Key,
-    provider: AuthProvider,
+    state: OAuthState,
+    provider: connections::provider::ProviderSnapshot,
+    purpose: FlowPurpose,
     nonce: String,
     verifier: String,
-    return_to: String,
     expires_at: u64,
-    consumed: bool,
+    phase: FlowPhase,
 }
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct StoredSession {
     format: u8,
+    context: SessionContext,
     account: uuid::Uuid,
     identity: Identity,
     account_revision: u64,
@@ -291,6 +381,8 @@ struct StoredSession {
 #[serde(deny_unknown_fields)]
 struct IdentitySessionMarker {
     schema_version: u32,
+    connection: uuid::Uuid,
+    context_binding: Key,
     account: uuid::Uuid,
     issuer: String,
     subject: String,
@@ -316,9 +408,6 @@ struct StoredGitToken {
 
 pub(crate) struct Authentication {
     config: OidcConfig,
-    secret: Option<ClientSecret>,
-    http: reqwest::Client,
-    oidc: Option<DiscoveredOidc>,
     sessions: Mutex<HashMap<Key, Arc<Session>>>,
     git_tokens: Mutex<HashMap<Key, Arc<GitToken>>>,
     state: AuthState,
@@ -330,16 +419,54 @@ pub(crate) struct Authentication {
     scim_admission: Semaphore,
     admission: Semaphore,
     logout_admission: Semaphore,
+    #[cfg(test)]
+    link_commit_fault: std::sync::atomic::AtomicU8,
 }
 
 impl Authentication {
     pub(crate) async fn new(
         config: OidcConfig,
         root: &crate::storage_root::StorageRoot,
+        cells: Arc<crate::cells::CellClient>,
     ) -> Result<Self, AuthError> {
         if config.scim_token_file.is_some() && config.provider != AuthProvider::Oidc {
             return Err(AuthError::Invalid);
         }
+        // This metadata identifies the retained client only. Runtime sign-in
+        // resolves tested native connections, never this configuration.
+        let reference = |path: &std::path::Path| -> Result<std::path::PathBuf, AuthError> {
+            if path.is_absolute() {
+                return Ok(path.to_owned());
+            }
+            Ok(std::env::current_dir()
+                .map_err(AuthError::provider)?
+                .join(path))
+        };
+        let issuer = config.issuer.as_str().to_owned();
+        let client_id = config.client_id.clone();
+        let original_client = match config.provider {
+            AuthProvider::Oidc => connections::ClientConfig::Oidc {
+                issuer,
+                client_id,
+                client_secret_file: config
+                    .client_secret_file
+                    .as_deref()
+                    .map(reference)
+                    .transpose()?,
+            },
+            AuthProvider::GitHub => connections::ClientConfig::GitHub {
+                issuer,
+                client_id,
+                client_secret_file: reference(
+                    config
+                        .client_secret_file
+                        .as_deref()
+                        .ok_or(AuthError::Invalid)?,
+                )?,
+                endpoints: config.github.clone().unwrap_or_default(),
+            },
+        };
+        original_client.validate().map_err(|_| AuthError::Invalid)?;
         let scim_key = config
             .scim_token_file
             .as_ref()
@@ -354,7 +481,25 @@ impl Authentication {
                 Ok(blake3::hash(secret.as_bytes()))
             })
             .transpose()?;
+        let path = config.state_key_file.as_ref().ok_or(AuthError::Invalid)?;
+        let secret = std::fs::read(path).map_err(AuthError::provider)?;
+        if secret.len() < 32 {
+            return Err(AuthError::Invalid);
+        }
+        let cursor_key = blake3::derive_key("crab http server state key v1", &secret);
+        let webhook_key = Some(blake3::derive_key(
+            "crab github actions webhook key v1",
+            &secret,
+        ));
+        let mirror_key = Some(blake3::derive_key(
+            "crab git mirror credential key v1",
+            &secret,
+        ));
+        let s3_key = Some(blake3::derive_key("crab s3 access key secret v1", &secret));
         let state = AuthState {
+            cells,
+            public_url: config.public_url.clone(),
+            original_client,
             store: root.store.clone(),
             prefix: root.path(".crab/http-server/v2/auth").to_string(),
             logout_prefix: root.path(".crab/http-server/v1/logout-replays").to_string(),
@@ -365,56 +510,8 @@ impl Authentication {
             require_provisioning: scim_key.is_some(),
             pending_checks: Arc::default(),
         };
-        let secret = config
-            .client_secret_file
-            .as_ref()
-            .map(|path| {
-                let text = std::fs::read_to_string(path).map_err(AuthError::provider)?;
-                let text = text
-                    .strip_suffix("\r\n")
-                    .or_else(|| text.strip_suffix('\n'))
-                    .unwrap_or(&text);
-                if text.is_empty() {
-                    return Err(AuthError::Invalid);
-                }
-                Ok(ClientSecret::new(text.to_owned()))
-            })
-            .transpose()?;
-        let (cursor_key, webhook_key, mirror_key, s3_key) = match &config.state_key_file {
-            Some(path) => {
-                let secret = std::fs::read(path).map_err(AuthError::provider)?;
-                if secret.len() < 32 {
-                    return Err(AuthError::Invalid);
-                }
-                (
-                    blake3::derive_key("crab http server state key v1", &secret),
-                    Some(blake3::derive_key(
-                        "crab github actions webhook key v1",
-                        &secret,
-                    )),
-                    Some(blake3::derive_key(
-                        "crab git mirror credential key v1",
-                        &secret,
-                    )),
-                    Some(blake3::derive_key("crab s3 access key secret v1", &secret)),
-                )
-            }
-            None => (rand::random(), None, None, None),
-        };
-        let http = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(Duration::from_secs(10))
-            .build()
-            .map_err(AuthError::provider)?;
-        let oidc = match config.provider {
-            AuthProvider::Oidc => Some(discover(&config, secret.clone(), &http).await?),
-            AuthProvider::GitHub => None,
-        };
         let auth = Self {
             config,
-            secret,
-            http,
-            oidc,
             sessions: Mutex::new(HashMap::new()),
             git_tokens: Mutex::new(HashMap::new()),
             state,
@@ -426,61 +523,24 @@ impl Authentication {
             scim_admission: Semaphore::new(4),
             admission: Semaphore::new(8),
             logout_admission: Semaphore::new(4),
+            #[cfg(test)]
+            link_commit_fault: std::sync::atomic::AtomicU8::new(0),
         };
         auth.refresh_accounts_prepared().await;
         Ok(auth)
     }
 
-    fn can_sign_up(&self) -> bool {
-        self.oidc.as_ref().is_some_and(|oidc| oidc.can_sign_up)
-    }
-
-    pub(crate) fn is_oidc(&self) -> bool {
-        self.config.provider == AuthProvider::Oidc
-    }
-
-    pub(crate) fn issuer(&self) -> &str {
-        self.config.issuer.as_str()
-    }
-
-    pub(crate) fn configured_client_for_import(
+    #[cfg(test)]
+    pub(crate) async fn replica(
         &self,
-    ) -> Result<connections::ClientConfig, AuthError> {
-        // Tagged configuration reads relative secret paths from the process
-        // working directory. Preserve that reference without copying secrets.
-        let reference = |path: &std::path::Path| -> Result<std::path::PathBuf, AuthError> {
-            if path.is_absolute() {
-                return Ok(path.to_owned());
-            }
-            Ok(std::env::current_dir()
-                .map_err(AuthError::provider)?
-                .join(path))
-        };
-        let issuer = self.issuer().to_owned();
-        let client_id = self.config.client_id.clone();
-        Ok(match self.config.provider {
-            AuthProvider::Oidc => connections::ClientConfig::Oidc {
-                issuer,
-                client_id,
-                client_secret_file: self
-                    .config
-                    .client_secret_file
-                    .as_deref()
-                    .map(reference)
-                    .transpose()?,
-            },
-            AuthProvider::GitHub => connections::ClientConfig::GitHub {
-                issuer,
-                client_id,
-                client_secret_file: reference(
-                    self.config
-                        .client_secret_file
-                        .as_deref()
-                        .ok_or(AuthError::Invalid)?,
-                )?,
-                endpoints: self.config.github.clone().unwrap_or_default(),
-            },
-        })
+        root: &crate::storage_root::StorageRoot,
+        cells: Arc<crate::cells::CellClient>,
+    ) -> Result<Self, AuthError> {
+        Self::new(self.config.clone(), root, cells).await
+    }
+
+    pub(crate) fn original_client(&self) -> &connections::ClientConfig {
+        &self.state.original_client
     }
 
     pub(crate) fn cursor_key(&self) -> [u8; 32] {
@@ -536,18 +596,22 @@ impl Authentication {
         .map_err(AuthError::provider)
     }
 
-    pub async fn principal(&self, headers: &HeaderMap) -> Principal {
+    pub async fn principal(&self, headers: &HeaderMap) -> Result<Principal, AuthError> {
         let Some(token) = cookie_value(headers, self.cookie_name(false)) else {
-            return Principal::anonymous();
+            return Ok(Principal::anonymous());
         };
-        self.load_session(key(token))
-            .await
+        Ok(self
+            .load_session(key(token))
+            .await?
             .map(Principal::user)
-            .unwrap_or(Principal::anonymous())
+            .unwrap_or_else(Principal::anonymous))
     }
 
-    pub(crate) async fn download_principal(&self, session: Key) -> Option<Principal> {
-        self.load_session(session).await.map(Principal::user)
+    pub(crate) async fn download_principal(
+        &self,
+        session: Key,
+    ) -> Result<Option<Principal>, AuthError> {
+        Ok(self.load_session(session).await?.map(Principal::user))
     }
 
     pub fn accepts_mutation(&self, principal: &Principal, headers: &HeaderMap) -> bool {
@@ -598,6 +662,16 @@ fn cookie_value<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
     Some(value)
 }
 
+pub(crate) fn backchannel_logout_path(path: &str) -> bool {
+    let Some(value) = path
+        .strip_prefix("/auth/connections/")
+        .and_then(|p| p.strip_suffix("/backchannel-logout"))
+    else {
+        return false;
+    };
+    uuid::Uuid::parse_str(value).is_ok_and(|id| !id.is_nil() && value == id.to_string())
+}
+
 pub(crate) fn routes() -> axum::Router<std::sync::Arc<crate::server::Server>> {
     use axum::routing::{get, post};
 
@@ -608,14 +682,17 @@ pub(crate) fn routes() -> axum::Router<std::sync::Arc<crate::server::Server>> {
                 .delete(revoke_git_tokens)
                 .layer(axum::extract::DefaultBodyLimit::max(2048)),
         )
+        .merge(identity_links::routes())
         .merge(personal_tokens::routes())
         .merge(s3_keys::routes())
         .route("/api/session", get(session))
-        .route("/auth/login", get(login))
-        .route("/auth/callback", get(callback))
+        .route("/auth/connections", get(connection_choices))
+        .route("/auth/connections/{connection}/login", get(login))
+        .route("/auth/connections/{connection}/callback", get(callback))
+        .route("/auth/connections/{connection}/test", get(begin_test))
         .route("/auth/logout", post(logout))
         .route(
-            "/auth/backchannel-logout",
+            "/auth/connections/{connection}/backchannel-logout",
             post(backchannel_logout).layer(axum::extract::DefaultBodyLimit::max(64 * 1024)),
         )
 }

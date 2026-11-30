@@ -157,7 +157,7 @@ pub(crate) struct PrepareInput {
 #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(tag = "outcome", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum PrepareOutcome {
-    Reserved { reservation: Reservation },
+    Reserved { reservation: Box<Reservation> },
     Missing,
     Conflict,
     Incomplete,
@@ -247,7 +247,7 @@ impl Mutation for Prepare {
         };
         let (repository, _) = identity(context)?;
         Ok(MutationResult::Success(PrepareOutcome::Reserved {
-            reservation: Reservation {
+            reservation: Box::new(Reservation {
                 request: input.request,
                 source: input.source,
                 destination: Destination { repository, number },
@@ -255,7 +255,7 @@ impl Mutation for Prepare {
                 actor: job.actor.clone(),
                 authority,
                 commitment: input.commitment,
-            },
+            }),
         }))
     }
 }

@@ -38,9 +38,7 @@ async fn prepare(
 ) -> app::Result<Json<preparation::Progress>> {
     let _permit = super::super::admit(&server)?;
     let auth = server.auth.as_ref().ok_or(app::Error::NotFound)?;
-    let client = auth
-        .configured_client_for_import()
-        .map_err(|source| app::Error::IdentityAuthority(Box::new(source)))?;
+    let client = auth.original_client().clone();
     let cells = server.cells().ok_or(app::Error::CellUnavailable)?;
     let result = app::command_output(
         cells

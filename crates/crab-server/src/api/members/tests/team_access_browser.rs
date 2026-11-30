@@ -13,21 +13,8 @@ async fn organization_owner_grants_and_revokes_a_team_members_repository_access_
     let h = Harness::new(false).await;
     let (organization, _, member) = bootstrap(&h).await;
     let repo = h.server.repositories.values()[0].clone();
-    let other_admin = h
-        .server
-        .cells()
-        .unwrap()
-        .command::<crate::cells::directory::RegisterAccounts>(
-            crate::cells::Address::Directory,
-            crate::app::mutation_identity().unwrap(),
-            vec![crate::cells::directory::IdentityKey {
-                issuer: h.provider.issuer.clone(),
-                subject: "other-admin".into(),
-            }],
-        )
-        .await
-        .unwrap()
-        .output[0];
+    h.login_identity("other-admin", "Other administrator").await;
+    let other_admin = h.account_id("other-admin").await;
     let catalog = h.server.catalog().unwrap();
     catalog
         .set_members(

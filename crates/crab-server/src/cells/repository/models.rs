@@ -289,3 +289,22 @@ pub(crate) struct RepositoryActor {
     pub authority: crate::auth::ActorAuthority,
     pub attribution: RepositoryAuthor,
 }
+
+impl RepositoryActor {
+    /// Reference a human recipient by account without asserting provider authentication.
+    pub(crate) fn account_recipient(
+        account: uuid::Uuid,
+        name: String,
+    ) -> crate::cells::Result<Self> {
+        let actor = Self {
+            authority: crate::auth::ActorAuthority::Account { account },
+            attribution: RepositoryAuthor {
+                issuer: "urn:crab:account".into(),
+                subject: account.to_string(),
+                name,
+            },
+        };
+        super::actors::validate(&actor)?;
+        Ok(actor)
+    }
+}

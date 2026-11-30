@@ -139,9 +139,11 @@ async fn retained_unscoped_orphans_preserve_raw_bytes_and_exact_owners_across_ch
         previous = Some(event.position().path());
         originals.push((event, bytes, etag.e_tag));
     }
-    let mut document = CatalogDocument::default();
-    document.version = BATCH as u64 + 3;
-    document.membership_audit_head = previous;
+    let mut document = CatalogDocument {
+        version: BATCH as u64 + 3,
+        membership_audit_head: previous,
+        ..Default::default()
+    };
     document
         .organization_audit_heads
         .insert(organization, originals.last().unwrap().0.position());
@@ -291,9 +293,11 @@ async fn canonical_bootstrap_checks_nonempty_audit_and_restart_closes_before_mal
         .write_audit_authority(&event, &bytes, account)
         .await
         .unwrap();
-    let mut document = CatalogDocument::default();
-    document.version = 1;
-    document.membership_audit_head = Some(event.position().path());
+    let document = CatalogDocument {
+        version: 1,
+        membership_audit_head: Some(event.position().path()),
+        ..Default::default()
+    };
     assert!(store.write_document(&document, None).await.unwrap());
     store
         .initialize_canonical_audit_preparation(&token)
@@ -449,9 +453,11 @@ async fn certification_refuses_orphan_companions_wrong_keys_predecessors_and_mis
             .is_err()
     );
     store.root.store.delete(&wrong_key).await.unwrap();
-    let mut document = CatalogDocument::default();
-    document.version = 3;
-    document.membership_audit_head = Some(event(3, None).position().path());
+    let document = CatalogDocument {
+        version: 3,
+        membership_audit_head: Some(event(3, None).position().path()),
+        ..Default::default()
+    };
     assert!(store.write_document(&document, None).await.unwrap());
     assert!(
         store

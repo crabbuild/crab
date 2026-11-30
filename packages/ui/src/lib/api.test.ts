@@ -168,3 +168,23 @@ it("private reads keep independent transports across an account consumer abort",
   await rejected;
   await expect(second).resolves.toMatchObject({ data: { owner: "current" } });
 });
+
+it("null error bodies keep their HTTP status and session refresh behavior", async () => {
+  const browser = new EventTarget();
+  const expired = vi.fn();
+  browser.addEventListener("crab-session-expired", expired);
+  vi.stubGlobal("window", browser);
+  for (const status of [401, 403]) {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => new Response("null", { status })),
+    );
+    await expect(
+      privateRequest("/api/account/identities", new AbortController().signal),
+    ).rejects.toMatchObject({
+      message: `Request failed (${status})`,
+      status,
+    });
+  }
+  expect(expired).toHaveBeenCalledOnce();
+});

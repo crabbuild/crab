@@ -24,12 +24,7 @@ impl Source {
 }
 
 pub(super) fn configured(server: &Server, domain: &'static str) -> app::Result<Source> {
-    let client = server
-        .auth
-        .as_ref()
-        .map(|auth| auth.configured_client_for_import())
-        .transpose()
-        .map_err(|error| app::Error::IdentityAuthority(Box::new(error)))?;
+    let client = server.auth.as_ref().map(|auth| auth.original_client());
     // Bind preparation to the original registration and mounted references.
     // Secret rotation must not copy credentials into reports or migration receipts.
     let fingerprint =
@@ -40,7 +35,7 @@ pub(super) fn configured(server: &Server, domain: &'static str) -> app::Result<S
         None => Source::Local { fingerprint },
         Some(auth) => Source::Provider {
             fingerprint,
-            issuer: auth.issuer().into(),
+            issuer: auth.original_client().issuer().into(),
         },
     })
 }

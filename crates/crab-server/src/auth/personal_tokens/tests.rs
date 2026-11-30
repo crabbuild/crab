@@ -1,3 +1,5 @@
+mod contexts;
+
 use super::*;
 use crate::tests::http::Harness;
 use axum::http::{HeaderMap, header};
@@ -9,7 +11,7 @@ async fn browser_issued_credentials_keep_their_own_lifetime_ownership_and_revoca
     let cookie = h.login().await;
     let mut headers = HeaderMap::new();
     headers.insert(header::COOKIE, cookie.parse().unwrap());
-    let principal = auth.principal(&headers).await;
+    let principal = auth.principal(&headers).await.unwrap();
     let account = principal.account_id().unwrap();
     let (_, issuer) = manager(&h.server, &principal).await.unwrap();
     let created = auth
@@ -30,6 +32,7 @@ async fn browser_issued_credentials_keep_their_own_lifetime_ownership_and_revoca
     assert_eq!(
         auth.verify_personal_token(&created.token)
             .await
+            .unwrap()
             .unwrap()
             .account_id(),
         Some(account)
@@ -55,7 +58,12 @@ async fn browser_issued_credentials_keep_their_own_lifetime_ownership_and_revoca
         .revoke_credential::<StoredToken>(other, id)
         .await
         .unwrap();
-    assert!(auth.verify_personal_token(&created.token).await.is_some());
+    assert!(
+        auth.verify_personal_token(&created.token)
+            .await
+            .unwrap()
+            .is_some()
+    );
     // A long-lived credential survives browser logout, but that browser can
     // no longer issue another credential from its captured request authority.
     auth.remove_session(principal.user_session().unwrap().session_key)
@@ -74,12 +82,22 @@ async fn browser_issued_credentials_keep_their_own_lifetime_ownership_and_revoca
         .await,
         Err(AuthError::AccountChanged)
     ));
-    assert!(auth.verify_personal_token(&created.token).await.is_some());
+    assert!(
+        auth.verify_personal_token(&created.token)
+            .await
+            .unwrap()
+            .is_some()
+    );
     auth.state
         .revoke_credential::<StoredToken>(account, id)
         .await
         .unwrap();
-    assert!(auth.verify_personal_token(&created.token).await.is_none());
+    assert!(
+        auth.verify_personal_token(&created.token)
+            .await
+            .unwrap()
+            .is_none()
+    );
     h.close().await;
 }
 
@@ -94,7 +112,7 @@ async fn captured_browser_authority_cannot_mint_after_account_or_provisioning_re
             let cookie = h.login().await;
             let mut headers = HeaderMap::new();
             headers.insert(header::COOKIE, cookie.parse().unwrap());
-            let principal = auth.principal(&headers).await;
+            let principal = auth.principal(&headers).await.unwrap();
             let account = principal.account_id().unwrap();
             let issuer = if after_manager {
                 Some(manager(&h.server, &principal).await.unwrap().1)
@@ -102,10 +120,18 @@ async fn captured_browser_authority_cannot_mint_after_account_or_provisioning_re
                 None
             };
             if provisioning {
+                let identity = principal.identity().unwrap();
+                let source = crate::cells::directory::identities::Identity {
+                    connection: h.initial_connection().await.connection,
+                    identity: crate::cells::directory::IdentityKey {
+                        issuer: identity.issuer,
+                        subject: identity.subject,
+                    },
+                };
                 for active in [false, true] {
                     managed_version += 1;
                     auth.apply_managed(
-                        &principal.identity().unwrap().subject,
+                        &source,
                         super::super::accounts::Managed {
                             id: managed_id,
                             version: managed_version,
@@ -163,7 +189,7 @@ async fn captured_browser_authority_cannot_mint_after_account_or_provisioning_re
     let cookie = h.login().await;
     let mut headers = HeaderMap::new();
     headers.insert(header::COOKIE, cookie.parse().unwrap());
-    let principal = auth.principal(&headers).await;
+    let principal = auth.principal(&headers).await.unwrap();
     let (_, issuer) = manager(&h.server, &principal).await.unwrap();
     let created = auth
         .create_personal_token(
@@ -176,7 +202,12 @@ async fn captured_browser_authority_cannot_mint_after_account_or_provisioning_re
         )
         .await
         .unwrap();
-    assert!(auth.verify_personal_token(&created.token).await.is_some());
+    assert!(
+        auth.verify_personal_token(&created.token)
+            .await
+            .unwrap()
+            .is_some()
+    );
     let account = principal.account_id().unwrap();
     assert_eq!(
         auth.state
@@ -196,11 +227,12 @@ async fn credential_issuance_requires_the_exact_active_browser_parent() {
     let cookie = h.login().await;
     let mut headers = HeaderMap::new();
     headers.insert(header::COOKIE, cookie.parse().unwrap());
-    let principal = auth.principal(&headers).await;
+    let principal = auth.principal(&headers).await.unwrap();
     let parent = principal.user_session().unwrap();
     assert!(auth.state.session_issuance(parent).await.unwrap().is_some());
     for changed in ["expired", "csrf", "identity", "account", "revoked"] {
         let mut captured = super::super::Session {
+            context: parent.context.clone(),
             account: parent.account,
             identity: parent.identity.clone(),
             groups: parent.groups.clone(),
@@ -229,41 +261,101 @@ async fn credential_issuance_requires_the_exact_active_browser_parent() {
 }
 
 #[tokio::test]
-async fn credentials_with_maximum_accepted_identity_fields_remain_readable() {
-    let h = Harness::new(false).await;
-    let auth = h.server.auth.as_ref().unwrap();
+async fn maximum_character_credential_record_round_trips_and_oversized_writes_leave_no_index() {
+    use crate::auth::account_credentials::CREDENTIAL_RECORD_BYTES;
+    let store =
+        crab_storage::Store::new(std::sync::Arc::new(object_store::memory::InMemory::new()));
+    let fixture = crate::tests::auth::Fixture::new(store).await;
+    let session = fixture.session("alice", [81; 32]);
+    let mut context = session.context.identity.clone();
+    // This is the actual record codec/storage boundary, not a provider or native
+    // authority claim. Issuer/subject honor the native character limits; context
+    // strings exercise conservative UTF-8 bounds independently of live resolution.
+    let callback_prefix = "https://callback.example/";
+    context.connection.callback = format!(
+        "{callback_prefix}{}",
+        "𐐀".repeat(4096 - callback_prefix.chars().count())
+    );
+    context.validate_shape().unwrap();
     let prefix = "https://issuer.example/";
-    let identity = crate::cells::directory::IdentityKey {
-        issuer: format!("{prefix}{}", "🦀".repeat(4096 - prefix.chars().count())),
-        subject: "🦀".repeat(1024),
-    };
-    identity.validate().unwrap();
-    // This exercises the real credential codec/storage boundary. The record
-    // makes no claim that its synthetic digest can authenticate a user.
+    let issuer = format!("{prefix}{}", "𐐀".repeat(4096 - prefix.chars().count()));
+    let subject = "𐐀".repeat(1024);
+    crate::cells::directory::IdentityKey {
+        issuer: issuer.clone(),
+        subject: subject.clone(),
+    }
+    .validate()
+    .unwrap();
     let record = StoredToken {
         format: RECORD_FORMAT,
         id: Uuid::now_v7(),
-        account: h.account_id("alice-id").await,
+        account: fixture.alice.account,
         digest: "f".repeat(64),
-        issuer: identity.issuer,
-        subject: identity.subject,
-        account_name: "🦀".repeat(160),
-        name: "🦀".repeat(100),
-        scopes: [Scope::Repo].into_iter().collect(),
+        scopes: [
+            Scope::Repo,
+            Scope::ReadOrg,
+            Scope::DeleteRepo,
+            Scope::Workflow,
+            Scope::Gist,
+        ]
+        .into_iter()
+        .collect(),
+        issuer,
+        subject,
+        account_name: "𐐀".repeat(160),
+        context,
+        name: "𐐀".repeat(100),
         created_at: 1,
         expires_at: u64::MAX,
-        account_revision: 0,
-        provisioning_revision: 0,
+        account_revision: u64::MAX,
+        provisioning_revision: u64::MAX,
     };
     let encoded = serde_json::to_vec(&record).unwrap();
-    assert!(encoded.len() > 8 * 1024);
-    auth.state.store_credential(&record).await.unwrap();
-    let records = auth
+    assert!(
+        encoded.len() > 32 * 1024 && encoded.len() < CREDENTIAL_RECORD_BYTES,
+        "{}",
+        encoded.len()
+    );
+    fixture.auth.state.store_credential(&record).await.unwrap();
+    let records = fixture
+        .auth
         .state
         .list_credentials::<StoredToken>(record.account)
         .await
         .unwrap();
     assert_eq!(records.len(), 1);
     assert_eq!(serde_json::to_vec(&records[0]).unwrap(), encoded);
-    h.close().await;
+    let mut oversized = record;
+    oversized.id = Uuid::now_v7();
+    oversized.name = "x".repeat(CREDENTIAL_RECORD_BYTES);
+    assert!(matches!(
+        fixture.auth.state.store_credential(&oversized).await,
+        Err(AuthError::Invalid)
+    ));
+    let records = fixture
+        .auth
+        .state
+        .list_credentials::<StoredToken>(oversized.account)
+        .await
+        .unwrap();
+    assert_eq!(records.len(), 1);
+    assert_ne!(records[0].id, oversized.id);
+    let index = object_store::path::Path::from(format!(
+        "{}/{}/{}",
+        fixture.auth.state.prefix,
+        <StoredToken as Credential>::INDEX,
+        oversized.account.simple(),
+    ));
+    assert_eq!(
+        fixture
+            .auth
+            .state
+            .store
+            .list_prefix(&index)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    fixture.close().await;
 }

@@ -122,10 +122,8 @@ fn valid_digest(value: &str) -> bool {
 
 impl Authentication {
     fn account_source(&self) -> Result<String, AuthError> {
-        let source = serde_json::to_vec(&(
-            self.configured_client_for_import()?,
-            self.state.require_provisioning,
-        ))?;
+        let source =
+            serde_json::to_vec(&(self.original_client(), self.state.require_provisioning))?;
         Ok(blake3::Hash::from_bytes(blake3::derive_key(
             "crab account lifecycle preparation source v1",
             &source,

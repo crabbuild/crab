@@ -296,46 +296,6 @@ pub async fn serve(config: Config) -> Result<()> {
     let s3_gateway = config.s3_gateway()?;
     let catalog = CatalogStore::from_config(&config)?;
     let (repositories, catalog_prepared) = initial_catalog(&catalog).await?;
-    let auth = match config.auth.clone() {
-        Some(config) => Some(Authentication::new(config, catalog.root()).await.map_err(
-            |source| crate::Error::Identity {
-                source: Box::new(source),
-            },
-        )?),
-        None => None,
-    };
-    let email = config
-        .notification_email
-        .as_ref()
-        .zip(config.auth.as_ref())
-        .map(|(settings, auth)| email::Sender::new(settings, &auth.public_url))
-        .transpose()?;
-    let (webhook_signing_key, publication_preview_key, allow_private_webhook_http) =
-        if let Some(auth) = &auth {
-            (
-                auth.webhook_key().copied(),
-                blake3::derive_key(
-                    "crab authenticated publication preview signing key v1",
-                    &auth.cursor_key(),
-                ),
-                false,
-            )
-        } else {
-            let peer_key = std::fs::read(&config.cells.peer_private_key)?;
-            (
-                Some(blake3::derive_key(
-                    "crab/local-outbound-webhook-key/v1",
-                    &peer_key,
-                )),
-                blake3::derive_key("crab local publication preview signing key v1", &peer_key),
-                true,
-            )
-        };
-    let webhook_sender = Some(webhooks::Sender::new(
-        &config.outbound_webhooks,
-        webhook_signing_key,
-        allow_private_webhook_http,
-    )?);
     let github_actions = config
         .github_actions
         .as_ref()
@@ -436,6 +396,74 @@ pub async fn serve(config: Config) -> Result<()> {
         }
     };
     let mut node = started.node;
+    // Auth owns the live native client. Any failure after Cell startup must
+    // close that node before the peer transport and Git runtime are dropped.
+    let composition = async {
+        let auth = match config.auth.clone() {
+            Some(config) => Some(
+                Authentication::new(config, catalog.root(), started.client.clone())
+                    .await
+                    .map_err(|source| crate::Error::Identity {
+                        source: Box::new(source),
+                    })?,
+            ),
+            None => None,
+        };
+        let email = config
+            .notification_email
+            .as_ref()
+            .zip(config.auth.as_ref())
+            .map(|(settings, auth)| email::Sender::new(settings, &auth.public_url))
+            .transpose()?;
+        let (webhook_signing_key, publication_preview_key, allow_private_webhook_http) =
+            if let Some(auth) = &auth {
+                (
+                    auth.webhook_key().copied(),
+                    blake3::derive_key(
+                        "crab authenticated publication preview signing key v1",
+                        &auth.cursor_key(),
+                    ),
+                    false,
+                )
+            } else {
+                let peer_key = std::fs::read(&config.cells.peer_private_key)?;
+                (
+                    Some(blake3::derive_key(
+                        "crab/local-outbound-webhook-key/v1",
+                        &peer_key,
+                    )),
+                    blake3::derive_key("crab local publication preview signing key v1", &peer_key),
+                    true,
+                )
+            };
+        let webhook_sender = Some(webhooks::Sender::new(
+            &config.outbound_webhooks,
+            webhook_signing_key,
+            allow_private_webhook_http,
+        )?);
+        Ok::<_, crate::Error>((auth, email, webhook_sender, publication_preview_key))
+    }
+    .await;
+    let (auth, email, webhook_sender, publication_preview_key) = match composition {
+        Ok(composition) => composition,
+        Err(error) => {
+            started.client.close_admission();
+            let closed = node
+                .shutdown(cellar::sdk::ShutdownMode::Preserve)
+                .await
+                .map_err(crate::cells::Error::sdk)
+                .and_then(crate::cells::runtime::finish_shutdown);
+            runtime.shutdown().await;
+            let peers = transport.shutdown().await;
+            if let Err(source) = closed {
+                tracing::error!(%source, "Cell shutdown after authentication startup failure failed");
+            }
+            if let Err(source) = peers {
+                tracing::error!(%source, "Peer shutdown after authentication startup failure failed");
+            }
+            return Err(error);
+        }
+    };
     let cancellation = CancellationToken::new();
     #[cfg(feature = "provider-cdn")]
     let lfs_read_cache = lfs_read_cache(

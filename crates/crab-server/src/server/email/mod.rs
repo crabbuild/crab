@@ -14,10 +14,10 @@ use crate::{
     cells::{
         Address, CellClient,
         directory::{
+            notifications::email::GetConsent,
             notifications::email::{
                 ClaimMail, FinishMail, Job, MailAttempt, MailDestination, MailFinish, MailPending,
             },
-            notifications::email::{Consent, GetConsent},
         },
         repository::{GetIssue, collaboration::watches},
     },
@@ -278,28 +278,14 @@ async fn can_deliver(server: &Server, cells: &CellClient, job: &Job) -> Result<b
     let Some(consent) = consent else {
         return Ok(false);
     };
-    let expected = Consent::original(
-        &auth.configured_client_for_import()?,
-        consent.identity.clone(),
-    )
-    .map_err(Error::Cell)?;
-    if consent != expected
-        || auth
-            .account_suspended(
-                job.id.actor,
-                &consent.identity.issuer,
-                &consent.identity.subject,
-            )
-            .await?
-    {
+    if !auth.notification_consent_active(&consent).await? {
         return Ok(false);
     }
-    let identity = &consent.identity;
     if let Some(source) = job.transfer {
-        return Ok(!auth
-            .account_suspended(job.id.actor, &identity.issuer, &identity.subject)
-            .await?
-            && transfers::still_pending(server, job.repository, source, job.id.actor).await?);
+        return Ok(
+            transfers::still_pending(server, job.repository, source, job.id.actor).await?
+                && auth.notification_consent_active(&consent).await?,
+        );
     }
     if let Some(source) = job.invitation {
         return Ok(crate::auth::tenant_access::account(
@@ -313,7 +299,8 @@ async fn can_deliver(server: &Server, cells: &CellClient, job: &Job) -> Result<b
                 .is_some_and(|current| {
                     current.version == source.version
                         && current.created_at_ms == source.created_at_ms
-                }));
+                })
+            && auth.notification_consent_active(&consent).await?);
     }
     let Some(repo) = server.repositories.by_id(job.repository) else {
         return Ok(false);
@@ -336,14 +323,14 @@ async fn can_deliver(server: &Server, cells: &CellClient, job: &Job) -> Result<b
         let Some(grants) = current_grants(server, &origin).await? else {
             return Ok(false);
         };
-        if !recipient_has_grant(server, &grants, job.id.actor, Some(identity)).await? {
+        if !recipient_has_grant(server, &grants, job.id.actor).await? {
             return Ok(false);
         }
     }
     let Some(grants) = current_grants(server, &repo).await? else {
         return Ok(false);
     };
-    if !recipient_has_grant(server, &grants, job.id.actor, Some(identity)).await? {
+    if !recipient_has_grant(server, &grants, job.id.actor).await? {
         return Ok(false);
     }
     let preference = app::query_output(
@@ -354,9 +341,7 @@ async fn can_deliver(server: &Server, cells: &CellClient, job: &Job) -> Result<b
     if preference.mode == watches::Mode::Muted {
         return Ok(false);
     }
-    Ok(!auth
-        .account_suspended(job.id.actor, &identity.issuer, &identity.subject)
-        .await?)
+    Ok(auth.notification_consent_active(&consent).await?)
 }
 
 #[cfg(test)]

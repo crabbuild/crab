@@ -15,7 +15,7 @@ use crate::{
     cells::{
         self, Address, CellClient,
         directory::{
-            IdentityKey, LookupIdentities, LookupProfiles,
+            LookupProfiles,
             notifications::{
                 Access, Deliver, Delivery, HandlesAt, MAX_RECIPIENTS, Notice, NoticeTarget, Reason,
                 Recipient, ReleaseKind, ResolveHandlesAt,
@@ -217,34 +217,22 @@ async fn publish(
     Ok(())
 }
 
-async fn watched_recipients(
-    client: &CellClient,
+fn watched_recipients(
     scope: &DeliveryScope,
     candidates: Vec<Uuid>,
     reason: Reason,
-) -> Result<Vec<Recipient>> {
-    let identities = app::query_output(
-        client
-            .query::<LookupIdentities>(Address::Directory, None, candidates.clone())
-            .await,
-    )?;
-    if identities.len() != candidates.len() {
-        return Err(Error::CellContract(
-            "Notification group provenance lookup returned an invalid count",
-        ));
-    }
-    Ok(candidates
+) -> Vec<Recipient> {
+    candidates
         .into_iter()
-        .zip(identities)
-        .filter_map(|(actor, identity)| {
-            let access = scope.access(actor, identity.as_ref())?;
+        .filter_map(|actor| {
+            let access = scope.access(actor)?;
             Some(Recipient {
                 actor,
                 reason,
                 access,
             })
         })
-        .collect())
+        .collect()
 }
 
 enum Progress {
@@ -258,7 +246,7 @@ async fn enroll(
     client: &CellClient,
     scope: &DeliveryScope,
     source: FollowSource,
-    candidates: Vec<(Recipient, Option<IdentityKey>)>,
+    candidates: Vec<Recipient>,
 ) -> Result<()> {
     let Some(auth) = server.auth.as_ref() else {
         return Ok(());
@@ -266,18 +254,16 @@ async fn enroll(
     // Group notices can be queued for offline readers. A durable follow
     // requires current signed access evidence for those same accounts.
     let enrolled: Vec<Option<Uuid>> = stream::iter(candidates)
-        .map(|(candidate, identity)| async move {
+        .map(|candidate| async move {
             if !recipient_eligible(server, &scope.grants, candidate.actor).await? {
                 return Ok(None);
             }
             if candidate.access == Access::Direct
-                || if let Some(identity) = identity.as_ref() {
-                    auth.mention_group(&identity.subject, scope.group_grants(identity))
-                        .await?
-                        .is_some_and(|proof| proof.account_id() == candidate.actor)
-                } else {
-                    false
-                }
+                || auth
+                    .mention_group(candidate.actor, scope.group_grants(candidate.actor))
+                    .await
+                    .map_err(|error| Error::IdentityAuthority(Box::new(error)))?
+                    .is_some()
             {
                 Ok::<_, Error>(Some(candidate.actor))
             } else {
@@ -344,7 +330,7 @@ async fn deliver(
                 client,
                 &scope.grants,
                 &notice,
-                watched_recipients(client, scope, candidates, Reason::Subscribed).await?,
+                watched_recipients(scope, candidates, Reason::Subscribed),
             )
             .await?;
         }
@@ -437,24 +423,9 @@ async fn deliver(
     }
     let recipients: Vec<_> = recipients.into_iter().collect();
     for batch in recipients.chunks(MAX_RECIPIENTS) {
-        let identities = app::query_output(
-            client
-                .query::<LookupIdentities>(
-                    Address::Directory,
-                    None,
-                    batch.iter().map(|(actor, _)| *actor).collect(),
-                )
-                .await,
-        )?;
-        if identities.len() != batch.len() {
-            return Err(Error::CellContract(
-                "Notification recipient lookup returned an invalid count",
-            ));
-        }
         let mut candidates = Vec::new();
-        let mut qualified = Vec::new();
-        for (&(actor, reason), identity) in batch.iter().zip(identities) {
-            if let Some(access) = scope.access(actor, identity.as_ref()) {
+        for &(actor, reason) in batch {
+            if let Some(access) = scope.access(actor) {
                 candidates.push(Recipient {
                     actor,
                     reason: if origin.is_some() {
@@ -464,7 +435,6 @@ async fn deliver(
                     },
                     access,
                 });
-                qualified.push((actor, identity));
             }
         }
         if candidates.is_empty() {
@@ -475,7 +445,7 @@ async fn deliver(
                 .query::<watches::Unmuted>(
                     Address::Repository(repo.id),
                     None,
-                    qualified.iter().map(|(actor, _)| *actor).collect(),
+                    candidates.iter().map(|recipient| recipient.actor).collect(),
                 )
                 .await,
         )?;
@@ -486,7 +456,6 @@ async fn deliver(
         }
         let mut recipients: Vec<_> = candidates
             .into_iter()
-            .zip(qualified.into_iter().map(|(_, identity)| identity))
             .zip(unmuted)
             .filter_map(|(candidate, enabled)| enabled.then_some(candidate))
             .collect();
@@ -498,24 +467,14 @@ async fn deliver(
                 return Err(Error::PageChanged);
             }
             let checked: Vec<_> = stream::iter(recipients)
-                .map(|(recipient, identity)| {
+                .map(|recipient| {
                     let destination_grants = &destination_grants;
                     async move {
-                        let allowed = recipient_has_grant(
-                            server,
-                            origin_grants,
-                            recipient.actor,
-                            identity.as_ref(),
-                        )
-                        .await?
-                            && recipient_has_grant(
-                                server,
-                                destination_grants,
-                                recipient.actor,
-                                identity.as_ref(),
-                            )
-                            .await?;
-                        Ok::<_, Error>(allowed.then_some((recipient, identity)))
+                        let allowed = recipient_has_grant(server, origin_grants, recipient.actor)
+                            .await?
+                            && recipient_has_grant(server, destination_grants, recipient.actor)
+                                .await?;
+                        Ok::<_, Error>(allowed.then_some(recipient))
                     }
                 })
                 .buffer_unordered(6)
@@ -532,19 +491,12 @@ async fn deliver(
         if scope.creator.as_ref().is_some_and(|creator| {
             recipients
                 .iter()
-                .any(|(recipient, _)| recipient.actor == creator.actor)
+                .any(|recipient| recipient.actor == creator.actor)
         }) && !scope.current(server, repo).await?
         {
             return Ok(Progress::Ready(None));
         }
-        publish(
-            server,
-            client,
-            &scope.grants,
-            &notice,
-            recipients.iter().map(|(recipient, _)| *recipient).collect(),
-        )
-        .await?;
+        publish(server, client, &scope.grants, &notice, recipients.clone()).await?;
         if let Some(source) = event.follow {
             enroll(server, repo, client, scope, source, recipients).await?;
         }
@@ -587,7 +539,7 @@ async fn deliver_release(
                 client,
                 &scope.grants,
                 &notice,
-                watched_recipients(client, scope, candidates, Reason::Release).await?,
+                watched_recipients(scope, candidates, Reason::Release),
             )
             .await?;
         }
@@ -618,7 +570,7 @@ pub(crate) async fn drain_repository(server: &Server, repo: &Repository) -> Resu
     }
     let grants = current_grants(server, repo).await?;
     let roster = match (server.auth.as_ref(), grants.as_ref()) {
-        (Some(auth), Some(snapshot)) => {
+        (Some(_), Some(snapshot)) => {
             let mut members = snapshot.members.clone();
             if let Some(access) = &snapshot.organization {
                 members.extend(
@@ -656,14 +608,9 @@ pub(crate) async fn drain_repository(server: &Server, repo: &Repository) -> Resu
             // current verified repository grant. No background session is used.
             Some(DeliveryScope {
                 grants: snapshot.clone(),
-                issuer: auth.issuer().to_owned(),
                 direct: ids,
                 revision: snapshot.revision,
-                groups: if auth.is_oidc() {
-                    snapshot.groups.clone()
-                } else {
-                    Vec::new()
-                },
+                groups: snapshot.groups.clone(),
                 creator,
             })
         }

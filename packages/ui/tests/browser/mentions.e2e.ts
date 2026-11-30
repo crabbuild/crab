@@ -191,7 +191,7 @@ test("the private inbox links to the source and persists read state", async ({
       json: {
         authenticated: true,
         account: "01900000-0000-7000-8000-000000000502",
-        mode: "oidc",
+        mode: "account",
         user: { issuer: "fixture", subject: "bob", name: "Bob" },
         csrf: "csrf",
       },

@@ -71,7 +71,7 @@ impl CreatePullReview {
                 "repository pull review submission has no review",
             ))?;
             return Ok(MutationResult::Success(CreatePullReviewOutcome::Created(
-                record,
+                Box::new(record),
             )));
         }
         if locks::blocked(
@@ -223,7 +223,7 @@ impl CreatePullReview {
             webhooks::ReviewAction::Submitted,
         )?;
         Ok(MutationResult::Success(CreatePullReviewOutcome::Created(
-            record,
+            Box::new(record),
         )))
     }
 }
@@ -293,7 +293,7 @@ impl Mutation for UpdatePullReview {
             )?;
         }
         Ok(MutationResult::Success(UpdatePullReviewOutcome::Updated(
-            record,
+            Box::new(record),
         )))
     }
 }

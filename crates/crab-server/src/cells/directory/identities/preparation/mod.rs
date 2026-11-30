@@ -18,6 +18,23 @@ pub(crate) struct Progress {
     pub complete: bool,
 }
 
+impl Progress {
+    /// Digest the completed original registration without mutable audit metadata.
+    pub(crate) fn completed_digest(&self) -> Result<[u8; 32]> {
+        if !self.complete {
+            return Err(Error::Invalid("Identity source preparation is incomplete"));
+        }
+        if self.connection.is_nil() || !(1..=MAX_VERSION).contains(&self.connection_version) {
+            return Err(Error::Invalid("Identity source preparation is invalid"));
+        }
+        self.client.validate().map_err(Error::Invalid)?;
+        Ok(blake3::derive_key(
+            "crab prepared original identity source v1",
+            &serde_json::to_vec(&(self.connection, self.connection_version, &self.client))?,
+        ))
+    }
+}
+
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Input {

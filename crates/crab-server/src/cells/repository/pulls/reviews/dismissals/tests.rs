@@ -90,7 +90,7 @@ async fn review(cell: &RepositoryCell, name: &str, state: ReviewState) -> PullRe
     else {
         panic!("review rejected")
     };
-    review
+    *review
 }
 fn input(review: &PullReviewRecord) -> Input {
     Input {

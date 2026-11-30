@@ -1,3 +1,10 @@
+pub(crate) mod lifecycle;
+pub(crate) mod management;
+pub(crate) mod provider;
+pub(crate) use lifecycle::{
+    EffectiveEndpoints, OidcTokenAuth, ProtocolCapabilities, RuntimeSnapshot, TestEvidence,
+};
+
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -49,6 +56,17 @@ impl ClientConfig {
         match self {
             Self::Oidc { issuer, .. } | Self::GitHub { issuer, .. } => issuer,
         }
+    }
+
+    pub(crate) fn validate_replacement(&self, previous: &Self) -> Result<(), &'static str> {
+        // Fixed bindings identify (connection, issuer, subject). Reinterpreting
+        // that namespace through another protocol could reuse an unrelated account.
+        if std::mem::discriminant(self) != std::mem::discriminant(previous) {
+            return Err(
+                "Connection protocol is immutable; create a new connection UUID to change it",
+            );
+        }
+        Ok(())
     }
 
     pub(crate) fn validate(&self) -> Result<(), &'static str> {

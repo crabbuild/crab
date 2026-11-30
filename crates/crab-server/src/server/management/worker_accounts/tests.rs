@@ -22,27 +22,110 @@ fn frame(report: &Value, actor: Uuid) -> Value {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn private_worker_preparation_requires_registered_accounts_and_keeps_publication_and_catalog_data()
+async fn an_unenrolled_retained_worker_remains_unchanged_and_cannot_create_an_origin_after_preparation()
  {
     let h = crate::tests::http::Harness::new(false).await;
+    let cells = h.server.cells().unwrap();
+    let actor = h.account_id("alice-id").await;
+    let repository = h.server.repositories.values()[0].id;
+    let issuer = h.server.auth.as_ref().unwrap().original_client().issuer();
+    let old = legacy(
+        native::Kind::ActiveMerge,
+        repository,
+        1,
+        issuer,
+        "retained-unenrolled-worker",
+    );
+    cells
+        .command::<Seed>(
+            repository,
+            app::mutation_identity().unwrap(),
+            SeedInput {
+                kind: native::Kind::ActiveMerge,
+                rows: vec![(1, old.clone())],
+            },
+        )
+        .await
+        .unwrap();
+    let query = json!({"kind":"active_merge","after":null});
+    let revision = cells
+        .query::<GetDirectoryRevision>(Address::Directory, None, ())
+        .await
+        .unwrap()
+        .output;
+    let catalog = h.server.catalog().unwrap().load().await.unwrap().0;
+    let (status, missing) = request(&h.server, "POST", repository, "", query).await;
+    assert_eq!(status, StatusCode::OK, "{missing}");
+    assert_eq!(
+        missing["issues"],
+        json!([{"pull":1,"kind":"missing_account"}])
+    );
+    assert_eq!(
+        request(&h.server, "PUT", repository, "", frame(&missing, actor))
+            .await
+            .0,
+        StatusCode::BAD_REQUEST
+    );
+    let identity = crate::cells::directory::IdentityKey {
+        issuer: issuer.into(),
+        subject: "retained-unenrolled-worker".into(),
+    };
+    assert!(matches!(
+        cells
+            .command::<RegisterAccounts>(
+                Address::Directory,
+                app::mutation_identity().unwrap(),
+                vec![identity.clone()]
+            )
+            .await,
+        Err(crate::cells::Error::Invalid(_))
+    ));
+    assert_eq!(
+        cells
+            .query::<LookupAccounts>(Address::Directory, None, vec![identity])
+            .await
+            .unwrap()
+            .output,
+        vec![None]
+    );
+    assert_eq!(
+        cells
+            .query::<GetDirectoryRevision>(Address::Directory, None, ())
+            .await
+            .unwrap()
+            .output,
+        revision
+    );
+    assert_eq!(
+        cells
+            .query::<Raw>(
+                repository,
+                None,
+                native::Query {
+                    kind: native::Kind::ActiveMerge,
+                    after: None
+                }
+            )
+            .await
+            .unwrap()
+            .output,
+        vec![old]
+    );
+    assert_eq!(h.server.catalog().unwrap().load().await.unwrap().0, catalog);
+    h.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn private_worker_preparation_requires_registered_accounts_and_keeps_publication_and_catalog_data()
+ {
+    let h =
+        crate::tests::http::Harness::with_retained_accounts(false, &["retained-unenrolled-worker"])
+            .await;
     let cookie = h.login().await;
     let server = &h.server;
     let cells = server.cells().unwrap();
-    let issuer = server.auth.as_ref().unwrap().issuer();
-    let actors = app::query_output(
-        cells
-            .query::<LookupAccounts>(
-                Address::Directory,
-                None,
-                vec![crate::cells::directory::IdentityKey {
-                    issuer: issuer.into(),
-                    subject: "alice-id".into(),
-                }],
-            )
-            .await,
-    )
-    .unwrap();
-    let actor = actors[0].unwrap();
+    let issuer = server.auth.as_ref().unwrap().original_client().issuer();
+    let actor = h.account_id("alice-id").await;
     let repository = server
         .repositories
         .get(&("team".into(), "private".into()))
@@ -67,43 +150,7 @@ async fn private_worker_preparation_requires_registered_accounts_and_keeps_publi
         )
         .await
         .unwrap();
-    let revision = cells
-        .query::<GetDirectoryRevision>(Address::Directory, None, ())
-        .await
-        .unwrap()
-        .output;
-    let (status, missing) = request(server, "POST", repository, "", query.clone()).await;
-    assert_eq!(status, StatusCode::OK, "{missing}");
-    assert_eq!(
-        missing["issues"],
-        json!([{"pull":1,"kind":"missing_account"}])
-    );
-    assert_eq!(
-        request(server, "PUT", repository, "", frame(&missing, actor))
-            .await
-            .0,
-        StatusCode::BAD_REQUEST
-    );
-    assert_eq!(
-        cells
-            .query::<GetDirectoryRevision>(Address::Directory, None, ())
-            .await
-            .unwrap()
-            .output,
-        revision
-    );
-    let account = cells
-        .command::<RegisterAccounts>(
-            Address::Directory,
-            app::mutation_identity().unwrap(),
-            vec![crate::cells::directory::IdentityKey {
-                issuer: issuer.into(),
-                subject: "retained-unenrolled-worker".into(),
-            }],
-        )
-        .await
-        .unwrap()
-        .output[0];
+    let account = h.retained_account_id("retained-unenrolled-worker").await;
     let (status, ready) = request(server, "POST", repository, "", query.clone()).await;
     assert_eq!(status, StatusCode::OK, "{ready}");
     assert_eq!(ready["issues"], json!([]));
@@ -181,6 +228,7 @@ async fn worker_recovery_refuses_foreign_issuers_and_never_reassigns_a_bound_acc
         .unwrap()
         .principal(&headers)
         .await
+        .unwrap()
         .account_id()
         .unwrap();
     let repository = server
@@ -221,7 +269,7 @@ async fn worker_recovery_refuses_foreign_issuers_and_never_reassigns_a_bound_acc
     );
     let unknown = Uuid::now_v7();
     old["account"] = json!(unknown);
-    old["actor"]["issuer"] = json!(server.auth.as_ref().unwrap().issuer());
+    old["actor"]["issuer"] = json!(server.auth.as_ref().unwrap().original_client().issuer());
     cells
         .command::<Seed>(
             repository,

@@ -571,9 +571,17 @@ branch/blob conflicts authoritative.
 
 ## SSO and repository access
 
-Browser login supports a generic OpenID Connect provider. Configure a dedicated
-client with a tenant/realm-specific issuer, Crab's external root URL and
-`https://YOUR_CRAB_HOST/auth/callback` as the exact redirect URI. For example:
+The connection-aware OIDC/GitHub runtime is staged source, not a qualified release.
+Private operators store a native platform draft, complete an actual browser
+protocol test, then activate that exact revision. The dedicated sign-in page lists
+only active redacted choices from `GET /auth/connections`; it does not accept an
+issuer or endpoint from browser input. Tenant-owned SSO activation and scoped
+SCIM remain later phases.
+
+Use the exact UUID callback
+`https://YOUR_CRAB_HOST/auth/connections/CONNECTION_UUID/callback` for that
+registration. `[auth]` retains application origin/key references and the exact
+original-client migration metadata; it no longer selects a live provider. For example:
 
 ```toml
 [auth]
@@ -585,20 +593,29 @@ client_secret_file = "/run/secrets/crab/oidc-client-secret"
 state_key_file = "/run/secrets/crab/state-key"
 ```
 
-IdP configuration belongs to the deployment's server TOML, rather than a
-repository settings page. Restart the server after changing it. For local
-browser login, use the [Keycloak development fixture](deploy/oidc/README.md),
-which imports a public PKCE client, sample users and signed group claims.
+Keep the same canonical root origin, forwarded Host, persistent state key and
+mounted material across replicas. `state_key_file` is required even for loopback
+authentication. Use the [operator cutover sequence](../../crab/docs/architecture/crab-server-identity-preparation.md#platform-connection-runtime-cutover-staged)
+for draft/test/activation bodies, source qualification and explicit credential
+reissuance. Changing TOML does not activate a draft; activation rereads mounted
+secret material and the tested endpoint contract. The test flow records evidence
+without enrolling an account or issuing a session.
+
+The [Keycloak development fixture](deploy/oidc/README.md), image and chart need
+separate callback/bootstrap/upgrade validation for this UUID runtime. Existing
+single-provider deployment instructions are not Phase 5/7 qualification.
 
 Keep secrets outside the repository. The existing OIDC flow verifies the signing
 key, issuer, audience/authorized party, expiry, nonce and PKCE exchange. Identity
-is the provider's stable subject, qualified by the issuer; an email, display name
-or group label never becomes a user identity.
+uses an exact native connection/issuer/subject binding to a stable account UUID;
+an email, display name or matching issuer/subject on another connection never
+links accounts or grants repository access.
 
 In **Settings → Members**, keep explicit individual grants and add **SSO group
 access** grants. Map the provider's group IDs or full paths to the signed ID
 token's `groups` array. Matching is exact and case-sensitive. Individual and
-group grants combine using the highest of Read, Triage, Write and Admin. These
+group grants combine using the highest of Read, Triage, Moderate, Write, Maintain
+and Admin. These
 repository grants do not confer organization ownership or team administration.
 The administration UI remains unavailable to repository Git credentials.
 
@@ -623,15 +640,19 @@ its optional ID-token claim. Configure the provider to actually include the clai
 
 Missing groups grant no group access. Malformed or oversized membership lists
 fail sign-in; distributed or overage claims grant no group access, and Crab never follows their
-supplied URLs. No automatic member, organization or native-team provisioning is
-performed. Assignee/reviewer candidate lists still use the explicit individual
-repository roster. The deployment currently has one configured identity issuer.
+supplied URLs. Signed login claims do not create organization membership or
+native teams; explicit SCIM synchronization is separate. Assignee/reviewer candidate lists still use the explicit individual
+repository roster. Retained group ACLs consume only current signed evidence from
+the positively qualified original OIDC connection. An independent platform
+connection cannot supply that original SCIM/group authority, even with equal
+claims. UUID-global operator holds remain account-wide.
 
 ACL edits apply at the next authorization check, including existing Git tokens.
 IdP membership in an established session is a signed snapshot: sessions carrying
 groups last at most **15 minutes**, bounded further by ID-token expiry. A new
-login refreshes the groups; the existing subject-based back-channel logout can
-revoke sessions and their Git tokens sooner. This does not claim instantaneous
+login refreshes the groups; connection-qualified back-channel logout at
+`/auth/connections/CONNECTION_UUID/backchannel-logout` can revoke that
+connection's sessions and Git tokens sooner. This does not claim instantaneous
 IdP synchronization or atomic cancellation of already-admitted Cell mutations.
 Keep at least one individual administrator; a group administrator cannot remove
 the last one.

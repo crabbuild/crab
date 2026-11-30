@@ -545,12 +545,13 @@ async fn publication_replays_a_retired_issue_with_its_comments_and_moderation() 
     else {
         panic!("destination did not reserve the issue")
     };
+    let reservation = *reservation;
     let target = reservation.destination;
     assert_eq!(target.number, prior.number + 1);
     assert_eq!(
         mutate::<Prepare>(&destination, reserve()).await,
         PrepareOutcome::Reserved {
-            reservation: reservation.clone()
+            reservation: Box::new(reservation.clone())
         }
     );
     assert!(
@@ -788,6 +789,7 @@ async fn issue_transfer_alarm_publishes_the_reserved_number_after_restart() {
     let PrepareOutcome::Reserved { reservation } = outcome else {
         panic!("{outcome:?}");
     };
+    let reservation = *reservation;
     let number = reservation.destination.number;
     assert_eq!(number, previous.number + 1);
     assert_eq!(

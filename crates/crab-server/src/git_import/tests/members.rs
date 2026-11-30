@@ -1,12 +1,5 @@
 use super::*;
-use crate::{
-    cells::{
-        Address,
-        directory::{IdentityKey, RegisterAccounts},
-    },
-    git_import::workflow::reserve_destination,
-    tests::http::organizations::bootstrap,
-};
+use crate::{git_import::workflow::reserve_destination, tests::http::organizations::bootstrap};
 use reqwest::Method;
 
 #[tokio::test(flavor = "multi_thread")]
@@ -20,19 +13,8 @@ async fn member_import_preserves_destination_policy_and_creator_during_owner_rec
         .await
         .unwrap();
     let (organization, alice_actor, bob_actor) = bootstrap(&h).await;
-    let cells = h.server.cells().unwrap();
-    let peer_actor = cells
-        .command::<RegisterAccounts>(
-            Address::Directory,
-            app::mutation_identity().unwrap(),
-            vec![IdentityKey {
-                issuer: h.provider.issuer.clone(),
-                subject: "outsider-id".into(),
-            }],
-        )
-        .await
-        .unwrap()
-        .output[0];
+    h.login_identity("outsider-id", "Peer").await;
+    let peer_actor = h.account_id("outsider-id").await;
     let alice = h.login().await;
     *h.provider.mode.lock().await = "member".into();
     let bob = h.login().await;
@@ -114,7 +96,7 @@ async fn member_import_preserves_destination_policy_and_creator_during_owner_rec
     let auth = h.server.auth.as_ref().unwrap();
     let mut headers = axum::http::HeaderMap::new();
     headers.insert(axum::http::header::COOKIE, alice.parse().unwrap());
-    let principal = auth.principal(&headers).await;
+    let principal = auth.principal(&headers).await.unwrap();
     let account = ImportAccount::resolve(&h.server, &principal, Some(organization))
         .await
         .unwrap();
@@ -154,7 +136,7 @@ async fn member_import_preserves_destination_policy_and_creator_during_owner_rec
     .await
     .unwrap();
     headers.insert(axum::http::header::COOKIE, bob.parse().unwrap());
-    let principal = auth.principal(&headers).await;
+    let principal = auth.principal(&headers).await.unwrap();
     let member = ImportAccount::resolve(&h.server, &principal, Some(organization))
         .await
         .unwrap()

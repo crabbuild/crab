@@ -182,10 +182,7 @@ async fn account_requests_are_versioned_and_do_not_follow_display_names() {
     renamed.requested = false;
     assert!(matches!(
         write::<SetReviewRequest>(&cell, renamed).await,
-        Outcome::Applied(Request {
-            state: State::Cancelled,
-            ..
-        })
+        Outcome::Applied(request) if request.state == State::Cancelled
     ));
     assert_eq!(stored(&cell, "Bob").await.state, State::Cancelled);
     assert!(matches!(

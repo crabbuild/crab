@@ -143,24 +143,14 @@ async fn bulk_outside_removal_is_current_atomic_and_recoverable() {
         record["owner"].as_str().unwrap()
     );
     let second_id = Uuid::parse_str(record["id"].as_str().unwrap()).unwrap();
-    let outside_accounts =
-        f.h.server
-            .cells()
-            .unwrap()
-            .command::<crate::cells::directory::RegisterAccounts>(
-                crate::cells::Address::Directory,
-                crate::app::mutation_identity().unwrap(),
-                ["visiting-engineer", "retained-account"]
-                    .into_iter()
-                    .map(|subject| crate::cells::directory::IdentityKey {
-                        issuer: f.h.provider.issuer.clone(),
-                        subject: subject.into(),
-                    })
-                    .collect(),
-            )
-            .await
-            .unwrap()
-            .output;
+    let mut outside_accounts = Vec::new();
+    for (subject, name) in [
+        ("visiting-engineer", "Visiting engineer"),
+        ("retained-account", "Retained account"),
+    ] {
+        f.h.login_identity(subject, name).await;
+        outside_accounts.push(f.h.account_id(subject).await);
+    }
     let state = f.h.json(&second, &f.alice).await;
     repository_write(
         &f.h,

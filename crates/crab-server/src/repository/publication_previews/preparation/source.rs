@@ -54,14 +54,13 @@ async fn entry(store: &Store, layout: &StoreLayout<Store>, plan: String) -> Resu
         }
     }
 
-    if let (Some(intent), Some(terminal)) = (&intent, &committed) {
-        if intent.activation_id() != terminal.activation_id()
-            || intent.transaction() != terminal.transaction()
-        {
-            return Err(Error::Invalid(
-                "Publication terminal receipt belongs to another exact intent",
-            ));
-        }
+    if let (Some(intent), Some(terminal)) = (&intent, &committed)
+        && (intent.activation_id() != terminal.activation_id()
+            || intent.transaction() != terminal.transaction())
+    {
+        return Err(Error::Invalid(
+            "Publication terminal receipt belongs to another exact intent",
+        ));
     }
     let activation = committed
         .as_ref()

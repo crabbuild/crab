@@ -42,7 +42,7 @@ and migration limitations.
    turns S3 off with `s3_access` in its repository policy, which admission
    reads as `app::Membership::s3_access`.
 3. `crates/crab-server/src/app.rs` — `admit / repository`: request repository/principal boundary and error mapping.
-4. `crates/crab-server/src/auth/mod.rs` — `Authentication`: identity and configuration; `auth/principal/` owns account-bound credentials and credential ceilings; `auth/state.rs` owns durable sessions, `auth/http/mod.rs` owns login/session endpoints, and `auth/transport.rs` bounds provider requests.
+4. `crates/crab-server/src/auth/mod.rs` — `Authentication`: identity and configuration; `auth/principal/` owns account-bound credentials and credential ceilings; `auth/state/` owns durable sessions, `auth/http/mod.rs` owns login/session endpoints, and `auth/transport.rs` bounds provider requests.
    `auth/personal_tokens/` owns account-bound personal access tokens for
    GitHub clients: issue, list, and revoke from a browser session only, and
    verification against the account revision pinned at issuance. Tokens
@@ -83,22 +83,39 @@ and migration limitations.
    administration. Tenant checks precede native receipt replay.
    `cells/organization/tenant.rs` owns the immutable customer binding and
    Organization audit; private binding checks Tenant administration first.
-   A later source packet caps shared repository admission/discovery with active
-   Tenant accounts; it remains unqualified. Organization HTTP authority now takes
-   its organization UUID and applies the same cap; UUID lifecycle/transfer and
-   discovery checks are also unqualified source. Tenant SSO, machine approvals,
-   delivery and complete execution-time enforcement follow the identity plan.
-   Do not infer enterprise or multi-provider support from this partial layer.
-   `auth/connections/` owns shared OIDC/GitHub draft configuration. Directory reserves
-   immutable platform/tenant ownership of each connection UUID and stores platform
-   drafts/audit; Tenant stores its drafts/audit. Private connection commands and
-   configured-client import do not enable login or replace the current client.
-   `cells/directory/identities/` owns prepared connection-qualified account
-   bindings and operator audit. Private `identities` commands are explicit
-   migration/recovery, not browser linking or current credential revocation.
-   `identities/preparation/mod.rs` owns the bounded retained-source copy and its
-   new-origin fence. The source client remains immutable through cutover;
-   do not bypass that fence with ordinary account registration.
+   Tenant availability and active-account eligibility cap shared repository,
+   organization, discovery and lifecycle admission. Required tenant SSO,
+   machine approvals and complete worker trust enforcement remain later gates;
+   see the identity plan and progress ledger before making support claims.
+   `auth/connections/` owns configured OIDC/GitHub clients, bounded provider
+   transport and tested runtime snapshots. Directory reserves immutable
+   platform/tenant ownership of each connection UUID. Platform test/activate/
+   disable and revision-bound login use native runtime authority; Tenant drafts
+   remain private configuration until tenant policy is implemented.
+   `auth/http/connection_routes.rs` exposes paginated platform login choices;
+   connection-specific callbacks validate the saved revision and opaque state
+   before exchange. Sessions and derived credentials retain qualified bindings,
+   source and runtime evidence; authority outages propagate rather than becoming
+   anonymous access. No configured-single-client runtime fallback remains.
+   `cells/directory/identities/` owns immutable qualified account bindings,
+   current incarnations and audit. `auth/identity_links/` composes the one durable
+   flow for public linking: fresh authentication through an existing same-account
+   OIDC binding, then target identity possession. GitHub-only accounts require
+   audited private operator recovery. Email, display names and GitHub OAuth never
+   substitute for signed OIDC authentication time. Uncertain commits preserve the
+   exact native input and transport identity; current own-account result reads
+   recover facts without adopting a newer session or authority revision.
+   `identities/preparation/mod.rs` owns bounded retained-source preparation and
+   its new-origin fence. `auth/accounts/original_source/` binds the original
+   client and every retained authority namespace to its physical storage target.
+   Serving never enrolls an identity from an ordinary read or retargets that
+   certificate. Original-only SCIM/group authority remains separate from future
+   tenant/connection-scoped provisioning.
+   `auth/backchannel_logout/` owns verified source-qualified logout and action
+   proof retirement. The prepared original source retains the shipped v1 replay
+   reservation; independent connections have qualified replay keys. Completed
+   logout reservations survive session-format changes and cannot retire fresh
+   sessions or proof on duplicate delivery. No fallback lookup joins namespaces.
    `catalog/identity/mod.rs` owns retained subject/owner inventory. Private catalog
    preflight reads current Directory origins and checks archived account UUIDs;
    it never creates accounts or grants. Include transfers and deleted/retained
@@ -187,8 +204,11 @@ owns the reserved ref and leases the target, prospective parent, and PR head.
 in the native transaction that writes the source activity. `server/mentions.rs` expands current eligible
 recipients and delivers to the Directory inbox before acknowledging the event.
 `api/notifications/` rechecks access before exposing source links or titles.
-`cells/directory/notifications/email.rs` owns the verified address binding,
-versioned opt-in, and transactional email queue. `server/email.rs` rechecks
+`cells/directory/notifications/email/` owns verified address binding,
+versioned opt-in, and the transactional email queue. Its consent owner pins native
+connection/binding facts and independent lifecycle revisions; private preparation
+alone converts retained original consent without changing source bytes.
+`server/email/mod.rs` rechecks
 current delivery authority and sends generic inbox links with durable
 provider idempotency keys. `server/email/transfers.rs` discovers committed
 personal transfer offers from the catalog. Directory receipts fence replay,
@@ -563,6 +583,11 @@ private initialization; serving never creates its schema implicitly. HTTP author
 Cell error mapping stay in `src/app.rs`. No previous-runtime readers or serving-time
 catalog/session migration paths are supported. Private catalog preparation alone
 reads retained schema 3; ordinary serving refuses it.
+`packages/ui/src/lib/api.ts` owns the shared fetch/error/timing policy and its
+private transport loader. Current-account views inject `privateRequest` into
+`useRequest`; the account-keyed application Fragment resets local state but
+cannot partition a globally shared pending transport. Keep public profile and
+author-completion sharing separate from private account reads.
 
 `github/` owns the GitHub-compatible REST (`/api/v3`) and GraphQL
 (`/api/graphql`) surfaces that GitHub clients such as `gh` use. `native.rs`

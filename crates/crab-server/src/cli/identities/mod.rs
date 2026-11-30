@@ -83,6 +83,13 @@ pub(super) enum Command {
     },
     /// Read the durable source and progress of retained-account preparation.
     Preparation,
+    /// Inspect the original lifecycle and SCIM namespace's qualified connection.
+    OriginalLifecycleSource,
+    /// Qualify the reviewed original lifecycle namespace without enabling sign-in.
+    QualifyOriginalLifecycleSource {
+        #[arg(long)]
+        input_file: PathBuf,
+    },
     /// Store platform connection configuration without enabling sign-in.
     SetPlatformConnection {
         #[arg(long)]
@@ -109,7 +116,40 @@ pub(super) enum Command {
         #[arg(long)]
         after: Option<u64>,
     },
-    /// Prepare or retire a binding; current single-client credentials are unchanged.
+    /// Start an actual browser protocol test for the exact platform draft.
+    TestPlatformConnection {
+        #[arg(long)]
+        connection: Uuid,
+        #[arg(long)]
+        input_file: PathBuf,
+    },
+    /// Activate a tested platform connection after checking mounted references.
+    ActivatePlatformConnection {
+        #[arg(long)]
+        connection: Uuid,
+        #[arg(long)]
+        input_file: PathBuf,
+    },
+    /// Disable login and credentials bound to this connection generation.
+    DisablePlatformConnection {
+        #[arg(long)]
+        connection: Uuid,
+        #[arg(long)]
+        input_file: PathBuf,
+    },
+    /// Read current platform connection lifecycle revisions.
+    PlatformConnectionLifecycle {
+        #[arg(long)]
+        connection: Uuid,
+    },
+    /// Read committed platform connection test and activation events.
+    PlatformConnectionLifecycleAudit {
+        #[arg(long)]
+        connection: Uuid,
+        #[arg(long)]
+        after: Option<u64>,
+    },
+    /// Prepare or retire a fixed binding checked by connection-qualified credentials.
     Set {
         #[arg(long)]
         input_file: PathBuf,
@@ -269,6 +309,19 @@ pub(super) async fn run(config: &Config, command: Command) -> Result<()> {
         Command::Preparation => {
             management_body(config, "/internal/directory/identity-preparation").await?
         }
+        Command::OriginalLifecycleSource => {
+            management_body(config, "/internal/accounts/original-source").await?
+        }
+        Command::QualifyOriginalLifecycleSource { input_file } => {
+            write(
+                config,
+                reqwest::Method::PUT,
+                "/internal/accounts/original-source",
+                &input_file,
+                input_limit,
+            )
+            .await?
+        }
         Command::SetPlatformConnection {
             connection,
             input_file,
@@ -303,6 +356,60 @@ pub(super) async fn run(config: &Config, command: Command) -> Result<()> {
         }
         Command::PlatformConnectionAudit { connection, after } => {
             let mut path = format!("/internal/directory/platform-connections/{connection}/audit");
+            if let Some(after) = after {
+                path.push_str(&format!("?after={after}"));
+            }
+            management_body(config, &path).await?
+        }
+        Command::TestPlatformConnection {
+            connection,
+            input_file,
+        } => {
+            let path = format!("/internal/directory/platform-connections/{connection}/test");
+            write(
+                config,
+                reqwest::Method::POST,
+                &path,
+                &input_file,
+                input_limit,
+            )
+            .await?
+        }
+        Command::ActivatePlatformConnection {
+            connection,
+            input_file,
+        } => {
+            let path = format!("/internal/directory/platform-connections/{connection}/activate");
+            write(
+                config,
+                reqwest::Method::POST,
+                &path,
+                &input_file,
+                input_limit,
+            )
+            .await?
+        }
+        Command::DisablePlatformConnection {
+            connection,
+            input_file,
+        } => {
+            let path = format!("/internal/directory/platform-connections/{connection}/disable");
+            write(
+                config,
+                reqwest::Method::POST,
+                &path,
+                &input_file,
+                input_limit,
+            )
+            .await?
+        }
+        Command::PlatformConnectionLifecycle { connection } => {
+            let path = format!("/internal/directory/platform-connections/{connection}/lifecycle");
+            management_body(config, &path).await?
+        }
+        Command::PlatformConnectionLifecycleAudit { connection, after } => {
+            let mut path =
+                format!("/internal/directory/platform-connections/{connection}/lifecycle/audit");
             if let Some(after) = after {
                 path.push_str(&format!("?after={after}"));
             }

@@ -38,9 +38,9 @@ impl From<&Draft> for StoredDraft {
                 .iter()
                 .map(|comment| Comment {
                     author: comment.author.attribution.clone(),
-                    can_post_locked: comment.can_post_locked.clone(),
-                    pull: comment.pull.clone(),
-                    submission_id: comment.submission_id.clone(),
+                    can_post_locked: comment.can_post_locked,
+                    pull: comment.pull,
+                    submission_id: comment.submission_id,
                     body: comment.body.clone(),
                     suggested_text: comment.suggested_text.clone(),
                     base_oid: comment.base_oid.clone(),
@@ -48,9 +48,9 @@ impl From<&Draft> for StoredDraft {
                     path: comment.path.clone(),
                     old_blob_oid: comment.old_blob_oid.clone(),
                     new_blob_oid: comment.new_blob_oid.clone(),
-                    side: comment.side.clone(),
-                    start_line: comment.start_line.clone(),
-                    end_line: comment.end_line.clone(),
+                    side: comment.side,
+                    start_line: comment.start_line,
+                    end_line: comment.end_line,
                 })
                 .collect(),
         }

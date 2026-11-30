@@ -4395,7 +4395,7 @@ test("repository settings manage members with a revisioned CSRF-protected replac
       json: {
         authenticated: true,
         account: "01900000-0000-7000-8000-000000000501",
-        mode: "oidc",
+        mode: "account",
         user: {
           issuer: "https://issuer.example",
           subject: "alice-id",

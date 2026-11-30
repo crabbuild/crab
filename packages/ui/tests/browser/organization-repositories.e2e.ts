@@ -40,7 +40,7 @@ test("organization repository creation recovers its owner-scoped request after r
           authenticated: true,
           account: actor,
           csrf: "fixture-csrf",
-          mode: "oidc",
+          mode: "account",
           user: {
             issuer: "https://id.example",
             subject: actor,
@@ -304,7 +304,7 @@ test("an eligible member imports with the allowed visibility and an owner can re
           authenticated: true,
           account: actor,
           csrf: "fixture-csrf",
-          mode: "oidc",
+          mode: "account",
           user: {
             issuer: "https://id.example",
             subject: actor,
@@ -543,7 +543,7 @@ test("a personal fork keeps its job scope across reload and resume", async ({
           authenticated: true,
           account: "01900000-0000-7000-8000-000000000501",
           csrf: "csrf",
-          mode: "oidc",
+          mode: "account",
           user: { issuer: "fixture", subject: "alice", name: "Alice" },
         },
       });
@@ -795,7 +795,7 @@ async function chooseOrganizationFork(
           authenticated: true,
           account: "01900000-0000-7000-8000-000000000501",
           csrf: "csrf",
-          mode: "oidc",
+          mode: "account",
           user: { issuer: "fixture", subject: "alex", name: "Alex" },
         },
       });

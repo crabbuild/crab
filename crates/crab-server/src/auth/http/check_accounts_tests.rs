@@ -1,4 +1,3 @@
-use super::super::{Identity, Session, key, now_epoch};
 use crate::{
     RepositoryAccess,
     tests::{git, http::Harness},
@@ -6,24 +5,8 @@ use crate::{
 use axum::http::{HeaderMap, StatusCode, header};
 use reqwest::Method;
 use serde_json::{Value, json};
-use std::sync::{Arc, atomic::AtomicBool};
-use uuid::Uuid;
 
-async fn stored_session(h: &Harness, token: &str, account: Uuid, identity: Identity) -> String {
-    let auth = h.server.auth.as_ref().unwrap();
-    auth.store_session(Arc::new(Session {
-        account,
-        identity,
-        groups: vec![],
-        csrf: format!("{token}-csrf"),
-        expires_at: now_epoch().unwrap() + 60,
-        session_key: key(token),
-        revoked: AtomicBool::new(false),
-    }))
-    .await
-    .unwrap();
-    format!("{}={token}", auth.cookie_name(false))
-}
+use uuid::Uuid;
 
 #[tokio::test(flavor = "multi_thread")]
 async fn check_http_edits_and_retries_use_account_uuid_and_provider_display_cannot_claim_integration()
@@ -33,7 +16,7 @@ async fn check_http_edits_and_retries_use_account_uuid_and_provider_display_cann
     let auth = h.server.auth.as_ref().unwrap();
     let mut headers = HeaderMap::new();
     headers.insert(header::COOKIE, original.parse().unwrap());
-    let principal = auth.principal(&headers).await;
+    let principal = auth.principal(&headers).await.unwrap();
     let account = principal.account_id().unwrap();
     let identity = principal.identity().unwrap();
     let token: Value = h
@@ -64,18 +47,10 @@ async fn check_http_edits_and_retries_use_account_uuid_and_provider_display_cann
         .json()
         .await
         .unwrap();
-    // Controlled aliases isolate durable authority; no provider linking is claimed.
-    let alias = stored_session(
-        &h,
-        "check-same-account-alias",
-        account,
-        Identity {
-            issuer: identity.issuer.clone(),
-            subject: "another-check-login".into(),
-            name: "Alias display".into(),
-        },
-    )
-    .await;
+    // The fixture operator binds aliases; each cookie still comes from OAuth.
+    let alias = h
+        .login_bound_account(account, "another-check-login", "Alias display")
+        .await;
     let replay: Value = h
         .write(Method::POST, path, &alias, input.clone())
         .await
@@ -127,13 +102,9 @@ async fn check_http_edits_and_retries_use_account_uuid_and_provider_display_cann
         .set_members("team", "private", members, true)
         .await
         .unwrap();
-    let other = stored_session(
-        &h,
-        "check-other-account-colliding-provenance",
-        other_account,
-        identity,
-    )
-    .await;
+    let other = h
+        .login_bound_account(other_account, &identity.subject, &identity.name)
+        .await;
     assert_eq!(
         h.write(Method::POST, path, &other, input).await.status(),
         StatusCode::CONFLICT
@@ -152,17 +123,9 @@ async fn check_http_edits_and_retries_use_account_uuid_and_provider_display_cann
         StatusCode::FORBIDDEN
     );
     assert_eq!(h.json(&detail, &original).await, updated);
-    let spoof = stored_session(
-        &h,
-        "check-spoofed-provider-display",
-        account,
-        Identity {
-            issuer: "urn:crab:integration:github-actions".into(),
-            subject: Uuid::now_v7().to_string(),
-            name: "GitHub Actions".into(),
-        },
-    )
-    .await;
+    let spoof = h
+        .login_bound_account(account, &(Uuid::now_v7().to_string()), "GitHub Actions")
+        .await;
     let spoofed: Value = h.write(Method::POST,path,&spoof,json!({"request_id":Uuid::now_v7(),"head_sha":head,"name":"Account provider display","status":"completed","conclusion":"success","details_url":null,"output":{"title":"Passed","summary":"Human account","text":null}})).await.error_for_status().unwrap().json().await.unwrap();
     assert_eq!(spoofed["provider"], "crab");
     assert!(spoofed["integration_id"].is_null());

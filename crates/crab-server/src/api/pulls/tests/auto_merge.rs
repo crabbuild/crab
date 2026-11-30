@@ -22,7 +22,14 @@ async fn queued_authority_cannot_resolve_an_unknown_account_from_write_capable_p
     let cookie = h.login().await;
     let mut headers = axum::http::HeaderMap::new();
     headers.insert(axum::http::header::COOKIE, cookie.parse().unwrap());
-    let browser = h.server.auth.as_ref().unwrap().principal(&headers).await;
+    let browser = h
+        .server
+        .auth
+        .as_ref()
+        .unwrap()
+        .principal(&headers)
+        .await
+        .unwrap();
     let account = browser.account_id().unwrap();
     let actor = browser.identity().unwrap();
     let repo = h
@@ -156,6 +163,7 @@ async fn scheduled_merge_waits_for_the_new_head_and_disarms_after_revocation() {
         .unwrap()
         .principal(&headers)
         .await
+        .unwrap()
         .account_id()
         .unwrap();
     let repo = h
@@ -208,6 +216,7 @@ async fn scheduled_merge_waits_for_the_new_head_and_disarms_after_revocation() {
         .unwrap()
         .principal(&headers)
         .await
+        .unwrap()
         .account_id()
         .unwrap();
     let (status, prepared) = crate::tests::http::management::request(&h.server, "PUT", &management, json!({

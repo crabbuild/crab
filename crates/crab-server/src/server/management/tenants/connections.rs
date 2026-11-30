@@ -42,6 +42,26 @@ async fn write(
             .await,
     )?
     .ok_or(Error::NotFound)?;
+    let previous = app::query_output(
+        cells
+            .query::<GetDraft>(
+                Address::Tenant(id),
+                None,
+                DraftKey {
+                    actor: input.actor,
+                    connection,
+                },
+            )
+            .await,
+    )?;
+    if let Some(previous) = previous.filter(|draft| draft.version == input.expected_version) {
+        // Current Tenant administration was checked before this read; native
+        // draft CAS remains the final authority if another writer intervenes.
+        input
+            .client
+            .validate_replacement(&previous.client)
+            .map_err(Error::Invalid)?;
+    }
     let claimed = app::command_output(
         cells
             .command::<ClaimConnection>(

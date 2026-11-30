@@ -390,3 +390,114 @@ async fn closing_preparation_preserves_pending_notice_ids_until_delivery_resumes
     );
     h.close().await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn zero_origin_group_profile_and_notifications_require_the_current_original_session() {
+    use crate::{
+        cells::{Address, directory::LookupAccounts},
+        tests::http::credential_authority::independent_connection,
+    };
+    use axum::http::{HeaderMap, header};
+    let h = Harness::new(false).await;
+    let alice = h.login().await;
+    group_grant(&h, &alice, true).await;
+    {
+        let mut claims = h.provider.claims.lock().await;
+        claims.insert("sub".into(), json!("new-original-group-user"));
+        claims.insert("preferred_username".into(), json!("Fresh User"));
+        claims.insert("groups".into(), json!(["reviewers"]));
+    }
+    let original_cookie = h.login().await;
+    let response = h
+        .write(
+            Method::POST,
+            "/api/profile",
+            &original_cookie,
+            json!({"request_id":Uuid::now_v7(),"handle":"fresh-group-user","name":"Fresh Example"}),
+        )
+        .await;
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let profile: Value = response.json().await.unwrap();
+    let account: Uuid = serde_json::from_value(profile["id"].clone()).unwrap();
+    let auth = h.server.auth.as_ref().unwrap();
+    let mut headers = HeaderMap::new();
+    headers.insert(header::COOKIE, original_cookie.parse().unwrap());
+    let principal = auth.principal(&headers).await.unwrap();
+    let identity = principal.identity().unwrap();
+    assert_eq!(
+        h.server
+            .cells()
+            .unwrap()
+            .query::<LookupAccounts>(
+                Address::Directory,
+                None,
+                vec![crate::cells::directory::IdentityKey {
+                    issuer: identity.issuer.clone(),
+                    subject: identity.subject.clone(),
+                }]
+            )
+            .await
+            .unwrap()
+            .output,
+        vec![None]
+    );
+    let repo = h.server.repositories.values()[0].clone();
+    let picker = format!(
+        "{ROOT}/discussion-search/mentions?repository_id={}&search=Example",
+        repo.id
+    );
+    let candidates = h.json(&picker, &alice).await;
+    assert_eq!(
+        candidates["items"],
+        json!([{"id":account,"handle":"fresh-group-user","name":"Fresh Example"}])
+    );
+    let posted = issue(
+        &h,
+        &alice,
+        json!({"request_id":Uuid::now_v7(),"title":"Canonical group recipient",
+        "body":format!("Please review [@fresh-group-user](/-/users/{account}).")}),
+    )
+    .await;
+    super::drain_repository(&h.server, &repo).await.unwrap();
+    let inbox = h.json(INBOX, &original_cookie).await;
+    assert_eq!(inbox["items"].as_array().unwrap().len(), 1);
+    assert_eq!(inbox["items"][0]["title"], "Canonical group recipient");
+    let subscription = format!(
+        "{ISSUES}/{}/subscription",
+        posted["number"].as_u64().unwrap()
+    );
+    assert_eq!(
+        h.json(&subscription, &original_cookie).await["mode"],
+        "follow"
+    );
+    let connection = independent_connection(&h, account, &identity).await;
+    let independent_cookie = h.login_connection(connection).await;
+    let original = auth.original_identity(&identity.subject).await.unwrap();
+    auth.revoke_identity(&original).await.unwrap();
+    assert_eq!(
+        h.json("/api/session", &independent_cookie).await["authenticated"],
+        true
+    );
+    assert_eq!(h.json(&picker, &alice).await["items"], json!([]));
+    assert_eq!(h.json(INBOX, &independent_cookie).await["items"], json!([]));
+    let denied = h
+        .http
+        .get(format!("{}{ROOT}/issues", h.origin))
+        .header(header::COOKIE, &independent_cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(denied.status(), StatusCode::NOT_FOUND);
+    // Signed equal-named groups on the independent connection cannot replace
+    // original evidence. A fresh original session restores its retained notices.
+    let resumed = h.login().await;
+    assert_eq!(h.json(&picker, &alice).await["items"], candidates["items"]);
+    assert_eq!(
+        h.json(INBOX, &resumed).await["items"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    h.close().await;
+}

@@ -1,44 +1,27 @@
-use super::super::{Identity, Session, key, now_epoch};
 use crate::tests::http::Harness;
 use axum::http::{HeaderMap, StatusCode, header};
-use std::sync::{Arc, atomic::AtomicBool};
-use uuid::Uuid;
 
-async fn stored_session(h: &Harness, token: &str, account: Uuid, identity: Identity) -> String {
-    let auth = h.server.auth.as_ref().unwrap();
-    auth.store_session(Arc::new(Session {
-        account,
-        identity,
-        groups: vec![],
-        csrf: format!("{token}-csrf"),
-        expires_at: now_epoch().unwrap() + 600,
-        session_key: key(token),
-        revoked: AtomicBool::new(false),
-    }))
-    .await
-    .unwrap();
-    format!("{}={token}", auth.cookie_name(false))
-}
-async fn aliases(h: &Harness, cookie: &str, prefix: &str) -> (String, String) {
+async fn aliases(h: &Harness, cookie: &str) -> (String, String) {
     let mut headers = HeaderMap::new();
     headers.insert(header::COOKIE, cookie.parse().unwrap());
-    let principal = h.server.auth.as_ref().unwrap().principal(&headers).await;
+    let principal = h
+        .server
+        .auth
+        .as_ref()
+        .unwrap()
+        .principal(&headers)
+        .await
+        .unwrap();
     let account = principal.account_id().unwrap();
     let original = principal.identity().unwrap();
     let other = h.account_id("bob-id").await;
     assert_ne!(account, other);
-    let alias = stored_session(
-        h,
-        &format!("{prefix}-same-account"),
-        account,
-        Identity {
-            issuer: format!("{}/approved-alias", original.issuer),
-            subject: "another-cursor-login".into(),
-            name: "Approved alias".into(),
-        },
-    )
-    .await;
-    let foreign = stored_session(h, &format!("{prefix}-other-account"), other, original).await;
+    let alias = h
+        .login_bound_account(account, "another-cursor-login", "Approved alias")
+        .await;
+    let foreign = h
+        .login_bound_account(other, &original.subject, &original.name)
+        .await;
     (alias, foreign)
 }
 async fn response(h: &Harness, cookie: &str, path: &str) -> reqwest::Response {
@@ -56,7 +39,7 @@ async fn repository_browse_cursor_follows_account_alias_and_refuses_identical_pr
     let h = Harness::new(false).await;
     let original = h.login().await;
     h.add_repository("cursor-extra").await;
-    let (alias, foreign) = aliases(&h, &original, "repository-cursor").await;
+    let (alias, foreign) = aliases(&h, &original).await;
     let path = "/api/repos?limit=1&q=sort%3Aname-asc";
     let first = h.json(path, &original).await;
     let cursor = first["next"].as_str().unwrap();
@@ -99,7 +82,7 @@ async fn workspace_code_search_cursor_follows_account_alias_and_refuses_another_
         }),
     )
     .await;
-    let (alias, foreign) = aliases(&h, &original, "workspace-cursor").await;
+    let (alias, foreign) = aliases(&h, &original).await;
     let path = "/api/code-search?q=canonical_cursor_marker&kind=content";
     let first = h.json(path, &original).await;
     assert_eq!(first["groups"][0]["commit"], head);

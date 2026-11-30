@@ -55,7 +55,7 @@ test("SSO group access edits are revisioned, persist after reload and preserve g
       json: {
         authenticated: true,
         account: "01900000-0000-7000-8000-000000000501",
-        mode: "oidc",
+        mode: "account",
         csrf: "test-csrf",
         user: {
           issuer: "https://issuer.test",

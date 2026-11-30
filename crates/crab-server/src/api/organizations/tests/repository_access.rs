@@ -269,21 +269,9 @@ async fn owner_finds_outside_collaborators_and_revokes_a_repository_grant() {
         .error_for_status()
         .unwrap()
     };
-    let contractor =
-        f.h.server
-            .cells()
-            .unwrap()
-            .command::<crate::cells::directory::RegisterAccounts>(
-                crate::cells::Address::Directory,
-                crate::app::mutation_identity().unwrap(),
-                vec![crate::cells::directory::IdentityKey {
-                    issuer: f.h.provider.issuer.clone(),
-                    subject: "contractor-id".into(),
-                }],
-            )
-            .await
-            .unwrap()
-            .output[0];
+    f.h.login_identity("contractor-id", "External Contractor")
+        .await;
+    let contractor = f.h.account_id("contractor-id").await;
     let unprofiled = json!({"account":contractor,"name":"External Contractor","access":"read"});
     write_other(
         json!(snapshot.revision),
@@ -433,24 +421,11 @@ async fn bulk_outside_removal_revokes_all_selected_sources_and_survives_restore(
         ("vendor-id", "Vendor"),
         ("contractor-id", "Contractor"),
     ];
-    let accounts =
-        f.h.server
-            .cells()
-            .unwrap()
-            .command::<crate::cells::directory::RegisterAccounts>(
-                crate::cells::Address::Directory,
-                crate::app::mutation_identity().unwrap(),
-                people
-                    .iter()
-                    .map(|(subject, _)| crate::cells::directory::IdentityKey {
-                        issuer: f.h.provider.issuer.clone(),
-                        subject: (*subject).into(),
-                    })
-                    .collect(),
-            )
-            .await
-            .unwrap()
-            .output;
+    let mut accounts = Vec::new();
+    for (subject, name) in &people {
+        f.h.login_identity(subject, name).await;
+        accounts.push(f.h.account_id(subject).await);
+    }
     let members = people
         .into_iter()
         .zip(accounts)

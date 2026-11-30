@@ -1,10 +1,10 @@
 use crate::{
     app::{self, Error, Result},
-    auth::{ActorAuthority, Principal},
+    auth::Principal,
     cells::{
         Address,
-        directory::{AccountsExist, ActorSummary, IdentityKey, LookupIdentities, LookupProfiles},
-        repository::{RepositoryActor, RepositoryAuthor},
+        directory::{AccountsExist, ActorSummary, LookupProfiles},
+        repository::RepositoryActor,
     },
     repository::Repository,
     server::Server,
@@ -38,27 +38,6 @@ pub(in crate::api) async fn members(
         }]);
     }
     membership.durable_members(server).await
-}
-pub(in crate::api) async fn origins(
-    server: &Server,
-    ids: &[Uuid],
-) -> Result<Vec<Option<IdentityKey>>> {
-    let cells = server.cells().ok_or(Error::CellUnavailable)?;
-    let mut result = Vec::with_capacity(ids.len());
-    for chunk in ids.chunks(100) {
-        let origins = app::query_output(
-            cells
-                .query::<LookupIdentities>(Address::Directory, None, chunk.to_vec())
-                .await,
-        )?;
-        if origins.len() != chunk.len() {
-            return Err(Error::CellContract(
-                "Origin lookup returned an invalid result count",
-            ));
-        }
-        result.extend(origins);
-    }
-    Ok(result)
 }
 pub(in crate::api) async fn profiles(
     server: &Server,
@@ -116,38 +95,28 @@ impl Roster {
             }
         }
         let selected = ids.iter().copied().collect();
-        let (origins, profiles) =
-            tokio::try_join!(origins(server, &ids), profiles(server, &selected),)?;
+        let profiles = profiles(server, &selected).await?;
         let current = app::membership(server, principal, repo).await?;
         let mut items = Vec::new();
         let mut identities = BTreeMap::new();
         for member in members(server, &current).await? {
-            let position = initial_members
+            if !initial_members
                 .iter()
-                .position(|m| m.account == member.account)
-                .ok_or(Error::Conflict)?;
+                .any(|initial| initial.account == member.account)
+            {
+                return Err(Error::Conflict);
+            }
             let id = member.account;
             let profile = profiles.get(&id).cloned();
-            // The current UUID grant supplies authority. Original identity
-            // fields remain attribution only and cannot address another owner.
-            if let Some(origin) = &origins[position] {
-                identities.insert(
-                    id,
-                    RepositoryActor {
-                        authority: if current.principal.is_local() {
-                            ActorAuthority::Local
-                        } else {
-                            ActorAuthority::Account { account: id }
-                        },
-                        attribution: RepositoryAuthor {
-                            issuer: origin.issuer.clone(),
-                            subject: origin.subject.clone(),
-                            name: member.name.clone(),
-                        },
-                    },
-                );
-            }
             let name = profile.as_ref().map_or(member.name, |p| p.name.clone());
+            // A selected recipient is an account reference, not proof that a
+            // particular provider authenticated them. Local keeps its own authority.
+            let actor = if current.principal.is_local() {
+                app::repository_actor(&current.principal)?
+            } else {
+                RepositoryActor::account_recipient(id, name.clone()).map_err(Error::Cell)?
+            };
+            identities.insert(id, actor);
             items.push(Candidate { id, name, profile });
         }
         Ok(Self {

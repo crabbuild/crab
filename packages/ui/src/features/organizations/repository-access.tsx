@@ -80,24 +80,16 @@ function AccessList({
         )}
       </div>
       <Result state={state} timingLabel="Member repository access">
-        {({ account, managed, items, next }) => (
+        {({ account, items, next }) => (
           <>
-            {managed && (
-              <div>
-                <Badge variant="outline">
-                  Provisioned by identity provider
-                </Badge>
-              </div>
-            )}
-            {account !== "active" && (
+            {account === "suspended" ? (
               <Alert>
                 <AlertDescription>
-                  {account === "suspended"
-                    ? "Sign-in and user Git credentials are blocked for this account. Its configured grants are shown below."
-                    : "This member’s identity provider is unavailable on this server."}
+                  This account is suspended across all sign-in connections. Its
+                  configured grants are shown below.
                 </AlertDescription>
               </Alert>
-            )}
+            ) : null}
             {items.length === 0 ? (
               <Empty>
                 <EmptyHeader>

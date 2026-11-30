@@ -1,9 +1,6 @@
 use super::*;
 use crate::cells::{
-    directory::{
-        IdentityKey, RegisterAccounts,
-        organizations::{Candidate, RecordCandidate},
-    },
+    directory::organizations::{Candidate, RecordCandidate},
     organization::{Bootstrap, BootstrapInput},
 };
 
@@ -55,18 +52,9 @@ async fn a_foreign_private_fork_keeps_destination_ownership_and_inherits_source_
         )
         .await
         .unwrap();
-    let outsider_actor = cells
-        .command::<RegisterAccounts>(
-            Address::Directory,
-            app::mutation_identity().unwrap(),
-            vec![IdentityKey {
-                issuer: h.provider.issuer.clone(),
-                subject: "outsider-id".into(),
-            }],
-        )
-        .await
-        .unwrap()
-        .output[0];
+    h.login_identity("outsider-id", "Outside collaborator")
+        .await;
+    let outsider_actor = h.account_id("outsider-id").await;
     let alice = h.login().await;
     *h.provider.mode.lock().await = "member".into();
     let bob = h.login().await;

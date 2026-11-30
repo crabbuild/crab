@@ -448,7 +448,7 @@ async fn issue_transfer_publishes_verified_attachments_with_destination_access()
                 .unwrap()
                 .output
         );
-        reservation
+        *reservation
     };
 
     let abandoned = reserve(Uuid::now_v7()).await;

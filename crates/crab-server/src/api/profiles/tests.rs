@@ -8,27 +8,48 @@ fn registration(handle: &str) -> Value {
 }
 
 #[tokio::test]
-async fn profiles_require_preparation_session_and_csrf_and_expose_only_public_fields() {
+async fn an_unprepared_directory_cannot_offer_login_or_create_a_profile() {
     let h = Harness::new_unprepared(false, false).await;
-    let (callback, cookie) = h.start_login().await;
-    let response = h
-        .http
-        .get(callback)
-        .header(header::COOKIE, cookie)
-        .send()
-        .await
-        .unwrap();
+    for path in [
+        "/auth/connections".to_owned(),
+        format!("/auth/connections/{}/login", uuid::Uuid::now_v7()),
+    ] {
+        let response = h
+            .http
+            .get(format!("{}{path}", h.origin))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(!response.headers().contains_key(header::SET_COOKIE));
+    }
     assert_eq!(
-        response.headers()[header::LOCATION],
-        "/?auth_error=sign_in_failed"
+        h.provider
+            .exchanges
+            .load(std::sync::atomic::Ordering::SeqCst),
+        0
     );
     assert_eq!(h.json("/api/session", "").await["authenticated"], false);
-    h.server
-        .cells()
-        .unwrap()
-        .initialize(Address::Directory)
-        .await
-        .unwrap();
+    assert!(
+        !h.write(Method::POST, "/api/profile", "", registration("alice"))
+            .await
+            .status()
+            .is_success()
+    );
+    assert!(matches!(
+        h.server
+            .cells()
+            .unwrap()
+            .query::<crate::cells::directory::GetDirectoryState>(Address::Directory, None, ())
+            .await,
+        Err(crate::cells::Error::NotInitialized)
+    ));
+    h.close().await;
+}
+
+#[tokio::test]
+async fn profiles_require_session_and_csrf_and_expose_only_public_fields() {
+    let h = Harness::new(false).await;
     let alice = h.login().await;
     assert_eq!(
         h.json("/api/profile", &alice).await,

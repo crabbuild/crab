@@ -41,7 +41,7 @@ async function fixture(page: Page) {
         json: {
           authenticated: true,
           account: "01900000-0000-7000-8000-000000000501",
-          mode: "oidc",
+          mode: "account",
           csrf: "csrf",
           user: { issuer: "fixture", subject: "alice", name: "Alice" },
         },
@@ -175,7 +175,7 @@ test("the session check shows progress until the signed-in app replaces it", asy
       json: {
         authenticated: true,
         account: "01900000-0000-7000-8000-000000000501",
-        mode: "oidc",
+        mode: "account",
         csrf: "csrf",
         user: { issuer: "fixture", subject: "alice", name: "Alice" },
       },
@@ -406,7 +406,7 @@ test("account menu keeps sign-out failures recoverable and clears the session af
     route.fulfill({
       json: {
         authenticated,
-        mode: "oidc",
+        mode: "account",
         csrf: authenticated ? "csrf" : null,
         user: authenticated
           ? { issuer: "fixture", subject: "alice", name: "Alice" }

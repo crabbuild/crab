@@ -149,9 +149,8 @@ async fn mentions_include_group_only_profiles_with_live_signed_grants() {
     assert_eq!(h.json(&by_handle, &alice).await, json!({"items":[]}));
     h.login().await;
     assert_eq!(h.json(&by_handle, &alice).await, expected);
-    auth.revoke_identity(&h.provider.issuer, "bob-id")
-        .await
-        .unwrap();
+    let identity = auth.original_identity("bob-id").await.unwrap();
+    auth.revoke_identity(&identity).await.unwrap();
     assert_eq!(h.json(&by_handle, &alice).await, json!({"items":[]}));
     h.close().await;
 }

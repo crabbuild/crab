@@ -546,13 +546,14 @@ The response shows `access_key_id` (`CRAB` and 32 hexadecimal digits) and
 lists keys with the endpoint and region, and
 `DELETE /api/s3-access-keys/{access_key_id}` revokes one.
 
-- **Issuance:** only an interactive browser session can create, list, or
-  revoke keys. A key cannot mint keys.
+- **Issuance:** only a current platform browser session can create, list, or
+  revoke keys; issuance rechecks its exact durable parent. A key cannot mint keys.
 - **Scope:** `read` never writes, whatever the account's role. `write` acts
   with the account's current role.
 - **Lifetime:** 1-366 days, at most 50 keys per account. Issuance pins the
-  account's lifecycle revision, so suspension or a SCIM change revokes every
-  key for good.
+  browser's connection/binding and account/provisioning revisions. UUID suspension
+  retires keys across connections; original SCIM changes retire original-source
+  keys only. Reactivation never revives an old key.
 - **Grants:** a key acts as its account with individual, organization, and
   team grants. Like personal access tokens, keys carry no identity-provider
   group claims.
@@ -2187,6 +2188,15 @@ during the pass. A failed pass retains the prior complete proof for audit.
 
 ## Team sign-in
 
+**Qualification boundary:** Phase 1 remains under native qualification; the
+connection-aware Phase 2 runtime below is staged/offline source only. It has no
+completed current-source compilation, real-provider deployment or release-image
+receipt. Follow the [delivery evidence](../../crab/docs/architecture/crab-server-identity-progress.md)
+and [operator cutover sequence](../../crab/docs/architecture/crab-server-identity-preparation.md#platform-connection-runtime-cutover-staged).
+Tenant SSO/credential policy, captured worker source reapproval and scoped SCIM
+remain open. Historical receipts elsewhere in this reference apply only to their
+named snapshots.
+
 The private `tenants` commands initialize the new native customer authority.
 The later source packet applies active-account eligibility during shared
 repository admission and discovery. The HTTP boundary includes local principals;
@@ -2291,7 +2301,10 @@ unchanged.
 `tenants set-connection --tenant TENANT_UUID --connection CONNECTION_UUID
 --input-file connection.json` saves a provider draft. Use a fresh connection UUID
 and `expected_version: 0` for its first write; later writes name its current
-version. Example private input:
+version. A connection UUID keeps its initial protocol. Switching between OIDC and
+GitHub requires a fresh UUID; a metadata edit never reinterprets existing identity
+bindings through another protocol. Tenant activation remains a later gate.
+Example private input:
 
 ```json
 {
@@ -2821,107 +2834,148 @@ there is no provider-key serving fallback. Complete these frames and independent
 inventory repository authors, review ownership, catalog grants and import jobs
 before claiming a complete identity upgrade.
 
-Session and session-marker format 2 use the `account-sessions` and
-`account-session-markers` namespaces. Their account UUIDs must agree on each
-validation, including with a warm cache. Git credential format 3 pins that UUID
-as well as its repository UUID and parent session; issuance and revocation check
-the current parent account. PAT/S3 format 2 records carry the account UUID and
-use UUID-based indexes for listing, limits and owner-only revocation. Issuer and
-subject remain provider provenance and select the existing lifecycle revision
-until the account/connection lifecycle cutover is implemented.
+### Staged connection-aware runtime
 
-Upgrade serving peers together. Unbound older browser sessions and Git
-credentials require sign-in/reissuance; retained PAT/S3 records also require
-explicit reissuance. The new paths do not import or rewrite old credentials.
-Old opaque cookies cannot block creation of a new session. Back up complete
-authority before maintenance, and do not roll an older binary onto state written
-by this revision. Catalog grants and tenant approvals still need their own
-conversion and qualification; account UUIDs alone do not complete that upgrade.
+Format-4 flows/sessions/Git credentials use `connection-flows`,
+`connection-sessions`, `connection-session-markers` and `connection-git-tokens`
+under the shared auth root. PAT/S3 format 4 uses `connection-personal-tokens` /
+`connection-s3-keys` with UUID account indexes. These are strict new issuance
+boundaries: old namespaces are inert, with no runtime reader or automatic copy.
+Upgrade serving replicas together, restart sign-in and explicitly reissue human
+credentials. Do not roll an older serving binary onto the new authority state.
 
-Team deployments use a provider-neutral authorization-code client with Proof Key
-for Code Exchange (PKCE) and the S256 challenge method. The default `oidc`
-provider discovers metadata and signing keys; the `github` provider uses
-GitHub's OAuth endpoints and performs the code exchange and user lookup on the
-server. The browser only receives the Crab session cookie. Neither mode stores
-passwords or uses email as the authorization identifier.
+Sessions retain connection owner/generation/test snapshot, exact binding
+version/incarnation, original-or-independent source proof and observed
+authentication facts. Native authority/storage failures remain errors rather
+than being classified as an anonymous credential. UUID-global suspension and
+qualified provisioning revision changes permanently retire captured authority;
+reactivation needs fresh issuance. PAT/S3 keep their own requested lifetime and
+pin the issuing browser's revisions, rather than inheriting browser session TTL.
 
-Pending login flows use format 2 and bind the provider, exact issuer, client ID,
-canonical callback URI and GitHub endpoint configuration. A replica with different
-login settings rejects the flow before code exchange. Upgrade the serving fleet
-together; pending flows from the previous format require a new sign-in and expire
-within ten minutes. Existing sessions are not converted by this flow change.
-Connection-aware login, tenant SSO and their stronger flow bindings remain work
-in the identity plan; this configuration check does not provide multi-provider
-mix-up protection by itself.
+### Configure and test a platform connection
 
-### Configure the identity provider
-
-Register this redirect URI with the provider:
-
-```text
-https://git.example.com/auth/callback
-```
-
-Use the provider's exact issuer string, including its path and trailing-slash policy.
+`[auth]` now supplies the canonical application `public_url`, persistent key/SCIM
+references and exact original-client metadata for preparation. It does not select
+the runtime provider. Use the same root origin, forwarded Host, Directory/storage
+and `state_key_file` on every replica, including loopback authentication. No
+random-key fallback remains. OAuth secrets stay in mounted files; startup neither
+discovers providers nor reads their OAuth client secrets.
 
 ```toml
-listen = "0.0.0.0:8788"
-management_listen = "0.0.0.0:8789"
-
-[cells]
-data_dir = "/var/lib/crab/cells"
-local_disk_limit_bytes = 34359738368
-peer_advertise = "https://node-1.internal.example:8789"
-failure_zone = "us-west-2a"
-peer_tls_server_name = "node-1.internal.example"
-peer_certificate = "/run/secrets/crab-peer/tls.crt"
-peer_private_key = "/run/secrets/crab-peer/tls.key"
-peer_ca = "/run/secrets/crab-peer/ca.crt"
-
-[storage]
-url = "s3://your-bucket/repositories"
-
 [auth]
 provider = "oidc"
 issuer = "https://identity.example.com/realms/team"
 client_id = "crab-browser"
-public_url = "https://git.example.com"
+public_url = "https://git.example.com/"
 client_secret_file = "/run/secrets/crab-oidc-client-secret"
 state_key_file = "/run/secrets/crab-state-key"
 ```
 
-Omit `client_secret_file` for a public PKCE client. A secret file can end with one newline; other whitespace remains part of the secret.
+Public OIDC clients use no secret reference. The staged native GitHub descriptor
+has `protocol:"github"`, exact issuer/client ID, a mandatory mounted secret
+reference and approved authorization/token/API endpoints. Protocol verification
+uses code+PKCE and ID-token checks or a verified numeric `/user` identity.
+Provider tokens do not become Crab API credentials or identity-link evidence.
+A connection UUID keeps its initial protocol. To change OIDC to GitHub or the
+reverse, create a new UUID and register its exact callback URLs, then test and
+activate it. Existing account bindings stay reserved to the old connection;
+explicit verified linking or operator binding is required to retain the same
+account. Disable the old connection after verifying the replacement and recovery
+access. Same-protocol draft edits still invalidate tested/active state and require
+retesting. This does not re-associate the retained original SCIM namespace.
+Platform registration is trusted installation authority for outbound endpoints;
+untrusted tenant registration is not enabled by this packet.
 
-To use a GitHub OAuth App directly, set `provider = "github"`, use
-`https://github.com` as the identity namespace, and keep the same callback URI:
+OIDC tests capture the selected token-endpoint client authentication method.
+Public clients use no client secret and send their client ID in the request body.
+Confidential clients prefer `client_secret_basic` when advertised; omitted
+metadata means Basic under [OIDC Discovery](https://openid.net/specs/openid-connect-discovery-1_0.html#ProviderMetadata).
+Otherwise `client_secret_post` must be advertised. Secret-based JWT-only or
+unsupported method lists refuse before code exchange. Register the provider
+client for the selected method; there is no automatic retry with another method.
+The required `token_auth` capability is `none`, `basic`, or `post`. A change to the
+selected method requires a new test; an old captured flow cannot exchange under
+that changed method. Signing-key rotation at unchanged approved endpoints remains
+supported.
 
-```toml
-[auth]
-provider = "github"
-issuer = "https://github.com"
-client_id = "1234567890abcdef"
-public_url = "https://git.example.com"
-client_secret_file = "/run/secrets/crab-github-client-secret"
-state_key_file = "/run/secrets/crab-state-key"
-```
+The private `identities` commands implement native `draft → real browser test →
+activate/disable`; a draft or successful metadata fetch alone cannot enable
+login. Activation revalidates the mounted secret version and tested endpoints/
+capabilities before native revision CAS. A draft edit or explicit stop fences the
+captured runtime generation. The test callback only records evidence; it never
+enrolls a user, links an account or creates a session. Exact JSON fields and
+ordered source preparation are in the [operator procedure](../../crab/docs/architecture/crab-server-identity-preparation.md#platform-connection-runtime-cutover-staged).
 
-GitHub OAuth requires a confidential client secret. The default endpoints are
-`https://github.com/login/oauth/authorize`,
-`https://github.com/login/oauth/access_token`, and `https://api.github.com/`.
-An optional `[auth.github]` table can override all three for a provider proxy or
-a loopback test service; `api_url` must end with `/`. The server sends the
-short-lived GitHub access token only to GitHub's `/user` endpoint, never stores
-it, and uses the stable numeric GitHub user ID as the repository membership
-subject. No GitHub repository scopes are requested.
+| Public route | Contract |
+| --- | --- |
+| `GET /auth/connections` | Bounded redacted active choices with UUID, name, protocol and tested sign-up capability; follow `next`. |
+| `GET /auth/connections/{UUID}/login` | Select a current platform snapshot; bind safe `return_to`, browser state, PKCE and nonce to that exact connection. |
+| `GET /auth/connections/{UUID}/callback` | Exact registered redirect URI; validate one-use purpose/revisions and response issuer before exchange, then recheck current authority before session/test publication. |
+| `GET /auth/connections/{UUID}/test` | One-use public-origin browser binding for a private operator's test intent, before provider redirect. |
+| `POST /auth/connections/{UUID}/backchannel-logout` | OIDC signed logout for that connection only; separate from browser `POST /auth/logout`. |
 
-Terminate Transport Layer Security (TLS) at a reverse proxy and forward the original canonical `Host` to the private loopback listener. Forwarded headers cannot replace the configured origin.
+Register `https://git.example.com/auth/connections/CONNECTION_UUID/callback`
+exactly with each provider. Use the configured canonical Host; forwarded headers
+cannot replace the origin. There is no global `/auth/callback` serving alias.
+The existing development fixture, image and chart remain pending Phase 5/7
+UUID callback, bootstrap and upgrade qualification.
 
-HTTP identity endpoints are allowed only when the issuer, public URL, and listener are loopback addresses. Production identity endpoints require HTTPS.
+### Account sign-in methods and verified linking (staged)
+
+This backend/UI source remains uncompiled and unqualified against an enterprise
+provider. Deploy it only with the complete connection-aware runtime and canonical
+browser contracts; the native operator mapping command is not verified linking.
+
+`GET /api/account/identities` lists the current interactive Platform browser
+account's redacted methods. Pages scan at most 50 bindings and preserve `next`
+when filtering Tenant identities. A method's `connection.active` means its fixed
+binding matches a currently tested runtime; issuer replacement does not retarget
+the old reservation. PAT, S3, Git, Local and Tenant credentials cannot manage links.
+
+`POST /api/account/identities` accepts `{request_id,source_binding,target_connection}`
+with canonical Origin and the initiating session's CSRF. Keep that exact request
+on an uncertain start. The selected source must be an active, approved OIDC method
+already bound to the same account, including when the parent session uses GitHub.
+GitHub-only accounts require audited operator recovery. No email or matching raw
+provider claims merge accounts.
+
+The source authorization requests only `openid`, nonce, PKCE and `max_age=0`.
+[OIDC Core](https://openid.net/specs/openid-connect-core-1_0.html#AuthRequest)
+requires active reauthentication and signed `auth_time` for that request. The
+server additionally requires `auth_time` no earlier than the source request minus
+60 seconds of clock skew, and at most five minutes old. Signature, issuer,
+audience, nonce and authorization-response checks still apply. A recent verification
+clock, `prompt=login`, or an ACR/AMR string cannot replace signed authentication
+time; no MFA or tenant-SSO assurance is inferred. The target proves only identity
+possession, using minimal OIDC scopes or GitHub `read:user`; it creates no session,
+profile, email consent or group grant. Action proof does not upgrade the parent.
+
+Both stages use one durable flow object with fresh OAuth state, nonce and PKCE
+per stage. Current parent session/account revisions, qualified provisioning,
+connection generation, fixed bindings and source logout fence must still match.
+A verified source logout retires the action proof even when its GitHub parent
+remains active. Fence retirement precedes session cleanup; an interrupted logout
+remains retryable. A delivery that observes completed replay state leaves later
+proof untouched; an already-pending delivery may conservatively retire it again.
+These are admission checks: an already-admitted native call may complete; no atomic
+cross-Store/Directory cancellation is claimed.
+
+Before native mutation, the flow saves one exact input and mutation identity.
+`GET /api/account/identities/requests/{request_id}` reads current own-account
+status; `POST` to the same URL retries only that saved committing intent, under
+the exact parent and still-current proof. It never exchanges a provider code again
+or adopts fresh revisions. The saved native transport retry lease may expire
+before the five-minute OIDC proof and also caps committing status. Expiry/unknown
+status does not prove that nothing committed. A fresh current parent may read a permanent committed result or its
+own method list; it cannot resume the old write. A new attempt needs a new request
+and fresh OIDC authentication. Inactive and other-account target reservations stay
+reserved, including after uncertain replies and process restart. Public unlinking
+and enterprise assurance policy remain later work.
 
 ### Define repository membership
 
-Each catalog member record binds the provider's stable subject (`sub` for OIDC,
-the numeric user ID for GitHub) to a display name and explicit grant. Supply records through `--members-file` when creating
+Each canonical catalog member binds an existing Directory account UUID to a
+display name and explicit grant. Provider subjects remain attribution. Supply records through `--members-file` when creating
 or adopting a repository. Use `--members-file -` to read the document from
 standard input, including through `kubectl exec --stdin`:
 
@@ -2941,7 +2995,8 @@ kubectl --namespace crab exec --stdin deployment/crab-server -- \
 | `maintain` | Write actions plus editing repository descriptions and topics and configuring ordinary PR merge settings |
 | `admin` | Maintain actions plus access management, protected settings, archival, and transfer |
 
-Subjects can contain at most 512 characters. Names can contain at most 160 characters. Subjects and case-insensitive names must be unique within a repository.
+Member account UUIDs must be existing, nonzero and unique within the repository.
+Names contain at most 160 characters; names never substitute for account authority.
 
 When browser authentication is configured, the repository administration CLI requires at least
 one `admin` member. It rejects an empty or read/write-only membership before
@@ -3009,7 +3064,8 @@ access, independently of routing refresh. Global repository lists resolve grants
 from one catalog snapshot; body-scoped Git-token issuance resolves its target
 explicitly. Failed authority reads fail closed. Decoded route names select a
 repository, but the admitted grant and Git token bind its immutable UUID. The
-provider issuer must also match; display names and public handles grant nothing.
+credential connection/binding must remain current; display names and public
+handles grant nothing.
 Git publication and LFS upload refresh grants at their existing late checkpoints.
 These reads do not make catalog changes and repository publications one atomic
 transaction: cross-authority fencing remains unfinished. Admission adds one
@@ -3179,12 +3235,15 @@ After a repository has a branch, native Git cannot create, update, or delete a p
 
 The sign-in callback verifies state, PKCE, nonce, signature, issuer, audience,
 authorized party, expiry, issuance time, and an access-token hash when supplied.
-It reloads provider keys after signature failure to handle rotation. Login flow
+The callback discovers current metadata/JWKS before code exchange. A signing-key
+rotation during the exchange can fail closed; start a fresh login rather than
+re-exchanging the one-use code. This timing remains a Phase 7 qualification case. Login flow
 consumption uses object-store compare-and-swap, so a callback can land on any
 replica and only one replay can exchange the code.
 
 Identity requests reject redirects, time out after 10 seconds, and cap responses
-at 1 MiB. Login transactions expire after 10 minutes. Each process admits eight
+at 1 MiB (individual endpoints can use smaller limits). Login transactions expire
+after 10 minutes. Each process admits eight
 simultaneous callbacks. Sessions and Git-token records use the shared storage
 root rather than pod memory.
 
@@ -3194,27 +3253,33 @@ Concurrent session checks may share a batch whose durable reads begin after
 every participant joins. Requests arriving after dispatch start fresh checks.
 The bounded pending registry releases unfinished work when its last caller leaves.
 
-Restarting or replacing a replica preserves sessions and current-format Git
-tokens. Git-token format 2 requires the immutable repository UUID. Older tokens
-are rejected and must be revoked/reissued; there is no name-only reader or
-conversion. Upgrade all serving replicas together so an older replica cannot
-continue accepting retired credentials. Browser sessions retain their existing
-format. Revoking all Git tokens remains available even when an old token cannot
-be decoded. Logout
-requires the canonical `Origin` and the session's cross-site request forgery
+Same-source restart/replacement is designed to preserve current-format
+connection sessions and Git tokens. Initial cutover needs fresh sign-in and
+reissuance; there is no old-format or name-only reader. Upgrade the serving fleet
+together. Current-format Git tokens pin immutable repository and parent account
+UUIDs as well as connection authority. Revoking all Git tokens remains available
+when an old token cannot be decoded. Browser logout requires the canonical `Origin` and the session's cross-site request forgery
 (CSRF) token. It removes the durable session, invalidating subsequent browser
 and Git-token authentication on every replica, but does not sign the account
 out of the identity provider. Scope the one-day object-store lifecycle rules
 to the short-lived paths in the [operations runbook](deploy/operations.md#manage-membership-and-sessions).
 The broader `.crab/http-server/v1/auth/` prefix also contains the persistent
 SCIM user and group directory.
-Logout Token replay records under `.crab/http-server/v1/logout-replays/` live
-outside that lifecycle prefix. Retain them through their signed expiry and clean
-them with an expiry-aware operator job. Identity-index markers and stored session
+The explicitly prepared original connection retains the shipped alpha.1 replay
+namespace `.crab/http-server/v1/logout-replays/`, exact `crab logout replay v1`
+hash domain and three-field record (`token_digest`, `expires_at`, `completed`).
+Other connections use `.crab/http-server/v2/connection-logout-replays/{UUID}/`
+with a connection-qualified hash domain. Complete native source preparation and
+the physically qualified original namespace receipt choose exactly one owner;
+equal issuer/JTI claims never select or adopt another connection's receipts.
+Missing or mismatched source proof refuses delivery without copying replay data.
+Both namespaces live outside auth's 24-hour lifecycle. Retain replay evidence
+through signed expiry; cleanup needs an expiry-aware operator job. Account/connection
+markers and stored session
 fields are mandatory; unindexed or older session records require sign-in again.
 
 Register the provider's Back-Channel Logout URI as
-`https://git.example.com/auth/backchannel-logout` with
+`https://git.example.com/auth/connections/CONNECTION_UUID/backchannel-logout` with
 `backchannel_logout_session_required=false`. The endpoint accepts a form-encoded
 signed Logout Token, rediscovering provider metadata and keys so normal signing
 key rotation needs no restart. It returns `200` after a valid first delivery or
@@ -3223,15 +3288,22 @@ conflicting tokens. It validates issuer, audience, expiry, issuance time, `jti`,
 the back-channel event, and a non-empty `sub`; it rejects `nonce` and
 `sid`-only tokens. The raw token is never logged or stored.
 
+A shipped pending record remains pending until actual qualified session cleanup
+and link-proof retirement finish. A duplicate that observes completed replay
+state cannot revoke a fresh session or retire later proof. Digest/expiry conflicts
+preserve the receipt and refuse delivery. Previously pending concurrent delivery
+can conservatively retire again; no cross-object atomic cancellation is claimed.
+
 Valid delivery revokes every durable browser session and derived Git token for
-the exact `(issuer, subject)` across replicas. Revocation visits only the hashed
-identity-session index. Sessions without a matching marker are rejected and must
-sign in again. Verify delivery by
-checking that both a browser request and a Git credential fail on their next
+the exact `(connection UUID, issuer, subject)` across replicas. Revocation visits
+the canonical account/connection session-marker index. Sessions without matching
+markers are rejected and must sign in again. Verify delivery by checking that both a browser request and a Git credential fail on their next
 request. Without a delivered Logout Token, arbitrary provider-side revocation
 still does not invalidate an issued Crab session before expiry.
 
-The back-channel endpoint is enabled only for `provider = "oidc"`. GitHub's
+The back-channel endpoint requires a current native platform OIDC snapshot.
+Verification uses public signing keys without reading the OAuth client secret;
+a changed or unavailable secret mount cannot itself prevent signed logout. GitHub's
 OAuth flow does not issue signed OIDC Logout Tokens, so a GitHub provider-side
 revocation does not immediately terminate a Crab session; use Crab logout or
 wait for the eight-hour session limit.
@@ -3247,7 +3319,8 @@ Private operators suspend or reactivate an existing stable account UUID with
 state and separate qualified original-client provisioning state alongside the
 durable session and marker. Either revision change permanently retires prior
 sessions and credentials; reactivation requires fresh issuance. Provider logout
-and group evidence stay issuer/subject scoped. Retained v1 lifecycle state
+is connection-qualified; retained group evidence requires the positively
+qualified original OIDC connection. Retained v1 lifecycle state
 requires explicit bounded account preparation and complete two-pass inventory
 certification before public admission; v2 credentials require reissue, while
 the existing SCIM roster and pending changes retain their namespace. See [the operations runbook](deploy/operations.md#manage-membership-and-sessions).
@@ -3256,7 +3329,16 @@ the existing SCIM roster and pending changes retain their namespace. See [the op
 
 ### Provision users with SCIM
 
-Crab can require SCIM provisioning for the configured OIDC issuer. Upgrade
+The staged `/scim/v2` connector remains global and original-client-only, not
+multi-tenant SCIM. It requires the immutable physical-source/client/preparation
+association to the exact original connection before consuming retained state.
+Another platform connection cannot inherit SCIM/group state by matching its
+issuer/subject. UUID operator holds remain global. Provisioning/deactivation uses
+qualified native identity bindings and works while login is disabled or before
+first login; it does not require active Runtime authority. Tenant-scoped SCIM
+credentials, endpoints and policy remain Phase 4 work.
+
+Crab can require SCIM provisioning for that prepared original OIDC client. Upgrade
 all serving replicas and verify that lifecycle rules preserve the SCIM directory
 before enabling it. Mount the same operator-owned bearer token file on each
 replica and configure it under `[auth]`. Kubernetes deployments can set
@@ -3298,8 +3380,9 @@ create, look up the exact `externalId` before retrying. After an uncertain
 update, read the User and use its current ETag. For the protocol contract see
 [SCIM Protocol (RFC 7644)](https://www.rfc-editor.org/rfc/rfc7644.html).
 
-The RustFS CI qualification runs two independent serving processes with a
-shared storage root and a fixture OIDC issuer. It uses the same browser
+The earlier configured-provider RustFS CI qualification ran two independent
+serving processes with a shared storage root and a fixture OIDC issuer. Its
+receipt does not qualify the staged connection-aware cutover or live Okta. It uses the same browser
 session and stock Git token on both replicas, deactivates the user through
 one replica, and verifies both replicas reject the existing credentials
 immediately and after restarting one replica. Reactivation accepts fresh
@@ -5331,6 +5414,26 @@ GitHub sign-in. Sign in again after the server enables email or after updating
 your address with your identity provider. A changed or unverified address
 turns delivery off. Opt in again to send alerts to a newly verified address.
 
+Consent belongs to the account UUID and exact verified platform connection and
+binding, including lifecycle revisions. Another connection with the same claims
+or email address cannot adopt it. An approved sign-in through a different
+binding, a resumed connection, or changed account/provisioning revisions needs
+fresh consent and opt-in; queued jobs retain their earlier preference version.
+Stopping login or retiring the binding prevents delivery. Email never merges
+accounts or grants repository access.
+
+Retained original-client consent requires drained, explicit email preparation.
+The operator qualifies the complete original identity source and physical
+lifecycle namespace, then reviews bounded mappings and two full source passes.
+Preparation preserves preference/job IDs and exact original consent JSON; it
+writes source-bound canonical companions without rewriting old records. New
+serving reads refuse the retained consent format and incomplete preparation.
+The complete inventory includes preference, consent-companion, and queued-job
+owners. A queued job without a stored preference blocks certification; a later
+first opt-in cannot adopt that job's earlier delivery decision.
+Existing canonical independent consent remains bound to its own account/source
+and cannot be reinterpreted as original consent during preparation.
+
 Emails link to the inbox. Discussion titles and contents stay inside Crab,
 behind the current repository access checks. The sender checks repository
 access, account suspension, mute, and opt-in before sending queued activity.
@@ -7205,8 +7308,9 @@ repository grants, rulesets, archive state, and audit apply unchanged.
 
 ### Create a personal access token
 
-Open **Settings → Personal access tokens**, or call the session API, which
-accepts only an interactive browser session (a token cannot mint tokens):
+Open **Settings → Personal access tokens**, or call the session API from a
+current platform browser session. Issuance rechecks the exact durable parent;
+a token cannot mint tokens:
 
 ```http
 POST /api/personal-access-tokens
@@ -7225,9 +7329,10 @@ expire after 1 to 366 days, and at most 50 exist per account.
 | `gist`, `workflow` | Accepted so GitHub CLI's scope check passes; they grant nothing. |
 
 A token acts as its account, but carries no identity-provider group claims:
-only individual, organization, and team grants apply. Issuance pins the
-account's lifecycle revision, so suspension or a SCIM deactivation revokes
-the token for good, like browser sessions. Tokens authenticate only the
+only individual, organization, and team grants apply. Issuance pins the browser's
+connection/binding and account/provisioning revisions. UUID suspension retires
+tokens across connections; retained original SCIM deactivation retires only
+original-source tokens. Reactivation never revives a retired token. Tokens authenticate only the
 `Authorization` header of GitHub API requests (`token`, `Bearer`, or Basic)
 and the Basic password of Git transport with any username. Cookies never
 authenticate the GitHub API, so it needs no CSRF proof.

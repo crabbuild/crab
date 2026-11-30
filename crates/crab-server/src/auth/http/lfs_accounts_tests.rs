@@ -1,4 +1,3 @@
-use super::super::{Identity, Session, key, now_epoch};
 use crate::{
     RepositoryAccess,
     tests::{git, http::Harness},
@@ -6,24 +5,7 @@ use crate::{
 use axum::http::{HeaderMap, StatusCode, header};
 use reqwest::Method;
 use serde_json::{Value, json};
-use std::sync::{Arc, atomic::AtomicBool};
-use uuid::Uuid;
 
-async fn session(h: &Harness, token: &str, account: Uuid, identity: Identity) -> String {
-    let auth = h.server.auth.as_ref().unwrap();
-    auth.store_session(Arc::new(Session {
-        account,
-        identity,
-        groups: Vec::new(),
-        csrf: format!("{token}-csrf"),
-        expires_at: now_epoch().unwrap() + 120,
-        session_key: key(token),
-        revoked: AtomicBool::new(false),
-    }))
-    .await
-    .unwrap();
-    format!("{}={token}", auth.cookie_name(false))
-}
 async fn git_token(h: &Harness, cookie: &str) -> String {
     h.write(
         Method::POST,
@@ -68,20 +50,12 @@ async fn lfs_lock_owner_and_git_publication_follow_the_account_across_login_prov
     let auth = h.server.auth.as_ref().unwrap();
     let mut headers = HeaderMap::new();
     headers.insert(header::COOKIE, original.parse().unwrap());
-    let principal = auth.principal(&headers).await;
+    let principal = auth.principal(&headers).await.unwrap();
     let account = principal.account_id().unwrap();
     let identity = principal.identity().unwrap();
-    let alias = session(
-        &h,
-        "lfs-alias",
-        account,
-        Identity {
-            issuer: identity.issuer.clone(),
-            subject: "another-lfs-login".into(),
-            name: "Alice linked login".into(),
-        },
-    )
-    .await;
+    let alias = h
+        .login_bound_account(account, "another-lfs-login", "Alice linked login")
+        .await;
     let repository = h
         .server
         .repositories
@@ -102,7 +76,9 @@ async fn lfs_lock_owner_and_git_publication_follow_the_account_across_login_prov
         .unwrap();
     // Controlled persisted sessions isolate ownership, rather than simulating
     // a completed multi-provider or browser account-linking ceremony.
-    let other = session(&h, "lfs-colliding-provenance", other_account, identity).await;
+    let other = h
+        .login_bound_account(other_account, &identity.subject, &identity.name)
+        .await;
     let original_token = git_token(&h, &original).await;
     let alias_token = git_token(&h, &alias).await;
     let other_token = git_token(&h, &other).await;

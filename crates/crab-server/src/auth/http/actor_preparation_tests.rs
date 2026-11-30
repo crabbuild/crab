@@ -1,4 +1,4 @@
-use super::super::{Identity, Session, key, now_epoch};
+use super::super::Identity;
 use crate::{
     RepositoryAccess, app,
     cells::repository::{
@@ -14,27 +14,12 @@ use crate::{
 use axum::http::{HeaderMap, StatusCode, header};
 use reqwest::Method;
 use serde_json::{Value, json};
-use std::sync::{Arc, atomic::AtomicBool};
+
 use uuid::Uuid;
 
 const INVENTORY: &str = "/internal/identities/resources/certificate";
 const REASON: &str = "Review retained repository owners through the original login client";
-async fn alias_session(h: &Harness, account: Uuid, identity: Identity) -> String {
-    let token = "retained-owner-http-alias";
-    let auth = h.server.auth.as_ref().unwrap();
-    auth.store_session(Arc::new(Session {
-        account,
-        identity,
-        groups: vec![],
-        csrf: "retained-alias-csrf".into(),
-        expires_at: now_epoch().unwrap() + 600,
-        session_key: key(token),
-        revoked: AtomicBool::new(false),
-    }))
-    .await
-    .unwrap();
-    format!("{}={token}", auth.cookie_name(false))
-}
+
 async fn status(h: &Harness, path: &str) -> native::PreparationStatus {
     let (status, body) = request(&h.server, "GET", path, json!(null)).await;
     assert_eq!(status, StatusCode::OK, "{body}");
@@ -94,12 +79,23 @@ fn input(frame: &native::Frame, source: &str, account: Uuid, identity: &Identity
     }
 }
 async fn closed_public_write(h: &Harness, repository: Uuid, cookie: &str, version: &Value) {
+    let mut headers = HeaderMap::new();
+    headers.insert(header::COOKIE, cookie.parse().unwrap());
+    let principal = h
+        .server
+        .auth
+        .as_ref()
+        .unwrap()
+        .principal(&headers)
+        .await
+        .unwrap();
+    let csrf = principal.user_session().unwrap().csrf.clone();
     let response = h
         .http
         .patch(format!("{}/api/repos/team/private/issues/1", h.origin))
         .header(header::COOKIE, cookie)
         .header(header::ORIGIN, &h.origin)
-        .header("x-csrf-token", "retained-alias-csrf")
+        .header("x-csrf-token", csrf)
         .header("x-crab-repository-id", repository.to_string())
         .json(&json!({"version":version,"body":"Must remain closed"}))
         .send()
@@ -123,7 +119,7 @@ async fn private_http_actor_preparation_validates_original_accounts_and_keeps_ag
     let auth = h.server.auth.as_ref().unwrap();
     let mut headers = HeaderMap::new();
     headers.insert(header::COOKIE, cookie.parse().unwrap());
-    let principal = auth.principal(&headers).await;
+    let principal = auth.principal(&headers).await.unwrap();
     let author = app::repository_actor(&principal).unwrap();
     let account = principal.account_id().unwrap();
     let identity = principal.identity().unwrap();
@@ -162,16 +158,9 @@ async fn private_http_actor_preparation_validates_original_accounts_and_keeps_ag
         .unwrap()
         .output;
     assert!(matches!(created, repository::CreatePullOutcome::Created(_)));
-    let alias = alias_session(
-        &h,
-        account,
-        Identity {
-            issuer: identity.issuer.clone(),
-            subject: "approved-owner-alias".into(),
-            name: "Alias display".into(),
-        },
-    )
-    .await;
+    let alias = h
+        .login_bound_account(account, "approved-owner-alias", "Alias display")
+        .await;
     let source = resources::source(&h.server).unwrap();
     let (code, certificate) = request(&h.server, "GET", INVENTORY, json!(null)).await;
     assert_eq!(code, StatusCode::OK);

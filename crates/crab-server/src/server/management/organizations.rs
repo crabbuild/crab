@@ -147,7 +147,7 @@ async fn bootstrap(
     if server
         .auth
         .as_ref()
-        .is_some_and(|auth| auth.issuer() != input.owner.issuer)
+        .is_some_and(|auth| auth.original_client().issuer() != input.owner.issuer)
     {
         return Err(Error::Invalid(
             "First owner must use the server's configured identity issuer",

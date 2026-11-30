@@ -4,7 +4,9 @@
 //! index entry is written first, so a crash never leaves a usable credential
 //! that its account cannot list or revoke. Issuance pins two independent revisions:
 //! UUID suspension permanently retires every account credential; a provisioning
-//! change retires only credentials of that qualified identity.
+//! change retires only credentials of that qualified identity. Every record also
+//! pins its connection generation and binding incarnation. Account-only records
+//! stay in their retired namespaces and require explicit credential reissue.
 
 use bytes::Bytes;
 use crab_storage::StorageError;
@@ -13,16 +15,16 @@ use object_store::path::Path as ObjectPath;
 use serde::{Serialize, de::DeserializeOwned};
 use uuid::Uuid;
 
-use super::{AuthError, AuthState, Authentication, Principal, Session, now_epoch};
+use super::{AuthError, AuthState, Authentication, IdentityContext, Principal, Session, now_epoch};
 use crate::server::Server;
 
 const MAX_PER_ACCOUNT: usize = 50;
 const MAX_NAME_CHARS: usize = 100;
 const MAX_LIFETIME_DAYS: u64 = 366;
 const DAY: u64 = 24 * 60 * 60;
-// Identity limits count characters, so accepted UTF-8 claims exceed the former
-// 8 KiB reader. Writes and reads share one serialized-record budget.
-const CREDENTIAL_RECORD_BYTES: usize = 64 * 1024;
+// Two 4096-character context/identity fields plus subject and names can exceed
+// 32 KiB in UTF-8. Writes and reads share one bounded serialized-record budget.
+pub(super) const CREDENTIAL_RECORD_BYTES: usize = 64 * 1024;
 const ORPHAN_GRACE_SECONDS: u64 = 10 * 60;
 
 /// One family of stored credentials. The names form its storage layout.
@@ -42,6 +44,7 @@ pub(super) struct Issued<'a> {
     pub(super) account: Uuid,
     pub(super) issuer: &'a str,
     pub(super) subject: &'a str,
+    pub(super) context: &'a IdentityContext,
     pub(super) created_at: u64,
     pub(super) expires_at: u64,
     pub(super) account_revision: u64,
@@ -61,6 +64,9 @@ pub(super) struct CredentialIssuer<'a> {
     provisioning_revision: u64,
 }
 impl CredentialIssuer<'_> {
+    pub(super) fn revisions(&self) -> (u64, u64) {
+        (self.account_revision, self.provisioning_revision)
+    }
     pub(super) fn account(&self) -> Uuid {
         self.session.account
     }
@@ -73,6 +79,7 @@ pub(super) struct Issuance {
     pub(super) issuer: String,
     pub(super) subject: String,
     pub(super) account_name: String,
+    pub(super) context: IdentityContext,
     pub(super) name: String,
     pub(super) created_at: u64,
     pub(super) expires_at: u64,
@@ -121,10 +128,18 @@ impl AuthState {
             .await
         {
             Ok((body, _)) => {
-                let record: C = serde_json::from_slice(&body)?;
+                // Retired or malformed local records grant no authority. Storage
+                // and native authority failures retain their source separately.
+                let Ok(record) = serde_json::from_slice::<C>(&body) else {
+                    return Ok(None);
+                };
                 let issued = record.issued();
-                if !issued.current || issued.id != id || issued.account.is_nil() {
-                    return Err(AuthError::Invalid);
+                if !issued.current
+                    || issued.id != id
+                    || issued.account.is_nil()
+                    || issued.context.validate_shape().is_err()
+                {
+                    return Ok(None);
                 }
                 Ok(Some(record))
             }
@@ -133,31 +148,34 @@ impl AuthState {
         }
     }
 
-    /// Reads a credential that may act now: unexpired, issued by `issuer`,
-    /// and pinned to its account's current, unsuspended revision. Only
-    /// storage failures are errors, so callers can tell them from refusals.
+    /// Reads an unexpired credential pinned to its current connection, binding
+    /// and independent account and provisioning revisions.
     pub(super) async fn live_credential<C: Credential>(
         &self,
-        issuer: &str,
         id: Uuid,
     ) -> Result<Option<C>, AuthError> {
-        let record: C = match self.read_credential(id).await {
-            Ok(Some(record)) => record,
-            Ok(None) | Err(AuthError::Invalid | AuthError::Json(_)) => return Ok(None),
-            Err(error) => return Err(error),
+        let Some(record) = self.read_credential::<C>(id).await? else {
+            return Ok(None);
         };
         let issued = record.issued();
-        if issued.issuer != issuer || expired(issued.expires_at) {
+        if expired(issued.expires_at) {
             return Ok(None);
         }
+        let identity = crate::cells::directory::IdentityKey {
+            issuer: issued.issuer.to_owned(),
+            subject: issued.subject.to_owned(),
+        };
         let (account, provisioning) = tokio::try_join!(
             self.account_state(issued.account),
-            self.provisioning_state(issued.issuer, issued.subject),
+            self.validate_identity_context(issued.context, issued.account, &identity),
         )?;
+        let Some(provisioning) = provisioning else {
+            return Ok(None);
+        };
         let live = !account.suspended
             && account.revision == issued.account_revision
-            && !provisioning.suspended(self.require_provisioning)
-            && provisioning.revision() == issued.provisioning_revision;
+            && !provisioning.state.suspended(provisioning.required)
+            && provisioning.state.revision() == issued.provisioning_revision;
         Ok(live.then_some(record))
     }
 
@@ -227,6 +245,7 @@ impl AuthState {
             // The issuing session's display name, recorded as attribution
             // fallback; Directory profiles still supply public names.
             account_name: identity.name.chars().take(160).collect(),
+            context: issuer.session.context.identity.clone(),
             name: name.to_owned(),
             created_at,
             expires_at: created_at + lifetime * DAY,
@@ -240,7 +259,11 @@ impl AuthState {
         record: &C,
     ) -> Result<(), AuthError> {
         let issued = record.issued();
-        if !issued.current || issued.account.is_nil() || issued.id.is_nil() {
+        if !issued.current
+            || issued.account.is_nil()
+            || issued.id.is_nil()
+            || issued.context.validate_shape().is_err()
+        {
             return Err(AuthError::Invalid);
         }
         let body = serde_json::to_vec(record)?;
@@ -309,6 +332,11 @@ pub(super) async fn manager<'a>(
 ) -> Result<(&'a Authentication, CredentialIssuer<'a>), AuthError> {
     let auth = server.auth.as_ref().ok_or(AuthError::Invalid)?;
     let session = principal.user_session().ok_or(AuthError::Invalid)?;
+    if session.context.identity.connection.owner
+        != crate::cells::directory::connections::Owner::Platform
+    {
+        return Err(AuthError::Invalid);
+    }
     let account = crate::repository::access::credential_account(server, principal)
         .await
         .map_err(|error| AuthError::Authority(Box::new(error)))?

@@ -405,12 +405,11 @@ impl Mutation for Certify {
                 },
                 Some(authority),
             ) = (&entry.address, entry.authority)
-            {
-                if !crate::cells::repository::checks::scans::owner_ready(
+                && !crate::cells::repository::checks::scans::owner_ready(
                     context, *number, authority,
-                )? {
-                    return Ok(MutationResult::Rejected(Certified::Incomplete));
-                }
+                )?
+            {
+                return Ok(MutationResult::Rejected(Certified::Incomplete));
             }
         }
         if matches!(
@@ -453,15 +452,14 @@ impl Mutation for Certify {
                     },
                     Some(authority),
                 ) = (&entry.address, entry.authority)
-                {
-                    if !crate::cells::repository::review_requests::routing::rotation_ready(
+                    && !crate::cells::repository::review_requests::routing::rotation_ready(
                         context,
                         *team,
                         reviewer_hash,
                         authority,
-                    )? {
-                        return Ok(MutationResult::Rejected(Certified::Incomplete));
-                    }
+                    )?
+                {
+                    return Ok(MutationResult::Rejected(Certified::Incomplete));
                 }
             }
         }

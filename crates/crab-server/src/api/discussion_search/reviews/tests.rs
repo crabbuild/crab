@@ -276,21 +276,8 @@ async fn real_git_review_transitions_filter_both_list_kinds_with_consistent_roll
     let bob = h.login().await;
     let membership_url = format!("{root}/members");
     let bob_account = json!(h.account_id("bob-id").await);
-    let carol_account = h
-        .server
-        .cells()
-        .unwrap()
-        .command::<crate::cells::directory::RegisterAccounts>(
-            crate::cells::Address::Directory,
-            crate::app::mutation_identity().unwrap(),
-            vec![crate::cells::directory::IdentityKey {
-                issuer: h.provider.issuer.clone(),
-                subject: "carol-id".into(),
-            }],
-        )
-        .await
-        .unwrap()
-        .output[0];
+    h.login_identity("carol-id", "Carol").await;
+    let carol_account = h.account_id("carol-id").await;
     let mut current = h.json(&membership_url, &alice).await;
     let members = current["members"].as_array_mut().unwrap();
     members

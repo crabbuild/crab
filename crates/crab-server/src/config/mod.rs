@@ -495,9 +495,9 @@ impl Config {
                     "HTTP identity development requires a loopback listener",
                 ));
             }
-            if !self.listen.ip().is_loopback() && auth.state_key_file.is_none() {
+            if auth.state_key_file.is_none() {
                 return Err(Error::Config(
-                    "browser authentication beyond loopback requires auth.state_key_file",
+                    "connection-aware browser authentication requires a persistent auth.state_key_file shared by every replica",
                 ));
             }
         } else if !self.listen.ip().is_loopback() {
@@ -784,9 +784,10 @@ pub struct OidcConfig {
     pub github: Option<GitHubConfig>,
 }
 
-/// Browser authentication protocol selected for the configured identity client.
+/// Identity provider protocol used by a connection registration.
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "lowercase")]
+#[cfg_attr(test, derive(ts_rs::TS))]
 pub enum AuthProvider {
     #[default]
     Oidc,

@@ -1,5 +1,6 @@
 //! The S3 surface through a real listener, with SigV4-signed requests.
 
+mod credential_context;
 mod preparation;
 
 use axum::http::StatusCode;

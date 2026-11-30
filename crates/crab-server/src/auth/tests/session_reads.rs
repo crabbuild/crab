@@ -1,5 +1,6 @@
-use super::{active_session, shared_auth};
 use crate::auth::{Authentication, Session, key};
+use crate::cells::runtime::TestRuntime;
+use crate::tests::auth::Fixture as IdentityFixture;
 use crab_storage::Store;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
@@ -56,6 +57,8 @@ impl crab_storage::ReadAdmission for Reads {
 }
 
 struct Fixture {
+    runtime: Arc<TestRuntime>,
+    state_key: Arc<tempfile::NamedTempFile>,
     auth: Authentication,
     session: Arc<Session>,
     store: Store,
@@ -66,13 +69,19 @@ struct Fixture {
 async fn fixture(block_first: usize) -> Fixture {
     let backend = Arc::new(object_store::memory::InMemory::new());
     let store = Store::new(backend.clone());
-    let mut auth = shared_auth(store.clone());
-    let session = active_session(key("queued-check"));
+    let f = IdentityFixture::new(store.clone()).await;
+    let runtime = f.runtime.clone();
+    let state_key = f.state_key.clone();
+    let session = f.session("alice", key("queued-check"));
+    let mut auth = f.replica().await;
+    drop(f);
     auth.store_session(session.clone()).await.unwrap();
     auth.load_session(session.session_key).await.unwrap();
     let reads = Arc::new(Reads::new(block_first));
     auth.state.store = auth.state.store.clone().with_read_admission(reads.clone());
     Fixture {
+        state_key,
+        runtime,
         auth,
         session,
         store,
@@ -84,6 +93,8 @@ async fn fixture(block_first: usize) -> Fixture {
 #[tokio::test(flavor = "multi_thread")]
 async fn queued_session_checks_share_one_fresh_verification() {
     let Fixture {
+        state_key: _state_key,
+        runtime,
         auth,
         session,
         reads,
@@ -95,17 +106,20 @@ async fn queued_session_checks_share_one_fresh_verification() {
     );
     assert_eq!(
         (
-            first.is_some(),
-            second.is_some(),
+            first.unwrap().is_some(),
+            second.unwrap().is_some(),
             reads.requests.load(Ordering::SeqCst)
         ),
-        (true, true, 4)
+        (true, true, 5)
     );
+    runtime.shutdown().await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_check_arriving_after_dispatch_observes_current_revocation() {
     let Fixture {
+        state_key: _state_key,
+        runtime,
         auth,
         session,
         store,
@@ -116,9 +130,9 @@ async fn a_check_arriving_after_dispatch_observes_current_revocation() {
     assert!(futures_util::poll!(first.as_mut()).is_pending());
     assert!(futures_util::poll!(first.as_mut()).is_pending());
     assert_eq!(reads.pending.load(Ordering::SeqCst), 2);
-    let marker = auth.state.identity_session_path(
-        &session.identity.issuer,
-        &session.identity.subject,
+    let marker = auth.state.account_session_path(
+        session.account,
+        session.context.identity.connection.connection,
         &session.session_key,
     );
     store.delete(&marker).await.unwrap();
@@ -129,12 +143,18 @@ async fn a_check_arriving_after_dispatch_observes_current_revocation() {
     .await
     .unwrap();
     reads.release.add_permits(2);
-    assert_eq!((late.is_none(), first.await.is_none()), (true, true));
+    assert_eq!(
+        (late.unwrap().is_none(), first.await.unwrap().is_none()),
+        (true, true)
+    );
+    runtime.shutdown().await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn cancelling_one_enrolled_check_preserves_its_peer() {
     let Fixture {
+        state_key: _state_key,
+        runtime,
         auth,
         session,
         reads,
@@ -150,14 +170,18 @@ async fn cancelling_one_enrolled_check_preserves_its_peer() {
         tokio::time::timeout(Duration::from_secs(5), second)
             .await
             .unwrap()
+            .unwrap()
             .is_some()
     );
+    runtime.shutdown().await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn the_registry_does_not_retain_an_abandoned_verification() {
     for polls in [1, 2] {
         let Fixture {
+            state_key: _state_key,
+            runtime,
             auth,
             session,
             store,
@@ -179,12 +203,15 @@ async fn the_registry_does_not_retain_an_abandoned_verification() {
             ),
             (0, true)
         );
+        runtime.shutdown().await.unwrap();
     }
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_revoked_shared_result_cannot_delete_newer_session_state() {
     let Fixture {
+        state_key: _state_key,
+        runtime,
         auth,
         session,
         store,
@@ -197,8 +224,8 @@ async fn a_revoked_shared_result_cannot_delete_newer_session_state() {
     assert!(futures_util::poll!(first.as_mut()).is_pending());
     assert!(futures_util::poll!(late.as_mut()).is_pending());
     reads.release.add_permits(1);
-    let initial = first.await.unwrap();
-    let path = auth.state.path("account-sessions", &session.session_key);
+    let initial = first.await.unwrap().unwrap();
+    let path = auth.state.path("connection-sessions", &session.session_key);
     let (body, _) = store.get_with_etag_bounded(&path, 64 * 1024).await.unwrap();
     let mut current: serde_json::Value = serde_json::from_slice(&body).unwrap();
     current["csrf"] = serde_json::json!("replacement");
@@ -209,13 +236,19 @@ async fn a_revoked_shared_result_cannot_delete_newer_session_state() {
         )
         .await
         .unwrap();
-    let refreshed = auth.load_session(session.session_key).await.unwrap();
+    let refreshed = auth
+        .load_session(session.session_key)
+        .await
+        .unwrap()
+        .unwrap();
     assert!(!initial.active() && refreshed.active());
     let _ = late.await;
     assert_eq!(
         auth.load_session(session.session_key)
             .await
+            .unwrap()
             .map(|session| session.csrf.clone()),
         Some("replacement".to_owned())
     );
+    runtime.shutdown().await.unwrap();
 }

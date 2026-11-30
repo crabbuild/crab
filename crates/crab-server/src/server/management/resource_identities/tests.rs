@@ -2,7 +2,7 @@ use super::*;
 use crate::{
     auth::ActorAuthority,
     cells::{
-        directory::{RegisterAccounts, notifications::email as mail},
+        directory::notifications::email as mail,
         repository::{
             RepositoryActor,
             collaboration::{mentions, watches},
@@ -44,6 +44,7 @@ async fn original_email(h: &Harness, key: String) -> Option<Value> {
         .await
         .unwrap()
         .output
+        .map(|raw| serde_json::from_str(&raw).unwrap())
 }
 async fn original_watch(h: &Harness, repository: Uuid, key: String) -> Option<Value> {
     h.server
@@ -59,33 +60,86 @@ async fn original_watch(h: &Harness, repository: Uuid, key: String) -> Option<Va
         .output
 }
 fn original_client(h: &Harness) -> crate::auth::connections::ClientConfig {
+    h.server.auth.as_ref().unwrap().original_client().clone()
+}
+
+async fn auth_identity(
+    h: &Harness,
+    subject: &str,
+) -> crate::cells::directory::identities::Identity {
     h.server
         .auth
         .as_ref()
         .unwrap()
-        .configured_client_for_import()
+        .original_identity(subject)
+        .await
         .unwrap()
 }
-
-#[tokio::test(flavor = "multi_thread")]
-async fn private_consent_preparation_refuses_another_issuers_registered_identity_without_changing_originals()
- {
-    let h = Harness::new(false).await;
-    let actor = h.account_id("alice-id").await;
-    let other = IdentityKey {
-        issuer: "https://other.example".into(),
-        subject: "registered-elsewhere".into(),
-    };
+async fn original_consent(h: &Harness, account: Uuid, subject: &str) -> mail::Consent {
     let cells = h.server.cells().unwrap();
-    let account = cells
-        .command::<RegisterAccounts>(
+    let auth = h.server.auth.as_ref().unwrap();
+    let identity = auth_identity(h, subject).await;
+    let binding = cells
+        .query::<crate::cells::directory::identities::LookupIdentity>(
             Address::Directory,
-            app::mutation_identity().unwrap(),
-            vec![other.clone()],
+            None,
+            identity.clone(),
         )
         .await
         .unwrap()
-        .output[0];
+        .output
+        .unwrap();
+    assert_eq!(binding.account, account);
+    let progress = cells
+        .query::<crate::cells::directory::identities::preparation::Status>(
+            Address::Directory,
+            None,
+            (),
+        )
+        .await
+        .unwrap()
+        .output
+        .unwrap();
+    let current = auth.account_state(account).await.unwrap();
+    let provisioning = auth.provisioning_state(&identity).await.unwrap();
+    mail::Consent::original(
+        &progress,
+        binding,
+        current.revision,
+        provisioning.revision(),
+    )
+    .unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn private_consent_preparation_refuses_independent_connection_as_original_without_changing_sources()
+ {
+    let h = Harness::new(false).await;
+    let actor = h.account_id("alice-id").await;
+    *h.provider.mode.lock().await = "member".into();
+    let runtime = h.configure_connection(original_client(&h)).await;
+    let cookie = h.login_connection(runtime.connection).await;
+    let account: Uuid =
+        serde_json::from_value(h.json("/api/session", &cookie).await["account"].clone()).unwrap();
+    let cells = h.server.cells().unwrap();
+    let qualified = crate::cells::directory::identities::Identity {
+        connection: runtime.connection,
+        identity: IdentityKey {
+            issuer: h.provider.issuer.clone(),
+            subject: "bob-id".into(),
+        },
+    };
+    let binding = cells
+        .query::<crate::cells::directory::identities::LookupIdentity>(
+            Address::Directory,
+            None,
+            qualified,
+        )
+        .await
+        .unwrap()
+        .output
+        .unwrap();
+    assert_eq!(binding.account, account);
     restart(&h, actor).await;
     let preference = json!({"address":"retained@example.test","enabled":true,"version":9});
     cells
@@ -93,8 +147,10 @@ async fn private_consent_preparation_refuses_another_issuers_registered_identity
             Address::Directory,
             app::mutation_identity().unwrap(),
             mail::preparation::tests::Raw {
+                reset: true,
                 account,
-                preference: preference.clone(),
+                preference: Some(preference.clone()),
+                legacy: None,
                 job: None,
             },
         )
@@ -102,7 +158,17 @@ async fn private_consent_preparation_refuses_another_issuers_registered_identity
         .unwrap();
     let before = call(&h, "GET", CONSENT, Value::Null).await;
     let page = call(&h, "POST", CONSENT, json!({"after":null})).await;
-    let input = json!({"source":resources::source(&h.server).unwrap(),"client":mail::client_fingerprint(&original_client(&h)).unwrap(),"actor":actor,"reason":"Qualify retained consent","writers_drained":true,"expected_revision":before["revision"],"expected":page["digest"],"query":page["query"],"mappings":[{"account":account,"consent":{"client":mail::client_fingerprint(&original_client(&h)).unwrap(),"identity":other}}]});
+    let progress = cells
+        .query::<crate::cells::directory::identities::preparation::Status>(
+            Address::Directory,
+            None,
+            (),
+        )
+        .await
+        .unwrap()
+        .output
+        .unwrap();
+    let input = json!({"source":resources::source(&h.server).unwrap(),"client":mail::client_fingerprint(&original_client(&h)).unwrap(),"actor":actor,"reason":"Qualify retained consent","writers_drained":true,"expected_revision":before["revision"],"expected":page["digest"],"query":page["query"],"mappings":[{"account":account,"consent":{"binding":binding,"source":{"kind":"original","client":mail::client_fingerprint(&original_client(&h)).unwrap(),"preparation":progress.completed_digest().unwrap()},"account_revision":0,"provisioning_revision":0}}]});
     assert_eq!(
         request(&h.server, "PUT", CONSENT, input).await.0,
         StatusCode::BAD_REQUEST
@@ -114,6 +180,10 @@ async fn private_consent_preparation_refuses_another_issuers_registered_identity
     );
     assert_eq!(
         original_email(&h, format!("notifications/v2/email/consents/{account}")).await,
+        None
+    );
+    assert_eq!(
+        original_email(&h, format!("notifications/v3/email/consents/{account}")).await,
         None
     );
     assert!(!h.server.preparation.ready());
@@ -141,12 +211,15 @@ async fn email_step(
                     !entry["enabled"].as_bool().unwrap()
                         || !entry["has_address"].as_bool().unwrap()
                 );
-                None
+                serde_json::from_value(entry["consent"].clone()).unwrap()
             };
             json!({"account":owner,"consent":proof})
         })
         .collect::<Vec<_>>();
-    let input = json!({"source":resources::source(&h.server).unwrap(),"client":consent.client,"actor":actor,"reason":"Preserve original opt-in and queued email","writers_drained":true,"expected_revision":state["revision"],"expected":page["digest"],"query":page["query"],"mappings":mappings});
+    let mail::ConsentSource::Original { client, .. } = &consent.source else {
+        panic!("retained consent must have original source")
+    };
+    let input = json!({"source":resources::source(&h.server).unwrap(),"client":client,"actor":actor,"reason":"Preserve original opt-in and queued email","writers_drained":true,"expected_revision":state["revision"],"expected":page["digest"],"query":page["query"],"mappings":mappings});
     let next = call(h, "PUT", CONSENT, input.clone()).await;
     assert_eq!(call(h, "PUT", CONSENT, input).await, next);
     next
@@ -265,8 +338,16 @@ async fn private_preparation_resumes_retained_watch_notice_and_mail_with_origina
             Address::Directory,
             app::mutation_identity().unwrap(),
             mail::preparation::tests::Raw {
+                reset: true,
                 account: recipient,
-                preference: preference.clone(),
+                preference: Some(preference.clone()),
+                legacy: Some(mail::preparation::LegacyConsent {
+                    client: mail::client_fingerprint(&original_client(&h)).unwrap(),
+                    identity: IdentityKey {
+                        issuer: h.provider.issuer.clone(),
+                        subject: "bob-id".into(),
+                    },
+                }),
                 job: None,
             },
         )
@@ -276,7 +357,7 @@ async fn private_preparation_resumes_retained_watch_notice_and_mail_with_origina
         issuer: h.provider.issuer.clone(),
         subject: "bob-id".into(),
     };
-    let consent = mail::Consent::original(&original_client(&h), identity.clone()).unwrap();
+    let consent = original_consent(&h, recipient, "bob-id").await;
     let mut old_hash = blake3::Hasher::new_derive_key("crab repository notification account v1");
     old_hash.update(identity.issuer.as_bytes());
     old_hash.update(b"\0");

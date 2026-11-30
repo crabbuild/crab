@@ -9,7 +9,7 @@ test("email settings explain verification and recover from a stale preference", 
       json: {
         authenticated: true,
         account: "01900000-0000-7000-8000-000000000502",
-        mode: "oidc",
+        mode: "account",
         csrf: "fixture-csrf",
         user: {
           issuer: "https://id.example.test",
@@ -58,7 +58,7 @@ test("email settings explain verification and recover from a stale preference", 
   const dialog = page.getByRole("dialog", { name: "Email notifications" });
   await expect(
     dialog.getByRole("link", { name: "Sign in again" }),
-  ).toHaveAttribute("href", "/auth/login?return_to=%2F-%2Fnotifications");
+  ).toHaveAttribute("href", "/-/sign-in?return_to=%2F-%2Fnotifications");
   await page.keyboard.press("Escape");
 
   preference = { ...preference, address: "bob@example.test", version: 1 };

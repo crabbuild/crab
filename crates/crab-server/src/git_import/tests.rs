@@ -894,7 +894,14 @@ async fn private_fork_resumes_after_missing_historical_lfs_payload_is_restored()
 async fn import_owner(h: &Harness, cookie: &str, organization: Uuid) -> OrganizationDestination {
     let mut headers = axum::http::HeaderMap::new();
     headers.insert(axum::http::header::COOKIE, cookie.parse().unwrap());
-    let principal = h.server.auth.as_ref().unwrap().principal(&headers).await;
+    let principal = h
+        .server
+        .auth
+        .as_ref()
+        .unwrap()
+        .principal(&headers)
+        .await
+        .unwrap();
     ImportAccount::resolve(&h.server, &principal, Some(organization))
         .await
         .unwrap()

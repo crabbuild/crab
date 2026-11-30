@@ -4,7 +4,9 @@ use uuid::Uuid;
 use super::{
     CLASS, Error, Mutation, MutationResult, Notice, NoticeTarget, Read, Result, Transaction,
 };
-use crate::cells::directory::{IdentityKey, LookupAccounts};
+mod consent;
+use consent::consent_key;
+pub(crate) use consent::{Consent, ConsentSource, GetConsent, client_fingerprint};
 
 const HORIZON_MS: u64 = 23 * 60 * 60 * 1_000;
 const LEASE_MS: u64 = 60_000;
@@ -60,83 +62,6 @@ fn save(context: &Transaction<'_>, actor: Uuid, current: &mut Preference) -> Res
     context.put_document(&preference_key(actor), current)
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct Consent {
-    pub client: String,
-    pub identity: IdentityKey,
-}
-
-impl Consent {
-    pub(crate) fn original(
-        client: &crate::auth::connections::ClientConfig,
-        identity: IdentityKey,
-    ) -> Result<Self> {
-        identity.validate()?;
-        if identity.issuer != client.issuer() {
-            return Err(Error::Invalid(
-                "Email consent identity does not belong to its original client",
-            ));
-        }
-        Ok(Self {
-            client: client_fingerprint(client)?,
-            identity,
-        })
-    }
-}
-
-pub(crate) fn client_fingerprint(
-    client: &crate::auth::connections::ClientConfig,
-) -> Result<String> {
-    Ok(blake3::Hash::from_bytes(blake3::derive_key(
-        "crab verified email consent source v1",
-        &serde_json::to_vec(client)?,
-    ))
-    .to_hex()
-    .to_string())
-}
-
-fn consent_key(account: Uuid) -> String {
-    format!("notifications/v2/email/consents/{account}")
-}
-
-fn validate_consent(context: &mut Transaction<'_>, account: Uuid, consent: &Consent) -> Result<()> {
-    consent.identity.validate()?;
-    if consent.client.len() != 64
-        || !consent
-            .client
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-    {
-        return Err(Error::Invalid("Email consent source is invalid"));
-    }
-    if LookupAccounts::execute(context, vec![consent.identity.clone()])?.as_slice()
-        != [Some(account)]
-    {
-        return Err(Error::Invalid(
-            "Email consent does not match its existing account origin",
-        ));
-    }
-    Ok(())
-}
-
-pub(crate) struct GetConsent;
-impl Read for GetConsent {
-    const CLASS: &'static str = CLASS;
-    const ID: u32 = 590;
-    type Input = Uuid;
-    type Output = Option<Consent>;
-    fn execute(context: &mut Transaction<'_>, account: Uuid) -> Result<Self::Output> {
-        preparation::ensure_ready(context)?;
-        crate::cells::directory::accounts::require(context, account)?;
-        let consent: Option<Consent> = context.document(&consent_key(account))?;
-        if let Some(consent) = &consent {
-            validate_consent(context, account, consent)?;
-        }
-        Ok(consent)
-    }
-}
-
 pub(crate) mod preparation;
 
 #[derive(Deserialize, Serialize)]
@@ -168,7 +93,7 @@ impl Mutation for BindEmail {
         preparation::ensure_ready(context)?;
         let actor = input.account;
         crate::cells::directory::accounts::require(context, actor)?;
-        validate_consent(context, actor, &input.consent)?;
+        consent::validate_connection(context, actor, &input.consent)?;
         let previous = context.document::<Consent>(&consent_key(actor))?;
         let mut current = preference(context, actor)?;
         if current.address != input.address || previous.as_ref() != Some(&input.consent) {
@@ -221,8 +146,8 @@ impl Mutation for SetEmail {
         preparation::ensure_ready(context)?;
         let actor = input.account;
         crate::cells::directory::accounts::require(context, actor)?;
-        if input.enabled && context.document::<Consent>(&consent_key(actor))?.is_none() {
-            return Err(Error::SchemaUnavailable);
+        if input.enabled && consent::current(context, actor)?.is_none() {
+            return Ok(MutationResult::Rejected(None));
         }
         let mut current = preference(context, actor)?;
         if input.enabled && current.address.is_none() {
@@ -573,11 +498,15 @@ impl Read for MailDestination {
     type Output = Option<String>;
 
     fn execute(context: &mut Transaction<'_>, input: MailAttempt) -> Result<Option<String>> {
+        preparation::ensure_ready(context)?;
         let Some(job) = context.document::<Job>(&input.id.key())? else {
             return Ok(None);
         };
         let now = now(context)?;
         if job.attempt != input.attempt || job.due <= now || job.expires <= now {
+            return Ok(None);
+        }
+        if consent::current(context, job.id.actor)?.is_none() {
             return Ok(None);
         }
         let preference = preference(context, job.id.actor)?;

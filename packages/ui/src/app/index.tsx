@@ -134,6 +134,7 @@ export function App() {
     };
   }, [codeTheme, resolved]);
   const url = new URL(location, window.location.origin);
+  const signInPage = url.pathname === "/-/sign-in";
   const codeSearch = url.pathname === "/-/code-search";
   const myWork = url.pathname === "/-/work";
   const workSearch = url.pathname === "/-/discussion-search";
@@ -211,6 +212,7 @@ export function App() {
       ? matchOrganizationHandleRoute(url.pathname)
       : undefined;
   const route =
+    signInPage ||
     profileSettings ||
     actorRoute ||
     allRepositories ||
@@ -352,7 +354,7 @@ export function App() {
     repo?.visibility === "public" ||
     Boolean(route && (repositoryCatalog.loading || renamed));
   useEffect(() => {
-    if (authenticated === false && !publicView) {
+    if (signInPage || (authenticated === false && !publicView)) {
       document.title = "Sign in to Crab";
       return;
     }
@@ -388,6 +390,7 @@ export function App() {
                                   ? "Search issues and pull requests · Crab"
                                   : "Repositories · Crab";
   }, [
+    signInPage,
     authenticated,
     publicView,
     repo,
@@ -425,6 +428,7 @@ export function App() {
     accountUnavailable ||
     session.loading ||
     !session.data ||
+    signInPage ||
     (!authenticated && !publicView)
   ) {
     return (
@@ -451,11 +455,7 @@ export function App() {
                 <Spinner /> Checking your session…
               </div>
             ) : (
-              <SignIn
-                mode={session.data.mode}
-                canSignUp={session.data.can_sign_up}
-                url={url}
-              />
+              <SignIn mode={session.data.mode} url={url} />
             )}
           </div>
           <div className="sign-in-appearance">

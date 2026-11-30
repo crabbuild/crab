@@ -6,6 +6,7 @@ use serde_json::{Value, json};
 use tokio::{sync::Mutex, task::JoinHandle};
 use uuid::Uuid;
 
+mod connection_consent;
 mod issue_transfers;
 
 const SETTINGS: &str = "/api/notifications/email";
@@ -576,7 +577,7 @@ async fn original_client_scim_deactivation_refuses_queued_mail_without_global_ac
         .unwrap()
         .output
         .unwrap();
-    assert_eq!(consent.identity.subject, "bob-id");
+    assert_eq!(consent.binding.identity.identity.subject, "bob-id");
     assert_eq!(h.json("/api/session", &bob).await["authenticated"], false);
     receiver.abort();
     h.close().await;

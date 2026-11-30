@@ -80,8 +80,8 @@ pub(crate) struct Legacy {
 }
 
 pub(crate) enum Snapshot {
-    Legacy(Legacy),
-    Prepared(CatalogDocument),
+    Legacy(Box<Legacy>),
+    Prepared(Box<CatalogDocument>),
 }
 
 fn array<'a>(value: &'a Value, field: &str) -> Result<&'a [Value], CatalogError> {
@@ -559,13 +559,13 @@ impl CatalogStore {
             .await?;
         let document: Value = serde_json::from_slice(&body)?;
         match required(&document, "schema_version")?.as_u64() {
-            Some(3) => Ok(Snapshot::Legacy(Legacy::new(
+            Some(3) => Ok(Snapshot::Legacy(Box::new(Legacy::new(
                 document, &body, etag, source, issuer, owners,
-            )?)),
+            )?))),
             Some(version) if version == u64::from(SCHEMA_VERSION) => {
                 let document: CatalogDocument = serde_json::from_value(document)?;
                 document.validate(&self.root)?;
-                Ok(Snapshot::Prepared(document))
+                Ok(Snapshot::Prepared(Box::new(document)))
             }
             _ => Err(CatalogError::Invalid(
                 "unsupported catalog schema for account preparation",

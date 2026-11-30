@@ -89,18 +89,7 @@ async fn project_issue_type_fields_follow_source_permissions_and_assignment() {
         .parse()
         .unwrap();
     let cells = h.server.cells().unwrap();
-    let bob = cells
-        .command::<RegisterAccounts>(
-            Address::Directory,
-            app::mutation_identity().unwrap(),
-            vec![IdentityKey {
-                issuer: h.provider.issuer.clone(),
-                subject: "bob-id".into(),
-            }],
-        )
-        .await
-        .unwrap()
-        .output[0];
+    let bob = h.account_id("bob-id").await;
     let offer = cells
         .command::<Invite>(
             Address::Organization(organization),

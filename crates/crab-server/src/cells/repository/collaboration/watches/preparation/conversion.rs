@@ -17,7 +17,7 @@ pub(super) fn old_hash(identity: &IdentityKey) -> Result<String> {
     hash.update(identity.subject.as_bytes());
     Ok(hash.finalize().to_hex().to_string())
 }
-fn suffix<'a>(kind: Kind, key: &'a str) -> Result<&'a str> {
+fn suffix(kind: Kind, key: &str) -> Result<&str> {
     key.strip_prefix(kind.prefix())
         .ok_or(Error::Invalid("Watch source key is invalid"))
 }

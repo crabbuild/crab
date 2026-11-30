@@ -325,10 +325,6 @@ pub(crate) async fn visible_matching(
             .map(|record| (record.id, record))
             .collect::<std::collections::HashMap<_, _>>()
     });
-    let issuer = server
-        .auth
-        .as_ref()
-        .map_or("urn:crab:local", |auth| auth.issuer());
     let mut organizations = std::collections::HashMap::new();
     if let Some(grants) = &grants
         && !local_listing
@@ -405,7 +401,6 @@ pub(crate) async fn visible_matching(
                 &organization_grants,
                 principal,
                 &repository.config,
-                issuer,
             );
             let mut config = repository.config.clone();
             config.members = snapshot.members;
@@ -414,7 +409,6 @@ pub(crate) async fn visible_matching(
                 .with_catalog_membership(
                     repository.id,
                     &config,
-                    issuer,
                     inherited,
                     record.name_version() > 0,
                     record.fork_owner.as_ref(),
@@ -1028,7 +1022,14 @@ mod tests {
                 account: h.account_id("alice-id").await,
             },
             identity: crate::catalog::MembershipActor {
-                issuer: h.server.auth.as_ref().unwrap().issuer().into(),
+                issuer: h
+                    .server
+                    .auth
+                    .as_ref()
+                    .unwrap()
+                    .original_client()
+                    .issuer()
+                    .into(),
                 subject: "alice-id".into(),
             },
         };

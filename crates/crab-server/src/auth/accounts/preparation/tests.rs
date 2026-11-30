@@ -1,14 +1,11 @@
 use super::*;
 use crate::{
-    auth::{Identity, Session, key, now_epoch},
+    auth::key,
     tests::http::{Harness, management::request},
 };
 use axum::http::StatusCode;
 use serde_json::json;
-use std::{
-    sync::{Arc, atomic::AtomicBool},
-    time::Duration,
-};
+use std::sync::Arc;
 
 async fn seed(
     h: &Harness,
@@ -18,21 +15,10 @@ async fn seed(
 ) -> (Uuid, Path, Bytes) {
     let auth = h.server.auth.as_ref().unwrap();
     let identity = IdentityKey {
-        issuer: auth.issuer().into(),
+        issuer: auth.original_client().issuer().into(),
         subject: subject.into(),
     };
-    let accounts = app::command_output(
-        h.server
-            .cells()
-            .unwrap()
-            .command::<crate::cells::directory::RegisterAccounts>(
-                Address::Directory,
-                app::mutation_identity().unwrap(),
-                vec![identity.clone()],
-            )
-            .await,
-    )
-    .unwrap();
+    let account = h.retained_account_id(subject).await;
     let path = auth.original_path(&identity_hash(&identity.issuer, &identity.subject));
     let bytes = Bytes::from(
         serde_json::to_vec(&Original {
@@ -47,13 +33,13 @@ async fn seed(
         .create_strict(&path, bytes.clone())
         .await
         .unwrap();
-    (accounts[0], path, bytes)
+    (account, path, bytes)
 }
 
 async fn prepare(h: &Harness, subject: &str, account: Uuid, bytes: &Bytes) -> serde_json::Value {
     let auth = h.server.auth.as_ref().unwrap();
     json!({"expected_source":auth.account_source().unwrap(),"actor":account,"reason":"Preserve retained account authority","writers_drained":true,
-        "mappings":[{"identity":{"issuer":auth.issuer(),"subject":subject},"account":account,"expected_digest":blake3::hash(bytes).to_hex().to_string()}]})
+        "mappings":[{"identity":{"issuer":auth.original_client().issuer(),"subject":subject},"account":account,"expected_digest":blake3::hash(bytes).to_hex().to_string()}]})
 }
 
 async fn certify(h: &Harness, actor: Uuid, revision: u64) -> (StatusCode, serde_json::Value) {
@@ -119,8 +105,9 @@ async fn retained_operator_and_provisioning_holds_survive_certified_cutover_and_
             suspended: true
         }
     );
+    let identity = auth.original_identity("alice-id").await.unwrap();
     assert_eq!(
-        auth.provisioning_state("alice-id").await.unwrap(),
+        auth.provisioning_state(&identity).await.unwrap(),
         ProvisioningState {
             revision: 7,
             managed: Some(managed)
@@ -128,7 +115,7 @@ async fn retained_operator_and_provisioning_holds_survive_certified_cutover_and_
     );
     // SCIM reactivation must not release an independent global operator hold.
     auth.apply_managed(
-        "alice-id",
+        &identity,
         Managed {
             version: 5,
             active: true,
@@ -162,7 +149,7 @@ async fn unmapped_retained_state_cannot_be_skipped_or_enroll_an_account() {
     let auth = h.server.auth.as_ref().unwrap();
     let (account, _, bytes) = seed(&h, "alice-id", true, None).await;
     let unknown = IdentityKey {
-        issuer: auth.issuer().into(),
+        issuer: auth.original_client().issuer().into(),
         subject: "not-enrolled".into(),
     };
     let mut input = prepare(&h, "alice-id", account, &bytes).await;
@@ -238,70 +225,71 @@ async fn changed_original_or_conflicting_target_never_certifies() {
     }
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 async fn global_uuid_hold_crosses_issuers_without_expanding_provider_logout() {
-    let store = crab_storage::Store::new(Arc::new(object_store::memory::InMemory::new()));
-    let auth = crate::auth::tests::shared_auth(store.clone());
-    let replica = crate::auth::tests::shared_auth(store);
-    let account = Uuid::now_v7();
-    let mut sessions = Vec::new();
-    for (issuer, subject) in [
-        ("https://first.example", "first-sub"),
-        ("https://second.example", "second-sub"),
-    ] {
-        let session = Arc::new(Session {
-            account,
-            identity: Identity {
-                issuer: issuer.into(),
-                subject: subject.into(),
-                name: "Alice".into(),
-            },
-            groups: vec!["engineering".into()],
-            csrf: "csrf".into(),
-            expires_at: now_epoch().unwrap() + Duration::from_secs(600).as_secs(),
-            session_key: key(issuer),
-            revoked: AtomicBool::new(false),
-        });
+    let f = crate::tests::auth::Fixture::new(crab_storage::Store::new(Arc::new(
+        object_store::memory::InMemory::new(),
+    )))
+    .await;
+    let auth = &f.auth;
+    let replica = f.replica().await;
+    let first = f.session("alice", key("first-client"));
+    let (snapshot, source, binding) = f.independent("https://second.example", "second-sub").await;
+    let second = crate::tests::auth::session_for(&snapshot, source, &binding, key("second-client"));
+    for session in [&first, &second] {
         auth.store_session(session.clone()).await.unwrap();
-        assert!(replica.load_session(session.session_key).await.is_some());
-        sessions.push(session);
+        assert!(
+            replica
+                .load_session(session.session_key)
+                .await
+                .unwrap()
+                .is_some()
+        );
     }
-    auth.revoke_identity("https://first.example", "first-sub")
-        .await
-        .unwrap();
+    auth.revoke_identity(&f.alice.identity).await.unwrap();
     assert!(
         replica
-            .load_session(sessions[0].session_key)
+            .load_session(first.session_key)
             .await
+            .unwrap()
             .is_none()
     );
     assert!(
         replica
-            .load_session(sessions[1].session_key)
+            .load_session(second.session_key)
             .await
+            .unwrap()
             .is_some()
     );
-    let suspended = auth.set_account_suspended(account, 0, true).await.unwrap();
-    assert!(
-        replica
-            .load_session(sessions[1].session_key)
-            .await
-            .is_none()
-    );
-    auth.set_account_suspended(account, suspended.revision, false)
+    let suspended = auth
+        .set_account_suspended(f.alice.account, 0, true)
         .await
         .unwrap();
     assert!(
         replica
-            .load_session(sessions[1].session_key)
+            .load_session(second.session_key)
             .await
+            .unwrap()
             .is_none()
     );
+    auth.set_account_suspended(f.alice.account, suspended.revision, false)
+        .await
+        .unwrap();
+    assert!(
+        replica
+            .load_session(second.session_key)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    f.close().await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn inventory_pages_and_two_pass_certification_cover_every_retained_account() {
-    let h = Harness::new(false).await;
+    let subjects: Vec<_> = (0..10).map(|n| format!("retained-{n}")).collect();
+    let retained: Vec<_> = subjects.iter().map(String::as_str).collect();
+    let h = Harness::with_retained_accounts(false, &retained).await;
     let auth = h.server.auth.as_ref().unwrap();
     let mut actor = None;
     for n in 0..10 {

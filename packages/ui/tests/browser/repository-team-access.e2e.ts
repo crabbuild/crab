@@ -60,7 +60,7 @@ test("organization owners can search teams and reconcile a stale grant edit", as
       json: {
         authenticated: true,
         account: "01900000-0000-7000-8000-000000000501",
-        mode: "oidc",
+        mode: "account",
         csrf: "owner-csrf",
         user: {
           issuer: "https://issuer.test",

@@ -1,6 +1,8 @@
 use super::*;
 use crate::auth::connections::{ClientConfig, Draft, validate_draft};
 
+pub(crate) mod lifecycle;
+
 const DRAFTS: &str = "directory/v1/platform-connection-drafts/";
 const AUDIT: &str = "directory/v1/platform-connection-audit/";
 
@@ -72,6 +74,12 @@ impl Mutation for SetDraft {
         if input.expected_version != version {
             return Ok(MutationResult::Rejected(Outcome::Conflict));
         }
+        if let Some(previous) = &previous {
+            input
+                .client
+                .validate_replacement(&previous.client)
+                .map_err(Error::Invalid)?;
+        }
         if let Some(previous) = previous
             && previous.name == input.name
             && previous.client == input.client
@@ -94,6 +102,7 @@ impl Mutation for SetDraft {
         context.put_document(&key, &draft)?;
         advance(context)?;
         let revision = GetDirectoryRevision::execute(context, ())?;
+        lifecycle::configuration_changed(context, input.connection, input.actor, &input.reason)?;
         context.put_document(
             &format!("{AUDIT}{}/{revision:016x}", input.connection),
             &Event {
@@ -119,6 +128,14 @@ impl Read for GetDraft {
     fn execute(context: &mut Transaction<'_>, connection: Uuid) -> Result<Self::Output> {
         let owner = GetConnectionOwner::execute(context, connection)?;
         let draft: Option<Draft> = context.document(&format!("{DRAFTS}{connection}"))?;
+        if let Some(draft) = &draft {
+            if draft.id != connection || !(1..=MAX_VERSION).contains(&draft.version) {
+                return Err(Error::Invalid(
+                    "Platform draft identity or revision is invalid",
+                ));
+            }
+            validate_draft(&draft.name, &draft.client).map_err(Error::Invalid)?;
+        }
         if draft.is_some() && owner != Some(Owner::Platform) {
             return Err(Error::Invalid(
                 "Platform draft and connection ownership disagree",
@@ -344,5 +361,170 @@ mod tests {
                 .unwrap(),
         )
         .unwrap();
+    }
+    #[tokio::test(flavor = "multi_thread")]
+    async fn protocol_is_fixed_while_same_protocol_edits_and_historical_receipts_remain_safe() {
+        let started = runtime::TestRuntime::start("127.0.0.1:8788".parse().unwrap()).await;
+        let client = &started.client;
+        client.initialize(Address::Directory).await.unwrap();
+        let actor = client
+            .command::<RegisterAccounts>(
+                Address::Directory,
+                mutation_identity().unwrap(),
+                vec![IdentityKey {
+                    issuer: "https://operator.test".into(),
+                    subject: "operator".into(),
+                }],
+            )
+            .await
+            .unwrap()
+            .output[0];
+        let oidc = ClientConfig::Oidc {
+            issuer: "https://identity.test".into(),
+            client_id: "browser".into(),
+            client_secret_file: None,
+        };
+        let github = ClientConfig::GitHub {
+            issuer: "https://identity.test".into(),
+            client_id: "browser".into(),
+            client_secret_file: "/run/secrets/provider".into(),
+            endpoints: Default::default(),
+        };
+        for (original, opposite) in [(oidc.clone(), github.clone()), (github, oidc)] {
+            let connection = Uuid::now_v7();
+            let request = mutation_identity().unwrap();
+            let input = Change {
+                actor,
+                connection,
+                expected_version: 0,
+                name: "Fixed protocol".into(),
+                client: original,
+                reason: "Create an explicit platform registration".into(),
+            };
+            let created = client
+                .command::<SetDraft>(Address::Directory, request, input.clone())
+                .await
+                .unwrap();
+            let mut edit = input.clone();
+            edit.expected_version = 1;
+            edit.name = "Updated registration".into();
+            match &mut edit.client {
+                ClientConfig::Oidc { client_id, .. } | ClientConfig::GitHub { client_id, .. } => {
+                    *client_id = "replacement-client".into()
+                }
+            }
+            let Outcome::Applied(updated) = client
+                .command::<SetDraft>(
+                    Address::Directory,
+                    mutation_identity().unwrap(),
+                    edit.clone(),
+                )
+                .await
+                .unwrap()
+                .output
+            else {
+                panic!("Same-protocol metadata edit refused")
+            };
+            assert_eq!(updated.version, 2);
+            let before = client
+                .query::<GetDirectoryRevision>(Address::Directory, None, ())
+                .await
+                .unwrap()
+                .output;
+            let lifecycle = client
+                .query::<lifecycle::GetLifecycle>(Address::Directory, None, connection)
+                .await
+                .unwrap()
+                .output;
+            let audit = client
+                .query::<ReadAudit>(
+                    Address::Directory,
+                    None,
+                    AuditQuery {
+                        connection,
+                        after: None,
+                    },
+                )
+                .await
+                .unwrap()
+                .output
+                .items;
+            assert_eq!(audit.len(), 2);
+            let mut swap = edit;
+            swap.expected_version = 2;
+            swap.client = opposite;
+            assert!(matches!(
+                client
+                    .command::<SetDraft>(
+                        Address::Directory,
+                        mutation_identity().unwrap(),
+                        swap.clone()
+                    )
+                    .await,
+                Err(Error::Invalid(_))
+            ));
+            assert!(matches!(
+                client
+                    .command::<SetDraft>(Address::Directory, request, swap)
+                    .await,
+                Err(Error::RequestConflict)
+            ));
+            assert_eq!(
+                client
+                    .command::<SetDraft>(Address::Directory, request, input)
+                    .await
+                    .unwrap(),
+                created
+            );
+            assert_eq!(
+                client
+                    .query::<GetDraft>(Address::Directory, None, connection)
+                    .await
+                    .unwrap()
+                    .output,
+                Some(updated)
+            );
+            assert_eq!(
+                client
+                    .query::<GetConnectionOwner>(Address::Directory, None, connection)
+                    .await
+                    .unwrap()
+                    .output,
+                Some(Owner::Platform)
+            );
+            assert_eq!(
+                client
+                    .query::<GetDirectoryRevision>(Address::Directory, None, ())
+                    .await
+                    .unwrap()
+                    .output,
+                before
+            );
+            assert_eq!(
+                client
+                    .query::<lifecycle::GetLifecycle>(Address::Directory, None, connection)
+                    .await
+                    .unwrap()
+                    .output,
+                lifecycle
+            );
+            assert_eq!(
+                client
+                    .query::<ReadAudit>(
+                        Address::Directory,
+                        None,
+                        AuditQuery {
+                            connection,
+                            after: None
+                        }
+                    )
+                    .await
+                    .unwrap()
+                    .output
+                    .items,
+                audit
+            );
+        }
+        started.shutdown().await.unwrap();
     }
 }

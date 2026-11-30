@@ -1,31 +1,9 @@
-use super::super::{Identity, Session, key, now_epoch};
 use crate::tests::http::Harness;
 use axum::http::{HeaderMap, StatusCode, header};
 use reqwest::Method;
 use serde_json::{Value, json};
-use std::sync::{Arc, atomic::AtomicBool};
-use uuid::Uuid;
 
 const STAR: &str = "/api/repos/team/private/star";
-
-async fn session(h: &Harness, account: Uuid, identity: Identity) -> String {
-    let auth = h.server.auth.as_ref().unwrap();
-    let token = Uuid::now_v7().to_string();
-    // These controlled aliases isolate stable ownership. Provider linking is
-    // a separate protocol; no raw claim is used to resolve this account UUID.
-    auth.store_session(Arc::new(Session {
-        account,
-        identity,
-        groups: vec![],
-        csrf: format!("{token}-csrf"),
-        expires_at: now_epoch().unwrap() + 120,
-        session_key: key(&token),
-        revoked: AtomicBool::new(false),
-    }))
-    .await
-    .unwrap();
-    format!("{}={token}", auth.cookie_name(false))
-}
 
 async fn set(h: &Harness, cookie: &str, starred: bool, version: u64) -> Value {
     h.write(
@@ -59,20 +37,20 @@ async fn stars_use_account_uuid_across_aliases_and_github_metadata_reads() {
     let auth = h.server.auth.as_ref().unwrap();
     let mut headers = HeaderMap::new();
     headers.insert(header::COOKIE, original.parse().unwrap());
-    let principal = auth.principal(&headers).await;
+    let principal = auth.principal(&headers).await.unwrap();
     let account = principal.account_id().unwrap();
     let identity = principal.identity().unwrap();
-    let alias = session(
-        &h,
-        account,
-        Identity {
-            issuer: identity.issuer.clone(),
-            subject: "another-star-login".into(),
-            name: "Renamed account".into(),
-        },
-    )
-    .await;
-    let collision = session(&h, h.account_id("bob-id").await, identity).await;
+    let alias = h
+        .login_bound_account(account, "another-star-login", "Renamed account")
+        .await;
+    // Fixed claims in another approved connection remain another account.
+    let collision = h
+        .login_bound_account(
+            h.account_id("bob-id").await,
+            &identity.subject,
+            &identity.name,
+        )
+        .await;
     assert_eq!(
         set(&h, &original, true, 0).await,
         json!({"count":1,"starred":true,"version":1})

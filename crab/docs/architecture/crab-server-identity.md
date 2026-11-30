@@ -1,6 +1,6 @@
 # Crab server authentication and authorization design
 
-Status: proposed; implementation and provider qualification remain open.
+Status: design with staged implementation; runtime and provider qualification remain open.
 Design date: 2026-11-29. Source baseline: `origin/crab-v2` at
 `e72221ba78aaf07b940817321bcc16788fa73cac`.
 
@@ -10,7 +10,10 @@ self-hosting and CrabBuild-managed multi-tenant hosting. The
 execution packets and release gates. Existing behavior remains governed by the
 [server reference](../../../crates/crab-server/REFERENCE.md) and
 [native runtime contract](../../../crates/crab-server/CELLAR.md).
-Proposed records, routes and policies below are not available APIs.
+Later tenant policies and public administration routes below remain proposed.
+The staged platform runtime is described in the
+[operator preparation procedure](crab-server-identity-preparation.md#platform-connection-runtime-cutover-staged).
+It has no completed compilation/runtime or live-provider qualification claim.
 
 ## 1. Outcomes and scope
 
@@ -45,12 +48,16 @@ access separately. The CLI's cloud-credential providers and protected-push
 service are distinct from `crab-server` browser identity. Do not merge their
 policies merely because they share the word auth.
 
-## 2. Current implementation and evidence
+## 2. Baseline, staged implementation and evidence
 
 Fully qualified paths are repository-root-relative; `src/` shorthand refers to
 `crates/crab-server/src/`. Read callers and sibling surfaces again when executing
 a phase; the baseline is evidence, not a guarantee that a later branch retains
-these contracts.
+these contracts. The following table describes the original design baseline,
+not the staged end state. Phase 1 replaces live resource ownership with canonical
+account/local/service authority; Phase 2 replaces configured-provider dispatch
+with tested native **platform-owned** connections. Neither source packet alone
+establishes supported tenant SSO or deployment readiness.
 
 | Surface | Baseline behavior and owner | Existing evidence |
 | --- | --- | --- |
@@ -70,6 +77,15 @@ Organization Owner and team Maintainer are different authority families.
 Direct catalog members currently store a bare subject, with the global issuer
 supplied by request policy. Roster and reviewer paths also assume that issuer.
 Changing only the provider configuration cannot support multiple issuers safely.
+The staged replacement keeps `[auth]` as canonical application origin, persistent
+key/SCIM references and exact original-client migration metadata. Native drafts
+select no runtime authority until an actual purpose-bound provider test and
+revision-bound activation. Connections use distinct UUID callback paths; sessions
+and human Git/PAT/S3 credentials pin current connection and binding authority.
+Equal issuer/subject or email never links accounts. Independent platform logins
+cannot consume the retained original SCIM/group namespace. Tenant-owned runtime
+activation, tenant SSO approvals, scoped provisioning and worker source reapproval
+remain later-phase work.
 
 OIDC sessions last no longer than ID-token expiry or eight hours; sessions
 carrying groups have a fifteen-minute ceiling. GitHub sessions last up to eight

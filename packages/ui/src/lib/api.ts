@@ -360,9 +360,9 @@ async function parseResponse<T>(response: Response): Promise<T> {
     throw new Error(`Server returned invalid JSON (${response.status})`);
   }
   if (!response.ok) {
-    const failure = body as { error?: { message?: string } };
+    const failure = body as { error?: { message?: string } } | null;
     throw new RequestFailure(
-      failure.error?.message ?? `Request failed (${response.status})`,
+      failure?.error?.message ?? `Request failed (${response.status})`,
       response.status,
     );
   }

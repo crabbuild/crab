@@ -6,6 +6,7 @@ use uuid::Uuid;
 
 use super::{AuthError, AuthState, Authentication};
 
+pub(crate) mod original_source;
 pub(crate) mod preparation;
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
@@ -37,35 +38,14 @@ impl ProvisioningState {
         self.revision
     }
 
-    pub(crate) fn managed(&self) -> bool {
-        self.managed.is_some()
-    }
-
     pub(crate) fn suspended(&self, required: bool) -> bool {
         self.managed.map_or(required, |managed| !managed.active)
     }
 }
 
 impl Authentication {
-    pub(crate) fn requires_provisioning(&self) -> bool {
-        self.state.require_provisioning
-    }
-
     pub(crate) async fn account_state(&self, account: Uuid) -> Result<AccountState, AuthError> {
         self.state.account_state(account).await
-    }
-
-    pub(crate) async fn account_suspended(
-        &self,
-        account: Uuid,
-        issuer: &str,
-        subject: &str,
-    ) -> Result<bool, AuthError> {
-        let (account, provisioning) = tokio::try_join!(
-            self.state.account_state(account),
-            self.state.provisioning_state(issuer, subject),
-        )?;
-        Ok(account.suspended || provisioning.suspended(self.state.require_provisioning))
     }
 
     pub(crate) async fn set_account_suspended(
@@ -96,22 +76,31 @@ impl Authentication {
 
     pub(crate) async fn provisioning_state(
         &self,
-        subject: &str,
+        identity: &crate::cells::directory::identities::Identity,
     ) -> Result<ProvisioningState, AuthError> {
-        self.state.provisioning_state(self.issuer(), subject).await
+        self.state.provisioning_state(identity).await
+    }
+
+    pub(crate) async fn original_identity(
+        &self,
+        subject: &str,
+    ) -> Result<crate::cells::directory::identities::Identity, AuthError> {
+        self.state.original_identity(subject).await
     }
 
     pub(super) async fn apply_managed(
         &self,
-        subject: &str,
+        identity: &crate::cells::directory::identities::Identity,
         managed: Managed,
     ) -> Result<(), AuthError> {
         self.state.require_accounts_prepared()?;
-        validate_subject(subject)?;
+        self.state.validate_original_identity(identity).await?;
         if managed.id.is_nil() || managed.version == 0 {
             return Err(AuthError::Invalid);
         }
-        let path = self.state.provisioning_path(self.issuer(), subject);
+        let path = self
+            .state
+            .provisioning_path(&identity.identity.issuer, &identity.identity.subject);
         for _ in 0..8 {
             let (mut current, etag) = self.state.read_record::<ProvisioningState>(&path).await?;
             if let Some(previous) = current.managed {
@@ -171,13 +160,14 @@ impl AuthState {
 
     pub(super) async fn provisioning_state(
         &self,
-        issuer: &str,
-        subject: &str,
+        identity: &crate::cells::directory::identities::Identity,
     ) -> Result<ProvisioningState, AuthError> {
         self.require_accounts_prepared()?;
-        validate_subject(subject)?;
-        self.read_provisioning(&self.provisioning_path(issuer, subject))
-            .await
+        self.validate_original_identity(identity).await?;
+        self.read_provisioning(
+            &self.provisioning_path(&identity.identity.issuer, &identity.identity.subject),
+        )
+        .await
     }
 
     pub(super) async fn read_account(&self, path: &ObjectPath) -> Result<AccountState, AuthError> {

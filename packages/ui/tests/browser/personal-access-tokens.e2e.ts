@@ -23,7 +23,7 @@ test("Personal access tokens show their secret once and revoke from the list", a
         json: {
           authenticated: true,
           account: "01900000-0000-7000-8000-000000000501",
-          mode: "oidc",
+          mode: "account",
           csrf: "test-csrf",
           user: { issuer: "test", subject: "alice", name: "Alice" },
         },

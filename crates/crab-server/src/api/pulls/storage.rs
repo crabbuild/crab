@@ -532,7 +532,7 @@ pub(super) fn review_result(
     match outcome {
         CreatePullReviewOutcome::Archived => Err(Error::Archived),
         CreatePullReviewOutcome::Locked => Err(Error::ConversationLocked),
-        CreatePullReviewOutcome::Created(review) => Ok(review),
+        CreatePullReviewOutcome::Created(review) => Ok(*review),
         CreatePullReviewOutcome::PullNotFound => Err(Error::NotFound),
         CreatePullReviewOutcome::PullClosed => {
             Err(Error::Invalid("Closed pull requests cannot be reviewed"))
@@ -579,7 +579,7 @@ pub(super) async fn update_review(
     )? {
         UpdatePullReviewOutcome::Archived => Err(Error::Archived),
         UpdatePullReviewOutcome::Locked => Err(Error::ConversationLocked),
-        UpdatePullReviewOutcome::Updated(review) => Ok(review),
+        UpdatePullReviewOutcome::Updated(review) => Ok(*review),
         UpdatePullReviewOutcome::NotFound => Err(Error::NotFound),
         UpdatePullReviewOutcome::Forbidden => Err(Error::Forbidden),
         UpdatePullReviewOutcome::Conflict => Err(Error::Conflict),

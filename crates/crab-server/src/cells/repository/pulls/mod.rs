@@ -421,7 +421,7 @@ pub(crate) struct CreatePullReviewInput {
 pub(crate) enum CreatePullReviewOutcome {
     Locked,
     Archived,
-    Created(PullReviewRecord),
+    Created(Box<PullReviewRecord>),
     PullNotFound,
     PullClosed,
     MergePending,
@@ -446,7 +446,7 @@ pub(crate) struct UpdatePullReviewInput {
 pub(crate) enum UpdatePullReviewOutcome {
     Locked,
     Archived,
-    Updated(PullReviewRecord),
+    Updated(Box<PullReviewRecord>),
     NotFound,
     Forbidden,
     Conflict,

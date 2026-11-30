@@ -235,6 +235,7 @@ async fn automatic_cleanup_recovers_once_and_skips_a_recreated_ref_or_stale_sett
             .unwrap()
             .principal(&headers)
             .await
+            .unwrap()
             .account_id()
             .unwrap();
         assert_eq!(

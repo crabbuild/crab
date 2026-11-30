@@ -1,4 +1,3 @@
-use super::super::{Identity, Session, key, now_epoch};
 use crate::{
     RepositoryAccess,
     tests::{git, http::Harness},
@@ -6,24 +5,8 @@ use crate::{
 use axum::http::{HeaderMap, StatusCode, header};
 use reqwest::Method;
 use serde_json::{Value, json};
-use std::sync::{Arc, atomic::AtomicBool};
-use uuid::Uuid;
 
-async fn stored_session(h: &Harness, token: &str, account: Uuid, identity: Identity) -> String {
-    let auth = h.server.auth.as_ref().unwrap();
-    auth.store_session(Arc::new(Session {
-        account,
-        identity,
-        groups: vec![],
-        csrf: format!("{token}-csrf"),
-        expires_at: now_epoch().unwrap() + 60,
-        session_key: key(token),
-        revoked: AtomicBool::new(false),
-    }))
-    .await
-    .unwrap();
-    format!("{}={token}", auth.cookie_name(false))
-}
+use uuid::Uuid;
 
 async fn write(h: &Harness, cookie: &str, method: Method, path: &str, input: Value) -> Value {
     h.write(method, path, cookie, input)
@@ -49,7 +32,7 @@ impl Fixture {
         let auth = h.server.auth.as_ref().unwrap();
         let mut headers = HeaderMap::new();
         headers.insert(header::COOKIE, original.parse().unwrap());
-        let principal = auth.principal(&headers).await;
+        let principal = auth.principal(&headers).await.unwrap();
         let account = principal.account_id().unwrap();
         let identity = principal.identity().unwrap();
         let token = write(
@@ -70,24 +53,12 @@ impl Fixture {
         h.set_participant_access(&[account, other_account], RepositoryAccess::Read)
             .await;
         // Controlled durable aliases test authority, not live provider linking.
-        let alias = stored_session(
-            &h,
-            "pull-same-account-alias",
-            account,
-            Identity {
-                issuer: identity.issuer.clone(),
-                subject: "another-approved-pull-login".into(),
-                name: "Alias display".into(),
-            },
-        )
-        .await;
-        let other = stored_session(
-            &h,
-            "pull-other-account-colliding-provenance",
-            other_account,
-            identity,
-        )
-        .await;
+        let alias = h
+            .login_bound_account(account, "another-approved-pull-login", "Alias display")
+            .await;
+        let other = h
+            .login_bound_account(other_account, &identity.subject, &identity.name)
+            .await;
         let pull = write(&h,&original,Method::POST,"/api/repos/team/private/pulls",json!({"request_id":Uuid::now_v7(),"title":"Account-owned pull","body":"Original pull","base_ref":"refs/heads/main","head_ref":"refs/heads/feature"})).await;
         Self {
             h,
