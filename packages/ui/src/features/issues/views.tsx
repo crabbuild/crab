@@ -1,6 +1,21 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import {
   BookmarkIcon,
+  BugIcon,
+  CalendarIcon,
+  CircleDotIcon,
+  ClipboardListIcon,
+  FlagIcon,
+  FlameIcon,
+  GitPullRequestIcon,
+  InboxIcon,
+  LayersIcon,
+  LightbulbIcon,
+  ListChecksIcon,
+  RocketIcon,
+  StarIcon,
+  TargetIcon,
+  ZapIcon,
   LockKeyholeIcon,
   PlusIcon,
   Trash2Icon,
@@ -16,6 +31,14 @@ import { DiscussionSearch } from "@/components/discussion/search";
 import { Button } from "@/components/ui/button";
 import { FieldSelect } from "@/components/ui/field-select";
 import { Input } from "@/components/ui/input";
+import { Badge } from "@/components/ui/badge";
+import { Field, FieldGroup, FieldLabel } from "@/components/ui/field";
+import {
+  Popover,
+  PopoverContent,
+  PopoverTrigger,
+} from "@/components/ui/popover";
+import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import {
   Dialog,
   DialogContent,
@@ -34,9 +57,92 @@ import {
 } from "@/lib/api";
 import { repoHref } from "@/lib/repository-route";
 
+const viewIcons = {
+  bookmark: { label: "Bookmark", Icon: BookmarkIcon },
+  bug: { label: "Bug", Icon: BugIcon },
+  "circle-dot": { label: "Issue", Icon: CircleDotIcon },
+  "clipboard-list": { label: "Triage", Icon: ClipboardListIcon },
+  "list-checks": { label: "Checklist", Icon: ListChecksIcon },
+  inbox: { label: "Inbox", Icon: InboxIcon },
+  flag: { label: "Flag", Icon: FlagIcon },
+  star: { label: "Star", Icon: StarIcon },
+  target: { label: "Target", Icon: TargetIcon },
+  rocket: { label: "Rocket", Icon: RocketIcon },
+  lightbulb: { label: "Idea", Icon: LightbulbIcon },
+  flame: { label: "Urgent", Icon: FlameIcon },
+  zap: { label: "Quick wins", Icon: ZapIcon },
+  calendar: { label: "Calendar", Icon: CalendarIcon },
+  "git-pull-request": { label: "Pull request", Icon: GitPullRequestIcon },
+  layers: { label: "Project", Icon: LayersIcon },
+} as const;
+type ViewIcon = keyof typeof viewIcons;
+
+function ViewIconPicker({
+  id,
+  value,
+  disabled,
+  onChange,
+}: {
+  id: string;
+  value: ViewIcon;
+  disabled: boolean;
+  onChange: (icon: ViewIcon) => void;
+}) {
+  const [open, setOpen] = useState(false);
+  const { Icon, label } = viewIcons[value];
+  return (
+    <Popover open={open} onOpenChange={setOpen}>
+      <PopoverTrigger asChild>
+        <Button
+          id={id}
+          type="button"
+          size="icon"
+          variant="outline"
+          disabled={disabled}
+          aria-label={`Choose view icon: ${label}`}
+        >
+          <Icon aria-hidden="true" />
+        </Button>
+      </PopoverTrigger>
+      <PopoverContent
+        align="start"
+        className="w-64"
+        aria-label="Choose a view icon"
+      >
+        <p className="m-0 text-sm font-medium">Choose a Lucide icon</p>
+        <ToggleGroup
+          type="single"
+          value={value}
+          disabled={disabled}
+          className="grid w-full grid-cols-4"
+          aria-label="View icon"
+          onValueChange={(value) => {
+            if (!value) return;
+            onChange(value as ViewIcon);
+            setOpen(false);
+          }}
+        >
+          {Object.entries(viewIcons).map(([key, { Icon, label }]) => (
+            <ToggleGroupItem
+              key={key}
+              value={key}
+              className="size-10"
+              aria-label={`${label} icon`}
+              title={label}
+            >
+              <Icon aria-hidden="true" />
+            </ToggleGroupItem>
+          ))}
+        </ToggleGroup>
+      </PopoverContent>
+    </Popover>
+  );
+}
+
 type View = {
   id: string;
   name: string;
+  icon: ViewIcon;
   query: string;
   sort: string;
   direction: string;
@@ -55,6 +161,7 @@ export function IssueViews({
   account: string | null;
   url: URL;
 }) {
+  const id = useId();
   const path = endpoint(repo, "issue-views");
   const resource = useRequest<Collection>(
     account ? path : null,
@@ -105,6 +212,7 @@ export function IssueViews({
       value: {
         id: selected?.id ?? crypto.randomUUID(),
         name: selected?.name ?? "",
+        icon: selected?.icon ?? "bookmark",
         query,
         sort: filters.sort,
         direction: filters.direction,
@@ -203,48 +311,72 @@ export function IssueViews({
             timingLabel="Issue views"
           >
             {(data) => (
-              <div className="my-5 flex min-w-0 flex-wrap items-center gap-3 rounded-lg border bg-muted/30 p-3">
-                <div className="grid min-w-0 flex-1 gap-1.5 sm:max-w-sm">
-                  <span className="text-xs font-medium text-muted-foreground">
-                    Saved view
-                  </span>
-                  <FieldSelect
-                    className="w-full"
-                    label="Saved view"
-                    value={selected?.id ?? "unsaved"}
-                    disabled={mutation.pending}
-                    options={[
-                      { value: "unsaved", label: "Unsaved view" },
-                      ...data.items.map((item) => ({
+              <div className="my-5 grid min-w-0 grid-cols-[minmax(0,1fr)_auto] items-center gap-x-3 gap-y-2 rounded-lg border p-3 sm:grid-cols-[auto_minmax(0,24rem)_auto_minmax(0,1fr)]">
+                <label htmlFor={`${id}-saved`} className="text-sm font-medium">
+                  Saved view
+                </label>
+                <FieldSelect
+                  id={`${id}-saved`}
+                  className="col-span-2 row-start-2 w-full sm:col-span-1 sm:col-start-2 sm:row-start-1"
+                  label="Saved view"
+                  value={selected?.id ?? "unsaved"}
+                  disabled={mutation.pending}
+                  options={[
+                    {
+                      value: "unsaved",
+                      label: (
+                        <span className="inline-flex min-w-0 items-center gap-2">
+                          <BookmarkIcon aria-hidden="true" />
+                          <span className="truncate">Unsaved view</span>
+                        </span>
+                      ),
+                    },
+                    ...data.items.map((item) => {
+                      const Icon = viewIcons[item.icon].Icon;
+                      return {
                         value: item.id,
-                        label: item.name,
-                      })),
-                    ]}
-                    onValueChange={(id) => {
-                      mutation.reset();
-                      navigate(
-                        viewHref(data.items.find((item) => item.id === id)),
-                      );
-                    }}
+                        label: (
+                          <span className="inline-flex min-w-0 items-center gap-2">
+                            <Icon aria-hidden="true" />
+                            <span className="truncate">{item.name}</span>
+                          </span>
+                        ),
+                      };
+                    }),
+                  ]}
+                  onValueChange={(id) => {
+                    mutation.reset();
+                    navigate(
+                      viewHref(data.items.find((item) => item.id === id)),
+                    );
+                  }}
+                />
+                <Badge
+                  variant="secondary"
+                  className="col-start-2 row-start-1 justify-self-end sm:col-start-3 sm:justify-self-start"
+                >
+                  <LockKeyholeIcon
+                    data-icon="inline-start"
+                    aria-hidden="true"
                   />
-                </div>
-                <span className="inline-flex items-center gap-1.5 text-xs text-muted-foreground">
-                  <LockKeyholeIcon className="size-3.5" aria-hidden="true" />
                   Only you
-                </span>
+                </Badge>
                 {changed && (
-                  <span className="text-xs text-muted-foreground" role="status">
+                  <span
+                    className="col-span-2 text-xs text-muted-foreground sm:col-span-4"
+                    role="status"
+                  >
                     Unsaved changes
                   </span>
                 )}
                 {!data.items.length && (
-                  <span className="text-xs text-muted-foreground">
+                  <span className="col-span-2 text-xs text-muted-foreground sm:col-span-4">
                     No saved views yet
                   </span>
                 )}
                 {selected && (
                   <Button
-                    className="sm:ml-auto"
+                    className="col-span-2 justify-self-start sm:col-span-1 sm:col-start-4 sm:row-start-1 sm:justify-self-end"
                     variant="ghost"
                     size="sm"
                     aria-label={`Delete view ${selected.name}`}
@@ -327,23 +459,37 @@ export function IssueViews({
                   this view.
                 </DialogDescription>
               </DialogHeader>
-              <label className="grid min-w-0 gap-2 text-sm font-medium">
-                View name
-                <Input
-                  autoFocus
-                  required
-                  maxLength={80}
-                  value={editor.value.name}
-                  disabled={mutation.pending}
-                  placeholder="For example, Bugs to triage"
-                  onChange={(event) =>
-                    setEditor({
-                      ...editor,
-                      value: { ...editor.value, name: event.target.value },
-                    })
-                  }
-                />
-              </label>
+              <FieldGroup className="grid grid-cols-[auto_minmax(0,1fr)] items-start gap-3">
+                <Field className="w-auto">
+                  <FieldLabel htmlFor={`${id}-icon`}>Icon</FieldLabel>
+                  <ViewIconPicker
+                    id={`${id}-icon`}
+                    value={editor.value.icon}
+                    disabled={mutation.pending}
+                    onChange={(icon) =>
+                      setEditor({ ...editor, value: { ...editor.value, icon } })
+                    }
+                  />
+                </Field>
+                <Field className="min-w-0">
+                  <FieldLabel htmlFor={`${id}-name`}>View name</FieldLabel>
+                  <Input
+                    id={`${id}-name`}
+                    autoFocus
+                    required
+                    maxLength={80}
+                    value={editor.value.name}
+                    disabled={mutation.pending}
+                    placeholder="For example, Bugs to triage"
+                    onChange={(event) =>
+                      setEditor({
+                        ...editor,
+                        value: { ...editor.value, name: event.target.value },
+                      })
+                    }
+                  />
+                </Field>
+              </FieldGroup>
               <div className="min-w-0 rounded-md border bg-muted/30 p-3 text-xs text-muted-foreground">
                 <p className="mb-2 font-medium">Applied filters</p>
                 <p className="m-0 font-mono wrap-anywhere">

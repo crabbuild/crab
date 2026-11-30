@@ -285,3 +285,34 @@ test("merge when ready waits for requirements before showing a queue position", 
     panel.getByRole("link", { name: "View merge queue" }),
   ).toBeVisible();
 });
+
+for (const width of [1740, 375])
+  test(`merge queue matches the centered issue-page width at ${width}px`, async ({
+    page,
+  }) => {
+    await page.setViewportSize({ width, height: 1000 });
+    await mockPullRequest(page);
+    await page.route(
+      (url) => url.pathname === "/api/repos/team/project/pulls/queue",
+      (route) => route.fulfill({ json: { items: [], next: null } }),
+    );
+    await page.goto("/team/project/issues");
+    const issues = page.locator(".issues-page");
+    await expect(issues).toBeVisible();
+    const expected = await issues.boundingBox();
+    await page.goto("/team/project/pulls/queue");
+    const queue = page.getByRole("region", {
+      name: "Merge queue",
+      exact: true,
+    });
+    await expect(queue).toBeVisible();
+    const actual = await queue.boundingBox();
+    expect(actual!.width).toBeLessThanOrEqual(1136);
+    expect(Math.abs(actual!.width - expected!.width)).toBeLessThanOrEqual(1);
+    expect(Math.abs(actual!.x - expected!.x)).toBeLessThanOrEqual(1);
+    expect(
+      await page.evaluate(
+        () => document.documentElement.scrollWidth <= innerWidth,
+      ),
+    ).toBe(true);
+  });

@@ -8,6 +8,7 @@ import {
 type View = {
   id: string;
   name: string;
+  icon: string;
   query: string;
   sort: string;
   direction: string;
@@ -142,9 +143,32 @@ async function applySearch(page: Page, query: string) {
   await page.getByRole("button", { name: "Search", exact: true }).click();
   await expect(search).toHaveValue(query);
 }
-async function save(page: Page, name: string) {
+async function save(page: Page, name: string, icon?: string) {
   await page.getByRole("button", { name: "Save view", exact: true }).click();
   await page.getByLabel("View name", { exact: true }).fill(name);
+  if (icon) {
+    await page
+      .getByRole("button", { name: "Choose view icon: Bookmark", exact: true })
+      .click();
+    const picker = page.getByRole("dialog", {
+      name: "Choose a view icon",
+      exact: true,
+    });
+    await expectNoAccessibilityViolations(page);
+    await page.screenshot({
+      path: test.info().outputPath("view-icon-picker.png"),
+    });
+    await picker.getByLabel(`${icon} icon`, { exact: true }).click();
+    await expect(
+      page.getByRole("button", {
+        name: `Choose view icon: ${icon}`,
+        exact: true,
+      }),
+    ).toBeFocused();
+    await expect(page.getByLabel("View name", { exact: true })).toHaveValue(
+      name,
+    );
+  }
   await page
     .getByRole("dialog")
     .getByRole("button", { name: "Save view", exact: true })
@@ -174,6 +198,24 @@ for (const width of [1740, 375])
     ).toBeVisible();
     expect(new URL(page.url()).pathname).toBe("/team/project/issues/views");
     expect(f.writes).toEqual([]);
+    const control = await page
+      .getByRole("combobox", { name: "Saved view", exact: true })
+      .boundingBox();
+    const privacy = await page
+      .getByText("Only you", { exact: true })
+      .boundingBox();
+    const label = await page.locator('label[for$="-saved"]').boundingBox();
+    const aligned = width > 600 ? control! : label!;
+    expect(
+      Math.abs(
+        privacy!.y + privacy!.height / 2 - aligned.y - aligned.height / 2,
+      ),
+    ).toBeLessThanOrEqual(1);
+    if (width > 600)
+      expect(privacy!.x - control!.x - control!.width).toBeGreaterThanOrEqual(
+        8,
+      );
+    else expect(control!.y).toBeGreaterThan(privacy!.y + privacy!.height);
     await page.getByRole("button", { name: "Sort discussions" }).click();
     await page
       .getByRole("menuitemradio", { name: "Updated", exact: true })
@@ -188,7 +230,7 @@ for (const width of [1740, 375])
       .toBe("next-page");
     expect(new URL(page.url()).pathname).toBe("/team/project/issues/views");
     await page.getByRole("link", { name: "Back to first page" }).click();
-    await save(page, "Bug triage");
+    await save(page, "Bug triage", "Bug");
     await expect(page.getByRole("alert")).toContainText("response was lost");
     await expect(page.getByRole("dialog")).toContainText(
       "Sort: updated · Ascending",
@@ -204,13 +246,27 @@ for (const width of [1740, 375])
     expect(f.writes[1]).toEqual(f.writes[0]);
     expect(f.state()).toMatchObject({
       version: 1,
-      items: [{ name: "Bug triage", query, sort: "updated", direction: "asc" }],
+      items: [
+        {
+          name: "Bug triage",
+          icon: "bug",
+          query,
+          sort: "updated",
+          direction: "asc",
+        },
+      ],
     });
     await page.reload();
     await expect(
       page.getByRole("combobox", { name: "Saved view", exact: true }),
     ).toContainText("Bug triage");
+    await expect(
+      page
+        .getByRole("combobox", { name: "Saved view", exact: true })
+        .locator("svg.lucide-bug"),
+    ).toHaveCount(1);
     await expectNoAccessibilityViolations(page);
+    await page.screenshot({ path: test.info().outputPath("saved-view.png") });
     await applySearch(page, "is:issue is:closed");
     await expect(
       page.getByText("Unsaved changes", { exact: true }),
@@ -222,10 +278,12 @@ for (const width of [1740, 375])
     await save(page, "Closed bugs");
     expect(f.state().items).toHaveLength(1);
     expect(f.state().items[0].query).toBe("is:issue is:closed");
+    expect(f.state().items[0]).toMatchObject({ icon: "bug" });
     await page.getByRole("button", { name: "New view", exact: true }).click();
     await expect(
       page.getByRole("combobox", { name: "Saved view", exact: true }),
     ).toContainText("Unsaved view");
+    await page.screenshot({ path: test.info().outputPath("unsaved-view.png") });
     await page
       .getByRole("combobox", { name: "Saved view", exact: true })
       .click();
@@ -326,6 +384,7 @@ test("account switch cannot join a delayed private view response or replay its c
   const privateView = (name: string, suffix: string): View => ({
     id: `01900000-0000-7000-8000-${suffix}`,
     name,
+    icon: "bookmark",
     query: "is:issue is:open",
     sort: "updated",
     direction: "desc",
@@ -439,4 +498,31 @@ test("account switch cannot join a delayed private view response or replay its c
   expect(writes[0].items.map((view) => view.id)).toEqual([
     "01900000-0000-7000-8000-000000000602",
   ]);
+});
+
+test("icon picker supports keyboard selection and cancel leaves private views unchanged", async ({
+  page,
+}) => {
+  const f = await fixture(page);
+  await page.goto("/team/project/issues/views");
+  await page.getByRole("button", { name: "Save view", exact: true }).click();
+  await page.getByLabel("View name", { exact: true }).fill("Draft with icon");
+  const trigger = page.getByRole("button", {
+    name: "Choose view icon: Bookmark",
+    exact: true,
+  });
+  await trigger.focus();
+  await page.keyboard.press("Enter");
+  await page.getByLabel("Bookmark icon", { exact: true }).focus();
+  await page.keyboard.press("ArrowRight");
+  await expect(page.getByLabel("Bug icon", { exact: true })).toBeFocused();
+  await page.keyboard.press("Enter");
+  await expect(
+    page.getByRole("button", { name: "Choose view icon: Bug", exact: true }),
+  ).toBeFocused();
+  await expect(page.getByLabel("View name", { exact: true })).toHaveValue(
+    "Draft with icon",
+  );
+  await page.getByRole("button", { name: "Cancel", exact: true }).click();
+  expect(f.writes).toEqual([]);
 });
