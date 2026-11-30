@@ -109,12 +109,11 @@ async fn process(auth: &Authentication, token: &str) -> Result<(), AuthError> {
     hasher.update(claims.jti.as_bytes());
     // Authentication's 24-hour lifecycle must not delete replay protection for
     // a provider token whose signed expiry is later than that lifecycle.
-    let root = state
-        .prefix
-        .strip_suffix("/auth")
-        .ok_or(AuthError::Invalid)?;
+    // This is the shipped issuer/JTI fence, independent of session storage.
+    // Moving it would let a completed old token revoke newly issued sessions.
     let path = object_store::path::Path::from(format!(
-        "{root}/logout-replays/{}",
+        "{}/{}",
+        state.logout_prefix,
         hasher.finalize().to_hex()
     ));
     let mut replay = Replay {

@@ -94,6 +94,7 @@ pub(super) fn shared_auth(store: Store) -> Authentication {
         state: AuthState {
             store,
             prefix: "root/.crab/http-server/v2/auth".into(),
+            logout_prefix: "root/.crab/http-server/v1/logout-replays".into(),
             account_prefix: "root/.crab/http-server/v2/accounts".into(),
             retained_account_prefix: "root/.crab/http-server/v1/accounts".into(),
             scim_prefix: "root/.crab/http-server/v1/auth".into(),

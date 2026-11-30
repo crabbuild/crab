@@ -233,6 +233,8 @@ struct Flow {
 struct AuthState {
     store: Store,
     prefix: String,
+    // Signed token replay reservations survive session-format namespace changes.
+    logout_prefix: String,
     account_prefix: String,
     retained_account_prefix: String,
     scim_prefix: String,
@@ -355,6 +357,7 @@ impl Authentication {
         let state = AuthState {
             store: root.store.clone(),
             prefix: root.path(".crab/http-server/v2/auth").to_string(),
+            logout_prefix: root.path(".crab/http-server/v1/logout-replays").to_string(),
             account_prefix: root.path(".crab/http-server/v2/accounts").to_string(),
             retained_account_prefix: root.path(".crab/http-server/v1/accounts").to_string(),
             scim_prefix: root.path(".crab/http-server/v1/auth").to_string(),
