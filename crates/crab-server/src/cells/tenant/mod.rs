@@ -18,6 +18,7 @@ const EVENTS: &str = "tenant/v1/events/";
 
 pub(crate) mod availability;
 pub(crate) mod connections;
+pub(crate) mod sso;
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -100,6 +101,30 @@ pub(crate) enum Action {
         test: Uuid,
         version: u64,
         draft_version: u64,
+        reason: String,
+    },
+    SsoPolicyChanged {
+        previous: Option<u64>,
+        current: u64,
+        reason: String,
+    },
+    SsoConnectionApproved {
+        connection: Uuid,
+        test: Uuid,
+        reason: String,
+    },
+    SsoConnectionDisabled {
+        connection: Uuid,
+        reason: String,
+    },
+    SsoAuthorized {
+        authorization: Uuid,
+        connection: Uuid,
+        policy_revision: u64,
+        expires_at: u64,
+    },
+    SsoAuthorizationRevoked {
+        authorization: Uuid,
         reason: String,
     },
     AvailabilityChanged {
@@ -203,12 +228,16 @@ fn record(context: &Transaction<'_>) -> Result<Option<Tenant>> {
     }))
 }
 
-fn advance(context: &Transaction<'_>, actor: Uuid, action: Action) -> Result<()> {
+fn next_revision(context: &Transaction<'_>) -> Result<u64> {
     let rows = context.query("UPDATE tenant_identity SET app_revision = app_revision + 1 WHERE singleton = 1 AND app_revision < 9007199254740991 RETURNING app_revision", &[])?;
     let Some([revision]) = rows.rows.first().map(Vec::as_slice) else {
         return Err(Error::Invalid("tenant revision limit reached"));
     };
-    let revision = number(revision)?;
+    number(revision)
+}
+
+fn advance(context: &Transaction<'_>, actor: Uuid, action: Action) -> Result<()> {
+    let revision = next_revision(context)?;
     let event = Event {
         revision,
         actor,
@@ -447,7 +476,13 @@ pub(in crate::cells) fn authorize(
                 | SetAccount::ID
                 | connections::SetDraft::ID
                 | availability::Set::ID
-                | connections::qualification::RecordTest::ID,
+                | connections::qualification::RecordTest::ID
+                | sso::policy::SetPolicy::ID
+                | connections::runtime::ApproveConnection::ID
+                | connections::runtime::DisableConnection::ID
+                | sso::authorizations::AuthorizeSession::ID
+                | sso::authorizations::RevokeAuthorization::ID
+                | sso::source::RevokeSource::ID,
             true
         ) | (
             Get::ID
@@ -457,7 +492,17 @@ pub(in crate::cells) fn authorize(
                 | connections::GetDraft::ID
                 | connections::qualification::GetTestCandidate::ID
                 | connections::qualification::GetStatus::ID
-                | connections::qualification::GetTestReceipt::ID,
+                | connections::qualification::GetTestReceipt::ID
+                | sso::policy::GetPolicy::ID
+                | connections::runtime::GetConnectionLifecycle::ID
+                | connections::runtime::GetRuntime::ID
+                | sso::GetSsoCandidate::ID
+                | sso::authorizations::CheckSessionAuthorization::ID
+                | sso::authorizations::GetSessionAuthorization::ID
+                | sso::authorizations::GetAuthorizationResult::ID
+                | sso::ValidateCandidate::ID
+                | sso::source::ListSourceAudit::ID
+                | sso::ListSsoConnections::ID,
             false
         ) | (availability::Get::ID, false)
     );
@@ -465,6 +510,14 @@ pub(in crate::cells) fn authorize(
     let known = known || mutation && operation == availability::tests::SeedRetained::ID;
     if !known {
         return Err(Error::Invalid("unknown tenant operation"));
+    }
+    if !mutation && operation == connections::runtime::GetRuntime::ID {
+        // This internal metadata read never grants an account or resource role.
+        return Ok(());
+    }
+    if mutation && operation == sso::source::RevokeSource::ID {
+        let input = serde_json::from_value(input.clone())?;
+        return sso::source::admit(context, &input);
     }
     if !mutation && operation == availability::Get::ID {
         // Trusted service admission receives only the tenant stop bit.
@@ -481,6 +534,41 @@ pub(in crate::cells) fn authorize(
         // returns only that account's eligibility; administration stays separate.
         return Ok(());
     }
+    if mutation && operation == sso::authorizations::AuthorizeSession::ID {
+        return sso::authorizations::admit(context, &serde_json::from_value(input.clone())?);
+    }
+    if mutation && operation == sso::authorizations::RevokeAuthorization::ID {
+        return sso::authorizations::admit_revoke(context, &serde_json::from_value(input.clone())?);
+    }
+    if !mutation && operation == sso::authorizations::GetAuthorizationResult::ID {
+        return sso::authorizations::admit_result(context, &serde_json::from_value(input.clone())?);
+    }
+    if !mutation
+        && matches!(
+            operation,
+            sso::authorizations::CheckSessionAuthorization::ID
+                | sso::authorizations::GetSessionAuthorization::ID
+        )
+    {
+        return Ok(());
+    }
+    if !mutation
+        && matches!(
+            operation,
+            sso::GetSsoCandidate::ID | sso::ListSsoConnections::ID
+        )
+    {
+        return sso::member(context, actor.actor).map(|_| ());
+    }
+    if !mutation && operation == sso::ValidateCandidate::ID {
+        let captured: sso::CandidateCheck = serde_json::from_value(input.clone())?;
+        if captured.actor != captured.candidate.parent.account
+            || account(context, captured.actor)?.is_none()
+        {
+            return Err(Error::AccessDenied);
+        }
+        return Ok(());
+    }
     // Only private management exposes bootstrap. Public account creation must
     // never let a caller claim an uninitialized tenant's first administrator.
     if mutation && operation == Bootstrap::ID && record(context)?.is_none() {
@@ -492,6 +580,28 @@ pub(in crate::cells) fn authorize(
         .is_some_and(|account| account.active && account.administrator)
     {
         return Err(Error::AccessDenied);
+    }
+    if mutation
+        && matches!(
+            operation,
+            sso::policy::SetPolicy::ID
+                | connections::runtime::ApproveConnection::ID
+                | connections::runtime::DisableConnection::ID
+        )
+    {
+        #[derive(Deserialize)]
+        struct Pins {
+            actor: Uuid,
+            expected_operator_version: u64,
+            expected_operator_incarnation: u64,
+        }
+        let pins: Pins = serde_json::from_value(input.clone())?;
+        sso::admin_pins(
+            context,
+            pins.actor,
+            pins.expected_operator_version,
+            pins.expected_operator_incarnation,
+        )?;
     }
     if mutation && operation == connections::qualification::RecordTest::ID {
         connections::qualification::authorize(context, input)?;
@@ -508,6 +618,28 @@ pub(in crate::cells) fn dispatch_read(
     input: Value,
 ) -> Result<Value> {
     match operation {
+        sso::policy::GetPolicy::ID => invoke_read::<sso::policy::GetPolicy>(context, input),
+        connections::runtime::GetConnectionLifecycle::ID => {
+            invoke_read::<connections::runtime::GetConnectionLifecycle>(context, input)
+        }
+        connections::runtime::GetRuntime::ID => {
+            invoke_read::<connections::runtime::GetRuntime>(context, input)
+        }
+        sso::GetSsoCandidate::ID => invoke_read::<sso::GetSsoCandidate>(context, input),
+        sso::authorizations::GetSessionAuthorization::ID => {
+            invoke_read::<sso::authorizations::GetSessionAuthorization>(context, input)
+        }
+        sso::authorizations::CheckSessionAuthorization::ID => {
+            invoke_read::<sso::authorizations::CheckSessionAuthorization>(context, input)
+        }
+        sso::authorizations::GetAuthorizationResult::ID => {
+            invoke_read::<sso::authorizations::GetAuthorizationResult>(context, input)
+        }
+        sso::ValidateCandidate::ID => invoke_read::<sso::ValidateCandidate>(context, input),
+        sso::source::ListSourceAudit::ID => {
+            invoke_read::<sso::source::ListSourceAudit>(context, input)
+        }
+        sso::ListSsoConnections::ID => invoke_read::<sso::ListSsoConnections>(context, input),
         connections::qualification::GetTestCandidate::ID => {
             invoke_read::<connections::qualification::GetTestCandidate>(context, input)
         }
@@ -534,6 +666,22 @@ pub(in crate::cells) fn dispatch_mutation(
     input: Value,
 ) -> Result<MutationResult<Value>> {
     match operation {
+        sso::policy::SetPolicy::ID => invoke_mutation::<sso::policy::SetPolicy>(context, input),
+        connections::runtime::ApproveConnection::ID => {
+            invoke_mutation::<connections::runtime::ApproveConnection>(context, input)
+        }
+        connections::runtime::DisableConnection::ID => {
+            invoke_mutation::<connections::runtime::DisableConnection>(context, input)
+        }
+        sso::authorizations::AuthorizeSession::ID => {
+            invoke_mutation::<sso::authorizations::AuthorizeSession>(context, input)
+        }
+        sso::authorizations::RevokeAuthorization::ID => {
+            invoke_mutation::<sso::authorizations::RevokeAuthorization>(context, input)
+        }
+        sso::source::RevokeSource::ID => {
+            invoke_mutation::<sso::source::RevokeSource>(context, input)
+        }
         #[cfg(test)]
         availability::tests::SeedRetained::ID => {
             invoke_mutation::<availability::tests::SeedRetained>(context, input)

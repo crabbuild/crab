@@ -1,4 +1,5 @@
 use super::*;
+use crate::server::management::IdentityError;
 use crate::{
     auth::connections::management::StartTest,
     auth::connections::{ClientConfig, Draft, validate_draft},
@@ -177,13 +178,15 @@ async fn test_connection(
     State(server): State<Arc<Server>>,
     Path(connection): Path<Uuid>,
     Json(input): Json<StartTest>,
-) -> app::Result<Json<crate::auth::connections::management::StartedTest>> {
+) -> std::result::Result<Json<crate::auth::connections::management::StartedTest>, IdentityError> {
     let _permit = super::super::admit(&server)?;
     let auth = server.auth.as_ref().ok_or(app::Error::NotFound)?;
+    // Private control-plane conflicts retain canonical authentication statuses;
+    // resource admission keeps its separate dependency-outage mapping.
     auth.start_connection_test(connection, input)
         .await
         .map(Json)
-        .map_err(|source| app::Error::IdentityAuthority(Box::new(source)))
+        .map_err(IdentityError::from)
 }
 
 #[derive(Deserialize)]
@@ -198,7 +201,7 @@ async fn activate(
     State(server): State<Arc<Server>>,
     Path(connection): Path<Uuid>,
     Json(input): Json<ActivateInput>,
-) -> app::Result<Json<platform::lifecycle::State>> {
+) -> std::result::Result<Json<platform::lifecycle::State>, IdentityError> {
     let _permit = super::super::admit(&server)?;
     let auth = server.auth.as_ref().ok_or(app::Error::NotFound)?;
     auth.activate_connection(platform::lifecycle::ActivateInput {
@@ -210,7 +213,7 @@ async fn activate(
     })
     .await
     .map(Json)
-    .map_err(|source| app::Error::IdentityAuthority(Box::new(source)))
+    .map_err(IdentityError::from)
 }
 
 #[derive(Deserialize)]
@@ -339,6 +342,113 @@ mod protocol_tests {
             assert_eq!(status, StatusCode::OK, "{current}");
             assert_eq!(current, created);
         }
+        h.close().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn private_connection_conflicts_keep_auth_status_without_provider_exchange_or_native_changes()
+     {
+        use crate::cells::{Address, directory::GetDirectoryRevision, tenant};
+        use std::sync::atomic::Ordering;
+
+        let h = Harness::new(false).await;
+        let actor = h.account_id("alice-id").await;
+        let bob = h.account_id("bob-id").await;
+        let initial = h.initial_connection().await;
+        let tenant = Uuid::now_v7();
+        let (status, created) = request(&h.server, "POST", &format!("/internal/tenants/{tenant}"),
+            json!({"owner":{"issuer":h.provider.issuer,"subject":"alice-id"},"name":"Conflict diagnostics"})).await;
+        assert_eq!(status, StatusCode::OK, "{created}");
+        let connection = Uuid::now_v7();
+        let tenant_path = format!("/internal/tenants/{tenant}/connections/{connection}");
+        let platform_path = format!(
+            "/internal/directory/platform-connections/{}",
+            initial.connection
+        );
+        let (status, draft) = request(&h.server, "PUT", &tenant_path,
+            json!({"actor":actor,"expected_version":0,"name":"Tenant test","client":initial.evidence.client})).await;
+        assert_eq!(status, StatusCode::OK, "{draft}");
+        let cells = h.server.cells().unwrap();
+        let directory_before = cells
+            .query::<GetDirectoryRevision>(Address::Directory, None, ())
+            .await
+            .unwrap()
+            .output;
+        let tenant_before = cells
+            .query::<tenant::Get>(Address::Tenant(tenant), None, tenant::Caller { actor })
+            .await
+            .unwrap()
+            .output;
+        let provider_before = (
+            h.provider.exchanges.load(Ordering::SeqCst),
+            h.provider.metadata_requests.load(Ordering::SeqCst),
+            h.provider.jwks_requests.load(Ordering::SeqCst),
+        );
+        for (path, view, draft_version) in [
+            (
+                &platform_path,
+                format!("{platform_path}/lifecycle"),
+                initial.draft_version,
+            ),
+            (
+                &tenant_path,
+                format!("{tenant_path}/qualification?actor={actor}"),
+                1,
+            ),
+        ] {
+            let (status, before) = request(&h.server, "GET", &view, Value::Null).await;
+            assert_eq!(status, StatusCode::OK, "{before}");
+            let version = before["version"].as_u64().unwrap();
+            for (expected_version, expected_draft_version) in
+                [(version + 1, draft_version), (version, draft_version + 1)]
+            {
+                let (status, rejected) = request(&h.server, "POST", &format!("{path}/test"),
+                    json!({"actor":actor,"expected_version":expected_version,"expected_draft_version":expected_draft_version,
+                        "reason":"Refuse a stale captured provider configuration"})).await;
+                assert_eq!(status, StatusCode::CONFLICT, "{path}: {rejected}");
+                assert_eq!(rejected["error"]["code"], "account_changed");
+            }
+            if path == &platform_path {
+                let (status, rejected) = request(&h.server, "POST", &format!("{path}/activate"),
+                    json!({"actor":actor,"expected_version":version + 1,"test":initial.test,"reason":"Do not activate a stale receipt"})).await;
+                assert_eq!(status, StatusCode::CONFLICT, "{rejected}");
+                assert_eq!(rejected["error"]["code"], "account_changed");
+            }
+            let (status, after) = request(&h.server, "GET", &view, Value::Null).await;
+            assert_eq!((status, after), (StatusCode::OK, before));
+        }
+        let (status, rejected) = request(&h.server, "POST", &format!("{tenant_path}/test"),
+            json!({"actor":bob,"expected_version":1,"expected_draft_version":1,"reason":"Current administrator is mandatory"})).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{rejected}");
+        assert_eq!(rejected["error"]["code"], "permission_required");
+        let (status, unavailable) = request(&h.server, "POST", &format!("/internal/directory/platform-connections/{}/test", Uuid::now_v7()),
+            json!({"actor":actor,"expected_version":0,"expected_draft_version":1,"reason":"Unknown connection must not appear as an outage"})).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{unavailable}");
+        assert_eq!(unavailable["error"]["code"], "not_enabled");
+        assert_eq!(
+            (
+                h.provider.exchanges.load(Ordering::SeqCst),
+                h.provider.metadata_requests.load(Ordering::SeqCst),
+                h.provider.jwks_requests.load(Ordering::SeqCst)
+            ),
+            provider_before
+        );
+        assert_eq!(
+            cells
+                .query::<GetDirectoryRevision>(Address::Directory, None, ())
+                .await
+                .unwrap()
+                .output,
+            directory_before
+        );
+        assert_eq!(
+            cells
+                .query::<tenant::Get>(Address::Tenant(tenant), None, tenant::Caller { actor })
+                .await
+                .unwrap()
+                .output,
+            tenant_before
+        );
         h.close().await;
     }
 }

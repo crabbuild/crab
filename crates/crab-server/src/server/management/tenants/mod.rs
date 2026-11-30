@@ -23,10 +23,12 @@ use crate::{
 };
 
 mod connections;
+mod sso;
 
 pub(super) fn routes() -> Router<Arc<Server>> {
     Router::new()
         .merge(connections::routes())
+        .merge(sso::routes())
         .route("/internal/tenants/{id}", post(bootstrap).get(status))
         .route(
             "/internal/tenants/{id}/accounts/{account}",

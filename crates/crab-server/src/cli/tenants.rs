@@ -63,6 +63,56 @@ pub(super) enum Command {
         #[arg(long)]
         test: Uuid,
     },
+    /// Read the explicit SSO policy as a current tenant administrator.
+    SsoPolicy {
+        #[arg(long)]
+        tenant: Uuid,
+        #[arg(long)]
+        actor: Uuid,
+    },
+    /// Set the SSO assurance policy with exact policy and administrator revisions.
+    SetSsoPolicy {
+        #[arg(long)]
+        tenant: Uuid,
+        #[arg(long)]
+        input_file: PathBuf,
+    },
+    /// Read redacted approved SSO connection lifecycle; this is not platform login.
+    SsoConnection {
+        #[arg(long)]
+        tenant: Uuid,
+        #[arg(long)]
+        connection: Uuid,
+        #[arg(long)]
+        actor: Uuid,
+    },
+    /// Approve an earned OIDC receipt for tenant SSO after provider revalidation.
+    ApproveSsoConnection {
+        #[arg(long)]
+        tenant: Uuid,
+        #[arg(long)]
+        connection: Uuid,
+        #[arg(long)]
+        input_file: PathBuf,
+    },
+    /// Disable tenant SSO at exact connection and administrator revisions.
+    DisableSsoConnection {
+        #[arg(long)]
+        tenant: Uuid,
+        #[arg(long)]
+        connection: Uuid,
+        #[arg(long)]
+        input_file: PathBuf,
+    },
+    /// Read one bounded, redacted page of verified tenant identity-source events.
+    SsoSourceAudit {
+        #[arg(long)]
+        tenant: Uuid,
+        #[arg(long)]
+        actor: Uuid,
+        #[arg(long)]
+        after: Option<u64>,
+    },
     /// Permanently bind an existing organization to a tenant as an owner and administrator.
     BindOrganization {
         #[arg(long)]
@@ -181,6 +231,55 @@ pub(super) async fn run(config: &Config, command: Command) -> Result<()> {
                 ),
             )
             .await?
+        }
+        Command::SsoPolicy { tenant, actor } => {
+            management_body(
+                config,
+                &format!("/internal/tenants/{tenant}/sso-policy?actor={actor}"),
+            )
+            .await?
+        }
+        Command::SetSsoPolicy { tenant, input_file } => {
+            let path = format!("/internal/tenants/{tenant}/sso-policy");
+            write(config, reqwest::Method::PUT, &path, &input_file).await?
+        }
+        Command::SsoConnection {
+            tenant,
+            connection,
+            actor,
+        } => {
+            management_body(
+                config,
+                &format!("/internal/tenants/{tenant}/connections/{connection}/sso?actor={actor}"),
+            )
+            .await?
+        }
+        Command::ApproveSsoConnection {
+            tenant,
+            connection,
+            input_file,
+        } => {
+            let path = format!("/internal/tenants/{tenant}/connections/{connection}/approve-sso");
+            write(config, reqwest::Method::POST, &path, &input_file).await?
+        }
+        Command::DisableSsoConnection {
+            tenant,
+            connection,
+            input_file,
+        } => {
+            let path = format!("/internal/tenants/{tenant}/connections/{connection}/disable-sso");
+            write(config, reqwest::Method::POST, &path, &input_file).await?
+        }
+        Command::SsoSourceAudit {
+            tenant,
+            actor,
+            after,
+        } => {
+            let mut path = format!("/internal/tenants/{tenant}/sso-source-audit?actor={actor}");
+            if let Some(after) = after {
+                path.push_str(&format!("&after={after}"));
+            }
+            management_body(config, &path).await?
         }
         Command::BindOrganization {
             tenant,
@@ -361,4 +460,95 @@ fn tenant_connection_qualification_commands_require_explicit_scope() {
         .kind(),
         clap::error::ErrorKind::InvalidSubcommand
     );
+}
+
+#[cfg(test)]
+#[test]
+fn tenant_sso_commands_require_explicit_authority_and_scope() {
+    use clap::Parser;
+
+    let tenant = Uuid::now_v7();
+    let connection = Uuid::now_v7();
+    let actor = Uuid::now_v7();
+    for (command, scoped, read) in [
+        ("sso-policy", false, true),
+        ("set-sso-policy", false, false),
+        ("sso-connection", true, true),
+        ("approve-sso-connection", true, false),
+        ("disable-sso-connection", true, false),
+        ("sso-source-audit", false, true),
+    ] {
+        let mut args = vec![
+            "crab-server".to_owned(),
+            "--config".into(),
+            "server.toml".into(),
+            "tenants".into(),
+            command.into(),
+            "--tenant".into(),
+            tenant.to_string(),
+        ];
+        if scoped {
+            args.extend(["--connection".into(), connection.to_string()]);
+        }
+        assert!(
+            super::Arguments::try_parse_from(&args).is_err(),
+            "{command}"
+        );
+        args.extend(if read {
+            ["--actor".into(), actor.to_string()]
+        } else {
+            ["--input-file".into(), "sso.json".into()]
+        });
+        if command == "sso-source-audit" {
+            args.extend(["--after".into(), "7".into()]);
+        }
+        let parsed = super::Arguments::try_parse_from(args).unwrap();
+        let Some(super::Command::Tenants { command: parsed }) = parsed.command else {
+            panic!("tenant command was not selected");
+        };
+        match parsed {
+            Command::SsoPolicy {
+                tenant: actual,
+                actor: operator,
+            } => {
+                assert_eq!((actual, operator), (tenant, actor));
+            }
+            Command::SetSsoPolicy {
+                tenant: actual,
+                input_file,
+            } => {
+                assert_eq!((actual, input_file), (tenant, PathBuf::from("sso.json")));
+            }
+            Command::SsoConnection {
+                tenant: actual,
+                connection: id,
+                actor: operator,
+            } => {
+                assert_eq!((actual, id, operator), (tenant, connection, actor));
+            }
+            Command::ApproveSsoConnection {
+                tenant: actual,
+                connection: id,
+                input_file,
+            }
+            | Command::DisableSsoConnection {
+                tenant: actual,
+                connection: id,
+                input_file,
+            } => {
+                assert_eq!(
+                    (actual, id, input_file),
+                    (tenant, connection, PathBuf::from("sso.json"))
+                );
+            }
+            Command::SsoSourceAudit {
+                tenant: actual,
+                actor: operator,
+                after,
+            } => {
+                assert_eq!((actual, operator, after), (tenant, actor, Some(7)));
+            }
+            _ => panic!("unexpected tenant command"),
+        }
+    }
 }

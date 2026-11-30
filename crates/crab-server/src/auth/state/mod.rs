@@ -12,7 +12,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 mod context;
 pub(in crate::auth) mod flows;
 mod link_parent;
+mod tenant_parent;
 pub(crate) use flows::OAuthState;
+pub(in crate::auth) use tenant_parent::capture_parent;
 mod markers;
 use super::StoredFlow;
 #[cfg(test)]

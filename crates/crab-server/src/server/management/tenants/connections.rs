@@ -1,4 +1,5 @@
 use super::*;
+use crate::server::management::IdentityError;
 use crate::{
     auth::connections::{ClientConfig, Draft, validate_draft},
     cells::{
@@ -137,7 +138,7 @@ async fn test_connection(
     State(server): State<Arc<Server>>,
     Path((id, connection)): Path<(Uuid, Uuid)>,
     Json(input): Json<crate::auth::connections::management::StartTest>,
-) -> Result<Json<crate::auth::connections::management::StartedTest>> {
+) -> std::result::Result<Json<crate::auth::connections::management::StartedTest>, IdentityError> {
     let _permit = super::super::admit(&server)?;
     // Return native authorization errors before provider IO; the captured
     // operator version is rechecked again when publishing and completing flow.
@@ -159,7 +160,7 @@ async fn test_connection(
     auth.start_tenant_connection_test(id, connection, input)
         .await
         .map(Json)
-        .map_err(|source| Error::IdentityAuthority(Box::new(source)))
+        .map_err(IdentityError::from)
 }
 
 async fn qualification_status(
@@ -220,7 +221,11 @@ async fn test_receipt(
     })))
 }
 
-async fn verify_owner(cells: &crate::cells::CellClient, id: Uuid, connection: Uuid) -> Result<()> {
+pub(super) async fn verify_owner(
+    cells: &crate::cells::CellClient,
+    id: Uuid,
+    connection: Uuid,
+) -> Result<()> {
     let owner = app::query_output(
         cells
             .query::<GetConnectionOwner>(Address::Directory, None, connection)

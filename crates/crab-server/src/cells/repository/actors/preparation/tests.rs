@@ -586,3 +586,5 @@ async fn retained_private_aliases_cannot_bind_two_physical_drafts_to_one_canonic
     }
     panic!("private retained source was not reached");
 }
+
+mod process;

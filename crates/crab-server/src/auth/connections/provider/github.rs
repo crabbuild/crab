@@ -175,6 +175,7 @@ pub(super) async fn finish(
         acr: None,
         amr: Vec::new(),
         verified_email: email,
+        sid: None,
         observed: [0; 32],
         proof: [0; 32],
     })

@@ -2,7 +2,7 @@ use super::*;
 use crate::auth::FlowPhase;
 use openidconnect::{Nonce, PkceCodeVerifier};
 
-pub(in crate::auth) const FLOW_FORMAT: u8 = 6;
+pub(in crate::auth) const FLOW_FORMAT: u8 = 7;
 pub(in crate::auth) const FLOW_KIND: &str = "connection-flows";
 pub(in crate::auth) const FLOW_BYTES: u64 = 256 * 1024;
 
@@ -68,7 +68,9 @@ impl Authentication {
                 FlowPurpose::TestConnection(_) | FlowPurpose::TestTenantConnection(_) => {
                     FlowPhase::AwaitingBrowser
                 }
-                FlowPurpose::LinkIdentity(_) => FlowPhase::AwaitingProvider,
+                FlowPurpose::LinkIdentity(_) | FlowPurpose::TenantSso(_) => {
+                    FlowPhase::AwaitingProvider
+                }
             },
             provider: flow.provider,
             purpose: flow.purpose,
@@ -167,6 +169,13 @@ impl Authentication {
             FlowTransition::Callback { issuer, browser } => {
                 if let FlowPurpose::LinkIdentity(link) = &record.purpose
                     && browser != Some(link.parent.session)
+                {
+                    return Err(AuthError::Invalid);
+                }
+                // Tenant evidence augments only this captured Platform session.
+                // Compare the browser before spending its one-use flow/nonce.
+                if let FlowPurpose::TenantSso(context) = &record.purpose
+                    && browser != Some(context.candidate.parent.key)
                 {
                     return Err(AuthError::Invalid);
                 }

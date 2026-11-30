@@ -8,6 +8,98 @@ Execution: [phased plan](crab-server-identity-plan.md).
 Current working tree: **implementation in progress; not deployable or qualified
 for enterprise support**.
 
+## Tenant SSO policy and parent-bound proof packet
+
+The source cohort adds private Tenant assurance policy, earned-connection approval
+and disable, a public existing-member OIDC challenge, own request/result/recovery
+and removal, current-session inspection and source-qualified logout. It leaves
+Required SSO, Tenant-origin Platform login, personal/service credential approvals,
+worker enforcement and scoped SCIM closed or in later packets.
+
+A fixed active Directory binding must already belong to the initiating Platform
+account and Tenant. No callback creates an account, replaces its parent session,
+changes its profile or enrolls it in a team/repository. Policy requires explicit
+positive-N signed authentication age and optional exact ACR; linking keeps its
+separate fresh Platform OIDC requirement. Native policy/member/availability/
+runtime/source/pointer fences retire old proofs rather than reviving them.
+
+The callback checks the exact parent browser key before consuming state. It stores
+the accepted proof and exact native input before mutation. Recovery retains that
+input and all pins; only an expired transport lease can renew after fresh checks.
+Historical recorded facts do not prove current authority. Current inspection
+selects once with native19 and checks that exact reference with14. Self-removal
+resolves an own-account request before invoking native admin-capable removal.
+
+The current Tenant logout parser requires signed issuer/audience/iat/exp/jti/event,
+sub or SID and no nonce. SID-only and subject+SID preserve their exact scope;
+unseen SID tombstones prevent an old in-flight exchange from reviving authority.
+The SID namespace includes Tenant, connection, issuer and client ID; secret
+rotation does not retire the tombstone. Source audit has its own typed producer.
+
+App-audience qualification remains open: separate local connection namespaces
+cannot distinguish an intentionally reused signed issuer/client audience. Current
+controlled fixtures deliberately share that registration and are not app-isolation
+proof. A separate ownership/preflight implementation precedes Required/managed
+qualification. Correctly signed multi-audience logout explicitly targets each
+named app under the trusted issuer; it is not an app-A-only token.
+
+Finite proof before the private-error successor: combined library/CLI test build
+480.296s, 296 library cases and both tenant CLI parsers passed, zero failures,
+nine explicitly ignored browser cases. All 6,185 inputs unchanged. The separately
+executed native fresh OIDC→GitHub linking/sign-in/write/reload browser passed in
+17.772s on executable c1553412ddab066bcee4a7dc1211cda7959d1b6e6cc5b40a0b3146a4cf08d0da.
+
+The first new protocol-only preflight passed 51/52 cases including actual 68.798s
+transport-expiry recovery. Its failed private-policy case incorrectly parsed
+Axum's mandatory-field plain-text 422 through a JSON-only helper. The corrected
+test checks the actual 422 and unchanged native policy; all 296 later combined
+cases passed. Original failed receipts remain retained.
+
+Canonical Rust export added nine public declarations. Full UI typecheck/format,
+25 units and production build passed; all 490 source/411 assets remained byte
+identical during that UI run. The prior 71 mocked browser cases were not rerun
+for declarations-only changes and remain a separate historical scope.
+
+First server-only Clippy reported four new large-error findings plus four known
+baseline findings. The private HTTP successor introduces one small typed error
+preserving application/authentication sources and status projection. Clippy 02
+reported zero new findings, four baseline findings/five emissions, exit 101 in
+207.357s; their owner regions are byte-identical to crab-v2 at 3add2824d122.
+Full lint is still not green. No suppression or dependency override was added.
+
+The private-error and actor-test successor rebuilt in **576.208s** and passed
+**38 selected cases, zero failures**, including canonical browser contracts.
+The fresh embedded OIDC→GitHub linking/sign-in/write/reload journey passed again
+in **11.179s**. All **6,186 inputs** stayed unchanged. Its executable is
+`4ca309e63ea92b37009cce01f0c5132c0a5852a8dc5315ddcdb0abe2b71257e5`.
+This successor changes four private HTTP error projections and two actor-test
+files relative to the 296-case run; the counts are separate scopes.
+
+Final server-only all-target Clippy completed in **226.044s**, exit **101**,
+with zero related findings and the same four baseline findings/five emissions.
+Diagnostic owner regions and diagnostics match the previous classified baseline;
+full lint remains open. No suppression or dependency change was introduced.
+The actor recovery case passed in **3.209s**. One real child persists the lost
+Prepare result and original source snapshot under SDK object durability; the
+parent kills and reaps that process with SIGKILL. A second process reopens the
+same complete node/WAL, replays the exact command twice without recopy/audit
+advancement, completes bounded capture/certification and checks visible original
+account ownership plus unrelated-account refusal. It preserves original source
+records and shuts down through Preserve. This native fixture models reviewed
+account assignments; it does not prove HTTP enrollment, every retained domain,
+cloud/fleet recovery or deployment-scale inventories.
+Receipt owners: `phase3-sso-combined-qualification-03`,
+`phase3-sso-browser-qualification-01`, `phase3-sso-ui-contract-qualification-01`,
+`phase3-sso-private-recovery-qualification-04` and
+`phase3-sso-clippy-03/classification.json`. The normal combined product build is
+pending this checkpoint; these libtest receipts do not substitute for it.
+
+Flow envelopes advance 6→7 with uniform drained writers; restart in-flight auth
+attempts. Existing format 4 sessions/Git/PAT/S3/native histories are unchanged.
+These finite local receipts are not live Okta/GitHub/SCIM, fleet, chart/image,
+capacity or enterprise support qualification. Other process-kill domains remain
+open; this packet cannot close every Phase 1/2 or Phase3 criterion.
+
 ## Merged crab-v2 qualification
 
 Integrated `origin/crab-v2` at `3add2824d122f106ff98cbefb37187cd95989f7a`.

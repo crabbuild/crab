@@ -29,6 +29,37 @@ mod search;
 mod tenants;
 mod worker_accounts;
 
+// Private identity controls preserve authentication conflicts and denials;
+// resource admission separately projects authority failures as unavailable.
+#[derive(Debug, thiserror::Error)]
+enum IdentityError {
+    #[error(transparent)]
+    Application(Box<crate::app::Error>),
+    #[error(transparent)]
+    Authentication(Box<crate::auth::AuthError>),
+}
+
+impl From<crate::app::Error> for IdentityError {
+    fn from(error: crate::app::Error) -> Self {
+        Self::Application(Box::new(error))
+    }
+}
+
+impl From<crate::auth::AuthError> for IdentityError {
+    fn from(error: crate::auth::AuthError) -> Self {
+        Self::Authentication(Box::new(error))
+    }
+}
+
+impl IntoResponse for IdentityError {
+    fn into_response(self) -> Response {
+        match self {
+            Self::Application(error) => (*error).into_response(),
+            Self::Authentication(error) => (*error).into_response(),
+        }
+    }
+}
+
 fn admit(server: &Server) -> crate::app::Result<tokio::sync::SemaphorePermit<'_>> {
     if server.cancellation.is_cancelled() {
         return Err(crate::app::Error::CellUnavailable);

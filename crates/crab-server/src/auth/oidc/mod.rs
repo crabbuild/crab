@@ -38,14 +38,28 @@ pub(in crate::auth) type OidcProvider = ProviderMetadata<
 pub(super) struct Claims {
     #[serde(default)]
     groups: Vec<String>,
+    #[serde(default, deserialize_with = "optional_sid")]
+    sid: Option<serde_json::Value>,
     #[serde(default)]
     hasgroups: bool,
     #[serde(default, rename = "_claim_names")]
     claim_names: BTreeMap<String, String>,
 }
+// Preserve a present null so Tenant-purpose validation cannot treat an
+// ill-typed signed SID as an absent optional claim. Platform ignores it.
+fn optional_sid<'de, D: serde::Deserializer<'de>>(
+    value: D,
+) -> Result<Option<serde_json::Value>, D::Error> {
+    serde_json::Value::deserialize(value).map(Some)
+}
+
 impl openidconnect::AdditionalClaims for Claims {}
 
 impl Claims {
+    pub(super) fn sid(&self) -> Option<&serde_json::Value> {
+        self.sid.as_ref()
+    }
+
     pub(super) fn groups(&self) -> Result<Vec<String>, AuthError> {
         // Distributed/overage claims are not a complete membership set. Never
         // follow a token-supplied URL or grant access from a partial group list.

@@ -11,6 +11,7 @@ pub(crate) mod connections;
 pub(crate) mod deploy_tokens;
 mod git_tokens;
 mod identity_links;
+pub(crate) mod tenant_sso;
 #[cfg(test)]
 pub(crate) use identity_links::dto::{LinkFailure, LinkRequest, LinkStarted, LinkStatus};
 #[cfg(test)]
@@ -55,7 +56,7 @@ mod oidc;
 
 type Key = [u8; 32];
 const FLOW_LIFETIME: Duration = Duration::from_secs(600);
-const SESSION_LIFETIME: Duration = Duration::from_secs(8 * 60 * 60);
+pub(crate) const SESSION_LIFETIME: Duration = Duration::from_secs(8 * 60 * 60);
 const GROUP_SESSION_LIFETIME: Duration = Duration::from_secs(15 * 60);
 const STATE_CAS_ATTEMPTS: usize = 8;
 
@@ -77,6 +78,8 @@ pub(crate) enum AuthError {
     Invalid,
     #[error("repository access denied")]
     Forbidden,
+    #[error("tenant access denied")]
+    TenantAccessDenied,
     #[error("identity claims failed verification")]
     Verification(#[source] Box<dyn std::error::Error + Send + Sync>),
     #[error("sign-in capacity exceeded")]
@@ -142,6 +145,11 @@ impl IntoResponse for AuthError {
                 StatusCode::FORBIDDEN,
                 "repository_access_denied",
                 "You do not have the requested repository access.",
+            ),
+            Self::TenantAccessDenied => (
+                StatusCode::FORBIDDEN,
+                "tenant_access_denied",
+                "This account cannot access this tenant.",
             ),
             Self::Invalid | Self::Verification(_) => (
                 StatusCode::BAD_REQUEST,
@@ -353,6 +361,9 @@ enum FlowPhase {
     LinkCommitting,
     LinkCompleted,
     LinkFailed,
+    SsoCommitting,
+    SsoCompleted,
+    SsoFailed,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -429,6 +440,8 @@ pub(crate) struct Authentication {
     logout_admission: Semaphore,
     #[cfg(test)]
     link_commit_fault: std::sync::atomic::AtomicU8,
+    #[cfg(test)]
+    tenant_sso_commit_fault: std::sync::atomic::AtomicU8,
 }
 
 impl Authentication {
@@ -533,6 +546,8 @@ impl Authentication {
             logout_admission: Semaphore::new(4),
             #[cfg(test)]
             link_commit_fault: std::sync::atomic::AtomicU8::new(0),
+            #[cfg(test)]
+            tenant_sso_commit_fault: std::sync::atomic::AtomicU8::new(0),
         };
         auth.refresh_accounts_prepared().await;
         Ok(auth)
@@ -691,6 +706,7 @@ pub(crate) fn routes() -> axum::Router<std::sync::Arc<crate::server::Server>> {
                 .layer(axum::extract::DefaultBodyLimit::max(2048)),
         )
         .merge(identity_links::routes())
+        .merge(tenant_sso::http::routes())
         .merge(personal_tokens::routes())
         .merge(s3_keys::routes())
         .route("/api/session", get(session))

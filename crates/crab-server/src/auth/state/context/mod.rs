@@ -150,6 +150,7 @@ pub(crate) enum FlowPurpose {
     TestConnection(TestFlowContext),
     TestTenantConnection(TenantTestFlowContext),
     LinkIdentity(Box<crate::auth::identity_links::context::LinkContext>),
+    TenantSso(Box<crate::auth::tenant_sso::flow::Context>),
 }
 
 impl FlowPurpose {
@@ -449,7 +450,13 @@ impl AuthState {
         purpose: &FlowPurpose,
         selected: &ProviderSnapshot,
     ) -> Result<(), AuthError> {
-        if let Some(owner) = purpose.connection_test_owner() {
+        if let FlowPurpose::TenantSso(context) = purpose {
+            selected
+                .validate_connection_test(Owner::Tenant {
+                    tenant: context.candidate.tenant,
+                })
+                .map_err(|_| AuthError::Invalid)?;
+        } else if let Some(owner) = purpose.connection_test_owner() {
             selected
                 .validate_connection_test(owner)
                 .map_err(|_| AuthError::Invalid)?;
@@ -460,6 +467,9 @@ impl AuthState {
             return Err(AuthError::Invalid);
         }
         match purpose {
+            FlowPurpose::TenantSso(context) => {
+                crate::auth::tenant_sso::validate_context(self, &context.candidate, selected).await
+            }
             FlowPurpose::SignIn(sign_in) => {
                 let current = self.runtime(&sign_in.connection).await?;
                 if selected.connection != current.connection

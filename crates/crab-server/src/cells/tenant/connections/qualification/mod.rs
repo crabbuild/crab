@@ -6,12 +6,12 @@ const TESTS: &str = "tenant/v1/connection-tests/";
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
-struct State {
+pub(super) struct State {
     format: u32,
     tenant: Uuid,
     connection: Uuid,
-    version: u64,
-    tested: Option<Uuid>,
+    pub(super) version: u64,
+    pub(super) tested: Option<Uuid>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -86,7 +86,7 @@ fn tenant_id(context: &Transaction<'_>) -> Result<Uuid> {
     Ok(record(context)?.ok_or(Error::NotInitialized)?.id)
 }
 
-fn load(context: &Transaction<'_>, connection: Uuid) -> Result<State> {
+pub(super) fn load(context: &Transaction<'_>, connection: Uuid) -> Result<State> {
     valid_actor(connection)?;
     let tenant = tenant_id(context)?;
     let saved: Option<State> = context.document(&format!("{STATES}{connection}"))?;
@@ -102,7 +102,7 @@ fn load(context: &Transaction<'_>, connection: Uuid) -> Result<State> {
                 let tested = receipt(context, connection, test)?.ok_or(Error::Invalid(
                     "Tenant connection qualification test is missing",
                 ))?;
-                if tested.status.version != state.version {
+                if tested.status.version > state.version {
                     return Err(Error::Invalid(
                         "Tenant connection qualification revision differs",
                     ));
@@ -137,7 +137,11 @@ fn evidence(value: &TestEvidence, connection: Uuid) -> Result<()> {
     value.validate(connection).map_err(Error::Invalid)
 }
 
-fn receipt(context: &Transaction<'_>, connection: Uuid, test: Uuid) -> Result<Option<TestReceipt>> {
+pub(super) fn receipt(
+    context: &Transaction<'_>,
+    connection: Uuid,
+    test: Uuid,
+) -> Result<Option<TestReceipt>> {
     valid_actor(connection)?;
     valid_actor(test)?;
     let Some(receipt) = context.document::<TestReceipt>(&format!("{TESTS}{connection}/{test}"))?
@@ -183,7 +187,7 @@ fn status(context: &Transaction<'_>, draft: &Draft, state: &State) -> Result<Sta
         .transpose()?;
     if tested
         .as_ref()
-        .is_some_and(|test| test.status.version != state.version)
+        .is_some_and(|test| test.status.version > state.version)
     {
         return Err(Error::Invalid(
             "Tenant connection qualification revision differs",
@@ -209,6 +213,18 @@ pub(super) fn configuration_changed(context: &Transaction<'_>, connection: Uuid)
     }
     state.version += 1;
     state.tested = None;
+    super::runtime::configuration_changed(context, connection)?;
+    context.put_document(&format!("{STATES}{connection}"), &state)
+}
+
+pub(super) fn advance_version(context: &Transaction<'_>, connection: Uuid) -> Result<()> {
+    let mut state = load(context, connection)?;
+    if state.version == MAX_VERSION {
+        return Err(Error::Invalid(
+            "Tenant qualification revision limit reached",
+        ));
+    }
+    state.version += 1;
     context.put_document(&format!("{STATES}{connection}"), &state)
 }
 

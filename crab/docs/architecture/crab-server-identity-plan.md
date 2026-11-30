@@ -11,8 +11,10 @@ Contract: [authentication and authorization design](crab-server-identity.md).
 This plan delivers self-hosted enterprise identity and managed multi-tenant
 identity through one product path. Native Tenant administration, stable
 account/resource authority, explicit retained preparation and platform
-GitHub/OIDC connection login/linking are implemented. Tenant-owned login,
-scoped SCIM, credential approvals and managed service delivery remain later work.
+GitHub/OIDC connection login/linking are implemented. The next Tenant OIDC
+cohort implements approved-runtime policy, existing-parent SSO proof and source
+logout; qualification is pending. Tenant-origin Platform login, scoped SCIM,
+credential approvals and managed service delivery remain later work.
 
 Latest merge checkpoint incorporates `crab-v2` at `3add2824d122`: 71 UI browser
 cases and 25 units passed with full UI typecheck/format/build; 244 selected native
@@ -76,7 +78,7 @@ and all receipts remain in the [delivery evidence](crab-server-identity-progress
 | --- | --- | --- | --- |
 | 0 | Contract inventory and executable qualification baseline | None | Design ready; no support claim |
 | 1 | Stable account authority and prepared tenant ownership | 0 | Internal substrate; no public multi-provider claim |
-| 2 | Platform GitHub/generic OIDC connections and verified linking through one login path | 1 | Controlled platform identity preview; tenant activation remains gated |
+| 2 | Platform GitHub/generic OIDC connections and verified linking through one login path | 1 | Controlled platform identity preview; required Tenant SSO remains gated |
 | 3 | Tenant SSO and credential restrictions on every affected surface | 2 | Controlled tenant-enforcement preview |
 | 4 | Scoped SCIM lifecycle, enrollment and managed teams | 3 | Enterprise provisioning preview |
 | 5 | Qualified self-hosted GitHub/Okta deployment | 4 | Self-hosted support gate |
@@ -297,9 +299,10 @@ retargeting a retry. No email or equal-issuer inference links accounts.
 
 See the [operator sequence](crab-server-identity-preparation.md#platform-connection-runtime-cutover-staged).
 These are implemented source contracts, not completed Phase 2 acceptance.
-Tenant-owned login and approvals remain unavailable until Phase 3 scope policy;
-live Okta/GitHub and release-image/chart qualification remain open. An Okta
-registration can be tested as platform OIDC without claiming tenant SSO support.
+Tenant-origin Platform login remains unavailable. Phase 3 now has a separate
+Tenant-purpose runtime approval and proof path, pending qualification and full
+effect enforcement; live Okta/GitHub and release-image/chart qualification remain
+open. An Okta registration can be tested as platform OIDC without claiming tenant SSO support.
 
 ### Work packets
 
@@ -314,8 +317,8 @@ registration can be tested as platform OIDC without claiming tenant SSO support.
 4. Qualify platform GitHub OAuth and generic OIDC through the same session/account
    path, including the implemented fresh-OIDC linking and recovery protocol.
    Preserve GitHub numeric IDs and minimal scopes; provider tokens never become
-   Crab API credentials. Keep tenant-owned activation closed until Phase 3 proves
-   its authenticating scope; linking must never widen that scope.
+   Crab API credentials. Keep Tenant-origin Platform login and required enforcement
+   closed until Phase 3 proves the effect boundaries; linking must never widen scope.
 5. Update login/account UI and generated contracts. Publish only allowed login
    connections; show disabled/provider-failed outcomes without claiming success.
 
@@ -323,18 +326,19 @@ registration can be tested as platform OIDC without claiming tenant SSO support.
 
 The implemented cutover replaces configured platform login with its explicitly
 prepared native connection. Additional platform connections use the same actual
-test/activate protocol. Tenant-owned drafts remain outside runtime activation
-until their policy and scope gates pass. Drafts alone never select a login client.
+test/activate protocol. Tenant-owned OIDC drafts can earn explicit Tenant-purpose
+runtime approval and policy-bound proof; they never select a Platform login client.
+Required-SSO activation remains closed until every affected effect owner enforces it.
 Stable canonical origin and persistent shared state key are required across
 replicas; even loopback authentication requires the configured key file.
 
 | Owner | Required implementation and proof |
 | --- | --- |
 | `auth/mod.rs`, `auth/http/mod.rs`, `auth/state/` | Separate application origin/key/session storage from provider resolution. Replace global provider dispatch and callback exchange together. Strict flows bind connection/config revision, issuer/client/callback, owner, purpose and initiating session; sessions retain binding revision/incarnation, authentication time and trust scope. Disabled/replaced connections refuse before code exchange and on subsequent session use. |
-| Directory platform connection lifecycle; Tenant draft owner | Platform test/activate/disable and audit are implemented; proof pins registration, exact UUID callback, secret version, token authentication method, capabilities and endpoints. Tenant drafts can earn private OIDC qualification receipts through a real browser exchange; they do not enable runtime login. Their captured administrator/owner/draft revisions are rechecked before exchange and receipt replay. Qualify their separate policy before activation; startup performs no provider discovery loop. |
+| Directory platform connection lifecycle; Tenant draft owner | Platform test/activate/disable and audit are implemented; proof pins registration, exact UUID callback, secret version, token authentication method, capabilities and endpoints. Tenant drafts can earn private OIDC qualification receipts through a real browser exchange; explicit approval selects a separate Tenant-purpose runtime, never Platform login. Their captured administrator/owner/draft revisions are rechecked before exchange and receipt replay. Qualify their separate policy, parent-bound proof and effect gates before required enforcement; startup performs no provider discovery loop. |
 | Directory identity owner and `auth/identity_links/` | Implemented login uses qualified bindings after complete initial-source preparation, without runtime raw-origin fallback. Public linking requires fresh signed OIDC proof from an existing same-account binding plus target verification, pinned parent/source fences and immutable native result. Qualify refusal, restart and uncertain replay; email never merges accounts. |
 | Account lifecycle, groups and credentials | Only the prepared original connection can cite retained original-client SCIM/group evidence. Equal issuer/subject under another connection cannot inherit it. PAT/S3/Git issuance and validation need qualified provenance or explicit retained-state refusal; UUID suspension stays independent. |
-| Repository/organization and account admission | Before tenant connection activation, enforce authenticating tenant scope on repository, organization and fork paths. Deny personal/private-other-tenant access and unrestricted credential issuance from tenant sessions. Profile, identity-link and platform-account changes require platform authority. Linking never widens session trust. |
+| Repository/organization and account admission | Before required-SSO activation or Tenant-origin Platform login, enforce the authenticating scope on repository, organization and fork paths. Deny personal/private-other-tenant access and unrestricted credential issuance from tenant sessions. Profile, identity-link and platform-account changes require platform authority. Linking never widens session trust. |
 | Login/account UI | Publish only redacted allowed choices, with disabled/provider-failure outcomes and safe returns. Browser input cannot choose issuer, endpoints or owner. Preserve captured account-owned Project work across sign-in changes. |
 
 OIDC library verification covers signatures, issuer, audience, expiry and nonce;
@@ -366,16 +370,76 @@ GitHub/Okta deployment evidence remains a separate qualification gate.
   login. Never re-exchange a consumed code. Provider outage must not select a
   fallback connection or block unrelated platform readiness.
 - UI reload/restart retains sessions; the browser never receives provider tokens.
-- Keep tenant-owned runtime activation unavailable. Before enabling it in
-  Phase 3, prove tenant sessions cannot modify platform links/profile, enter
-  personal private repositories or inherit another session's tenant approval.
+- Keep Tenant-origin Platform login and required-SSO activation unavailable.
+  Qualify the separate Phase 3 parent-bound proof without changing its Platform
+  scope; it cannot modify links/profile, grant personal/private resources or
+  inherit another session's Tenant approval.
 
 ## Phase 3: enforce tenant policy across credentials and transports
 
+### Implemented Tenant SSO proof cohort
+
+Native Tenant policy now pins explicit positive `max_auth_age_secs` (1–28,800),
+exact approved connection/test receipts and either signed authentication alone or
+literal signed ACR equality. OIDC requests use that same positive `max_age=N`
+and optional single `acr_values`; no Tenant fresh-only/engine setting, implicit
+MFA, linking-300-second fallback or email-based ownership is introduced. Signed
+`auth_time` and accepted age are rechecked at callback and use. Platform linking
+remains `max_age=0` with its distinct fresh-OIDC 300-second source proof; GitHub-only
+account recovery stays audited/private.
+
+The private sequence is actual OIDC `test-connection`, `approve-sso-connection`,
+then `set-sso-policy`, with `sso-policy` for inspection. Existing Directory
+accounts receive explicit audited fixed Tenant bindings; the proof path never
+enrolls an account. A current Platform parent initiates the redacted-choice public
+challenge and remains pinned through callback and uncertain commit. The separate
+Tenant authorization neither changes its base Platform session nor grants a role.
+
+Canonical APIs distinguish own historical `recorded` facts from a fresh
+`/sso/session` authorization check. An own different current Platform parent may
+inspect history and revoke its predecessor's proof, but cannot resume its write.
+Durable committing intent retains exact provider evidence and all owner pins;
+only an expired 60-second transport envelope can renew. Driver and native checks
+precede retry/replay; no code re-exchange, proof extension or adoption of newer
+session authority occurs. No atomic cross-owner cancellation guarantee is claimed.
+
+Tenant signed back-channel logout uses the current exp-required specification,
+subject/SID intersection, pre-exchange subject fences and permanent unseen-SID
+tombstones. Keyed SID scope includes Tenant, connection and tested issuer/client
+ID. The key-only provider verifier does not read OAuth secret material. Typed
+source audit is separate from human operator audit; no human UUID is fabricated.
+The [operator guide](crab-server-identity-preparation.md#tenant-sso-proof-cohort-qualification-pending)
+describes exact commands, payloads, protocol limits and recovery.
+
+Uniform writer drain is required for OAuth flow format 6→7. In-flight flows
+restart; existing format-4 session/Git/PAT/S3 records retain their contract. No old
+flow reader, implicit preparation or namespace fallback is added. This cohort's
+finite controlled-provider/native proof is recorded in the
+[delivery evidence](crab-server-identity-progress.md#tenant-sso-policy-and-parent-bound-proof-packet):
+private test→approve→policy→proof→native result/current-session/removal, wrong-parent
+and cross-Tenant refusals, real transport-expiry recovery, logout/replay/SID fencing
+and outage cases. These receipts do not qualify a live enterprise deployment.
+Also resolve
+OIDC app-audience ownership before required/managed isolation claims: signed
+logout lacks a Crab connection UUID, so equal issuer/client ID/key authority can
+verify on multiple independent owner paths. UUID-scoped effects do not prove
+separate app provenance. Current source has no app-audience reservation; controlled
+same-app fixtures are not proof of that isolation. Define reviewed control-plane
+preflight/reservation and retained recovery, or an explicit shared-source policy,
+without silently breaking existing connections. Record controlled-provider proof
+separately from live Okta, multiple replicas and release
+installation evidence.
+
+No required-SSO activation, Tenant-origin Platform login, PAT/S3 approvals,
+automatic enrollment or Tenant SCIM is exposed by this cohort. Remaining work
+below must enforce exact proof and policy at each human, machine and queued effect
+before required policy can be enabled.
+
 ### Work packets
 
-1. Add tenant SSO authorizations separate from platform sessions. Validate
-   approved connection, freshness, assurance and current binding/policy revision.
+1. Qualify implemented Tenant SSO authorizations separate from Platform sessions.
+   Preserve exact approved connection, freshness, assurance, parent and current
+   binding/policy/source revisions across callback, use and durable recovery.
    Bind browser evidence to the initiating session and preserve its base trust
    scope through SSO/session rotation. Global account and credential actions
    require platform-account authority.

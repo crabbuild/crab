@@ -17,6 +17,25 @@ pub(crate) async fn logout_verification(
     if runtime.owner != Owner::Platform {
         return Err(AuthError::Disabled);
     }
+    verification(runtime, public_url).await
+}
+
+pub(crate) async fn tenant_logout_verification(
+    runtime: &RuntimeSnapshot,
+    tenant: Uuid,
+    public_url: &Url,
+) -> Result<LogoutVerification, AuthError> {
+    runtime.validate().map_err(|_| AuthError::Invalid)?;
+    if tenant.is_nil() || runtime.owner != (Owner::Tenant { tenant }) {
+        return Err(AuthError::Disabled);
+    }
+    verification(runtime, public_url).await
+}
+
+async fn verification(
+    runtime: &RuntimeSnapshot,
+    public_url: &Url,
+) -> Result<LogoutVerification, AuthError> {
     let ClientConfig::Oidc { issuer, .. } = &runtime.evidence.client else {
         return Err(AuthError::Disabled);
     };
@@ -39,11 +58,12 @@ pub(crate) async fn logout_verification(
     .collect();
     // Revocation uses public verification keys, not the OAuth client secret.
     // Secret rotation or an unavailable mount must not prevent signed logout.
-    let network = network::Network::new(
-        public_url.scheme() == "http",
+    let network = network::Network::connection_test(
+        runtime.owner,
+        public_url,
         Some(allowed),
         &runtime.digest()?,
-    );
+    )?;
     let metadata: CoreProviderMetadata = fetch(&network, &discovery).await?;
     if metadata.issuer() != &issuer || metadata.jwks_uri().url() != &jwks {
         return Err(AuthError::Invalid);

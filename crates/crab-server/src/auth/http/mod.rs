@@ -219,6 +219,14 @@ async fn finish_callback(
         };
         return super::identity_links::finish_callback(&server, &state, flow, link_code).await;
     }
+    if matches!(&flow.purpose, FlowPurpose::TenantSso(_)) {
+        let code = if query.error.is_some() {
+            None
+        } else {
+            query.code.as_deref()
+        };
+        return super::tenant_sso::flow::finish_callback(&server, &state, flow, code).await;
+    }
     if query.error.is_some() {
         return Err(AuthError::Invalid);
     }

@@ -2,6 +2,33 @@
 // Run npm run contracts:generate to update.
 
 // prettier-ignore
+export type TenantSsoConnection = { id: string, connection: string, name: string, protocol: AuthProvider, };
+
+// prettier-ignore
+export type TenantSsoConnections = { items: Array<TenantSsoConnection>, next: string | null, };
+
+// prettier-ignore
+export type TenantSsoRequest = { request_id: string, binding: string, };
+
+// prettier-ignore
+export type TenantSsoStarted = { request_id: string, authorization_url: string, expires_at: number, };
+
+// prettier-ignore
+export type TenantSsoStatus = { "state": "not_found" } | { "state": "awaiting_provider", expires_at: number, } | { "state": "verifying", expires_at: number, } | { "state": "committing", expires_at: number, } | { "state": "expired" } | { "state": "failed" } | { "state": "recorded", authorization: string, revision: number, revocation_revision: number, expires_at: number, revoked: boolean, current: boolean, };
+
+// prettier-ignore
+export type TenantSsoRevoke = { request_id: string, revocation_revision: number, reason: string, };
+
+// prettier-ignore
+export type TenantSsoRevoked = { authorization: string, revocation_revision: number, revoked: boolean, };
+
+// prettier-ignore
+export type TenantSsoAuthorization = { authorization: string, revision: number, expires_at: number, };
+
+// prettier-ignore
+export type TenantSsoSession = { authorization: TenantSsoAuthorization | null, };
+
+// prettier-ignore
 export type LinkRequest = { request_id: string, source_binding: string, target_connection: string, };
 
 // prettier-ignore

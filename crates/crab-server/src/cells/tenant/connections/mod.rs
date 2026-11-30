@@ -2,6 +2,7 @@ use super::*;
 use crate::auth::connections::{ClientConfig, Draft, validate_draft};
 
 pub(crate) mod qualification;
+pub(crate) mod runtime;
 
 const DRAFTS: &str = "tenant/v1/connection-drafts/";
 
@@ -22,7 +23,10 @@ pub(crate) struct DraftKey {
     pub connection: Uuid,
 }
 
-fn draft(context: &Transaction<'_>, connection: Uuid) -> Result<Option<Draft>> {
+pub(in crate::cells::tenant) fn draft(
+    context: &Transaction<'_>,
+    connection: Uuid,
+) -> Result<Option<Draft>> {
     valid_actor(connection)?;
     let draft: Option<Draft> = context.document(&format!("{DRAFTS}{connection}"))?;
     if let Some(draft) = &draft {

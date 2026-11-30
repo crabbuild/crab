@@ -14,8 +14,13 @@ use uuid::Uuid;
 
 mod github;
 mod logout;
-pub(crate) use logout::logout_verification;
+pub(crate) use logout::{logout_verification, tenant_logout_verification};
 mod connection_test;
+mod tenant_sso;
+pub(crate) use tenant_sso::{
+    resolve_tenant_sso, resume_tenant_sso, tenant_sid, validate_accepted_proof,
+    validate_tenant_sso_snapshot,
+};
 mod network;
 mod oidc;
 mod resolution;
@@ -158,6 +163,7 @@ struct VerifiedClaims<'a> {
     acr: &'a Option<String>,
     amr: &'a [String],
     verified_email: &'a Option<String>,
+    sid: &'a Option<serde_json::Value>,
 }
 
 // This result is constructed only after provider verification. Its private
@@ -171,6 +177,7 @@ pub(crate) struct VerifiedIdentity {
     pub acr: Option<String>,
     pub amr: Vec<String>,
     pub verified_email: Option<String>,
+    sid: Option<serde_json::Value>,
     observed: [u8; 32],
     proof: [u8; 32],
 }
@@ -186,6 +193,7 @@ impl VerifiedIdentity {
             acr: &self.acr,
             amr: &self.amr,
             verified_email: &self.verified_email,
+            sid: &self.sid,
         }
     }
 }

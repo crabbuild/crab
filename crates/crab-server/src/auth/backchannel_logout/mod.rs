@@ -23,7 +23,7 @@ use crate::cells::{
     Address,
     directory::{
         IdentityKey,
-        connections::platform::lifecycle::GetRuntime,
+        connections::{GetConnectionOwner, Owner, platform::lifecycle::GetRuntime},
         identities::{Identity as QualifiedIdentity, preparation::Status},
     },
 };
@@ -115,6 +115,18 @@ pub(crate) async fn backchannel_logout(
 }
 
 async fn process(auth: &Authentication, connection: Uuid, token: &str) -> Result<(), AuthError> {
+    let owner = auth
+        .state
+        .cells
+        .query::<GetConnectionOwner>(Address::Directory, None, connection)
+        .await?
+        .output
+        .ok_or(AuthError::Disabled)?;
+    if let Owner::Tenant { tenant } = owner {
+        // Connection ownership, rather than issuer equality, selects the logout
+        // authority. Tenant source fences must never retire Platform sessions.
+        return super::tenant_sso::logout::process(auth, tenant, connection, token).await;
+    }
     let snapshot = auth
         .state
         .cells

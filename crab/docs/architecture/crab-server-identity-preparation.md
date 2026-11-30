@@ -1,10 +1,11 @@
 # Repository identity preparation
 
 Status: implementation under qualification. This procedure describes the Phase 1
-source contract; it does not establish enterprise support, active GitHub/Okta
-connections, scoped SCIM, or release-image qualification. Follow the
-[delivery evidence](crab-server-identity-progress.md) for executed proof and the
-[identity plan](crab-server-identity-plan.md) for the remaining gates.
+and connection cutover contracts; it does not establish enterprise support,
+live GitHub/Okta qualification, scoped SCIM, or release-image qualification.
+The new Tenant SSO proof path below is implemented source pending qualification.
+Follow the [delivery evidence](crab-server-identity-progress.md) for executed proof
+and the [identity plan](crab-server-identity-plan.md) for the remaining gates.
 
 Preparation preserves existing accounts, original attribution, submission
 reservations and historical Git outcomes. Public serving does not resolve
@@ -155,11 +156,11 @@ checks and effects.
 
 ## Platform connection runtime cutover (staged)
 
-This Phase 2 procedure describes offline source under review. It has no completed
-build, native/HTTP execution or live GitHub/Okta qualification receipt. Finish and
-verify Phase 1 preparation first; do not deploy this packet from these instructions
-alone. The existing development fixture, container image and chart still need
-Phase 5/7 callback, bootstrap and upgrade qualification.
+Finish and verify Phase 1 preparation first. Executed platform-runtime receipts
+are recorded in the delivery evidence; they do not qualify the new Tenant SSO
+cohort or live GitHub/Okta. The development fixture, container image and chart
+still need Phase 5/7 callback, bootstrap and upgrade qualification. This guide
+describes source behavior, not permission to deploy an unqualified packet.
 
 Keep one canonical root `auth.public_url`, forwarded `Host`, durable storage,
 Directory authority and persistent `auth.state_key_file` across replicas. The
@@ -270,12 +271,14 @@ The private routes mirror them under
 qualification is `GET/PUT /internal/accounts/original-source`; Directory source
 preparation is `GET/POST /internal/directory/identity-preparation`.
 
-Upgrade the complete serving fleet together. Format-5 OAuth flows and
-connection-qualified browser/Git/PAT/S3 credentials retire earlier login and
-credential namespaces; those old records stay inert and are not read, copied or
-silently upgraded. Restart sign-in and reissue
-human credentials. PAT/S3 retain their own requested lifetime, not the browser's
-eight-hour/fifteen-minute ceiling. Issuance pins the exact current browser parent
+Upgrade the complete serving fleet together. The Phase 2 connection-qualified
+browser/Git/PAT/S3 formats retire their earlier credential namespaces; those old
+records stay inert and are not read, copied or silently upgraded. Reissue those
+older human credentials. The Tenant SSO cohort advances OAuth flows from format 6
+to 7: restart in-flight login, test, linking and SSO flows after cutover. Existing
+format-4 sessions, Git records, PATs and S3 keys keep their format; this flow-only
+change does not require their blanket reissue. PAT/S3 retain their own requested
+lifetime, not the browser's eight-hour/fifteen-minute ceiling. Issuance pins the exact current browser parent
 and lifecycle revisions; every use checks current connection, binding, UUID hold
 and qualified provisioning state. Account linking requires an explicit proved
 binding; equal issuer/subject under another connection, email and display names
@@ -294,7 +297,163 @@ and stored protocol. It proves the immutable original physical-source associatio
 before reading or reconciling state. Provisioning/deactivation works before first
 login and while login is disabled; it must not depend on an active Runtime.
 Independent platform connections positively exclude that SCIM/group namespace;
-UUID-global operator holds still apply. Tenant connection activation, customer SSO
-and credential approvals, source-qualified worker scheduling/execution, and
-per-tenant SCIM credentials/endpoints remain Phases 3/4. External IdP deployment,
-multiple real replicas, failure recovery and the supported release remain open.
+UUID-global operator holds still apply. Tenant-purpose SSO approval and a
+parent-bound proof path are described below. Required-SSO activation, credential
+approvals, source-qualified worker effect enforcement and per-tenant SCIM remain
+Phases 3/4. External IdP deployment, multiple real replicas, failure recovery and
+the supported release remain open.
+
+## Tenant SSO proof cohort (qualification pending)
+
+This cohort adds OIDC proof for an existing Tenant member's existing Platform
+browser session. It does not enable a Tenant provider in the Platform sign-in
+chooser, create or enroll an account, add a resource grant, activate required SSO,
+issue PAT/S3 approvals, or replace retained SCIM. Those enforcement and enrollment
+packets must be qualified before claiming self-hosted or managed Tenant SSO support.
+
+Use the private mTLS boundary and a current Tenant administrator. A connection
+UUID has one immutable Directory owner; reserve a separate Tenant-owned UUID.
+Configure its registered callback and back-channel URL using the same qualified
+paths shown above. Tenant qualification is OIDC-only. Its outbound transport pins
+validated public DNS addresses and refuses private/reserved addresses, redirects
+and proxies. The development exception allows only loopback endpoints when the
+canonical public origin is itself validated HTTP loopback; it is not an enterprise
+private-network exception. Platform trusted endpoint policy is unchanged.
+
+Before independent-trust deployment qualification, require unambiguous OIDC app
+audiences across Platform and Tenant scopes. A Logout Token contains no Crab
+connection UUID: reusing issuer/client ID and signing authority allows that same
+signed token to verify independently at both registered paths. Qualified local
+replay/SID storage does not distinguish the token's intended Crab owner. Current
+source reserves connection UUID ownership, not app-audience uniqueness; controlled
+fixtures deliberately reuse an app and do not qualify that isolation property.
+Required/managed support still needs a reviewed control-plane app reservation or
+preflight and retained-data recovery contract, or an explicit shared-source product
+policy. Do not treat separate callback paths as that proof.
+
+### Operator sequence
+
+All commands here use `crab-server --config server.toml tenants`:
+
+1. Save `set-connection --tenant TENANT_UUID --connection CONNECTION_UUID
+   --input-file draft.json`. Read `connection` and `connection-status` with the
+   same IDs and `--actor ADMIN_UUID`. The draft input is `actor`, current draft
+   `expected_version`, `name` and the reviewed OIDC `client`; it grants no runtime.
+2. Run `test-connection --tenant TENANT_UUID --connection CONNECTION_UUID
+   --input-file test.json`. Its fields are `actor`, current qualification
+   `expected_version`, `expected_draft_version` and `reason`. Open the returned
+   public `authorization_url`; complete the actual provider exchange. Read
+   `connection-status` and `connection-test --test TEST_UUID`. Only the earned
+   receipt qualifies the tested client, callback, capabilities and mounted secret
+   version. Neither discovery nor a successful test earns user assurance or login.
+3. Read `sso-connection` with `--tenant`, `--connection` and `--actor`. Run
+   `approve-sso-connection --tenant TENANT_UUID --connection CONNECTION_UUID
+   --input-file approve.json`. Approval fields are `actor`, `connection`, current
+   lifecycle `expected_version`, `expected_draft_version`, current administrator
+   `expected_operator_version` and `expected_operator_incarnation`, exact `test`
+   and `reason`. Approval rechecks the provider and mounted material before native
+   CAS. Retesting alone preserves the previously approved runtime; only explicit
+   approval selects a new receipt. `disable-sso-connection` uses the same operator
+   pins, connection, lifecycle version and reason, without draft version or test.
+   Disable and actual client changes fence the generation; reapproval cannot
+   revive an old authorization.
+4. Read `sso-policy --tenant TENANT_UUID --actor ADMIN_UUID`. Run
+   `set-sso-policy --tenant TENANT_UUID --input-file policy.json` with `actor`,
+   current policy `expected_version` (zero if absent), both administrator pins,
+   `reason`, explicit `max_auth_age_secs` and `connections`. Each rule contains
+   `connection`, its exact approved `test` and a `requirement`, either
+   `{"kind":"signed_authentication"}` or
+   `{"kind":"exact_acr","value":"APPROVED_LITERAL"}`. At most 50 unique
+   connections are allowed. An empty list denies new candidates; no policy
+   default or required-mode switch is inferred.
+5. Prepare reviewed bindings for existing accounts through
+   `identities set --input-file binding.json`, not new account registration.
+   Fields are registered operator `actor`, exact draft `connection_version`,
+   existing `account`, `identity:{connection,identity:{issuer,subject}}`, current
+   binding `expected_version`, `active:true` and `reason`. The private owner checks
+   the exact configured issuer and Tenant administration. This is an audited
+   operator assertion, not browser linking or enrollment. Read `identities get`,
+   `lookup` and `audit` to verify the fixed binding. Even retired bindings reserve
+   their original account; never retarget them by email or equal provider claims.
+6. Use a real Platform browser login for that account, then complete the challenge
+   below. Preserve the same initiating browser session throughout. Inspect the
+   recorded result and the fresh current-session endpoint separately. Before
+   support qualification, prove the actual policy and revocation effects on every
+   affected transport and worker; issuing a proof alone does not enforce them.
+
+The explicit age window `N` is 1–28,800 seconds. The request sends `max_age=N`;
+signed `auth_time` must remain within that window at callback and each use. The
+proof's expiry cannot extend token or parent expiry. A recent authentication
+before this request may qualify; there is no fresh-only Tenant mode or implicit
+300-second default. Exact ACR uses one `acr_values` literal and requires the signed
+returned value to match. Ignored, absent or different ACR refuses the proof.
+`verified_at`, AMR and provider branding never imply MFA. See
+[OIDC authentication requests](https://openid.net/specs/openid-connect-core-1_0.html#AuthRequest).
+Okta application/engine behavior and the selected ACR's meaning require separate
+live qualification; there is no engine-specific compatibility fallback.
+
+Platform account linking keeps its separate, stricter policy: an already-linked
+Platform OIDC method requests `max_age=0` and must return fresh signed `auth_time`
+within the captured request floor and 300-second proof lifetime. GitHub-only
+accounts require audited operator recovery. A Tenant proof cannot replace that
+account-control proof or upgrade its Platform parent.
+
+### Browser/API contract and recovery
+
+`GET /api/tenants/TENANT_UUID/sso/connections?after=BINDING_UUID` returns redacted
+own approved choices: binding `id`, `connection`, `name` and `protocol`. Follow
+`next` even after an empty filtered page. Issuer, subject, secrets and assurance
+facts are not browser selectors. These endpoints require current interactive
+Platform browser authority; mutations also require the existing Origin/CSRF checks.
+
+Post `{"request_id":"REQUEST_UUID","binding":"BINDING_UUID"}` to
+`/api/tenants/TENANT_UUID/sso/requests`, then navigate the returned
+`authorization_url`. Callback validates the exact current parent, browser flow
+cookie, connection, policy and binding before consuming state. The subsequent
+provider proof must pass before the committing payload can be stored. Another login for the same account cannot consume or resume that
+parent's flow. Repeating an unconsumed start returns its original handoff; it does
+not refresh captured clocks, authorization UUIDs or owner pins.
+
+Read or resume `/api/tenants/TENANT_UUID/sso/requests/REQUEST_UUID` with GET/POST.
+The saved committing payload precedes native mutation. After uncertain response,
+retry that exact request under its original still-valid parent; no second code
+exchange occurs. The 60-second transport mutation envelope may renew by durable
+CAS, while its domain request, accepted proof, timestamps and owner pins remain
+unchanged. The driver rechecks them after renewal and the native owner rechecks
+current authority before receipt replay. Renewal cannot extend assurance expiry;
+an already-admitted call may still complete across independent owners.
+
+A `recorded` response describes history, including pointer `current` and revocation
+facts. It does not prove usable access. `GET /api/tenants/TENANT_UUID/sso/session`
+selects one reference and checks that exact authorization against the current
+parent and owners; it returns `authorization:null` when unusable rather than
+adopting a newer proof. Another current Platform parent of the same account can
+inspect committed history, but cannot resume its predecessor's write. Self-removal
+posts `request_id`, exact `revocation_revision` and `reason` to
+`/api/tenants/TENANT_UUID/sso/authorizations/AUTHORIZATION_UUID/revoke`; it can remove
+an own prior parent's proof, not another account's, even for a Tenant administrator.
+
+### Tenant source logout
+
+The qualified back-channel route selects immutable Tenant ownership; the Platform
+parser remains separate. The Tenant parser follows
+[Back-Channel Logout errata set 1, §§2.4–2.6](https://openid.net/specs/openid-connect-backchannel-1_0.html#LogoutToken):
+signed issuer/audience, `iat`, `exp`, `jti` and event are required; `sub` or `sid`
+must be present. `nonce` is forbidden, including null. Present invalid/null target
+claims refuse. Delivery is bounded to 600 seconds from `iat`, with 60-second future
+clock tolerance and no acceptance beyond signed expiry; no older optional-exp reader.
+
+Subject-only delivery advances the source epoch. SID-only delivery never broadens
+to subject logout; both claims select their intersection. Permanent tombstones
+also retire unseen SIDs, fencing a pending exchange. The keyed SID namespace binds
+Tenant, connection, tested issuer/client ID and exact SID; rotating secret material
+cannot revive it, while a different OIDC application cannot inherit it. Provider
+verification uses a key-only capability without reading the OAuth client secret.
+Exact replay preserves one native outcome. No subject-to-account enrollment or
+Platform-wide suspension is performed.
+
+Inspect `tenants sso-source-audit --tenant TENANT_UUID --actor ADMIN_UUID` with
+`--after REVISION` for bounded redacted pages. Its typed source audit records
+connection/target scope and time, not a fabricated human actor. Preserve original
+proof, replay and tombstone objects. Stop/drain all writers for the format-6→7
+cutover; do not mix serving versions, copy old flow authority or add fallback readers.

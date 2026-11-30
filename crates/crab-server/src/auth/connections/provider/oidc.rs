@@ -1,8 +1,9 @@
 use super::*;
 use crate::auth::connections::OidcTokenAuth;
 use openidconnect::{
-    AccessTokenHash, AuthType, AuthorizationCode, AuthorizationCodeHash, ClientId, IssuerUrl,
-    OAuth2TokenResponse, RedirectUrl, Scope, TokenResponse,
+    AccessTokenHash, AuthType, AuthenticationContextClass, AuthorizationCode,
+    AuthorizationCodeHash, ClientId, IssuerUrl, OAuth2TokenResponse, RedirectUrl, Scope,
+    TokenResponse,
     core::{CoreAuthenticationFlow, CoreClientAuthMethod},
 };
 
@@ -171,6 +172,37 @@ impl Provider {
         Ok(request.url().0)
     }
 
+    pub(super) fn begin_tenant_sso(
+        &self,
+        state: &CsrfToken,
+        nonce: &Nonce,
+        challenge: &PkceCodeChallenge,
+        policy: &crate::cells::tenant::sso::AssurancePolicy,
+    ) -> Result<Url, AuthError> {
+        use crate::cells::tenant::sso::AssuranceRequirement;
+        policy.validate().map_err(AuthError::verification)?;
+        let state = state.clone();
+        let nonce = nonce.clone();
+        let request = self
+            .client
+            .authorize_url(
+                CoreAuthenticationFlow::AuthorizationCode,
+                move || state,
+                move || nonce,
+            )
+            .set_pkce_challenge(challenge.clone())
+            .set_max_age(std::time::Duration::from_secs(policy.max_auth_age_secs));
+        // ACR requests are voluntary. Only literal signed returned equality
+        // earns policy authority; never combine this with claims.acr.
+        let request = match &policy.requirement {
+            AssuranceRequirement::SignedAuthentication => request,
+            AssuranceRequirement::ExactAcr { value } => {
+                request.add_auth_context_value(AuthenticationContextClass::new(value.clone()))
+            }
+        };
+        Ok(request.url().0)
+    }
+
     pub(super) async fn finish(
         &self,
         code: &str,
@@ -268,6 +300,7 @@ impl Provider {
             acr,
             amr,
             verified_email: email,
+            sid: claims.additional_claims().sid().cloned(),
             observed: [0; 32],
             proof: [0; 32],
         })
