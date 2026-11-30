@@ -423,14 +423,26 @@ main {
   background: var(--muted);
 }
 .file-table td:first-child {
-  width: 35%;
-}
-.file-table td:nth-child(2) {
-  width: 45%;
+  width: 32%;
 }
 .file-table td:last-child {
-  width: 20%;
+  width: 52px;
   text-align: right;
+}
+.file-table .directory-size {
+  width: 200px;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+.file-table .directory-commit-date {
+  width: 140px;
+  text-align: right;
+}
+.file-table td.directory-download a {
+  display: inline-flex;
+}
+.file-table td.directory-download {
+  padding-inline: --spacing(2);
 }
 .file-table a {
   color: var(--foreground);
@@ -1497,13 +1509,7 @@ main {
   .repo-title h1 {
     font-size: var(--text-lg);
   }
-  .file-table td:first-child {
-    width: 45%;
-  }
-  .file-table td:nth-child(2) {
-    width: 55%;
-  }
-  .file-table td:last-child {
+  .file-table .directory-commit-date {
     display: none;
   }
   .latest-commit > strong {
@@ -2331,7 +2337,9 @@ main {
   padding: var(--page-block) var(--page-gutter);
 }
 .issues-page,
-.labels-page {
+.labels-page,
+.milestones-page,
+.milestone-form {
   max-width: 1136px;
   margin: 0 auto;
 }
@@ -2667,12 +2675,16 @@ main {
 .discussion-metadata {
   font-size: var(--text-xs);
 }
-.discussion-metadata section {
+.discussion-detail-metadata {
+  display: flex;
+  flex-direction: column;
+  gap: --spacing(4);
+}
+/* Only metadata boundaries own dividers; nested relationship groups do not. */
+.creation-metadata section,
+.discussion-metadata .metadata-section {
   padding: 0 0 --spacing(4);
   border-bottom: 1px solid var(--border);
-}
-.discussion-metadata section + section {
-  padding-top: --spacing(4);
 }
 .discussion-metadata header {
   display: flex;
@@ -2834,8 +2846,8 @@ main {
   grid-column: 1 / -1;
 }
 .issue-status-icon {
+  display: inline-flex;
   flex: 0 0 auto;
-  padding-top: 3px;
 }
 .issue-status-icon.open {
   color: var(--success);
@@ -4644,13 +4656,10 @@ main {
   border-bottom: 1px solid var(--border);
 }
 .file-table th:first-child {
-  width: 35%;
-}
-.file-table th:nth-child(2) {
-  width: 45%;
+  width: 32%;
 }
 .file-table th:last-child {
-  width: 20%;
+  width: 52px;
   text-align: right;
 }
 .file-table td a {
@@ -4710,9 +4719,6 @@ main {
   }
   .repository-actions {
     flex-wrap: wrap;
-  }
-  .file-table th:last-child {
-    display: none;
   }
   .commit-history-link {
     font-size: 0;
@@ -7086,7 +7092,6 @@ main {
 }
 .milestone-form {
   padding: --spacing(6);
-  max-width: 900px;
   margin-top: --spacing(4);
 }
 .milestone-form fieldset {
@@ -7350,6 +7355,36 @@ main {
 }
 .activity-panel > button {
   margin-top: --spacing(3);
+}
+
+.development-branches {
+  margin-top: --spacing(4);
+  padding-top: --spacing(4);
+  border-top: 1px solid var(--border);
+}
+.issue-dependencies ul {
+  display: grid;
+  gap: --spacing(3);
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.issue-dependencies li {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: --spacing(1) --spacing(2);
+}
+.issue-dependencies li a {
+  flex-basis: 100%;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.issue-dependencies li button {
+  margin-inline-start: auto;
+}
+.issue-dependencies p {
+  margin: 0;
 }
 
 .linked-work ul {
@@ -8549,5 +8584,28 @@ main {
   }
   .home-rail {
     grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+@media (max-width: 600px) {
+  .file-table .directory-commit-cell {
+    display: none;
+  }
+  .file-table th:first-child,
+  .file-table td:first-child {
+    width: auto;
+  }
+  .file-table .directory-size {
+    width: 160px;
+  }
+  .file-table th,
+  .file-table td {
+    padding-inline: --spacing(2);
+  }
+  .file-table .directory-download {
+    width: 44px;
+  }
+  .file-table td.directory-download {
+    padding-inline: --spacing(1);
   }
 }

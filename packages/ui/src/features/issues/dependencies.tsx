@@ -39,9 +39,9 @@ export function IssueDependencies(props: Props) {
   const [open, setOpen] = useState(false);
   return (
     <Disclosure
-      className="linked-work"
+      className="metadata-section issue-dependencies"
       onOpenChange={(open) => setOpen(open)}
-      summaryClassName="cursor-pointer font-semibold"
+      summaryClassName="min-h-7 cursor-pointer font-semibold"
       summary={<>Issue dependencies</>}
     >
       {open && (

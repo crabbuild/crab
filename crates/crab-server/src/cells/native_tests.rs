@@ -230,3 +230,20 @@ async fn concurrent_archive_and_duplicate_mutations_keep_their_decisions_after_r
     crate::tests::archive::verify_recovered(&restored.client, repository, &recorded).await;
     stop(restored.node).await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cloned_clients_share_native_admission_closure() {
+    let directory = tempfile::TempDir::new().unwrap();
+    let public = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let started = runtime::test_node(directory.path(), public.local_addr().unwrap()).await;
+    let repository = Uuid::now_v7();
+    started.client.initialize(repository).await.unwrap();
+    let cloned = started.client.as_ref().clone();
+    cloned.close_admission();
+    assert!(started.client.is_closed());
+    assert!(matches!(
+        started.client.query::<GetIssue>(&repository, None, 1).await,
+        Err(Error::Unavailable)
+    ));
+    stop(started.node).await;
+}

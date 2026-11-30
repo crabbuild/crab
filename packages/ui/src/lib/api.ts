@@ -98,6 +98,8 @@ export interface Entry {
   oid: string;
   mode: string;
   last_commit?: CommitSummary;
+  size?: number | null;
+  classification?: "OrdinaryGit" | "LfsPointer" | "CrabPointer";
 }
 export interface Commit {
   oid: string;

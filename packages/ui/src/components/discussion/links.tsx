@@ -92,7 +92,7 @@ export function LinkedWork({
     }
   }
   return (
-    <section className="linked-work" aria-label={title}>
+    <section className="linked-work metadata-section" aria-label={title}>
       <header>
         <strong>{title}</strong>
       </header>

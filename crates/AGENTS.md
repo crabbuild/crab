@@ -110,13 +110,14 @@ status. Release evidence must exercise the native implementation.
 
 ## Validation
 
-Start narrow from the repository root:
+Start narrow from the repository root; root `AGENTS.md` owns build directories
+and caching:
 
 ```bash
-CARGO_TARGET_DIR=/Volumes/Workspace/crabbuild-target/crab-main cargo fmt --check -p crab-types -p crab-storage
-CARGO_TARGET_DIR=/Volumes/Workspace/crabbuild-target/crab-main cargo check -p crab-storage
-CARGO_TARGET_DIR=/Volumes/Workspace/crabbuild-target/crab-main cargo test -p crab-storage
-CARGO_TARGET_DIR=/Volumes/Workspace/crabbuild-target/crab-main cargo clippy -p crab-storage --all-targets -- -D warnings
+cargo fmt --check -p crab-types -p crab-storage
+cargo check -p crab-storage --locked
+cargo test -p crab-storage --locked
+cargo clippy -p crab-storage --all-targets --locked -- -D warnings
 ```
 
 - Replace the example packages with every changed crate and direct consumer needed to prove the contract.

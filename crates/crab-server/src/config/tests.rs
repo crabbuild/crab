@@ -24,6 +24,40 @@ fn signing_region_is_explicit_and_s3_only() {
     }
 }
 
+#[test]
+fn browser_cdn_requires_a_distinct_https_origin_and_durable_session_key() {
+    let config = |url: &str, key: &str| -> Config {
+        toml::from_str(&format!(
+            "listen='127.0.0.1:8788'\nmanagement_listen='127.0.0.1:8789'\n[storage]\nurl='s3://bucket/repositories'{CELLS}\n[auth]\nissuer='https://identity.example'\nclient_id='browser'\npublic_url='https://git.example'\n{key}\n[downloads]\nurl='{url}'"
+        )).unwrap()
+    };
+    for (url, key, valid) in [
+        (
+            "https://downloads.example",
+            "state_key_file='/run/secrets/state'",
+            true,
+        ),
+        (
+            "http://downloads.example",
+            "state_key_file='/run/secrets/state'",
+            false,
+        ),
+        (
+            "https://git.example",
+            "state_key_file='/run/secrets/state'",
+            false,
+        ),
+        (
+            "https://downloads.example/path",
+            "state_key_file='/run/secrets/state'",
+            false,
+        ),
+        ("https://downloads.example", "", false),
+    ] {
+        assert_eq!(config(url, key).validate().is_ok(), valid, "{url}");
+    }
+}
+
 fn repository() -> RepositoryConfig {
     toml::from_str("owner='team'\nname='project'\nbucket='bucket'\nprefix='project'").unwrap()
 }

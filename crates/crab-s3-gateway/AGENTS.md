@@ -144,17 +144,13 @@ also apply.
 
 ## Validation
 
-Use a target directory on the mounted workspace that is dedicated to this
-checkout. Replace `<worktree>` with a stable checkout name:
+Run from repository root; root `AGENTS.md` owns build directories and caching.
 
 ```sh
 cargo fmt --check -p crab-s3-gateway
-CARGO_TARGET_DIR=/Volumes/Workspace/crabbuild-target/crab-<worktree> \
-  cargo check -p crab-s3-gateway --locked
-CARGO_TARGET_DIR=/Volumes/Workspace/crabbuild-target/crab-<worktree> \
-  cargo test -p crab-s3-gateway --locked
-CARGO_TARGET_DIR=/Volumes/Workspace/crabbuild-target/crab-<worktree> \
-  cargo clippy -p crab-s3-gateway --all-targets --locked -- -D warnings
+cargo check -p crab-s3-gateway --locked
+cargo test -p crab-s3-gateway --locked
+cargo clippy -p crab-s3-gateway --all-targets --locked -- -D warnings
 ```
 
 - Run focused unit tests first. Use the checked Compose qualification or CI for

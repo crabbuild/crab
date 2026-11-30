@@ -6,6 +6,8 @@ import { strToU8, zipSync } from "fflate";
 import { parquetWriteBuffer } from "hyparquet-writer";
 import initSqlJs from "sql.js";
 import { emptyIssueTemplates } from "./fixtures";
+import { readFile } from "node:fs/promises";
+import { createServer } from "node:http";
 import {
   expectNoAccessibilityViolations,
   selectDarkTheme,
@@ -217,6 +219,11 @@ test.beforeEach(async ({ page }) => {
   }> = [];
   await page.route("**/api/**", async (route) => {
     const url = new URL(route.request().url());
+    if (
+      url.pathname === "/api/repos/team/project/star" &&
+      route.request().method() === "GET"
+    )
+      return route.fulfill({ json: { count: 0, starred: false, version: 0 } });
     if (url.pathname === "/api/repos/team/project/issues/templates")
       return route.fulfill({ json: emptyIssueTemplates });
     if (
@@ -5085,4 +5092,151 @@ test("edits repository about details and settings attributes in light and dark t
   await expectNoAccessibilityViolations(page);
   await selectDarkTheme(page);
   await expectNoAccessibilityViolations(page);
+});
+
+test("directory downloads show logical sizes and storage badges at the displayed commit", async ({
+  page,
+}, testInfo) => {
+  const commit = "e".repeat(40);
+  const files = [
+    {
+      path: "model-8b-q4_k_m.gguf",
+      kind: "Blob",
+      size: 9 * 1024 ** 3,
+      classification: "CrabPointer",
+    },
+    {
+      path: "weights.safetensors",
+      kind: "Blob",
+      size: 12 * 1024 ** 3,
+      classification: "LfsPointer",
+    },
+    { path: "empty.txt", kind: "Blob", size: 0, classification: "OrdinaryGit" },
+    { path: "assets", kind: "Tree" },
+  ];
+  await page.route("**/api/repos/team/project/tree*", async (route) => {
+    const attribution = new URL(route.request().url()).pathname.endsWith(
+      "tree-attribution",
+    );
+    await route.fulfill({
+      json: {
+        ...(attribution ? { state: "ready" } : {}),
+        commit,
+        generation: 1,
+        directory_oid: oid,
+        next: null,
+        items: files.map((file) => ({
+          ...file,
+          path_hex: pathHex(file.path),
+          oid,
+          mode: file.kind === "Tree" ? "040000" : "100644",
+          last_commit: {
+            oid: commit,
+            author: "Alice",
+            author_seconds: 1_700_000_000,
+            message: `Publish ${file.path}`,
+          },
+        })),
+      },
+    });
+  });
+  const payload = "verified model bytes";
+  const edge = createServer((_request, response) => {
+    response.writeHead(200, {
+      "content-type": "application/octet-stream",
+      "content-disposition":
+        "attachment; filename*=UTF-8''model-8b-q4_k_m.gguf",
+      "content-length": Buffer.byteLength(payload),
+      connection: "close",
+    });
+    response.end(payload);
+  });
+  await new Promise<void>((resolve) => edge.listen(0, "127.0.0.1", resolve));
+  page.once("close", () => {
+    edge.closeAllConnections();
+    edge.close();
+  });
+  const address = edge.address();
+  if (!address || typeof address === "string")
+    throw new Error("Missing edge listener");
+  let reads = 0;
+  await page.route(
+    "**/api/repos/team/project/crab-content?*",
+    async (route) => {
+      reads++;
+      const url = new URL(route.request().url());
+      expect(url.searchParams.get("rev")).toBe(commit);
+      expect(url.searchParams.get("download")).toBe("true");
+      await route.fulfill({
+        status: 307,
+        headers: {
+          location: `http://127.0.0.1:${address.port}/model?ticket=opaque`,
+        },
+      });
+    },
+  );
+  await page.goto("/team/project");
+  const panel = page.getByRole("region", { name: "Folders and files" });
+  const xet = panel
+    .getByRole("row")
+    .filter({ hasText: "model-8b-q4_k_m.gguf" });
+  const lfs = panel.getByRole("row").filter({ hasText: "weights.safetensors" });
+  await expect(xet.getByText("9 GB", { exact: true })).toBeVisible();
+  await expect(xet.getByText("Crab / Xet", { exact: true })).toBeVisible();
+  await expect(lfs.getByText("12 GB", { exact: true })).toBeVisible();
+  await expect(lfs.getByText("LFS", { exact: true })).toBeVisible();
+  await expect(
+    lfs.getByRole("link", {
+      name: "Download weights.safetensors",
+      exact: true,
+    }),
+  ).toHaveAttribute(
+    "href",
+    `/api/repos/team/project/lfs-content?rev=${commit}&path_hex=${pathHex("weights.safetensors")}&download=true`,
+  );
+  const empty = panel.getByRole("row").filter({ hasText: "empty.txt" });
+  await expect(empty.getByText("0 bytes", { exact: true })).toBeVisible();
+  await expect(
+    empty.getByRole("link", { name: "Download empty.txt", exact: true }),
+  ).toHaveAttribute(
+    "href",
+    `/api/repos/team/project/blob?rev=${commit}&path_hex=${pathHex("empty.txt")}`,
+  );
+  await expect(
+    panel
+      .getByRole("row")
+      .filter({ hasText: "assets" })
+      .getByRole("link", { name: /^Download/ }),
+  ).toHaveCount(0);
+  expect(reads).toBe(0);
+  await expectNoAccessibilityViolations(page);
+  await page.screenshot({
+    path: testInfo.outputPath("directory-light.png"),
+    fullPage: true,
+  });
+  await selectDarkTheme(page);
+  await page.screenshot({
+    path: testInfo.outputPath("directory-dark.png"),
+    fullPage: true,
+  });
+  await page.setViewportSize({ width: 390, height: 844 });
+  await expect(
+    xet.getByRole("link", {
+      name: "Download model-8b-q4_k_m.gguf",
+      exact: true,
+    }),
+  ).toBeVisible();
+  await expect(xet.getByText("9 GB", { exact: true })).toBeVisible();
+  await page.screenshot({
+    path: testInfo.outputPath("directory-mobile.png"),
+    fullPage: true,
+  });
+  const started = page.waitForEvent("download");
+  await xet
+    .getByRole("link", { name: "Download model-8b-q4_k_m.gguf", exact: true })
+    .click();
+  const download = await started;
+  expect(download.suggestedFilename()).toBe("model-8b-q4_k_m.gguf");
+  expect(await readFile((await download.path())!, "utf8")).toBe(payload);
+  expect(reads).toBe(1);
 });

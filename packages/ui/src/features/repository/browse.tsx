@@ -1,10 +1,13 @@
 import { repoHref } from "@/lib/repository-route";
 import { useEffect, useState, type ReactNode } from "react";
 import { Button } from "@/components/ui/button";
+import { Badge } from "@/components/ui/badge";
+import { downloadHref } from "./files/download";
 import {
   BookIcon,
   FileDirectoryFillIcon,
   GitCommitIcon,
+  DownloadIcon,
 } from "@primer/octicons-react";
 import { FileTypeIcon } from "./file-type-icon";
 import {
@@ -20,7 +23,7 @@ import {
 import type { FilePreview } from "@/lib/contracts";
 import { Link } from "@/components/navigation/link";
 import { Result } from "@/components/request/result";
-import { date, relativeDate, short } from "@/lib/format";
+import { date, relativeDate, short, formatBytes } from "@/lib/format";
 import { compareFileItems } from "./tree/sort";
 import { RepositoryMarkdown } from "./files/markdown";
 import type { CodeThemes } from "@/lib/code-theme";
@@ -198,8 +201,12 @@ export function Directory({
                   <thead>
                     <tr>
                       <th>Name</th>
-                      <th>Last commit</th>
-                      <th>Updated</th>
+                      <th className="directory-size">Size</th>
+                      <th className="directory-commit-cell">Last commit</th>
+                      <th className="directory-commit-date">Updated</th>
+                      <th className="directory-download">
+                        <span className="sr-only">Download</span>
+                      </th>
                     </tr>
                   </thead>
                   <tbody>
@@ -214,7 +221,7 @@ export function Directory({
                       )
                       .map((entry) => (
                         <tr key={entry.path_hex}>
-                          <td>
+                          <td className="directory-name">
                             <Link
                               href={repoHref(repo, {
                                 rev,
@@ -234,8 +241,27 @@ export function Directory({
                                   className="file-icon"
                                 />
                               )}
-                              {entry.path.split("/").pop()}
+                              <span className="truncate">
+                                {entry.path.split("/").pop()}
+                              </span>
                             </Link>
+                          </td>
+                          <td className="directory-size muted">
+                            <div className="flex items-center justify-end gap-2">
+                              {entry.classification === "LfsPointer" && (
+                                <Badge variant="outline">LFS</Badge>
+                              )}
+                              {entry.classification === "CrabPointer" && (
+                                <Badge variant="outline">Crab / Xet</Badge>
+                              )}
+                              {entry.size != null && (
+                                <span
+                                  title={`${entry.size.toLocaleString()} bytes`}
+                                >
+                                  {formatBytes(entry.size)}
+                                </span>
+                              )}
+                            </div>
                           </td>
                           <td className="directory-commit-cell">
                             {entry.last_commit ? (
@@ -269,6 +295,29 @@ export function Directory({
                               >
                                 {relativeDate(entry.last_commit.author_seconds)}
                               </time>
+                            )}
+                          </td>
+                          <td className="directory-download">
+                            {entry.kind === "Blob" && entry.classification && (
+                              <Button asChild variant="ghost" size="icon-sm">
+                                <a
+                                  href={downloadHref(
+                                    repo,
+                                    page.commit,
+                                    entry.path_hex,
+                                    entry.classification,
+                                  )}
+                                  download={
+                                    entry.classification === "OrdinaryGit"
+                                      ? entry.path.split("/").at(-1)
+                                      : undefined
+                                  }
+                                  aria-label={`Download ${entry.path.split("/").at(-1)}`}
+                                  title={`Download ${entry.path.split("/").at(-1)}`}
+                                >
+                                  <DownloadIcon data-icon="inline-start" />
+                                </a>
+                              </Button>
                             )}
                           </td>
                         </tr>

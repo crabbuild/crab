@@ -26,7 +26,8 @@ pub(in crate::server) async fn recipient_has_grant(
     if !recipient_eligible(server, grants, actor).await? {
         return Ok(false);
     }
-    if grants.members.iter().any(|member| member.account == actor) {
+    if grants.visibility.is_public() || grants.members.iter().any(|member| member.account == actor)
+    {
         return Ok(true);
     }
     if let Some(organization) = &grants.organization {
@@ -167,7 +168,10 @@ pub(super) async fn fork_creator_delivery(
 
 impl DeliveryScope {
     pub(super) fn access(&self, account: Uuid, identity: Option<&IdentityKey>) -> Option<Access> {
-        if self.direct.contains(&account)
+        // Public retention is account-addressed. Current UUID/tenant eligibility
+        // is checked before delivery; historical provider claims grant nothing.
+        if self.grants.visibility.is_public()
+            || self.direct.contains(&account)
             || self
                 .creator
                 .as_ref()
@@ -200,7 +204,9 @@ impl DeliveryScope {
         let Some(fresh) = current_grants(server, repo).await? else {
             return Ok(false);
         };
-        if fresh.revision != self.revision {
+        if fresh.revision != self.revision
+            || fresh.visibility.is_public() != self.grants.visibility.is_public()
+        {
             // A roster change can move an account between inbox retention
             // classes. Resolve the delivery again against the new grant.
             return Err(Error::PageChanged);

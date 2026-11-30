@@ -20,6 +20,17 @@ their existing settings commands before opening the issue. If a setting fails,
 the page identifies the created issue and retries only the remaining settings;
 Project response recovery uses the saved Project submission.
 
+Repository headers group Watch, Star, and Fork actions across repository pages,
+including local mode. Stars persist per account in the Repository Cell; counts
+and the current choice survive reloads. Starring does not subscribe to activity.
+Watch retains its notification topics and release preference, and Fork opens the
+existing owner/destination workflow in a dialog.
+
+Uploaded scan reports live under **Settings → Security** at
+`/<owner>/<repo>/settings/security`. Repository readers retain access to the
+reports; administration controls remain restricted. Crab displays uploaded SARIF
+reports from CI or external scanners and does not run scans automatically.
+
 ## Design system
 
 `src/styles/globals.css` owns the theme for both product CSS and Tailwind/shadcn
@@ -38,7 +49,11 @@ components. Use semantic roles rather than palette colors in feature code.
   Custom size utilities use an explicit length hint, such as
   `text-[length:var(--text-caption)]/5`, so `cn` preserves foreground colors.
 - Layout: `--page-gutter` and `--page-block` align repository, discussion, account,
-  and Projects content. They become more compact below 900px. Full-width source,
+  and Projects content. Issues, pull requests, labels, and milestone lists,
+  details, and forms share a centered 1136px content limit. Gutters become more
+  compact below 900px. Detail sidebars space explicit metadata groups; nested
+  branch and dependency content owns its internal spacing without extra dividers.
+  Full-width source,
   table, and roadmap workspaces retain their own scrolling boundaries.
 - Surfaces: `background` for content, `muted` for subtle separation, `secondary`
   for selection, and `popover` for overlays. Status colors retain their meaning
@@ -113,6 +128,13 @@ displayed commit. The browser streams downloads using the signed-in repository
 session. Selecting **Preview** loads a recognized format from the same commit.
 Parquet uses HTTP ranges. Whole-file previews enforce the format's size limit
 before requesting the payload.
+
+Directory pages show logical sizes, LFS/Crab storage badges, and per-file
+download links pinned to the returned page commit. These links and the file
+toolbar opt into `download=true` for stored content. Configured browser CDN
+delivery returns a signed redirect; previews retain their same-origin content
+URL. Filename, size and badges require no payload hydration. Download controls
+remain visible on mobile while commit columns yield their space.
 
 Build the UI once, then use this checkout's external Cargo directory to check or
 regenerate the contract:

@@ -82,7 +82,10 @@ this maintenance step fences new source origins and freezes the source client;
 retained origin lookup remains available. Complete grant/credential/runtime
 cutover is still required; a completed copy is not a deployment upgrade.
 `cells/client.rs` sends bounded typed requests through native ingress and checks
-the operation's class and read receipt's target before routing.
+the operation's class and read receipt's target before routing. Its private
+admission interface keeps the SDK execution graph outside handler thread-safety
+proofs. Runtime metrics use a sampled callback at the same composition boundary;
+request cancellation, native drain, and metric values retain SDK ownership.
 `cells/application.rs` shares transaction, replay and output handling; each
 native class owns its schema and operation dispatch. The bounded envelope
 is buffered before owner dispatch so Cellar can safely retry stale routes; it is

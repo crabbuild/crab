@@ -686,8 +686,13 @@ pub(crate) async fn drain_repository(server: &Server, repo: &Repository) -> Resu
                 .await,
         )?;
         for event in events.discussions {
+            // Public watchers need no member roster entry. Skipping an empty
+            // roster would acknowledge their event without delivering it.
             let progress = if let Some(scope) = &roster
-                && (!scope.direct.is_empty() || !scope.groups.is_empty() || scope.creator.is_some())
+                && (scope.grants.visibility.is_public()
+                    || !scope.direct.is_empty()
+                    || !scope.groups.is_empty()
+                    || scope.creator.is_some())
             {
                 deliver(server, repo, &cell.client, scope, &settings, &event).await?
             } else {

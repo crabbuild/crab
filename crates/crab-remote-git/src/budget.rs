@@ -8,7 +8,7 @@ use tokio_util::sync::CancellationToken;
 use tokio::sync::Mutex;
 
 use crate::repository::OperationLimits;
-use crate::{Error, MetricKind, MetricObservation, RemoteGitRuntime, Result};
+use crate::{Error, MetricKind, MetricObservation, RemoteGitMetrics, RemoteGitRuntime, Result};
 
 /// Aggregate work dimensions charged by semantic repository operations.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -79,7 +79,9 @@ pub(crate) struct OperationBudget {
     parent_read_admission: Option<Arc<dyn crab_storage::ReadAdmission>>,
     read_progress: Option<crab_storage::ReadProgress>,
     owner: BudgetOwner,
-    runtime: Arc<RemoteGitRuntime>,
+    // Flights retain budgets. Keeping the runtime here closes a cycle through
+    // its flight registries and makes downstream thread-safety proofs recursive.
+    metrics: Arc<dyn RemoteGitMetrics>,
     id: u64,
 }
 
@@ -112,7 +114,7 @@ impl OperationBudget {
             parent_read_admission: None,
             read_progress: None,
             owner: BudgetOwner::Operation(Arc::new(Mutex::new(WorkBudget::new(limits)))),
-            runtime,
+            metrics: Arc::clone(runtime.metrics()),
             id: NEXT_BUDGET_ID.fetch_add(1, Ordering::Relaxed),
         }
     }
@@ -122,7 +124,7 @@ impl OperationBudget {
             parent_read_admission: None,
             read_progress: None,
             owner: BudgetOwner::Shared(shared),
-            runtime,
+            metrics: Arc::clone(runtime.metrics()),
             id: NEXT_BUDGET_ID.fetch_add(1, Ordering::Relaxed),
         }
     }
@@ -179,7 +181,7 @@ impl OperationBudget {
             BudgetOwner::Shared(shared) => return Box::pin(shared.charge(dimension, amount)).await,
         };
         if result.is_err() {
-            self.runtime.metrics().record(MetricObservation {
+            self.metrics.record(MetricObservation {
                 kind: MetricKind::Budget,
                 value: 1,
                 duration: None,

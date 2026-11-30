@@ -187,9 +187,18 @@ In self-hosting, the private operator may designate its own enterprise OIDC
 connection as the installation's account-login authority; this does not let
 managed customers promote their connections into platform authority.
 
-Account linking requires a fresh platform-authorized account session and a
-successful flow through the identity being added. Tenant-managed identities additionally
-obey tenant enrollment policy. A SCIM-created reservation may wait for verified
+Account linking requires fresh authentication through an active,
+platform-authorized OIDC binding already owned by the initiating account, plus
+a successful flow through the identity being added. Require the signed OIDC
+`auth_time` to be within five minutes; request reauthentication and validate the
+returned evidence. The same initiating browser session, account and captured
+revocation revisions must remain valid through both flows and commit. This
+proof authorizes only the link action; it does not upgrade the session's trust
+scope or establish MFA. A fresh GitHub OAuth round trip proves possession of
+the target GitHub identity, but supplies neither authentication time nor MFA
+assurance. GitHub-only accounts use audited operator recovery until an approved
+OIDC binding exists. Tenant-managed identities additionally obey tenant
+enrollment policy. A SCIM-created reservation may wait for verified
 binding; it cannot claim an existing account by email. Automatic email-based
 merging, reassignment of an existing binding and public account merge are
 excluded. Unlinking cannot remove the last usable login method or bypass a

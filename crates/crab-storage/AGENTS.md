@@ -99,14 +99,11 @@ needs dedicated credentials and CI.
 
 Inline `crates/crab-storage/src/provider_store.rs` tests exercise construction; `crates/crab-storage/src/cas.rs` covers conditional updates and size ceilings.
 
-Run from repository root. The target below is the example for worktree `089c`;
-replace it with a unique directory for your checkout. Before compilation, verify
-`$HOME/Workspace` resolves to the mounted workspace volume and the target is
-writable. Stop if unavailable; never fall back to a local target directory.
+Run from repository root; root `AGENTS.md` owns build directories and caching.
 
 ```sh
-CARGO_TARGET_DIR="$HOME/Workspace/crabbuild-target/crab-089c" cargo test -p crab-storage --locked --lib provider_store
-CARGO_TARGET_DIR="$HOME/Workspace/crabbuild-target/crab-089c" cargo test -p crab-storage --locked --lib cas::tests
+cargo test -p crab-storage --locked --lib provider_store
+cargo test -p crab-storage --locked --lib cas::tests
 ```
 
 These are focused checks, not full runtime qualification. Use affected-consumer

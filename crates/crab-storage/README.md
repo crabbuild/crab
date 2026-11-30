@@ -20,6 +20,8 @@ multipart support and transport identity. This lets generated server config
 carry its discovered region into independent administration processes.
 
 `CdnTransport` reads exact-length immutable bodies and ranges over HTTPS.
+Its private request interface keeps the concrete HTTP connection pool inside
+this crate, bounding `Send`/`Sync` proofs for downstream `Store` consumers.
 `StoreLayout::cdn_object_namespace` classifies the physical repository and
 global keys eligible for this transport. The composing reader must establish
 whole-object access and verify the returned bytes against authenticated

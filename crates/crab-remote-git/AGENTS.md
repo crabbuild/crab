@@ -65,14 +65,11 @@ No declared Cargo features. Inspect locked gix-pack/delta and SlateDB session co
 
 Inline operation tests cover close-error precedence. `crates/crab-remote-git/tests/remote_repository.rs` covers repository behavior with real Git fixtures; inspect fixture requirements before broad execution.
 
-Run from repository root. The target below is the example for worktree `089c`;
-replace it with a unique directory for your checkout. Before compilation, verify
-`$HOME/Workspace` resolves to the mounted workspace volume and the target is
-writable. Stop if unavailable; never fall back to a local target directory.
+Run from repository root; root `AGENTS.md` owns build directories and caching.
 
 ```sh
-CARGO_TARGET_DIR="$HOME/Workspace/crabbuild-target/crab-089c" cargo test -p crab-remote-git --locked --lib operation::close_fault_tests
-CARGO_TARGET_DIR="$HOME/Workspace/crabbuild-target/crab-089c" cargo test -p crab-remote-git --locked --lib repository::tests
+cargo test -p crab-remote-git --locked --lib operation::close_fault_tests
+cargo test -p crab-remote-git --locked --lib repository::tests
 ```
 
 These are focused checks, not full runtime qualification. Use affected-consumer

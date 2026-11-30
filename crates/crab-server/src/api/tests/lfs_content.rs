@@ -145,7 +145,7 @@ async fn lfs_content_streams_only_the_authenticated_pinned_file() {
     let etag = response.headers()[header::ETAG].clone();
     assert_eq!(
         response.headers()[header::CONTENT_DISPOSITION],
-        "attachment"
+        "attachment; filename*=UTF-8''model.parquet"
     );
     assert_eq!(
         response.headers()[header::CACHE_CONTROL],
@@ -238,7 +238,10 @@ async fn browser_previews_and_downloads_the_displayed_lfs_commit_after_the_branc
     browser.run(&["wait", download]).await;
     browser.run(&["wait", "--text", "Raw pointer"]).await;
     let href = browser.run(&["get", "attr", download, "href"]).await;
-    assert_eq!(href.trim(), artifact(&original));
+    assert_eq!(
+        href.trim(),
+        format!("{}&download=true", artifact(&original))
+    );
     f.push(UPDATED).await;
 
     browser

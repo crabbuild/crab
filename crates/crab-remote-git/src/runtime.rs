@@ -366,6 +366,7 @@ impl RemoteGitRuntime {
     }
 
     /// Apply this runtime's request, byte and cancellation admission to metadata capture.
+    /// The returned handle retains counters and metrics without retaining runtime caches.
     pub fn read_admission(
         self: &Arc<Self>,
         limits: crate::OperationLimits,
@@ -519,8 +520,8 @@ impl RemoteGitRuntime {
         self.tasks.wait().await;
     }
 
-    pub(crate) fn metrics(&self) -> &dyn RemoteGitMetrics {
-        self.metrics.as_ref()
+    pub(crate) fn metrics(&self) -> &Arc<dyn RemoteGitMetrics> {
+        &self.metrics
     }
 
     pub(crate) fn background_cancellation(&self) -> CancellationToken {

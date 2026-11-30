@@ -46,13 +46,14 @@ pub(crate) struct Server {
     pub(crate) repositories: RepositorySet,
     pub(crate) runtime: Arc<RemoteGitRuntime>,
     pub(crate) cells: Option<Arc<crate::cells::CellClient>>,
-    pub(crate) cell_services: Option<Arc<cellar::sdk::HostServices>>,
+    pub(crate) cell_metrics: Option<Arc<dyn Fn() -> String + Send + Sync>>,
     #[cfg(test)]
-    pub(crate) cell_test_runtime: Option<Arc<crate::cells::runtime::TestRuntime>>,
+    pub(crate) cell_test_runtime: Option<Arc<dyn crate::cells::runtime::TestShutdown>>,
     pub(crate) shutdown_mode: tokio::sync::watch::Sender<cellar::sdk::ShutdownMode>,
     pub(crate) options: RepositoryOptions,
     pub(crate) cursor_key: [u8; 32],
     pub(crate) publication_preview_key: [u8; 32],
+    pub(crate) download_url: Option<url::Url>,
     pub(crate) code_indexes: crate::repository::code_index::Cache,
     pub(crate) admission: Arc<Semaphore>,
     pub(crate) bulk_reads: Arc<Semaphore>,
@@ -93,10 +94,11 @@ impl Server {
         #[cfg(feature = "provider-cdn")]
         let lfs_read_cache = lfs_read_cache(local_staging.test_cache_root(), 16 * 1024 * 1024);
         Self {
+            download_url: None,
             repositories,
             runtime: Arc::new(runtime),
             cells: None,
-            cell_services: None,
+            cell_metrics: None,
             cell_test_runtime: None,
             shutdown_mode: tokio::sync::watch::channel(cellar::sdk::ShutdownMode::Preserve).0,
             options: RepositoryOptions::default(),
@@ -441,10 +443,17 @@ pub async fn serve(config: Config) -> Result<()> {
         budget.lfs_cache_bytes(),
     );
     let server = Arc::new(Server {
+        download_url: config
+            .downloads
+            .as_ref()
+            .map(|downloads| downloads.url.clone()),
         repositories: repositories.into(),
         runtime: runtime.clone(),
         cells: Some(started.client.clone()),
-        cell_services: Some(node.services()),
+        cell_metrics: Some({
+            let services = node.services();
+            Arc::new(move || crate::cells::runtime::metrics(&services))
+        }),
         shutdown_mode: tokio::sync::watch::channel(cellar::sdk::ShutdownMode::Preserve).0,
         options,
         #[cfg(test)]

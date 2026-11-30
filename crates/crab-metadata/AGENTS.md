@@ -77,16 +77,13 @@ Empty default. `storage` adds object-store helpers; `file-index-reader` and `rem
 
 Inline manifest-store/visibility tests cover stale proofs and malformed roots. `crates/crab-metadata/src/file_index_lookup.rs` and `crates/crab-metadata/src/persistent_chunk_index.rs` have feature-gated lookup tests.
 
-Run from repository root. The target below is the example for worktree `089c`;
-replace it with a unique directory for your checkout. Before compilation, verify
-`$HOME/Workspace` resolves to the mounted workspace volume and the target is
-writable. Stop if unavailable; never fall back to a local target directory.
+Run from repository root; root `AGENTS.md` owns build directories and caching.
 
 ```sh
-CARGO_TARGET_DIR="$HOME/Workspace/crabbuild-target/crab-089c" cargo test -p crab-metadata --locked --no-default-features --lib
-CARGO_TARGET_DIR="$HOME/Workspace/crabbuild-target/crab-089c" cargo test -p crab-metadata --locked --lib --features storage,remote-index git_visibility
-CARGO_TARGET_DIR="$HOME/Workspace/crabbuild-target/crab-089c" cargo test -p crab-metadata --locked --lib --features file-index-reader file_index_lookup
-CARGO_TARGET_DIR="$HOME/Workspace/crabbuild-target/crab-089c" cargo test -p crab-metadata --locked --lib --features local-index persistent_chunk_index
+cargo test -p crab-metadata --locked --no-default-features --lib
+cargo test -p crab-metadata --locked --lib --features storage,remote-index git_visibility
+cargo test -p crab-metadata --locked --lib --features file-index-reader file_index_lookup
+cargo test -p crab-metadata --locked --lib --features local-index persistent_chunk_index
 ```
 
 These are focused checks, not full runtime qualification. Use affected-consumer

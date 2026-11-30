@@ -151,7 +151,8 @@ async fn boundary_request(server: Arc<Server>, mut request: Request, next: Next)
     let public_read = public_read_route(request.method(), request.uri())
         && !machine_request
         && (!git_request || !request.headers().contains_key("authorization"));
-    if public_read || (principal.is_user() && public_fork_creation(request.method(), request.uri()))
+    if public_read
+        || (principal.is_user() && public_account_action(request.method(), request.uri()))
     {
         principal.allow_public_reads();
     }
@@ -462,13 +463,28 @@ fn secure_response(mut response: Response) -> Response {
     ).into_response()
 }
 
-fn public_fork_creation(method: &axum::http::Method, uri: &axum::http::Uri) -> bool {
-    *method == axum::http::Method::POST
-        && uri
-            .path()
-            .strip_prefix("/api/repos/")
-            .and_then(|path| path.splitn(3, '/').nth(2))
-            == Some("forks")
+fn public_account_action(method: &axum::http::Method, uri: &axum::http::Uri) -> bool {
+    use axum::http::Method;
+    if uri.path() == "/api/notifications" || uri.path().starts_with("/api/notifications/") {
+        // Inbox reads, triage, and unsubscribe resolve each source's current
+        // visibility; watching a public source must not require a member grant.
+        return true;
+    }
+    let action = uri
+        .path()
+        .strip_prefix("/api/repos/")
+        .and_then(|path| path.splitn(3, '/').nth(2));
+    // Signed-in readers can manage their own relationship to a public repo.
+    // This grants no repository write access; browser CSRF/UUID checks still apply.
+    matches!(
+        (method, action),
+        (&Method::POST, Some("forks"))
+            | (
+                &Method::GET | &Method::HEAD | &Method::PUT,
+                Some("subscription")
+            )
+            | (&Method::PUT, Some("star"))
+    )
 }
 
 fn public_read_route(method: &axum::http::Method, uri: &axum::http::Uri) -> bool {
@@ -495,6 +511,7 @@ fn public_read_route(method: &axum::http::Method, uri: &axum::http::Uri) -> bool
                     || matches!(
                         tail,
                         "refs"
+                            | "star"
                             | "commit"
                             | "commits"
                             | "tree"
@@ -617,9 +634,10 @@ async fn archived_mutation_response(
             (segments.next(), segments.next(), segments.next()),
             (Some(_), Some("subscription"), None)
         );
-    // Membership belongs to the catalog, including archived repositories. Its
-    // handler must authorize against that revision before any Cell response.
-    if (matches!(action, "members" | "team-access" | "subscription") && segments.next().is_none())
+    // Archive freezes repository content, not access or personal preferences.
+    // Each handler still authorizes current access before changing its own state.
+    if (matches!(action, "members" | "team-access" | "subscription" | "star")
+        && segments.next().is_none())
         || discussion_preference
         || path == format!("/api/repos/{owner}/{name}/settings/integrations")
         || path == format!("/api/repos/{owner}/{name}/settings/webhooks")
@@ -684,6 +702,8 @@ mod tests {
             (Method::HEAD, "/api/repos/org/library/file", true),
             (Method::GET, "/api/repos/org/library/code-search", true),
             (Method::GET, "/api/repos/org/library/properties", true),
+            (Method::GET, "/api/repos/org/library/star", true),
+            (Method::PUT, "/api/repos/org/library/star", false),
             (Method::PUT, "/api/repos/org/library/properties", false),
             (Method::GET, "/api/repos/org/library/issues", true),
             (

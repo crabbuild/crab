@@ -281,7 +281,19 @@ impl CdnCredential {
 #[derive(Debug, Clone)]
 pub struct CdnTransport {
     base: Url,
-    client: Client,
+    // Store crosses many thread boundaries. Erase the recursive HTTP pool here
+    // so its callers do not repeatedly traverse it to prove Send and Sync.
+    client: Arc<dyn CdnRequests>,
+}
+
+trait CdnRequests: std::fmt::Debug + Send + Sync {
+    fn get(&self, url: Url) -> reqwest::RequestBuilder;
+}
+
+impl CdnRequests for Client {
+    fn get(&self, url: Url) -> reqwest::RequestBuilder {
+        Client::get(self, url)
+    }
 }
 
 #[derive(Clone)]
@@ -370,7 +382,10 @@ impl CdnTransport {
             .no_proxy()
             .build()
             .map_err(|source| transport_error(source, false))?;
-        Ok(Self { base, client })
+        Ok(Self {
+            base,
+            client: Arc::new(client),
+        })
     }
 
     /// Bind to a trusted HTTPS base that maps object keys to the selected origin.
@@ -402,7 +417,10 @@ impl CdnTransport {
             .https_only(true)
             .build()
             .map_err(|source| transport_error(source, false))?;
-        Ok(Self { base, client })
+        Ok(Self {
+            base,
+            client: Arc::new(client),
+        })
     }
 
     /// Fetch one bounded full body or exact range from an independently authorized key.

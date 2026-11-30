@@ -124,6 +124,7 @@ mod releases;
 mod schema;
 pub(crate) mod search;
 mod settings;
+pub(crate) mod stars;
 mod statuses;
 pub(crate) mod worker_accounts;
 pub(in crate::cells) use schema::initialize;

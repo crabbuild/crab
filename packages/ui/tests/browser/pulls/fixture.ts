@@ -191,6 +191,11 @@ export async function mockPullRequest(
     const url = new URL(request.url());
     const path = url.pathname;
     if (
+      url.pathname === "/api/repos/team/project/star" &&
+      route.request().method() === "GET"
+    )
+      return route.fulfill({ json: { count: 0, starred: false, version: 0 } });
+    if (
       request.method() === "GET" &&
       /^\/api\/repos\/team\/project\/issues\/\d+\/hierarchy$/.test(path)
     )

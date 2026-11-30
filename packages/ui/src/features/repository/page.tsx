@@ -1,3 +1,4 @@
+import { RepositoryStar } from "./star";
 import { RepositoryWatch } from "@/features/notifications/preferences";
 import { PaneResizer } from "@/components/layout/pane-resizer";
 import { useWorkspaceHeight } from "@/components/layout/use-workspace-height";
@@ -41,7 +42,6 @@ import {
   ProjectIcon,
   RepoForkedIcon,
   SearchIcon,
-  ShieldLockIcon,
 } from "@primer/octicons-react";
 import {
   Suspense,
@@ -88,7 +88,6 @@ const PullRequests = lazy(() =>
 );
 const ProjectsPage = lazy(() => import("@/features/projects"));
 const ActivityPage = lazy(() => import("@/features/activity"));
-const RepositorySecurity = lazy(() => import("./security"));
 const MilestonesPage = lazy(() => import("@/features/milestones"));
 const LabelsPage = lazy(() =>
   import("@/features/labels").then((module) => ({
@@ -177,7 +176,7 @@ export function RepositoryPage({
     : organizationId || repo.visibility === "public"
       ? repo
       : undefined;
-  const canCreateFork = repo.can_fork && identity && !repo.archived;
+  const canCreateFork = repo.can_fork && account && !repo.archived;
   const refs = useRequest<Refs>(
     view === "projects" ||
       view === "issues" ||
@@ -436,14 +435,13 @@ export function RepositoryPage({
       kind={kind}
     />
   );
-  const showWatch = Boolean(identity && !publicReader);
+  const showWatch = Boolean(account);
   const showCodeSearch = view !== "code-search";
   const showViewForks = Boolean(forkNetwork && view !== "forks");
-  const hasHeaderActions = showWatch || showCodeSearch || showViewForks;
   return (
     <>
-      <div className="repo-header flex flex-col lg:flex-row lg:items-center lg:gap-3">
-        <nav aria-label="Repository" className="min-w-0 lg:flex-1">
+      <div className="repo-header flex flex-col xl:flex-row xl:items-center xl:gap-3">
+        <nav aria-label="Repository" className="min-w-0 xl:flex-1">
           {[
             {
               view: "code",
@@ -454,7 +452,6 @@ export function RepositoryPage({
                 view !== "pulls" &&
                 view !== "settings" &&
                 view !== "activity" &&
-                view !== "security" &&
                 view !== "projects",
             },
             {
@@ -481,13 +478,7 @@ export function RepositoryPage({
               icon: HistoryIcon,
               active: view === "activity",
             },
-            {
-              view: "security",
-              label: "Security",
-              icon: ShieldLockIcon,
-              active: view === "security",
-            },
-            ...(repo.can_admin || repo.can_maintain
+            ...(!publicReader || repo.can_admin || repo.can_maintain
               ? [
                   {
                     view: "settings",
@@ -507,17 +498,69 @@ export function RepositoryPage({
                 key={tab}
                 className={active ? "active" : ""}
                 aria-current={active ? "page" : undefined}
-                href={repoHref(repo, { view: tab })}
+                href={repoHref(repo, {
+                  view: tab,
+                  section:
+                    tab === "settings" && !repo.can_admin && !repo.can_maintain
+                      ? "security"
+                      : undefined,
+                })}
               >
                 <Icon /> {label}
               </Link>
             ))}
         </nav>
-        {hasHeaderActions && (
-          <div className="repo-header-actions flex shrink-0 flex-wrap items-center justify-end gap-2 border-t border-border/70 py-2 lg:flex-nowrap lg:border-t-0 lg:py-0">
-            {showWatch && (
-              <RepositoryWatch key={repo.id} repo={repo} csrf={csrf} />
-            )}
+        <div className="repo-header-actions flex shrink-0 flex-wrap items-center justify-end gap-2 border-t border-border/70 py-2 xl:flex-nowrap xl:border-t-0 xl:py-0">
+          {showWatch && (
+            <RepositoryWatch
+              key={`${repo.id}:${account}`}
+              repo={repo}
+              csrf={csrf}
+            />
+          )}
+          <RepositoryStar
+            key={`${repo.id}:${account}`}
+            repo={repo}
+            csrf={csrf}
+            signedIn={Boolean(account)}
+          />
+          {canCreateFork && account ? (
+            <GitImport
+              key={`${account}:${repo.id}`}
+              account={account}
+              organization={
+                organizationId
+                  ? {
+                      id: organizationId,
+                      name: ownership?.organization.name ?? repo.owner,
+                    }
+                  : undefined
+              }
+              fork={repo}
+              csrf={csrf}
+              onImported={(repository) => {
+                onRepositoryChanged();
+                navigate(repoHref(repository));
+              }}
+            />
+          ) : (
+            <Button
+              variant="outline"
+              size="sm"
+              aria-label="Fork repository"
+              disabled
+              title={
+                !account
+                  ? "Sign in to fork this repository"
+                  : repo.archived
+                    ? "Archived repositories cannot be forked"
+                    : "Forking is not enabled for this repository"
+              }
+            >
+              <RepoForkedIcon data-icon="inline-start" /> Fork
+            </Button>
+          )}
+          <div className="flex shrink-0 items-center gap-2">
             {showCodeSearch && (
               <Button asChild variant="outline" size="sm" className="shrink-0">
                 <Link
@@ -541,30 +584,8 @@ export function RepositoryPage({
               </Button>
             )}
           </div>
-        )}
-      </div>
-      {overview && canCreateFork && (
-        <div className="flex flex-wrap items-start justify-end gap-2 px-4 py-2">
-          <GitImport
-            key={`${identity.issuer}:${identity.subject}:${repo.id}`}
-            account={JSON.stringify([identity.issuer, identity.subject])}
-            organization={
-              organizationId
-                ? {
-                    id: organizationId,
-                    name: ownership?.organization.name ?? repo.owner,
-                  }
-                : undefined
-            }
-            fork={repo}
-            csrf={csrf}
-            onImported={(repository) => {
-              onRepositoryChanged();
-              navigate(repoHref(repository));
-            }}
-          />
         </div>
-      )}
+      </div>
       {repo.fork && (
         <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-2 text-sm text-muted-foreground">
           {forkSource ? (
@@ -723,25 +744,6 @@ export function RepositoryPage({
           >
             <ActivityPage repo={repo} />
           </Suspense>
-        ) : view === "security" ? (
-          <Result state={visibleRefState} timingLabel="Repository references">
-            {(data) => (
-              <Suspense
-                fallback={
-                  <div className="notice" role="status">
-                    <Spinner /> Loading code scanning…
-                  </div>
-                }
-              >
-                <RepositorySecurity
-                  key={repo.id}
-                  repo={repo}
-                  refs={data}
-                  url={url}
-                />
-              </Suspense>
-            )}
-          </Result>
         ) : view === "rulesets" ? (
           <Suspense
             fallback={
@@ -753,7 +755,7 @@ export function RepositoryPage({
             <RepositoryRulesets key={repo.id} repo={repo} />
           </Suspense>
         ) : view === "settings" ? (
-          repo.can_admin || repo.can_maintain ? (
+          !publicReader ? (
             <Result state={visibleRefState} timingLabel="Repository references">
               {(data) => (
                 <Suspense
@@ -765,10 +767,12 @@ export function RepositoryPage({
                 >
                   <Settings
                     repo={repo}
+                    url={url}
                     ownership={ownership}
                     refs={data}
                     csrf={csrf}
                     section={
+                      route?.section === "security" ||
                       route?.section === "branches" ||
                       route?.section === "properties" ||
                       route?.section === "members" ||

@@ -337,6 +337,29 @@ Release pages address tags directly. The release tag API uses the existing
 unique tag index and the same repository permissions and draft visibility as
 numbered reads.
 
+## Repository stars
+
+`GET /api/repos/{owner}/{name}/star` returns `count`, `starred`, and `version`.
+Anonymous public readers see the count without an account choice.
+`PUT` accepts `{ "starred": true, "version": 0 }` through the browser session,
+CSRF, current repository access, and UUID boundary. Read access is sufficient;
+archiving does not freeze personal stars or notification preferences.
+
+Choices use canonical account UUIDs or explicit Local authority, shared across
+login aliases; matching provider claims cannot claim another account's choice.
+The unshipped provider-hash prototype is retired: `stars/v1` choices and count
+remain inert together, with no inferred ownership or migration reader. Current
+choices/count start in `stars/v2`; this is not a qualified upgrade path for
+prototype data.
+
+The Repository Cell commits the qualified account's desired state and aggregate
+count together. Repeating the same choice is idempotent; a stale opposite choice
+returns a conflict. GitHub-compatible repository metadata reports the same count
+and viewer state. GitHub star mutation/list APIs are not exposed.
+
+Uploaded SARIF reports remain available at `/<owner>/<repo>/settings/security`;
+Crab does not schedule a scanner itself.
+
 ## Build and run
 
 For a new S3-backed Cell deployment that requires every acknowledged mutation
@@ -425,6 +448,40 @@ and a canonical HTTPS origin. For container deployment, use the
 [deployment profiles](deploy/README.md),
 [container instructions](REFERENCE.md#run-the-container), and
 [example configuration](deploy/server.example.toml).
+
+## Browser downloads
+
+Browser downloads can also use the separate [logical-file CDN deployment](deploy/downloads/README.md).
+Set `[downloads].url` after deploying its edge authorization gate. Download
+actions redirect LFS and native Crab/Xet payloads to the edge; previews and
+S3 readers retain their byte responses. The directory table shows logical sizes,
+storage badges and commit-pinned download links. This browser delivery path
+uses the existing readers and does not promote physical-storage CDN scopes.
+
+Without `[downloads]`, both formats stream directly from Crab to the browser's
+download manager. The ignored `browser_downloads_large_lfs_and_xet_without_cdn`
+qualification clicks the real directory actions against local RustFS/S3 storage,
+downloads 2 GiB + 12,345 bytes per format, checks the saved SHA-256 and filename,
+and verifies two-request range resume, HEAD metadata, invalid ranges and denied
+anonymous access. It prepares nonrepeating bytes with the native Xet publisher;
+payloads are not mocked or assembled in browser JavaScript.
+
+Run with built UI assets, `agent-browser`, Docker and the AWS CLI, using this
+checkout's external Cargo directory. Allow 16 GiB of scratch space. The runner
+starts an isolated RustFS container bound only to loopback, stores its data on
+the mounted workspace, and removes its container and payload data on exit.
+It retains `browser-origin-downloads.json` and a directory screenshot in that
+target directory on success. No cloud account or CDN is needed.
+
+```sh
+CARGO_TARGET_DIR="$HOME/Workspace/crabbuild-target/crab-your-worktree" \
+  python3 crates/crab-server/tests/qualify_browser_downloads.py
+```
+
+This local origin proof does not qualify a cloud provider, proxy timeout,
+deployed CDN, or a browser engine other than the Chromium used by the harness.
+The native CloudFront runner, isolated AWS resources, required credentials and
+cleanup command are documented in [live AWS browser qualification](deploy/downloads/README.md#live-aws-browser-qualification).
 
 ## Provider CDN qualification
 
@@ -698,9 +755,9 @@ cargo test -p crab-server --locked --lib auth::http::tests
 cargo clippy -p crab-server --locked --all-targets -- -D warnings
 ```
 
-Keep `CARGO_TARGET_DIR` set to the checkout's external directory for each shell
-invocation. Broader protocol, browser, live-storage, and container qualification
-belongs in CI or a dedicated test environment. See the
+Root `AGENTS.md` owns build directories and caching. Broader protocol, browser,
+live-storage, and container qualification belongs in CI or a dedicated test
+environment. See the
 [verification commands and evidence](REFERENCE.md#current-verification);
 component tests alone do not establish production readiness.
 

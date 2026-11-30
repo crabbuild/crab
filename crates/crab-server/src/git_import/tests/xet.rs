@@ -237,7 +237,10 @@ async fn browser_crab_content_uses_the_committed_catalog_and_verifies_transfers(
         .await
         .unwrap();
     assert_eq!(full.status(), StatusCode::OK);
-    assert_eq!(full.headers()[header::CONTENT_DISPOSITION], "attachment");
+    assert_eq!(
+        full.headers()[header::CONTENT_DISPOSITION],
+        "attachment; filename*=UTF-8''asset.md"
+    );
     assert_eq!(full.bytes().await.unwrap(), SOURCE_FILE.content);
     assert_eq!(
         get("crab-content", ASSET)
@@ -305,7 +308,7 @@ async fn browser_previews_and_downloads_native_crab_artifacts() {
     let href = browser.run(&["get", "attr", download, "href"]).await;
     assert_eq!(
         href.trim(),
-        format!("{API}/crab-content?rev={commit}&path_hex={ASSET}")
+        format!("{API}/crab-content?rev={commit}&path_hex={ASSET}&download=true")
     );
     browser.run(&["wait", "--text", "Raw pointer"]).await;
     browser

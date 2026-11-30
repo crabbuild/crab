@@ -543,6 +543,10 @@ impl Authentication {
             .unwrap_or(Principal::anonymous())
     }
 
+    pub(crate) async fn download_principal(&self, session: Key) -> Option<Principal> {
+        self.load_session(session).await.map(Principal::user)
+    }
+
     pub fn accepts_mutation(&self, principal: &Principal, headers: &HeaderMap) -> bool {
         let Some(session) = principal.user_session() else {
             return false;

@@ -93,14 +93,11 @@ Empty default. `watch` enables notify; `gix-facade` enables gix; `testing` expos
 
 Inline yaml tests cover unknown fields and invalid paths; graph tests include cycle/output conflicts and property checks. Execution tests can spawn real local child processes and mutate temporary fixtures.
 
-Run from repository root. The target below is the example for worktree `089c`;
-replace it with a unique directory for your checkout. Before compilation, verify
-`$HOME/Workspace` resolves to the mounted workspace volume and the target is
-writable. Stop if unavailable; never fall back to a local target directory.
+Run from repository root; root `AGENTS.md` owns build directories and caching.
 
 ```sh
-CARGO_TARGET_DIR="$HOME/Workspace/crabbuild-target/crab-089c" cargo test -p crab-workflow --locked --lib yaml
-CARGO_TARGET_DIR="$HOME/Workspace/crabbuild-target/crab-089c" cargo test -p crab-workflow --locked --lib graph::tests
+cargo test -p crab-workflow --locked --lib yaml
+cargo test -p crab-workflow --locked --lib graph::tests
 ```
 
 These are focused checks, not full runtime qualification. Use affected-consumer

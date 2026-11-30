@@ -73,10 +73,10 @@ function summarizeEvents(
   if (!subscription) return "Not subscribed";
   const activeLabels = catalog
     .filter(({ id }) => subscription[id] === true)
-    .map(({ id, label }) => {
+    .map(({ id, label, operation_details }) => {
       const selected = subscription.operations?.[id];
       return selected
-        ? `${label} (${selected.map((op) => op.replaceAll("_", " ")).join(", ")})`
+        ? `${label} (${selected.map((op) => operation_details.find((detail) => detail.id === op)?.label).join(", ")})`
         : label;
     });
   return activeLabels.length ? activeLabels.join(", ") : "No events";
@@ -533,6 +533,12 @@ export function OutboundWebhooks({
                   {deliveries.length ? (
                     <ul className="divide-y">
                       {deliveries.map((delivery) => {
+                        const eventType = event_types.find(
+                          ({ id }) => id === delivery.event,
+                        );
+                        const action = eventType?.operation_details.find(
+                          ({ id }) => id === delivery.action,
+                        );
                         const number = delivery.pull ?? delivery.issue;
                         const issue = delivery.pull === null;
                         const anchor = delivery.review
@@ -567,17 +573,10 @@ export function OutboundWebhooks({
                           >
                             <div className="flex flex-wrap items-center justify-between gap-2">
                               <div className="grid gap-1">
-                                <strong className="text-sm capitalize">
-                                  {delivery.action === "synchronize"
-                                    ? "Pull request head updated"
-                                    : [
-                                        event_types.find(
-                                          ({ id }) => id === delivery.event,
-                                        )?.delivery_label,
-                                        delivery.action?.replaceAll("_", " "),
-                                      ]
-                                        .filter(Boolean)
-                                        .join(" ")}
+                                <strong className="text-sm">
+                                  {[eventType?.delivery_label, action?.label]
+                                    .filter(Boolean)
+                                    .join(" · ")}
                                 </strong>
                                 <span className="text-sm text-muted-foreground">
                                   <span className="capitalize">

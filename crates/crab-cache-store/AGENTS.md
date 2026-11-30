@@ -48,15 +48,12 @@ Empty default. `remote-client` enables crab-cache remote support; local-cache de
 
 Tests are inline in `crates/crab-cache-store/src/lib.rs`, including mutable-path bypass, corrupt-origin provenance, and repair when cache eviction fails.
 
-Run from repository root. The target below is the example for worktree `089c`;
-replace it with a unique directory for your checkout. Before compilation, verify
-`$HOME/Workspace` resolves to the mounted workspace volume and the target is
-writable. Stop if unavailable; never fall back to a local target directory.
+Run from repository root; root `AGENTS.md` owns build directories and caching.
 
 ```sh
-CARGO_TARGET_DIR="$HOME/Workspace/crabbuild-target/crab-089c" cargo test -p crab-cache-store --locked --lib --no-default-features xorb
-CARGO_TARGET_DIR="$HOME/Workspace/crabbuild-target/crab-089c" cargo test -p crab-cache-store --locked --lib --no-default-features --features remote-client xorb
-CARGO_TARGET_DIR="$HOME/Workspace/crabbuild-target/crab-089c" cargo test -p crab-cache-store --locked --lib mutable_path_bypasses_cache_even_when_configured
+cargo test -p crab-cache-store --locked --lib --no-default-features xorb
+cargo test -p crab-cache-store --locked --lib --no-default-features --features remote-client xorb
+cargo test -p crab-cache-store --locked --lib mutable_path_bypasses_cache_even_when_configured
 ```
 
 These are focused checks, not full runtime qualification. Use affected-consumer

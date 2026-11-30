@@ -30,6 +30,7 @@ pub(crate) struct Repository {
     merge_methods: OnceCell<Option<Value>>,
     // One catalog read serves every issue and pull request in a page.
     labels: OnceCell<Vec<Value>>,
+    stars: OnceCell<Value>,
 }
 
 fn not_found(owner: &str, name: &str) -> FieldError {
@@ -54,6 +55,7 @@ impl Repository {
             refs: OnceCell::new(),
             merge_methods: OnceCell::new(),
             labels: OnceCell::new(),
+            stars: OnceCell::new(),
         })
     }
 
@@ -370,15 +372,33 @@ impl Object<Context> for Arc<Repository> {
             "isEmpty" => R::leaf(self.refs(context).await?["head"].is_null()),
             "isTemplate" => R::leaf(row["is_template"] == true),
             // Crab repositories always have issues and projects and never
-            // have wikis, discussions, stars, or locks.
+            // have wikis, discussions, or locks.
             "hasIssuesEnabled" | "hasProjectsEnabled" | "isBlankIssuesEnabled" => R::leaf(true),
             "hasWikiEnabled"
             | "hasDiscussionsEnabled"
             | "isLocked"
             | "isDisabled"
-            | "isUserConfigurationRepository"
-            | "viewerHasStarred" => R::leaf(false),
-            "stargazerCount" => R::leaf(0),
+            | "isUserConfigurationRepository" => R::leaf(false),
+            "viewerHasStarred" | "stargazerCount" => {
+                let stars = self
+                    .stars
+                    .get_or_try_init(|| async {
+                        context
+                            .native
+                            .get(&self.api("star"))
+                            .await
+                            .map_err(FieldError::from)
+                    })
+                    .await?;
+                R::Leaf(
+                    stars[if field.name == "viewerHasStarred" {
+                        "starred"
+                    } else {
+                        "count"
+                    }]
+                    .clone(),
+                )
+            }
             "viewerCanAdminister" => R::leaf(self.exact(context).await?["can_admin"] == true),
             "viewerPermission" => R::leaf(self.permission(context).await?),
             "mergeCommitAllowed" => R::leaf(self.allows(context, "merge_commit").await?),

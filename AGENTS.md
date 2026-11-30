@@ -73,40 +73,122 @@ composes native v2 SDK reads and the bundled CLI. There is no Python package.
 - Keep old behavior only for an explicit public API/config/data contract, tagged upgrade path, security/migration boundary, or dependency contract.
 - If unsure, ask before preserving compat. Do not keep aliases, shims, fallback stacks, stale names, or obsolete tests just in case.
 
-## Disk and external-checkout policy
+## Rust builds across worktrees
 
-The main disk is limited to 100 GB. Rust build artifacts and repositories used
-for real-repository qualification belong on the mounted workspace volume, not
-in this checkout or on the main disk.
+Many agents build at once, each in its own worktree, on one host: 12 cores,
+32 GB RAM, 100 GB main disk. Most worktrees live on the main disk; all build
+output lives on the mounted workspace volume, and compiled dependencies are
+shared through sccache.
 
-- Before any Cargo command that can compile (`build`, `check`, `test`,
-  `clippy`, `bench`, `doc`, `install`, `package`, or a Make target that invokes
-  one), set `CARGO_TARGET_DIR` beneath
-  `$HOME/Workspace/crabbuild-target`.
-- Every repository checkout and worktree must have its own target directory.
-  Never share one Cargo target directory between different repositories or
-  concurrent worktrees: feature sets, build scripts, and locks can collide.
-- Use a stable, descriptive directory such as
-  `$HOME/Workspace/crabbuild-target/crab-main` for this checkout and
-  `$HOME/Workspace/crabbuild-target/crab-<worktree-name>` for another
-  Crab worktree. For another repository, include that repository and
-  checkout/worktree name.
-- Set the variable on every new shell/tool invocation; do not assume an export
-  from an earlier command persists. For example:
+Host setup, once per machine (host-specific, so it lives in user config, not in
+this repository):
+
+```toml
+# ~/.cargo/config.toml
+[build]
+# Relative to $HOME: sccache behind the filter below.
+rustc-wrapper = ".cargo/sccache-rustc"
+# One intermediate directory per checkout, keyed by workspace path.
+build-dir = "/Volumes/Workspace/crabbuild-target/build/{workspace-path-hash}"
+# sccache cannot cache incremental crates; incremental/ is ~40% of a test build.
+incremental = false
+# Per Cargo process: about cores / concurrent agents. RAM is the tighter limit.
+jobs = 4
+```
+
+```bash
+#!/bin/bash
+# ~/.cargo/sccache-rustc (executable): sccache keys free of checkout paths.
+# sccache hashes every CARGO_* variable; these only steer Cargo's directories,
+# profiles, and terminal, and Cargo passes their effect to rustc as flags.
+unset CARGO_TARGET_DIR CARGO_BUILD_TARGET_DIR CARGO_BUILD_BUILD_DIR \
+  CARGO_INCREMENTAL CARGO_BUILD_INCREMENTAL ${!CARGO_PROFILE_*} ${!CARGO_TERM_*}
+name= extra= types= root= prev=
+for arg; do
+  case $prev in
+    --crate-name) name=$arg ;;
+    --crate-type) types=$types$arg, ;;
+    -C) case $arg in extra-filename=*) extra=${arg#*=} ;; esac ;;
+  esac
+  case $arg in *.rs) root=${root:-$arg} ;; esac
+  prev=$arg
+done
+# A proc-macro dylib's install name is its absolute path, and sccache hashes the
+# dylib into every user's key. Proc macros are never cached and load by path.
+if [ "$types" = proc-macro, ]; then
+  set -- "$@" -C "link-arg=-Wl,-install_name,@rpath/lib$name$extra.dylib"
+fi
+# A dependency that compiles an OUT_DIR file (named in its source or passed by
+# its build script) records that build-dir path in its metadata. It misses
+# anyway, since sccache hashes the path; remapping it makes the output, and so
+# every crate built on it, identical across checkouts.
+case $root in /*)
+  if [ -n "${OUT_DIR:-}" ] && { [[ $(env) == *"=$OUT_DIR/"* ]] ||
+    grep -rqs --include='*.rs' --exclude=build.rs -e OUT_DIR "${root%/*}"; }; then
+    set -- "$@" --remap-path-prefix "$OUT_DIR=/cargo-out-dir/$name$extra"
+  fi ;;
+esac
+exec /opt/homebrew/bin/sccache "$@"
+```
+
+sccache (`~/Library/Application Support/Mozilla.sccache/config`): `[cache.disk]`
+with `dir = "/Volumes/Workspace/sccache"` and `size = 32212254720` (30 GiB).
+Changes apply after the sccache server restarts.
+
+- Prefix every Cargo command, including Make targets, with the checkout's
+  target directory, named once and kept:
+  `CARGO_TARGET_DIR=$HOME/Workspace/crabbuild-target/crab-main` for the primary
+  checkout, `crab-<worktree-name>` for a worktree. It receives final artifacts
+  (binaries, uplifted libraries, docs) off the main disk, and tests and scripts
+  read it at runtime as volume scratch space. Intermediates stay in the
+  checkout's build dir, which every target directory of that checkout reuses:
+  `cargo metadata --format-version 1 --no-deps | jq -r .build_directory`.
+- The wrapper keeps `CARGO_TARGET_DIR`, `CARGO_BUILD_BUILD_DIR`,
+  `CARGO_INCREMENTAL`, `CARGO_PROFILE_*`, and `CARGO_TERM_*` out of sccache
+  keys. Every other `CARGO_*` variable and every rustc flag still splits the
+  cache: pass one-off settings as flags (`-j`, `--config`); lint with
+  `cargo clippy ... -- -D warnings`, never `RUSTFLAGS=-Dwarnings`.
+- Keep the build shape shared: rustup's default toolchain (no `+toolchain`,
+  `rustup update`, or `rustup default`, except a documented MSRV check),
+  `--locked`, and the feature sets the docs name. Each extra toolchain, flag,
+  or feature set compiles another copy of every dependency it touches.
+- Default to `cargo check` or `cargo clippy` (no codegen, no linking). Build or
+  test only crates whose behavior needs proof. For test runs,
+  `cargo nextest run -p <crate> --locked` is faster; doctests still need
+  `cargo test --doc`, and `cargo test` remains the CI and Make contract.
+- No rust-analyzer, `cargo watch`, or `bacon` in agent worktrees.
+- Make and script targets read final binaries from `CARGO_TARGET_DIR`. Before
+  packaging, install, release, benchmark, or smoke-test targets, inspect how
+  they locate artifacts; never let one trigger a second build silently.
+- Never share a build or target directory between concurrent checkouts or
+  repositories: Cargo's lock serializes the builds and feature sets thrash.
+- sccache never caches build scripts or proc macros, and dependencies that
+  read `OUT_DIR` (`serde_core`, `serde`, `thiserror`, ...) miss in every
+  checkout, so a new worktree's first build still compiles those. Before its
+  first build, seed its build dir from an idle checkout on the same base; an
+  APFS clone takes no space until either side changes. Then clean the
+  workspace crates: their build scripts record absolute paths into the source
+  checkout, such as its `.git` and `packages/ui/dist`. Only workspace crates
+  rebuild:
 
   ```bash
-  CARGO_TARGET_DIR=$HOME/Workspace/crabbuild-target/crab-main \
-    cargo test -p crab --locked
+  src=$(cargo metadata --format-version 1 --no-deps --manifest-path <idle-checkout>/Cargo.toml | jq -r .build_directory)
+  dst=$(cargo metadata --format-version 1 --no-deps | jq -r .build_directory)
+  [ -e "$dst" ] || { mkdir -p "${dst%/*}" && cp -c -R "$src" "$dst" && cargo clean --workspace; }
   ```
 
-- Verify the volume is mounted and the chosen directory is writable before a
-  long build. Create only the specific per-checkout directory needed. If
-  `$HOME/Workspace` is unavailable, stop and report it rather than
-  falling back to a local `target/` directory.
-- Do not delete, clean, or reuse another repository's target directory. Run
-  `cargo clean` only with the intended `CARGO_TARGET_DIR` explicitly set and
-  only when the task actually requires reclaiming or invalidating those
-  artifacts.
+- Removing a worktree: from inside it, with its `CARGO_TARGET_DIR` set,
+  `cargo metadata --format-version 1 --no-deps | jq -r '.build_directory, .target_directory' | xargs rm -rf`,
+  then `git worktree remove`. Never delete another checkout's build or target
+  directory; run `cargo clean` only when the task requires it.
+- If `/Volumes/Workspace` is not mounted, Cargo cannot create the build dir:
+  stop and report; never move builds to the main disk.
+
+## External checkouts
+
+Repositories used for real-repository qualification also belong on the
+mounted workspace volume, not in this checkout or on the main disk.
+
 - Find repositories used to qualify Crab against real repositories under
   `$HOME/Workspace/Github` first. When a task genuinely requires a
   missing public repository, clone it under
@@ -117,13 +199,6 @@ in this checkout or on the main disk.
   modify, update, reset, or clean an existing checkout unless the task
   explicitly requires it. Keep generated Crab artifacts outside their tracked
   source or remove only artifacts created by the current task.
-
-Some Makefile and script targets consume binaries through a literal local
-`target/` path after Cargo finishes. Prefer direct Cargo commands with
-`CARGO_TARGET_DIR` for normal verification. Before using packaging, install,
-release, benchmark, or smoke-test targets, inspect the target and ensure its
-artifact lookup also points at the selected external directory; never allow it
-to trigger a second local build silently.
 
 ## Commands
 

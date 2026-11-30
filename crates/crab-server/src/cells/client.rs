@@ -1,10 +1,10 @@
-use std::time::Duration;
+use std::{future::Future, pin::Pin, sync::Arc, time::Duration};
 
 use axum::{
     body::Body,
     http::{Request, StatusCode},
 };
-use cellar::sdk::IngressHandle;
+use cellar::sdk::{IngressHandle, IngressResponse};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -16,7 +16,35 @@ pub(super) const REQUEST_BUDGET: Duration = Duration::from_secs(30);
 
 #[derive(Clone)]
 pub(crate) struct CellClient {
-    ingress: IngressHandle,
+    // Keep the SDK's recursive runtime graph inside this transport boundary;
+    // HTTP handlers only need its bounded admission and cancellation contract.
+    ingress: Arc<dyn Ingress>,
+}
+
+trait Ingress: Send + Sync {
+    fn close_admission(&self);
+    fn is_closed(&self) -> bool;
+    fn call(&self, request: Request<Body>)
+    -> Pin<Box<dyn Future<Output = IngressResponse> + Send>>;
+}
+
+impl Ingress for IngressHandle {
+    fn close_admission(&self) {
+        IngressHandle::close_admission(self);
+    }
+
+    fn is_closed(&self) -> bool {
+        IngressHandle::is_closed(self)
+    }
+
+    fn call(
+        &self,
+        request: Request<Body>,
+    ) -> Pin<Box<dyn Future<Output = IngressResponse> + Send>> {
+        // The SDK admits synchronously. Box its returned future so dropping it
+        // still cancels the accepted call, even before its first poll.
+        Box::pin(IngressHandle::call(self, request))
+    }
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -43,7 +71,9 @@ pub(crate) struct RepositoryCell {
 
 impl CellClient {
     pub(crate) fn new(ingress: IngressHandle) -> Self {
-        Self { ingress }
+        Self {
+            ingress: Arc::new(ingress),
+        }
     }
 
     pub(crate) fn repository(&self, repository: Uuid) -> Result<RepositoryCell> {

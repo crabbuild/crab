@@ -777,3 +777,6 @@ mod actor_preparation_tests;
 
 #[cfg(test)]
 mod cursor_accounts_tests;
+
+#[cfg(test)]
+mod star_accounts_tests;
