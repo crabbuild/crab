@@ -1,14 +1,24 @@
 use super::*;
+use crate::cells::repository::RepositoryActor;
 use crate::cells::repository::collaboration::activity::{ListActivity, Query};
 use crate::cells::{MutationIdentity, RepositoryCell};
 use crate::tests::server as fixtures;
 use uuid::Uuid;
 
-fn actor(subject: &str) -> RepositoryAuthor {
-    RepositoryAuthor {
-        issuer: "https://identity.test".into(),
-        subject: subject.into(),
-        name: subject.into(),
+fn actor(subject: &str) -> RepositoryActor {
+    RepositoryActor {
+        authority: crate::auth::ActorAuthority::Account {
+            account: uuid::Uuid::from_bytes(
+                blake3::hash(&serde_json::to_vec(subject).unwrap()).as_bytes()[..16]
+                    .try_into()
+                    .unwrap(),
+            ),
+        },
+        attribution: RepositoryAuthor {
+            issuer: "https://identity.test".into(),
+            subject: subject.into(),
+            name: subject.into(),
+        },
     }
 }
 fn identity() -> MutationIdentity {
@@ -75,7 +85,7 @@ async fn state(cell: &RepositoryCell, number: u64) -> PullReadiness {
         PullReadiness::Ready
     }
 }
-async fn events(cell: &RepositoryCell) -> Vec<activity::Event> {
+async fn events(cell: &RepositoryCell) -> Vec<activity::OwnedEvent> {
     cell.client
         .query::<ListActivity>(
             &cell.target,
@@ -168,7 +178,7 @@ async fn draft_creation_and_mode_conflicts_preserve_the_original_submission() {
         events(&cell)
             .await
             .iter()
-            .map(|e| e.action.clone())
+            .map(|e| e.event.action.clone())
             .collect::<Vec<_>>(),
         vec![Action::ReadyForReview, Action::Created]
     );
@@ -212,7 +222,7 @@ async fn readiness_transitions_are_versioned_idempotent_and_authorized() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn drafts_reject_both_merge_reservation_and_fresh_admission() {
+async fn drafts_refuse_reservation_and_unreserved_admission() {
     let server = fixtures::fixture().await;
     let cell = cell(&server);
     let pull = create(&cell, true).await;
@@ -228,6 +238,8 @@ async fn drafts_reject_both_merge_reservation_and_fresh_admission() {
         .await,
         ReservePullMergeOutcome::Draft
     );
+    // A draft never obtained an immutable merge intent. Direct admission
+    // conflicts before it can act on the pull or create a reservation.
     assert_eq!(
         write::<TransitionPullMerge>(
             &cell,
@@ -238,7 +250,7 @@ async fn drafts_reject_both_merge_reservation_and_fresh_admission() {
             }
         )
         .await,
-        TransitionPullMergeOutcome::Draft
+        TransitionPullMergeOutcome::Conflict
     );
     assert!(
         cell.client
@@ -583,5 +595,74 @@ async fn readiness_and_version_share_one_native_read_snapshot() {
         }
     };
     tokio::join!(writer, reader);
+    fixtures::close(&server).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn merge_transition_refuses_payload_changes_under_an_existing_reservation() {
+    let server = fixtures::fixture().await;
+    let cell = cell(&server);
+    let pull = create(&cell, false).await;
+    let merge = merge(&pull);
+    let ReservePullMergeOutcome::Reserved(saved) = write::<ReservePullMerge>(
+        &cell,
+        ReservePullMergeInput {
+            pull: pull.number,
+            merge,
+        },
+    )
+    .await
+    else {
+        panic!("merge not reserved");
+    };
+    let before = events(&cell).await;
+    for field in ["commit", "method", "version", "message"] {
+        let mut changed = (*saved).clone();
+        match field {
+            "commit" => changed.commit_oid = "c".repeat(40),
+            "method" => changed.method = MergeMethod::MergeCommit,
+            "version" => changed.pull_version += 1,
+            "message" => changed.message = "Different immutable intent".into(),
+            _ => unreachable!(),
+        }
+        assert_eq!(
+            write::<TransitionPullMerge>(
+                &cell,
+                TransitionPullMergeInput {
+                    pull: pull.number,
+                    merge: changed,
+                    transition: PullMergeTransition::Begin
+                }
+            )
+            .await,
+            TransitionPullMergeOutcome::Conflict,
+            "{field}"
+        );
+        assert_eq!(
+            cell.client
+                .query::<GetPull>(&cell.target, None, pull.number)
+                .await
+                .unwrap()
+                .output,
+            Some(pull.clone())
+        );
+    }
+    assert_eq!(
+        serde_json::to_value(events(&cell).await).unwrap(),
+        serde_json::to_value(before).unwrap()
+    );
+    let TransitionPullMergeOutcome::Applied(begun) = write::<TransitionPullMerge>(
+        &cell,
+        TransitionPullMergeInput {
+            pull: pull.number,
+            merge: (*saved).clone(),
+            transition: PullMergeTransition::Begin,
+        },
+    )
+    .await
+    else {
+        panic!("saved merge intent refused");
+    };
+    assert_eq!(begun.merge_pending, Some(*saved));
     fixtures::close(&server).await;
 }

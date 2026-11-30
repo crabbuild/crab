@@ -17,7 +17,7 @@ migration and VFS pointer publication.
 2. `crates/crab-lfs/src/read_cache.rs` and `read_session.rs` — bounded proof retention and independently drained verification jobs.
 3. `crates/crab-lfs/src/object_store.rs` — `LfsObjectStore`: upload/download integrity and receipts.
 4. `crates/crab-lfs/src/object_store/origin.rs` — `inspect`: fresh bounded origin verification.
-5. `crates/crab-lfs/src/lock.rs` — `LfsLockManager::unlock_with_id`: holder identity and CAS tombstones.
+5. `crates/crab-lfs/src/lock/mod.rs` — `LfsLockManager::unlock_with_id`: holder identity and CAS tombstones.
 
 Trace one transfer path: `crab/src/lfs/transfer_agent.rs` →
 `LfsObjectStore::put_stream_with_size` in
@@ -31,11 +31,16 @@ through `crates/crab-server/src/git/lfs/mod.rs`.
 | --- | --- | --- |
 | Transfer integrity | `crates/crab-lfs/src/object_store.rs` | `crab/src/lfs/transfer_agent.rs` |
 | Origin proof | `crates/crab-lfs/src/object_store/origin.rs` | `crates/crab-read/src/dependency_proof.rs` |
-| Lock/unlock races | `crates/crab-lfs/src/lock.rs` | `crab/src/lfs/lock.rs` (separate implementation) |
+| Lock/unlock races | `crates/crab-lfs/src/lock/mod.rs` | `crab/src/cmd/lfs/locks.rs`, `crab/src/lfs/locking.rs` |
 
-The HTTP server uses the shared `LfsLockManager` for the Git LFS File Locking
-API. The CLI retains a separate implementation in `crab/src/lfs/lock.rs`; a
-shared-lock fix reaches HTTP but does not automatically reach that CLI surface.
+The HTTP server and direct-storage CLI use the shared `LfsLockManager` and strict
+format-2 `LockRecord`. `src/lock/model.rs` owns typed advisory authority;
+`src/lock/preparation/mod.rs` alone reads the tagged string-owner record for explicit
+source-bound retirement. The CLI mutation lease lives in
+`crab/src/lfs/locking.rs`; authorization remains with the product caller.
+`owner` is historical display text, never a hosted account, local or service key.
+Both LFS and native file-lock namespaces require complete drained inventory
+certificates. Old binaries and unprepared lock records cannot join serving.
 
 ## Invariants
 
@@ -83,7 +88,7 @@ shared-lock fix reaches HTTP but does not automatically reach that CLI surface.
 - Release locks with holder/ID checks and CAS tombstones; a stale unlock must
   not remove a replacement lock. An exact owner/ID retry must return the
   existing tombstone so a lost HTTP response is recoverable.
-  Source: `crates/crab-lfs/src/lock.rs`.
+  Source: `crates/crab-lfs/src/lock/mod.rs`.
 
 ## Features and platform
 

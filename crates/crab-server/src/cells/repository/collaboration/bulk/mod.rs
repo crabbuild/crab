@@ -3,11 +3,12 @@ use super::{
     state::State,
     submissions::{self, Kind},
 };
+use crate::cells::repository::{RepositoryActor, actors};
 use crate::cells::{
     Error, Result,
     application::{Mutation, MutationResult, Read, Transaction},
     repository::{
-        self, RepositoryAuthor,
+        self,
         assignments::Assignee,
         issues::{issue_type, lifecycle::Reason},
         *,
@@ -68,7 +69,7 @@ pub(crate) enum IssueTypeAuthority {
 #[serde(deny_unknown_fields)]
 pub(crate) struct Input {
     pub submission_id: [u8; 16],
-    pub actor: RepositoryAuthor,
+    pub actor: RepositoryActor,
     pub can_triage: bool,
     pub items: Vec<Selected>,
     pub action: Action,
@@ -199,12 +200,12 @@ impl Mutation for Edit {
         context: &mut Transaction<'_>,
         input: Input,
     ) -> Result<MutationResult<Self::Output>> {
-        let digest = blake3::hash(&serde_json::to_vec(&(
-            &input.items,
-            &input.action,
-            &input.actor.issuer,
-            &input.actor.subject,
-        ))?)
+        actors::ensure_ready(context)?;
+        actors::validate(&input.actor)?;
+        let digest = blake3::Hash::from_bytes(blake3::derive_key(
+            "crab discussion bulk command v2",
+            &serde_json::to_vec(&(&input.items, &input.action, input.actor.authority))?,
+        ))
         .to_hex()
         .to_string();
         let key = format!(
@@ -230,7 +231,8 @@ fn apply(context: &mut Transaction<'_>, input: Input) -> Result<MutationResult<O
             Failure::Invalid,
         )));
     }
-    validate_author(&input.actor)?;
+    actors::ensure_ready(context)?;
+    actors::validate(&input.actor)?;
     if settings::archived(context)? {
         return Ok(MutationResult::Rejected(Outcome::Rejected(
             Failure::Archived,

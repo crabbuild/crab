@@ -1,5 +1,5 @@
 use crate::{
-    cells::repository::{CreatePull, CreatePullInput, RepositoryAuthor},
+    cells::repository::{CreatePull, CreatePullInput},
     tests::http::Harness,
 };
 use axum::http::{StatusCode, header};
@@ -222,11 +222,7 @@ async fn references_find_titles_and_disambiguate_issue_and_pull_numbers() {
                 code_owner_requests: Default::default(),
                 metadata: Default::default(),
                 submission_id: *Uuid::now_v7().as_bytes(),
-                author: RepositoryAuthor {
-                    issuer: h.provider.issuer.clone(),
-                    subject: "alice-id".into(),
-                    name: "Alice".into(),
-                },
+                author: h.repository_actor("alice-id", "Alice").await,
                 title: "Improve the README".into(),
                 body: String::new(),
                 draft: false,

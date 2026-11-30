@@ -1,3 +1,4 @@
+use crate::cells::repository::RepositoryActor;
 use std::sync::Arc;
 
 use axum::{
@@ -14,7 +15,7 @@ use super::{same_author, storage};
 use crate::{
     api::{profiles::attribution::Authors, reactions},
     app::{self, Error, Result},
-    auth::{Identity, Principal},
+    auth::Principal,
     cells::repository::collaboration::Target,
     server::Server,
 };
@@ -35,7 +36,7 @@ pub(super) fn routes() -> Router<Arc<Server>> {
 pub(in crate::api) fn comment_view<'a>(
     authors: &Authors,
     comment: &PullComment,
-    actor: impl Into<Option<&'a Identity>>,
+    actor: impl Into<Option<&'a RepositoryActor>>,
     reactions: &reactions::View,
 ) -> Value {
     json!({
@@ -64,7 +65,10 @@ async fn comments(
     if params.state.is_some() || params.q.is_some() {
         return Err(Error::Invalid("Comments do not support list filters"));
     }
-    let actor = principal.member_identity(repo.id);
+    let actor = principal
+        .member_identity(repo.id)
+        .map(|_| app::repository_actor(&principal))
+        .transpose()?;
     let limit =
         u8::try_from(params.limit()?).map_err(|_| Error::Invalid("Invalid pull request page"))?;
     let (comments, next) = storage::comments(&server, repo, id, params.before, limit)
@@ -111,7 +115,7 @@ async fn comment(
     let id = app::number(id)?;
     let Json(input) = input?;
     app::body(&input.body, true)?;
-    let actor = app::actor(&principal)?;
+    let actor = app::repository_actor(&principal)?;
     let comment = storage::create_comment(
         &server,
         repo,
@@ -125,7 +129,7 @@ async fn comment(
     let reaction = reactions::one(
         &server,
         repo,
-        &actor,
+        Some(&actor),
         Target::PullComment {
             pull: id,
             number: comment.number,
@@ -147,7 +151,10 @@ async fn comment_detail(
 ) -> Result<Json<Value>> {
     let repo = app::repository(&server, &principal, &(owner, name))?;
     let repo = repo.as_ref();
-    let actor = principal.member_identity(repo.id);
+    let actor = principal
+        .member_identity(repo.id)
+        .map(|_| app::repository_actor(&principal))
+        .transpose()?;
     let comment = storage::comment(&server, repo, app::number(id)?, app::number(comment)?)
         .await?
         .ok_or(Error::NotFound)?;
@@ -187,7 +194,7 @@ async fn edit_comment(
     let repo = app::repository(&server, &principal, &(owner, name))?;
     let repo = repo.as_ref();
     let Json(input) = input?;
-    let actor = app::actor(&principal)?;
+    let actor = app::repository_actor(&principal)?;
     app::body(&input.body, true)?;
     let comment = storage::update_comment(
         &server,
@@ -203,7 +210,7 @@ async fn edit_comment(
     let reaction = reactions::one(
         &server,
         repo,
-        &actor,
+        Some(&actor),
         Target::PullComment {
             pull: id,
             number: comment.number,

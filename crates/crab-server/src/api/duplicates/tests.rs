@@ -4,7 +4,7 @@ use uuid::Uuid;
 
 use crate::{
     app,
-    cells::repository::{CreatePull, CreatePullInput, CreatePullOutcome, RepositoryAuthor},
+    cells::repository::{CreatePull, CreatePullInput, CreatePullOutcome},
     tests::http::{Harness, browser::Browser},
 };
 
@@ -176,11 +176,7 @@ async fn combined_pull_comments_mark_only_pulls_and_roll_back_with_rejected_stat
                     metadata: Default::default(),
                     draft: false,
                     submission_id: *Uuid::now_v7().as_bytes(),
-                    author: RepositoryAuthor {
-                        issuer: h.provider.issuer.clone(),
-                        subject: "alice-id".into(),
-                        name: "Alice".into(),
-                    },
+                    author: h.repository_actor("alice-id", "Alice").await,
                     title: title.into(),
                     body: String::new(),
                     base_ref: "refs/heads/main".into(),

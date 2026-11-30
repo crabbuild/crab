@@ -7,7 +7,7 @@ const LIMIT: usize = 16;
 pub(crate) struct Query {
     pub branch: String,
     pub before: Option<String>,
-    pub actor: RepositoryAuthor,
+    pub actor: RepositoryActor,
     pub can_write: bool,
     pub can_admin: bool,
 }
@@ -53,7 +53,8 @@ impl Read for List {
 
     fn execute(context: &mut Transaction<'_>, input: Query) -> Result<Page> {
         super::super::operations::validate_ref(&input.branch)?;
-        validate_author(&input.actor)?;
+        actors::ensure_ready(context)?;
+        actors::validate(&input.actor)?;
         let prefix = queue_prefix(&input.branch);
         if let Some(before) = &input.before
             && !before.strip_prefix(&prefix).is_some_and(|key| {
@@ -110,7 +111,7 @@ impl Read for List {
             // A queue row only needs the current PR summary and authority.
             // Avoid loading descriptions, review decisions, and merge receipts.
             let pull = context.query(
-                "SELECT title, version, author_issuer, author_subject, pending_merge IS NOT NULL
+                "SELECT title, version, author_issuer, author_subject, pending_merge IS NOT NULL, author_name
                  FROM repository_pulls WHERE number=?",
                 &[integer(number)?],
             )?;
@@ -119,8 +120,18 @@ impl Read for List {
             };
             let version = result_u64_from_row(row, 1)?;
             let publishing = result_u64_from_row(row, 4)? != 0;
-            let owns_pull = input.actor.issuer == result_text(row, 2)?
-                && input.actor.subject == result_text(row, 3)?;
+            let author = actors::load(
+                context,
+                &actors::ActorAddress::Resource {
+                    target: collaboration::Target::Pull { number },
+                },
+                &RepositoryAuthor {
+                    issuer: result_text(row, 2)?,
+                    subject: result_text(row, 3)?,
+                    name: result_text(row, 5)?,
+                },
+            )?;
+            let owns_pull = input.actor.authority == author.authority;
             let state = if publishing {
                 EntryState::Publishing
             } else if !window.contains(&number) {
@@ -152,22 +163,27 @@ mod tests {
 
     const BRANCH: &str = "refs/heads/main";
 
-    fn author() -> RepositoryAuthor {
-        RepositoryAuthor {
-            issuer: "https://identity.test".into(),
-            subject: "writer".into(),
-            name: "Writer".into(),
+    fn author() -> RepositoryActor {
+        RepositoryActor {
+            authority: crate::auth::ActorAuthority::Account {
+                account: Uuid::from_u128(1),
+            },
+            attribution: RepositoryAuthor {
+                issuer: "https://identity.test".into(),
+                subject: "writer".into(),
+                name: "Writer".into(),
+            },
         }
     }
 
     async fn seed_queue(
         cell: &crate::cells::RepositoryCell,
-        actor: &RepositoryAuthor,
+        actor: &RepositoryActor,
         count: u64,
     ) -> Vec<Uuid> {
         let base_oid = "a".repeat(40);
         let head_oid = "b".repeat(40);
-        let account = Uuid::now_v7();
+        let account = actor.authority.account().unwrap();
         for pull in 1..=count {
             let opened = cell
                 .client
@@ -208,7 +224,7 @@ mod tests {
                             pull,
                             id,
                             account,
-                            actor: actor.clone(),
+                            actor: actor.attribution.clone(),
                             base_ref: BRANCH.into(),
                             head_ref: format!("refs/heads/feature-{pull}"),
                             head_repository: None,

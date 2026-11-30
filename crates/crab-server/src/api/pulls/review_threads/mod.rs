@@ -1,3 +1,4 @@
+use crate::cells::repository::RepositoryActor;
 use std::sync::Arc;
 
 use axum::{
@@ -21,7 +22,7 @@ use super::{current_branches, git::PullGit, storage as pull_storage};
 use crate::{
     api::{self, reactions},
     app::{self, Error, Result},
-    auth::{Identity, Principal},
+    auth::Principal,
     cells::repository::collaboration::Target,
     cells::repository::{
         CreatePullReviewThreadInput, GetReviewNavigation, PullReviewThreadListInput,
@@ -275,7 +276,7 @@ fn comparison_status(
 fn thread_view(
     authors: &crate::api::profiles::attribution::Authors,
     thread: &storage::PullReviewThread,
-    actor: &Identity,
+    actor: &RepositoryActor,
     can_reply: bool,
     can_resolve: bool,
     status: (bool, bool),
@@ -314,8 +315,8 @@ fn thread_view(
     })
 }
 
-fn same_author(left: &Identity, right: &Identity) -> bool {
-    left.issuer == right.issuer && left.subject == right.subject
+fn same_author(left: &RepositoryActor, right: &RepositoryActor) -> bool {
+    left.authority == right.authority
 }
 
 async fn current_blobs(
@@ -346,7 +347,7 @@ async fn list(
 ) -> Result<Json<Value>> {
     let repo = app::repository(&server, &principal, &(owner, name))?;
     let repo = repo.as_ref();
-    let actor = app::actor(&principal)?;
+    let actor = app::repository_actor(&principal)?;
     let pull = load_pull(&server, repo, app::number(id)?).await?;
     let comparison = comparison(&server, &principal, repo, &pull).await?;
     let path = params
@@ -379,7 +380,7 @@ async fn list(
             number: thread.number,
         })
         .collect();
-    let reactions = reactions::read(&server, repo, &actor, targets).await?;
+    let reactions = reactions::read(&server, repo, Some(&actor), targets).await?;
     let actors: Vec<_> = page
         .0
         .iter()
@@ -453,7 +454,7 @@ async fn detail(
 ) -> Result<Json<Value>> {
     let repo = app::repository(&server, &principal, &(owner, name))?;
     let repo = repo.as_ref();
-    let actor = app::actor(&principal)?;
+    let actor = app::repository_actor(&principal)?;
     let pull = load_pull(&server, repo, app::number(id)?).await?;
     let comparison = comparison(&server, &principal, repo, &pull).await?;
     let thread = storage::thread(&server, repo, pull.number, app::number(thread)?)
@@ -471,7 +472,7 @@ async fn detail(
     let reaction = reactions::one(
         &server,
         repo,
-        &actor,
+        Some(&actor),
         Target::PullThread {
             pull: pull.number,
             number: thread.number,
@@ -499,7 +500,7 @@ async fn detail(
 async fn prepare_thread(
     server: &Server,
     pull: u64,
-    actor: &Identity,
+    actor: &RepositoryActor,
     comparison: &Comparison,
     input: NewThread,
 ) -> Result<CreatePullReviewThreadInput> {
@@ -543,7 +544,7 @@ async fn prepare_thread(
     Ok(CreatePullReviewThreadInput {
         can_post_locked: false,
         pull,
-        author: actor.into(),
+        author: actor.clone(),
         submission_id: pull_storage::submission_id(&input.request_id)?,
         body: input.body,
         suggested_text: input.suggested_text,
@@ -567,7 +568,7 @@ async fn create(
     let repo = app::repository(&server, &principal, &(owner, name))?;
     let repo = repo.as_ref();
     let Json(input) = input?;
-    let actor = app::actor(&principal)?;
+    let actor = app::repository_actor(&principal)?;
     let pull = load_pull(&server, repo, app::number(id)?).await?;
     if pull.state != pull_storage::PullState::Open {
         return Err(Error::Invalid("Closed pull requests cannot be reviewed"));
@@ -597,7 +598,7 @@ async fn create(
         let reaction = reactions::one(
             &server,
             repo,
-            &actor,
+            Some(&actor),
             Target::PullThread {
                 pull: pull.number,
                 number: existing.number,
@@ -643,7 +644,7 @@ async fn create(
     let reaction = reactions::one(
         &server,
         repo,
-        &actor,
+        Some(&actor),
         Target::PullThread {
             pull: pull.number,
             number: thread.number,
@@ -683,7 +684,7 @@ async fn edit(
     if input.body.is_none() && input.suggested_text.is_none() && input.resolved.is_none() {
         return Err(Error::Invalid("A review thread update cannot be empty"));
     }
-    let actor = app::actor(&principal)?;
+    let actor = app::repository_actor(&principal)?;
     if let Some(body) = &input.body {
         validate_text(body, true)?;
     }
@@ -713,7 +714,7 @@ async fn edit(
     let reaction = reactions::one(
         &server,
         repo,
-        &actor,
+        Some(&actor),
         Target::PullThread {
             pull: pull.number,
             number: updated.number,

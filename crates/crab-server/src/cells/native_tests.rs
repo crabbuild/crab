@@ -1,50 +1,11 @@
 use super::{application::MutationIdentity, repository::*, *};
+use crate::tests::server::lose_responses;
 use cellar::sdk::{NodeOutcome, ShutdownMode};
 use std::sync::{
     Arc,
     atomic::{AtomicUsize, Ordering},
 };
 use uuid::Uuid;
-
-fn lose_responses(remaining: Arc<AtomicUsize>) -> Arc<dyn cellar::sdk::Application> {
-    let application = application::compiled().unwrap();
-    let cells = application.clone();
-    let mut registry = cellar::sdk::Registry::new(move |context, invocation| {
-        let application = application.clone();
-        let remaining = remaining.clone();
-        Box::pin(async move {
-            // Lose the reply after the actual Cell and its output durability gate
-            // succeed. A retry must recover the receipt, not apply another write.
-            let output = application.invoke(context.clone(), invocation).await?;
-            let lose_response = remaining
-                .try_update(Ordering::SeqCst, Ordering::SeqCst, |value| {
-                    value.checked_sub(1)
-                })
-                .is_ok();
-            if lose_response {
-                return Ok(cellar::sdk::Output::Http(
-                    cellar::sdk::http::Response::new(503, "response lost", vec![])
-                        .into_http(&context)?,
-                ));
-            }
-            Ok(output)
-        })
-    });
-    for class in [
-        repository::CLASS,
-        directory::CLASS,
-        organization::CLASS,
-        tenant::CLASS,
-    ] {
-        let cells = cells.clone();
-        registry = registry
-            .cell(class, move |context, identity| {
-                cells.create_cell(context, identity)
-            })
-            .unwrap();
-    }
-    Arc::new(registry)
-}
 
 #[tokio::test(flavor = "multi_thread")]
 async fn lost_mutation_response_replays_the_durable_receipt_once() {
@@ -115,10 +76,15 @@ fn issue() -> CreateIssueInput {
     CreateIssueInput {
         metadata: Default::default(),
         submission_id: [1; 16],
-        author: RepositoryAuthor {
-            issuer: "https://identity.test".into(),
-            subject: "alice".into(),
-            name: "Alice".into(),
+        author: RepositoryActor {
+            authority: crate::auth::ActorAuthority::Account {
+                account: Uuid::from_u128(1),
+            },
+            attribution: RepositoryAuthor {
+                issuer: "https://identity.test".into(),
+                subject: "alice".into(),
+                name: "Alice".into(),
+            },
         },
         title: "Durable Cellar issue".into(),
         body: "Survives a complete node restart".into(),

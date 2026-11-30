@@ -3,7 +3,7 @@ use crab_remote_git::{ContentClassification, EntryKind, GitPath};
 use super::*;
 use crate::cells::{
     Address,
-    directory::{IdentityKey, ResolveHandles, validate_handle},
+    directory::{ResolveHandleAccounts, validate_handle},
     repository::ListLabels,
 };
 
@@ -50,7 +50,7 @@ pub(super) struct Rules {
 #[derive(Default)]
 struct Selection {
     labels: HashSet<u64>,
-    authors: Vec<IdentityKey>,
+    authors: Vec<crate::auth::ActorAuthority>,
 }
 
 pub(super) struct Section {
@@ -78,9 +78,7 @@ impl Rules {
 impl Selection {
     fn matches(&self, pull: &MergedPullForRelease) -> bool {
         pull.label_ids.iter().any(|id| self.labels.contains(id))
-            || self.authors.iter().any(|actor| {
-                pull.author.issuer == actor.issuer && pull.author.subject == actor.subject
-            })
+            || self.authors.contains(&pull.author.authority)
     }
 }
 
@@ -262,17 +260,23 @@ impl Changelog {
 async fn resolve_handles(
     server: &Server,
     wanted: HashSet<String>,
-) -> Result<HashMap<String, IdentityKey>> {
+) -> Result<HashMap<String, crate::auth::ActorAuthority>> {
     if wanted.is_empty() {
         return Ok(HashMap::new());
     }
+    let local = if server.auth.is_none() {
+        crate::repository::access::authority_account(server, crate::auth::AccountAuthority::Local)
+            .await?
+    } else {
+        None
+    };
     let cells = server.cells().ok_or(Error::CellUnavailable)?;
     let names = wanted.into_iter().collect::<Vec<_>>();
     let mut handles = HashMap::new();
     for batch in names.chunks(64) {
         let identities = app::query_output(
             cells
-                .query::<ResolveHandles>(Address::Directory, None, batch.to_vec())
+                .query::<ResolveHandleAccounts>(Address::Directory, None, batch.to_vec())
                 .await,
         )?;
         if identities.len() != batch.len() {
@@ -285,7 +289,16 @@ async fn resolve_handles(
                 .iter()
                 .cloned()
                 .zip(identities)
-                .filter_map(|(name, identity)| identity.map(|identity| (name, identity))),
+                .filter_map(|(name, account)| {
+                    account.map(|account| {
+                        let authority = if Some(account) == local {
+                            crate::auth::ActorAuthority::Local
+                        } else {
+                            crate::auth::ActorAuthority::Account { account }
+                        };
+                        (name, authority)
+                    })
+                }),
         );
     }
     Ok(handles)

@@ -429,8 +429,8 @@ async fn pull_requirements_layer_classic_and_matching_rulesets_at_publication() 
 #[tokio::test(flavor = "multi_thread")]
 async fn conversation_resolution_guards_new_and_pending_merges() {
     use crate::cells::repository::{
-        MergeMethod, PullMerge, PullMergeTransition, RepositoryAuthor, TransitionPullMerge,
-        TransitionPullMergeInput, TransitionPullMergeOutcome,
+        MergeMethod, PullMerge, PullMergeTransition, TransitionPullMerge, TransitionPullMergeInput,
+        TransitionPullMergeOutcome,
     };
 
     let h = Harness::new(false).await;
@@ -553,11 +553,7 @@ async fn conversation_resolution_guards_new_and_pending_merges() {
     let merge_id = Uuid::now_v7();
     let merge = PullMerge {
         request_id: *merge_id.as_bytes(),
-        author: RepositoryAuthor {
-            issuer: h.provider.issuer.clone(),
-            subject: "alice-id".into(),
-            name: "Alice".into(),
-        },
+        author: h.repository_actor("alice-id", "Alice").await,
         method: MergeMethod::FastForward,
         pull_version: detail["version"].as_u64().unwrap(),
         base_oid: base.clone(),
@@ -575,6 +571,19 @@ async fn conversation_resolution_guards_new_and_pending_merges() {
         .unwrap()
         .repository(h.server.repositories.values()[0].id)
         .unwrap();
+    let reserved = cell
+        .client
+        .command::<crate::cells::repository::ReservePullMerge>(
+            &cell.target,
+            crate::app::mutation_identity().unwrap(),
+            crate::cells::repository::ReservePullMergeInput { pull: 1, merge },
+        )
+        .await
+        .unwrap()
+        .output;
+    let crate::cells::repository::ReservePullMergeOutcome::Reserved(merge) = reserved else {
+        panic!("pending merge fixture must reserve its exact saved intent")
+    };
     let result = cell
         .client
         .command::<TransitionPullMerge>(
@@ -582,7 +591,7 @@ async fn conversation_resolution_guards_new_and_pending_merges() {
             crate::app::mutation_identity().unwrap(),
             TransitionPullMergeInput {
                 pull: 1,
-                merge,
+                merge: *merge,
                 transition: PullMergeTransition::Begin,
             },
         )

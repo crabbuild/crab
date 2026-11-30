@@ -54,6 +54,7 @@ async fn a_committed_branch_creation_recovers_after_its_head_moves() {
         },
         commit,
         actor: app::account(&principal).unwrap(),
+        authority: principal.actor_authority().unwrap(),
         target_epoch: target.ownership_epoch,
     };
     let cell = app::repository_cell(&h.server, &source).unwrap();
@@ -222,6 +223,7 @@ async fn browser_promotes_an_issue_branch_to_its_pull_and_closes_the_issue_on_me
         },
         commit: git::success(checkout.path(), &["rev-parse", "main"]).await,
         actor: app::account(&principal).unwrap(),
+        authority: principal.actor_authority().unwrap(),
         target_epoch: source.ownership_epoch,
     };
     let cell = app::repository_cell(&h.server, &source).unwrap();

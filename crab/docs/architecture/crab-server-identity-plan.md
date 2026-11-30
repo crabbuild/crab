@@ -144,6 +144,7 @@ leaves native ownership and review rules dependent on the login provider.
 | Review and queue identity | Pull reviews/decisions, reviewers, review requests/routing, pending/viewed review keys, merge/priority digests and search people/reviewer projections | Linking cannot enable self-approval, count one account twice, split its workload or retarget a queued submission; current tenant restrictions still apply |
 | Public attribution | `src/api/profiles/attribution/mod.rs` and roster/code-owner author construction | Account-based public links preserve recorded historical names; missing public profiles never trigger enrollment or email matching |
 | Explicit non-human authority | `src/auth/automation.rs`, `src/cells/repository/integrations.rs`, import principals and explicit local mode | Preserve the owning organization/integration/repository and independent service lifecycle; synthetic machine issuer/subjects are not imported as human Directory accounts |
+| Catalog membership audit | `src/catalog/audit/`, membership/team/visibility/departure/transfer/deletion writers and organization audit read/filter/export | Capture authority with the catalog effect; publish an immutable source-bound companion before advancing audit heads. Preserve shipped raw objects and require bounded explicit mapping/certification for retained history. Read profiles and actor filters by captured UUID, never a current provider lookup. |
 | Retained preparation | Existing SQL author columns, nested native documents and immutable mutation/submission receipts; `src/cells/repository/worker_accounts/mod.rs` already parses retained author shapes | A bounded explicit operator path binds original human origins to existing UUIDs, preserves non-author fields and receipts, refuses ambiguity and resumes after interruption |
 
 Paths in this table are relative to `crates/crab-server/`. This is a targeted
@@ -154,6 +155,18 @@ worker inspector unable to inspect its original input. Retained decoding belongs
 in preparation, not a second serving reader. Rebuild derived reviewer/search
 identities through their existing preparation owners; do not preserve a second
 provider-key authorization path.
+
+Catalog audit preparation includes every raw immutable object, orphan owner evidence,
+global-only history, organization heads and deleted repository history. A raw
+pending audit must first be drained by its original build; the current decoder
+accepts only captured authority. Tagged private-operator Local events can be
+explicitly qualified even when OIDC was configured, without inventing a historical
+Local Directory enrollment. Unmapped or ambiguous records block certification.
+Current-source companions remain canonical when raw provider strings collide.
+The resource inventory uses a new format/key and requires this audit certificate;
+older inventory bytes remain preserved and cannot enable serving. Same-source
+restart is required; portable cross-root/transport restore stays closed until
+Phase 5 supplies canonical-owner-preserving migration across all affected domains.
 
 Qualification must include existing-UUID preparation, verified-link ownership
 continuity, cross-account denial, self-review refusal, attachment/edit-history
@@ -235,6 +248,38 @@ does not prove managed account or tenant isolation.
    become platform-wide account authentication after identity linking.
 5. Update login/account UI and generated contracts. Publish only allowed login
    connections; show disabled/provider-failed outcomes without claiming success.
+
+### Runtime cutover sequence
+
+The first packet replaces the existing configured platform login with its
+explicitly prepared native connection. Additional and tenant connections remain
+inactive until their own binding and scope gates pass. Connection drafts alone
+never select a login client.
+
+| Owner | Required implementation and proof |
+| --- | --- |
+| `auth/mod.rs`, `auth/http/mod.rs`, `auth/state.rs` | Separate application origin/key/session storage from provider resolution. Replace global provider dispatch and callback exchange together. Strict flows bind connection/config revision, issuer/client/callback, owner, purpose and initiating session; sessions retain binding revision/incarnation, authentication time and trust scope. Disabled/replaced connections refuse before code exchange and on subsequent session use. |
+| Directory/Tenant connection owners | Commit tested snapshots, activate/disable revisions and audit in the owning Cell. Test proof must match the exact registration, callback, secret version and qualified outbound endpoints. Native claim and tenant update remain restartable cross-Cell operations. Startup must not discover every tenant provider. |
+| Directory identity owner | Require completed initial-source preparation; use connection-qualified bindings for verified login. Remove runtime `RegisterAccounts(issuer,subject)` fallback. Browser linking requires fresh platform proof and a target-provider verification bound to the initiating account/session; email never merges accounts. |
+| Account lifecycle, groups and credentials | Only the prepared original connection can cite retained original-client SCIM/group evidence. Equal issuer/subject under another connection cannot inherit it. PAT/S3/Git issuance and validation need qualified provenance or explicit retained-state refusal; UUID suspension stays independent. |
+| Repository/organization and account admission | Before tenant connection activation, enforce authenticating tenant scope on repository, organization and fork paths. Deny personal/private-other-tenant access and unrestricted credential issuance from tenant sessions. Profile, identity-link and platform-account changes require platform authority. Linking never widens session trust. |
+| Login/account UI | Publish only redacted allowed choices, with disabled/provider-failure outcomes and safe returns. Browser input cannot choose issuer, endpoints or owner. Preserve captured account-owned Project work across sign-in changes. |
+
+OIDC library verification covers signatures, issuer, audience, expiry and nonce;
+caller policy still owns authorized-party, authentication time and assurance.
+Preserve these checks during refactoring. Mix-up protection needs the expected
+authorization-response issuer or distinct registered callback URIs verified
+against the saved flow; state alone is insufficient. Provider discovery and all
+resolved endpoint addresses must satisfy installation outbound policy before
+activation. See [OIDC ID-token validation](https://openid.net/specs/openid-connect-core-1_0.html#IDTokenValidation),
+[OAuth mix-up defenses](https://www.rfc-editor.org/rfc/rfc9700.html#section-4.4.2)
+and [GitHub OAuth flow](https://docs.github.com/en/apps/oauth-apps/building-oauth-apps/authorizing-oauth-apps).
+
+Use controlled OIDC/GitHub HTTP servers and real native Cells for local acceptance:
+callback-once races across replicas, restart, disable/revise before callback with
+zero token exchanges, invalid claims/PKCE/returns, same subject on unrelated
+connections, lifecycle/group isolation, and actual repository effects. Live
+GitHub/Okta deployment evidence remains a separate qualification gate.
 
 ### Acceptance
 

@@ -84,10 +84,13 @@ async fn organization_project_recovers_the_issue_after_the_repository_commits() 
                     project,
                     request_id,
                     actor_id: actor,
-                    actor: RepositoryAuthor {
-                        issuer: h.provider.issuer.clone(),
-                        subject: "alice-id".into(),
-                        name: "Alice".into(),
+                    actor: crate::cells::repository::RepositoryActor {
+                        authority: crate::auth::ActorAuthority::Account { account: actor },
+                        attribution: RepositoryAuthor {
+                            issuer: h.provider.issuer.clone(),
+                            subject: "alice-id".into(),
+                            name: "Alice".into(),
+                        },
                     },
                     title: title.into(),
                     body: "Track release work".into(),

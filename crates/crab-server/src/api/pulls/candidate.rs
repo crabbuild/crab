@@ -1,3 +1,4 @@
+use crate::auth::Identity;
 use std::sync::Arc;
 
 use axum::{
@@ -44,6 +45,8 @@ pub(super) fn routes() -> Router<Arc<Server>> {
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Input {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub witness: Option<crate::repository::publication_previews::Witness>,
     pub request_id: Uuid,
     pub version: u64,
     pub base_oid: String,
@@ -51,6 +54,19 @@ pub(super) struct Input {
     pub previous_oid: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub method: Option<MergeMethod>,
+}
+
+impl Input {
+    fn snapshot(&self) -> crate::repository::publication_previews::Snapshot<'_> {
+        crate::repository::publication_previews::Snapshot::Candidate {
+            request: self.request_id,
+            version: self.version,
+            base: &self.base_oid,
+            head: &self.head_oid,
+            previous: self.previous_oid.as_deref(),
+            method: self.method,
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -476,9 +492,10 @@ async fn detail(
     } else {
         None
     };
-    let preview = preview_tips
+    let mut preview = preview_tips
         .filter(|_| !linear_required || preview_method.is_some())
         .map(|(base, head)| Input {
+            witness: None,
             request_id: Uuid::now_v7(),
             version: pull.version,
             base_oid: base.clone(),
@@ -488,6 +505,19 @@ async fn detail(
                 .map(|candidate| candidate.oid.to_string()),
             method: preview_method,
         });
+    if let Some(input) = &mut preview {
+        let authority = app::repository_actor(&principal)?.authority;
+        input.witness = Some(
+            crate::repository::publication_previews::issue(
+                &server,
+                &repo,
+                authority,
+                number,
+                &input.snapshot(),
+            )
+            .await?,
+        );
+    }
     let effective = match (&queued, &tips) {
         (Some(state), Some((base, _))) if candidate.is_some() && queue_current => {
             prospective_base(&server, &repo, &repository, state, base)
@@ -562,6 +592,16 @@ async fn prepare(
 ) -> Result<Json<Value>> {
     let repo = app::repository(&server, &principal, &(owner, name))?;
     let number = app::number(number)?;
+    let authority = app::repository_actor(&principal)?.authority;
+    crate::repository::publication_previews::verify(
+        &server,
+        &repo,
+        authority,
+        number,
+        &input.snapshot(),
+        input.witness.as_ref(),
+    )
+    .await?;
     let commit = stage(
         &server,
         &principal,
@@ -620,7 +660,7 @@ pub(super) async fn stage(
     if queue.is_none() {
         auto_merge::require_direct_access(server, repo, number).await?;
     }
-    let actor = app::actor(principal)?;
+    let actor = app::repository_actor(principal)?;
     let seconds = input
         .request_id
         .get_timestamp()
@@ -638,29 +678,75 @@ pub(super) async fn stage(
         .map(crate::api::statuses::parse_oid)
         .transpose()?;
     let name = merge_candidate_ref(number);
-    let binding = (
-        "merge_candidate",
-        repo.id,
-        repo.identity.placement_generation(),
-        number,
-        &actor.issuer,
-        &actor.subject,
-        input,
-    );
-    let digest = match (queue, method) {
-        (Some(queue), MergeMethod::MergeCommit) => {
-            crab_metadata::receipts::publication_request_digest(&(binding, queue))
-        }
-        (Some(queue), method) => {
-            crab_metadata::receipts::publication_request_digest(&(binding, queue, method))
-        }
-        (None, _) => crab_metadata::receipts::publication_request_digest(&binding),
+    if job.is_some_and(|job| {
+        actor.authority
+            != crate::auth::ActorAuthority::Account {
+                account: job.account,
+            }
+    }) {
+        return Err(Error::MergePermission);
     }
-    .map_err(|error| merge::map_receive(error.into()))?;
-    let plan_id = crate::api::encode_hex(&crab_metadata::receipts::publication_plan_id(
-        &digest,
-        input.request_id.as_bytes(),
-    ));
+    let canonical = plan.map(|(job, prospective)| {
+        use crate::cells::repository::pull_auto_merge::candidate::Intent;
+        (
+            job,
+            Intent {
+                placement_generation: repo.identity.placement_generation(),
+                request: input.request_id,
+                version: input.version,
+                base: input.base_oid.clone(),
+                head: input.head_oid.clone(),
+                previous: input.previous_oid.clone(),
+                method,
+                order_revision: prospective.order_revision,
+            },
+        )
+    });
+    let plan_id = if let Some((job, intent)) = &canonical {
+        crate::cells::repository::pull_auto_merge::candidate::plan_id(
+            repo.id,
+            job.account,
+            number,
+            job.id,
+            intent,
+        )
+        .map_err(Error::Cell)?
+    } else {
+        let binding = (
+            "merge_candidate/authority-v2",
+            repo.id,
+            repo.identity.placement_generation(),
+            number,
+            actor.authority,
+            input.snapshot(),
+        );
+        let digest = crab_metadata::receipts::publication_request_digest(&binding)
+            .map_err(|error| merge::map_receive(error.into()))?;
+        crate::api::encode_hex(&crab_metadata::receipts::publication_plan_id(
+            &digest,
+            input.request_id.as_bytes(),
+        ))
+    };
+    if let Some((job, intent)) = canonical {
+        // Pin the exact native recipe before resolving a receipt or publishing.
+        // Missing retained freshness can only stop the old job for confirmation.
+        let saved = auto_merge::candidate_change(
+            server,
+            repo,
+            crate::cells::repository::pull_auto_merge::Change::PinCandidate(
+                crate::cells::repository::pull_auto_merge::candidate::Input {
+                    pull: number,
+                    job: job.id,
+                    intent,
+                    plan: plan_id.clone(),
+                },
+            ),
+        )
+        .await?;
+        if !saved {
+            return Err(Error::AutoMergeChanged);
+        }
+    }
     if let Some(receipt) = crab_metadata::capsule_protocol::resolve_capsule_plan_receipt(
         &repo.store,
         &repo.layout,
@@ -738,6 +824,7 @@ pub(super) async fn stage(
     } else {
         merge::message(method, "", number, &pull.head_ref)?
     };
+    let attribution = Identity::from(&actor.attribution);
     let mut plan = merge::build_merge_plan(
         &git,
         cancel,
@@ -745,7 +832,7 @@ pub(super) async fn stage(
         head,
         merge::tree::Strategy {
             method,
-            actor: &actor,
+            actor: &attribution,
             message: &message,
             seconds,
             allow_empty_rebase: false,

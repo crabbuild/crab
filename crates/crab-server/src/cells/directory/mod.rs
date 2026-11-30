@@ -24,7 +24,7 @@ pub(crate) use migration::{GetDirectoryState, MigrateDirectory};
 mod lookup;
 mod search;
 pub(crate) use search::{
-    CompleteHandles, MentionCandidate, MentionCandidates, MentionSearch, ResolveHandles,
+    CompleteHandles, MentionCandidate, MentionCandidates, MentionSearch, ResolveHandleAccounts,
     validate_handle_prefix,
 };
 pub(crate) mod notifications;
@@ -34,7 +34,7 @@ pub(crate) mod review_availability;
 pub(crate) mod saved_replies;
 pub(crate) use lookup::{
     AccountsExist, ActorSummary, LookupAccounts, LookupActors, LookupIdentities, LookupProfiles,
-    LookupRoutingIdentities, RoutingLookup,
+    LookupRoutingAccounts, RoutingLookup,
 };
 pub(crate) use profiles::{
     CreateProfile, CreateProfileInput, EditProfile, EditProfileInput, ProfileOutcome,
@@ -170,6 +170,7 @@ pub(in crate::cells) fn initialize(
         context.install_schema(include_str!("schema.sql"))?;
         context.install_schema(include_str!("accounts/schema.sql"))?;
         context.install_schema(include_str!("profiles/schema.sql"))?;
+        notifications::email::preparation::initialize(context)?;
     }
     let maintenance = matches!(
         (operation, mutation),
@@ -267,6 +268,20 @@ pub(in crate::cells) fn dispatch_read(
     input: Value,
 ) -> Result<Value> {
     match id {
+        notifications::email::GetConsent::ID => {
+            invoke_read::<notifications::email::GetConsent>(context, input)
+        }
+        notifications::email::preparation::GetState::ID => {
+            invoke_read::<notifications::email::preparation::GetState>(context, input)
+        }
+        notifications::email::preparation::Inspect::ID => {
+            invoke_read::<notifications::email::preparation::Inspect>(context, input)
+        }
+        #[cfg(test)]
+        notifications::email::preparation::tests::ReadOriginal::ID => {
+            invoke_read::<notifications::email::preparation::tests::ReadOriginal>(context, input)
+        }
+
         identities::preparation::Status::ID => {
             invoke_read::<identities::preparation::Status>(context, input)
         }
@@ -289,7 +304,7 @@ pub(in crate::cells) fn dispatch_read(
         <LookupAccounts as Read>::ID => invoke_read::<LookupAccounts>(context, input),
         <LookupProfiles as Read>::ID => invoke_read::<LookupProfiles>(context, input),
         <LookupIdentities as Read>::ID => invoke_read::<LookupIdentities>(context, input),
-        LookupRoutingIdentities::ID => invoke_read::<LookupRoutingIdentities>(context, input),
+        LookupRoutingAccounts::ID => invoke_read::<LookupRoutingAccounts>(context, input),
         review_availability::GetAvailability::ID => {
             invoke_read::<review_availability::GetAvailability>(context, input)
         }
@@ -303,7 +318,7 @@ pub(in crate::cells) fn dispatch_read(
         GetActor::ID => invoke_read::<GetActor>(context, input),
         GetDirectoryRevision::ID => invoke_read::<GetDirectoryRevision>(context, input),
         LookupActors::ID => invoke_read::<LookupActors>(context, input),
-        ResolveHandles::ID => invoke_read::<ResolveHandles>(context, input),
+        ResolveHandleAccounts::ID => invoke_read::<ResolveHandleAccounts>(context, input),
         CompleteHandles::ID => invoke_read::<CompleteHandles>(context, input),
         MentionCandidates::ID => invoke_read::<MentionCandidates>(context, input),
         notifications::List::ID => invoke_read::<notifications::List>(context, input),
@@ -348,6 +363,20 @@ pub(in crate::cells) fn dispatch_mutation(
     input: Value,
 ) -> Result<MutationResult<Value>> {
     match id {
+        notifications::email::preparation::Prepare::ID => {
+            invoke_mutation::<notifications::email::preparation::Prepare>(context, input)
+        }
+        #[cfg(test)]
+        notifications::email::preparation::tests::SeedPriorPreparation::ID => {
+            invoke_mutation::<notifications::email::preparation::tests::SeedPriorPreparation>(
+                context, input,
+            )
+        }
+        #[cfg(test)]
+        notifications::email::preparation::tests::SeedRetained::ID => invoke_mutation::<
+            notifications::email::preparation::tests::SeedRetained,
+        >(context, input),
+
         identities::preparation::Prepare::ID => {
             invoke_mutation::<identities::preparation::Prepare>(context, input)
         }

@@ -478,7 +478,7 @@ async fn set_branch_protections(
     if !principal.can_admin(repository.id) {
         return Err(Error::AdminPermission);
     }
-    app::actor(&principal)?;
+    app::attribution(&principal)?;
     Ok(Json(
         settings::replace(
             &server,
@@ -506,7 +506,7 @@ async fn set_archive(
     if input.repository != format!("{owner}/{name}") {
         return Err(Error::Input("Enter the full repository name to confirm"));
     }
-    app::actor(&principal)?;
+    app::attribution(&principal)?;
     Ok(Json(
         settings::replace_lifecycle(&server, repository, input.expected_version, input.archived)
             .await?,

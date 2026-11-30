@@ -89,7 +89,8 @@ impl Read for GetRollups {
             if result_u64_from_row(row, 0)? != head.version {
                 return Ok(None);
             }
-            let merged: Option<PullMerge> = storage::decode_optional_record(&row[1])?;
+            let merged: Option<PullMerge> =
+                storage::decode_optional_record(context, head.number, &row[1])?;
             // Filtered lists retain the search's immutable ref snapshot. A later
             // Git lookup could display rollups that no longer satisfy the filter.
             let selected = if let Some(epoch) = epoch {
@@ -158,7 +159,7 @@ fn reviews(context: &Transaction<'_>, pull: u64, oid: &str) -> crate::cells::Res
     // The canonical decision set has at most 96 qualified reviewers. Outstanding
     // requests use the maintained counter, never a scan of all past participants.
     let rows = context.query(
-        "SELECT state, commit_oid FROM repository_pull_review_decisions WHERE pull_number=?",
+        "SELECT r.state,r.commit_oid FROM repository_pull_actor_decisions d JOIN repository_pull_reviews r ON r.pull_number=d.pull_number AND r.number=d.review_number WHERE d.pull_number=? AND d.active=1",
         &[integer(pull)?],
     )?;
     for row in &rows.rows {

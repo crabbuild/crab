@@ -168,7 +168,7 @@ fn decode_json<T: DeserializeOwned>(decoder: &mut RecordDecoder<'_>) -> Result<T
     Ok(serde_json::from_slice(decoder.read_bytes()?)?)
 }
 
-impl StoredRecord for super::repository::PullMerge {
+impl StoredRecord for super::repository::StoredPullMerge {
     fn encode(&self, encoder: &mut RecordEncoder) -> Result<(), RecordError> {
         encode_json(self, encoder)
     }

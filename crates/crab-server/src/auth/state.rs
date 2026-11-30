@@ -442,6 +442,33 @@ impl Authentication {
 }
 
 impl AuthState {
+    /// Revalidates the exact browser parent and returns its durable lifecycle pins.
+    pub(super) async fn session_issuance(
+        &self,
+        session: &Session,
+    ) -> Result<Option<(u64, u64)>, AuthError> {
+        if !session.active() {
+            return Ok(None);
+        }
+        let Some(checked) = self.session_check(session.session_key, None).await.await else {
+            return Ok(None);
+        };
+        if !session.active()
+            || checked.expires_at <= now_epoch()?
+            || checked.account != session.account
+            || checked.identity != session.identity
+            || checked.csrf != session.csrf
+            || checked.expires_at != session.expires_at
+            || checked.groups != session.groups
+        {
+            return Ok(None);
+        }
+        Ok(Some((
+            checked.account_revision,
+            checked.provisioning_revision,
+        )))
+    }
+
     async fn session_check(
         &self,
         session_key: Key,
@@ -518,6 +545,8 @@ impl AuthState {
             return None;
         }
         Some(Arc::new(VerifiedSession {
+            account_revision: record.account_revision,
+            provisioning_revision: record.provisioning_revision,
             account: record.account,
             identity: record.identity,
             groups: super::oidc::groups(record.groups).ok()?,

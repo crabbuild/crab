@@ -237,7 +237,7 @@ async fn ensure_handle_available(server: &Server, handle: &str, organization: Uu
     }
     let resolved_users = app::query_output(
         cells
-            .query::<crate::cells::directory::ResolveHandles>(
+            .query::<crate::cells::directory::ResolveHandleAccounts>(
                 Address::Directory,
                 None,
                 vec![handle.to_owned()],

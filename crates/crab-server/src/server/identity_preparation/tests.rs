@@ -112,7 +112,7 @@ async fn catalog_refresh_cannot_release_pending_imports_and_durable_certificatio
     let (status, certificate) = request(&h.server, "PUT", endpoint, input.clone()).await;
     assert_eq!(status, StatusCode::OK, "{certificate}");
     assert_eq!(certificate["phase"]["state"], "verifying");
-    let restored = Preparation::new(true, false, true);
+    let restored = Preparation::new(true, false, true, true);
     restored.refresh(&h.server).await;
     assert!(!restored.ready());
     h.server.preparation.set_catalog(false);
@@ -184,7 +184,7 @@ async fn catalog_refresh_cannot_release_pending_imports_and_durable_certificatio
 async fn a_readiness_probe_waits_for_the_certificate_operation_before_reopening() {
     let h = Harness::new(false).await;
     {
-        let guard = h.server.preparation.import_work.lock().await;
+        let guard = h.server.preparation.work.lock().await;
         h.server.preparation.set_imports(false);
         let refresh = h.server.preparation.refresh(&h.server);
         tokio::pin!(refresh);

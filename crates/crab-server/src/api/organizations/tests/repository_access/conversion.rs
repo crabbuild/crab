@@ -1,10 +1,7 @@
 use super::*;
 use crate::{
     RepositoryAccess,
-    catalog::{
-        MembershipActor,
-        membership_changes::{Begin, DepartureGrants, Pending},
-    },
+    catalog::membership_changes::{Begin, DepartureGrants, Pending},
     cells::{
         Address,
         directory::{IdentityKey, RegisterAccounts},
@@ -303,10 +300,7 @@ async fn recovery_clears_an_already_finalized_conversion_exactly_once() {
                         teams: Default::default(),
                     },
                 ],
-                actor: MembershipActor {
-                    issuer: "urn:crab:local".into(),
-                    subject: "operator".into(),
-                },
+                actor: crate::catalog::AccountActor::local(),
             },
             &f.h.server.cancellation,
         )

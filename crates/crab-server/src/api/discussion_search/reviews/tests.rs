@@ -15,16 +15,8 @@ async fn reviewer_filters_resolve_public_handles_and_current_accounts() {
     let root = "/api/repos/team/private";
     let repo = h.server.repositories.values()[0].id;
     let client = h.server.cells().unwrap();
-    let author = RepositoryAuthor {
-        issuer: h.provider.issuer.clone(),
-        subject: "alice-id".into(),
-        name: "Alice".into(),
-    };
-    let reviewer = RepositoryAuthor {
-        issuer: h.provider.issuer.clone(),
-        subject: "bob-id".into(),
-        name: "Bob".into(),
-    };
+    let author = h.repository_actor("alice-id", "Alice").await;
+    let reviewer = h.repository_actor("bob-id", "Bob").await;
     client
         .command::<CreatePull>(
             repo,
@@ -367,11 +359,7 @@ async fn real_git_review_transitions_filter_both_list_kinds_with_consistent_roll
                 review_teams: Vec::new(),
                 pull: 1,
                 submission_id: *uuid::Uuid::now_v7().as_bytes(),
-                author: RepositoryAuthor {
-                    issuer: h.provider.issuer.clone(),
-                    subject: "carol-id".into(),
-                    name: "Carol".into(),
-                },
+                author: h.repository_actor("carol-id", "Carol").await,
                 state: ReviewState::Approved,
                 body: String::new(),
                 commit_oid: advanced.clone(),

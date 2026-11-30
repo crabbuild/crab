@@ -24,7 +24,7 @@ pub(super) async fn get(
     State(server): State<Arc<Server>>,
     Extension(principal): Extension<Principal>,
 ) -> Result<Json<Settings>> {
-    let identity = app::account(&principal)?;
+    let identity = crate::api::notifications::account(&server, &principal).await?;
     let configured = server.email.is_some();
     let preference = if configured {
         let cells = server.cells().ok_or(Error::CellUnavailable)?;
@@ -54,7 +54,7 @@ pub(super) async fn set(
     Extension(principal): Extension<Principal>,
     Json(Change { enabled, version }): Json<Change>,
 ) -> Result<Json<Settings>> {
-    let identity = app::account(&principal)?;
+    let identity = crate::api::notifications::account(&server, &principal).await?;
     if server.email.is_none() {
         return Err(Error::Invalid(
             "Email notifications are unavailable on this server",
@@ -67,7 +67,7 @@ pub(super) async fn set(
                 Address::Directory,
                 app::mutation_identity()?,
                 PreferenceChange {
-                    identity,
+                    account: identity,
                     enabled,
                     version,
                 },

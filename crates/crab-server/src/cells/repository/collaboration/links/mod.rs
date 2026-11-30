@@ -1,8 +1,8 @@
+use crate::cells::repository::{RepositoryActor, actors};
 use serde::{Deserialize, Serialize};
 
 use super::super::{
-    Mutation, MutationResult, Read, RepositoryAuthor, Transaction, advance_revision, settings,
-    validate_author, validate_number,
+    Mutation, MutationResult, Read, Transaction, advance_revision, settings, validate_number,
 };
 use super::{Page, Subject, SubjectKind, SubjectSummary, Target, activity, next_version};
 
@@ -114,7 +114,7 @@ pub(crate) struct Selection {
     pub pair: Pair,
     pub active: bool,
     pub version: u64,
-    pub actor: RepositoryAuthor,
+    pub actor: RepositoryActor,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub closes_on_merge: Option<bool>,
 }
@@ -142,7 +142,8 @@ impl Mutation for SetLink {
         if settings::archived(context)? {
             return Ok(MutationResult::Rejected(Outcome::Archived));
         }
-        validate_author(&input.actor)?;
+        actors::ensure_ready(context)?;
+        actors::validate(&input.actor)?;
         if input.version > super::super::MAX_NUMBER {
             return Err(crate::cells::Error::Invalid(
                 "linked work version is invalid",

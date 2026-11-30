@@ -86,7 +86,7 @@ impl ImportAccount {
         } else {
             None
         };
-        let identity = app::actor(principal).map_err(|_| ImportError::NotFound)?;
+        let identity = app::attribution(principal).map_err(|_| ImportError::NotFound)?;
         Ok(Self {
             identity,
             actor,

@@ -1,18 +1,24 @@
 use super::*;
 use crate::cells::RepositoryCell;
+use crate::cells::repository::RepositoryActor;
 use crate::cells::repository::collaboration::{
     Subject, Target,
-    activity::{self, ListActivity, Query},
+    activity::{self, ListActivity, OwnedEvent, Query},
     lifecycle::{PrepareLifecycleInput, PrepareLifecycleOutcome},
 };
 use crate::tests::server as fixtures;
 use uuid::Uuid;
 
-fn actor() -> RepositoryAuthor {
-    RepositoryAuthor {
-        issuer: "https://identity.test".into(),
-        subject: "alice".into(),
-        name: "Alice".into(),
+fn actor() -> RepositoryActor {
+    RepositoryActor {
+        authority: crate::auth::ActorAuthority::Account {
+            account: uuid::Uuid::from_u128(1),
+        },
+        attribution: RepositoryAuthor {
+            issuer: "https://identity.test".into(),
+            subject: "alice".into(),
+            name: "Alice".into(),
+        },
     }
 }
 fn cell(server: &crate::server::Server) -> RepositoryCell {
@@ -89,7 +95,7 @@ async fn change(cell: &RepositoryCell, pull: &PullRecord, state: Option<PullStat
 async fn metadata(cell: &RepositoryCell, number: u64) -> PullLifecycle {
     read::<GetPullDetail>(cell, number).await.unwrap().lifecycle
 }
-async fn history(cell: &RepositoryCell, number: u64) -> Vec<Event> {
+async fn history(cell: &RepositoryCell, number: u64) -> Vec<OwnedEvent> {
     read::<ListActivity>(
         cell,
         Query {
@@ -125,7 +131,10 @@ async fn closure_survives_edits_and_rejections_while_reopening_clears_it() {
         UpdatePullOutcome::Conflict
     );
     let mut denied = update(&edited, Some(PullState::Open));
-    denied.actor.subject = "other".into();
+    denied.actor.attribution.subject = "other".into();
+    denied.actor.authority = crate::auth::ActorAuthority::Account {
+        account: Uuid::from_u128(2),
+    };
     assert_eq!(
         write::<UpdatePull>(&cell, denied).await,
         UpdatePullOutcome::Forbidden
@@ -142,7 +151,7 @@ async fn closure_survives_edits_and_rejections_while_reopening_clears_it() {
         history(&cell, 1)
             .await
             .iter()
-            .filter(|event| event.action == Action::Closed)
+            .filter(|event| event.event.action == Action::Closed)
             .count(),
         2
     );
@@ -205,9 +214,9 @@ async fn merge_completion_is_independent_of_reservation_edits_and_replay() {
     let event = history(&cell, 1)
         .await
         .into_iter()
-        .find(|event| event.action == Action::Merged)
+        .find(|event| event.event.action == Action::Merged)
         .unwrap();
-    assert_eq!(expected.merged_at_ms, Some(event.created_at));
+    assert_eq!(expected.merged_at_ms, Some(event.event.created_at));
     let edited = change(&cell, &done, None).await;
     write::<TransitionPullMerge>(&cell, complete).await;
     assert_eq!(metadata(&cell, 1).await, expected);
@@ -236,7 +245,7 @@ async fn merge_completion_is_independent_of_reservation_edits_and_replay() {
         history(&cell, 1)
             .await
             .iter()
-            .filter(|event| event.action == Action::Merged)
+            .filter(|event| event.event.action == Action::Merged)
             .count(),
         1
     );
@@ -304,6 +313,17 @@ async fn preparation_is_bounded_atomic_and_preserves_original_receipts_and_unkno
         bypass_rulesets: Vec::new(),
         tested_candidate: false,
     };
+    assert!(matches!(
+        write::<ReservePullMerge>(
+            &cell,
+            ReservePullMergeInput {
+                pull: third.number,
+                merge: merge.clone()
+            }
+        )
+        .await,
+        ReservePullMergeOutcome::Reserved(_)
+    ));
     for transition in [PullMergeTransition::Begin, PullMergeTransition::Complete] {
         write::<TransitionPullMerge>(
             &cell,
@@ -388,11 +408,11 @@ async fn preparation_is_bounded_atomic_and_preserves_original_receipts_and_unkno
     );
     let event = events
         .iter()
-        .find(|event| event.action == Action::Closed)
+        .find(|event| event.event.action == Action::Closed)
         .unwrap();
     assert_eq!(
         metadata(&cell, 1).await.closed_at_ms,
-        Some(event.created_at)
+        Some(event.event.created_at)
     );
     assert_eq!(metadata(&cell, 2).await, PullLifecycle::default());
     assert_eq!(history(&cell, 1).await, events);

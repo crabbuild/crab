@@ -354,19 +354,23 @@ impl CatalogStore {
             let incoming =
                 super::audit::Scope::for_record(new, super::audit::Action::TransferredIn);
             document.advance_transfer()?;
-            document.queue_membership_audit(MembershipAuditEvent {
-                id: Uuid::now_v7(),
-                outside_grants: None,
-                repository_id: Some(repository),
-                actor: actor.identity,
-                previous_members_digest: previous,
-                new_members_digest: digest,
-                repository_version: document.version,
-                occurred_at: u64::try_from(now_ms / 1_000)
-                    .map_err(|_| CatalogError::Invalid("system clock is before epoch"))?,
-                previous: document.membership_audit_head.clone(),
-                organizations: outgoing.into_iter().chain(incoming).collect(),
-            });
+            let authority = actor.authority;
+            document.queue_membership_audit(
+                MembershipAuditEvent {
+                    id: Uuid::now_v7(),
+                    outside_grants: None,
+                    repository_id: Some(repository),
+                    actor: actor.identity,
+                    previous_members_digest: previous,
+                    new_members_digest: digest,
+                    repository_version: document.version,
+                    occurred_at: u64::try_from(now_ms / 1_000)
+                        .map_err(|_| CatalogError::Invalid("system clock is before epoch"))?,
+                    previous: document.membership_audit_head.clone(),
+                    organizations: outgoing.into_iter().chain(incoming).collect(),
+                },
+                authority,
+            );
             document.normalize();
         } else {
             document.advance_transfer()?;

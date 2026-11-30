@@ -4,12 +4,9 @@ use crate::{
     auth::Principal,
     cells::{
         Address, MutationIdentity,
-        directory::{
-            IdentityKey,
-            notifications::{
-                Action, Changed, CheckSelection, Position, Selected, Selection, SetState,
-                SetStateInput, State, validate_selection,
-            },
+        directory::notifications::{
+            Action, Changed, CheckSelection, Position, Selected, Selection, SetState,
+            SetStateInput, State, validate_selection,
         },
     },
     server::Server,
@@ -38,7 +35,7 @@ pub(super) async fn single(
     input: std::result::Result<Json<StateRequest>, JsonRejection>,
 ) -> Result<Json<State>> {
     let Json(input) = input.map_err(Error::Body)?;
-    let identity = app::account(&principal)?;
+    let identity = crate::api::notifications::account(&server, &principal).await?;
     let mut states = apply(
         &server,
         &principal,
@@ -78,7 +75,7 @@ pub(super) async fn bulk(
     input: std::result::Result<Json<BulkRequest>, JsonRejection>,
 ) -> Result<Json<BulkResult>> {
     let Json(input) = input.map_err(Error::Body)?;
-    let identity = app::account(&principal)?;
+    let identity = crate::api::notifications::account(&server, &principal).await?;
     let mutation = batch_identity(&identity, input.request_id, input.issued_at_ms)?;
     let items = apply(
         &server,
@@ -93,7 +90,7 @@ pub(super) async fn bulk(
 }
 
 fn batch_identity(
-    identity: &IdentityKey,
+    identity: &Uuid,
     request_id: Uuid,
     issued_at_ms: i64,
 ) -> Result<MutationIdentity> {
@@ -103,9 +100,9 @@ fn batch_identity(
     let expires_at_ms = issued_at_ms + 24 * 60 * 60 * 1_000;
     // Scope client-generated submission IDs to the signed-in account. The
     // Directory's existing receipt checks the exact payload on every replay.
-    let mut digest = blake3::Hasher::new_derive_key("crab notification bulk submission v1");
+    let mut digest = blake3::Hasher::new_derive_key("crab notification bulk submission v2");
     digest.update(request_id.as_bytes());
-    digest.update(&serde_json::to_vec(identity)?);
+    digest.update(identity.as_bytes());
     let mut bytes = [0; 16];
     bytes.copy_from_slice(&digest.finalize().as_bytes()[..16]);
     Ok(MutationIdentity {
@@ -118,7 +115,7 @@ fn batch_identity(
 async fn apply(
     server: &Server,
     principal: &Principal,
-    identity: IdentityKey,
+    identity: Uuid,
     mutation: MutationIdentity,
     items: Vec<Selected>,
     action: Action,
@@ -133,7 +130,7 @@ async fn apply(
                 Address::Directory,
                 None,
                 Selection {
-                    identity: identity.clone(),
+                    account: identity,
                     items: items.clone(),
                 },
             )
@@ -155,7 +152,7 @@ async fn apply(
                 Address::Directory,
                 mutation,
                 SetStateInput {
-                    identity: identity.clone(),
+                    account: identity,
                     items,
                     action,
                 },
@@ -164,7 +161,7 @@ async fn apply(
     )?;
     authorize(server, principal, &identity, &repositories).await?;
     authorize_origins(server, principal, &origins).await?;
-    app::account(principal)?;
+    crate::api::notifications::account(server, principal).await?;
     result.ok_or(Error::PageChanged)
 }
 
@@ -186,7 +183,7 @@ async fn authorize_origins(
 async fn authorize(
     server: &Server,
     principal: &Principal,
-    identity: &IdentityKey,
+    identity: &Uuid,
     repositories: &BTreeSet<Uuid>,
 ) -> Result<()> {
     stream::iter(repositories.iter().copied())

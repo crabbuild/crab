@@ -16,7 +16,7 @@ use crate::{
     auth::Principal,
     cells::repository::collaboration::{
         Subject, SubjectKind,
-        activity::{Action, Event, ListActivity, Query as ActivityQuery},
+        activity::{Action, ListActivity, OwnedEvent, Query as ActivityQuery},
     },
     repository::Repository,
     server::Server,
@@ -76,12 +76,7 @@ async fn page(
             .await,
     )?
     .ok_or(Error::NotFound)?;
-    let authors = Authors::load(
-        server,
-        principal,
-        page.items.iter().map(|event| &event.actor),
-    )
-    .await?;
+    let authors = Authors::load(server, principal, page.items.iter()).await?;
     let sources = CommitSources::load(server, principal, &repo, page.items.iter()).await?;
     app::membership(server, principal, &repo).await?;
     let items = page
@@ -99,7 +94,7 @@ impl CommitSources {
         server: &Server,
         principal: &Principal,
         repo: &Repository,
-        events: impl Iterator<Item = &'a Event>,
+        events: impl Iterator<Item = &'a OwnedEvent>,
     ) -> Result<Self> {
         let mut sources = BTreeMap::new();
         for event in events {
@@ -134,7 +129,11 @@ impl CommitSources {
     }
 }
 
-pub(in crate::api) fn view(authors: &Authors, sources: &CommitSources, event: &Event) -> Value {
+pub(in crate::api) fn view(
+    authors: &Authors,
+    sources: &CommitSources,
+    event: &OwnedEvent,
+) -> Value {
     let mut action = json!(event.action);
     // The recorded commit belongs to an independently protected repository.
     // Always remove the native field before presenting either timeline.
@@ -155,7 +154,7 @@ pub(in crate::api) fn view(authors: &Authors, sources: &CommitSources, event: &E
         );
     }
     json!({"number":event.number,"target":event.target,"title":event.title,
-    "actor":authors.view(&event.actor),"action":action,"created_at":event.created_at})
+    "actor":authors.view(event),"action":action,"created_at":event.created_at})
 }
 
 async fn repository(

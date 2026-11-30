@@ -25,7 +25,7 @@ mod background;
 pub(crate) mod capacity;
 pub(crate) mod email;
 pub(crate) mod http;
-mod identity_preparation;
+pub(crate) mod identity_preparation;
 mod identity_source;
 pub(crate) mod management;
 pub(crate) mod mentions;
@@ -52,6 +52,7 @@ pub(crate) struct Server {
     pub(crate) shutdown_mode: tokio::sync::watch::Sender<cellar::sdk::ShutdownMode>,
     pub(crate) options: RepositoryOptions,
     pub(crate) cursor_key: [u8; 32],
+    pub(crate) publication_preview_key: [u8; 32],
     pub(crate) code_indexes: crate::repository::code_index::Cache,
     pub(crate) admission: Arc<Semaphore>,
     pub(crate) bulk_reads: Arc<Semaphore>,
@@ -100,6 +101,7 @@ impl Server {
             shutdown_mode: tokio::sync::watch::channel(cellar::sdk::ShutdownMode::Preserve).0,
             options: RepositoryOptions::default(),
             cursor_key: [0; 32],
+            publication_preview_key: [0; 32],
             code_indexes: Default::default(),
             admission: Arc::new(Semaphore::new(READ_ADMISSION_CAPACITY)),
             bulk_reads: Arc::new(Semaphore::new(BULK_READ_CAPACITY)),
@@ -119,7 +121,7 @@ impl Server {
             email: None,
             git_import: None,
             catalog: None,
-            preparation: identity_preparation::Preparation::new(true, true, true),
+            preparation: identity_preparation::Preparation::new(true, true, true, true),
             repository_setup: None,
             catalog_healthy: AtomicBool::new(false),
             node_healthy: AtomicBool::new(false),
@@ -161,6 +163,8 @@ impl Server {
                 self.cells()
                     .ok_or(crate::cells::Error::Unavailable)?
                     .initialize(id)
+                    .await?;
+                identity_preparation::resources::initialize_repository(catalog, id, pending)
                     .await?;
             }
             return Ok(());
@@ -304,18 +308,27 @@ pub async fn serve(config: Config) -> Result<()> {
         .zip(config.auth.as_ref())
         .map(|(settings, auth)| email::Sender::new(settings, &auth.public_url))
         .transpose()?;
-    let (webhook_signing_key, allow_private_webhook_http) = if let Some(auth) = &auth {
-        (auth.webhook_key().copied(), false)
-    } else {
-        let peer_key = std::fs::read(&config.cells.peer_private_key)?;
-        (
-            Some(blake3::derive_key(
-                "crab/local-outbound-webhook-key/v1",
-                &peer_key,
-            )),
-            true,
-        )
-    };
+    let (webhook_signing_key, publication_preview_key, allow_private_webhook_http) =
+        if let Some(auth) = &auth {
+            (
+                auth.webhook_key().copied(),
+                blake3::derive_key(
+                    "crab authenticated publication preview signing key v1",
+                    &auth.cursor_key(),
+                ),
+                false,
+            )
+        } else {
+            let peer_key = std::fs::read(&config.cells.peer_private_key)?;
+            (
+                Some(blake3::derive_key(
+                    "crab/local-outbound-webhook-key/v1",
+                    &peer_key,
+                )),
+                blake3::derive_key("crab local publication preview signing key v1", &peer_key),
+                true,
+            )
+        };
     let webhook_sender = Some(webhooks::Sender::new(
         &config.outbound_webhooks,
         webhook_signing_key,
@@ -437,6 +450,7 @@ pub async fn serve(config: Config) -> Result<()> {
         #[cfg(test)]
         cell_test_runtime: None,
         code_indexes: Default::default(),
+        publication_preview_key,
         cursor_key: auth
             .as_ref()
             .map(Authentication::cursor_key)
@@ -459,7 +473,7 @@ pub async fn serve(config: Config) -> Result<()> {
         email,
         git_import: Some(git_import::ImportContext::new(&config, public_address)),
         catalog: Some(catalog),
-        preparation: identity_preparation::Preparation::new(catalog_prepared, false, false),
+        preparation: identity_preparation::Preparation::new(catalog_prepared, false, false, false),
         repository_setup: Some(Arc::new(config.clone())),
         catalog_healthy: AtomicBool::new(catalog_prepared),
         node_healthy: AtomicBool::new(false),

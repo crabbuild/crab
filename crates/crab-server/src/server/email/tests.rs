@@ -32,7 +32,7 @@ async fn organization_invitation_mail_requires_a_current_offer_and_opt_in() {
     .error_for_status()
     .unwrap();
     assert!(
-        invitations::reconcile(&cells, None)
+        invitations::reconcile(&h.server, &cells, None)
             .await
             .unwrap()
             .is_none()
@@ -52,8 +52,12 @@ async fn organization_invitation_mail_requires_a_current_offer_and_opt_in() {
     .await
     .error_for_status()
     .unwrap();
-    invitations::reconcile(&cells, None).await.unwrap();
-    invitations::reconcile(&cells, None).await.unwrap();
+    invitations::reconcile(&h.server, &cells, None)
+        .await
+        .unwrap();
+    invitations::reconcile(&h.server, &cells, None)
+        .await
+        .unwrap();
     assert!(tick(&h).await);
     assert!(!tick(&h).await);
     let sent = messages.lock().await;
@@ -67,9 +71,9 @@ async fn organization_invitation_mail_requires_a_current_offer_and_opt_in() {
     h.close().await;
 }
 
-type Messages = Arc<Mutex<Vec<(String, Value)>>>;
+pub(in crate::server) type Messages = Arc<Mutex<Vec<(String, Value)>>>;
 
-async fn test_provider() -> (Url, Messages, JoinHandle<()>) {
+pub(in crate::server) async fn test_provider() -> (Url, Messages, JoinHandle<()>) {
     async fn receive(
         State(messages): State<Messages>,
         headers: HeaderMap,
@@ -518,6 +522,99 @@ async fn email_worker_delivers_one_private_transfer_alert_to_the_verified_recipi
     assert!(!text.contains("private-destination-name"));
     assert!(!text.contains(&offer.to_string()));
     drop(sent);
+    receiver.abort();
+    h.close().await;
+}
+
+#[tokio::test]
+async fn original_client_scim_deactivation_refuses_queued_mail_without_global_account_suspension() {
+    use crate::tests::http::TEST_SCIM_TOKEN;
+    let (endpoint, messages, receiver) = test_provider().await;
+    let h = Harness::with_scim_notification_email(endpoint).await;
+    let mut bob_resource = String::new();
+    for (external, username) in [
+        ("alice-id", "alice@example.test"),
+        ("bob-id", "bob@example.test"),
+    ] {
+        let response = h.http.post(format!("{}/scim/v2/Users", h.origin)).bearer_auth(TEST_SCIM_TOKEN)
+            .json(&json!({"schemas":["urn:ietf:params:scim:schemas:core:2.0:User"],"externalId":external,"userName":username,"active":true})).send().await.unwrap();
+        assert_eq!(response.status(), StatusCode::CREATED);
+        let resource: Value = response.json().await.unwrap();
+        if external == "bob-id" {
+            bob_resource = resource["id"].as_str().unwrap().into();
+        }
+    }
+    let alice = h.login().await;
+    let bob = member(&h, "bob@example.test", true).await;
+    let account: Uuid =
+        serde_json::from_value(h.json("/api/session", &bob).await["account"].clone()).unwrap();
+    handle(&h, &bob).await;
+    let preference = h.json(SETTINGS, &bob).await;
+    save(&h, &bob, true, &preference["version"]).await;
+    mention(&h, &alice, "Queued before original-client deactivation").await;
+    let disabled = h.http.patch(format!("{}/scim/v2/Users/{bob_resource}", h.origin)).bearer_auth(TEST_SCIM_TOKEN)
+        .json(&json!({"schemas":["urn:ietf:params:scim:api:messages:2.0:PatchOp"],"Operations":[{"op":"replace","path":"active","value":false}]})).send().await.unwrap();
+    assert_eq!(disabled.status(), StatusCode::OK);
+    assert!(
+        !h.server
+            .auth
+            .as_ref()
+            .unwrap()
+            .account_state(account)
+            .await
+            .unwrap()
+            .suspended
+    );
+    assert!(tick(&h).await);
+    assert!(messages.lock().await.is_empty());
+    let consent = h
+        .server
+        .cells()
+        .unwrap()
+        .query::<GetConsent>(Address::Directory, None, account)
+        .await
+        .unwrap()
+        .output
+        .unwrap();
+    assert_eq!(consent.identity.subject, "bob-id");
+    assert_eq!(h.json("/api/session", &bob).await["authenticated"], false);
+    receiver.abort();
+    h.close().await;
+}
+
+#[tokio::test]
+async fn closing_preparation_pauses_mail_claim_and_resume_uses_the_original_provider_key() {
+    let (endpoint, messages, receiver) = test_provider().await;
+    let h = Harness::with_notification_email(false, endpoint).await;
+    let alice = h.login().await;
+    let bob = member(&h, "bob@example.test", true).await;
+    let account: Uuid =
+        serde_json::from_value(h.json("/api/session", &bob).await["account"].clone()).unwrap();
+    handle(&h, &bob).await;
+    let settings = h.json(SETTINGS, &bob).await;
+    save(&h, &bob, true, &settings["version"]).await;
+    mention(&h, &alice, "Waiting for migration admission").await;
+    let inbox = h.json("/api/notifications", &bob).await;
+    let notice = inbox["items"][0]["updated"]["id"].as_str().unwrap();
+    h.server.preparation.set_catalog(false);
+    assert!(!tick(&h).await);
+    assert!(messages.lock().await.is_empty());
+    assert!(
+        h.server
+            .cells()
+            .unwrap()
+            .query::<MailPending>(Address::Directory, None, ())
+            .await
+            .unwrap()
+            .output
+    );
+    h.server.preparation.set_catalog(true);
+    assert!(tick(&h).await);
+    assert!(!tick(&h).await);
+    let messages = messages.lock().await;
+    assert_eq!(messages.len(), 1);
+    assert_eq!(messages[0].0, format!("crab-notice/{account}/{notice}"));
+    drop(messages);
     receiver.abort();
     h.close().await;
 }

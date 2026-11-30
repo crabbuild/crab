@@ -161,7 +161,7 @@ fn reports(context: &mut Transaction<'_>, oid: &str) -> crate::cells::Result<Che
     let mut names = BTreeSet::new();
     for run in runs.runs {
         // Runs are newest first. Updating an older run cannot replace a rerun.
-        let provider = integrations::github_connection(&run.author.issuer, &run.author.subject);
+        let provider = integrations::github_connection(run.author.authority);
         if !names.insert((provider, run.name.to_lowercase())) {
             continue;
         }

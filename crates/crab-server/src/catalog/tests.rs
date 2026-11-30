@@ -8,7 +8,8 @@ use super::*;
 mod read;
 
 fn catalog() -> CatalogStore {
-    let store = crab_storage::Store::new(Arc::new(InMemory::new()));
+    let store =
+        crab_storage::Store::new(Arc::new(InMemory::new())).with_target_identity(rand::random());
     CatalogStore::new(StorageRoot::memory(store, "repositories"))
 }
 
@@ -56,7 +57,7 @@ async fn group_only_access_edits_are_audited_and_member_commands_preserve_them()
                 members: before.members,
                 groups: groups.clone(),
             },
-            actor(),
+            account_actor(),
             true,
         )
         .await
@@ -117,7 +118,7 @@ async fn membership_requires_current_revision_and_final_admin_without_writes() {
                     members: vec![admin()],
                     groups: vec![]
                 },
-                actor(),
+                account_actor(),
                 true
             )
             .await,
@@ -133,7 +134,7 @@ async fn membership_requires_current_revision_and_final_admin_without_writes() {
                     members: vec![],
                     groups: vec![]
                 },
-                actor(),
+                account_actor(),
                 true
             )
             .await,
@@ -175,7 +176,10 @@ async fn pending_audit_survives_crash_and_later_mutation_keeps_chain() {
         .await
         .unwrap();
     document.membership_audit_head = None;
-    document.pending_membership_audit = Some(event.clone().into());
+    document.pending_membership_audit = Some(audit::CapturedAudit {
+        event: event.clone().into(),
+        authority: AccountAuthority::Local,
+    });
     assert!(catalog.write_document(&document, etag).await.unwrap());
     let mut member = admin();
     member.name = "Alice renamed".into();
@@ -188,7 +192,7 @@ async fn pending_audit_survives_crash_and_later_mutation_keeps_chain() {
                 members: vec![member],
                 groups: vec![],
             },
-            actor(),
+            account_actor(),
             true,
         )
         .await
@@ -220,8 +224,9 @@ async fn pending_audit_survives_crash_and_later_mutation_keeps_chain() {
 }
 
 #[tokio::test]
-async fn membership_audit_chain_survives_storage_root_relocation() {
-    let store = crab_storage::Store::new(Arc::new(InMemory::new()));
+async fn membership_audit_raw_chain_remains_relative_after_storage_root_relocation() {
+    let store =
+        crab_storage::Store::new(Arc::new(InMemory::new())).with_target_identity(rand::random());
     let source = CatalogStore::new(StorageRoot::memory(store.clone(), "repositories/source"));
     source
         .create_repository(
@@ -801,7 +806,7 @@ async fn repository_prefixes_cannot_alias_or_enter_server_state() {
 }
 
 #[tokio::test]
-async fn organization_audit_retains_each_side_of_a_transfer_and_survives_root_restore() {
+async fn organization_audit_preserves_transfer_scopes_and_refuses_unprepared_root_restore() {
     let catalog = catalog();
     let former = Uuid::now_v7();
     let current = Uuid::now_v7();
@@ -831,7 +836,7 @@ async fn organization_audit_retains_each_side_of_a_transfer_and_survives_root_re
                 id: former,
                 teams: vec![],
             },
-            actor(),
+            account_actor(),
         )
         .await
         .unwrap();
@@ -893,8 +898,37 @@ async fn organization_audit_retains_each_side_of_a_transfer_and_survives_root_re
             .unwrap();
     }
 
-    let (snapshot, _) = restored.load_snapshot().await.unwrap();
-    let outgoing = restored
+    let (restored_snapshot, _) = restored.load_snapshot().await.unwrap();
+    for organization in [former, current] {
+        assert!(
+            restored
+                .organization_audit_entry(&restored_snapshot, organization, shared)
+                .await
+                .is_err()
+        );
+    }
+    for path in [former_history.path(), shared.path()] {
+        assert_eq!(
+            catalog
+                .root
+                .store
+                .get_with_etag_bounded(&catalog.root.path(&path), MAX_CATALOG_BYTES)
+                .await
+                .unwrap()
+                .0,
+            restored
+                .root
+                .store
+                .get_with_etag_bounded(&restored.root.path(&path), MAX_CATALOG_BYTES)
+                .await
+                .unwrap()
+                .0,
+        );
+    }
+    // Raw backup bytes are portable; their physical-source authority is not.
+    // Transfer history remains qualified on the original source, with no adoption.
+    let (snapshot, _) = catalog.load_snapshot().await.unwrap();
+    let outgoing = catalog
         .organization_audit_entry(&snapshot, former, shared)
         .await
         .unwrap();
@@ -910,7 +944,7 @@ async fn organization_audit_retains_each_side_of_a_transfer_and_survives_root_re
             Some(former_history)
         )
     );
-    let incoming = restored
+    let incoming = catalog
         .organization_audit_entry(&snapshot, current, shared)
         .await
         .unwrap();
@@ -926,13 +960,13 @@ async fn organization_audit_retains_each_side_of_a_transfer_and_survives_root_re
             None
         )
     );
-    let old = restored
+    let old = catalog
         .organization_audit_entry(&snapshot, former, former_history)
         .await
         .unwrap();
     assert_eq!(old.previous, None);
     assert!(
-        restored
+        catalog
             .organization_audit_entry(&snapshot, current, former_history)
             .await
             .is_err()

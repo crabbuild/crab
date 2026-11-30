@@ -25,9 +25,9 @@ pub(super) fn insert_pull_statement(record: &PullRecord) -> crate::cells::Result
         vec![
             integer(record.number)?,
             SqlValue::Blob(record.create_submission_id.to_vec()),
-            SqlValue::Text(record.author.issuer.clone()),
-            SqlValue::Text(record.author.subject.clone()),
-            SqlValue::Text(record.author.name.clone()),
+            SqlValue::Text(record.author.attribution.issuer.clone()),
+            SqlValue::Text(record.author.attribution.subject.clone()),
+            SqlValue::Text(record.author.attribution.name.clone()),
             SqlValue::Text(record.title.clone()),
             SqlValue::Text(record.body.clone()),
             SqlValue::Integer(i64::from(record.state.code())),
@@ -60,12 +60,12 @@ pub(super) fn update_pull_row(
     Ok(())
 }
 
-fn optional_record<T: StoredRecord>(value: &Option<T>) -> crate::cells::Result<SqlValue> {
+fn optional_record(value: &Option<PullMerge>) -> crate::cells::Result<SqlValue> {
     match value {
         Some(value) => {
             let mut encoder = RecordEncoder::new(128 * 1024)
                 .map_err(|_| crate::cells::Error::Invalid("repository pull value is too large"))?;
-            value
+            StoredPullMerge::from(value)
                 .encode(&mut encoder)
                 .map_err(|_| crate::cells::Error::Invalid("repository pull value is too large"))?;
             Ok(SqlValue::Blob(encoder.finish()))
@@ -74,20 +74,22 @@ fn optional_record<T: StoredRecord>(value: &Option<T>) -> crate::cells::Result<S
     }
 }
 
-pub(super) fn decode_optional_record<T: StoredRecord>(
+pub(super) fn decode_optional_record(
+    context: &Transaction<'_>,
+    pull: u64,
     value: &SqlValue,
-) -> crate::cells::Result<Option<T>> {
+) -> crate::cells::Result<Option<PullMerge>> {
     match value {
         SqlValue::Null => Ok(None),
         SqlValue::Blob(bytes) => {
             let mut decoder = RecordDecoder::new(bytes, 128 * 1024)
                 .map_err(|_| crate::cells::Error::Invalid("repository pull value is invalid"))?;
-            let value = T::decode(&mut decoder)
+            let value = StoredPullMerge::decode(&mut decoder)
                 .map_err(|_| crate::cells::Error::Invalid("repository pull value is invalid"))?;
             decoder
                 .finish()
                 .map_err(|_| crate::cells::Error::Invalid("repository pull value is invalid"))?;
-            Ok(Some(value))
+            Ok(Some(merge::owned(context, pull, value)?))
         }
         _ => Err(crate::cells::Error::Invalid(
             "repository pull value is invalid",
@@ -103,7 +105,7 @@ pub(in crate::cells::repository) fn load_pull(
     context: &Transaction<'_>,
     number: u64,
 ) -> crate::cells::Result<Option<PullRecord>> {
-    let result = context.sql(&SqlBatch { statements: vec![statement(pull_select(), vec![integer(number)?]), statement("SELECT review_number, author_issuer, author_subject, author_name, state, commit_oid FROM repository_pull_review_decisions WHERE pull_number = ? ORDER BY review_number", vec![integer(number)?])] })?;
+    let result = context.sql(&SqlBatch { statements: vec![statement(pull_select(), vec![integer(number)?]), statement("SELECT r.number, r.author_issuer, r.author_subject, r.author_name, r.state, r.commit_oid, d.authority, d.authority_key, EXISTS(SELECT 1 FROM repository_pull_review_dismissals x WHERE x.pull_number=d.pull_number AND x.review_number=d.review_number) FROM repository_pull_actor_decisions d LEFT JOIN repository_pull_reviews r ON r.pull_number=d.pull_number AND r.number=d.review_number WHERE d.pull_number = ? AND d.active = 1 ORDER BY r.number", vec![integer(number)?])] })?;
     result[0]
         .rows
         .first()
@@ -115,7 +117,7 @@ pub(super) fn load_pull_query(
     context: &Transaction<'_>,
     number: u64,
 ) -> crate::cells::Result<Option<PullRecord>> {
-    let result = context.sql(&SqlBatch { statements: vec![statement(pull_select(), vec![integer(number)?]), statement("SELECT review_number, author_issuer, author_subject, author_name, state, commit_oid FROM repository_pull_review_decisions WHERE pull_number = ? ORDER BY review_number", vec![integer(number)?])] })?;
+    let result = context.sql(&SqlBatch { statements: vec![statement(pull_select(), vec![integer(number)?]), statement("SELECT r.number, r.author_issuer, r.author_subject, r.author_name, r.state, r.commit_oid, d.authority, d.authority_key, EXISTS(SELECT 1 FROM repository_pull_review_dismissals x WHERE x.pull_number=d.pull_number AND x.review_number=d.review_number) FROM repository_pull_actor_decisions d LEFT JOIN repository_pull_reviews r ON r.pull_number=d.pull_number AND r.number=d.review_number WHERE d.pull_number = ? AND d.active = 1 ORDER BY r.number", vec![integer(number)?])] })?;
     result[0]
         .rows
         .first()
@@ -140,10 +142,37 @@ fn pull_from_rows(
         .iter()
         .map(|decision| {
             let review = result_u64_from_row(decision, 0)?;
+            let state = ReviewState::from_code(result_u64_from_row(decision, 4)?)?;
+            if state == ReviewState::Commented || result_u64_from_row(decision, 8)? != 0 {
+                return Err(crate::cells::Error::Invalid(
+                    "Comment-only or dismissed review cannot own a current decision",
+                ));
+            }
             Ok(PullReviewDecision {
                 review,
-                author: author_from_row(decision, 1)?,
-                state: ReviewState::from_code(result_u64_from_row(decision, 4)?)?,
+                author: {
+                    let actor = actors::load(
+                        context,
+                        &actors::ActorAddress::Resource {
+                            target: collaboration::Target::PullReview {
+                                pull: number,
+                                number: review,
+                            },
+                        },
+                        &author_from_row(decision, 1)?,
+                    )?;
+                    let authority: crate::auth::ActorAuthority =
+                        serde_json::from_slice(result_blob(decision, 6)?)?;
+                    if actor.authority != authority
+                        || actors::identity(authority)?.as_slice() != result_blob(decision, 7)?
+                    {
+                        return Err(crate::cells::Error::Invalid(
+                            "Review decision ownership is inconsistent",
+                        ));
+                    }
+                    actor
+                },
+                state,
                 commit_oid: result_text(decision, 5)?,
                 comparison: comparisons.get(&review).cloned(),
             })
@@ -153,7 +182,13 @@ fn pull_from_rows(
         draft: readiness::load(context, number)? == PullReadiness::Draft,
         number,
         create_submission_id: submission,
-        author: author_from_row(row, 2)?,
+        author: actors::load(
+            context,
+            &actors::ActorAddress::Resource {
+                target: collaboration::Target::Pull { number },
+            },
+            &author_from_row(row, 2)?,
+        )?,
         title: result_text(row, 5)?,
         body: result_text(row, 6)?,
         state: PullState::from_code(result_u64_from_row(row, 7)?)?,
@@ -165,8 +200,8 @@ fn pull_from_rows(
         head_oid: result_text(row, 11)?,
         label_ids: decode_label_ids(result_blob(row, 12)?)?,
         assignees: assignments::decode(result_blob(row, 13)?)?,
-        merge_pending: decode_optional_record(&row[14])?,
-        merge: decode_optional_record(&row[15])?,
+        merge_pending: decode_optional_record(context, number, &row[14])?,
+        merge: decode_optional_record(context, number, &row[15])?,
         review_decisions,
         version: result_u64_from_row(row, 16)?,
         created_at_ms: result_u64_from_row(row, 17)?,
@@ -244,16 +279,15 @@ pub(super) fn next_child_number(
 pub(super) fn pull_child_digest(
     domain: &[u8],
     pull: u64,
-    author: &RepositoryAuthor,
+    author: &RepositoryActor,
     body: &str,
     state: Option<u8>,
     oid: Option<&str>,
-) -> blake3::Hash {
+) -> crate::cells::Result<blake3::Hash> {
     let mut hasher = blake3::Hasher::new();
     hasher.update(domain);
     hasher.update(&pull.to_be_bytes());
-    hash_text(&mut hasher, &author.issuer);
-    hash_text(&mut hasher, &author.subject);
+    actors::hash(&mut hasher, author.authority)?;
     hash_text(&mut hasher, body);
     if let Some(state) = state {
         hasher.update(&[state]);
@@ -261,7 +295,7 @@ pub(super) fn pull_child_digest(
     if let Some(oid) = oid {
         hash_text(&mut hasher, oid);
     }
-    hasher.finalize()
+    Ok(hasher.finalize())
 }
 pub(super) fn next_version(value: u64) -> crate::cells::Result<u64> {
     value
@@ -298,7 +332,7 @@ pub(super) fn load_comment(
     result[0]
         .rows
         .first()
-        .map(|row| comment_from_row(row))
+        .map(|row| comment_from_row(context, row))
         .transpose()
 }
 pub(super) fn load_comment_query(
@@ -311,14 +345,26 @@ pub(super) fn load_comment_query(
     result[0]
         .rows
         .first()
-        .map(|row| comment_from_row(row))
+        .map(|row| comment_from_row(context, row))
         .transpose()
 }
-pub(super) fn comment_from_row(row: &[SqlValue]) -> crate::cells::Result<PullCommentRecord> {
+pub(super) fn comment_from_row(
+    context: &Transaction<'_>,
+    row: &[SqlValue],
+) -> crate::cells::Result<PullCommentRecord> {
     Ok(PullCommentRecord {
         pull: result_u64_from_row(row, 0)?,
         number: result_u64_from_row(row, 1)?,
-        author: author_from_row(row, 2)?,
+        author: actors::load(
+            context,
+            &actors::ActorAddress::Resource {
+                target: collaboration::Target::PullComment {
+                    pull: result_u64_from_row(row, 0)?,
+                    number: result_u64_from_row(row, 1)?,
+                },
+            },
+            &author_from_row(row, 2)?,
+        )?,
         body: result_text(row, 5)?,
         version: result_u64_from_row(row, 6)?,
         created_at_ms: result_u64_from_row(row, 7)?,
@@ -333,7 +379,7 @@ pub(super) fn load_review(
     result[0]
         .rows
         .first()
-        .map(|row| review_from_row(row))
+        .map(|row| review_from_row(context, row))
         .transpose()
 }
 pub(super) fn load_review_query(
@@ -346,14 +392,26 @@ pub(super) fn load_review_query(
     result[0]
         .rows
         .first()
-        .map(|row| review_from_row(row))
+        .map(|row| review_from_row(context, row))
         .transpose()
 }
-pub(super) fn review_from_row(row: &[SqlValue]) -> crate::cells::Result<PullReviewRecord> {
+pub(super) fn review_from_row(
+    context: &Transaction<'_>,
+    row: &[SqlValue],
+) -> crate::cells::Result<PullReviewRecord> {
     Ok(PullReviewRecord {
         pull: result_u64_from_row(row, 0)?,
         number: result_u64_from_row(row, 1)?,
-        author: author_from_row(row, 2)?,
+        author: actors::load(
+            context,
+            &actors::ActorAddress::Resource {
+                target: collaboration::Target::PullReview {
+                    pull: result_u64_from_row(row, 0)?,
+                    number: result_u64_from_row(row, 1)?,
+                },
+            },
+            &author_from_row(row, 2)?,
+        )?,
         body: result_text(row, 5)?,
         state: ReviewState::from_code(result_u64_from_row(row, 6)?)?,
         commit_oid: result_text(row, 7)?,
@@ -417,4 +475,113 @@ pub(super) fn bounded_child_page<T: Serialize>(
         .then(|| kept.last().map(&number))
         .flatten();
     Ok((kept, next))
+}
+
+pub(in crate::cells::repository) fn initialize_decisions(
+    context: &Transaction<'_>,
+) -> crate::cells::Result<()> {
+    context.install_schema(include_str!("decisions.sql"))
+}
+
+pub(in crate::cells::repository) fn prepare_decision(
+    context: &Transaction<'_>,
+    pull: u64,
+    review: u64,
+    actor: &RepositoryActor,
+) -> crate::cells::Result<()> {
+    actors::validate(actor)?;
+    let record = load_review(
+        context,
+        PullChildKey {
+            pull,
+            number: review,
+        },
+    )?
+    .ok_or(crate::cells::Error::SchemaUnavailable)?;
+    if record.author != *actor || record.state == ReviewState::Commented {
+        return Err(crate::cells::Error::Invalid(
+            "Review decision must match its exact bound review",
+        ));
+    }
+    let active = !decision_dismissed(context, pull, review)?;
+    let key = actors::identity(actor.authority)?;
+    let authority = serde_json::to_vec(&actor.authority)?;
+    let rows = context.query("SELECT authority,review_number,active FROM repository_pull_actor_decisions WHERE pull_number=? AND authority_key=?",&[integer(pull)?,SqlValue::Blob(key.to_vec())])?;
+    if let Some(row) = rows.rows.first() {
+        if result_blob(row, 0)? != authority {
+            return Err(crate::cells::Error::Invalid(
+                "Review decision authority key conflicts",
+            ));
+        }
+        let current = result_u64_from_row(row, 1)?;
+        if current > review
+            || current == review && result_u64_from_row(row, 2)? == u64::from(active)
+        {
+            return Ok(());
+        }
+    }
+    // Keep retirement at the latest review, so folding another provider alias
+    // cannot resurrect an older approval after the latest decision was dismissed.
+    // The provider tuple table remains immutable preparation input.
+    context.query("INSERT INTO repository_pull_actor_decisions(pull_number,authority_key,authority,review_number,active) VALUES (?,?,?,?,?) ON CONFLICT(pull_number,authority_key) DO UPDATE SET review_number=excluded.review_number,active=excluded.active",&[integer(pull)?,SqlValue::Blob(key.to_vec()),SqlValue::Blob(authority),integer(review)?,SqlValue::Integer(i64::from(active))])?;
+    Ok(())
+}
+
+pub(in crate::cells::repository) fn decision_ready(
+    context: &Transaction<'_>,
+    pull: u64,
+    review: u64,
+    authority: crate::auth::ActorAuthority,
+) -> crate::cells::Result<bool> {
+    validate_number(pull)?;
+    validate_number(review)?;
+    let original = load_review(
+        context,
+        PullChildKey {
+            pull,
+            number: review,
+        },
+    )?
+    .ok_or(crate::cells::Error::SchemaUnavailable)?;
+    if original.author.authority != authority || original.state == ReviewState::Commented {
+        return Ok(false);
+    }
+    let key = actors::identity(authority)?;
+    let rows = context.query("SELECT authority,review_number,active FROM repository_pull_actor_decisions WHERE pull_number=? AND authority_key=?",&[integer(pull)?,SqlValue::Blob(key.to_vec())])?;
+    let Some(row) = rows.rows.first() else {
+        return Ok(false);
+    };
+    if result_blob(row, 0)? != serde_json::to_vec(&authority)? {
+        return Ok(false);
+    }
+    let current = result_u64_from_row(row, 1)?;
+    let active = result_u64_from_row(row, 2)?;
+    if current < review
+        || active > 1
+        || (active == 1) == decision_dismissed(context, pull, current)?
+    {
+        return Ok(false);
+    }
+    let record = load_review(
+        context,
+        PullChildKey {
+            pull,
+            number: current,
+        },
+    )?
+    .ok_or(crate::cells::Error::SchemaUnavailable)?;
+    Ok(record.author.authority == authority && record.state != ReviewState::Commented)
+}
+
+fn decision_dismissed(
+    context: &Transaction<'_>,
+    pull: u64,
+    review: u64,
+) -> crate::cells::Result<bool> {
+    let rows = context.query("SELECT version FROM repository_pull_review_dismissals WHERE pull_number=? AND review_number=?",&[integer(pull)?,integer(review)?])?;
+    if let Some(row) = rows.rows.first() {
+        validate_number(result_u64_from_row(row, 0)?)?;
+        return Ok(true);
+    }
+    Ok(false)
 }

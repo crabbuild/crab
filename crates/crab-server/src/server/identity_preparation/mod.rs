@@ -1,3 +1,5 @@
+pub(crate) mod resources;
+
 use super::{Server, identity_source};
 use crate::{
     app,
@@ -14,29 +16,31 @@ pub(super) struct State {
     catalog: bool,
     imports: bool,
     accounts: bool,
+    resources: bool,
 }
 
 impl State {
     pub(super) fn ready(&self) -> bool {
-        self.catalog && self.imports && self.accounts
+        self.catalog && self.imports && self.accounts && self.resources
     }
 }
 
 pub(crate) struct Preparation {
     state: watch::Sender<State>,
-    import_work: Mutex<()>,
+    work: Mutex<()>,
 }
 
 impl Preparation {
-    pub(super) fn new(catalog: bool, imports: bool, accounts: bool) -> Self {
+    pub(super) fn new(catalog: bool, imports: bool, accounts: bool, resources: bool) -> Self {
         Self {
             state: watch::channel(State {
                 catalog,
                 imports,
                 accounts,
+                resources,
             })
             .0,
-            import_work: Mutex::new(()),
+            work: Mutex::new(()),
         }
     }
 
@@ -78,12 +82,48 @@ impl Preparation {
         });
     }
 
+    fn set_resources(&self, ready: bool) {
+        self.state.send_if_modified(|state| {
+            if state.resources == ready {
+                return false;
+            }
+            state.resources = ready;
+            true
+        });
+    }
+
+    pub(in crate::server) async fn resource_maintenance(
+        &self,
+        server: &Server,
+    ) -> app::Result<tokio::sync::MutexGuard<'_, ()>> {
+        let guard = self.work.lock().await;
+        if resources::admitted(server).await? {
+            return Err(app::Error::Invalid(
+                "Restart the aggregate resource inventory before changing a certified domain",
+            ));
+        }
+        self.set_resources(false);
+        Ok(guard)
+    }
+
+    pub(in crate::server) async fn certify_resources(
+        &self,
+        server: &Server,
+        input: resources::Advance,
+    ) -> app::Result<resources::Certificate> {
+        let _guard = self.work.lock().await;
+        self.set_resources(false);
+        let result = resources::advance(server, input).await;
+        self.refresh_locked(server).await;
+        result
+    }
+
     pub(in crate::server) async fn prepare_accounts(
         &self,
         server: &Server,
         input: crate::auth::accounts::preparation::Prepare,
     ) -> Result<Vec<crate::auth::accounts::preparation::Receipt>, crate::auth::AuthError> {
-        let _guard = self.import_work.lock().await;
+        let _guard = self.work.lock().await;
         let auth = server
             .auth
             .as_ref()
@@ -100,7 +140,7 @@ impl Preparation {
         server: &Server,
         input: crate::auth::accounts::preparation::Certify,
     ) -> Result<crate::auth::accounts::preparation::Certificate, crate::auth::AuthError> {
-        let _guard = self.import_work.lock().await;
+        let _guard = self.work.lock().await;
         let auth = server
             .auth
             .as_ref()
@@ -115,7 +155,7 @@ impl Preparation {
     pub(super) async fn refresh(&self, server: &Server) {
         // Probes and certificate writes share this lock. A pre-write storage
         // observation must not reopen the gate after certification closes it.
-        let _guard = self.import_work.lock().await;
+        let _guard = self.work.lock().await;
         self.refresh_locked(server).await;
     }
 
@@ -125,6 +165,17 @@ impl Preparation {
             None => true,
         };
         self.set_accounts(accounts);
+        let resources = match resources::admitted(server).await {
+            Ok(ready) => ready,
+            Err(error) => {
+                tracing::warn!(
+                    ?error,
+                    "resource identity preparation could not be verified"
+                );
+                false
+            }
+        };
+        self.set_resources(resources);
         let probe = async {
             let catalog = server
                 .catalog()
@@ -149,7 +200,7 @@ impl Preparation {
         server: &Server,
         input: Advance,
     ) -> Result<Certificate, Error> {
-        let _guard = self.import_work.lock().await;
+        let _guard = self.work.lock().await;
         if input.actor.is_nil() || !crate::catalog::identity::valid_reason(&input.reason) {
             return Err(Error::Invalid(
                 "Certification needs a registered operator and reason",

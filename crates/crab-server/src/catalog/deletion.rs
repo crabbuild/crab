@@ -228,26 +228,30 @@ impl CatalogDocument {
     fn queue_deletion_audit(
         &mut self,
         record: &CatalogRecord,
-        actor: MembershipActor,
+        actor: AccountActor,
         previous: String,
         action: audit::Action,
         now: u64,
     ) -> Result<(), CatalogError> {
         self.version = self.version.checked_add(1).ok_or(CatalogError::Conflict)?;
-        self.queue_membership_audit(MembershipAuditEvent {
-            id: Uuid::now_v7(),
-            outside_grants: None,
-            repository_id: Some(record.id),
-            actor,
-            previous_members_digest: previous,
-            new_members_digest: record.membership_digest()?,
-            repository_version: self.version,
-            occurred_at: now / 1_000,
-            previous: self.membership_audit_head.clone(),
-            organizations: audit::Scope::for_record(record, action)
-                .into_iter()
-                .collect(),
-        });
+        let authority = actor.authority;
+        self.queue_membership_audit(
+            MembershipAuditEvent {
+                id: Uuid::now_v7(),
+                outside_grants: None,
+                repository_id: Some(record.id),
+                actor: actor.identity,
+                previous_members_digest: previous,
+                new_members_digest: record.membership_digest()?,
+                repository_version: self.version,
+                occurred_at: now / 1_000,
+                previous: self.membership_audit_head.clone(),
+                organizations: audit::Scope::for_record(record, action)
+                    .into_iter()
+                    .collect(),
+            },
+            authority,
+        );
         Ok(())
     }
 }
@@ -313,7 +317,7 @@ impl CatalogStore {
             .clone();
         document.queue_deletion_audit(
             &removed,
-            input.actor.identity,
+            input.actor,
             previous,
             audit::Action::Deleted,
             input.now,
@@ -384,7 +388,7 @@ impl CatalogStore {
         let digest = record.membership_digest()?;
         document.queue_deletion_audit(
             &record,
-            input.actor.identity,
+            input.actor,
             digest,
             audit::Action::Restored,
             input.now,

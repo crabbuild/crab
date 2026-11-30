@@ -9,10 +9,11 @@ const ACTIVE: &str = "ci/v1/connections";
 const MAX_CONNECTIONS: usize = 16;
 const DELIVERY_HISTORY_LIMIT: usize = 50;
 
-pub(crate) fn github_connection(issuer: &str, subject: &str) -> Option<Uuid> {
-    (issuer == ISSUER)
-        .then(|| Uuid::parse_str(subject).ok())
-        .flatten()
+pub(crate) fn github_connection(authority: crate::auth::ActorAuthority) -> Option<Uuid> {
+    match authority {
+        crate::auth::ActorAuthority::Integration { integration, .. } => Some(integration),
+        _ => None,
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
@@ -410,8 +411,7 @@ pub(super) fn required_connections(
                     "Required workflow result is missing",
                 ))?;
                 if detail.run.version != cursor.version
-                    || github_connection(&detail.run.author.issuer, &detail.run.author.subject)
-                        != Some(row.id)
+                    || github_connection(detail.run.author.authority) != Some(row.id)
                 {
                     return Err(crate::cells::Error::Invalid(
                         "Required workflow result changed outside its connection",
@@ -453,6 +453,7 @@ impl Mutation for Record {
         context: &mut Transaction<'_>,
         input: Report,
     ) -> crate::cells::Result<MutationResult<Reported>> {
+        actors::ensure_ready(context)?;
         use MutationResult::{Rejected, Success};
         let id = input.delivery.connection;
         let Some(connection) = connections(context)?.into_iter().find(|row| row.id == id) else {
@@ -547,10 +548,16 @@ impl Mutation for Record {
                 number: 0,
                 version: 0,
             };
-            let actor = RepositoryAuthor {
-                issuer: ISSUER.into(),
-                subject: id.to_string(),
-                name: "GitHub Actions".into(),
+            let actor = RepositoryActor {
+                authority: crate::auth::ActorAuthority::Integration {
+                    repository: actors::repository(context)?,
+                    integration: id,
+                },
+                attribution: RepositoryAuthor {
+                    issuer: ISSUER.into(),
+                    subject: id.to_string(),
+                    name: "GitHub Actions".into(),
+                },
             };
             let submission_id = *Uuid::now_v7().as_bytes();
             let detail = if let Some(current) = same_run {

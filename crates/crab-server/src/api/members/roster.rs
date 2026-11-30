@@ -1,10 +1,10 @@
 use crate::{
     app::{self, Error, Result},
-    auth::Principal,
+    auth::{ActorAuthority, Principal},
     cells::{
         Address,
         directory::{AccountsExist, ActorSummary, IdentityKey, LookupIdentities, LookupProfiles},
-        repository::RepositoryAuthor,
+        repository::{RepositoryActor, RepositoryAuthor},
     },
     repository::Repository,
     server::Server,
@@ -90,7 +90,7 @@ pub(in crate::api) async fn profiles(
     Ok(result)
 }
 pub(crate) struct Roster {
-    identities: BTreeMap<Uuid, RepositoryAuthor>,
+    identities: BTreeMap<Uuid, RepositoryActor>,
     pub items: Vec<Candidate>,
     pub membership: app::Membership,
 }
@@ -128,16 +128,22 @@ impl Roster {
                 .ok_or(Error::Conflict)?;
             let id = member.account;
             let profile = profiles.get(&id).cloned();
-            // Retained review/request records still carry qualified authors.
-            // UUID membership supplies eligibility; the immutable origin only
-            // addresses that historical projection until its explicit cutover.
+            // The current UUID grant supplies authority. Original identity
+            // fields remain attribution only and cannot address another owner.
             if let Some(origin) = &origins[position] {
                 identities.insert(
                     id,
-                    RepositoryAuthor {
-                        issuer: origin.issuer.clone(),
-                        subject: origin.subject.clone(),
-                        name: member.name.clone(),
+                    RepositoryActor {
+                        authority: if current.principal.is_local() {
+                            ActorAuthority::Local
+                        } else {
+                            ActorAuthority::Account { account: id }
+                        },
+                        attribution: RepositoryAuthor {
+                            issuer: origin.issuer.clone(),
+                            subject: origin.subject.clone(),
+                            name: member.name.clone(),
+                        },
                     },
                 );
             }
@@ -150,13 +156,14 @@ impl Roster {
             membership: current,
         })
     }
-    pub fn author(&self, id: Uuid) -> Option<&RepositoryAuthor> {
+    pub fn author(&self, id: Uuid) -> Option<&RepositoryActor> {
         self.identities.get(&id)
     }
-    pub fn candidate(&self, author: &RepositoryAuthor) -> Option<&Candidate> {
-        let id = self.identities.iter().find_map(|(id, bound)| {
-            (bound.issuer == author.issuer && bound.subject == author.subject).then_some(id)
-        })?;
+    pub fn candidate(&self, author: &RepositoryActor) -> Option<&Candidate> {
+        let id = self
+            .identities
+            .iter()
+            .find_map(|(id, bound)| (bound.authority == author.authority).then_some(id))?;
         self.items.iter().find(|candidate| candidate.id == *id)
     }
 }

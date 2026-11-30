@@ -1,11 +1,11 @@
 use super::*;
 
-pub(crate) struct ResolveHandles;
-impl Read for ResolveHandles {
+pub(crate) struct ResolveHandleAccounts;
+impl Read for ResolveHandleAccounts {
     const CLASS: &'static str = super::CLASS;
     const ID: u32 = 7;
     type Input = Vec<String>;
-    type Output = Vec<Option<IdentityKey>>;
+    type Output = Vec<Option<Uuid>>;
     fn execute(context: &mut Transaction<'_>, handles: Self::Input) -> Result<Self::Output> {
         if handles.len() > 64 {
             return Err(Error::Invalid("Handle resolution is limited to 64 names"));
@@ -17,18 +17,17 @@ impl Read for ResolveHandles {
             .iter()
             .map(|handle| {
                 let rows = context.query(
-                    "SELECT a.issuer, a.subject FROM account_origins a JOIN profiles p ON p.id = a.account_id WHERE p.handle = ?",
+                    "SELECT id FROM profiles WHERE handle = ?",
                     &[SqlValue::Text(handle.clone())],
                 )?;
                 match rows.rows.first().map(Vec::as_slice) {
                     None => Ok(None),
-                    Some([SqlValue::Text(issuer), SqlValue::Text(subject)]) => {
-                        let identity = IdentityKey {
-                            issuer: issuer.clone(),
-                            subject: subject.clone(),
-                        };
-                        identity.validate()?;
-                        Ok(Some(identity))
+                    Some([SqlValue::Blob(id)]) => {
+                        let id = Uuid::from_slice(id).map_err(Error::sdk)?;
+                        if id.is_nil() {
+                            return Err(Error::Invalid("Handle account is invalid"));
+                        }
+                        Ok(Some(id))
                     }
                     _ => Err(Error::Invalid("actor identity record is invalid")),
                 }

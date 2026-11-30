@@ -1,4 +1,4 @@
-use crate::cells::repository::{CreatePull, CreatePullInput, RepositoryAuthor};
+use crate::cells::repository::{CreatePull, CreatePullInput};
 use crate::tests::http::Harness;
 use axum::http::{StatusCode, header};
 use reqwest::Method;
@@ -18,11 +18,7 @@ async fn seed(h: &Harness, cookie: &str) {
                 metadata: Default::default(),
                 draft: false,
                 submission_id: *uuid::Uuid::now_v7().as_bytes(),
-                author: RepositoryAuthor {
-                    issuer: h.provider.issuer.clone(),
-                    subject: "alice-id".into(),
-                    name: "Alice".into(),
-                },
+                author: h.repository_actor("alice-id", "Alice").await,
                 title: "Related pull".into(),
                 body: "Private pull body".into(),
                 base_ref: "refs/heads/main".into(),

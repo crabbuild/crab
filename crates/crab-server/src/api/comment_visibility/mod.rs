@@ -58,7 +58,7 @@ async fn write(
         Change::Hide { reason } => Some(reason),
         Change::Unhide => None,
     };
-    let actor = app::actor(&principal)?;
+    let actor = app::repository_actor(&principal)?;
     let membership = app::membership(&server, &principal, &repo).await?;
     if !super::discussion_target::can_manage(&membership.principal, repo.id, target.subject().kind)
     {
@@ -72,7 +72,7 @@ async fn write(
                 app::mutation_identity()?,
                 minimization::Input {
                     target,
-                    actor: (&actor).into(),
+                    actor: actor.clone(),
                     version: input.version,
                     reason,
                 },

@@ -8,7 +8,7 @@ use crate::cells::repository::collaboration::{
 pub(crate) struct Input {
     pub number: u64,
     pub version: u64,
-    pub actor: RepositoryAuthor,
+    pub actor: RepositoryActor,
     pub plan_id: String,
     pub head_repository: Option<uuid::Uuid>,
     pub previous_ref: String,
@@ -32,7 +32,8 @@ impl Mutation for Switch {
         use MutationResult::{Rejected, Success};
         validate_number(input.number)?;
         validate_number(input.version)?;
-        validate_author(&input.actor)?;
+        actors::ensure_ready(context)?;
+        actors::validate(&input.actor)?;
         operations::validate_ref(&input.previous_ref)?;
         operations::validate_ref(&input.new_ref)?;
         validate_oid(&input.base_oid)?;

@@ -6,7 +6,7 @@ use uuid::Uuid;
 use crate::{
     app,
     cells::repository::{
-        RepositoryAuthor,
+        RepositoryActor, RepositoryAuthor,
         collaboration::{
             Target,
             reactions::{Kind, Outcome, Selection, SetReaction},
@@ -70,10 +70,15 @@ async fn a_move_preserves_paged_reactions_and_each_viewers_memberships() {
                         target: Target::Issue { number: 2 },
                         kind: Kind::ThumbsUp,
                         active: true,
-                        actor: RepositoryAuthor {
-                            issuer: h.provider.issuer.clone(),
-                            subject: format!("participant-{index}"),
-                            name: "Participant".into(),
+                        actor: RepositoryActor {
+                            authority: crate::auth::ActorAuthority::Account {
+                                account: Uuid::now_v7()
+                            },
+                            attribution: RepositoryAuthor {
+                                issuer: h.provider.issuer.clone(),
+                                subject: format!("participant-{index}"),
+                                name: "Participant".into(),
+                            },
                         },
                     },
                 )

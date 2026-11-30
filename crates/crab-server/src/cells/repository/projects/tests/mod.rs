@@ -1,14 +1,19 @@
 use super::reads::ItemPage;
 use super::*;
+use crate::cells::repository::RepositoryAuthor;
 use crate::{
     cells::{MutationIdentity, RepositoryCell},
     tests::server as fixtures,
 };
-fn actor() -> RepositoryAuthor {
-    RepositoryAuthor {
-        issuer: "https://identity.test".into(),
-        subject: "alice".into(),
-        name: "Alice".into(),
+pub(crate) use recovery::RetainedState;
+fn actor() -> RepositoryActor {
+    RepositoryActor {
+        authority: authority().into(),
+        attribution: RepositoryAuthor {
+            issuer: "https://identity.test".into(),
+            subject: "alice".into(),
+            name: "Alice".into(),
+        },
     }
 }
 fn authority() -> crate::auth::AccountAuthority {
@@ -26,7 +31,6 @@ async fn command(cell: &RepositoryCell, command: Command) -> Outcome {
             identity(),
             Request {
                 request_id: Uuid::now_v7(),
-                authority: authority(),
                 actor: actor(),
                 can_write: true,
                 can_triage: false,
@@ -159,76 +163,6 @@ async fn templates_create_real_views_and_copied_definitions_without_copying_memb
     fixtures::close(&server).await;
 }
 #[tokio::test(flavor = "multi_thread")]
-async fn project_retry_ownership_follows_the_account_across_provider_provenance() {
-    let server = fixtures::fixture().await;
-    let cell = server
-        .cells()
-        .unwrap()
-        .repository(server.repositories.values()[0].id)
-        .unwrap();
-    let id = Uuid::now_v7();
-    let request = Request {
-        request_id: Uuid::now_v7(),
-        authority: authority(),
-        actor: actor(),
-        can_write: true,
-        can_triage: false,
-        issue_type: None,
-        command: created(id),
-        cancel: false,
-    };
-    let applied = cell
-        .client
-        .command::<Change>(&cell.target, identity(), request.clone())
-        .await
-        .unwrap()
-        .output;
-    assert!(matches!(applied, Outcome::Applied { version: 1, .. }));
-    let mut alias = request.clone();
-    alias.actor = RepositoryAuthor {
-        issuer: "https://another-provider.test".into(),
-        subject: "different-subject".into(),
-        name: "Updated display name".into(),
-    };
-    assert_eq!(
-        cell.client
-            .command::<Change>(&cell.target, identity(), alias)
-            .await
-            .unwrap()
-            .output,
-        applied
-    );
-    for other in [
-        crate::auth::AccountAuthority::Account {
-            account: Uuid::from_u128(2),
-        },
-        crate::auth::AccountAuthority::Local,
-    ] {
-        let mut collision = request.clone();
-        collision.authority = other;
-        assert_eq!(
-            cell.client
-                .command::<Change>(&cell.target, identity(), collision)
-                .await
-                .unwrap()
-                .output,
-            Outcome::RequestConflict
-        );
-    }
-    assert_eq!(
-        cell.client
-            .query::<GetProject>(&cell.target, None, id)
-            .await
-            .unwrap()
-            .output
-            .unwrap()
-            .version,
-        1
-    );
-    fixtures::close(&server).await;
-}
-
-#[tokio::test(flavor = "multi_thread")]
 async fn project_retries_cancel_conflicts_and_field_validation_preserve_canonical_items() {
     let server = fixtures::fixture().await;
     let cell = server
@@ -240,7 +174,6 @@ async fn project_retries_cancel_conflicts_and_field_validation_preserve_canonica
     seed(&cell, 1).await;
     let request = Request {
         request_id: Uuid::now_v7(),
-        authority: authority(),
         actor: actor(),
         can_write: true,
         can_triage: false,

@@ -1,4 +1,5 @@
 use super::*;
+use crate::cells::repository::RepositoryActor;
 use crate::{
     cells::repository::{
         search::{Query, index, people::Binding},
@@ -12,11 +13,16 @@ use crate::{
 };
 use uuid::Uuid;
 
-fn actor(issuer: &str, subject: &str) -> RepositoryAuthor {
-    RepositoryAuthor {
-        issuer: issuer.into(),
-        subject: subject.into(),
-        name: "Recorded name".into(),
+fn actor(account: u128, issuer: &str, subject: &str) -> RepositoryActor {
+    RepositoryActor {
+        authority: crate::auth::ActorAuthority::Account {
+            account: uuid::Uuid::from_u128(account),
+        },
+        attribution: RepositoryAuthor {
+            issuer: issuer.into(),
+            subject: subject.into(),
+            name: "Recorded name".into(),
+        },
     }
 }
 async fn write<M: Mutation>(cell: &RepositoryCell, input: M::Input) -> M::Output {
@@ -33,7 +39,7 @@ async fn write<M: Mutation>(cell: &RepositoryCell, input: M::Input) -> M::Output
 async fn search(
     cell: &RepositoryCell,
     source: &str,
-    actor: &RepositoryAuthor,
+    actor: &RepositoryActor,
 ) -> index::Page<DiscussionSummary> {
     let query = Query::parse(Some(source)).unwrap();
     let people = query
@@ -41,7 +47,7 @@ async fn search(
         .into_iter()
         .map(|name| Binding {
             name,
-            identity: Some(super::super::people::identity(&actor.issuer, &actor.subject).unwrap()),
+            identity: Some(crate::cells::repository::actors::identity(actor.authority).unwrap()),
             account: None,
         })
         .collect();
@@ -166,12 +172,12 @@ async fn qualified_commenters_cover_all_sources_survive_rebuild_and_follow_sourc
         .unwrap()
         .repository(server.repositories.values()[0].id)
         .unwrap();
-    let owner = actor("https://a.test", "owner");
-    let issue_commenter = actor("https://a.test", "bob");
-    let pull_commenter = actor("https://b.test", "bob");
-    let reviewer = actor("https://a.test", "reviewer");
-    let thread_author = actor("https://a.test", "thread");
-    let reply_author = actor("https://a.test", "reply");
+    let owner = actor(1, "https://a.test", "owner");
+    let issue_commenter = actor(2, "https://a.test", "bob");
+    let pull_commenter = actor(3, "https://b.test", "bob");
+    let reviewer = actor(4, "https://a.test", "reviewer");
+    let thread_author = actor(5, "https://a.test", "thread");
+    let reply_author = actor(6, "https://a.test", "reply");
     for number in 1..=2 {
         assert!(matches!(
             write::<CreateIssue>(

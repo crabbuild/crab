@@ -119,10 +119,15 @@ async fn historical_choice_catalog_is_bounded_deduplicated_and_tracks_last_assig
         .unwrap()
         .repository(server.repositories.values()[0].id)
         .unwrap();
-    let actor = RepositoryAuthor {
-        issuer: "https://identity.test".into(),
-        subject: "author".into(),
-        name: "Author".into(),
+    let actor = RepositoryActor {
+        authority: crate::auth::ActorAuthority::Account {
+            account: uuid::Uuid::from_u128(1),
+        },
+        attribution: RepositoryAuthor {
+            issuer: "https://identity.test".into(),
+            subject: "author".into(),
+            name: "Author".into(),
+        },
     };
     for number in 1..=22 {
         cell.client

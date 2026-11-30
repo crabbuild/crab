@@ -1,8 +1,6 @@
-use super::{
-    Access, Entry, Filed, Inbox, Position, State, Thread, active_account, conversations, filing,
-};
+use super::{Access, Entry, Filed, Inbox, Position, State, Thread, conversations, filing};
 use crate::cells::directory::{
-    CLASS, Error, IdentityKey, Mutation, MutationResult, Read, Result, Transaction, advance,
+    CLASS, Error, Mutation, MutationResult, Read, Result, Transaction, advance,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -50,7 +48,7 @@ pub(crate) fn validate_selection(items: &[Selected]) -> std::result::Result<(), 
 
 #[derive(Deserialize, Serialize)]
 pub(crate) struct Selection {
-    pub identity: IdentityKey,
+    pub account: Uuid,
     pub items: Vec<Selected>,
 }
 
@@ -71,9 +69,8 @@ impl Read for CheckSelection {
 
     fn execute(context: &mut Transaction<'_>, input: Selection) -> Result<Self::Output> {
         validate_selection(&input.items).map_err(Error::Invalid)?;
-        let Some(actor) = active_account(context, input.identity)? else {
-            return Ok(vec![SelectionStatus::default(); input.items.len()]);
-        };
+        let actor = input.account;
+        crate::cells::directory::accounts::require(context, actor)?;
         let inboxes = Access::CHANNELS
             .into_iter()
             .map(|access| {
@@ -108,7 +105,7 @@ impl Read for CheckSelection {
 
 #[derive(Deserialize, Serialize)]
 pub(crate) struct SetStateInput {
-    pub identity: IdentityKey,
+    pub account: Uuid,
     pub items: Vec<Selected>,
     pub action: Action,
 }
@@ -132,9 +129,8 @@ impl Mutation for SetState {
         input: SetStateInput,
     ) -> Result<MutationResult<Self::Output>> {
         validate_selection(&input.items).map_err(Error::Invalid)?;
-        let Some(actor) = active_account(context, input.identity)? else {
-            return Ok(MutationResult::Rejected(None));
-        };
+        let actor = input.account;
+        crate::cells::directory::accounts::require(context, actor)?;
         let mut inboxes: Vec<_> = Access::CHANNELS
             .into_iter()
             .map(|access| {

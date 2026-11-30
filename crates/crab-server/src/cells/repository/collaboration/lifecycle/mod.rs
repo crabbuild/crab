@@ -202,7 +202,7 @@ pub(in crate::cells::repository) fn prepare(
         }
         // The canonical state and this latest transition share one native snapshot.
         // Missing historical events remain unknown; edit/reservation times are not proof.
-        recover(context, number, event.as_ref())?;
+        recover(context, number, event.as_ref().map(|owned| &owned.event))?;
         p.after = number;
         p.current = None;
         p.before = None;

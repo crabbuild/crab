@@ -2,7 +2,6 @@ use std::collections::BTreeSet;
 
 use super::*;
 use crate::catalog::{
-    MembershipActor,
     audit::Position,
     outside_removal::{Confirmed, Impact, MAX_COLLABORATORS},
 };
@@ -192,17 +191,14 @@ pub(super) async fn remove(
             return Err(Error::PageChanged);
         }
         let targets = targets(&snapshot, &selected).await?;
-        let identity = app::account(&principal)?;
+        let audit_actor = app::catalog_actor(&worker, &principal).await?;
         catalog
             .remove_outside_grants(
                 Confirmed {
                     position,
                     organization,
                     confirmation: plan.confirmation,
-                    actor: MembershipActor {
-                        issuer: identity.issuer,
-                        subject: identity.subject,
-                    },
+                    actor: audit_actor,
                     accounts: targets.accounts,
                 },
                 &cancel,

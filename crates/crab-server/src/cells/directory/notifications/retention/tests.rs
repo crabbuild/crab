@@ -4,12 +4,9 @@ use crate::{
     cells::{
         Address,
         application::Read,
-        directory::{
-            IdentityKey,
-            notifications::{
-                Action, Deliver, Delivery, Notice, Reason, Recipient, Selected, SetState,
-                SetStateInput, View,
-            },
+        directory::notifications::{
+            Action, Deliver, Delivery, Notice, Reason, Recipient, Selected, SetState,
+            SetStateInput, View,
         },
         repository::collaboration::Target,
     },
@@ -179,16 +176,13 @@ async fn expired_completion_retires_recent_copies_and_replays_without_destroying
         deliver(entry.clone(), Access::Direct).await;
     }
     let session = h.json("/api/session", &bob).await;
-    let identity = IdentityKey {
-        issuer: session["user"]["issuer"].as_str().unwrap().to_owned(),
-        subject: session["user"]["subject"].as_str().unwrap().to_owned(),
-    };
+    let account = serde_json::from_value(session["account"].clone()).unwrap();
     cells
         .command::<SetState>(
             Address::Directory,
             app::mutation_identity().unwrap(),
             SetStateInput {
-                identity,
+                account,
                 items: extra
                     .iter()
                     .map(|entry| Selected {

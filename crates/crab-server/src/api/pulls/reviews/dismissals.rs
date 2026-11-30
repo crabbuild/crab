@@ -27,7 +27,7 @@ async fn dismiss(
 ) -> Result<axum::response::Response> {
     let repo = app::repository(&server, &principal, &(owner, name))?;
     let Json(input) = input?;
-    let actor = app::actor(&principal)?;
+    let actor = app::repository_actor(&principal)?;
     let body = match app::body(&input.body, true) {
         Ok(()) => input.body,
         Err(error) => return Ok(write::rejected(error)),
@@ -76,7 +76,7 @@ async fn dismiss(
                                     submission_id,
                                     key,
                                     version,
-                                    actor: (&actor).into(),
+                                    actor: actor.clone(),
                                     body,
                                     can_write,
                                     can_admin: grant.principal.can_admin(repo.id),

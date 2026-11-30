@@ -353,3 +353,40 @@ async fn group_grant(h: &Harness, alice: &str, enabled: bool) {
     .error_for_status()
     .unwrap();
 }
+
+#[tokio::test]
+async fn closing_preparation_preserves_pending_notice_ids_until_delivery_resumes() {
+    let h = Harness::new(false).await;
+    let (alice, bob) = login(&h).await;
+    enroll_bob(&h, &bob).await;
+    let repo = h.server.repositories.values()[0].clone();
+    issue(&h, &alice, json!({"request_id":Uuid::now_v7(),"title":"Preserve queued identity","body":"Please review, @bob."})).await;
+    let cell = crate::app::repository_cell(&h.server, &repo).unwrap();
+    let before = cell
+        .client
+        .query::<super::Pending>(&cell.target, None, ())
+        .await
+        .unwrap()
+        .output;
+    let original = serde_json::to_value(&before).unwrap();
+    h.server.preparation.set_catalog(false);
+    super::drain_repository(&h.server, &repo).await.unwrap();
+    let paused = cell
+        .client
+        .query::<super::Pending>(&cell.target, None, ())
+        .await
+        .unwrap()
+        .output;
+    assert_eq!(serde_json::to_value(paused).unwrap(), original);
+    h.server.preparation.set_catalog(true);
+    super::drain_repository(&h.server, &repo).await.unwrap();
+    let inbox = h.json(INBOX, &bob).await;
+    assert_eq!(inbox["items"].as_array().unwrap().len(), 1);
+    assert!(
+        before
+            .discussions
+            .iter()
+            .any(|event| serde_json::json!(event.id) == inbox["items"][0]["updated"]["id"])
+    );
+    h.close().await;
+}

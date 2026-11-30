@@ -1,5 +1,5 @@
 use super::*;
-use crate::auth::Identity;
+use crate::auth::ActorAuthority;
 use crate::catalog::topics::valid_topic;
 use crate::cells::organization::properties::search::{MAX_TERMS, Term};
 
@@ -239,18 +239,13 @@ impl Query {
     pub(super) fn cursor_key(
         &self,
         server: &Server,
-        actor: Option<&Identity>,
+        actor: Option<&ActorAuthority>,
         scope: &Scope,
-    ) -> blake3::Hasher {
+    ) -> Result<blake3::Hasher> {
         let mut digest = blake3::Hasher::new_keyed(&server.cursor_key);
-        digest.update(b"crab-server.repository-browse.v1");
-        for value in [
-            actor.map_or(b"".as_slice(), |actor| actor.issuer.as_bytes()),
-            actor.map_or(b"".as_slice(), |actor| actor.subject.as_bytes()),
-            self.text.as_bytes(),
-        ] {
-            hash_field(&mut digest, value);
-        }
+        digest.update(b"crab-server.repository-browse.v2");
+        hash_field(&mut digest, &serde_json::to_vec(&actor)?);
+        hash_field(&mut digest, self.text.as_bytes());
         digest.update(scope.organization().unwrap_or_default().as_bytes());
         match scope {
             Scope::Public => {
@@ -302,7 +297,7 @@ impl Query {
                 digest.update(&[u8::from(exclude)]);
             }
         }
-        digest
+        Ok(digest)
     }
 }
 

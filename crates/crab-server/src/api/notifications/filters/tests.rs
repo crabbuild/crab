@@ -2,7 +2,9 @@ use super::*;
 use crate::{
     cells::{
         directory::notifications::{Access, Deliver, Delivery, Notice, Recipient},
-        repository::{CreateIssue, CreateIssueInput, CreateIssueOutcome, RepositoryAuthor},
+        repository::{
+            CreateIssue, CreateIssueInput, CreateIssueOutcome, RepositoryActor, RepositoryAuthor,
+        },
     },
     tests::http::{Harness, browser::Browser, organizations::bootstrap},
 };
@@ -340,10 +342,13 @@ async fn inbox_combines_organization_type_reason_and_read_before_returning_a_pag
                 CreateIssueInput {
                     metadata: Default::default(),
                     submission_id: *Uuid::now_v7().as_bytes(),
-                    author: RepositoryAuthor {
-                        issuer: h.provider.issuer.clone(),
-                        subject: "alice-id".into(),
-                        name: "Alice".into(),
+                    author: RepositoryActor {
+                        authority: crate::auth::ActorAuthority::Account { account: actor },
+                        attribution: RepositoryAuthor {
+                            issuer: h.provider.issuer.clone(),
+                            subject: "alice-id".into(),
+                            name: "Alice".into(),
+                        },
                     },
                     title: title.into(),
                     body: String::new(),

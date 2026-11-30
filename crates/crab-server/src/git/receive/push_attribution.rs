@@ -7,7 +7,7 @@ use crate::{
     auth::Principal,
     cells::repository::{
         GetMergeMethods,
-        push_attribution::{self, Attribution, Authority, Record, RefVersion},
+        push_attribution::{Attribution, Authority, Record, RefVersion},
     },
     repository::Repository,
     server::Server,
@@ -56,7 +56,9 @@ pub(super) async fn record(
             (update.name.clone(), before)
         })
         .collect();
-    let identity = push_attribution::actor(&actor.issuer, &actor.subject);
+    let identity = principal
+        .actor_authority()
+        .ok_or(app::Error::SessionRequired)?;
     let authority = match principal.account_id() {
         Some(account)
             if predecessors.values().any(Option::is_some)

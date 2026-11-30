@@ -32,19 +32,27 @@ pub(super) fn item_target(context: &Transaction<'_>, item: &Item) -> Result<ledg
 }
 pub(super) fn append(
     context: &Transaction<'_>,
-    actor: &RepositoryAuthor,
+    actor: &RepositoryActor,
     project: &Project,
     target: ledger::Target,
     before: Option<Value>,
     after: Option<Value>,
 ) -> Result<()> {
+    super::super::actors::bind(
+        context,
+        &super::super::actors::ActorAddress::ProjectHistory {
+            project: project.id,
+            version: project.version,
+        },
+        actor,
+    )?;
     ledger::append(
         context,
         ledger::Event {
             project: project.id,
             version: project.version,
             actor: ledger::Actor::Repository {
-                author: actor.clone(),
+                author: actor.attribution.clone(),
             },
             at_ms: context.now_ms(),
             target,
@@ -59,17 +67,52 @@ pub(crate) struct HistoryQuery {
     pub before: Option<u64>,
     pub after: Option<u64>,
 }
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct OwnedEvent {
+    pub event: ledger::Event,
+    pub actor: RepositoryActor,
+}
+#[derive(Debug, Deserialize, Serialize)]
+pub(crate) struct History {
+    pub items: Vec<OwnedEvent>,
+    pub next: Option<u64>,
+}
 pub(crate) struct GetHistory;
 impl Read for GetHistory {
     const CLASS: &'static str = super::super::CLASS;
     const ID: u32 = 398;
     type Input = HistoryQuery;
-    type Output = Option<ledger::History>;
+    type Output = Option<History>;
     fn execute(context: &mut Transaction<'_>, input: Self::Input) -> Result<Self::Output> {
         preparation::ensure_ready(context)?;
         if load(context, input.project)?.is_none() {
             return Ok(None);
         }
-        ledger::history(context, input.project, input.before, input.after).map(Some)
+        let history = ledger::history(context, input.project, input.before, input.after)?;
+        let items = history
+            .items
+            .into_iter()
+            .map(|event| {
+                let ledger::Actor::Repository { author } = &event.actor else {
+                    return Err(Error::Invalid(
+                        "Repository history contains an organization actor",
+                    ));
+                };
+                let actor = super::super::actors::load(
+                    context,
+                    &super::super::actors::ActorAddress::ProjectHistory {
+                        project: event.project,
+                        version: event.version,
+                    },
+                    author,
+                )?;
+                Ok(OwnedEvent { event, actor })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Ok(Some(History {
+            items,
+            next: history.next,
+        }))
     }
 }

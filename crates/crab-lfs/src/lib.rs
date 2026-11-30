@@ -13,5 +13,5 @@ mod read_session;
 pub use read_cache::LfsReadCache;
 pub use read_session::LfsReadSession;
 
-pub use lock::{LfsLockError, LfsLockManager, LockRecord, LockResult};
+pub use lock::{LfsLockError, LfsLockManager, LockAuthority, LockRecord, LockResult};
 pub use object_store::{LfsByteStream, LfsError, LfsObjectStore, Result};

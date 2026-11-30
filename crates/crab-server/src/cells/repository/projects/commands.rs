@@ -87,8 +87,7 @@ impl Command {
 #[serde(deny_unknown_fields)]
 pub(crate) struct Request {
     pub request_id: Uuid,
-    pub authority: crate::auth::AccountAuthority,
-    pub actor: RepositoryAuthor,
+    pub actor: RepositoryActor,
     pub can_write: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub can_triage: bool,
@@ -134,20 +133,26 @@ impl Mutation for Change {
     type Output = Outcome;
     fn execute(context: &mut Transaction<'_>, input: Request) -> Result<MutationResult<Outcome>> {
         preparation::ensure_ready(context)?;
-        validate_author(&input.actor)?;
-        if input.request_id.is_nil()
-            || input
-                .authority
-                .account()
-                .is_some_and(|account| account.is_nil())
-        {
+        super::super::actors::validate(&input.actor)?;
+        let authority = match input.actor.authority {
+            crate::auth::ActorAuthority::Account { account } => {
+                crate::auth::AccountAuthority::Account { account }
+            }
+            crate::auth::ActorAuthority::Local => crate::auth::AccountAuthority::Local,
+            _ => {
+                return Err(Error::Invalid(
+                    "Repository Project commands require human or local authority",
+                ));
+            }
+        };
+        if input.request_id.is_nil() {
             return Err(Error::Invalid("project submission ID is invalid"));
         }
         // Provider provenance is attribution; retry ownership follows the account.
         // Retained opaque digests stay reserved at this key and refuse new intent.
         let digest = blake3::Hash::from_bytes(blake3::derive_key(
             "crab repository project account command v2",
-            &serde_json::to_vec(&(input.authority, &input.command))?,
+            &serde_json::to_vec(&(authority, &input.command))?,
         ))
         .to_hex()
         .to_string();
@@ -193,7 +198,7 @@ fn new_project(
     id: Uuid,
     mut definition: Definition,
     name: &str,
-    actor: &RepositoryAuthor,
+    actor: &RepositoryActor,
 ) -> Result<MutationResult<Outcome>> {
     definition.name = name.into();
     definition.is_template = false;

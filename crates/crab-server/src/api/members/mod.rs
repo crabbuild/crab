@@ -16,7 +16,7 @@ use serde_json::json;
 use crate::{
     RepositoryGroup, RepositoryMember, app,
     auth::Principal,
-    catalog::{AccessUpdate, CatalogDocument, CatalogError, CatalogStore, MembershipActor},
+    catalog::{AccessUpdate, CatalogDocument, CatalogError, CatalogStore},
     server::Server,
 };
 
@@ -334,16 +334,9 @@ async fn replace_authorized(
             "Membership changed. Reload members and try again.",
         );
     }
-    let Some(identity) = principal.identity() else {
-        return error(
-            StatusCode::NOT_FOUND,
-            "repository_not_found",
-            "Repository not found.",
-        );
-    };
-    let actor = MembershipActor {
-        issuer: identity.issuer,
-        subject: identity.subject,
+    let actor = match app::catalog_actor(server, principal).await {
+        Ok(actor) => actor,
+        Err(error) => return *membership_error(error),
     };
 
     let old = document

@@ -75,18 +75,18 @@ pub(super) struct Grant {
 fn signature(
     server: &Server,
     repo: &Repository,
-    author: &crate::auth::Identity,
+    authority: crate::auth::ActorAuthority,
     metadata: &Metadata,
     expires_at_ms: i64,
     source: Option<uuid::Uuid>,
 ) -> Result<Hmac<Sha256>> {
+    authority.validate().map_err(Error::Invalid)?;
     let mut mac = Hmac::<Sha256>::new_from_slice(&server.cursor_key)
         .map_err(|_| Error::CellContract("Invalid issue template key"))?;
-    mac.update(b"crab.issue-template.defaults.v1\0");
+    mac.update(b"crab.issue-template.defaults.v2\0");
     mac.update(&serde_json::to_vec(&(
         repo.id,
-        &author.issuer,
-        &author.subject,
+        authority,
         metadata,
         expires_at_ms,
     ))?);
@@ -113,11 +113,11 @@ impl Grant {
         let Ok(proof) = URL_SAFE_NO_PAD.decode(&self.proof) else {
             return Ok(false);
         };
-        let author = actor(principal)?;
+        let authority = crate::app::repository_actor(principal)?.authority;
         if signature(
             server,
             repo,
-            &author,
+            authority,
             metadata,
             self.expires_at_ms,
             self.source,
@@ -205,7 +205,7 @@ pub(super) async fn list(
     {
         return Err(Error::NotFound);
     }
-    let author = actor(&principal)?;
+    let authority = crate::app::repository_actor(&principal)?.authority;
     let source_id = source.as_ref().map(|source| source.id);
     let expires_at_ms = crate::cells::unix_now_ms()
         .map_err(Error::Cell)?
@@ -225,7 +225,7 @@ pub(super) async fn list(
         assignee_ids.sort_unstable();
         let metadata = Metadata { label_ids, assignee_ids, milestone: None };
         let grant = if metadata.is_empty() { None } else {
-            let proof = URL_SAFE_NO_PAD.encode(signature(&server, &repo, &author, &metadata, expires_at_ms, source_id)?.finalize().into_bytes());
+            let proof = URL_SAFE_NO_PAD.encode(signature(&server, &repo, authority, &metadata, expires_at_ms, source_id)?.finalize().into_bytes());
             Some(Grant { expires_at_ms, proof, source: source_id })
         };
         Ok(json!({
@@ -330,4 +330,99 @@ async fn load(server: &Server, repo: &Repository) -> Result<Catalog> {
         .finish(outcome)
         .await
         .map_err(crate::Error::from)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        auth::ActorAuthority,
+        cells::repository::{RepositoryActor, RepositoryAuthor},
+    };
+
+    #[tokio::test]
+    async fn default_grants_follow_account_authority_across_aliases_but_not_subject_collisions() {
+        let server = crate::tests::server::fixture_without_cells().await;
+        let repo = server.repositories.values()[0].clone();
+        let account = uuid::Uuid::now_v7();
+        let author = RepositoryActor {
+            authority: ActorAuthority::Account { account },
+            attribution: RepositoryAuthor {
+                issuer: "https://github.test".into(),
+                subject: "123".into(),
+                name: "Original".into(),
+            },
+        };
+        let alias = RepositoryActor {
+            authority: author.authority,
+            attribution: RepositoryAuthor {
+                issuer: "https://okta.test".into(),
+                subject: "another-approved-login".into(),
+                name: "Alias".into(),
+            },
+        };
+        let other = RepositoryActor {
+            authority: ActorAuthority::Account {
+                account: uuid::Uuid::now_v7(),
+            },
+            attribution: author.attribution.clone(),
+        };
+        let metadata = Metadata {
+            label_ids: vec![1],
+            assignee_ids: vec![],
+            milestone: None,
+        };
+        let expires = crate::cells::unix_now_ms().unwrap() + GRANT_MS;
+        let proof = signature(&server, &repo, author.authority, &metadata, expires, None)
+            .unwrap()
+            .finalize()
+            .into_bytes();
+        assert!(
+            signature(&server, &repo, alias.authority, &metadata, expires, None)
+                .unwrap()
+                .verify_slice(&proof)
+                .is_ok()
+        );
+        assert!(
+            signature(&server, &repo, other.authority, &metadata, expires, None)
+                .unwrap()
+                .verify_slice(&proof)
+                .is_err()
+        );
+        crate::tests::server::close(&server).await;
+    }
+
+    #[tokio::test]
+    async fn provider_bound_default_grants_require_a_fresh_template_list() {
+        let server = crate::tests::server::fixture_without_cells().await;
+        let repo = server.repositories.values()[0].clone();
+        let authority = ActorAuthority::Account {
+            account: uuid::Uuid::now_v7(),
+        };
+        let metadata = Metadata {
+            label_ids: vec![1],
+            assignee_ids: vec![],
+            milestone: None,
+        };
+        let expires = crate::cells::unix_now_ms().unwrap() + GRANT_MS;
+        let mut old = Hmac::<Sha256>::new_from_slice(&server.cursor_key).unwrap();
+        old.update(b"crab.issue-template.defaults.v1\0");
+        old.update(
+            &serde_json::to_vec(&(
+                repo.id,
+                "https://identity.test",
+                "same-subject",
+                &metadata,
+                expires,
+            ))
+            .unwrap(),
+        );
+        assert!(
+            signature(&server, &repo, authority, &metadata, expires, None)
+                .unwrap()
+                .verify_slice(&old.finalize().into_bytes())
+                .is_err()
+        );
+        crate::tests::server::close(&server).await;
+    }
 }

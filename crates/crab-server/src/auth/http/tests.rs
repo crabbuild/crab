@@ -782,3 +782,54 @@ async fn confidential_client_uses_secret_file_and_authenticated_token_exchange()
     );
     h.close().await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn private_git_discovery_challenges_before_credentials_and_admits_current_credentials() {
+    let h = Harness::new(false).await;
+    let cookie = h.login().await;
+    let token: serde_json::Value = h
+        .write(
+            reqwest::Method::POST,
+            "/api/git-token",
+            &cookie,
+            json!({"owner":"team","repository":"private","access":"read"}),
+        )
+        .await
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    for path in [
+        "/git/team/private.git/info/refs?service=git-upload-pack",
+        "/team/private.git/info/refs?service=git-upload-pack",
+    ] {
+        let url = format!("{}{path}", h.origin);
+        let challenge = h
+            .http
+            .get(&url)
+            .header("git-protocol", "version=2")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(challenge.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            challenge.headers()[header::WWW_AUTHENTICATE],
+            "Basic realm=\"Crab Git\", charset=\"UTF-8\""
+        );
+        let allowed = h
+            .http
+            .get(&url)
+            .header("git-protocol", "version=2")
+            .basic_auth("crab", token["token"].as_str())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(allowed.status(), StatusCode::OK);
+        assert_eq!(
+            allowed.headers()[header::CONTENT_TYPE],
+            "application/x-git-upload-pack-advertisement"
+        );
+    }
+    h.close().await;
+}

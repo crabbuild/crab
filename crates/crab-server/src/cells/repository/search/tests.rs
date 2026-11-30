@@ -1,4 +1,5 @@
 use super::*;
+use crate::cells::repository::RepositoryActor;
 
 use crate::cells::repository::*;
 use crate::tests::server as fixtures;
@@ -16,10 +17,15 @@ async fn fixture(
         .unwrap()
         .repository(server.repositories.values()[0].id)
         .unwrap();
-    let author = RepositoryAuthor {
-        issuer: "https://identity.test".into(),
-        subject: "alice".into(),
-        name: "Alice Smith".into(),
+    let author = RepositoryActor {
+        authority: crate::auth::ActorAuthority::Account {
+            account: uuid::Uuid::from_u128(1),
+        },
+        attribution: RepositoryAuthor {
+            issuer: "https://identity.test".into(),
+            subject: "alice".into(),
+            name: "Alice Smith".into(),
+        },
     };
     let help_wanted = cell
         .client
@@ -214,10 +220,15 @@ async fn native_issue_and_pull_search_share_labels_boolean_logic_and_readiness()
         .unwrap()
         .repository(server.repositories.values()[0].id)
         .unwrap();
-    let author = RepositoryAuthor {
-        issuer: "https://identity.test".into(),
-        subject: "alice".into(),
-        name: "Alice Smith".into(),
+    let author = RepositoryActor {
+        authority: crate::auth::ActorAuthority::Account {
+            account: uuid::Uuid::from_u128(1),
+        },
+        attribution: RepositoryAuthor {
+            issuer: "https://identity.test".into(),
+            subject: "alice".into(),
+            name: "Alice Smith".into(),
+        },
     };
     let label = cell
         .client

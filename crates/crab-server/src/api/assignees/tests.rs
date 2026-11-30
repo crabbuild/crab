@@ -124,7 +124,7 @@ async fn repository_members_are_assignable_by_writers() {
 
 #[tokio::test]
 async fn current_membership_controls_candidates_and_issue_and_pull_assignments() {
-    use crate::cells::repository::{CreatePull, CreatePullInput, RepositoryAuthor};
+    use crate::cells::repository::{CreatePull, CreatePullInput};
 
     let h = Harness::new(false).await;
     h.initialize_directory().await;
@@ -150,11 +150,7 @@ async fn current_membership_controls_candidates_and_issue_and_pull_assignments()
                 code_owner_requests: Default::default(),
                 metadata: Default::default(),
                 submission_id: *uuid::Uuid::now_v7().as_bytes(),
-                author: RepositoryAuthor {
-                    issuer: h.provider.issuer.clone(),
-                    subject: "alice-id".into(),
-                    name: "Alice".into(),
-                },
+                author: h.repository_actor("alice-id", "Alice").await,
                 draft: false,
                 title: "Assign this pull".into(),
                 body: String::new(),

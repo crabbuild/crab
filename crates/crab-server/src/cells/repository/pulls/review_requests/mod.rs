@@ -19,8 +19,9 @@ pub(crate) enum State {
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Request {
-    pub reviewer: RepositoryAuthor,
-    pub requested_by: RepositoryAuthor,
+    pub id: String,
+    pub reviewer: RepositoryActor,
+    pub requested_by: RepositoryActor,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub code_owner: bool,
     pub state: State,
@@ -32,16 +33,51 @@ fn prefix(pull: u64) -> String {
     format!("collaboration/v1/pulls/{pull:016x}/review-requests/")
 }
 
-pub(crate) fn reviewer_id(reviewer: &RepositoryAuthor) -> String {
-    reviewer_identity_id(&reviewer.issuer, &reviewer.subject)
+fn address(pull: u64, reviewer: &RepositoryActor) -> crate::cells::Result<actors::ActorAddress> {
+    actors::validate(reviewer)?;
+    if reviewer.authority.account().is_none() {
+        return Err(crate::cells::Error::Invalid(
+            "Review recipients must be accounts",
+        ));
+    }
+    Ok(actors::ActorAddress::PrivateOwner {
+        family: actors::PrivateFamily::ReviewRequest,
+        scope: actors::PrivateScope::Pull { pull },
+        owner: reviewer.authority,
+    })
 }
 
-fn reviewer_identity_id(issuer: &str, subject: &str) -> String {
-    let mut hash = blake3::Hasher::new();
-    hash.update(b"crab.pull-reviewer.v1\0");
-    hash_text(&mut hash, issuer);
-    hash_text(&mut hash, subject);
-    hash.finalize().to_hex().to_string()
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct StoredRequest {
+    reviewer: RepositoryAuthor,
+    requested_by: RepositoryAuthor,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    code_owner: bool,
+    state: State,
+    requested_at: u64,
+    updated_at: u64,
+}
+
+fn requester(pull: u64, recipient_key: &str) -> actors::AttributionTarget {
+    actors::AttributionTarget::ReviewRequester {
+        pull,
+        recipient_key: recipient_key.to_owned(),
+    }
+}
+
+pub(super) fn load_owner(
+    context: &Transaction<'_>,
+    pull: u64,
+    reviewer: &RepositoryActor,
+) -> crate::cells::Result<Option<Request>> {
+    let Some(location) = actors::load_location(context, &address(pull, reviewer)?)? else {
+        return Ok(None);
+    };
+    let id = location
+        .strip_prefix(&prefix(pull))
+        .ok_or(crate::cells::Error::SchemaUnavailable)?;
+    load(context, pull, id)
 }
 
 fn validate_id(id: &str) -> crate::cells::Result<()> {
@@ -55,12 +91,13 @@ fn validate_id(id: &str) -> crate::cells::Result<()> {
     Ok(())
 }
 
-fn validate(request: &Request, id: &str) -> crate::cells::Result<()> {
-    validate_author(&request.reviewer)?;
-    validate_author(&request.requested_by)?;
-    if reviewer_id(&request.reviewer) != id {
+fn validate(request: &Request) -> crate::cells::Result<()> {
+    actors::validate(&request.reviewer)?;
+    actors::validate(&request.requested_by)?;
+    validate_id(&request.id)?;
+    if request.reviewer.authority.account().is_none() {
         return Err(crate::cells::Error::Invalid(
-            "review request does not match its key",
+            "Review recipients must be accounts",
         ));
     }
     if let State::Fulfilled { review } = request.state {
@@ -76,17 +113,73 @@ pub(super) fn load(
 ) -> crate::cells::Result<Option<Request>> {
     validate_number(pull)?;
     validate_id(id)?;
-    let request = context.document::<Request>(&format!("{}{id}", prefix(pull)))?;
-    if let Some(request) = &request {
-        validate(request, id)?;
+    let location = format!("{}{id}", prefix(pull));
+    let Some(raw) = context.document::<StoredRequest>(&location)? else {
+        return Ok(None);
+    };
+    let actors::ActorAddress::PrivateOwner {
+        family: actors::PrivateFamily::ReviewRequest,
+        scope: actors::PrivateScope::Pull { pull: actual_pull },
+        owner,
+    } = actors::owner_at_location(context, &location)?
+    else {
+        return Err(crate::cells::Error::SchemaUnavailable);
+    };
+    if actual_pull != pull {
+        return Err(crate::cells::Error::SchemaUnavailable);
     }
-    Ok(request)
+    owner
+        .account()
+        .ok_or(crate::cells::Error::SchemaUnavailable)?;
+    let requested_by = actors::load(
+        context,
+        &actors::ActorAddress::Attribution {
+            target: requester(pull, id),
+        },
+        &raw.requested_by,
+    )?;
+    let request = Request {
+        id: id.to_owned(),
+        reviewer: RepositoryActor {
+            authority: owner,
+            attribution: raw.reviewer,
+        },
+        requested_by,
+        code_owner: raw.code_owner,
+        state: raw.state,
+        requested_at: raw.requested_at,
+        updated_at: raw.updated_at,
+    };
+    validate(&request)?;
+    Ok(Some(request))
 }
 
 fn store(context: &Transaction<'_>, pull: u64, request: &Request) -> crate::cells::Result<()> {
+    validate(request)?;
+    let location = actors::allocate_location(context, &address(pull, &request.reviewer)?)?;
+    if location != format!("{}{}", prefix(pull), request.id) {
+        return Err(crate::cells::Error::SchemaUnavailable);
+    }
+    let target = requester(pull, &request.id);
+    if context.document::<StoredRequest>(&location)?.is_some() {
+        actors::replace_attribution(context, target, Some(&request.requested_by))?;
+    } else {
+        actors::bind(
+            context,
+            &actors::ActorAddress::Attribution { target },
+            &request.requested_by,
+        )?;
+    }
     context.put_document(
-        &format!("{}{}", prefix(pull), reviewer_id(&request.reviewer)),
-        request,
+        &location,
+        &StoredRequest {
+            reviewer: request.reviewer.attribution.clone(),
+            requested_by: request.requested_by.attribution.clone(),
+            code_owner: request.code_owner,
+            state: request.state.clone(),
+            requested_at: request.requested_at,
+            updated_at: request.updated_at,
+        },
     )
 }
 
@@ -97,6 +190,7 @@ fn project(context: &Transaction<'_>, pull: u64, request: &Request) -> crate::ce
         pull,
         &request.reviewer,
         request.state == State::Requested,
+        &request.id,
     )
 }
 
@@ -105,9 +199,9 @@ fn project(context: &Transaction<'_>, pull: u64, request: &Request) -> crate::ce
 pub(crate) struct Selection {
     pub pull: u64,
     pub version: u64,
-    pub actor: RepositoryAuthor,
+    pub actor: RepositoryActor,
     pub can_manage: bool,
-    pub reviewer: RepositoryAuthor,
+    pub reviewer: RepositoryActor,
     pub requested: bool,
 }
 
@@ -139,8 +233,9 @@ impl Mutation for SetReviewRequest {
         }
         validate_number(input.pull)?;
         validate_number(input.version)?;
-        validate_author(&input.actor)?;
-        validate_author(&input.reviewer)?;
+        actors::ensure_ready(context)?;
+        actors::validate(&input.actor)?;
+        actors::validate(&input.reviewer)?;
         let Some(mut pull) = load_pull(context, input.pull)? else {
             return Ok(MutationResult::Rejected(Outcome::NotFound));
         };
@@ -156,7 +251,7 @@ impl Mutation for SetReviewRequest {
         if pull.merge_pending.is_some() {
             return Ok(MutationResult::Rejected(Outcome::MergePending));
         }
-        let existing = load(context, pull.number, &reviewer_id(&input.reviewer))?;
+        let existing = load_owner(context, pull.number, &input.reviewer)?;
         if let Some(request) = &existing {
             if (request.state == State::Requested) == input.requested {
                 return Ok(MutationResult::Success(Outcome::Applied(request.clone())));
@@ -170,6 +265,12 @@ impl Mutation for SetReviewRequest {
         let now = timestamp(context.now_ms())?;
         let request = if input.requested {
             Request {
+                id: match existing.as_ref() {
+                    Some(request) => request.id.clone(),
+                    None => blake3::Hash::from_bytes(actors::identity(input.reviewer.authority)?)
+                        .to_hex()
+                        .to_string(),
+                },
                 reviewer: input.reviewer,
                 requested_by: input.actor.clone(),
                 code_owner: false,
@@ -193,11 +294,11 @@ impl Mutation for SetReviewRequest {
         update_pull_row(context, &pull, old_version)?;
         let action = if input.requested {
             Action::ReviewRequested {
-                reviewer: request.reviewer.name.clone(),
+                reviewer: request.reviewer.attribution.name.clone(),
             }
         } else {
             Action::ReviewRequestCancelled {
-                reviewer: request.reviewer.name.clone(),
+                reviewer: request.reviewer.attribution.name.clone(),
             }
         };
         let event = activity::append(
@@ -212,8 +313,7 @@ impl Mutation for SetReviewRequest {
             super::super::collaboration::mentions::review_requested(
                 context,
                 &event,
-                &request.reviewer.issuer,
-                [request.reviewer.subject.clone()],
+                request.reviewer.authority.account(),
             )?;
         }
         advance_revision(context)?;
@@ -227,7 +327,12 @@ pub(super) fn fulfill(
     context: &Transaction<'_>,
     review: &PullReviewRecord,
 ) -> crate::cells::Result<bool> {
-    let Some(mut request) = load(context, review.pull, &reviewer_id(&review.author))? else {
+    // Invitations belong only to human accounts. Local and service reviews
+    // remain valid contributions but cannot fulfill an account's invitation.
+    if review.author.authority.account().is_none() {
+        return Ok(false);
+    }
+    let Some(mut request) = load_owner(context, review.pull, &review.author)? else {
         return Ok(false);
     };
     if request.state != State::Requested {
@@ -292,8 +397,8 @@ pub(in crate::cells::repository) fn index_page(
         };
         let pull = u64::from_str_radix(pull, 16).map_err(crate::cells::Error::sdk)?;
         validate_number(pull)?;
-        let request: Request = serde_json::from_value(value)?;
-        validate(&request, id)?;
+        let _: StoredRequest = serde_json::from_value(value)?;
+        let request = load(context, pull, id)?.ok_or(crate::cells::Error::SchemaUnavailable)?;
         requests.push((pull, request));
     }
     Ok(IndexPage {
@@ -303,4 +408,4 @@ pub(in crate::cells::repository) fn index_page(
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

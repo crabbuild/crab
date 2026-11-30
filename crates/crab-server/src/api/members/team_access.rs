@@ -11,7 +11,7 @@ use uuid::Uuid;
 use crate::{
     app::{self, Error, Result},
     auth::Principal,
-    catalog::{CatalogStore, MembershipActor, MembershipSnapshot, OrganizationAccess, TeamGrant},
+    catalog::{CatalogStore, MembershipSnapshot, OrganizationAccess, TeamGrant},
     server::Server,
 };
 
@@ -105,7 +105,7 @@ async fn replace(
             "Every grant must name a current team in the owning organization",
         ));
     }
-    let identity = app::account(&principal)?;
+    let audit_actor = app::catalog_actor(&server, &principal).await?;
     let record = catalog
         .set_organization_access(
             &route.0,
@@ -113,10 +113,7 @@ async fn replace(
             snapshot.repository_id,
             input.expected_revision,
             organization,
-            MembershipActor {
-                issuer: identity.issuer,
-                subject: identity.subject,
-            },
+            audit_actor,
         )
         .await
         .map_err(app::repository_access_error)?;

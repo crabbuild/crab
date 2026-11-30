@@ -1,3 +1,4 @@
+use crate::cells::repository::RepositoryActor;
 use std::sync::Arc;
 
 use axum::{
@@ -15,7 +16,7 @@ use crate::cells::repository::{review_dismissals::Detail, rulesets::ReviewDismis
 use crate::{
     api::{profiles::attribution::Authors, reactions},
     app::{self, Error, Result},
-    auth::{Identity, Principal},
+    auth::Principal,
     cells::repository::collaboration::Target,
     server::Server,
 };
@@ -24,8 +25,8 @@ mod dismissals;
 
 const MAX_NUMBER: u64 = 9_007_199_254_740_991;
 
-fn same_author(left: &Identity, right: &Identity) -> bool {
-    left.issuer == right.issuer && left.subject == right.subject
+fn same_author(left: &RepositoryActor, right: &RepositoryActor) -> bool {
+    left.authority == right.authority
 }
 
 fn configured_protected(repo: &crate::repository::Repository, base_ref: &str) -> bool {
@@ -88,7 +89,7 @@ pub(in crate::api) async fn dismissal_allowed(
 pub(in crate::api) fn review_view<'a>(
     authors: &Authors,
     detail: &Detail,
-    actor: impl Into<Option<&'a Identity>>,
+    actor: impl Into<Option<&'a RepositoryActor>>,
     current_head: Option<&str>,
     reactions: &reactions::View,
     can_dismiss: bool,
@@ -114,7 +115,7 @@ pub(in crate::api) fn review_view<'a>(
         "version": review.version,
         "created_at": review.created_at_ms,
         "updated_at": review.updated_at_ms,
-        "can_edit": actor.into().is_some_and(|actor| review.author.issuer==actor.issuer && review.author.subject==actor.subject),
+        "can_edit": actor.into().is_some_and(|actor| review.author.authority==actor.authority),
     })
 }
 
@@ -167,7 +168,7 @@ async fn list(
     let repo = app::repository(&server, &principal, &(owner, name))?;
     let repo = repo.as_ref();
     let id = app::number(id)?;
-    let actor = app::actor(&principal)?;
+    let actor = app::repository_actor(&principal)?;
     let (_, head) = pull_and_head(&server, repo, id).await?;
     let limit = u8::try_from(params.limit()?).map_err(|_| Error::Invalid("Invalid review page"))?;
     let (reviews, next) = storage::reviews(&server, repo, id, params.before, limit)
@@ -180,7 +181,7 @@ async fn list(
             number: review.review.number,
         })
         .collect();
-    let reactions = reactions::read(&server, repo, &actor, targets).await?;
+    let reactions = reactions::read(&server, repo, Some(&actor), targets).await?;
     let actors: Vec<_> = reviews
         .iter()
         .flat_map(|item| {
@@ -250,7 +251,7 @@ async fn create(
             "Review requires an exact lowercase SHA-1 commit ID",
         ));
     }
-    let actor = app::actor(&principal)?;
+    let actor = app::repository_actor(&principal)?;
     let request_id = app::submission(&input.request_id)?;
     let replay = storage::review_submission(&server, repo, id, &request_id)
         .await?
@@ -297,7 +298,7 @@ async fn create(
     let reaction = reactions::one(
         &server,
         repo,
-        &actor,
+        Some(&actor),
         Target::PullReview {
             pull: id,
             number: review.number,
@@ -337,7 +338,7 @@ async fn detail(
     let repo = app::repository(&server, &principal, &(owner, name))?;
     let repo = repo.as_ref();
     let id = app::number(id)?;
-    let actor = app::actor(&principal)?;
+    let actor = app::repository_actor(&principal)?;
     let (_, head) = pull_and_head(&server, repo, id).await?;
     let review = storage::review(&server, repo, id, app::number(review)?)
         .await?
@@ -345,7 +346,7 @@ async fn detail(
     let reaction = reactions::one(
         &server,
         repo,
-        &actor,
+        Some(&actor),
         Target::PullReview {
             pull: id,
             number: review.review.number,
@@ -388,7 +389,7 @@ async fn edit(
     let repo = repo.as_ref();
     let id = app::number(id)?;
     let Json(input) = input?;
-    let actor = app::actor(&principal)?;
+    let actor = app::repository_actor(&principal)?;
     let review_number = app::number(review)?;
     let existing = storage::review(&server, repo, id, review_number)
         .await?
@@ -409,7 +410,7 @@ async fn edit(
     let reaction = reactions::one(
         &server,
         repo,
-        &actor,
+        Some(&actor),
         Target::PullReview {
             pull: id,
             number: review.number,

@@ -373,8 +373,8 @@ impl Tenants {
         mut edits: Vec<Edit>,
         message: &str,
     ) -> S3Result<Option<String>> {
-        let actor =
-            crate::app::actor(&writer).map_err(|error| response_error(error.into_response()))?;
+        let actor = crate::app::attribution(&writer)
+            .map_err(|error| response_error(error.into_response()))?;
         let key = (
             repository.config.owner.clone(),
             repository.config.name.clone(),

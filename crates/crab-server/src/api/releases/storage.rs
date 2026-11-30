@@ -3,14 +3,13 @@ use uuid::Uuid;
 use super::{Release, ReleaseAsset};
 use crate::{
     app::{Error, Result},
-    auth::Identity,
     cells::repository::{
         AttachReleaseAsset, AttachReleaseAssetInput, AttachReleaseAssetOutcome,
         CompleteReleasePublication, CompleteReleasePublicationInput,
         CompleteReleasePublicationOutcome, CreateRelease, CreateReleaseInput, CreateReleaseOutcome,
         DeleteRelease, DeleteReleaseAsset, DeleteReleaseAssetInput, DeleteReleaseAssetOutcome,
         DeleteReleaseInput, DeleteReleaseOutcome, GetRelease, GetReleaseByTag, ListReleases,
-        ReleaseAssetReservation, ReleaseListInput, ReleaseRecord, RepositoryAuthor,
+        ReleaseAssetReservation, ReleaseListInput, ReleaseRecord, RepositoryActor,
         ReserveReleaseAsset, ReserveReleaseAssetInput, ReserveReleaseAssetOutcome, UpdateRelease,
         UpdateReleaseInput, UpdateReleaseOutcome,
     },
@@ -20,7 +19,7 @@ use crate::{
 
 pub(super) struct NewRelease {
     pub submission_id: String,
-    pub author: Identity,
+    pub author: RepositoryActor,
     pub tag_name: String,
     pub target_oid: String,
     pub title: String,
@@ -49,7 +48,7 @@ pub(super) struct AssetReservation {
     pub expected_version: u64,
     pub name: String,
     pub content_type: String,
-    pub uploader: Identity,
+    pub uploader: RepositoryActor,
 }
 
 pub(super) enum AssetReservationOutcome {
@@ -131,7 +130,7 @@ pub(super) async fn create(
                 crate::app::mutation_identity()?,
                 CreateReleaseInput {
                     submission_id: submission_id(&input.submission_id)?,
-                    author: crate::cells::repository::RepositoryAuthor::from(&input.author),
+                    author: input.author,
                     tag_name: input.tag_name,
                     target_oid: input.target_oid,
                     title: input.title,
@@ -189,7 +188,7 @@ pub(super) async fn complete_publication(
     repo: &Repository,
     release: &Release,
     tag_oid: String,
-    publisher: RepositoryAuthor,
+    publisher: RepositoryActor,
 ) -> Result<Release> {
     let pending = release
         .publication_pending
@@ -343,7 +342,7 @@ fn to_reservation(value: &AssetReservation) -> Result<ReleaseAssetReservation> {
         expected_version: value.expected_version,
         name: value.name.clone(),
         content_type: value.content_type.clone(),
-        uploader: crate::cells::repository::RepositoryAuthor::from(&value.uploader),
+        uploader: value.uploader.clone(),
     })
 }
 
@@ -351,7 +350,7 @@ fn from_release(value: ReleaseRecord) -> Release {
     Release {
         number: value.number,
         request_id: Uuid::from_bytes(value.create_submission_id).to_string(),
-        author: from_author(value.author),
+        author: value.author,
         tag_name: value.tag_name,
         tag_oid: value.tag_oid,
         target_oid: value.target_oid,
@@ -378,18 +377,10 @@ fn from_release(value: ReleaseRecord) -> Release {
                 content_type: asset.content_type,
                 size: asset.size,
                 digest: asset.digest,
-                uploader: from_author(asset.uploader),
+                uploader: asset.uploader,
                 created_at: asset.created_at_ms,
             })
             .collect(),
-    }
-}
-
-fn from_author(value: crate::cells::repository::RepositoryAuthor) -> Identity {
-    Identity {
-        issuer: value.issuer,
-        subject: value.subject,
-        name: value.name,
     }
 }
 

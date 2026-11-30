@@ -1,6 +1,7 @@
 use super::*;
 
 async fn populated_catalog(store: crab_storage::Store) -> CatalogStore {
+    let store = store.with_target_identity(rand::random());
     let catalog = CatalogStore::new(StorageRoot::memory(store, "repositories"));
     catalog
         .create_repository(

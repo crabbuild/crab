@@ -77,6 +77,20 @@ impl Transaction<'_> {
             .transpose()
     }
 
+    #[cfg(test)]
+    pub(in crate::cells) fn raw_document(&self, key: &str) -> Result<Option<String>> {
+        self.storage
+            .get(key)
+            .map_err(Error::sdk)?
+            .map(|value| {
+                let cellar::storage::StoredValue::Json(json) = value else {
+                    return Err(Error::Invalid("Cell document is not JSON"));
+                };
+                Ok(json)
+            })
+            .transpose()
+    }
+
     pub(crate) fn put_document<T: Serialize>(&self, key: &str, value: &T) -> Result<()> {
         let value = serde_json::to_value(value)?;
         if serde_json::to_vec(&value)?.len() > MAX_DOCUMENT_BYTES {

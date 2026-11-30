@@ -11,11 +11,11 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     app::{self, Error, Result},
-    auth::{Identity, Principal},
-    cells::repository::collaboration::Target,
+    auth::Principal,
     cells::repository::collaboration::reactions::{
         GetReactions, Group, Kind, Outcome, Query, Selection, SetReaction,
     },
+    cells::repository::{RepositoryActor, collaboration::Target},
     repository::Repository,
     server::Server,
 };
@@ -51,7 +51,7 @@ async fn select(
     input: std::result::Result<Json<DesiredReaction>, JsonRejection>,
 ) -> Result<Json<View>> {
     let repo = app::repository(&server, &principal, &(owner, name))?;
-    let actor = app::actor(&principal)?;
+    let actor = app::repository_actor(&principal)?;
     let Json(input) = input?;
     let cell = app::repository_cell(&server, &repo)?;
     let result = cell
@@ -63,7 +63,7 @@ async fn select(
                 target: target(&path)?,
                 kind: input.kind,
                 active: input.active,
-                actor: (&actor).into(),
+                actor,
             },
         )
         .await
@@ -82,16 +82,15 @@ async fn select(
     }))
 }
 
-pub(super) async fn read<'a>(
+pub(super) async fn read(
     server: &Server,
     repo: &Repository,
-    actor: impl Into<Option<&'a Identity>>,
+    actor: Option<&RepositoryActor>,
     targets: Vec<Target>,
 ) -> Result<Vec<View>> {
     if targets.is_empty() {
         return Ok(Vec::new());
     }
-    let actor = actor.into();
     let count = targets.len();
     let cell = app::repository_cell(server, repo)?;
     let observed = cell
@@ -101,7 +100,7 @@ pub(super) async fn read<'a>(
             None,
             Query {
                 targets,
-                actor: actor.map(Into::into),
+                actor: actor.cloned(),
             },
         )
         .await
@@ -128,10 +127,10 @@ pub(super) async fn read<'a>(
         .collect()
 }
 
-pub(super) async fn one<'a>(
+pub(super) async fn one(
     server: &Server,
     repo: &Repository,
-    actor: impl Into<Option<&'a Identity>>,
+    actor: Option<&RepositoryActor>,
     target: Target,
 ) -> Result<View> {
     read(server, repo, actor, vec![target])

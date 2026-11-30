@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use super::{
-    CatalogDocument, CatalogError, CatalogStore, MembershipActor, MembershipAuditEvent,
+    AccountActor, CatalogDocument, CatalogError, CatalogStore, MembershipAuditEvent,
     RepositoryApplicationState, RepositoryBaseline, audit,
 };
 use crate::app::MAX_NUMBER;
@@ -78,7 +78,7 @@ impl CatalogStore {
         revision: u64,
         repository: Uuid,
         expected: Setting,
-        actor: MembershipActor,
+        actor: AccountActor,
         occurred_at: u64,
     ) -> Result<CatalogDocument, CatalogError> {
         let (mut document, etag) = self.load_for_mutation().await?;
@@ -162,20 +162,24 @@ impl CatalogStore {
             .checked_add(1)
             .ok_or(CatalogError::Conflict)?;
         let digest = root.membership_digest()?;
-        document.queue_membership_audit(MembershipAuditEvent {
-            id: Uuid::now_v7(),
-            outside_grants: None,
-            repository_id: Some(repository),
-            actor,
-            previous_members_digest: digest.clone(),
-            new_members_digest: digest,
-            repository_version: document.version,
-            occurred_at,
-            previous: document.membership_audit_head.clone(),
-            organizations: audit::Scope::for_record(&root, audit::Action::VisibilityChanged)
-                .into_iter()
-                .collect(),
-        });
+        let authority = actor.authority;
+        document.queue_membership_audit(
+            MembershipAuditEvent {
+                id: Uuid::now_v7(),
+                outside_grants: None,
+                repository_id: Some(repository),
+                actor: actor.identity,
+                previous_members_digest: digest.clone(),
+                new_members_digest: digest,
+                repository_version: document.version,
+                occurred_at,
+                previous: document.membership_audit_head.clone(),
+                organizations: audit::Scope::for_record(&root, audit::Action::VisibilityChanged)
+                    .into_iter()
+                    .collect(),
+            },
+            authority,
+        );
         document.validate(&self.root)?;
         if !self.write_document(&document, etag).await? {
             return Err(CatalogError::Conflict);

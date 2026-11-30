@@ -1,3 +1,5 @@
+mod actor;
+pub(crate) use actor::ActorAuthority;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -242,6 +244,8 @@ struct AuthState {
 // Shared verification must not publish a mutable cache entry. A newer check
 // can revoke a cached session while an earlier batch still has waiting callers.
 struct VerifiedSession {
+    account_revision: u64,
+    provisioning_revision: u64,
     account: uuid::Uuid,
     identity: Identity,
     groups: Vec<String>,

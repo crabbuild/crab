@@ -51,7 +51,7 @@ pub(crate) struct PinnedIssue {
     pub title: String,
     pub state: u8,
     pub state_reason: Option<lifecycle::Reason>,
-    pub author: RepositoryAuthor,
+    pub author: RepositoryActor,
     pub created_at: u64,
     pub comments: u64,
 }
@@ -92,11 +92,17 @@ impl Read for GetPins {
                 title: result_text(row, 0)?,
                 state,
                 state_reason: reason,
-                author: RepositoryAuthor {
-                    issuer: result_text(row, 2)?,
-                    subject: result_text(row, 3)?,
-                    name: result_text(row, 4)?,
-                },
+                author: actors::load(
+                    context,
+                    &actors::ActorAddress::Resource {
+                        target: Target::Issue { number },
+                    },
+                    &RepositoryAuthor {
+                        issuer: result_text(row, 2)?,
+                        subject: result_text(row, 3)?,
+                        name: result_text(row, 4)?,
+                    },
+                )?,
                 created_at: result_u64_from_row(row, 5)?,
                 comments: result_u64_from_row(row, 6)?,
             });
@@ -113,7 +119,7 @@ impl Read for GetPins {
 #[serde(deny_unknown_fields)]
 pub(crate) struct Input {
     pub submission_id: [u8; 16],
-    pub actor: RepositoryAuthor,
+    pub actor: RepositoryActor,
     pub can_write: bool,
     pub version: u64,
     pub numbers: Vec<u64>,
@@ -139,12 +145,11 @@ impl Mutation for SetPins {
         context: &mut Transaction<'_>,
         input: Input,
     ) -> crate::cells::Result<MutationResult<Outcome>> {
-        let digest = blake3::hash(&serde_json::to_vec(&(
-            &input.numbers,
-            input.version,
-            &input.actor.issuer,
-            &input.actor.subject,
-        ))?)
+        actors::ensure_ready(context)?;
+        let digest = blake3::Hash::from_bytes(blake3::derive_key(
+            "crab issue pin command v2",
+            &serde_json::to_vec(&(&input.numbers, input.version, input.actor.authority))?,
+        ))
         .to_hex()
         .to_string();
         let key = format!(
@@ -172,7 +177,7 @@ fn apply(
     if !valid(&input.numbers) || input.version > MAX_NUMBER {
         return Ok(MutationResult::Rejected(Outcome::Invalid));
     }
-    validate_author(&input.actor)?;
+    actors::validate(&input.actor)?;
     if settings::archived(context)? {
         return Ok(MutationResult::Rejected(Outcome::Archived));
     }

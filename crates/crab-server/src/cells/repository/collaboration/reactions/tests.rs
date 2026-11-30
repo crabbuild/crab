@@ -4,11 +4,17 @@ use crate::cells::{MutationIdentity, RepositoryCell};
 use crate::tests::server as fixtures;
 use uuid::Uuid;
 
-fn actor(subject: &str) -> RepositoryAuthor {
-    RepositoryAuthor {
-        issuer: "https://identity.test".into(),
-        subject: subject.into(),
-        name: subject.into(),
+fn actor(subject: &str) -> RepositoryActor {
+    let digest = blake3::hash(subject.as_bytes());
+    RepositoryActor {
+        authority: crate::auth::ActorAuthority::Account {
+            account: Uuid::from_slice(&digest.as_bytes()[..16]).unwrap(),
+        },
+        attribution: RepositoryAuthor {
+            issuer: "https://identity.test".into(),
+            subject: subject.into(),
+            name: subject.into(),
+        },
     }
 }
 fn identity() -> MutationIdentity {
@@ -85,7 +91,7 @@ async fn desired_memberships_are_unique_across_retries_and_display_name_changes(
         .unwrap();
     assert_eq!(first, retry);
     let mut renamed = input;
-    renamed.actor.name = "Alice renamed".into();
+    renamed.actor.attribution.name = "Alice renamed".into();
     let repeated = applied(write::<SetReaction>(&cell, renamed).await);
     assert_eq!(group(&repeated, Kind::ThumbsUp).count, 1);
     let bob =
@@ -461,4 +467,98 @@ async fn native_restart_restores_actor_memberships_counts_and_command_receipts()
         panic!("node did not stop")
     };
     assert!(report.cells_drained && !report.drain_timed_out);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn account_aliases_share_reactions_and_equal_provenance_cannot_claim_another_account() {
+    let server = fixtures::fixture().await;
+    let cell = cell(&server);
+    create_issue(&cell).await;
+    let target = Target::Issue { number: 1 };
+    let original = actor("alice");
+    let selected = Selection {
+        target,
+        kind: Kind::Heart,
+        active: true,
+        actor: original.clone(),
+    };
+    write::<SetReaction>(&cell, selected.clone()).await;
+    let mut alias = original.clone();
+    alias.attribution.issuer = "https://enterprise.example".into();
+    alias.attribution.subject = "another-provider-subject".into();
+    let alias_state = applied(
+        write::<SetReaction>(
+            &cell,
+            Selection {
+                actor: alias.clone(),
+                ..selected.clone()
+            },
+        )
+        .await,
+    );
+    assert_eq!(
+        group(&alias_state, Kind::Heart),
+        &Group {
+            count: 1,
+            reacted: true
+        }
+    );
+    let mut unrelated = original;
+    unrelated.authority = crate::auth::ActorAuthority::Account {
+        account: Uuid::now_v7(),
+    };
+    let separate = applied(
+        write::<SetReaction>(
+            &cell,
+            Selection {
+                actor: unrelated,
+                active: false,
+                ..selected.clone()
+            },
+        )
+        .await,
+    );
+    assert_eq!(
+        group(&separate, Kind::Heart),
+        &Group {
+            count: 1,
+            reacted: false
+        }
+    );
+    let removed = applied(
+        write::<SetReaction>(
+            &cell,
+            Selection {
+                actor: alias.clone(),
+                active: false,
+                ..selected.clone()
+            },
+        )
+        .await,
+    );
+    assert_eq!(
+        group(&removed, Kind::Heart),
+        &Group {
+            count: 0,
+            reacted: false
+        }
+    );
+    let restarted = applied(
+        write::<SetReaction>(
+            &cell,
+            Selection {
+                actor: alias,
+                ..selected
+            },
+        )
+        .await,
+    );
+    assert_eq!(
+        group(&restarted, Kind::Heart),
+        &Group {
+            count: 1,
+            reacted: true
+        }
+    );
+    fixtures::close(&server).await;
 }

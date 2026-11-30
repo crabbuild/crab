@@ -7,6 +7,7 @@ use super::{
     SubjectKind, Target,
     activity::{self, Action},
 };
+use crate::cells::repository::{RepositoryActor, actors};
 use serde::{Deserialize, Serialize};
 
 const MAX_MILESTONES: u64 = 1_000;
@@ -49,7 +50,7 @@ pub(crate) struct Milestone {
 #[serde(deny_unknown_fields)]
 pub(crate) struct CreateMilestoneInput {
     pub submission_id: [u8; 16],
-    pub author: RepositoryAuthor,
+    pub author: RepositoryActor,
     pub title: String,
     pub description: String,
     pub due_on: Option<String>,
@@ -60,7 +61,7 @@ pub(crate) struct CreateMilestoneInput {
 pub(crate) struct EditMilestoneInput {
     pub number: u64,
     pub version: u64,
-    pub actor: RepositoryAuthor,
+    pub actor: RepositoryActor,
     pub title: String,
     pub description: String,
     pub due_on: Option<String>,
@@ -90,7 +91,7 @@ pub(crate) struct AssignMilestoneInput {
     pub subject: Subject,
     pub milestone: Option<u64>,
     pub version: u64,
-    pub actor: RepositoryAuthor,
+    pub actor: RepositoryActor,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -210,7 +211,8 @@ impl Mutation for CreateMilestone {
         if settings::archived(context)? {
             return Ok(MutationResult::Rejected(Decision::Archived));
         }
-        validate_author(&input.author)?;
+        actors::ensure_ready(context)?;
+        actors::validate(&input.author)?;
         validate_fields(&input.title, &input.description, input.due_on.as_deref())?;
         let submission = format!(
             "{PREFIX}/milestone-submissions/{}",
@@ -218,13 +220,15 @@ impl Mutation for CreateMilestone {
         );
         // Presentation names can change between HTTP retries. Submission
         // identity depends on stable identity-provider claims and content.
-        let digest = blake3::hash(&serde_json::to_vec(&(
-            &input.author.issuer,
-            &input.author.subject,
-            &input.title,
-            &input.description,
-            &input.due_on,
-        ))?)
+        let digest = blake3::Hash::from_bytes(blake3::derive_key(
+            "crab milestone create command v2",
+            &serde_json::to_vec(&(
+                input.author.authority,
+                &input.title,
+                &input.description,
+                &input.due_on,
+            ))?,
+        ))
         .to_hex()
         .to_string();
         if let Some(existing) = context.document::<Submission>(&submission)? {
@@ -253,7 +257,7 @@ impl Mutation for CreateMilestone {
             title: input.title,
             description: input.description,
             due_on: input.due_on,
-            author: input.author,
+            author: input.author.attribution,
             state: MilestoneState::Open,
             open_count: 0,
             closed_count: 0,
@@ -292,7 +296,8 @@ impl Mutation for EditMilestone {
         if settings::archived(context)? {
             return Ok(MutationResult::Rejected(Decision::Archived));
         }
-        validate_author(&input.actor)?;
+        actors::ensure_ready(context)?;
+        actors::validate(&input.actor)?;
         validate_fields(&input.title, &input.description, input.due_on.as_deref())?;
         let Some(mut current) = load(context, input.number)? else {
             return Ok(MutationResult::Rejected(Decision::NotFound));
@@ -597,7 +602,8 @@ impl Mutation for AssignMilestone {
         if settings::archived(context)? {
             return Ok(MutationResult::Rejected(Decision::Archived));
         }
-        validate_author(&input.actor)?;
+        actors::ensure_ready(context)?;
+        actors::validate(&input.actor)?;
         let Some(closed) = input.subject.closed(context)? else {
             return Ok(MutationResult::Rejected(Decision::NotFound));
         };

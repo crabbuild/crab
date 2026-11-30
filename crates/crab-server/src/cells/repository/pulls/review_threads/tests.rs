@@ -1,10 +1,15 @@
 use super::*;
 
-fn author() -> RepositoryAuthor {
-    RepositoryAuthor {
-        issuer: "https://issuer.example".into(),
-        subject: "reviewer".into(),
-        name: "Reviewer".into(),
+fn author() -> RepositoryActor {
+    RepositoryActor {
+        authority: crate::auth::ActorAuthority::Account {
+            account: uuid::Uuid::from_u128(1),
+        },
+        attribution: RepositoryAuthor {
+            issuer: "https://issuer.example".into(),
+            subject: "reviewer".into(),
+            name: "Reviewer".into(),
+        },
     }
 }
 

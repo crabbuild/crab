@@ -7,8 +7,8 @@ use uuid::Uuid;
 use crate::cells::{
     Error, Result,
     application::{Mutation, MutationResult, Read, Transaction},
-    directory::{IdentityKey, validate_handle},
-    repository::{self, RepositoryAuthor, assignments::Assignee},
+    directory::validate_handle,
+    repository::{self, RepositoryActor, RepositoryAuthor, assignments::Assignee},
 };
 
 use super::{
@@ -17,8 +17,8 @@ use super::{
     watches,
 };
 
-const OUTBOX: &str = "collaboration/v1/mentions/outbox/";
-const FOLLOW_OUTBOX: &str = "collaboration/v2/watches/follow-outbox/";
+const OUTBOX: &str = "collaboration/v3/watches/mentions/outbox/";
+const FOLLOW_OUTBOX: &str = "collaboration/v3/watches/follow-outbox/";
 const MAX_MENTIONS: usize = 20;
 const BATCH: usize = 32;
 
@@ -37,11 +37,12 @@ pub(crate) struct Event {
     pub target: Target,
     pub version: u64,
     pub actor: RepositoryAuthor,
+    pub authority: crate::auth::ActorAuthority,
     pub created_at_ms: u64,
     pub previous: Vec<Mention>,
     pub current: Vec<Mention>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub reviewers: Vec<IdentityKey>,
+    pub reviewers: Vec<Uuid>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub assignees: Vec<Uuid>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -81,18 +82,16 @@ impl TransferMentions {
         context: &Transaction<'_>,
         origin: Uuid,
         number: u64,
-        actor: &IdentityKey,
+        actor: &RepositoryActor,
     ) -> Result<()> {
+        watches::preparation::ensure_ready(context)?;
         let id = Uuid::now_v7();
         let event = Event {
             id,
             target: Target::Issue { number },
             version: 0,
-            actor: RepositoryAuthor {
-                issuer: actor.issuer.clone(),
-                subject: actor.subject.clone(),
-                name: "Repository moderator".into(),
-            },
+            actor: actor.attribution.clone(),
+            authority: actor.authority,
             created_at_ms: self.at,
             previous: Vec::new(),
             current: self.people.clone(),
@@ -134,7 +133,7 @@ impl FollowSource {
 
 fn pending_prefix(subject: Subject) -> String {
     format!(
-        "collaboration/v2/watches/discussions/{}/pending-follows/",
+        "collaboration/v3/watches/discussions/{}/pending-follows/",
         subject.key()
     )
 }
@@ -162,7 +161,7 @@ fn enqueue_follow(context: &Transaction<'_>, event: Event) -> Result<()> {
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Watch {
-    pub before: Option<watches::Key>,
+    pub before: Option<Uuid>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize)]
@@ -173,7 +172,7 @@ pub(crate) struct EventKey {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub watch: Option<Watch>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub next: Option<watches::Key>,
+    pub next: Option<Uuid>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub follow: Option<FollowSource>,
 }
@@ -198,6 +197,7 @@ impl Read for Pending {
     type Output = PendingEvents;
 
     fn execute(context: &mut Transaction<'_>, (): ()) -> Result<Self::Output> {
+        watches::preparation::ensure_ready(context)?;
         // Reserve capacity for both queues. A blocked watch page must
         // never keep its unresolved source outside the worker's next page.
         let follows = context.documents::<Event>(FOLLOW_OUTBOX, None, BATCH / 2)?;
@@ -264,7 +264,7 @@ impl Mutation for Acknowledge {
 
 pub(in crate::cells::repository) fn record(
     context: &Transaction<'_>,
-    source: &activity::Event,
+    source: &activity::OwnedEvent,
     previous: Option<&str>,
     body: &str,
 ) -> Result<()> {
@@ -288,17 +288,18 @@ pub(in crate::cells::repository) fn record(
         context,
         Event {
             id: event,
-            target: source.target,
-            version: source.number,
-            actor: source.actor.clone(),
-            created_at_ms: source.created_at,
+            target: source.event.target,
+            version: source.event.number,
+            actor: source.event.actor.clone(),
+            authority: source.authority,
+            created_at_ms: source.event.created_at,
             previous: previous.into_iter().collect(),
             current: current.into_iter().collect(),
             reviewers: Vec::new(),
             assignees: Vec::new(),
             watch: None,
             follow: Some(FollowSource {
-                activity: source.number,
+                activity: source.event.number,
                 event,
             }),
             transfer_origin: None,
@@ -308,20 +309,17 @@ pub(in crate::cells::repository) fn record(
 
 pub(in crate::cells::repository) fn review_requested(
     context: &Transaction<'_>,
-    source: &super::activity::Event,
-    issuer: &str,
-    subjects: impl IntoIterator<Item = String>,
+    source: &activity::OwnedEvent,
+    recipients: impl IntoIterator<Item = Uuid>,
 ) -> Result<()> {
-    let reviewers: Vec<_> = subjects
+    let reviewers: Vec<_> = recipients
         .into_iter()
-        .filter(|subject| issuer != source.actor.issuer || *subject != source.actor.subject)
-        .map(|subject| IdentityKey {
-            issuer: issuer.to_owned(),
-            subject,
-        })
+        .filter(|account| Some(*account) != source.authority.account())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
         .collect();
-    for recipient in &reviewers {
-        recipient.validate()?;
+    for account in &reviewers {
+        watches::account_key(*account)?;
     }
     // Keep the oldest-first outbox page bounded for long qualified identities.
     for reviewers in reviewers.chunks(16) {
@@ -330,17 +328,18 @@ pub(in crate::cells::repository) fn review_requested(
             context,
             Event {
                 id,
-                target: source.target,
-                version: source.number,
-                actor: source.actor.clone(),
-                created_at_ms: source.created_at,
+                target: source.event.target,
+                version: source.event.number,
+                actor: source.event.actor.clone(),
+                authority: source.authority,
+                created_at_ms: source.event.created_at,
                 previous: Vec::new(),
                 current: Vec::new(),
                 reviewers: reviewers.to_vec(),
                 assignees: Vec::new(),
                 watch: None,
                 follow: Some(FollowSource {
-                    activity: source.number,
+                    activity: source.event.number,
                     event: id,
                 }),
                 transfer_origin: None,
@@ -352,7 +351,7 @@ pub(in crate::cells::repository) fn review_requested(
 
 pub(in crate::cells::repository) fn assigned(
     context: &Transaction<'_>,
-    source: &activity::Event,
+    source: &activity::OwnedEvent,
     previous: &[Assignee],
     current: &[Assignee],
 ) -> Result<()> {
@@ -375,17 +374,18 @@ pub(in crate::cells::repository) fn assigned(
         context,
         Event {
             id: event,
-            target: source.target,
-            version: source.number,
-            actor: source.actor.clone(),
-            created_at_ms: source.created_at,
+            target: source.event.target,
+            version: source.event.number,
+            actor: source.event.actor.clone(),
+            authority: source.authority,
+            created_at_ms: source.event.created_at,
             previous: Vec::new(),
             current: Vec::new(),
             reviewers: Vec::new(),
             assignees,
             watch: None,
             follow: Some(FollowSource {
-                activity: source.number,
+                activity: source.event.number,
                 event,
             }),
             transfer_origin: None,
@@ -397,7 +397,7 @@ pub(in crate::cells::repository) fn assigned(
 #[serde(deny_unknown_fields)]
 pub(crate) struct Enrollment {
     pub source: FollowSource,
-    pub recipients: Vec<IdentityKey>,
+    pub recipients: Vec<Uuid>,
 }
 
 pub(crate) struct Enroll;
@@ -415,7 +415,7 @@ impl Mutation for Enroll {
             let source =
                 activity::event(context, input.source.activity, Some(event.target.subject()))?
                     .ok_or(Error::Invalid("Notification follow activity is missing"))?;
-            if event.follow != Some(input.source) || source.target != event.target {
+            if event.follow != Some(input.source) || source.event.target != event.target {
                 return Err(Error::Invalid(
                     "Notification follow source does not match activity",
                 ));
@@ -433,18 +433,22 @@ impl Mutation for Enroll {
     }
 }
 
-pub(super) fn watched(context: &Transaction<'_>, source: &super::activity::Event) -> Result<()> {
+pub(super) fn watched(
+    context: &Transaction<'_>,
+    source: &super::activity::OwnedEvent,
+) -> Result<()> {
     if !watches::active(context, source)?
-        && !earlier_follow(context, source.target.subject(), source.number)?
+        && !earlier_follow(context, source.event.target.subject(), source.event.number)?
     {
         return Ok(());
     }
     let event = Event {
         id: Uuid::now_v7(),
-        target: source.target,
-        version: source.number,
-        actor: source.actor.clone(),
-        created_at_ms: source.created_at,
+        target: source.event.target,
+        version: source.event.number,
+        actor: source.event.actor.clone(),
+        authority: source.authority,
+        created_at_ms: source.event.created_at,
         previous: Vec::new(),
         current: Vec::new(),
         reviewers: Vec::new(),

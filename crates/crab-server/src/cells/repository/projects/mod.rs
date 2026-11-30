@@ -1,7 +1,7 @@
 use super::collaboration::{Subject, SubjectKind, SubjectSummary, Target, activity};
 use super::{
-    RepositoryAuthor, Transaction, advance_revision, integer, result_text, result_u64_from_row,
-    validate_author, validate_number, validate_title,
+    RepositoryActor, Transaction, advance_revision, integer, result_text, result_u64_from_row,
+    validate_number, validate_title,
 };
 use crate::cells::{
     Error, Result,
@@ -21,7 +21,7 @@ pub(crate) mod preparation;
 mod reads;
 mod templates;
 pub(crate) use commands::{Change, Command, Outcome, Request};
-pub(crate) use history::{GetHistory, HistoryQuery};
+pub(crate) use history::{GetHistory, History, HistoryQuery};
 pub(crate) use reads::{
     CandidateQuery, Candidates, GetProject, IssueTypeField, ItemQuery, Items, ListProjects,
     Memberships, ProjectQuery, WorkDetails, WorkQuery, WorkSummaries,

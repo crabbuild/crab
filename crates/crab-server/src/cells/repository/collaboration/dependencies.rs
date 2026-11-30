@@ -1,3 +1,4 @@
+use crate::cells::repository::{RepositoryActor, actors};
 use std::collections::BTreeSet;
 
 use serde::{Deserialize, Serialize};
@@ -6,10 +7,7 @@ use super::{PREFIX, Subject, SubjectKind, SubjectSummary, Target, activity, next
 use crate::cells::{
     Error, Result,
     application::{Mutation, MutationResult, Read, Transaction},
-    repository::{
-        CLASS, MAX_NUMBER, RepositoryAuthor, advance_revision, integer, settings, validate_author,
-        validate_number,
-    },
+    repository::{CLASS, MAX_NUMBER, advance_revision, integer, settings, validate_number},
 };
 
 const LIMIT: usize = 50;
@@ -225,7 +223,7 @@ pub(crate) struct Edit {
     pub pair: Pair,
     pub active: bool,
     pub version: u64,
-    pub actor: RepositoryAuthor,
+    pub actor: RepositoryActor,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -273,7 +271,8 @@ impl Mutation for Set {
         if settings::archived(context)? {
             return Ok(MutationResult::Rejected(Outcome::Archived));
         }
-        validate_author(&input.actor)?;
+        actors::ensure_ready(context)?;
+        actors::validate(&input.actor)?;
         if input.version > MAX_NUMBER {
             return Err(Error::Invalid("issue dependency version is invalid"));
         }

@@ -28,10 +28,10 @@ use crate::{
     auth::Principal,
     cells::{
         Address,
-        directory::{IdentityKey, LookupAccounts, ResolveHandles, validate_handle},
+        directory::{ResolveHandleAccounts, validate_handle},
         organization::teams::repository_access::{CodeOwnerTeamQuery, CodeOwnerTeams},
         repository::{
-            MergeReviewers, RepositoryAuthor,
+            MergeReviewers, RepositoryActor,
             review_requests::automatic::{MAX_RECIPIENTS, Plan},
         },
     },
@@ -227,8 +227,9 @@ pub(super) async fn evaluate(
         .filter_map(|decision| {
             (decision.state == ReviewState::Approved
                 && decision.commit_oid == head
-                && eligibility.contains(&decision.author.issuer, &decision.author.subject))
-            .then_some(decision.author.subject.as_str())
+                && eligibility.contains(decision.author.authority))
+            .then(|| decision.author.authority.account())
+            .flatten()
         })
         .collect();
     let referenced = referenced_owners(&groups);
@@ -270,14 +271,15 @@ pub(super) async fn requests(
     .await?;
     let mut subjects = BTreeSet::new();
     let mut teams = BTreeSet::new();
-    for (handle, owner) in owners {
+    for (_, owner) in owners {
         match owner.identity {
-            OwnerIdentity::Person(account) if subjects.insert(account.subject.clone()) => {
-                plan.people.push(RepositoryAuthor {
-                    issuer: account.issuer,
-                    subject: account.subject,
-                    name: handle.trim_start_matches('@').into(),
-                });
+            OwnerIdentity::Person(account)
+                if account
+                    .authority
+                    .account()
+                    .is_some_and(|id| subjects.insert(id)) =>
+            {
+                plan.people.push(account);
             }
             OwnerIdentity::Team(team) => {
                 teams.insert(team);
@@ -299,7 +301,7 @@ pub(super) async fn requests(
                 routing
                     .candidates
                     .iter()
-                    .map(|reviewer| reviewer.subject.clone()),
+                    .filter_map(|reviewer| reviewer.authority.account()),
             );
         }
         plan.teams.push(plan_for_team);
@@ -500,7 +502,7 @@ struct ResolvedOwner {
 }
 
 enum OwnerIdentity {
-    Person(IdentityKey),
+    Person(RepositoryActor),
     Team(uuid::Uuid),
 }
 
@@ -510,7 +512,7 @@ async fn resolve(
     membership: &Membership,
     eligibility: &MergeReviewers,
     owners: &BTreeSet<&str>,
-    approvals: &BTreeSet<&str>,
+    approvals: &BTreeSet<uuid::Uuid>,
 ) -> Result<BTreeMap<String, ResolvedOwner>> {
     let mut resolved = BTreeMap::new();
     let handles: Vec<_> = owners
@@ -522,10 +524,12 @@ async fn resolve(
         return Ok(resolved);
     }
     let cells = server.cells().ok_or(Error::CellUnavailable)?;
+    let roster =
+        crate::api::members::roster::Roster::load(server, &membership.principal, repo).await?;
     for chunk in handles.chunks(64) {
         let accounts = app::query_output(
             cells
-                .query::<ResolveHandles>(
+                .query::<ResolveHandleAccounts>(
                     Address::Directory,
                     None,
                     chunk.iter().map(|handle| (*handle).into()).collect(),
@@ -538,10 +542,16 @@ async fn resolve(
             ));
         }
         for (handle, account) in chunk.iter().zip(accounts) {
-            if let Some(account) =
-                account.filter(|account| eligibility.contains(&account.issuer, &account.subject))
+            if let Some(account) = account
+                .filter(|account| {
+                    eligibility.contains(crate::auth::ActorAuthority::Account { account: *account })
+                })
+                .and_then(|account| roster.author(account).cloned())
             {
-                let approved = approvals.contains(account.subject.as_str());
+                let approved = account
+                    .authority
+                    .account()
+                    .is_some_and(|account| approvals.contains(&account));
                 resolved.insert(
                     format!("@{handle}"),
                     ResolvedOwner {
@@ -565,28 +575,7 @@ async fn resolve(
     if teams.is_empty() || !owners.iter().any(|owner| owner.starts_with(&prefix)) {
         return Ok(resolved);
     }
-    let approvers = if approvals.is_empty() {
-        Vec::new()
-    } else {
-        let identities: Vec<_> = approvals
-            .iter()
-            .map(|subject| IdentityKey {
-                issuer: eligibility.issuer.clone(),
-                subject: (*subject).into(),
-            })
-            .collect();
-        let ids = app::query_output(
-            cells
-                .query::<LookupAccounts>(Address::Directory, None, identities)
-                .await,
-        )?;
-        if ids.len() != approvals.len() {
-            return Err(Error::CellContract(
-                "Code owner approval lookup returned the wrong number of accounts",
-            ));
-        }
-        ids.into_iter().flatten().collect()
-    };
+    let approvers = approvals.iter().copied().collect();
     let team_names = app::query_output(
         cells
             .query::<CodeOwnerTeams>(

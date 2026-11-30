@@ -6,7 +6,7 @@ use reqwest::Method;
 use serde_json::json;
 
 #[tokio::test(flavor = "multi_thread")]
-async fn incoming_team_requests_resume_across_organizations_and_hide_after_revocation() {
+async fn incoming_team_requests_resume_across_organizations_and_hide_after_authority_revocation() {
     let store = crab_storage::Store::new(Arc::new(object_store::memory::InMemory::new()));
     let h = Harness::new_with_store_and_prefix(false, false, store, "team-requests-inbox").await;
     h.initialize_directory().await;
@@ -94,6 +94,47 @@ async fn incoming_team_requests_resume_across_organizations_and_hide_after_revoc
         )
         .await;
     assert_eq!(focused["items"], json!([item["request"].clone()]));
+
+    let tenant = Uuid::now_v7();
+    let private = format!("/internal/tenants/{tenant}");
+    let (status, created) = crate::tests::http::management::request(
+        &h.server,
+        "POST",
+        &private,
+        json!({"owner":{"issuer":h.provider.issuer,"subject":"alice-id"},"name":"Customer"}),
+    )
+    .await;
+    assert_eq!(status, reqwest::StatusCode::OK, "{created}");
+    let administrator = &created["administrator"];
+    let (status, bound) = crate::tests::http::management::request(
+        &h.server,
+        "POST",
+        &format!("{private}/organizations/{first}"),
+        json!({"actor":administrator}),
+    )
+    .await;
+    assert_eq!(status, reqwest::StatusCode::OK, "{bound}");
+    let hidden = h.json(path, &bob).await;
+    assert_eq!(hidden["items"].as_array().unwrap().len(), 1);
+    assert_eq!(hidden["items"][0]["organization"], json!(second));
+    assert_eq!(hidden["next"], serde_json::Value::Null);
+    for (expected_version, active) in [(0, true), (1, false)] {
+        let (status, changed) = crate::tests::http::management::request(
+            &h.server,
+            "PUT",
+            &format!("{private}/accounts/{bob_id}"),
+            json!({"actor":administrator,"expected_version":expected_version,"active":active,"administrator":false}),
+        )
+        .await;
+        assert_eq!(status, reqwest::StatusCode::OK, "{changed}");
+        let visible = h.json(path, &bob).await;
+        if active {
+            assert_eq!(visible["items"].as_array().unwrap().len(), 20);
+            assert!(visible["next"].is_string());
+        } else {
+            assert_eq!(visible, hidden);
+        }
+    }
 
     h.write(
         Method::DELETE,

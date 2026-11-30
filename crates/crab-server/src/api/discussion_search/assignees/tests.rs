@@ -44,11 +44,7 @@ async fn assignee_filters_use_stable_accounts_across_profiles_revocation_boolean
     .error_for_status()
     .unwrap();
     let repo = h.server.repositories.values()[0].id;
-    let author = RepositoryAuthor {
-        issuer: h.provider.issuer.clone(),
-        subject: "alice-id".into(),
-        name: "Alice".into(),
-    };
+    let author = h.repository_actor("alice-id", "Alice").await;
     let client = h.server.cells().unwrap();
     client
         .command::<CreatePull>(

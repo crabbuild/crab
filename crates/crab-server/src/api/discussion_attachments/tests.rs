@@ -313,6 +313,9 @@ async fn issue_transfer_publishes_verified_attachments_with_destination_access()
         issuer: h.provider.issuer.clone(),
         subject: "alice-id".into(),
     };
+    let authority = crate::auth::ActorAuthority::Account {
+        account: h.account_id("alice-id").await,
+    };
     let reserve = async |request: Uuid| {
         let moved_id = transferred_id(request, id);
         let new = format!("/api/discussion-attachments/{}/{moved_id}", target.id);
@@ -328,7 +331,7 @@ async fn issue_transfer_publishes_verified_attachments_with_destination_access()
                 .await
                 .unwrap()
                 .output;
-            let CaptureOutcome::Ready { frame } = output else {
+            let CaptureOutcome::Ready { frame, owners } = output else {
                 panic!("{output:?}");
             };
             let observed = frame.source;
@@ -336,6 +339,8 @@ async fn issue_transfer_publishes_verified_attachments_with_destination_access()
                 request,
                 destination: target.id,
                 actor: actor.clone(),
+                authority,
+                owners,
                 frame: *frame,
                 copied: BTreeMap::new(),
             };
@@ -366,6 +371,7 @@ async fn issue_transfer_publishes_verified_attachments_with_destination_access()
                                 request,
                                 source: observed,
                                 actor: actor.clone(),
+                                authority,
                                 commitment: [0; 32],
                                 ownership_epoch: 1,
                             },
@@ -406,6 +412,7 @@ async fn issue_transfer_publishes_verified_attachments_with_destination_access()
                     request,
                     source: observed,
                     actor: actor.clone(),
+                    authority,
                     commitment: progress.commitment,
                     ownership_epoch: 1,
                 };
@@ -503,6 +510,7 @@ async fn issue_transfer_publishes_verified_attachments_with_destination_access()
                     request: abandoned.request,
                     source: abandoned.source,
                     actor: abandoned.actor,
+                    authority: abandoned.authority,
                     commitment: abandoned.commitment,
                     ownership_epoch: abandoned.ownership_epoch,
                 },

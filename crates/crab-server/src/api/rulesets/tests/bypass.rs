@@ -15,8 +15,8 @@ async fn save(h: &Harness, admin: &str, version: u64, rules: Value) {
 #[tokio::test(flavor = "multi_thread")]
 async fn restricted_updates_allow_ref_creation_and_require_explicit_pull_bypass() {
     use crate::cells::repository::{
-        MergeMethod, PullMerge, PullMergeTransition, RepositoryAuthor, TransitionPullMerge,
-        TransitionPullMergeInput, TransitionPullMergeOutcome,
+        MergeMethod, PullMerge, PullMergeTransition, TransitionPullMerge, TransitionPullMergeInput,
+        TransitionPullMergeOutcome,
     };
 
     let h = Harness::new(false).await;
@@ -92,6 +92,36 @@ async fn restricted_updates_allow_ref_creation_and_require_explicit_pull_bypass(
         .unwrap()
         .repository(h.server.repositories.values()[0].id)
         .unwrap();
+    let merge_record = PullMerge {
+        request_id: *request_id.as_bytes(),
+        author: h.repository_actor("alice-id", "Alice").await,
+        method: MergeMethod::FastForward,
+        pull_version: detail["version"].as_u64().unwrap(),
+        base_oid: base.clone(),
+        head_oid: head.clone(),
+        commit_oid: head.clone(),
+        message: String::new(),
+        created_at_ms: 1,
+        publication_plan: Some("6".repeat(64)),
+        bypass_rulesets: vec![],
+        tested_candidate: false,
+    };
+    let reserved = cell
+        .client
+        .command::<crate::cells::repository::ReservePullMerge>(
+            &cell.target,
+            crate::app::mutation_identity().unwrap(),
+            crate::cells::repository::ReservePullMergeInput {
+                pull: 1,
+                merge: merge_record,
+            },
+        )
+        .await
+        .unwrap()
+        .output;
+    let crate::cells::repository::ReservePullMergeOutcome::Reserved(saved_merge) = reserved else {
+        panic!("pending merge fixture must reserve its exact saved intent")
+    };
     let reservation = cell
         .client
         .command::<TransitionPullMerge>(
@@ -100,24 +130,7 @@ async fn restricted_updates_allow_ref_creation_and_require_explicit_pull_bypass(
             TransitionPullMergeInput {
                 pull: 1,
                 transition: PullMergeTransition::Begin,
-                merge: PullMerge {
-                    request_id: *request_id.as_bytes(),
-                    author: RepositoryAuthor {
-                        issuer: h.provider.issuer.clone(),
-                        subject: "alice-id".into(),
-                        name: "Alice".into(),
-                    },
-                    method: MergeMethod::FastForward,
-                    pull_version: detail["version"].as_u64().unwrap(),
-                    base_oid: base.clone(),
-                    head_oid: head.clone(),
-                    commit_oid: head.clone(),
-                    message: String::new(),
-                    created_at_ms: 1,
-                    publication_plan: Some("6".repeat(64)),
-                    bypass_rulesets: vec![],
-                    tested_candidate: false,
-                },
+                merge: *saved_merge,
             },
         )
         .await
@@ -223,8 +236,8 @@ async fn scoped_git_tokens_keep_the_account_role_without_bypassing_other_protect
 #[tokio::test(flavor = "multi_thread")]
 async fn pull_bypass_is_explicit_actor_bound_and_rechecked_before_publication() {
     use crate::cells::repository::{
-        MergeMethod, PullMerge, PullMergeTransition, RepositoryAuthor, TransitionPullMerge,
-        TransitionPullMergeInput, TransitionPullMergeOutcome,
+        MergeMethod, PullMerge, PullMergeTransition, TransitionPullMerge, TransitionPullMergeInput,
+        TransitionPullMergeOutcome,
     };
     let h = Harness::new(false).await;
     let alice = h.login().await;
@@ -324,6 +337,38 @@ async fn pull_bypass_is_explicit_actor_bound_and_rechecked_before_publication() 
         .unwrap()
         .repository(h.server.repositories.values()[0].id)
         .unwrap();
+    let merge_record = PullMerge {
+        request_id: *plan.as_bytes(),
+        author: h.repository_actor("alice-id", "Alice").await,
+        method: MergeMethod::FastForward,
+        pull_version: detail["version"].as_u64().unwrap(),
+        base_oid: base.clone(),
+        head_oid: head.clone(),
+        commit_oid: head.clone(),
+        message: String::new(),
+        created_at_ms: 1,
+        publication_plan: Some("5".repeat(64)),
+        bypass_rulesets: vec![crate::cells::repository::rulesets::RulesetId::Repository(
+            ruleset,
+        )],
+        tested_candidate: false,
+    };
+    let reserved = cell
+        .client
+        .command::<crate::cells::repository::ReservePullMerge>(
+            &cell.target,
+            crate::app::mutation_identity().unwrap(),
+            crate::cells::repository::ReservePullMergeInput {
+                pull: 1,
+                merge: merge_record,
+            },
+        )
+        .await
+        .unwrap()
+        .output;
+    let crate::cells::repository::ReservePullMergeOutcome::Reserved(saved_merge) = reserved else {
+        panic!("pending merge fixture must reserve its exact saved intent")
+    };
     let prepared = cell
         .client
         .command::<TransitionPullMerge>(
@@ -332,26 +377,7 @@ async fn pull_bypass_is_explicit_actor_bound_and_rechecked_before_publication() 
             TransitionPullMergeInput {
                 pull: 1,
                 transition: PullMergeTransition::Begin,
-                merge: PullMerge {
-                    request_id: *plan.as_bytes(),
-                    author: RepositoryAuthor {
-                        issuer: h.provider.issuer.clone(),
-                        subject: "alice-id".into(),
-                        name: "Alice".into(),
-                    },
-                    method: MergeMethod::FastForward,
-                    pull_version: detail["version"].as_u64().unwrap(),
-                    base_oid: base.clone(),
-                    head_oid: head.clone(),
-                    commit_oid: head.clone(),
-                    message: String::new(),
-                    created_at_ms: 1,
-                    publication_plan: Some("5".repeat(64)),
-                    bypass_rulesets: vec![
-                        crate::cells::repository::rulesets::RulesetId::Repository(ruleset),
-                    ],
-                    tested_candidate: false,
-                },
+                merge: *saved_merge,
             },
         )
         .await

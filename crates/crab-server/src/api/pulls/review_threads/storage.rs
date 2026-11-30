@@ -1,7 +1,7 @@
 use super::super::storage;
+use crate::cells::repository::RepositoryActor;
 use crate::{
     app::{self, Error, Result},
-    auth::Identity,
     cells::repository::{
         CreatePullReviewReply, CreatePullReviewReplyInput, CreatePullReviewReplyOutcome,
         CreatePullReviewThread, CreatePullReviewThreadInput, CreatePullReviewThreadOutcome,
@@ -20,7 +20,7 @@ use crate::{
 #[derive(Clone, Debug)]
 pub(super) struct PullReviewThread {
     pub number: u64,
-    pub author: Identity,
+    pub author: RepositoryActor,
     pub body: String,
     pub suggested_text: Option<String>,
     pub base_oid: String,
@@ -32,7 +32,7 @@ pub(super) struct PullReviewThread {
     pub start_line: u64,
     pub end_line: u64,
     pub resolved: bool,
-    pub resolved_by: Option<Identity>,
+    pub resolved_by: Option<RepositoryActor>,
     pub resolved_at: Option<u64>,
     pub version: u64,
     pub created_at: u64,
@@ -42,7 +42,7 @@ pub(super) struct PullReviewThread {
 #[derive(Clone, Debug)]
 pub(super) struct PullReviewReply {
     pub number: u64,
-    pub author: Identity,
+    pub author: RepositoryActor,
     pub body: String,
     pub version: u64,
     pub created_at: u64,
@@ -50,7 +50,7 @@ pub(super) struct PullReviewReply {
 }
 
 pub(super) struct PullReviewThreadEdit {
-    pub actor: Identity,
+    pub actor: RepositoryActor,
     pub can_resolve: bool,
     pub version: u64,
     pub body: Option<String>,
@@ -59,7 +59,7 @@ pub(super) struct PullReviewThreadEdit {
 }
 
 pub(super) struct NewPullReviewReply {
-    pub author: Identity,
+    pub author: RepositoryActor,
     pub request_id: String,
     pub body: String,
 }
@@ -189,7 +189,7 @@ pub(super) async fn update_thread(
                         .principal
                         .can_write(repo.id),
                     key: PullReviewThreadKey { pull, number },
-                    actor: crate::cells::repository::RepositoryAuthor::from(&input.actor),
+                    actor: input.actor.clone(),
                     can_resolve: input.can_resolve,
                     version: input.version,
                     body: input.body,
@@ -297,7 +297,7 @@ pub(super) async fn create_reply(
                     pull,
                     thread,
                     submission_id: storage::submission_id(&input.request_id)?,
-                    author: crate::cells::repository::RepositoryAuthor::from(&input.author),
+                    author: input.author.clone(),
                     body: input.body,
                 },
             )
@@ -322,7 +322,7 @@ pub(super) async fn update_reply(
     pull: u64,
     thread: u64,
     number: u64,
-    actor: Identity,
+    actor: RepositoryActor,
     version: u64,
     body: String,
 ) -> Result<PullReviewReply> {
@@ -343,7 +343,7 @@ pub(super) async fn update_reply(
                         thread,
                         number,
                     },
-                    actor: crate::cells::repository::RepositoryAuthor::from(&actor),
+                    actor: actor.clone(),
                     version,
                     body,
                 },
@@ -362,7 +362,7 @@ pub(super) async fn update_reply(
 fn from_thread(value: PullReviewThreadRecord) -> PullReviewThread {
     PullReviewThread {
         number: value.number,
-        author: storage::from_author(value.author),
+        author: value.author,
         body: value.body,
         suggested_text: value.suggested_text,
         base_oid: value.base_oid,
@@ -374,7 +374,7 @@ fn from_thread(value: PullReviewThreadRecord) -> PullReviewThread {
         start_line: value.start_line,
         end_line: value.end_line,
         resolved: value.resolved,
-        resolved_by: value.resolved_by.map(storage::from_author),
+        resolved_by: value.resolved_by,
         resolved_at: value.resolved_at_ms,
         version: value.version,
         created_at: value.created_at_ms,
@@ -385,7 +385,7 @@ fn from_thread(value: PullReviewThreadRecord) -> PullReviewThread {
 fn from_reply(value: PullReviewReplyRecord) -> PullReviewReply {
     PullReviewReply {
         number: value.number,
-        author: storage::from_author(value.author),
+        author: value.author,
         body: value.body,
         version: value.version,
         created_at: value.created_at_ms,

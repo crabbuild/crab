@@ -6,6 +6,7 @@ async fn indexed_handle_completion_and_private_resolution_follow_renames_without
     let server = fixtures::fixture().await;
     let client = server.cells().unwrap();
     client.initialize(Address::Directory).await.unwrap();
+    let mut accounts = Vec::new();
     for index in 0..24 {
         let account = client
             .command::<RegisterAccounts>(
@@ -19,6 +20,7 @@ async fn indexed_handle_completion_and_private_resolution_follow_renames_without
             .await
             .unwrap()
             .output[0];
+        accounts.push(account);
         client
             .command::<CreateProfile>(
                 Address::Directory,
@@ -57,16 +59,16 @@ async fn indexed_handle_completion_and_private_resolution_follow_renames_without
     assert_eq!(exact.output.items.len(), 1);
     assert!(!exact.output.truncated);
     let resolved = client
-        .query::<ResolveHandles>(
+        .query::<ResolveHandleAccounts>(
             Address::Directory,
             None,
             vec!["alice-23".into(), "unknown".into(), "alice-00".into()],
         )
         .await
         .unwrap();
-    assert_eq!(resolved.output[0].as_ref().unwrap().subject, "subject-23");
+    assert_eq!(resolved.output[0], Some(accounts[23]));
     assert!(resolved.output[1].is_none());
-    assert_eq!(resolved.output[2].as_ref().unwrap().subject, "subject-0");
+    assert_eq!(resolved.output[2], Some(accounts[0]));
     let account = exact.output.items[0].id;
     client
         .command::<EditProfile>(
@@ -91,7 +93,7 @@ async fn indexed_handle_completion_and_private_resolution_follow_renames_without
             .is_empty()
     );
     let renamed = client
-        .query::<ResolveHandles>(
+        .query::<ResolveHandleAccounts>(
             Address::Directory,
             None,
             vec!["renamed".into(), "alice-23".into()],
@@ -108,7 +110,7 @@ async fn indexed_handle_completion_and_private_resolution_follow_renames_without
     );
     assert!(
         client
-            .query::<ResolveHandles>(Address::Directory, None, vec!["alice-00".into(); 65])
+            .query::<ResolveHandleAccounts>(Address::Directory, None, vec!["alice-00".into(); 65])
             .await
             .is_err()
     );

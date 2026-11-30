@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use crab_remote_git::{
     CommitMembership, OperationContext, OperationKind, RemoteGitRepository, RemoteGitSnapshot,
@@ -272,7 +272,7 @@ async fn collect_notes(
 
 struct Notes {
     contributors: Vec<String>,
-    authors: HashSet<(String, String)>,
+    authors: BTreeSet<crate::auth::ActorAuthority>,
     sections: Vec<String>,
     bytes: usize,
 }
@@ -281,7 +281,7 @@ impl Notes {
     fn new(rules: &Rules) -> Self {
         Self {
             contributors: Vec::new(),
-            authors: HashSet::new(),
+            authors: BTreeSet::new(),
             sections: vec![String::new(); rules.categories.len().max(1)],
             bytes: 0,
         }
@@ -294,16 +294,13 @@ impl Notes {
         pull: MergedPullForRelease,
     ) -> Result<()> {
         let title = markdown_text(&pull.title);
-        let author = markdown_text(&pull.author.name);
+        let author = markdown_text(&pull.author.attribution.name);
         let line = format!(
             "- {title} by {author} in [#{}](/api/discussion-references/{}/pull/{})\n",
             pull.number, repository, pull.number
         );
         self.bytes += line.len();
-        if self
-            .authors
-            .insert((pull.author.issuer, pull.author.subject))
-        {
+        if self.authors.insert(pull.author.authority) {
             self.bytes += author.len() + "- \n".len();
             self.contributors.push(author);
         }

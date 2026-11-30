@@ -1,17 +1,23 @@
 use super::super::index;
-use super::super::people::{self, Binding};
+use super::super::people::Binding;
 use super::*;
+use crate::cells::repository::RepositoryActor;
 use crate::{
     cells::{RepositoryCell, application::Mutation, repository::*},
     tests::server as fixtures,
 };
 use uuid::Uuid;
 
-fn actor(issuer: &str, subject: &str) -> RepositoryAuthor {
-    RepositoryAuthor {
-        issuer: issuer.into(),
-        subject: subject.into(),
-        name: subject.into(),
+fn actor(account: u128, issuer: &str, subject: &str) -> RepositoryActor {
+    RepositoryActor {
+        authority: crate::auth::ActorAuthority::Account {
+            account: uuid::Uuid::from_u128(account),
+        },
+        attribution: RepositoryAuthor {
+            issuer: issuer.into(),
+            subject: subject.into(),
+            name: subject.into(),
+        },
     }
 }
 async fn write<M: Mutation>(cell: &RepositoryCell, input: M::Input) -> M::Output {
@@ -28,7 +34,7 @@ async fn write<M: Mutation>(cell: &RepositoryCell, input: M::Input) -> M::Output
 async fn search(
     cell: &RepositoryCell,
     query: &str,
-    reviewer: &RepositoryAuthor,
+    reviewer: &RepositoryActor,
 ) -> index::Page<DiscussionSummary> {
     let parsed = Query::parse(Some(query)).unwrap();
     let review_teams = teams::Bindings {
@@ -45,7 +51,7 @@ async fn search(
         .into_iter()
         .map(|name| Binding {
             name,
-            identity: Some(people::identity(&reviewer.issuer, &reviewer.subject).unwrap()),
+            identity: Some(crate::cells::repository::actors::identity(reviewer.authority).unwrap()),
             account: None,
         })
         .collect();
@@ -64,7 +70,7 @@ async fn search(
         .unwrap()
         .output
 }
-async fn create_pull(cell: &RepositoryCell, author: &RepositoryAuthor, number: u64) {
+async fn create_pull(cell: &RepositoryCell, author: &RepositoryActor, number: u64) {
     let outcome = write::<CreatePull>(
         cell,
         CreatePullInput {
@@ -88,8 +94,8 @@ async fn create_pull(cell: &RepositoryCell, author: &RepositoryAuthor, number: u
 async fn request(
     cell: &RepositoryCell,
     pull: u64,
-    author: &RepositoryAuthor,
-    reviewer: &RepositoryAuthor,
+    author: &RepositoryActor,
+    reviewer: &RepositoryActor,
     requested: bool,
 ) {
     let current = cell
@@ -159,10 +165,30 @@ async fn request_review_cancel_replay_and_refresh_preserve_indexed_participation
         .unwrap()
         .repository(server.repositories.values()[0].id)
         .unwrap();
-    let alice = actor("https://one.test", "alice");
-    let bob = actor("https://one.test", "bob");
+    let alice = actor(1, "https://one.test", "alice");
+    let bob = actor(2, "https://one.test", "bob");
     create_pull(&cell, &alice, 1).await;
     request(&cell, 1, &alice, &bob, true).await;
+    let mut alias = bob.clone();
+    alias.attribution = RepositoryAuthor {
+        issuer: "https://okta.test".into(),
+        subject: "enterprise-reviewer".into(),
+        name: "Renamed Bob".into(),
+    };
+    assert_eq!(
+        search(&cell, "review-requested:bob", &alias).await.matching,
+        1
+    );
+    let mut distinct = bob.clone();
+    distinct.authority = crate::auth::ActorAuthority::Account {
+        account: Uuid::from_u128(999),
+    };
+    assert_eq!(
+        search(&cell, "review-requested:bob", &distinct)
+            .await
+            .matching,
+        0
+    );
     assert_eq!(
         search(&cell, "review-requested:bob", &bob).await.matching,
         1
@@ -172,7 +198,7 @@ async fn request_review_cancel_replay_and_refresh_preserve_indexed_participation
         search(
             &cell,
             "review-requested:bob",
-            &actor("https://two.test", "bob")
+            &actor(3, "https://two.test", "bob")
         )
         .await
         .matching,
@@ -248,8 +274,8 @@ async fn rebuild_pages_review_history_and_sparse_requests_without_changing_versi
         .unwrap()
         .repository(server.repositories.values()[0].id)
         .unwrap();
-    let alice = actor("https://one.test", "alice");
-    let bob = actor("https://one.test", "bob");
+    let alice = actor(1, "https://one.test", "alice");
+    let bob = actor(2, "https://one.test", "bob");
     for number in 1..=17 {
         create_pull(&cell, &alice, number).await;
         request(&cell, number, &alice, &bob, true).await;

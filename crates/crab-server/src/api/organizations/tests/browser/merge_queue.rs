@@ -486,7 +486,16 @@ async fn native_browser_requires_the_queue_only_on_the_configured_branch() {
         .get(&("team".into(), "private".into()))
         .unwrap();
     let locks = crab_lfs::LfsLockManager::lfs(repository.store.clone(), &repository.config.prefix);
-    let lock = locks.lock("README.md", "another-writer").await.unwrap();
+    let lock = locks
+        .lock(
+            "README.md",
+            &crab_lfs::LockAuthority::DirectStorageAdvisory {
+                identity: "another-writer".into(),
+            },
+            "another-writer",
+        )
+        .await
+        .unwrap();
     let post_merge = async |input: Value| {
         h.write(Method::POST, &format!("{pull}/merge"), &writer, input)
             .await
@@ -557,7 +566,13 @@ async fn native_browser_requires_the_queue_only_on_the_configured_branch() {
     );
 
     locks
-        .unlock_with_id("README.md", "another-writer", Some(&lock.id))
+        .unlock_with_id(
+            "README.md",
+            &crab_lfs::LockAuthority::DirectStorageAdvisory {
+                identity: "another-writer".into(),
+            },
+            Some(&lock.id),
+        )
         .await
         .unwrap();
     let assert_queue_required = async |response: reqwest::Response| {

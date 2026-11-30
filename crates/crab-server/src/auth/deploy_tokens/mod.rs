@@ -137,7 +137,7 @@ async fn change(
                     },
                     name: name.trim().to_owned(),
                     days,
-                    creator: (&app::actor(&principal)?).into(),
+                    creator: (&app::attribution(&principal)?).into(),
                 },
                 Some(token),
             )

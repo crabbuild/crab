@@ -1,5 +1,7 @@
 use std::collections::BTreeMap;
 
+use super::actors::{self, ActorAddress};
+use crate::auth::ActorAuthority;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -28,14 +30,7 @@ impl RefVersion {
     }
 }
 
-pub(crate) type Actor = [u8; 32];
-
-pub(crate) fn actor(issuer: &str, subject: &str) -> Actor {
-    let mut digest = blake3::Hasher::new_derive_key("crab repository push actor v1");
-    super::hash_text(&mut digest, issuer);
-    super::hash_text(&mut digest, subject);
-    *digest.finalize().as_bytes()
-}
+type Actor = [u8; 32];
 
 #[derive(Clone, Copy, Deserialize, Eq, PartialEq, Serialize)]
 pub(crate) struct Authority {
@@ -47,7 +42,7 @@ pub(crate) struct Authority {
 pub(crate) struct Attribution {
     pub publication: RefVersion,
     pub authority: Option<Authority>,
-    pub actor: Actor,
+    pub actor: ActorAuthority,
     pub predecessors: BTreeMap<String, Option<String>>,
 }
 
@@ -82,29 +77,65 @@ impl Mutation for Record {
     type Output = ();
 
     fn execute(context: &mut Transaction<'_>, input: Attribution) -> Result<MutationResult<()>> {
+        actors::ensure_ready(context)?;
+        input
+            .actor
+            .validate()
+            .map_err(crate::cells::Error::Invalid)?;
+        let marker = actors::identity(input.actor)?;
         for (reference, previous) in input.predecessors {
             let key = key(&reference);
-            let mut journal = context
-                .document::<Journal>(&key)?
-                .filter(|journal| journal.epoch == input.publication.epoch)
-                .unwrap_or_else(|| Journal {
-                    epoch: input.publication.epoch.clone(),
-                    transitions: Vec::new(),
-                });
+            let saved = context.document::<Journal>(&key)?;
+            let mut journal = match saved {
+                Some(journal) if journal.epoch == input.publication.epoch => journal,
+                previous => {
+                    if let Some(previous) = previous {
+                        for link in previous.transitions {
+                            actors::collect(
+                                context,
+                                &ActorAddress::Push {
+                                    reference_key: key.clone(),
+                                    epoch: previous.epoch.clone(),
+                                    transaction: link.transaction,
+                                },
+                            )?;
+                        }
+                    }
+                    Journal {
+                        epoch: input.publication.epoch.clone(),
+                        transitions: Vec::new(),
+                    }
+                }
+            };
             // A repeated Cell command cannot rebind this Git attempt to a
             // different predecessor or authorization.
-            if journal
+            let address = ActorAddress::Push {
+                reference_key: key.clone(),
+                epoch: input.publication.epoch.clone(),
+                transaction: input.publication.transaction.clone(),
+            };
+            if let Some(link) = journal
                 .transitions
                 .iter()
-                .any(|link| link.transaction == input.publication.transaction)
+                .find(|link| link.transaction == input.publication.transaction)
             {
+                let saved = link.actor.ok_or(crate::cells::Error::SchemaUnavailable)?;
+                if actors::marker_authority(context, &address, saved)? != input.actor
+                    || link.previous != previous
+                    || link.authority != input.authority
+                {
+                    return Err(crate::cells::Error::Invalid(
+                        "Publication attempt cannot change its captured actor or predecessor",
+                    ));
+                }
                 continue;
             }
+            actors::bind_marker(context, &address, input.actor, marker)?;
             journal.transitions.push(Transition {
                 transaction: input.publication.transaction.clone(),
                 previous,
                 authority: input.authority,
-                actor: Some(input.actor),
+                actor: Some(marker),
             });
             if journal.transitions.len() > MAX_TRANSITIONS {
                 let previous = journal
@@ -113,9 +144,19 @@ impl Mutation for Record {
                     .and_then(|link| link.previous.as_ref());
                 let first = &journal.transitions[0].transaction;
                 // Failed attempts must not evict the last proven publication.
-                journal
+                let removed = journal
                     .transitions
                     .remove(usize::from(previous == Some(first)));
+                // Every attempt has a fresh transaction UUID. Once the bounded
+                // journal drops it no owner consumer can address it again.
+                actors::collect(
+                    context,
+                    &ActorAddress::Push {
+                        reference_key: key.clone(),
+                        epoch: journal.epoch.clone(),
+                        transaction: removed.transaction,
+                    },
+                )?;
             }
             context.put_document(&key, &journal)?;
         }
@@ -135,11 +176,13 @@ impl Read for Latest {
     const CLASS: &'static str = super::CLASS;
     const ID: u32 = 478;
     type Input = LatestInput;
-    type Output = Option<Actor>;
+    type Output = Option<ActorAuthority>;
 
     fn execute(context: &mut Transaction<'_>, input: LatestInput) -> Result<Self::Output> {
-        Ok(context
-            .document::<Journal>(&key(&input.reference))?
+        actors::ensure_ready(context)?;
+        let reference_key = key(&input.reference);
+        let Some(link) = context
+            .document::<Journal>(&reference_key)?
             .filter(|journal| journal.epoch == input.visible.epoch)
             .and_then(|journal| {
                 journal
@@ -147,7 +190,18 @@ impl Read for Latest {
                     .into_iter()
                     .find(|link| link.transaction == input.visible.transaction)
             })
-            .and_then(|link| link.actor))
+        else {
+            return Ok(None);
+        };
+        let Some(marker) = link.actor else {
+            return Ok(None);
+        };
+        let address = ActorAddress::Push {
+            reference_key,
+            epoch: input.visible.epoch,
+            transaction: input.visible.transaction,
+        };
+        Ok(Some(actors::marker_authority(context, &address, marker)?))
     }
 }
 
@@ -168,6 +222,7 @@ impl Read for Verify {
     type Output = bool;
 
     fn execute(context: &mut Transaction<'_>, input: VerifyInput) -> Result<bool> {
+        actors::ensure_ready(context)?;
         let Some(journal) =
             context
                 .document::<Journal>(&key(&input.reference))?
@@ -199,5 +254,69 @@ impl Read for Verify {
             }
         }
         Ok(false)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cells::{Address, runtime};
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn native_publication_attempt_keeps_its_canonical_account_across_retries() {
+        let runtime = runtime::TestRuntime::start("127.0.0.1:8788".parse().unwrap()).await;
+        let target = Address::Repository(Uuid::now_v7());
+        runtime.client.initialize(target).await.unwrap();
+        let actor = ActorAuthority::Account {
+            account: Uuid::now_v7(),
+        };
+        let publication = RefVersion {
+            epoch: "epoch".into(),
+            transaction: "visible".into(),
+        };
+        let input = || Attribution {
+            publication: publication.clone(),
+            authority: None,
+            actor,
+            predecessors: BTreeMap::from([("refs/heads/main".into(), None)]),
+        };
+        runtime
+            .client
+            .command::<Record>(target, crate::app::mutation_identity().unwrap(), input())
+            .await
+            .unwrap()
+            .output;
+        runtime
+            .client
+            .command::<Record>(target, crate::app::mutation_identity().unwrap(), input())
+            .await
+            .unwrap()
+            .output;
+        let mut collision = input();
+        collision.actor = ActorAuthority::Account {
+            account: Uuid::now_v7(),
+        };
+        assert!(
+            runtime
+                .client
+                .command::<Record>(target, crate::app::mutation_identity().unwrap(), collision)
+                .await
+                .is_err()
+        );
+        let actual = runtime
+            .client
+            .query::<Latest>(
+                target,
+                None,
+                LatestInput {
+                    reference: "refs/heads/main".into(),
+                    visible: publication,
+                },
+            )
+            .await
+            .unwrap()
+            .output;
+        assert_eq!(actual, Some(actor));
+        runtime.shutdown().await.unwrap();
     }
 }

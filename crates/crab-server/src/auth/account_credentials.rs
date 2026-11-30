@@ -13,13 +13,16 @@ use object_store::path::Path as ObjectPath;
 use serde::{Serialize, de::DeserializeOwned};
 use uuid::Uuid;
 
-use super::{AuthError, AuthState, Authentication, Identity, Principal, now_epoch};
+use super::{AuthError, AuthState, Authentication, Principal, Session, now_epoch};
 use crate::server::Server;
 
 const MAX_PER_ACCOUNT: usize = 50;
 const MAX_NAME_CHARS: usize = 100;
 const MAX_LIFETIME_DAYS: u64 = 366;
 const DAY: u64 = 24 * 60 * 60;
+// Identity limits count characters, so accepted UTF-8 claims exceed the former
+// 8 KiB reader. Writes and reads share one serialized-record budget.
+const CREDENTIAL_RECORD_BYTES: usize = 64 * 1024;
 const ORPHAN_GRACE_SECONDS: u64 = 10 * 60;
 
 /// One family of stored credentials. The names form its storage layout.
@@ -48,6 +51,18 @@ pub(super) struct Issued<'a> {
 impl Issued<'_> {
     fn owned_by(&self, account: Uuid) -> bool {
         self.account == account
+    }
+}
+
+/// An interactive browser's exact durable authority captured before credential creation.
+pub(super) struct CredentialIssuer<'a> {
+    session: &'a Session,
+    account_revision: u64,
+    provisioning_revision: u64,
+}
+impl CredentialIssuer<'_> {
+    pub(super) fn account(&self) -> Uuid {
+        self.session.account
     }
 }
 
@@ -99,7 +114,10 @@ impl AuthState {
     async fn read_credential<C: Credential>(&self, id: Uuid) -> Result<Option<C>, AuthError> {
         match self
             .store
-            .get_with_etag_bounded(&self.credential_path::<C>(id), 8 * 1024)
+            .get_with_etag_bounded(
+                &self.credential_path::<C>(id),
+                CREDENTIAL_RECORD_BYTES as u64,
+            )
             .await
         {
             Ok((body, _)) => {
@@ -170,20 +188,17 @@ impl AuthState {
     /// Validates a new credential for an active account below the cap.
     pub(super) async fn issue<C: Credential>(
         &self,
-        account_id: Uuid,
-        identity: &Identity,
+        issuer: &CredentialIssuer<'_>,
         name: &str,
         lifetime_days: Option<u64>,
     ) -> Result<Issuance, AuthError> {
+        let account_id = issuer.session.account;
+        let identity = &issuer.session.identity;
         if account_id.is_nil() {
             return Err(AuthError::Invalid);
         }
-        let (account, provisioning) = tokio::try_join!(
-            self.account_state(account_id),
-            self.provisioning_state(&identity.issuer, &identity.subject),
-        )?;
-        if account.suspended || provisioning.suspended(self.require_provisioning) {
-            return Err(AuthError::Suspended);
+        if !issuer.session.active() {
+            return Err(AuthError::AccountChanged);
         }
         let name = name.trim();
         let lifetime = lifetime_days.unwrap_or(30);
@@ -197,6 +212,12 @@ impl AuthState {
         if self.credential_ids::<C>(account_id).await?.len() >= MAX_PER_ACCOUNT {
             return Err(AuthError::Busy);
         }
+        // Keep the browser's pins even if a hold is resumed while this request
+        // is in flight. Adopting fresh revisions would revive retired authority.
+        let current = self.session_issuance(issuer.session).await?;
+        if current != Some((issuer.account_revision, issuer.provisioning_revision)) {
+            return Err(AuthError::AccountChanged);
+        }
         let created_at = now_epoch()?;
         Ok(Issuance {
             id: Uuid::now_v7(),
@@ -209,8 +230,8 @@ impl AuthState {
             name: name.to_owned(),
             created_at,
             expires_at: created_at + lifetime * DAY,
-            account_revision: account.revision,
-            provisioning_revision: provisioning.revision(),
+            account_revision: issuer.account_revision,
+            provisioning_revision: issuer.provisioning_revision,
         })
     }
 
@@ -222,14 +243,15 @@ impl AuthState {
         if !issued.current || issued.account.is_nil() || issued.id.is_nil() {
             return Err(AuthError::Invalid);
         }
+        let body = serde_json::to_vec(record)?;
+        if body.len() > CREDENTIAL_RECORD_BYTES {
+            return Err(AuthError::Invalid);
+        }
         let index = self.credential_index_entry::<C>(issued.account, issued.id);
         self.store.create_strict(&index, Bytes::new()).await?;
         if let Err(error) = self
             .store
-            .create_strict(
-                &self.credential_path::<C>(issued.id),
-                Bytes::from(serde_json::to_vec(record)?),
-            )
+            .create_strict(&self.credential_path::<C>(issued.id), Bytes::from(body))
             .await
         {
             let _ = self.delete_if_present(&index).await;
@@ -283,19 +305,28 @@ impl AuthState {
 /// qualifies, so a leaked credential cannot mint, list, or revoke others.
 pub(super) async fn manager<'a>(
     server: &'a Server,
-    principal: &Principal,
-) -> Result<(&'a Authentication, Uuid, Identity), AuthError> {
+    principal: &'a Principal,
+) -> Result<(&'a Authentication, CredentialIssuer<'a>), AuthError> {
     let auth = server.auth.as_ref().ok_or(AuthError::Invalid)?;
-    if !principal.has_browser_session() {
-        return Err(AuthError::Invalid);
-    }
+    let session = principal.user_session().ok_or(AuthError::Invalid)?;
     let account = crate::repository::access::credential_account(server, principal)
         .await
         .map_err(|error| AuthError::Authority(Box::new(error)))?
         .ok_or(AuthError::AccountMissing)?;
+    if account != session.account {
+        return Err(AuthError::Invalid);
+    }
+    let (account_revision, provisioning_revision) = auth
+        .state
+        .session_issuance(session)
+        .await?
+        .ok_or(AuthError::Invalid)?;
     Ok((
         auth,
-        account,
-        principal.identity().ok_or(AuthError::Invalid)?,
+        CredentialIssuer {
+            session,
+            account_revision,
+            provisioning_revision,
+        },
     ))
 }

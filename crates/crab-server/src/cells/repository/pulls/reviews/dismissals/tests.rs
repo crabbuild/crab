@@ -1,4 +1,5 @@
 use super::*;
+use crate::cells::repository::RepositoryActor;
 use crate::cells::{
     RepositoryCell,
     repository::collaboration::{
@@ -8,11 +9,20 @@ use crate::cells::{
 };
 use crate::tests::server as fixtures;
 use uuid::Uuid;
-fn actor(name: &str) -> RepositoryAuthor {
-    RepositoryAuthor {
-        issuer: "https://identity.test".into(),
-        subject: name.into(),
-        name: name.into(),
+fn actor(name: &str) -> RepositoryActor {
+    RepositoryActor {
+        authority: crate::auth::ActorAuthority::Account {
+            account: uuid::Uuid::from_bytes(
+                blake3::hash(&serde_json::to_vec(name).unwrap()).as_bytes()[..16]
+                    .try_into()
+                    .unwrap(),
+            ),
+        },
+        attribution: RepositoryAuthor {
+            issuer: "https://identity.test".into(),
+            subject: name.into(),
+            name: name.into(),
+        },
     }
 }
 fn cell(server: &crate::server::Server) -> RepositoryCell {
@@ -101,7 +111,7 @@ fn input(review: &PullReviewRecord) -> Input {
 }
 async fn events(
     cell: &RepositoryCell,
-) -> Vec<crate::cells::repository::collaboration::activity::Event> {
+) -> Vec<crate::cells::repository::collaboration::activity::OwnedEvent> {
     read::<ListActivity>(
         cell,
         Query {
@@ -173,7 +183,7 @@ async fn dismissal_removes_only_the_exact_active_decision_and_preserves_review_h
         events(&cell)
             .await
             .iter()
-            .filter(|event| event.action == Action::ReviewDismissed)
+            .filter(|event| event.event.action == Action::ReviewDismissed)
             .count(),
         2
     );
@@ -217,6 +227,17 @@ async fn protected_branch_policy_versions_and_invalid_states_leave_no_dismissal(
         bypass_rulesets: Vec::new(),
         tested_candidate: false,
     };
+    assert!(matches!(
+        write::<ReservePullMerge>(
+            &cell,
+            ReservePullMergeInput {
+                pull: 1,
+                merge: merge.clone()
+            }
+        )
+        .await,
+        ReservePullMergeOutcome::Reserved(_)
+    ));
     write::<TransitionPullMerge>(
         &cell,
         TransitionPullMergeInput {
@@ -317,7 +338,7 @@ async fn permanent_recovery_does_not_reapply_the_dismissal_after_a_new_review_or
     let before = read::<GetPull>(&cell, 1).await.unwrap();
     let history = events(&cell).await;
     let mut retry = original.clone();
-    retry.actor.name = "Renamed writer".into();
+    retry.actor.attribution.name = "Renamed writer".into();
     retry.can_write = false;
     retry.can_admin = false;
     retry.configured_protected = true;

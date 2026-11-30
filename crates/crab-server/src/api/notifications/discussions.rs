@@ -82,7 +82,7 @@ pub(super) async fn list(
     Extension(principal): Extension<Principal>,
     Query(mut params): Query<Parameters>,
 ) -> Result<Json<Page>> {
-    let actor = app::account(&principal)?;
+    let actor = crate::api::notifications::account(&server, &principal).await?;
     let repositories = visible_repositories(&server, &principal, params.repository).await?;
     if params.repository.is_some() && repositories.is_empty() {
         return Err(Error::NotFound);
@@ -95,15 +95,8 @@ pub(super) async fn list(
         if append_undated && let Some(after) = params.after.as_deref().and_then(undated_cursor) {
             params.after = after.map(str::to_owned);
         } else {
-            let page = timed::list(
-                &server,
-                &principal,
-                actor.clone(),
-                &params,
-                sort,
-                &repositories,
-            )
-            .await?;
+            let page =
+                timed::list(&server, &principal, actor, &params, sort, &repositories).await?;
             if !page.items.is_empty() || !append_undated {
                 return Ok(Json(page));
             }
@@ -148,7 +141,7 @@ pub(super) async fn list(
                     &cell.target,
                     None,
                     DiscussionQuery {
-                        actor: actor.clone(),
+                        actor: actor,
                         kind: params.kind,
                         reason: params.reason,
                         after: after

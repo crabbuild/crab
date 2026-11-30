@@ -9,7 +9,8 @@ use crate::cells::{
     Error, Result,
     application::{Mutation, MutationResult, Read, SqlValue, Transaction},
     repository::{
-        self, RepositoryAuthor, advance_revision, same_author, settings, validate_author,
+        self, RepositoryActor, RepositoryAuthor, actors, advance_revision, settings,
+        validate_author,
     },
 };
 
@@ -69,7 +70,6 @@ impl Upload {
 
     fn matches(&self, other: &Self) -> bool {
         self.id == other.id
-            && same_author(&self.owner, &other.owner)
             && self.name == other.name
             && self.size == other.size
             && self.digest == other.digest
@@ -121,17 +121,38 @@ pub(crate) enum ReserveOutcome {
     Conflict,
 }
 
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct UploadInput {
+    pub upload: Upload,
+    pub actor: RepositoryActor,
+}
+
+pub(in crate::cells::repository) fn owner(
+    context: &Transaction<'_>,
+    upload: &Upload,
+) -> Result<RepositoryActor> {
+    actors::load(
+        context,
+        &actors::ActorAddress::Attachment { id: upload.id },
+        &upload.owner,
+    )
+}
+
 pub(crate) struct Reserve;
 impl Mutation for Reserve {
     const CLASS: &'static str = repository::CLASS;
     const ID: u32 = 330;
-    type Input = Upload;
+    type Input = UploadInput;
     type Output = ReserveOutcome;
 
     fn execute(
         context: &mut Transaction<'_>,
-        upload: Upload,
+        input: UploadInput,
     ) -> Result<MutationResult<Self::Output>> {
+        actors::ensure_ready(context)?;
+        let UploadInput { upload, actor } = input;
+        actors::validate(&actor)?;
         upload.validate()?;
         let record = record_key(upload.id);
         let now = context.now_ms();
@@ -141,7 +162,7 @@ impl Mutation for Reserve {
                 expires,
                 state,
             }) => {
-                if !same_author(&prior.owner, &upload.owner) {
+                if owner(context, &prior)?.authority != actor.authority {
                     ReserveOutcome::Unavailable
                 } else if !prior.matches(&upload) {
                     ReserveOutcome::Conflict
@@ -162,6 +183,16 @@ impl Mutation for Reserve {
             Some(Record::Expired { .. } | Record::Collected) => ReserveOutcome::Unavailable,
             None if settings::archived(context)? => ReserveOutcome::Unavailable,
             None => {
+                if upload.owner != actor.attribution {
+                    return Err(Error::Invalid(
+                        "Upload attribution disagrees with its actor",
+                    ));
+                }
+                actors::bind(
+                    context,
+                    &actors::ActorAddress::Attachment { id: upload.id },
+                    &actor,
+                )?;
                 let expires = now
                     .checked_add(DRAFT_LIFETIME_MS)
                     .ok_or(Error::Invalid("Discussion attachment expiry is invalid"))?;
@@ -186,10 +217,13 @@ pub(crate) struct Finish;
 impl Mutation for Finish {
     const CLASS: &'static str = repository::CLASS;
     const ID: u32 = 331;
-    type Input = Upload;
+    type Input = UploadInput;
     type Output = bool;
 
-    fn execute(context: &mut Transaction<'_>, upload: Upload) -> Result<MutationResult<bool>> {
+    fn execute(context: &mut Transaction<'_>, input: UploadInput) -> Result<MutationResult<bool>> {
+        actors::ensure_ready(context)?;
+        let UploadInput { upload, actor } = input;
+        actors::validate(&actor)?;
         upload.validate()?;
         let key = record_key(upload.id);
         let Some(Record::Live {
@@ -200,7 +234,7 @@ impl Mutation for Finish {
         else {
             return Ok(MutationResult::Success(false));
         };
-        if !prior.matches(&upload) {
+        if owner(context, &prior)?.authority != actor.authority || !prior.matches(&upload) {
             return Ok(MutationResult::Success(false));
         }
         if matches!(state, State::Published { .. }) {
@@ -232,7 +266,7 @@ impl Mutation for Finish {
 pub(crate) struct ReadInput {
     pub id: Uuid,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub actor: Option<RepositoryAuthor>,
+    pub actor: Option<RepositoryActor>,
 }
 
 pub(crate) struct Get;
@@ -243,8 +277,9 @@ impl Read for Get {
     type Output = Option<Upload>;
 
     fn execute(context: &mut Transaction<'_>, input: ReadInput) -> Result<Option<Upload>> {
+        actors::ensure_ready(context)?;
         if let Some(actor) = &input.actor {
-            validate_author(actor)?;
+            actors::validate(actor)?;
         }
         let Some(Record::Live {
             upload,
@@ -254,6 +289,7 @@ impl Read for Get {
         else {
             return Ok(None);
         };
+        let authority = owner(context, &upload)?.authority;
         let visible = match state {
             State::Pending | State::Transferring { .. } => false,
             State::Ready => {
@@ -261,7 +297,7 @@ impl Read for Get {
                     && input
                         .actor
                         .as_ref()
-                        .is_some_and(|actor| same_author(&upload.owner, actor))
+                        .is_some_and(|actor| authority == actor.authority)
             }
             State::Published { .. } => true,
         };
@@ -291,6 +327,9 @@ impl Mutation for Expire {
                     // A sealed draft can no longer be claimed or finished while
                     // an independent worker deletes its blob.
                     context.put_document(&key, &Record::Expired { expires })?;
+                    // The sealed terminal UUID is never reusable; no upload
+                    // owner is served after the live metadata is collected.
+                    actors::collect(context, &actors::ActorAddress::Attachment { id })?;
                 }
                 Some(Record::Expired { expires }) if index == expiry_key(expires, id) => {}
                 _ => {
@@ -456,8 +495,17 @@ pub(in crate::cells::repository) fn stage_transfer(
     context: &Transaction<'_>,
     request: Uuid,
     mut upload: Upload,
+    authority: crate::auth::ActorAuthority,
 ) -> Result<()> {
     upload.id = transferred_id(request, upload.id);
+    actors::bind(
+        context,
+        &actors::ActorAddress::Attachment { id: upload.id },
+        &RepositoryActor {
+            authority,
+            attribution: upload.owner.clone(),
+        },
+    )?;
     let key = record_key(upload.id);
     match context.document::<Record>(&key)? {
         Some(Record::Live {
@@ -497,6 +545,7 @@ pub(in crate::cells::repository) fn discard_transfer(
             let grace = 1_000;
             let expires = context.now_ms().saturating_add(grace);
             context.put_document(&key, &Record::Expired { expires })?;
+            actors::collect(context, &actors::ActorAddress::Attachment { id })?;
             context.put_document(&expiry_key(expires, id), &id)
         }
         Some(Record::Expired { .. } | Record::Collected) => Ok(()),
@@ -546,7 +595,7 @@ pub(in crate::cells::repository) fn publish_transfer(
 pub(in crate::cells::repository) fn claim(
     context: &Transaction<'_>,
     target: Target,
-    actor: &RepositoryAuthor,
+    actor: &RepositoryActor,
     body: &str,
 ) -> Result<()> {
     if !body.contains(LINK_PREFIX) && !body.contains(['\\', '&']) {
@@ -557,6 +606,8 @@ pub(in crate::cells::repository) fn claim(
         return Ok(());
     }
     target.validate()?;
+    actors::validate(actor)?;
+    actors::ensure_ready(context)?;
     let identity = context.query(
         "SELECT repository_uuid FROM repository_identity WHERE singleton = 1",
         &[],
@@ -590,7 +641,9 @@ pub(in crate::cells::repository) fn claim(
                 upload,
                 expires,
                 state: State::Ready,
-            }) if expires > context.now_ms() && same_author(&upload.owner, actor) => {
+            }) if expires > context.now_ms()
+                && owner(context, &upload)?.authority == actor.authority =>
+            {
                 // The body and draft-to-published transition commit together.
                 context.put_document(
                     &key,

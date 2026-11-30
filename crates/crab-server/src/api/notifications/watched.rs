@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use super::{RepositoryLabel, subscriptions};
 use crate::{
     api::catalog,
-    app::{self, Error, Result},
+    app::{Error, Result},
     auth::Principal,
     cells::repository::collaboration::watches::{Mode, Preference},
     config::valid_repository_component,
@@ -45,7 +45,7 @@ pub(super) async fn list(
     Extension(principal): Extension<Principal>,
     Query(params): Query<Parameters>,
 ) -> Result<Json<Page>> {
-    let actor = app::account(&principal)?;
+    let actor = crate::api::notifications::account(&server, &principal).await?;
     let limit = usize::from(params.limit.unwrap_or(32));
     if !(1..=50).contains(&limit) {
         return Err(Error::Invalid(
@@ -70,7 +70,7 @@ pub(super) async fn list(
 
     let preferences: Vec<_> = stream::iter(scanned.iter().cloned())
         .map(|repo| {
-            let (server, actor) = (&server, actor.clone());
+            let (server, actor) = (&server, actor);
             async move { subscriptions::read(server, &repo, actor).await }
         })
         .buffered(8)

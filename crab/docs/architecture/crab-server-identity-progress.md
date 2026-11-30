@@ -10,7 +10,33 @@ for enterprise support**. Canonical catalog grants, ownership, import authority
 and retained-state preparation are implemented. Serving refuses unprepared
 retained identities rather than copying them during login.
 
-The last frozen source snapshot passed `cargo check -p crab-server --locked
+The combined server, CLI and LFS library test build passed in 150m12s. Its
+frozen source/embedded-input manifest SHA-256 is
+`4a10b048b37310c265bbb4f5d7d2a5955ab518a0f776f5504eb4f78f60091d2d`;
+server test executable SHA-256 is
+`0d3461bddb12e219f3cf8a3f3bcef1194bbff6f28b6b4e3aab16f42712cddf07`.
+The selected execution recorded **186 passing, 261 failing and 24 ignored**
+tests. All failures occurred in shared fixture initialization or native test
+inspection: lock certificates preceded the capsule root in two shared helpers,
+and one probe exceeded the native page limit. The real browser case failed
+before launching its user journey. Seven supplemental cases produced two passes
+and five failures at the same fixture initialization boundary.
+
+Source successors initialize the capsule owner before lock certificates and use
+complete bounded probe pagination. The credential issuance fence and a shared
+credential byte bound are also applied. These changes require a new combined
+build and execution; earlier passing tests do not qualify this new snapshot.
+Retained email-job owner coverage and retirement of older incomplete preparation
+certificates are also applied; their new native regressions await execution.
+The successor combined `cargo check -p crab-server -p crab-lfs -p crab
+--locked --tests` passed in 829.799s with all 3,548 captured inputs unchanged
+and no compiler errors. This is compilation evidence; the corrected fixtures
+and new credential/email regressions still require native execution.
+A normal product-binary build remains required. Connection lifecycle and
+login-context work is staged separately and does not yet enable multi-provider
+login in this checkout. Earlier receipts below belong to their named snapshots.
+
+An earlier frozen source snapshot passed `cargo check -p crab-server --locked
 --tests` (17m25s) and native library test construction (30m21s). Its exact
 workspace/embedded input manifest SHA-256 is
 `0423c5ca3ca9f5fdf97aa25cdeb80d9e6889e2f23ae048f4024ddaff56a7c26b`;
@@ -58,12 +84,67 @@ Subsequent implementation is outside that frozen snapshot:
   preventing an unknown old decision from being treated as a fresh submission.
   Native and HTTP account/provenance regressions await the combined build.
 
-The combined current-source compile and focused behavior run must qualify
-these newer changes before they can be described as working. Active provider
-selection, verified identity linking, tenant SSO policy, scoped SCIM ownership,
-remaining repository actor conversions, deployment recovery and external
-GitHub/Okta qualification remain implementation/release gates. No isolated live
-provider deployment has been supplied; local implementation continues.
+The combined current-source `cargo check -p crab-server --locked --tests`
+passed after 13m20s, following four provisioning accessor corrections and a
+borrow correction in the new retained-Tenant test. Its 2,409 unchanged
+workspace/embedded inputs have manifest SHA-256
+`43ee7528c0c01f7124b960399c21ae44ea79cd5098c65cb6f6bc7cae5726fb81`.
+Native test construction completed after 25m09s. The scoped native/HTTP/browser
+run reported **101 passed, two failed and four ignored**. The exact source and
+native executable are retained together in
+`identity-account-lifecycle-native-snapshot.tar`, SHA-256
+`719241fd0944c455ca8398bc3db88d57e9131be2acbb4e5fad006235549a0d87`.
+The passing cases include lifecycle preparation, Tenant availability, Project
+account retries, retained Git-import recovery, generated browser contracts and
+the actual member editor with another account's durable writes.
+
+One failure exposed a production admission bug: after fresh membership refused a
+Tenant-bound request, the HTTP boundary could forward the original pre-granted
+deploy/local principal. The corrected boundary terminates a current refusal
+unless an authorized rename redirect is available. The other failure expected an
+explicit false browse capability, although the browse DTO intentionally omits
+false values; its exact-lookup sibling includes them. The assertion now checks
+that actual wire contract. A new native/HTTP regression also binds a formerly
+unbound local repository to a Tenant and checks Git and label refusal while an
+independent repository remains writable. These corrections are undergoing a
+fresh frozen-source build and the combined behavior run; they are not yet
+passing runtime proof.
+
+The next Phase 1 actor, notification and shared-lock patches remain outside the
+frozen checkout. They add canonical resource owners, reviewer decision
+high-water marks, private-state locators, watch and original-client email consent
+preparation, shared typed lock ownership and operator commands. None is included
+in the preceding runtime receipt. Active provider selection, verified linking,
+Tenant SSO policy, scoped SCIM, deployment recovery and external GitHub/Okta
+qualification remain open. No isolated live provider deployment has been
+supplied; local implementation continues.
+
+The subsequent frozen admission build completed after 44m50s. Its 25 checks
+selected **109 passing, four failing and seven ignored** unique tests, including a
+passing real member-editor browser case. Source/executable/log archive SHA-256:
+`8438fa676d1efb553d031a5c4c272b2cbca6514e53c65edd4c927a9553a00a63`;
+2,409-input manifest SHA-256:
+`73f4d6729d34bab3b888219cddf00239f8cc7dd975e21505446ab146a8be5e7d`;
+native executable SHA-256:
+`93675c0841c30420d4e2a8bdb59760fa06d001df4e6e72fa765df03caf3cd1d1`.
+Three failures exposed the same boundary regression: an anonymous private Git
+request received not-found before Git could obtain its Basic-authentication
+challenge. The refusal now terminates authenticated stale grants while anonymous
+Git discovery reaches the existing challenge. A focused HTTP regression exercises
+both Git URL layouts before and after supplying current credentials. The fourth
+failure used one owner namespace for both the newly bound organization and its
+independent local control; the fixture now gives the control a separate namespace
+and gives the organization the actual primary namespace. The corrected source
+awaits the combined Phase 1 build; these four failures are not passing proof.
+
+The complete-source assembly also includes signed publication snapshots and
+bounded retained-plan certification. The signature binds account/local authority,
+repository, operation, request UUID and captured tips; caller-selected branch
+options remain bound by the publication intent. Unsigned historical requests
+require a fresh preview rather than being rehashed under new authority. Existing
+queued attempts need their own explicit plan pin or inert retained disposition;
+that native integration remains in progress. Passing parse/format checks on these
+packets do not establish runtime qualification or active multi-provider login.
 
 The existing `cell-runtime-rustfs` architecture job now explicitly selects the
 otherwise ignored account-member browser regression after its native suites.
@@ -1039,3 +1120,82 @@ One newer Rust build was stopped after a concurrent UI rebuild replaced embedded
 asset filenames it had captured. This was an invalid build input, not test proof.
 The latest build starts after the UI build completed; do not rebuild `dist` while
 Rust compiles its `include_bytes!` asset table.
+
+The assembled Phase 1 source now includes actor ownership, native reviewer and
+queue identity, notification/watch/email consumers, shared lock authority, and
+explicit resource inventory preparation. UI production build passes. Scoped
+format verification passes across all 348 changed/new Rust files in that
+snapshot. Combined server/LFS/CLI compilation remains open: the first check
+stopped at an unsupported `BucketIdentity` serialization, corrected by hashing
+its canonical public fields at both preparation owners. The next unchanged-input
+check stopped at a shared lock-conflict future that was not `Send` for CLI
+pre-push; the staged correction constructs owned object paths before async reads.
+These checks do not qualify the assembled source. Retained actor preparation
+restart/refusal proof and combined native/HTTP/browser execution are still open.
+The connection drafts remain inactive; runtime login still selects one configured
+GitHub or OIDC client.
+
+The latest local Project recovery recheck passes eight storage tests and ten
+Playwright browser cases (44.8s), including account changes, uncertain replies,
+stale tabs and retained provider-key envelopes. Browser HTTP transport is mocked;
+this is separate from the pending native member-editor journey. The first lock
+future adjustment still left a borrowed mapper; the compiler refused it again.
+The revised stream now passes owned path strings to bounded asynchronous reads.
+The original-client email consent constructor and private preparation boundary
+also reject foreign-issuer consent, including already-copied companions during
+verification. Newly authored retained actor tests exercise real lost responses,
+Preserve shutdown/reopen, exact receipt replay, all source-family passes and raw
+source preservation. Their runtime proof remains pending the combined build.
+
+The combined CLI/LFS test compilation now gets past the shared lock-future seam.
+Server compilation exposed additional unresolved owner conversions and fixture
+constructors. The failed test check was stopped after its known diagnostics
+(636s; 3,536 unchanged captured inputs) to apply those corrections; it is not a
+complete check or runtime receipt. Handle resolution now reaches account UUIDs
+directly, release-note filtering and contributor grouping use canonical actors,
+and template defaults are signed against canonical authority. The local-mode
+public profile display contract from `v2.0.0-alpha.1` is preserved through the
+registered local UUID without enrolling accounts from historical provenance.
+New private HTTP retained actor and notification/email/watch recovery tests,
+plus lock cancellation/drain cases, are assembled for the next check. No native
+execution or active multi-provider support is established by that source assembly.
+
+The fourth combined test check completed after 646s with 3,538 unchanged captured
+inputs and four unique compiler errors (six diagnostics across library/test
+variants). Corrections retain the response actor after a native state command,
+use the authority type's existing ordering for release contributor deduplication,
+and keep fixture request URLs distinct from saved merge records. The next
+assembly also fixes a test-only operation-ID collision, related unused imports,
+and same-account cursor continuity with another account's refusal. Shared fixture
+setup moved to its test-support owners. Full current-source formatting passes
+across 385 changed/new Rust files before that assembly; whitespace checks pass.
+
+The final source sweep found a catalog audit attribution gap: immutable events
+kept provider provenance while reads resolved it to current accounts. New catalog
+mutations now capture canonical authority in the grant CAS; an immutable companion
+binds it to physical source, position and exact original bytes before audit heads
+advance. Organization history/filter/export use captured UUIDs. Explicit bounded
+preparation covers raw/owner/head inventories in two passes, verifies existing
+canonical bindings, and qualifies only unbound originals against reviewed source
+proof. Tagged CLI Local events are qualified explicitly without an invented Local
+account enrollment. Resource inventory format2 uses a new key and requires audit
+qualification; v1 bytes are untouched. Fresh fixture initialization runs the real
+canonical audit protocol. Cross-source portable restore remains refused for the
+later delivery phase. These source and regression packets are assembled for a
+fresh combined check; compilation and native execution remain unqualified.
+
+The fifth combined test check was interrupted after 1,949s under concurrent-build
+memory pressure; all 3,547 captured inputs remained unchanged. It reported three
+unique compiler errors at two source locations: an undeclared stream-trait import
+and a display-only tombstone call receiving a canonical actor wrapper. Both are
+corrected using the existing dependency and explicit attribution projection. This
+interrupted run is not a complete compiler or runtime receipt.
+
+The same assembly restores registered Local handles in author, commenter and
+reviewer search. Only the existing Local operator UUID maps to Local index
+authority; ordinary accounts and assignee UUIDs retain their own semantics.
+Ordinary Local reviews also skip account-only invitation fulfillment. Actual
+invitation creation and routing remain account-only. A new HTTP/native journey
+covers profile rename, both review kinds, visible filtered results and unchanged
+source records. The next combined test build uses one Cargo job to reduce local
+memory contention; runtime qualification remains pending its result.

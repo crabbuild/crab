@@ -1,11 +1,17 @@
 use super::*;
+use crate::cells::repository::RepositoryActor;
 use crate::{cells::RepositoryCell, tests::server as fixtures};
 
-fn actor() -> RepositoryAuthor {
-    RepositoryAuthor {
-        issuer: "https://identity.test".into(),
-        subject: "alice".into(),
-        name: "Alice".into(),
+fn actor() -> RepositoryActor {
+    RepositoryActor {
+        authority: crate::auth::ActorAuthority::Account {
+            account: uuid::Uuid::from_u128(1),
+        },
+        attribution: RepositoryAuthor {
+            issuer: "https://identity.test".into(),
+            subject: "alice".into(),
+            name: "Alice".into(),
+        },
     }
 }
 async fn write<M: Mutation>(cell: &RepositoryCell, input: M::Input) -> M::Output {
@@ -86,7 +92,7 @@ async fn pin_order_versions_and_replay_preserve_later_changes_without_duplicate_
     )
     .await;
     let mut retry = original.clone();
-    retry.actor.name = "Renamed".into();
+    retry.actor.attribution.name = "Renamed".into();
     retry.can_write = false;
     assert!(matches!(
         write::<SetPins>(&cell, retry).await,
@@ -128,7 +134,7 @@ async fn pin_order_versions_and_replay_preserve_later_changes_without_duplicate_
         events
             .items
             .iter()
-            .filter(|event| matches!(event.action, activity::Action::Pinned))
+            .filter(|event| matches!(event.event.action, activity::Action::Pinned))
             .count(),
         3
     );

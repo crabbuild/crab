@@ -3,8 +3,9 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 use super::super::{
-    MAX_NUMBER, Mutation, MutationResult, Read, RepositoryAuthor, Transaction, advance_revision,
-    settings, validate_author,
+    MAX_NUMBER, Mutation, MutationResult, Read, RepositoryActor, Transaction,
+    actors::{self, ActorAddress, PrivateFamily, PrivateScope},
+    advance_revision, settings,
 };
 use super::{PREFIX, Target};
 
@@ -72,7 +73,7 @@ pub(crate) struct Selection {
     pub target: Target,
     pub kind: Kind,
     pub active: bool,
-    pub actor: RepositoryAuthor,
+    pub actor: RepositoryActor,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -80,7 +81,7 @@ pub(crate) struct Selection {
 pub(crate) struct Query {
     pub targets: Vec<Target>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub actor: Option<RepositoryAuthor>,
+    pub actor: Option<RepositoryActor>,
 }
 
 type Counts = BTreeMap<Kind, u64>;
@@ -97,19 +98,15 @@ fn actor_suffix(digest: blake3::Hash, kind: Kind) -> String {
     format!("actors/{}/{}", digest, kind.key())
 }
 
-fn member_key(
-    target: Target,
-    kind: Kind,
-    actor: &RepositoryAuthor,
-) -> crate::cells::Result<String> {
-    // Hash stable identity claims; display-name changes cannot add a second
-    // membership, and the reaction ledger need not store private identity claims.
-    let digest = blake3::hash(&serde_json::to_vec(&(&actor.issuer, &actor.subject))?);
-    Ok(format!(
-        "{}{}",
-        target_prefix(target),
-        actor_suffix(digest, kind)
-    ))
+fn address(target: Target, kind: Kind, actor: &RepositoryActor) -> ActorAddress {
+    ActorAddress::PrivateOwner {
+        family: PrivateFamily::Reaction,
+        scope: PrivateScope::Reaction {
+            target,
+            reaction: kind,
+        },
+        owner: actor.authority,
+    }
 }
 
 pub(in crate::cells::repository) fn counts(
@@ -141,14 +138,18 @@ fn membership(context: &Transaction<'_>, key: &str) -> crate::cells::Result<bool
 fn summary(
     context: &Transaction<'_>,
     target: Target,
-    actor: Option<&RepositoryAuthor>,
+    actor: Option<&RepositoryActor>,
 ) -> crate::cells::Result<Summary> {
     let counts = counts(context, target)?;
     let groups = Kind::ALL
         .into_iter()
         .map(|kind| {
             let reacted = match actor {
-                Some(actor) => membership(context, &member_key(target, kind, actor)?)?,
+                Some(actor) => match actors::load_location(context, &address(target, kind, actor))?
+                {
+                    Some(key) => membership(context, &key)?,
+                    None => false,
+                },
                 None => false,
             };
             let count = counts.get(&kind).copied().unwrap_or(0);
@@ -189,12 +190,17 @@ impl Mutation for SetReaction {
         if settings::archived(context)? {
             return Ok(MutationResult::Rejected(Outcome::Archived));
         }
-        validate_author(&input.actor)?;
+        actors::validate(&input.actor)?;
         if !input.target.exists(context)? {
             return Ok(MutationResult::Rejected(Outcome::NotFound));
         }
-        let key = member_key(input.target, input.kind, &input.actor)?;
-        let active = membership(context, &key)?;
+        let owner = address(input.target, input.kind, &input.actor);
+        let current = actors::load_location(context, &owner)?;
+        let active = current
+            .as_deref()
+            .map(|key| membership(context, key))
+            .transpose()?
+            .unwrap_or(false);
         if active == input.active {
             return Ok(MutationResult::Success(Outcome::Applied(summary(
                 context,
@@ -221,9 +227,12 @@ impl Mutation for SetReaction {
         } else {
             counts.insert(input.kind, count);
         }
+        let key = actors::allocate_location(context, &owner)?;
         if input.active {
             context.put_document(&key, &true)?;
         } else {
+            // Keep the owner binding after removal. A later alias reaches the
+            // same empty membership, and another account cannot claim its key.
             context.delete_document(&key)?;
         }
         let key = counts_key(input.target);
@@ -256,7 +265,7 @@ impl Read for GetReactions {
         input: Self::Input,
     ) -> crate::cells::Result<Self::Output> {
         if let Some(actor) = &input.actor {
-            validate_author(actor)?;
+            actors::validate(actor)?;
         }
         if input.targets.is_empty() || input.targets.len() > 50 {
             return Err(crate::cells::Error::Invalid(

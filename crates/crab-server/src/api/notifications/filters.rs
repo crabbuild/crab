@@ -18,7 +18,7 @@ pub(super) async fn get(
             .query::<ListFilters>(Address::Directory, None, account)
             .await,
     )?;
-    app::account(&principal)?;
+    crate::api::notifications::account(&server, &principal).await?;
     Ok(Json(filters))
 }
 
@@ -39,7 +39,7 @@ pub(super) async fn update(
             )
             .await,
     )?;
-    app::account(&principal)?;
+    crate::api::notifications::account(&server, &principal).await?;
     match result {
         Outcome::Saved(filters) => Ok(Json(filters)),
         Outcome::Conflict => Err(Error::Conflict),

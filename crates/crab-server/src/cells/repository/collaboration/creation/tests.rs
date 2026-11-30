@@ -1,4 +1,5 @@
 use super::*;
+use crate::cells::repository::RepositoryActor;
 use crate::{
     cells::{MutationIdentity, RepositoryCell, repository::*},
     server::Server,
@@ -6,11 +7,16 @@ use crate::{
 };
 use serde_json::{Value, json};
 
-fn actor() -> RepositoryAuthor {
-    RepositoryAuthor {
-        issuer: "https://identity.test".into(),
-        subject: "alice".into(),
-        name: "Alice".into(),
+fn actor() -> RepositoryActor {
+    RepositoryActor {
+        authority: crate::auth::ActorAuthority::Account {
+            account: uuid::Uuid::from_u128(1),
+        },
+        attribution: RepositoryAuthor {
+            issuer: "https://identity.test".into(),
+            subject: "alice".into(),
+            name: "Alice".into(),
+        },
     }
 }
 fn identity() -> MutationIdentity {
@@ -193,8 +199,38 @@ impl Mutation for ExhaustProgress {
     }
 }
 
+fn legacy_issue_digest(input: &CreateIssueInput) -> blake3::Hash {
+    let mut historical = blake3::Hasher::new();
+    historical.update(b"crab.repository.issue-submission.v1\0");
+    for value in [
+        &input.author.attribution.issuer,
+        &input.author.attribution.subject,
+        &input.title,
+        &input.body,
+    ] {
+        historical.update(&(value.len() as u64).to_be_bytes());
+        historical.update(value.as_bytes());
+    }
+    historical.finalize()
+}
+
+fn legacy_comment_digest(input: &CreateCommentInput) -> blake3::Hash {
+    let mut historical = blake3::Hasher::new();
+    historical.update(b"crab.repository.comment-submission.v1\0");
+    historical.update(&input.issue.to_be_bytes());
+    for value in [
+        &input.author.attribution.issuer,
+        &input.author.attribution.subject,
+        &input.body,
+    ] {
+        historical.update(&(value.len() as u64).to_be_bytes());
+        historical.update(value.as_bytes());
+    }
+    historical.finalize()
+}
+
 #[test]
-fn metadata_identity_uses_actor_ids_and_retains_the_empty_submission_digest() {
+fn submission_identity_follows_accounts_across_aliases_and_refuses_provider_bound_digests() {
     let original = CreateIssueInput {
         metadata: Input::default(),
         submission_id: [1; 16],
@@ -202,31 +238,232 @@ fn metadata_identity_uses_actor_ids_and_retains_the_empty_submission_digest() {
         title: "Original".into(),
         body: "Body".into(),
     };
-    let mut historical = blake3::Hasher::new();
-    historical.update(b"crab.repository.issue-submission.v1\0");
-    for value in [
-        &original.author.issuer,
-        &original.author.subject,
-        &original.title,
-        &original.body,
-    ] {
-        historical.update(&(value.len() as u64).to_be_bytes());
-        historical.update(value.as_bytes());
-    }
-    assert_eq!(
-        crate::cells::repository::issue_submission_digest(&original),
-        historical.finalize()
-    );
+    let canonical = issue_submission_digest(&original).unwrap();
+    assert_ne!(canonical, legacy_issue_digest(&original));
+    let mut alias = original.clone();
+    alias.author.attribution = RepositoryAuthor {
+        issuer: "https://okta.test".into(),
+        subject: "another-subject".into(),
+        name: "Renamed".into(),
+    };
+    assert_eq!(canonical, issue_submission_digest(&alias).unwrap());
+    let mut different = original.clone();
+    different.author.authority = crate::auth::ActorAuthority::Account {
+        account: Uuid::from_u128(2),
+    };
+    assert_ne!(canonical, issue_submission_digest(&different).unwrap());
     let mut selected = original.clone();
     selected
         .metadata
         .selection
         .assignee_ids
         .push(Uuid::now_v7());
-    assert_ne!(
-        crate::cells::repository::issue_submission_digest(&original),
-        crate::cells::repository::issue_submission_digest(&selected)
+    assert_ne!(canonical, issue_submission_digest(&selected).unwrap());
+    let comment = CreateCommentInput {
+        can_mark_duplicate: false,
+        can_post_locked: false,
+        submission_id: [2; 16],
+        issue: 1,
+        author: original.author,
+        body: "Comment".into(),
+    };
+    let comment_digest = comment_submission_digest(&comment).unwrap();
+    assert_ne!(comment_digest, legacy_comment_digest(&comment));
+    let mut alias_comment = comment.clone();
+    alias_comment.author = alias.author;
+    assert_eq!(
+        comment_digest,
+        comment_submission_digest(&alias_comment).unwrap()
     );
+    alias_comment.author.authority = different.author.authority;
+    assert_ne!(
+        comment_digest,
+        comment_submission_digest(&alias_comment).unwrap()
+    );
+}
+
+pub(in crate::cells::repository) struct LegacySubmissionReceipt;
+impl Mutation for LegacySubmissionReceipt {
+    const CLASS: &'static str = crate::cells::repository::CLASS;
+    const ID: u32 = 66617;
+    type Input = (Option<u64>, [u8; 16], Option<[u8; 32]>);
+    type Output = Vec<u8>;
+    fn execute(
+        context: &mut Transaction<'_>,
+        (issue, request, digest): Self::Input,
+    ) -> Result<MutationResult<Self::Output>> {
+        use crate::cells::application::SqlValue;
+        let (table, condition, parameters) = if let Some(issue) = issue {
+            (
+                "repository_comment_submissions",
+                "issue_number=? AND request_id=?",
+                vec![integer(issue)?, SqlValue::Blob(request.to_vec())],
+            )
+        } else {
+            (
+                "repository_issue_submissions",
+                "request_id=?",
+                vec![SqlValue::Blob(request.to_vec())],
+            )
+        };
+        if let Some(digest) = digest {
+            let mut update = vec![SqlValue::Blob(digest.to_vec())];
+            update.extend(parameters.clone());
+            context.query(
+                &format!("UPDATE {table} SET payload_digest=? WHERE {condition}"),
+                &update,
+            )?;
+        }
+        let rows = context.query(
+            &format!("SELECT payload_digest FROM {table} WHERE {condition}"),
+            &parameters,
+        )?;
+        let [SqlValue::Blob(digest)] = rows.rows[0].as_slice() else {
+            panic!("submission digest missing");
+        };
+        Ok(MutationResult::Success(digest.clone()))
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn provider_bound_submission_stays_reserved_and_is_never_rewritten_by_account_retry() {
+    let server = fixtures::fixture().await;
+    let cell = cell(&server);
+    let original = CreateIssueInput {
+        metadata: Input::default(),
+        submission_id: *Uuid::now_v7().as_bytes(),
+        author: actor(),
+        title: "Retained submission".into(),
+        body: "Original body".into(),
+    };
+    let created = cell
+        .client
+        .command::<CreateIssue>(&cell.target, identity(), original.clone())
+        .await
+        .unwrap()
+        .output;
+    let legacy = *legacy_issue_digest(&original).as_bytes();
+    cell.client
+        .command::<LegacySubmissionReceipt>(
+            &cell.target,
+            identity(),
+            (None, original.submission_id, Some(legacy)),
+        )
+        .await
+        .unwrap();
+    for authority in [
+        original.author.authority,
+        crate::auth::ActorAuthority::Account {
+            account: Uuid::from_u128(2),
+        },
+    ] {
+        let mut retry = original.clone();
+        retry.author.authority = authority;
+        assert!(matches!(
+            cell.client
+                .command::<CreateIssue>(&cell.target, identity(), retry)
+                .await
+                .unwrap()
+                .output,
+            CreateIssueOutcome::RequestConflict
+        ));
+    }
+    assert_eq!(
+        cell.client
+            .command::<LegacySubmissionReceipt>(
+                &cell.target,
+                identity(),
+                (None, original.submission_id, None)
+            )
+            .await
+            .unwrap()
+            .output,
+        legacy
+    );
+    let CreateIssueOutcome::Created(created) = created else {
+        panic!("original issue not created");
+    };
+    assert_eq!(
+        cell.client
+            .query::<GetIssue>(&cell.target, None, 1)
+            .await
+            .unwrap()
+            .output
+            .unwrap(),
+        *created
+    );
+    let comment = CreateCommentInput {
+        can_mark_duplicate: false,
+        can_post_locked: false,
+        submission_id: *Uuid::now_v7().as_bytes(),
+        issue: 1,
+        author: actor(),
+        body: "Retained comment".into(),
+    };
+    let committed = cell
+        .client
+        .command::<CreateComment>(&cell.target, identity(), comment.clone())
+        .await
+        .unwrap()
+        .output;
+    let legacy_comment = *legacy_comment_digest(&comment).as_bytes();
+    cell.client
+        .command::<LegacySubmissionReceipt>(
+            &cell.target,
+            identity(),
+            (Some(1), comment.submission_id, Some(legacy_comment)),
+        )
+        .await
+        .unwrap();
+    for authority in [
+        comment.author.authority,
+        crate::auth::ActorAuthority::Account {
+            account: Uuid::from_u128(2),
+        },
+    ] {
+        let mut retry = comment.clone();
+        retry.author.authority = authority;
+        assert!(matches!(
+            cell.client
+                .command::<CreateComment>(&cell.target, identity(), retry)
+                .await
+                .unwrap()
+                .output,
+            CreateCommentOutcome::RequestConflict
+        ));
+    }
+    assert_eq!(
+        cell.client
+            .command::<LegacySubmissionReceipt>(
+                &cell.target,
+                identity(),
+                (Some(1), comment.submission_id, None)
+            )
+            .await
+            .unwrap()
+            .output,
+        legacy_comment.to_vec()
+    );
+    let CreateCommentOutcome::Created(committed) = committed else {
+        panic!("original comment not created");
+    };
+    assert_eq!(
+        cell.client
+            .query::<GetComment>(
+                &cell.target,
+                None,
+                CommentKey {
+                    issue: 1,
+                    number: 1
+                }
+            )
+            .await
+            .unwrap()
+            .output
+            .unwrap(),
+        committed
+    );
+    fixtures::close(&server).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]

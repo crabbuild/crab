@@ -9,7 +9,7 @@ const SCHEMA: &str = "repository/pulls/reviews/dismissals/format";
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Dismissal {
-    pub author: RepositoryAuthor,
+    pub author: RepositoryActor,
     pub body: String,
     pub version: u64,
     pub created_at_ms: u64,
@@ -103,12 +103,21 @@ pub(in crate::cells::repository) fn load(
         .first()
         .map(|row| {
             let value = Dismissal {
-                author: author_from_row(row, 0)?,
+                author: actors::load(
+                    context,
+                    &actors::ActorAddress::Attribution {
+                        target: actors::AttributionTarget::ReviewDismisser {
+                            pull: key.pull,
+                            review: key.number,
+                        },
+                    },
+                    &author_from_row(row, 0)?,
+                )?,
                 body: result_text(row, 3)?,
                 version: result_u64_from_row(row, 4)?,
                 created_at_ms: result_u64_from_row(row, 5)?,
             };
-            validate_author(&value.author)?;
+            actors::validate(&value.author)?;
             validate_body(&value.body, true)?;
             validate_number(value.version)?;
             Ok(value)
@@ -211,7 +220,7 @@ pub(crate) struct Input {
     pub submission_id: [u8; 16],
     pub key: PullChildKey,
     pub version: u64,
-    pub actor: RepositoryAuthor,
+    pub actor: RepositoryActor,
     pub body: String,
     pub can_write: bool,
     pub can_admin: bool,
@@ -240,7 +249,7 @@ pub(crate) struct DismissReview;
 pub(in crate::cells::repository::pulls) fn expire_approvals(
     context: &Transaction<'_>,
     pull: &PullRecord,
-    actor: &RepositoryAuthor,
+    actor: &RepositoryActor,
     now: u64,
     reason: &str,
 ) -> crate::cells::Result<()> {
@@ -252,19 +261,26 @@ pub(in crate::cells::repository::pulls) fn expire_approvals(
         return Ok(());
     }
     ensure_ready(context)?;
-    let number = integer(pull.number)?;
-    let approved = SqlValue::Integer(i64::from(ReviewState::Approved.code()));
-    // Dismiss only approvals through the same records readers already use.
-    // Requests for changes remain active until a reviewer resolves them.
-    context.query("INSERT INTO repository_pull_review_dismissals(pull_number,review_number,actor_issuer,actor_subject,actor_name,body,version,created_at_ms) SELECT d.pull_number,d.review_number,?,?,?,?,r.version+1,? FROM repository_pull_review_decisions d JOIN repository_pull_reviews r ON r.pull_number=d.pull_number AND r.number=d.review_number WHERE d.pull_number=? AND d.state=?", &[
-        SqlValue::Text(actor.issuer.clone()), SqlValue::Text(actor.subject.clone()), SqlValue::Text(actor.name.clone()),
-        SqlValue::Text(reason.into()), integer(now)?, number.clone(), approved.clone(),
-    ])?;
-    context.query("UPDATE repository_pull_reviews SET version=version+1,updated_at_ms=? WHERE pull_number=? AND number IN (SELECT review_number FROM repository_pull_review_decisions WHERE pull_number=? AND state=?)", &[integer(now)?, number.clone(), number.clone(), approved.clone()])?;
-    context.query(
-        "DELETE FROM repository_pull_review_decisions WHERE pull_number=? AND state=?",
-        &[number, approved],
-    )?;
+    actors::validate(actor)?;
+    for review in pull
+        .review_decisions
+        .iter()
+        .filter(|review| review.state == ReviewState::Approved)
+    {
+        actors::bind(
+            context,
+            &actors::ActorAddress::Attribution {
+                target: actors::AttributionTarget::ReviewDismisser {
+                    pull: pull.number,
+                    review: review.review,
+                },
+            },
+            actor,
+        )?;
+        context.query("INSERT INTO repository_pull_review_dismissals(pull_number,review_number,actor_issuer,actor_subject,actor_name,body,version,created_at_ms) SELECT pull_number,number,?,?,?,?,version+1,? FROM repository_pull_reviews WHERE pull_number=? AND number=?",&[SqlValue::Text(actor.attribution.issuer.clone()),SqlValue::Text(actor.attribution.subject.clone()),SqlValue::Text(actor.attribution.name.clone()),SqlValue::Text(reason.into()),integer(now)?,integer(pull.number)?,integer(review.review)?])?;
+        context.query("UPDATE repository_pull_reviews SET version=version+1,updated_at_ms=? WHERE pull_number=? AND number=?",&[integer(now)?,integer(pull.number)?,integer(review.review)?])?;
+        context.query("UPDATE repository_pull_actor_decisions SET active=0 WHERE pull_number=? AND review_number=?",&[integer(pull.number)?,integer(review.review)?])?;
+    }
     Ok(())
 }
 
@@ -280,19 +296,22 @@ impl Mutation for DismissReview {
         validate_number(input.key.pull)?;
         validate_number(input.key.number)?;
         validate_number(input.version)?;
-        validate_author(&input.actor)?;
+        actors::ensure_ready(context)?;
+        actors::validate(&input.actor)?;
         validate_body(&input.body, true)?;
         let key = format!(
             "repository/pulls/review-dismissal-submissions/v1/{}",
             uuid::Uuid::from_bytes(input.submission_id)
         );
-        let digest = blake3::hash(&serde_json::to_vec(&(
-            &input.key,
-            input.version,
-            &input.actor.issuer,
-            &input.actor.subject,
-            &input.body,
-        ))?)
+        let digest = blake3::Hash::from_bytes(blake3::derive_key(
+            "crab pull review dismissal command v2",
+            &serde_json::to_vec(&(
+                &input.key,
+                input.version,
+                input.actor.authority,
+                &input.body,
+            ))?,
+        ))
         .to_hex()
         .to_string();
         if let Some(saved) = context.document::<Submission>(&key)? {
@@ -339,11 +358,21 @@ impl Mutation for DismissReview {
         let version = next_version(existing.review.version)?;
         let pull_version = next_version(pull.version)?;
         let now = timestamp(context.now_ms())?;
-        context.query("INSERT INTO repository_pull_review_dismissals(pull_number,review_number,actor_issuer,actor_subject,actor_name,body,version,created_at_ms) VALUES (?,?,?,?,?,?,?,?)", &[integer(input.key.pull)?,integer(input.key.number)?,SqlValue::Text(input.actor.issuer.clone()),SqlValue::Text(input.actor.subject.clone()),SqlValue::Text(input.actor.name.clone()),SqlValue::Text(input.body.clone()),integer(version)?,integer(now)?])?;
+        actors::bind(
+            context,
+            &actors::ActorAddress::Attribution {
+                target: actors::AttributionTarget::ReviewDismisser {
+                    pull: input.key.pull,
+                    review: input.key.number,
+                },
+            },
+            &input.actor,
+        )?;
+        context.query("INSERT INTO repository_pull_review_dismissals(pull_number,review_number,actor_issuer,actor_subject,actor_name,body,version,created_at_ms) VALUES (?,?,?,?,?,?,?,?)", &[integer(input.key.pull)?,integer(input.key.number)?,SqlValue::Text(input.actor.attribution.issuer.clone()),SqlValue::Text(input.actor.attribution.subject.clone()),SqlValue::Text(input.actor.attribution.name.clone()),SqlValue::Text(input.body.clone()),integer(version)?,integer(now)?])?;
         // Only the exact active decision is removed. Dismissing an older review
         // cannot erase its replacement or revive an earlier approval.
         context.query(
-            "DELETE FROM repository_pull_review_decisions WHERE pull_number=? AND review_number=?",
+            "UPDATE repository_pull_actor_decisions SET active=0 WHERE pull_number=? AND review_number=?",
             &[integer(input.key.pull)?, integer(input.key.number)?],
         )?;
         context.query("UPDATE repository_pull_reviews SET version=?,updated_at_ms=? WHERE pull_number=? AND number=? AND version=?", &[integer(version)?,integer(now)?,integer(input.key.pull)?,integer(input.key.number)?,integer(input.version)?])?;

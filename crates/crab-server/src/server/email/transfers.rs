@@ -30,6 +30,9 @@ pub(super) async fn reconcile(
     cells: &CellClient,
     captured: &mut Option<Arc<CatalogDocument>>,
 ) -> app::Result<()> {
+    if !server.preparation.ready() {
+        return Ok(());
+    }
     let Some(catalog) = server.catalog() else {
         return Ok(());
     };
@@ -93,6 +96,13 @@ pub(super) async fn still_pending(
     let Some(record) = document.repository_by_id(repository) else {
         return Ok(false);
     };
+    let organization = record.organization_id();
+    let cells = server.cells().ok_or(Error::CellUnavailable)?;
+    if let Some(organization) = organization
+        && !crate::auth::tenant_access::account(&cells, organization, Some(recipient)).await?
+    {
+        return Ok(false);
+    }
     Ok(record.transfer.as_ref().is_some_and(|offer| {
         offer.id == source.offer
             && u64::try_from(offer.created_at_ms()) == Ok(source.created_at_ms)

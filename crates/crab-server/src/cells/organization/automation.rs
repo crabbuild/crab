@@ -99,6 +99,28 @@ fn epoch(context: &Transaction<'_>) -> Result<u64> {
     u64::try_from(context.now_ms() / 1000).map_err(Error::sdk)
 }
 
+pub(crate) struct IdentityExists;
+impl Read for IdentityExists {
+    const CLASS: &'static str = CLASS;
+    const ID: u32 = 63;
+    type Input = Uuid;
+    type Output = bool;
+
+    fn execute(context: &mut Transaction<'_>, identity: Uuid) -> Result<bool> {
+        if identity.is_nil() {
+            return Err(Error::Invalid("Automation identity must not be nil"));
+        }
+        if !index(context)?.ids.contains(&identity) {
+            return Ok(false);
+        }
+        let value: Option<Identity> = context.document(&key(identity))?;
+        if value.is_none() {
+            return Err(Error::Invalid("Automation identity record is missing"));
+        }
+        Ok(true)
+    }
+}
+
 pub(crate) struct List;
 impl Read for List {
     const CLASS: &'static str = CLASS;

@@ -1,6 +1,7 @@
 pub(crate) mod browser;
 pub(crate) mod management;
 pub(crate) mod organizations;
+pub(crate) mod search;
 use crate::{
     RepositoryConfig,
     auth::Authentication,
@@ -113,6 +114,23 @@ pub(crate) fn github_workflow_request(
 }
 
 impl Harness {
+    pub(crate) async fn repository_actor(
+        &self,
+        subject: &str,
+        name: &str,
+    ) -> crate::cells::repository::RepositoryActor {
+        crate::cells::repository::RepositoryActor {
+            authority: crate::auth::ActorAuthority::Account {
+                account: self.account_id(subject).await,
+            },
+            attribution: crate::cells::repository::RepositoryAuthor {
+                issuer: self.provider.issuer.clone(),
+                subject: subject.into(),
+                name: name.into(),
+            },
+        }
+    }
+
     pub(crate) async fn account_id(&self, subject: &str) -> Uuid {
         use crate::cells::{
             Address,
@@ -151,12 +169,17 @@ impl Harness {
     }
 
     pub(crate) async fn add_repository(&self, name: &str) {
+        self.add_repository_in_namespace("team", name).await;
+    }
+
+    pub(crate) async fn add_repository_in_namespace(&self, owner: &str, name: &str) {
         let primary = self
             .server
             .repositories
             .get(&("team".into(), "private".into()))
             .unwrap();
         let mut config = primary.config.clone();
+        config.owner = owner.into();
         config.name = name.into();
         config.prefix = format!("test-{name}");
         let layout = StoreLayout::new(primary.store.clone(), config.prefix.clone());
@@ -183,6 +206,8 @@ impl Harness {
             .initialize(record.id)
             .await
             .unwrap();
+        super::storage::prepare_empty_locks(layout.store(), layout.repo_prefix()).await;
+        super::storage::prepare_empty_publications(layout.store(), &layout, record.id).await;
         catalog.mark_cell_ready(primary.id).await.unwrap();
         catalog.mark_cell_ready(record.id).await.unwrap();
         let repository = Repository::new(
@@ -386,6 +411,28 @@ impl Harness {
         harness
     }
 
+    pub(crate) async fn with_scim_notification_email(endpoint: Url) -> Self {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), format!("{TEST_SCIM_TOKEN}\n")).unwrap();
+        let harness = Self::configured(
+            false,
+            false,
+            Store::new(Arc::new(object_store::memory::InMemory::new())),
+            "",
+            Some(TestAuthFiles {
+                scim_token: Some(file.path().to_owned()),
+                ..Default::default()
+            }),
+            None,
+            Some(endpoint),
+            None,
+            true,
+        )
+        .await;
+        harness.initialize_directory().await;
+        harness
+    }
+
     pub(crate) async fn with_webhook_receivers(
         endpoints: impl IntoIterator<Item = Url>,
         repository: Option<Uuid>,
@@ -451,6 +498,7 @@ impl Harness {
         webhook_endpoints: Option<(Vec<Url>, Option<Uuid>)>,
         directory_prepared: bool,
     ) -> Self {
+        let store = super::storage::bind_origin(store);
         let (provider, provider_task) = start_provider(0).await;
         provider.confidential.store(confidential, Ordering::SeqCst);
         let secret_file = confidential.then(|| {
@@ -592,6 +640,9 @@ impl Harness {
         )
         .await
         .unwrap();
+        // Root initialization requires an empty repository prefix. Lock
+        // certificates are repository data and must follow that ownership claim.
+        super::storage::prepare_empty_locks(repository.layout.store(), &prefix).await;
         let catalog = CatalogStore::new(root);
         let record = catalog
             .adopt_repository(
@@ -612,6 +663,12 @@ impl Harness {
             .initialize(repository.id)
             .await
             .unwrap();
+        super::storage::prepare_empty_publications(
+            &repository.store,
+            &repository.layout,
+            repository.id,
+        )
+        .await;
         let server = Arc::new({
             let mut server = Server::for_test(
                 BTreeMap::from([(("team".into(), "private".into()), repository)]).into(),
@@ -624,6 +681,7 @@ impl Harness {
             server.cells = Some(cells.client.clone());
             server.cell_test_runtime = Some(cells);
             server.cursor_key = [7; 32];
+            server.publication_preview_key = [8; 32];
             let webhook_key = auth.as_ref().and_then(|auth| auth.webhook_key().copied());
             server.auth = auth;
             server.s3 = s3;
@@ -659,6 +717,10 @@ impl Harness {
         let drop_next_merge_reply = Arc::new(AtomicBool::new(false));
         let drop_next_branch_update_reply = Arc::new(AtomicBool::new(false));
         let drop_next_suggestion_reply = Arc::new(AtomicBool::new(false));
+        if directory_prepared {
+            let actor = server.repositories.values()[0].config.members[0].account;
+            super::storage::prepare_resources(&server, actor).await;
+        }
         let app = router(Arc::clone(&server)).layer(axum::middleware::from_fn({
             let drop_git_push = Arc::clone(&drop_next_git_push_reply);
             let drop_import = Arc::clone(&drop_next_import_reply);

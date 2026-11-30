@@ -13,8 +13,8 @@ use crate::{
 };
 
 use super::{
-    AccountAuthority, CatalogDocument, CatalogError, CatalogRecord, CatalogStore, MembershipActor,
-    MembershipAuditEvent,
+    AccountActor, AccountAuthority, CatalogDocument, CatalogError, CatalogRecord, CatalogStore,
+    MembershipActor, MembershipAuditEvent,
     audit::{Action, OutsideGrantChange, Scope},
     valid_actor,
 };
@@ -118,7 +118,7 @@ pub(crate) struct Begin {
     pub(crate) revision: u64,
     pub(crate) decision: Departure,
     pub(crate) members: Vec<DepartureGrants>,
-    pub(crate) actor: MembershipActor,
+    pub(crate) actor: AccountActor,
 }
 
 pub(crate) struct DepartureGrants {
@@ -165,23 +165,27 @@ impl CatalogDocument {
         &mut self,
         organization: Uuid,
         action: Action,
-        actor: MembershipActor,
+        actor: AccountActor,
         previous: String,
         change: OutsideGrantChange,
     ) -> Result<(), CatalogError> {
         self.version = self.version.checked_add(1).ok_or(CatalogError::Conflict)?;
-        self.queue_membership_audit(MembershipAuditEvent {
-            id: Uuid::now_v7(),
-            repository_id: None,
-            actor,
-            previous_members_digest: previous,
-            new_members_digest: self.organization_membership_digest(organization)?,
-            repository_version: self.version,
-            occurred_at: now()?,
-            previous: self.membership_audit_head.clone(),
-            organizations: vec![Scope::membership_change(organization, action)],
-            outside_grants: Some(change),
-        });
+        let authority = actor.authority;
+        self.queue_membership_audit(
+            MembershipAuditEvent {
+                id: Uuid::now_v7(),
+                repository_id: None,
+                actor: actor.identity,
+                previous_members_digest: previous,
+                new_members_digest: self.organization_membership_digest(organization)?,
+                repository_version: self.version,
+                occurred_at: now()?,
+                previous: self.membership_audit_head.clone(),
+                organizations: vec![Scope::membership_change(organization, action)],
+                outside_grants: Some(change),
+            },
+            authority,
+        );
         Ok(())
     }
 }
@@ -203,7 +207,7 @@ impl CatalogStore {
                     AccountAuthority::Account { account } => account != member.actor,
                     AccountAuthority::Local => {
                         member.actor != input.decision.owner
-                            || input.actor != super::AccountActor::local().identity
+                            || input.actor != super::AccountActor::local()
                     }
                 })
         {
@@ -306,10 +310,12 @@ impl CatalogStore {
         let current = now()?;
         if !conversion {
             for (requested, member) in input.decision.members.iter().zip(&input.members) {
+                // Tombstone attribution preserves provenance; fork ownership and
+                // the access-change audit retain their separate canonical actors.
                 let forks = document.retire_personal_forks(
                     input.organization,
                     member.authority,
-                    &input.actor,
+                    &input.actor.identity,
                     current.saturating_mul(1_000),
                 )?;
                 if !forks.is_empty() {
@@ -508,7 +514,10 @@ fn apply_rejoin(
         document.record_access_change(
             organization,
             Action::MemberGrantsRestored,
-            decision.identity.clone(),
+            AccountActor {
+                authority: decision.authority,
+                identity: decision.identity.clone(),
+            },
             previous,
             OutsideGrantChange {
                 collaborators: 1,
@@ -527,7 +536,8 @@ mod tests {
 
     #[tokio::test]
     async fn departure_cannot_retarget_another_account_or_borrow_local_authority() {
-        let store = crab_storage::Store::new(Arc::new(object_store::memory::InMemory::new()));
+        let store = crab_storage::Store::new(Arc::new(object_store::memory::InMemory::new()))
+            .with_target_identity(rand::random());
         let catalog = CatalogStore::new(crate::storage_root::StorageRoot::memory(
             store,
             "repositories",
@@ -559,7 +569,7 @@ mod tests {
                             name: String::new(),
                             teams: BTreeSet::new(),
                         }],
-                        actor: super::super::AccountActor::local().identity,
+                        actor: super::super::AccountActor::local(),
                     },
                     &CancellationToken::new(),
                 )

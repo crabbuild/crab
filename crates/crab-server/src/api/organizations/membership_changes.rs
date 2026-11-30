@@ -1,9 +1,6 @@
 use super::*;
 use crate::{
-    catalog::{
-        MembershipActor,
-        membership_changes::{Begin, DepartureGrants, Pending, Rejoin},
-    },
+    catalog::membership_changes::{Begin, DepartureGrants, Pending, Rejoin},
     cells::{
         directory::LookupProfiles,
         organization::{
@@ -103,10 +100,9 @@ pub(super) async fn depart(
         super::actor(&worker, &principal, organization).await?;
         let catalog = worker.catalog().ok_or(Error::NotFound)?;
         let (document, _) = catalog.load().await.map_err(app::repository_access_error)?;
-        let caller = app::account(&principal)?;
         let local_actor = principal.is_local().then_some(decision.owner);
         let members = departure_grants(&cells, address, &decision, local_actor).await?;
-        app::catalog_actor(&worker, &principal).await?;
+        let audit_actor = app::catalog_actor(&worker, &principal).await?;
         catalog
             .prepare_departure(
                 Begin {
@@ -114,10 +110,7 @@ pub(super) async fn depart(
                     revision: document.version,
                     decision: decision.clone(),
                     members,
-                    actor: MembershipActor {
-                        issuer: caller.issuer,
-                        subject: caller.subject,
-                    },
+                    actor: audit_actor,
                 },
                 &cancel,
             )

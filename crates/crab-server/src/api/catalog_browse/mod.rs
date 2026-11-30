@@ -124,7 +124,7 @@ pub(super) async fn list(
             "Repository search accepts at most 200 characters and pages of 1–50",
         ));
     }
-    let actor = principal.identity();
+    let actor = principal.actor_authority();
     if actor.is_none() && !principal.permits_public_reads() {
         return Err(Error::SessionRequired);
     }
@@ -148,7 +148,7 @@ pub(super) async fn list(
     } else {
         principal
     };
-    let key = query.cursor_key(server, actor.as_ref(), &scope);
+    let key = query.cursor_key(server, actor.as_ref(), &scope)?;
     let after = search
         .after
         .as_deref()

@@ -302,6 +302,15 @@ async fn boundary_request(server: Arc<Server>, mut request: Request, next: Next)
                         Err(error) => authorization_error = Some(error.into_response()),
                     }
                 }
+                // Authenticated credentials can enter with a grant. End a current
+                // refusal, while anonymous Git discovery still reaches its challenge.
+                if !current
+                    && principal.authenticated()
+                    && redirect.is_none()
+                    && authorization_error.is_none()
+                {
+                    authorization_error = Some(app::Error::NotFound.into_response());
+                }
                 // A reused browser address must not retarget a scoped request.
                 if current
                     && unsafe_method
@@ -628,7 +637,7 @@ async fn archived_mutation_response(
         .repositories
         .get(&(owner.to_owned(), name.to_owned()))
         .filter(|repository| principal.can_read(repository.id))?;
-    app::actor(principal).ok()?;
+    app::attribution(principal).ok()?;
     match crate::repository::settings::load_lifecycle(server, &repository).await {
         Ok(lifecycle) if lifecycle.archived => Some(app::Error::Archived.into_response()),
         Ok(_) => None,

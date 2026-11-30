@@ -9,9 +9,9 @@ use crate::lfs::config::LfsConfig;
 use crate::lfs::coordinator::{
     TransferCoordinator, TransferDirection, TransferOutcome, TransferRequest,
 };
-use crate::lfs::lock::LockManager;
 use crab_git::lfs_pointer::{LfsPointer, hex_encode};
 use crab_lfs::{LfsError, LfsObjectStore};
+use crab_lfs::{LfsLockManager, LockAuthority};
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 
@@ -228,8 +228,10 @@ async fn check_locks(
         .collect::<HashSet<_>>()
         .into_iter()
         .collect();
-    let manager = LockManager::lfs(crate::storage::Store::from_storage(store.clone()), prefix);
-    let conflicts = manager.check_conflicts(&paths, &owner).await?;
+    let manager = LfsLockManager::lfs(store.clone(), prefix);
+    let authority =
+        (!owner.is_empty()).then(|| LockAuthority::DirectStorageAdvisory { identity: owner });
+    let conflicts = manager.check_conflicts(&paths, authority.as_ref()).await?;
     let Some(conflict) = conflicts.first() else {
         return Ok(());
     };
@@ -241,6 +243,29 @@ async fn check_locks(
 
 #[cfg(test)]
 mod tests {
+
+    async fn prepared_store() -> crab_storage::Store {
+        use crab_lfs::lock::preparation::{CertificationAction, Certify, Operator};
+        let store =
+            crab_storage::Store::new(Arc::new(InMemory::new())).with_target_identity([7; 32]);
+        let manager = LfsLockManager::lfs(store.clone(), "repo");
+        for revision in 0..2 {
+            manager
+                .certify_preparation(Certify {
+                    source: manager.preparation_source().unwrap(),
+                    expected_revision: revision,
+                    action: CertificationAction::Advance,
+                    operator: Operator {
+                        authority: LockAuthority::Local,
+                        reason: "Prepare isolated CLI fixture".into(),
+                    },
+                    writers_drained: true,
+                })
+                .await
+                .unwrap();
+        }
+        store
+    }
     use super::*;
     use bytes::Bytes;
     use object_store::memory::InMemory;
@@ -318,7 +343,7 @@ mod tests {
         let git_dir = repo.path().join(".git");
         let lfs_dir = LfsConfig::resolve_storage_dir(repo.path()).unwrap();
         crate::lfs::cache::install_bytes(&lfs_dir, &pointer.oid, pointer.size, &content).unwrap();
-        let store = crab_storage::Store::new(Arc::new(InMemory::new()));
+        let store = prepared_store().await;
 
         let objects = publish_reachable_objects(
             store.clone(),
@@ -347,13 +372,20 @@ mod tests {
         let (repo, pointer, content, head) = fixture();
         let lfs_dir = LfsConfig::resolve_storage_dir(repo.path()).unwrap();
         crate::lfs::cache::install_bytes(&lfs_dir, &pointer.oid, pointer.size, &content).unwrap();
-        let store = crab_storage::Store::new(Arc::new(InMemory::new()));
+        let store = prepared_store().await;
         let owner = format!(
             "{}-other",
             crate::cmd::lfs::store_setup::git_user_identity().unwrap_or_default()
         );
-        LockManager::lfs(crate::storage::Store::from_storage(store.clone()), "repo")
-            .lock_with_expiry("asset.bin", &owner, None)
+        LfsLockManager::lfs(store.clone(), "repo")
+            .lock_with_expiry(
+                "asset.bin",
+                &LockAuthority::DirectStorageAdvisory {
+                    identity: owner.clone(),
+                },
+                &owner,
+                None,
+            )
             .await
             .unwrap();
 
@@ -379,7 +411,7 @@ mod tests {
     #[tokio::test]
     async fn publication_rejects_missing_local_dependency() {
         let (repo, pointer, _content, head) = fixture();
-        let store = crab_storage::Store::new(Arc::new(InMemory::new()));
+        let store = prepared_store().await;
 
         let error = publish_reachable(
             store,
@@ -403,7 +435,7 @@ mod tests {
         let (repo, pointer, content, head) = fixture();
         let lfs_dir = LfsConfig::resolve_storage_dir(repo.path()).unwrap();
         crate::lfs::cache::install_bytes(&lfs_dir, &pointer.oid, pointer.size, &content).unwrap();
-        let store = crab_storage::Store::new(Arc::new(InMemory::new()));
+        let store = prepared_store().await;
 
         publish_reachable(
             store.clone(),
@@ -507,7 +539,7 @@ mod tests {
             &["commit-tree", &tree, "-p", &remote_tip, "-m", "local"],
         );
 
-        let store = crab_storage::Store::new(Arc::new(InMemory::new()));
+        let store = prepared_store().await;
         publish_reachable(
             store,
             "repo".to_owned(),

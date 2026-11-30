@@ -1,6 +1,6 @@
 use super::*;
 use crate::{
-    catalog::{MembershipActor, OrganizationAccess},
+    catalog::{AccountActor, OrganizationAccess},
     tests::http::management::request,
 };
 
@@ -18,10 +18,7 @@ async fn bind(h: &Harness, organization: Uuid) -> (Uuid, Uuid, Uuid) {
                 id: organization,
                 teams: vec![],
             },
-            MembershipActor {
-                issuer: h.provider.issuer.clone(),
-                subject: "test-operator".into(),
-            },
+            AccountActor::local(),
         )
         .await
         .unwrap();

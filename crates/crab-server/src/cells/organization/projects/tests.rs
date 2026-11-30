@@ -205,10 +205,13 @@ async fn recover_project_issue(convert_draft: bool) {
                 project,
                 request_id: submission.request_id,
                 actor_id: owner,
-                actor: RepositoryAuthor {
-                    issuer: "urn:crab:test".into(),
-                    subject: owner.to_string(),
-                    name: "Owner".into(),
+                actor: crate::cells::repository::RepositoryActor {
+                    authority: crate::auth::ActorAuthority::Account { account: owner },
+                    attribution: RepositoryAuthor {
+                        issuer: "urn:crab:test".into(),
+                        subject: owner.to_string(),
+                        name: "Owner".into(),
+                    },
                 },
                 title: "Restore a pending issue".into(),
                 body: String::new(),

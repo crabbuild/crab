@@ -254,6 +254,12 @@ pub(crate) enum Error {
     CellContract(&'static str),
     #[error("Collaboration Cell operation failed")]
     Cell(#[source] crate::cells::Error),
+    #[error("Lock ownership preparation failed")]
+    LockPreparation(#[from] crab_lfs::lock::preparation::Error),
+    #[error("Lock preparation could not acquire or retain publication authority")]
+    LockPreparationLease(#[source] crab_remote::publication::Error),
+    #[error("Publication identity preparation failed")]
+    PublicationPreparation(#[from] crate::repository::publication_previews::preparation::Error),
     #[error("Collaboration storage failed")]
     Storage(#[from] StorageError),
     #[error("Collaboration data encoding failed")]
@@ -323,6 +329,9 @@ impl IntoResponse for Error {
                     | Self::Repository(_)
                     | Self::Membership(_)
                     | Self::IdentityAuthority(_)
+                    | Self::LockPreparation(_)
+                    | Self::LockPreparationLease(_)
+                    | Self::PublicationPreparation(_)
                     | Self::TransferPublication(_)
                     | Self::RepositoryNamePublication(_)
                     | Self::Merge(_)
@@ -1170,57 +1179,71 @@ impl Membership {
     ) -> Result<crate::cells::repository::MergeReviewers> {
         use crate::cells::repository::MergeReviewers;
         if self.principal.is_local() {
-            let operator = actor(&self.principal)?;
             return Ok(MergeReviewers {
-                issuer: operator.issuer,
-                subjects: vec![operator.subject],
+                accounts: Vec::new(),
+                local: true,
             });
         }
-        let issuer = server
-            .auth
-            .as_ref()
-            .ok_or(Error::NotFound)?
-            .issuer()
-            .to_owned();
-        // Only a current durable Write or Admin grant can qualify another
-        // actor. OIDC group claims are evidence local to their own session.
-        let ids = self
+        let cells = server.cells().ok_or(Error::CellUnavailable)?;
+        let auth = server.auth.as_ref().ok_or(Error::NotFound)?;
+        let mut ids = self
             .durable_members(server)
             .await?
             .into_iter()
             .filter(|member| member.access >= crate::RepositoryAccess::Write)
             .map(|member| member.account)
             .collect::<Vec<_>>();
-        let cells = server.cells().ok_or(Error::CellUnavailable)?;
-        let mut subjects = Vec::new();
-        // The retained review projection still indexes historical qualified
-        // authors. Project only UUID-authorized accounts into that index;
-        // these origin bytes never select the repository grant.
+        ids.sort_unstable();
+        ids.dedup();
+        let source = self.organization;
+        let destination = self.fork_destination.filter(|id| Some(*id) != source);
+        let mut accounts = Vec::new();
         for chunk in ids.chunks(100) {
-            let origins = query_output(
+            let exists = query_output(
                 cells
-                    .query::<crate::cells::directory::LookupIdentities>(
-                        crate::cells::Address::Directory,
+                    .query::<crate::cells::directory::AccountsExist>(
+                        Address::Directory,
                         None,
                         chunk.to_vec(),
                     )
                     .await,
             )?;
-            if origins.len() != chunk.len() {
+            if exists.len() != chunk.len() {
                 return Err(Error::CellContract(
-                    "Reviewer origin lookup returned an invalid result count",
+                    "Reviewer account lookup returned an invalid result count",
                 ));
             }
-            subjects.extend(
-                origins
-                    .into_iter()
-                    .flatten()
-                    .filter(|origin| origin.issuer == issuer)
-                    .map(|origin| origin.subject),
-            );
+            for (account, exists) in chunk.iter().copied().zip(exists) {
+                if !exists
+                    || auth
+                        .account_state(account)
+                        .await
+                        .map_err(|error| Error::IdentityAuthority(Box::new(error)))?
+                        .suspended
+                {
+                    continue;
+                }
+                // Historical approvals require their own live account and both
+                // governing tenants; requester claims cannot qualify reviewers.
+                // Provider provisioning remains scoped to its original client.
+                let mut eligible = true;
+                for organization in source.into_iter().chain(destination) {
+                    if !crate::auth::tenant_access::account(&cells, organization, Some(account))
+                        .await?
+                    {
+                        eligible = false;
+                        break;
+                    }
+                }
+                if eligible {
+                    accounts.push(account);
+                }
+            }
         }
-        subjects.sort_unstable();
-        Ok(MergeReviewers { issuer, subjects })
+        Ok(MergeReviewers {
+            accounts,
+            local: false,
+        })
     }
 }
 
@@ -1512,7 +1535,19 @@ pub(crate) async fn membership_for_config(
     })
 }
 
-pub(crate) fn actor(principal: &Principal) -> Result<Identity> {
+pub(crate) fn repository_actor(
+    principal: &Principal,
+) -> Result<crate::cells::repository::RepositoryActor> {
+    let authority = principal.actor_authority().ok_or(Error::SessionRequired)?;
+    authority.validate().map_err(Error::Invalid)?;
+    let identity = attribution(principal)?;
+    Ok(crate::cells::repository::RepositoryActor {
+        authority,
+        attribution: (&identity).into(),
+    })
+}
+
+pub(crate) fn attribution(principal: &Principal) -> Result<Identity> {
     let mut identity = principal.identity().ok_or(Error::Forbidden)?;
     identity.name = identity.name.chars().take(160).collect();
     Ok(identity)

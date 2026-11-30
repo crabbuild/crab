@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
     RepositoryAccess, RepositoryMember,
-    cells::repository::{CreatePull, CreatePullInput, RepositoryAuthor},
+    cells::repository::{CreatePull, CreatePullInput},
     tests::{
         git,
         http::{Harness, browser::Browser, organizations},
@@ -165,11 +165,7 @@ async fn fixture() -> (Harness, String, Uuid, Repo, Repo) {
                 metadata: Default::default(),
                 draft: false,
                 submission_id: *Uuid::now_v7().as_bytes(),
-                author: RepositoryAuthor {
-                    issuer: h.provider.issuer.clone(),
-                    subject: "alice-id".into(),
-                    name: "Alice".into(),
-                },
+                author: h.repository_actor("alice-id", "Alice").await,
                 title: "Ship the service".into(),
                 body: "Private pull body".into(),
                 base_ref: "refs/heads/main".into(),

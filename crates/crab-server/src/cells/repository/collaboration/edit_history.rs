@@ -1,13 +1,16 @@
 use base64::{Engine, engine::general_purpose::STANDARD_NO_PAD};
 use serde::{Deserialize, Serialize};
 
-use super::{PREFIX, Target, activity::Event};
+use super::{
+    PREFIX, Target,
+    activity::{self, Event, OwnedEvent},
+};
 use crate::cells::{
     Error, Result,
     application::{Mutation, MutationResult, Read, Transaction},
     repository::{
-        CLASS, RepositoryAuthor, advance_revision, same_author, settings, timestamp,
-        validate_author, validate_number,
+        CLASS, RepositoryActor, RepositoryAuthor, actors, advance_revision, same_author, settings,
+        timestamp, validate_author, validate_number,
     },
 };
 
@@ -38,6 +41,55 @@ pub(crate) struct Revision {
     pub edited_at: u64,
     pub redaction: Option<Redaction>,
     previous: Option<u64>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct OwnedRevision {
+    pub revision: Revision,
+    pub editor: RepositoryActor,
+    pub redactor: Option<RepositoryActor>,
+}
+impl std::ops::Deref for OwnedRevision {
+    type Target = Revision;
+    fn deref(&self) -> &Revision {
+        &self.revision
+    }
+}
+fn owned(context: &Transaction<'_>, target: Target, revision: Revision) -> Result<OwnedRevision> {
+    let event = activity::event(context, revision.number, Some(target.subject()))?
+        .ok_or(Error::SchemaUnavailable)?;
+    if event.event.target != target
+        || event.event.actor != revision.editor
+        || event.event.created_at != revision.edited_at
+    {
+        return Err(Error::SchemaUnavailable);
+    }
+    let editor = RepositoryActor {
+        authority: event.authority,
+        attribution: revision.editor.clone(),
+    };
+    let redactor = revision
+        .redaction
+        .as_ref()
+        .map(|redaction| {
+            actors::load(
+                context,
+                &actors::ActorAddress::Attribution {
+                    target: actors::AttributionTarget::EditRedactor {
+                        target,
+                        revision: revision.number,
+                    },
+                },
+                &redaction.author,
+            )
+        })
+        .transpose()?;
+    Ok(OwnedRevision {
+        revision,
+        editor,
+        redactor,
+    })
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -131,10 +183,11 @@ pub(super) fn exists(context: &Transaction<'_>, target: Target) -> Result<bool> 
 
 pub(in crate::cells::repository) fn record(
     context: &Transaction<'_>,
-    edit: &Event,
+    edit: &OwnedEvent,
     previous: &str,
     suggestion: Option<&str>,
 ) -> Result<()> {
+    let edit = &edit.event;
     let history = History::new(edit.target);
     let mut state = context
         .document::<Retention>(&history.retention())?
@@ -155,6 +208,17 @@ pub(in crate::cells::repository) fn record(
             .ok_or(Error::Invalid("edit history retention is inconsistent"))?;
         history.delete_content(context, removed.1.number)?;
         context.delete_document(&removed.0)?;
+        if removed.1.redaction.is_some() {
+            actors::collect(
+                context,
+                &actors::ActorAddress::Attribution {
+                    target: actors::AttributionTarget::EditRedactor {
+                        target: edit.target,
+                        revision: removed.1.number,
+                    },
+                },
+            )?;
+        }
     } else {
         state.count += 1;
     }
@@ -181,7 +245,7 @@ pub(crate) struct Query {
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Page {
-    pub items: Vec<Revision>,
+    pub items: Vec<OwnedRevision>,
     pub next: Option<u64>,
 }
 
@@ -212,6 +276,10 @@ impl Read for List {
         } else {
             None
         };
+        let items = items
+            .into_iter()
+            .map(|revision| owned(context, query.target, revision))
+            .collect::<Result<Vec<_>>>()?;
         Ok(Some(Page { items, next }))
     }
 }
@@ -226,9 +294,9 @@ pub(crate) struct Key {
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Detail {
-    pub author: RepositoryAuthor,
+    pub author: RepositoryActor,
     pub archived: bool,
-    pub revision: Revision,
+    pub revision: OwnedRevision,
     pub before: Option<Content>,
     pub after: Option<Content>,
 }
@@ -270,7 +338,7 @@ impl Read for Get {
         Ok(Some(Detail {
             author,
             archived: settings::archived(context)?,
-            revision,
+            revision: owned(context, key.target, revision)?,
             before,
             after,
         }))
@@ -281,7 +349,7 @@ impl Read for Get {
 #[serde(deny_unknown_fields)]
 pub(crate) struct Removal {
     pub key: Key,
-    pub actor: RepositoryAuthor,
+    pub actor: RepositoryActor,
     pub can_write: bool,
 }
 
@@ -305,7 +373,8 @@ impl Mutation for Redact {
         input: Removal,
     ) -> Result<MutationResult<Self::Output>> {
         validate_number(input.key.number)?;
-        validate_author(&input.actor)?;
+        actors::ensure_ready(context)?;
+        actors::validate(&input.actor)?;
         let Some(author) = input.key.target.author(context)? else {
             return Ok(MutationResult::Rejected(Outcome::NotFound));
         };
@@ -324,8 +393,18 @@ impl Mutation for Redact {
             return Ok(MutationResult::Rejected(Outcome::Archived));
         }
         history.delete_content(context, input.key.number)?;
+        actors::bind(
+            context,
+            &actors::ActorAddress::Attribution {
+                target: actors::AttributionTarget::EditRedactor {
+                    target: input.key.target,
+                    revision: input.key.number,
+                },
+            },
+            &input.actor,
+        )?;
         revision.redaction = Some(Redaction {
-            author: input.actor,
+            author: input.actor.attribution,
             at: timestamp(context.now_ms())?,
         });
         context.put_document(&path, &revision)?;

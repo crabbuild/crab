@@ -291,7 +291,16 @@ async fn native_browser_publishes_the_tested_merge_candidate_after_a_lost_reply(
         .get(&("team".into(), "private".into()))
         .unwrap();
     let locks = crab_lfs::LfsLockManager::lfs(repo.store.clone(), &repo.config.prefix);
-    let lock = locks.lock("README.md", "another-writer").await.unwrap();
+    let lock = locks
+        .lock(
+            "README.md",
+            &crab_lfs::LockAuthority::DirectStorageAdvisory {
+                identity: "another-writer".into(),
+            },
+            "another-writer",
+        )
+        .await
+        .unwrap();
     let locked = submit().await;
     assert_eq!(locked.status(), StatusCode::CONFLICT);
     assert_eq!(
@@ -299,7 +308,13 @@ async fn native_browser_publishes_the_tested_merge_candidate_after_a_lost_reply(
         "path_locked"
     );
     locks
-        .unlock_with_id("README.md", "another-writer", Some(&lock.id))
+        .unlock_with_id(
+            "README.md",
+            &crab_lfs::LockAuthority::DirectStorageAdvisory {
+                identity: "another-writer".into(),
+            },
+            Some(&lock.id),
+        )
         .await
         .unwrap();
     assert_eq!(

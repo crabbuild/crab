@@ -36,9 +36,9 @@ pub(in crate::cells::repository) fn load_teams(
 pub(crate) struct TeamSelection {
     pub pull: u64,
     pub version: u64,
-    pub actor: RepositoryAuthor,
+    pub actor: RepositoryActor,
     pub team: Uuid,
-    pub recipients: Option<Vec<String>>,
+    pub recipients: Option<Vec<Uuid>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub routing: Option<routing::Plan>,
 }
@@ -71,22 +71,31 @@ impl Mutation for SetTeamReviewRequest {
         }
         validate_number(input.pull)?;
         validate_number(input.version)?;
-        validate_author(&input.actor)?;
+        actors::ensure_ready(context)?;
+        actors::validate(&input.actor)?;
         if input.team.is_nil() {
             return Err(Error::Invalid("invalid reviewer team"));
         }
         let Some(mut pull) = load_pull(context, input.pull)? else {
             return Ok(MutationResult::Rejected(NotFound));
         };
-        let receipt = format!(
-            "collaboration/v1/team-review-submissions/{:016x}/{}/{:016x}/{}",
-            input.pull,
-            input.team,
-            input.version,
-            reviewer_id(&input.actor),
-        );
-        if input.recipients.is_some() && context.document::<bool>(&receipt)?.is_some() {
-            return Ok(MutationResult::Success(Applied));
+        let receipt_owner = actors::ActorAddress::PrivateOwner {
+            family: actors::PrivateFamily::TeamReviewReceipt,
+            scope: actors::PrivateScope::TeamReviewReceipt {
+                pull: input.pull,
+                team: input.team,
+                version: input.version,
+            },
+            owner: input.actor.authority,
+        };
+        let receipt = actors::load_location(context, &receipt_owner)?;
+        if input.recipients.is_some() {
+            if let Some(receipt) = &receipt {
+                if context.document::<bool>(receipt)? != Some(true) {
+                    return Err(Error::SchemaUnavailable);
+                }
+                return Ok(MutationResult::Success(Applied));
+            }
         }
         if pull.state != PullState::Open {
             return Ok(MutationResult::Rejected(Closed));
@@ -127,6 +136,7 @@ impl Mutation for SetTeamReviewRequest {
         };
         requests.retain(|entry| entry.team != input.team);
         if assigned {
+            let receipt = actors::allocate_location(context, &receipt_owner)?;
             context.put_document(&receipt, &true)?;
         }
         if retain_team {
@@ -164,14 +174,12 @@ impl Mutation for SetTeamReviewRequest {
         if let Some(mut recipients) = recipients {
             recipients.sort_unstable();
             recipients.dedup();
-            let issuer = &input.actor.issuer;
             crate::cells::repository::collaboration::mentions::review_requested(
                 context,
                 &event,
-                issuer,
-                recipients.into_iter().filter(|subject| {
-                    pull.author.issuer != *issuer || pull.author.subject != *subject
-                }),
+                recipients
+                    .into_iter()
+                    .filter(|account| pull.author.authority.account() != Some(*account)),
             )?;
         }
         advance_revision(context)?;

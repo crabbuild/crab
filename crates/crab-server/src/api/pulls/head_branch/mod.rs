@@ -265,11 +265,11 @@ async fn edit(
     {
         return Err(Error::PullBranchChanged);
     }
-    let actor = app::actor(&principal)?;
+    let actor = app::repository_actor(&principal)?;
     let commit = oid(head)?;
     let (domain, old, new) = match input.action {
-        Action::Delete => ("delete-pull-branch/v1", Some(commit), None),
-        Action::Restore => ("restore-pull-branch/v1", None, Some(commit)),
+        Action::Delete => ("delete-pull-branch/authority-v2", Some(commit), None),
+        Action::Restore => ("restore-pull-branch/authority-v2", None, Some(commit)),
     };
     let plan_id = blake3::hash(&serde_json::to_vec(&(
         domain,
@@ -277,8 +277,7 @@ async fn edit(
         source.id,
         source.ownership_epoch,
         number,
-        &actor.issuer,
-        &actor.subject,
+        actor.authority,
         input.request_id,
     ))?)
     .to_hex()

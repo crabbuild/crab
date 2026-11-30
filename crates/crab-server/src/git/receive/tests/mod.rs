@@ -199,7 +199,16 @@ async fn native_http_receive_rejects_locked_paths_even_when_the_tip_reverts() {
         .get(&("team".into(), "repo".into()))
         .unwrap();
     let manager = crab_lfs::LfsLockManager::lfs(repo.store.clone(), &repo.config.prefix);
-    manager.lock("locked.bin", "another-subject").await.unwrap();
+    manager
+        .lock(
+            "locked.bin",
+            &crab_lfs::LockAuthority::DirectStorageAdvisory {
+                identity: "another-subject".into(),
+            },
+            "another-subject",
+        )
+        .await
+        .unwrap();
     std::fs::write(path.join("locked.bin"), "changed\n").unwrap();
     success(path, &["commit", "-am", "change locked path"]).await;
     std::fs::write(path.join("locked.bin"), "original\n").unwrap();
@@ -214,7 +223,10 @@ async fn native_http_receive_rejects_locked_paths_even_when_the_tip_reverts() {
     );
 
     manager.force_unlock("locked.bin").await.unwrap();
-    manager.lock("locked.bin", "operator").await.unwrap();
+    manager
+        .lock("locked.bin", &crab_lfs::LockAuthority::Local, "operator")
+        .await
+        .unwrap();
     success(path, &["push", &url, "main"]).await;
 
     stop.cancel();
@@ -632,7 +644,13 @@ async fn exercise(server: Arc<Server>, branch: &str) {
     });
     let manager = crab_lfs::LfsLockManager::lfs(repo.store.clone(), &repo.config.prefix);
     manager
-        .lock("docs/browser.txt", "another-subject")
+        .lock(
+            "docs/browser.txt",
+            &crab_lfs::LockAuthority::DirectStorageAdvisory {
+                identity: "another-subject".into(),
+            },
+            "another-subject",
+        )
         .await
         .unwrap();
     let locked = reqwest::Client::new()

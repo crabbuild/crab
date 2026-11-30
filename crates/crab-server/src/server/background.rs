@@ -32,6 +32,9 @@ pub(super) async fn sweep_notification_filing(server: Arc<Server>) -> Result<()>
             () = server.cancellation.cancelled() => return Ok(()),
             () = tokio::time::sleep(delay) => {}
         }
+        if !server.preparation.ready() {
+            continue;
+        }
         let sweep = async {
             app::command_output(
                 cells
@@ -149,6 +152,9 @@ pub(super) async fn sweep_projections(server: Arc<Server>) -> Result<()> {
             () = server.cancellation.cancelled() => return Ok(()),
             () = tokio::time::sleep(PROJECTION_SWEEP_INTERVAL) => {}
         }
+        if !server.preparation.ready() {
+            continue;
+        }
         let repositories = server.repositories.values();
         if repositories.is_empty() {
             continue;
@@ -156,6 +162,9 @@ pub(super) async fn sweep_projections(server: Arc<Server>) -> Result<()> {
         let start = cursor % repositories.len();
         let count = repositories.len().min(PROJECTION_SWEEP_BATCH);
         for offset in 0..count {
+            if !server.preparation.ready() {
+                break;
+            }
             let repository = Arc::clone(&repositories[(start + offset) % repositories.len()]);
             if server.cells().is_some()
                 && let Err(error) =

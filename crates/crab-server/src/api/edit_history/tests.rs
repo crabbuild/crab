@@ -263,9 +263,7 @@ async fn pull_history_records_description_reviews_comments_inline_suggestions_an
 
 #[tokio::test(flavor = "multi_thread")]
 async fn retention_preserves_original_and_bounds_large_escaped_revisions() {
-    use crate::cells::repository::{
-        CommentKey, RepositoryAuthor, UpdateComment, UpdateCommentInput,
-    };
+    use crate::cells::repository::{CommentKey, UpdateComment, UpdateCommentInput};
     let (h, alice, bob) = issue().await;
     let initial = "\\".repeat(65_536);
     // HTTP JSON has a smaller envelope than a fully escaped maximum-size body.
@@ -276,11 +274,7 @@ async fn retention_preserves_original_and_bounds_large_escaped_revisions() {
         .unwrap()
         .repository(h.server.repositories.values()[0].id)
         .unwrap();
-    let author = RepositoryAuthor {
-        issuer: h.provider.issuer.clone(),
-        subject: "alice-id".into(),
-        name: "Alice".into(),
-    };
+    let author = h.repository_actor("alice-id", "Alice").await;
     cell.client
         .command::<crate::cells::repository::CreateComment>(
             &cell.target,

@@ -173,7 +173,7 @@ async fn write(
                     version: input.version,
                     value: input.value,
                 },
-                actor.identity,
+                actor,
                 occurred_at,
             )
             .await

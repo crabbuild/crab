@@ -13,8 +13,7 @@ use crate::{
     cells::{
         Address,
         directory::{
-            CompleteHandles, IdentityKey, LookupAccounts, LookupProfiles, ResolveHandles,
-            validate_handle_prefix,
+            CompleteHandles, LookupProfiles, ResolveHandleAccounts, validate_handle_prefix,
         },
         repository::{
             SearchInput,
@@ -50,7 +49,7 @@ pub(in crate::api) async fn resolve(
     } else {
         app::query_output(
             cells
-                .query::<ResolveHandles>(Address::Directory, None, handles.clone())
+                .query::<ResolveHandleAccounts>(Address::Directory, None, handles.clone())
                 .await,
         )?
     };
@@ -59,42 +58,16 @@ pub(in crate::api) async fn resolve(
             "Assignee resolution returned an invalid result count",
         ));
     }
-    let mut keys: BTreeMap<_, _> = handles.into_iter().zip(keys).collect();
+    let mut accounts: BTreeMap<_, _> = handles.into_iter().zip(keys).collect();
     if names.contains("@me") {
-        keys.insert(
+        accounts.insert(
             "@me".into(),
-            principal.identity().map(|actor| IdentityKey {
-                issuer: actor.issuer,
-                subject: actor.subject,
-            }),
+            crate::repository::access::credential_account(server, principal).await?,
         );
     }
-    let qualified: Vec<_> = keys.values().flatten().cloned().collect();
-    let ids = if qualified.is_empty() {
-        vec![]
-    } else {
-        app::query_output(
-            cells
-                .query::<LookupAccounts>(Address::Directory, None, qualified)
-                .await,
-        )?
-    };
-    if ids.len() != keys.values().flatten().count() {
-        return Err(Error::CellContract(
-            "Assignee account lookup returned an invalid result count",
-        ));
-    }
-    let mut ids = ids.into_iter();
-    input.assignees = keys
+    input.assignees = accounts
         .into_iter()
-        .map(|(name, key)| Binding {
-            name,
-            id: if key.is_some() {
-                ids.next().flatten()
-            } else {
-                None
-            },
-        })
+        .map(|(name, id)| Binding { name, id })
         .collect();
     Ok(())
 }

@@ -1,4 +1,5 @@
 use super::*;
+use crate::cells::repository::RepositoryActor;
 use crate::cells::repository::collaboration::lifecycle::{
     LifecycleStatus, PrepareLifecycleInput, PrepareLifecycleOutcome,
 };
@@ -14,11 +15,16 @@ use crate::cells::{
 use crate::tests::server as fixtures;
 use uuid::Uuid;
 
-fn actor() -> RepositoryAuthor {
-    RepositoryAuthor {
-        issuer: "https://identity.test".into(),
-        subject: "alice".into(),
-        name: "Alice".into(),
+fn actor() -> RepositoryActor {
+    RepositoryActor {
+        authority: crate::auth::ActorAuthority::Account {
+            account: uuid::Uuid::from_u128(1),
+        },
+        attribution: RepositoryAuthor {
+            issuer: "https://identity.test".into(),
+            subject: "alice".into(),
+            name: "Alice".into(),
+        },
     }
 }
 fn cell(server: &crate::server::Server) -> RepositoryCell {
@@ -90,7 +96,7 @@ async fn lifecycle(cell: &RepositoryCell, number: u64) -> Lifecycle {
         .lifecycle
         .unwrap()
 }
-async fn events(cell: &RepositoryCell, number: u64) -> Vec<activity::Event> {
+async fn events(cell: &RepositoryCell, number: u64) -> Vec<activity::OwnedEvent> {
     read::<ListActivity>(
         cell,
         Query {
@@ -151,14 +157,14 @@ async fn reasons_dates_history_and_receipt_replay_share_the_issue_transaction() 
     );
     let history = events(&cell, issue.number).await;
     assert!(matches!(
-        history[0].action,
+        history[0].event.action,
         Action::IssueCloseReasonChanged {
             from: Some(Reason::Completed),
             to: Reason::NotPlanned
         }
     ));
     assert!(matches!(
-        history[1].action,
+        history[1].event.action,
         Action::IssueClosed {
             reason: Reason::Completed,
             pull: None,
@@ -188,7 +194,10 @@ async fn stale_unauthorized_and_invalid_reason_changes_leave_metadata_and_histor
     let cell = cell(&server);
     let issue = create(&cell).await;
     let mut outsider = update(&issue, Some(1), Some(Reason::NotPlanned));
-    outsider.actor.subject = "bob".into();
+    outsider.actor.attribution.subject = "bob".into();
+    outsider.actor.authority = crate::auth::ActorAuthority::Account {
+        account: Uuid::from_u128(2),
+    };
     assert!(matches!(
         write::<UpdateIssue>(&cell, outsider.clone()).await,
         UpdateIssueOutcome::Forbidden
@@ -332,13 +341,13 @@ async fn explicit_preparation_is_bounded_replayable_and_preserves_unknown_histor
     let close = events(&cell, 1)
         .await
         .into_iter()
-        .find(|event| event.action == Action::Closed)
+        .find(|event| event.event.action == Action::Closed)
         .unwrap();
     assert_eq!(
         lifecycle(&cell, 1).await,
         Lifecycle {
             state_reason: None,
-            closed_at_ms: Some(close.created_at)
+            closed_at_ms: Some(close.event.created_at)
         }
     );
     assert_eq!(

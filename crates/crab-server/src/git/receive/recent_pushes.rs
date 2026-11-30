@@ -4,11 +4,8 @@ use crab_git::receive_plan::RefUpdate;
 
 use crate::{
     app,
-    auth::Identity,
-    cells::{
-        directory::IdentityKey,
-        repository::recent_pushes::{Branch, Intent, MAX_BRANCHES, Record, RecordInput},
-    },
+    auth::{ActorAuthority, Principal},
+    cells::repository::recent_pushes::{Branch, Intent, MAX_BRANCHES, Record, RecordInput},
     repository::Repository,
     server::Server,
 };
@@ -16,11 +13,19 @@ use crate::{
 pub(super) async fn record(
     server: &Server,
     repo: &Repository,
-    actor: &Identity,
+    principal: &Principal,
     plan: &str,
     updates: &[RefUpdate],
     default: Option<&str>,
 ) {
+    let Some(actor) = principal.actor_authority().filter(|authority| {
+        matches!(
+            authority,
+            ActorAuthority::Account { .. } | ActorAuthority::Local
+        )
+    }) else {
+        return;
+    };
     let branches: Vec<_> = updates
         .iter()
         .filter_map(|update| {
@@ -50,10 +55,7 @@ pub(super) async fn record(
                     &cell.target,
                     app::mutation_identity()?,
                     RecordInput {
-                        actor: IdentityKey {
-                            issuer: actor.issuer.clone(),
-                            subject: actor.subject.clone(),
-                        },
+                        actor,
                         intent: Intent {
                             plan: plan.to_owned(),
                             branches,

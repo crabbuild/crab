@@ -17,7 +17,7 @@ use serde_json::{Value, json};
 use crate::{
     api::{asset_transfer, statuses},
     app::{self, Error, Result},
-    auth::{Identity, Principal},
+    auth::Principal,
     git::receive::{self, ReceiveError},
     repository::Repository,
     server::Server,
@@ -53,7 +53,7 @@ fn upload_error(error: asset_transfer::Error) -> Error {
 struct Release {
     number: u64,
     request_id: String,
-    author: Identity,
+    author: crate::cells::repository::RepositoryActor,
     tag_name: String,
     tag_oid: Option<String>,
     target_oid: String,
@@ -85,7 +85,7 @@ struct ReleaseAsset {
     content_type: String,
     size: u64,
     digest: String,
-    uploader: Identity,
+    uploader: crate::cells::repository::RepositoryActor,
     created_at: u64,
 }
 
@@ -237,7 +237,7 @@ fn asset_view(asset: &ReleaseAsset) -> Value {
         "content_type": asset.content_type,
         "size": asset.size,
         "digest": format!("sha256:{}", asset.digest),
-        "uploader": asset.uploader.name,
+        "uploader": asset.uploader.attribution.name,
         "created_at": asset.created_at,
     })
 }
@@ -253,7 +253,7 @@ fn view(release: &Release) -> Value {
         "prerelease": release.prerelease,
         "draft": release.draft,
         "version": release.version,
-        "author": release.author.name,
+        "author": release.author.attribution.name,
         "created_at": release.created_at,
         "published_at": release.published_at,
         "updated_at": release.updated_at,
@@ -354,8 +354,8 @@ async fn finish_publication(
             Err(Error::ReleaseConflict)
         };
     }
-    let publisher = app::actor(principal)?;
-    storage::complete_publication(server, repo, &release, tag_oid, (&publisher).into()).await
+    let publisher = app::repository_actor(principal)?;
+    storage::complete_publication(server, repo, &release, tag_oid, publisher).await
 }
 
 async fn create(
@@ -377,7 +377,7 @@ async fn create(
     let target = target_oid(&input.target_oid)?;
     let target_oid = statuses::require_commit(&server, repo, target).await?;
     current_tag(&server, repo, &reference, target).await?;
-    let actor = app::actor(&principal)?;
+    let actor = app::repository_actor(&principal)?;
     let release = match storage::create(
         &server,
         repo,
@@ -410,7 +410,7 @@ async fn visible_release(
     principal: &Principal,
     number: u64,
 ) -> Result<Release> {
-    app::actor(principal)?;
+    app::repository_actor(principal)?;
     let release = storage::release(server, repo, app::number(number)?).await?;
     visible_release_record(release, principal.can_write(repo.id))
 }
@@ -494,7 +494,7 @@ async fn upload_asset(
     if !principal.can_write(repo.id) {
         return Err(Error::ReleasePermission);
     }
-    let actor = app::actor(&principal)?;
+    let actor = app::repository_actor(&principal)?;
     if crate::repository::settings::load_lifecycle(&server, repo)
         .await?
         .archived
@@ -552,7 +552,7 @@ async fn upload_asset(
                 .map_err(upload_error)?;
             let repo = app::repository(&worker_server, &principal, &key)?;
             let repo = repo.as_ref();
-            app::actor(&principal)?;
+            app::repository_actor(&principal)?;
             if crate::repository::settings::load_lifecycle(&worker_server, repo)
                 .await?
                 .archived
@@ -604,7 +604,7 @@ async fn remove_asset(
     if !principal.can_write(repo.id) {
         return Err(Error::ReleasePermission);
     }
-    app::actor(&principal)?;
+    app::repository_actor(&principal)?;
     if crate::repository::settings::load_lifecycle(&server, repo)
         .await?
         .archived
@@ -647,7 +647,7 @@ async fn detail_by_tag(
 ) -> Result<Json<Value>> {
     let repo = app::repository(&server, &principal, &(owner, name))?;
     let (tag, _) = tag_name(&tag)?;
-    app::actor(&principal)?;
+    app::repository_actor(&principal)?;
     let release = storage::release_by_tag(&server, &repo, tag).await?;
     let release = visible_release_record(release, principal.can_write(repo.id))?;
     if query
@@ -674,7 +674,7 @@ async fn edit(
     let Json(input) = input?;
     let title = app::title(&input.title)?;
     app::body(&input.body, false)?;
-    app::actor(&principal)?;
+    app::repository_actor(&principal)?;
     let release = match storage::update(
         &server,
         repo,
@@ -709,7 +709,7 @@ async fn remove(
         return Err(Error::ReleasePermission);
     }
     let Json(input) = input?;
-    app::actor(&principal)?;
+    app::repository_actor(&principal)?;
     storage::delete(&server, repo, app::number(number)?, input.version).await?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -726,7 +726,7 @@ async fn list(
     let limit = u8::try_from(parameters.limit()?)
         .map_err(|_| Error::Invalid("Release page size or cursor is invalid"))?;
     let query = parameters.query()?;
-    app::actor(&principal)?;
+    app::repository_actor(&principal)?;
     let (releases, next) = storage::list(
         &server,
         repo,

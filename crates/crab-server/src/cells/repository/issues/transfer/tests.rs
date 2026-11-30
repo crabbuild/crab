@@ -10,15 +10,26 @@ fn repository(h: &Harness, name: &str) -> RepositoryCell {
     h.server.cells().unwrap().repository(repo.id).unwrap()
 }
 
-fn author(h: &Harness, subject: &str, name: &str) -> RepositoryAuthor {
-    RepositoryAuthor {
-        issuer: h.provider.issuer.clone(),
-        subject: subject.into(),
-        name: name.into(),
+async fn author(h: &Harness, subject: &str, name: &str) -> RepositoryActor {
+    RepositoryActor {
+        authority: crate::auth::ActorAuthority::Account {
+            account: h.account_id(subject).await,
+        },
+        attribution: RepositoryAuthor {
+            issuer: h.provider.issuer.clone(),
+            subject: subject.into(),
+            name: name.into(),
+        },
+    }
+}
+fn identity(actor: &RepositoryActor) -> IdentityKey {
+    IdentityKey {
+        issuer: actor.attribution.issuer.clone(),
+        subject: actor.attribution.subject.clone(),
     }
 }
 
-async fn create(cell: &RepositoryCell, actor: RepositoryAuthor) -> IssueRecord {
+async fn create(cell: &RepositoryCell, actor: RepositoryActor) -> IssueRecord {
     let output = cell
         .client
         .command::<CreateIssue>(
@@ -44,7 +55,7 @@ async fn create(cell: &RepositoryCell, actor: RepositoryAuthor) -> IssueRecord {
 async fn comment(
     cell: &RepositoryCell,
     issue: u64,
-    actor: RepositoryAuthor,
+    actor: RepositoryActor,
     body: String,
 ) -> CommentRecord {
     let output = cell
@@ -78,18 +89,26 @@ async fn capture(cell: &RepositoryCell, input: CaptureInput) -> CaptureOutcome {
         .output
 }
 
-fn ready(outcome: CaptureOutcome) -> Frame {
-    let CaptureOutcome::Ready { frame } = outcome else {
+#[derive(Debug)]
+struct Captured {
+    frame: Frame,
+    owners: Owners,
+}
+fn ready(outcome: CaptureOutcome) -> Captured {
+    let CaptureOutcome::Ready { frame, owners } = outcome else {
         panic!("{outcome:?}");
     };
-    *frame
+    Captured {
+        frame: *frame,
+        owners,
+    }
 }
 
 async fn stage(
     cell: &RepositoryCell,
     request: Uuid,
-    actor: &IdentityKey,
-    frame: Frame,
+    actor: &RepositoryActor,
+    captured: Captured,
 ) -> StageOutcome {
     cell.client
         .command::<Stage>(
@@ -98,8 +117,10 @@ async fn stage(
             StageInput {
                 request,
                 destination: cell.target,
-                actor: actor.clone(),
-                frame,
+                actor: identity(actor),
+                authority: actor.authority,
+                owners: captured.owners,
+                frame: captured.frame,
                 copied: Default::default(),
             },
         )
@@ -121,8 +142,8 @@ async fn staging_preserves_order_and_replays_without_creating_an_issue() {
     h.add_repository("library").await;
     let origin = repository(&h, "private");
     let destination = repository(&h, "library");
-    let alice = author(&h, "alice-id", "Alice");
-    let bob = author(&h, "bob-id", "Bob");
+    let alice = author(&h, "alice-id", "Alice").await;
+    let bob = author(&h, "bob-id", "Bob").await;
     let issue = create(&origin, alice.clone()).await;
     let mut original = Vec::new();
     for index in 1..=18 {
@@ -138,21 +159,26 @@ async fn staging_preserves_order_and_replays_without_creating_an_issue() {
     }
     original.reverse();
 
-    let actor = IdentityKey {
-        issuer: alice.issuer.clone(),
-        subject: alice.subject.clone(),
-    };
+    let actor = alice.clone();
     let request = Uuid::now_v7();
     let head = || CaptureInput::Start {
         number: issue.number,
         expected_version: issue.version,
     };
     let first = ready(capture(&origin, head()).await);
-    let source = first.source;
-    let Records::Issue { header } = &first.records else {
+    let source = first.frame.source;
+    let Records::Issue { header } = &first.frame.records else {
         panic!("{first:?}")
     };
-    assert_eq!(header.issue, issue);
+    assert_eq!(
+        header.issue.clone().owned(
+            first
+                .owners
+                .authority(&crate::cells::repository::actors::TransferField::Issue)
+                .unwrap()
+        ),
+        issue
+    );
     let comments = Cursor::Comments { before: None };
     let early = ready(
         capture(
@@ -168,8 +194,17 @@ async fn staging_preserves_order_and_replays_without_creating_an_issue() {
         stage(&destination, request, &actor, early).await,
         StageOutcome::OutOfOrder
     );
+    let first_bytes = serde_json::to_vec(&first.frame).unwrap();
     let mut progress = saved(stage(&destination, request, &actor, first).await);
     assert_eq!((progress.frames, progress.next), (1, Some(comments)));
+    // Owner companions must not enter the retained frame commitment codec.
+    let mut initial = blake3::Hasher::new_derive_key("crab issue transfer destination v1");
+    initial.update(request.as_bytes());
+    initial.update(destination.target.as_bytes());
+    let mut first_commitment = blake3::Hasher::new_derive_key("crab issue transfer frame v1");
+    first_commitment.update(initial.finalize().as_bytes());
+    first_commitment.update(blake3::hash(&first_bytes).as_bytes());
+    assert_eq!(progress.commitment, *first_commitment.finalize().as_bytes());
 
     let mut next = Some(comments);
     let mut staged_comments = Vec::new();
@@ -178,9 +213,18 @@ async fn staging_preserves_order_and_replays_without_creating_an_issue() {
     let mut frames = 1;
     while let Some(cursor) = next {
         let frame = ready(capture(&origin, CaptureInput::Continue { source, cursor }).await);
-        match &frame.records {
+        match &frame.frame.records {
             Records::Comments { items, .. } => {
-                staged_comments.extend(items.iter().map(|item| item.record.clone()));
+                staged_comments.extend(items.iter().map(|item| {
+                    item.record.clone().owned(
+                        frame
+                            .owners
+                            .authority(&crate::cells::repository::actors::TransferField::Comment {
+                                number: item.record.number,
+                            })
+                            .unwrap(),
+                    )
+                }));
             }
             Records::Activity { items, .. } => {
                 for event in items {
@@ -194,7 +238,7 @@ async fn staging_preserves_order_and_replays_without_creating_an_issue() {
             }
             Records::Issue { .. } => panic!("expected an issue transfer page"),
         }
-        next = frame.records.next();
+        next = frame.frame.records.next();
         frames += 1;
         let previous = progress.commitment;
         progress = saved(stage(&destination, request, &actor, frame).await);
@@ -211,8 +255,27 @@ async fn staging_preserves_order_and_replays_without_creating_an_issue() {
         stage(&destination, request, &actor, replay).await,
         StageOutcome::Saved { progress }
     );
+    let replay = ready(capture(&origin, head()).await);
+    assert_eq!(serde_json::to_vec(&replay.frame).unwrap(), first_bytes);
+    let mut alias = actor.clone();
+    alias.attribution = RepositoryAuthor {
+        issuer: "https://okta.test".into(),
+        subject: "enterprise-alice".into(),
+        name: "Alice via SSO".into(),
+    };
+    assert_eq!(
+        stage(&destination, request, &alias, replay).await,
+        StageOutcome::Saved { progress }
+    );
+    let replay = ready(capture(&origin, head()).await);
+    let mut other_account = actor.clone();
+    other_account.authority = bob.authority;
+    assert_eq!(
+        stage(&destination, request, &other_account, replay).await,
+        StageOutcome::Conflict
+    );
     let mut conflict = ready(capture(&origin, head()).await);
-    let Records::Issue { header } = &mut conflict.records else {
+    let Records::Issue { header } = &mut conflict.frame.records else {
         panic!("{conflict:?}")
     };
     header.issue.title.push('!');
@@ -240,7 +303,7 @@ async fn staging_preserves_order_and_replays_without_creating_an_issue() {
 async fn capture_invalidates_the_snapshot_when_a_comment_arrives() {
     let h = Harness::new(false).await;
     let origin = repository(&h, "private");
-    let alice = author(&h, "alice-id", "Alice");
+    let alice = author(&h, "alice-id", "Alice").await;
     let issue = create(&origin, alice.clone()).await;
     let frame = ready(
         capture(
@@ -257,7 +320,7 @@ async fn capture_invalidates_the_snapshot_when_a_comment_arrives() {
         capture(
             &origin,
             CaptureInput::Continue {
-                source: frame.source,
+                source: frame.frame.source,
                 cursor: Cursor::Comments { before: None },
             }
         )
@@ -283,7 +346,7 @@ async fn mutate<C: Mutation>(cell: &RepositoryCell, input: C::Input) -> C::Outpu
         .output
 }
 
-async fn label(cell: &RepositoryCell, author: &RepositoryAuthor, name: &str) -> u64 {
+async fn label(cell: &RepositoryCell, author: &RepositoryActor, name: &str) -> u64 {
     let CreateLabelOutcome::Created(label) = mutate::<CreateLabel>(
         cell,
         CreateLabelInput {
@@ -303,7 +366,7 @@ async fn label(cell: &RepositoryCell, author: &RepositoryAuthor, name: &str) -> 
 
 async fn milestone(
     cell: &RepositoryCell,
-    author: &RepositoryAuthor,
+    author: &RepositoryActor,
     title: &str,
     due_on: &str,
 ) -> u64 {
@@ -330,7 +393,7 @@ async fn snapshot(
     destination: &RepositoryCell,
     issue: &IssueRecord,
     request: Uuid,
-    actor: &IdentityKey,
+    actor: &RepositoryActor,
 ) -> (Source, Progress) {
     let mut frame = ready(
         capture(
@@ -342,7 +405,7 @@ async fn snapshot(
         )
         .await,
     );
-    let source = frame.source;
+    let source = frame.frame.source;
     loop {
         let progress = saved(stage(destination, request, actor, frame).await);
         let Some(cursor) = progress.next else {
@@ -361,12 +424,9 @@ async fn publication_replays_a_retired_issue_with_its_comments_and_moderation() 
     h.add_repository("library").await;
     let origin = repository(&h, "private");
     let destination = repository(&h, "library");
-    let alice = author(&h, "alice-id", "Alice");
-    let bob = author(&h, "bob-id", "Bob");
-    let actor = IdentityKey {
-        issuer: alice.issuer.clone(),
-        subject: alice.subject.clone(),
-    };
+    let alice = author(&h, "alice-id", "Alice").await;
+    let bob = author(&h, "bob-id", "Bob").await;
+    let actor = alice.clone();
     let submission = CreateIssueInput {
         submission_id: *Uuid::now_v7().as_bytes(),
         author: alice.clone(),
@@ -476,7 +536,8 @@ async fn publication_replays_a_retired_issue_with_its_comments_and_moderation() 
     let reserve = || PrepareInput {
         request,
         source,
-        actor: actor.clone(),
+        actor: identity(&actor),
+        authority: actor.authority,
         commitment: progress.commitment,
         ownership_epoch: 1,
     };
@@ -656,13 +717,13 @@ async fn publication_replays_a_retired_issue_with_its_comments_and_moderation() 
         capture(
             &destination,
             CaptureInput::Continue {
-                source: frame.source,
+                source: frame.frame.source,
                 cursor: Cursor::Comments { before: Some(2) },
             },
         )
         .await,
     );
-    let Records::Comments { items, .. } = page.records else {
+    let Records::Comments { items, .. } = page.frame.records else {
         panic!("expected a comment page")
     };
     assert_eq!(
@@ -697,15 +758,17 @@ async fn issue_transfer_alarm_publishes_the_reserved_number_after_restart() {
     }
     let origin = started.client.repository(origin_id).unwrap();
     let target = started.client.repository(target_id).unwrap();
-    let actor = IdentityKey {
-        issuer: "urn:crab:test".into(),
-        subject: "transfer-owner".into(),
+    let actor = RepositoryActor {
+        authority: crate::auth::ActorAuthority::Account {
+            account: Uuid::from_u128(1),
+        },
+        attribution: RepositoryAuthor {
+            issuer: "urn:crab:test".into(),
+            subject: "transfer-owner".into(),
+            name: "Owner".into(),
+        },
     };
-    let author = RepositoryAuthor {
-        issuer: actor.issuer.clone(),
-        subject: actor.subject.clone(),
-        name: "Owner".into(),
-    };
+    let author = actor.clone();
     let issue = create(&origin, author.clone()).await;
     let previous = create(&target, author).await;
     let request = Uuid::now_v7();
@@ -715,7 +778,8 @@ async fn issue_transfer_alarm_publishes_the_reserved_number_after_restart() {
         PrepareInput {
             request,
             source,
-            actor,
+            actor: identity(&actor),
+            authority: actor.authority,
             commitment: progress.commitment,
             ownership_epoch: 0,
         },

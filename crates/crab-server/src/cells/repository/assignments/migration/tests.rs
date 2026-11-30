@@ -1,6 +1,6 @@
 use super::*;
 use crate::cells::repository::{
-    CreateIssue, CreateIssueInput, CreateIssueOutcome, GetIssue, RepositoryAuthor,
+    CreateIssue, CreateIssueInput, CreateIssueOutcome, GetIssue, RepositoryActor, RepositoryAuthor,
 };
 use crate::cells::{RepositoryCell, application::Mutation};
 use crate::tests::server as fixtures;
@@ -22,10 +22,15 @@ impl Mutation for SeedSubjects {
                 CreateIssueInput {
                     metadata: Default::default(),
                     submission_id: *Uuid::from_u128(number.into()).as_bytes(),
-                    author: RepositoryAuthor {
-                        issuer: "https://identity.test".into(),
-                        subject: "alice".into(),
-                        name: "Alice".into(),
+                    author: RepositoryActor {
+                        authority: crate::auth::ActorAuthority::Account {
+                            account: Uuid::from_u128(1),
+                        },
+                        attribution: RepositoryAuthor {
+                            issuer: "https://identity.test".into(),
+                            subject: "alice".into(),
+                            name: "Alice".into(),
+                        },
                     },
                     title: format!("Report {number}"),
                     body: "Stored content".into(),
@@ -207,10 +212,15 @@ async fn explicit_mapping_preserves_records_and_progress_across_native_frames() 
         CreateIssueInput {
             metadata: Default::default(),
             submission_id: *Uuid::from_u128(1).as_bytes(),
-            author: RepositoryAuthor {
-                issuer: "https://identity.test".into(),
-                subject: "alice".into(),
-                name: "Alice".into(),
+            author: RepositoryActor {
+                authority: crate::auth::ActorAuthority::Account {
+                    account: Uuid::from_u128(1),
+                },
+                attribution: RepositoryAuthor {
+                    issuer: "https://identity.test".into(),
+                    subject: "alice".into(),
+                    name: "Alice".into(),
+                },
             },
             title: "Report 1".into(),
             body: "Stored content".into(),

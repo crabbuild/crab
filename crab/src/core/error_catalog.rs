@@ -1443,7 +1443,7 @@ pub fn error_code(err: &CrabError) -> &'static str {
         CrabError::InvalidLfsPointer { .. } => "CRAB-E0100",
         CrabError::LfsObjectCorrupt { .. } => "CRAB-E0101",
         CrabError::LfsObjectMissing { .. } => "CRAB-E0102",
-        CrabError::LfsLockConflict { .. } => "CRAB-E0103",
+        CrabError::LfsLockConflict { .. } | CrabError::LfsLockMetadata(_) => "CRAB-E0103",
         CrabError::LfsTransferProtocol(_) => "CRAB-E0104",
         CrabError::LfsMigrationFailed { .. } => "CRAB-E0105",
         CrabError::LfsUnsupported { .. } => "CRAB-E0106",

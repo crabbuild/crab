@@ -12,7 +12,7 @@ use crate::{
     auth::personal_tokens::Scope,
     cells::{
         Address,
-        directory::{LookupActors, LookupProfiles, ResolveHandles, validate_handle},
+        directory::{LookupProfiles, ResolveHandleAccounts, validate_handle},
     },
     github::{
         Context, Viewer,
@@ -269,19 +269,19 @@ pub(crate) async fn find_user(context: &Context, login: &str) -> Result<Option<U
         .server
         .cells()
         .ok_or_else(crate::github::unavailable)?;
-    let identity = cells
-        .query::<ResolveHandles>(Address::Directory, None, vec![handle])
+    let account = cells
+        .query::<ResolveHandleAccounts>(Address::Directory, None, vec![handle])
         .await
         .map_err(|_| crate::github::unavailable())?
         .output
         .into_iter()
         .next()
         .flatten();
-    let Some(identity) = identity else {
+    let Some(account) = account else {
         return Ok(None);
     };
     let summary = cells
-        .query::<LookupActors>(Address::Directory, None, vec![identity])
+        .query::<LookupProfiles>(Address::Directory, None, vec![account])
         .await
         .map_err(|_| crate::github::unavailable())?
         .output

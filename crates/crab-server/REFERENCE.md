@@ -2499,6 +2499,78 @@ The private bounded workflow below prepares these four worker record families;
 its live historical-receipt upgrade qualification remains open. This is not
 tenant/SSO enforcement.
 
+#### Prepare catalog audit actors and the complete resource inventory
+
+Drain public writers and replace the entire serving fleet before this identity
+cutover. Older peers still recognize the prior resource certificate and must not
+remain serving. Resource inventory format 2 uses
+`.crab/http-server/v2/resource-identity-inventory.json`; prior format-1 completion
+and its history stay untouched and cannot admit the new source. A missing new
+certificate keeps public admission closed. No runtime fallback reads the old
+certificate.
+
+This requalifies admission at the same physical storage source; it does not
+retarget retained owner data. Audit companions and preparation state strictly
+refuse a different storage-root or transport identity and remain untouched.
+Cross-root restore requires an owner-preserving migration across every authority
+domain; that Phase 5 path remains unqualified. Do not discard source-bound evidence
+to treat a restored catalog as a fresh installation.
+
+Use the private management listener and an already registered operator account:
+
+```sh
+"$SERVER" --config /secure/server.toml identities resources catalog-audit-preparation
+"$SERVER" --config /secure/server.toml identities resources inspect-catalog-audit --input-file audit-query.json
+"$SERVER" --config /secure/server.toml identities resources prepare-catalog-audit --input-file audit-actors.json
+"$SERVER" --config /secure/server.toml identities resources certify-catalog-audit --input-file audit-advance.json
+```
+
+Start inspection with `{"after":null}`. The response contains the exact
+`client_binding` plus a bounded `frame` with its physical `source`, `query`,
+`digest`, and entries. The binding covers original client metadata or its explicit
+absence; use the server's opaque value rather than recomputing it. A preparation
+file uses those values as
+`{source,client_binding,expected_revision,query,expected_digest,actor,reason,writers_drained,mappings}`;
+each mapping names `{position,event_digest,authority}`. Command files are bounded
+to 1 MiB. Copy the current preparation `revision`, use a recorded reason, and set
+`writers_drained:true` only after actually stopping the original writers.
+
+Only unbound retained entries require original-client proof: a human mapping must
+resolve its exact original issuer/subject to the reviewed existing account UUID.
+The tagged local CLI tuple can retain explicit local authority even when OIDC is
+configured; this creates no local account. Already verified immutable companions
+retain their captured authority, including when their recorded claims also name
+another account's origin. An attempted remap is rejected. Raw audit events,
+chain heads, and their recorded provenance are not rewritten.
+
+`certify-catalog-audit` takes
+`{source,client_binding,expected_revision,actor,reason,writers_drained,action}`.
+Use `action:"restart"` to durably close a prior audit certificate before changing
+its preparation. Use `action:"advance"` to verify the next bounded frame, repeating
+until the phase is `complete`; follow the state's `after` cursor when preparing
+additional mappings. Two full ordered passes cover raw events, immutable
+companions, and chain heads. Missing or conflicting evidence refuses completion.
+Exact interrupted command retries preserve their original intent.
+
+Cross-transport or cross-root restore is not qualified by this identity cutover.
+Raw audit bytes and relative chain links remain unchanged, but canonical actor
+companions and preparation checkpoints bind their original physical source.
+A copied source keeps those records and fails closed at a different destination;
+there is no provider-identity remapping or automatic owner adoption. A coordinated
+restore preserving canonical owners across repository actors, locks, and audit
+history remains a Phase 5 qualification gate. Same-source restart and exact
+checkpoint recovery use the existing preparation contract.
+
+Audit completion is one dependency of the resource certificate alongside email
+consent, repository actors/watches, discussion indexes, publication reservations,
+and both lock namespaces. For an existing complete resource certificate, first
+use `identities resources certify` with `action:"restart"` before changing a
+domain. After all domains qualify, advance the new resource inventory with the
+current source and registered operator; use `expected_revision:0` when its new
+namespace is absent. Both resource passes pin the audit preparation digest.
+Fresh installation automation remains a later qualification phase; these private
+commands are the explicit operator workflow.
+
 #### Prepare retained Git import jobs (in development)
 
 This source packet is uncompiled and unqualified. It is not a deployment upgrade

@@ -219,7 +219,9 @@ mod tests {
     use crab_storage::Store;
     #[tokio::test]
     async fn delayed_catalog_materialization_preserves_newer_membership() {
-        let store = Store::new(Arc::new(object_store::memory::InMemory::new()));
+        let store = crate::tests::storage::bind_origin(Store::new(Arc::new(
+            object_store::memory::InMemory::new(),
+        )));
         let catalog = CatalogStore::new(crate::storage_root::StorageRoot::memory(
             store,
             "catalog-ordering",

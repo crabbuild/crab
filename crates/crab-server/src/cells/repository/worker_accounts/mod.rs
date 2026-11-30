@@ -79,7 +79,7 @@ pub(crate) struct Page {
     pub progress: Option<Progress>,
 }
 
-fn inspect(kind: Kind, key: &str, value: &Value) -> Result<Entry> {
+pub(in crate::cells::repository) fn inspect(kind: Kind, key: &str, value: &Value) -> Result<Entry> {
     let owner = value
         .pointer(kind.path())
         .ok_or(Error::Invalid("Worker record owner is missing"))?;

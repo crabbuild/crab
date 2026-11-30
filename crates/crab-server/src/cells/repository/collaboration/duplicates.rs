@@ -1,13 +1,11 @@
+use crate::cells::repository::{RepositoryActor, actors};
 use serde::{Deserialize, Serialize};
 
 use super::{PREFIX, Subject, SubjectKind, Target, activity};
 use crate::cells::{
     Result,
     application::{Mutation, MutationResult, Transaction},
-    repository::{
-        CLASS, MAX_NUMBER, RepositoryAuthor, advance_revision, settings, validate_author,
-        validate_number,
-    },
+    repository::{CLASS, MAX_NUMBER, advance_revision, settings, validate_number},
 };
 
 const MAX_CHAIN: usize = 50;
@@ -105,7 +103,7 @@ fn chain_is_valid(
 
 pub(in crate::cells::repository) fn from_comment(
     context: &Transaction<'_>,
-    source: &activity::Event,
+    source: &activity::OwnedEvent,
     body: &str,
 ) -> Result<()> {
     let Some(number) = reference(body) else {
@@ -131,7 +129,10 @@ pub(in crate::cells::repository) fn from_comment(
     let event = activity::append(
         context,
         target(subject),
-        &source.actor,
+        &RepositoryActor {
+            authority: source.authority,
+            attribution: source.event.actor.clone(),
+        },
         activity::Action::DuplicateMarked {
             number,
             subject_kind: subject.kind,
@@ -153,7 +154,7 @@ pub(in crate::cells::repository) fn from_comment(
 pub(crate) struct Removal {
     pub subject: Subject,
     pub event: u64,
-    pub actor: RepositoryAuthor,
+    pub actor: RepositoryActor,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -172,7 +173,8 @@ impl Mutation for Undo {
     type Output = Outcome;
 
     fn execute(context: &mut Transaction<'_>, input: Removal) -> Result<MutationResult<Outcome>> {
-        validate_author(&input.actor)?;
+        actors::ensure_ready(context)?;
+        actors::validate(&input.actor)?;
         validate_number(input.subject.number)?;
         validate_number(input.event)?;
         let key = key(input.subject);

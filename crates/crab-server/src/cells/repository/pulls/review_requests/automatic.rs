@@ -10,7 +10,7 @@ pub(crate) const MAX_RECIPIENTS: usize = 1_024;
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Plan {
-    pub people: Vec<RepositoryAuthor>,
+    pub people: Vec<RepositoryActor>,
     pub teams: Vec<TeamRecipients>,
 }
 
@@ -24,7 +24,7 @@ impl Plan {
 #[serde(deny_unknown_fields)]
 pub(crate) struct TeamRecipients {
     pub team: Uuid,
-    pub recipients: Vec<String>,
+    pub recipients: Vec<Uuid>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub routing: Option<routing::Plan>,
 }
@@ -32,7 +32,7 @@ pub(crate) struct TeamRecipients {
 pub(in crate::cells::repository::pulls) fn apply(
     context: &Transaction<'_>,
     pull: &PullRecord,
-    actor: &RepositoryAuthor,
+    actor: &RepositoryActor,
     plan: Plan,
 ) -> Result<()> {
     if plan.is_empty() {
@@ -48,18 +48,24 @@ pub(in crate::cells::repository::pulls) fn apply(
     let now = pull.updated_at_ms;
     super::super::super::search::index::ensure_ready(context)?;
     for reviewer in plan.people {
-        validate_author(&reviewer)?;
-        if reviewer.issuer != actor.issuer
-            || same_author(&reviewer, &pull.author)
-            || load(context, pull.number, &reviewer_id(&reviewer))?.is_some()
+        actors::validate(&reviewer)?;
+        let account = reviewer
+            .authority
+            .account()
+            .ok_or(Error::Invalid("Code owner reviewers must be accounts"))?;
+        if same_author(&reviewer, &pull.author)
+            || load_owner(context, pull.number, &reviewer)?.is_some()
         {
             continue;
         }
-        notified.insert(reviewer.subject.clone());
+        notified.insert(account);
         project(
             context,
             pull.number,
             &Request {
+                id: blake3::Hash::from_bytes(actors::identity(reviewer.authority)?)
+                    .to_hex()
+                    .to_string(),
                 reviewer,
                 requested_by: actor.clone(),
                 code_owner: true,
@@ -110,9 +116,11 @@ pub(in crate::cells::repository::pulls) fn apply(
     if !requested {
         return Ok(());
     }
-    notified.remove(&actor.subject);
-    if actor.issuer == pull.author.issuer {
-        notified.remove(&pull.author.subject);
+    if let Some(account) = actor.authority.account() {
+        notified.remove(&account);
+    }
+    if let Some(account) = pull.author.authority.account() {
+        notified.remove(&account);
     }
     if notified.len() > MAX_RECIPIENTS {
         return Err(Error::Invalid(
@@ -127,10 +135,5 @@ pub(in crate::cells::repository::pulls) fn apply(
         actor,
         Action::CodeOwnerReviewsRequested,
     )?;
-    super::super::super::collaboration::mentions::review_requested(
-        context,
-        &event,
-        &actor.issuer,
-        notified,
-    )
+    super::super::super::collaboration::mentions::review_requested(context, &event, notified)
 }

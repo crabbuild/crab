@@ -8,14 +8,14 @@ use uuid::Uuid;
 
 use super::{
     Parameters,
-    event::{AuditAction, AuditEvent, RawEvent},
+    event::{AuditAction, AuditEvent},
 };
 use crate::{
     app::{self, Error, Result},
     catalog::{CatalogDocument, CatalogStore, audit},
     cells::{
         Address, CellClient,
-        directory::{LookupAccounts, LookupProfiles},
+        directory::LookupProfiles,
         organization::{self, ActivityQuery, ListActivity},
     },
 };
@@ -116,33 +116,10 @@ pub(super) async fn search(
             let event_position = reader.position;
             batch.push((event, event_position));
         }
-        let identities = batch
-            .iter_mut()
-            .filter_map(|(raw, _)| raw.identity.take().map(|key| (key, &mut raw.event.actor)))
-            .collect::<Vec<_>>();
-        if !identities.is_empty() {
-            let keys = identities
-                .iter()
-                .map(|(key, _)| key.clone())
-                .collect::<Vec<_>>();
-            let accounts = app::query_output(
-                cells
-                    .query::<LookupAccounts>(Address::Directory, None, keys)
-                    .await,
-            )?;
-            if accounts.len() != identities.len() {
-                return Err(Error::CellContract(
-                    "Audit account lookup returned an invalid count",
-                ));
-            }
-            for ((_, actor), account) in identities.into_iter().zip(accounts) {
-                *actor = account;
-            }
-        }
-        for (raw, after) in batch {
+        for (event, after) in batch {
             position = after;
-            if filters.matches(&raw.event) {
-                items.push(raw.event);
+            if filters.matches(&event) {
+                items.push(event);
                 if items.len() == limit {
                     break;
                 }
@@ -157,7 +134,7 @@ pub(super) async fn search(
 }
 
 impl Scanner<'_> {
-    async fn next(&mut self) -> Result<Option<RawEvent>> {
+    async fn next(&mut self) -> Result<Option<AuditEvent>> {
         if self.pending_events.is_empty()
             && let Some(before) = self.position.organization_before
         {

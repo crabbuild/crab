@@ -1,3 +1,4 @@
+use crate::cells::repository::{RepositoryActor, actors};
 use serde::{Deserialize, Serialize};
 
 use super::{
@@ -8,7 +9,7 @@ use super::{
 use crate::cells::{
     Result,
     application::{Mutation, MutationResult, Transaction},
-    repository::{CLASS, RepositoryAuthor, advance_revision, settings, validate_author},
+    repository::{CLASS, advance_revision, settings},
 };
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -60,7 +61,7 @@ pub(in crate::cells::repository) fn store(
 #[serde(deny_unknown_fields)]
 pub(crate) struct Input {
     pub target: Target,
-    pub actor: RepositoryAuthor,
+    pub actor: RepositoryActor,
     pub version: u64,
     pub reason: Option<Reason>,
 }
@@ -81,7 +82,8 @@ impl Mutation for Set {
     type Output = Outcome;
 
     fn execute(context: &mut Transaction<'_>, input: Input) -> Result<MutationResult<Outcome>> {
-        validate_author(&input.actor)?;
+        actors::ensure_ready(context)?;
+        actors::validate(&input.actor)?;
         if !supports(input.target) || !input.target.exists(context)? {
             return Ok(MutationResult::Rejected(Outcome::NotFound));
         }

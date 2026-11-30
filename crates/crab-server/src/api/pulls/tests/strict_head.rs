@@ -1,8 +1,9 @@
 use crate::{
     api::pulls::{git::PullGit, merge},
-    auth::Identity,
+    auth::{ActorAuthority, Identity},
     cells::repository::{
-        MergeMethod, PullMerge, PullMergeTransition, RepositoryAuthor, TransitionPullMerge,
+        MergeMethod, PullMerge, PullMergeTransition, RepositoryActor, RepositoryAuthor,
+        ReservePullMerge, ReservePullMergeInput, ReservePullMergeOutcome, TransitionPullMerge,
         TransitionPullMergeInput, TransitionPullMergeOutcome,
     },
     tests::{git, http::Harness},
@@ -92,20 +93,23 @@ async fn up_to_date_policy_rechecks_pending_merges_and_requires_checks_after_an_
     let request_id = Uuid::now_v7();
     let version = detail["version"].as_u64().unwrap();
     let cell = h.server.cells().unwrap().repository(repository.id).unwrap();
-    let pending = cell
+    let account = h.account_id("alice-id").await;
+    let reserved = cell
         .client
-        .command::<TransitionPullMerge>(
+        .command::<ReservePullMerge>(
             &cell.target,
             crate::app::mutation_identity().unwrap(),
-            TransitionPullMergeInput {
+            ReservePullMergeInput {
                 pull: 1,
-                transition: PullMergeTransition::Begin,
                 merge: PullMerge {
                     request_id: *request_id.as_bytes(),
-                    author: RepositoryAuthor {
-                        issuer: actor.issuer,
-                        subject: actor.subject,
-                        name: actor.name,
+                    author: RepositoryActor {
+                        authority: ActorAuthority::Account { account },
+                        attribution: RepositoryAuthor {
+                            issuer: actor.issuer,
+                            subject: actor.subject,
+                            name: actor.name,
+                        },
                     },
                     method: MergeMethod::MergeCommit,
                     pull_version: version,
@@ -118,6 +122,22 @@ async fn up_to_date_policy_rechecks_pending_merges_and_requires_checks_after_an_
                     bypass_rulesets: vec![],
                     tested_candidate: false,
                 },
+            },
+        )
+        .await
+        .unwrap();
+    let ReservePullMergeOutcome::Reserved(merge) = reserved.output else {
+        panic!("fixture must reserve the canonical merge before beginning it");
+    };
+    let pending = cell
+        .client
+        .command::<TransitionPullMerge>(
+            &cell.target,
+            crate::app::mutation_identity().unwrap(),
+            TransitionPullMergeInput {
+                pull: 1,
+                transition: PullMergeTransition::Begin,
+                merge: *merge,
             },
         )
         .await

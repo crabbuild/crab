@@ -154,10 +154,12 @@ where
         BUDGET,
         &cancel,
         |lease_cancel| async move {
-            tokio::select! {
-                () = lease_cancel.cancelled() => Err(Error::Cancelled),
-                result = action(lease_cancel.clone()) => result,
+            if lease_cancel.is_cancelled() {
+                return Err(Error::Cancelled);
             }
+            // Cancellation cannot discard an admitted storage CAS or release
+            // its publication lease while the known outcome is still draining.
+            action(lease_cancel).await
         },
     );
     tokio::pin!(work);
@@ -208,9 +210,14 @@ pub(crate) async fn create_lock(
     let identity = principal.identity().ok_or(Error::Forbidden)?;
     let manager = LfsLockManager::lfs(entry.store.clone(), &entry.config.prefix);
     let path = input.path;
-    let subject = identity.subject;
+    let authority = principal.lfs_lock_authority().ok_or(Error::Forbidden)?;
+    let display = if principal.is_local() {
+        "operator".into()
+    } else {
+        identity.name
+    };
     let result = mutation(&server, &entry, move |_cancel| async move {
-        match manager.lock(&path, &subject).await {
+        match manager.lock(&path, &authority, &display).await {
             Ok(record) => Ok(Ok(record)),
             Err(LfsLockError::Conflict { .. }) => match manager.find_by_path(&path).await {
                 Ok(record) => Ok(Err(record)),
@@ -294,13 +301,13 @@ pub(crate) async fn verify_locks(
     validate_token(cursor)?;
     let limit = page_limit(input.limit)?;
     let entry = repository(&server, &principal, &owner, &name, true)?;
-    let identity = principal.identity().ok_or(Error::Forbidden)?;
+    let authority = principal.lfs_lock_authority().ok_or(Error::Forbidden)?;
     let manager = LfsLockManager::lfs(entry.store.clone(), &entry.config.prefix);
     let (records, next_cursor) = page(&server, &manager, None, None, cursor, limit).await?;
     let mut ours = Vec::new();
     let mut theirs = Vec::new();
     for record in records {
-        let mine = record.owner == identity.subject;
+        let mine = record.authority == authority;
         let record = api_lock(record)?;
         if mine {
             ours.push(record);
@@ -327,20 +334,19 @@ pub(crate) async fn unlock_lock(
 ) -> Result<Response> {
     validate_token(Some(&id))?;
     let entry = repository(&server, &principal, &owner, &name, true)?;
-    let identity = principal.identity().ok_or(Error::Forbidden)?;
+    let authority = principal.lfs_lock_authority().ok_or(Error::Forbidden)?;
     let manager = LfsLockManager::lfs(entry.store.clone(), &entry.config.prefix);
-    let subject = identity.subject;
     let force = input.force;
     let record = mutation(&server, &entry, move |_cancel| async move {
         let current = manager.find_by_id_including_released(&id).await?;
-        if !force && current.owner != subject {
+        if !force && current.authority != authority {
             return Err(Error::LockOwner);
         }
         if force {
             Ok(manager.force_unlock_with_id(&current.path, &id).await?)
         } else {
             Ok(manager
-                .unlock_with_id(&current.path, &subject, Some(&id))
+                .unlock_with_id(&current.path, &authority, Some(&id))
                 .await?)
         }
     })
@@ -352,4 +358,91 @@ pub(crate) async fn unlock_lock(
         }),
     )
         .into_response())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crab_coordination::{CoordinationError, PushLock};
+    use crab_lfs::LockAuthority;
+    use crab_storage::{Store, test_support::CountingObjectStore};
+    use object_store::path::Path as ObjectPath;
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn cancellation_after_lock_commit_retains_publication_lease_until_action_drains() {
+        let backend = Arc::new(CountingObjectStore::new(Arc::new(
+            object_store::memory::InMemory::new(),
+        )));
+        let server = crate::tests::server::fixture_with_store(Store::new(backend.clone())).await;
+        let repo = server
+            .repositories
+            .get(&("team".into(), "repo".into()))
+            .unwrap();
+        let permits = server.admission.available_permits();
+        backend.cancel_after_put(
+            ObjectPath::from(format!("{}/lfs/locks", repo.config.prefix)),
+            server.cancellation.clone(),
+        );
+        let manager = LfsLockManager::lfs(repo.store.clone(), &repo.config.prefix);
+        let work_server = Arc::clone(&server);
+        let work_repo = Arc::clone(&repo);
+        let (entered, ready) = tokio::sync::oneshot::channel();
+        let (observed, cancelled) = tokio::sync::oneshot::channel();
+        let (finish, finished) = tokio::sync::oneshot::channel();
+        let worker = tokio::spawn(async move {
+            mutation(&work_server, &work_repo, move |lease_cancel| async move {
+                let saved = manager
+                    .lock("asset.bin", &LockAuthority::Local, "operator")
+                    .await?;
+                entered.send(saved.clone()).unwrap();
+                lease_cancel.cancelled().await;
+                observed.send(()).unwrap();
+                finished.await.unwrap();
+                Ok(saved)
+            })
+            .await
+        });
+        let saved = tokio::time::timeout(Duration::from_secs(5), ready)
+            .await
+            .unwrap()
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), cancelled)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(server.cancellation.is_cancelled());
+        assert!(matches!(
+            PushLock::acquire_internal(
+                repo.store.inner(),
+                &repo.config.prefix,
+                LFS_LOCKS_RESOURCE,
+                BUDGET
+            )
+            .await,
+            Err(CoordinationError::PushLockHeld { .. })
+        ));
+        assert_eq!(server.admission.available_permits(), permits - 1);
+        finish.send(()).unwrap();
+        let result = tokio::time::timeout(Duration::from_secs(5), worker)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(result, saved);
+        let manager = LfsLockManager::lfs(repo.store.clone(), &repo.config.prefix);
+        assert_eq!(manager.find_by_path("asset.bin").await.unwrap(), saved);
+        assert_eq!(server.admission.available_permits(), permits);
+        PushLock::acquire_internal(
+            repo.store.inner(),
+            &repo.config.prefix,
+            LFS_LOCKS_RESOURCE,
+            BUDGET,
+        )
+        .await
+        .unwrap()
+        .release()
+        .await
+        .unwrap();
+        crate::tests::server::close(&server).await;
+    }
 }

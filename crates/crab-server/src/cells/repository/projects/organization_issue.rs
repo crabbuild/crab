@@ -9,8 +9,10 @@ pub(crate) struct Request {
     pub organization: Uuid,
     pub project: Uuid,
     pub request_id: Uuid,
+    // This UUID binds the Organization Project reservation, including explicit
+    // local deployments; repository contribution authority remains typed below.
     pub actor_id: Uuid,
-    pub actor: RepositoryAuthor,
+    pub actor: RepositoryActor,
     pub title: String,
     pub body: String,
     pub type_id: Option<Uuid>,
@@ -140,7 +142,16 @@ impl Mutation for Publish {
     type Output = Outcome;
 
     fn execute(context: &mut Transaction<'_>, input: Request) -> Result<MutationResult<Outcome>> {
-        validate_author(&input.actor)?;
+        super::super::actors::validate(&input.actor)?;
+        match input.actor.authority {
+            crate::auth::ActorAuthority::Account { account } if account == input.actor_id => {}
+            crate::auth::ActorAuthority::Local => {}
+            _ => {
+                return Err(Error::Invalid(
+                    "Organization issue requester differs from its account owner",
+                ));
+            }
+        }
         if input.project.is_nil() || input.actor_id.is_nil() {
             return Err(Error::Invalid(
                 "Organization Project issue submission ID is invalid",

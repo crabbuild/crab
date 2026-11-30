@@ -48,7 +48,7 @@ pub(crate) mod stacked;
 #[serde(deny_unknown_fields)]
 pub(crate) struct Input {
     pub pull: u64,
-    pub actor: RepositoryAuthor,
+    pub actor: RepositoryActor,
     pub can_write: bool,
     pub comparison_current: bool,
     pub change: Change,
@@ -83,7 +83,8 @@ impl Mutation for Retarget {
         let change = input.change;
         validate_number(input.pull)?;
         validate_number(change.version)?;
-        validate_author(&input.actor)?;
+        actors::ensure_ready(context)?;
+        actors::validate(&input.actor)?;
         operations::validate_ref(&change.base_ref)?;
         validate_oid(&change.base_oid)?;
         validate_oid(&change.head_oid)?;
@@ -99,11 +100,10 @@ impl Mutation for Retarget {
             return Ok(Rejected(Outcome::Forbidden));
         }
         let receipt = format!("{}/requests/{}", key(input.pull), change.request_id);
-        let digest = blake3::hash(&serde_json::to_vec(&(
-            &input.actor.issuer,
-            &input.actor.subject,
-            &change,
-        ))?)
+        let digest = blake3::Hash::from_bytes(blake3::derive_key(
+            "crab pull base command v2",
+            &serde_json::to_vec(&(input.actor.authority, &change))?,
+        ))
         .to_hex()
         .to_string();
         if let Some(existing) = context.document::<String>(&receipt)? {

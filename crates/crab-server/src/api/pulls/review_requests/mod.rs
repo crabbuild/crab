@@ -40,7 +40,7 @@ pub(super) fn valid_id(id: &str) -> Result<()> {
 fn view(request: &review_requests::Request, roster: &Roster, authors: &Authors) -> Value {
     let member = roster.candidate(&request.reviewer);
     json!({
-        "id":review_requests::reviewer_id(&request.reviewer),
+        "id":request.id,
         "reviewer":authors.view(&request.reviewer),
         "candidate_id":member.filter(|_| !roster.membership.principal.is_local()).map(|member| member.id),
         "state":request.state,
@@ -73,7 +73,7 @@ async fn set(
     input: std::result::Result<Json<Input>, JsonRejection>,
 ) -> Result<Json<Value>> {
     let repo = app::repository(&server, &principal, &(owner, name))?;
-    let actor = app::actor(&principal)?;
+    let actor = app::repository_actor(&principal)?;
     let Json(input) = input?;
     let number = app::number(number)?;
     let version = app::number(input.version)?;
@@ -126,7 +126,7 @@ async fn set(
                 Selection {
                     pull: number,
                     version,
-                    actor: (&actor).into(),
+                    actor: actor.clone(),
                     can_manage: true,
                     reviewer,
                     requested,

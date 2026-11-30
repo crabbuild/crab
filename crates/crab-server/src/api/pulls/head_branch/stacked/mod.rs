@@ -242,7 +242,7 @@ impl Stack {
         }
         let _read =
             crate::api::read_admission::acquire_bulk(server).map_err(|_| Error::MergeBusy)?;
-        let actor = app::actor(principal)?;
+        let actor = app::repository_actor(principal)?;
         let base = source
             .open_current(server, RepositoryOptions::default(), cancel)
             .await?;
@@ -312,7 +312,7 @@ impl Stack {
             request_id.copy_from_slice(&digest.finalize().as_bytes()[..16]);
             changes.push(pull_base::Input {
                 pull: child.number,
-                actor: (&actor).into(),
+                actor: actor.clone(),
                 can_write: true,
                 comparison_current: true,
                 change: pull_base::Change {

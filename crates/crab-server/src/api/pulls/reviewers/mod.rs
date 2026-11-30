@@ -12,10 +12,7 @@ use crate::{
     api::{members::roster::Roster, profiles::attribution::Authors},
     app::{self, Error, Result},
     auth::Principal,
-    cells::repository::{
-        review_requests,
-        reviewers::{self, ListReviewers},
-    },
+    cells::repository::reviewers::{self, ListReviewers},
     server::Server,
 };
 
@@ -127,7 +124,7 @@ async fn list(
                 })
                 .map(|candidate| candidate.id);
             let request = reviewer.request.as_ref().map(|request| {
-                let id = review_requests::reviewer_id(&request.reviewer);
+                let id = &request.id;
                 let requested_by = authors.view(&request.requested_by);
                 json!({
                     "id": id,
@@ -146,9 +143,10 @@ async fn list(
                 .decision
                 .as_ref()
                 .map(|review| review_view(review, head.as_deref()));
-            let merge_eligible = decision.as_ref().and(eligible.as_ref()).map(|eligible| {
-                eligible.contains(&reviewer.author.issuer, &reviewer.author.subject)
-            });
+            let merge_eligible = decision
+                .as_ref()
+                .and(eligible.as_ref())
+                .map(|eligible| eligible.contains(reviewer.author.authority));
             json!({
                 "id": reviewer.id,
                 "reviewer": author,

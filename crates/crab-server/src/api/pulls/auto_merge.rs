@@ -70,7 +70,7 @@ async fn list_queue(
                 cell::list::Query {
                     branch: input.branch,
                     before: input.before,
-                    actor: (&app::actor(&principal)?).into(),
+                    actor: app::repository_actor(&principal)?,
                     can_write: access.principal.can_write(repo.id),
                     can_admin: access.principal.can_admin(repo.id),
                 },
@@ -113,7 +113,7 @@ async fn prioritize(
             pull: number,
             id: input.queue_id,
             request_id: input.request_id,
-            actor: (&app::actor(&principal)?).into(),
+            actor: app::repository_actor(&principal)?,
             configured_queue_required: settings::configured_queue_required(&repo, &pull.base_ref),
             ruleset_queue_required: policy.ruleset,
         }),
@@ -158,20 +158,39 @@ pub(super) async fn current(
     )
 }
 
-async fn change(server: &Server, repo: &Repository, change: Change) -> Result<()> {
+async fn edit(server: &Server, repo: &Repository, change: Change) -> Result<Outcome> {
     let routed = app::repository_cell(server, repo)?;
-    match app::command_output(
+    app::command_output(
         routed
             .client
             .command::<cell::Edit>(&routed.target, app::mutation_identity()?, change)
             .await,
-    )? {
+    )
+}
+
+fn changed(outcome: Outcome) -> Result<()> {
+    match outcome {
         Outcome::Saved => Ok(()),
-        Outcome::Changed => Err(Error::AutoMergeChanged),
+        Outcome::Changed | Outcome::CandidateNeedsConfirmation => Err(Error::AutoMergeChanged),
         Outcome::Disabled => Err(Error::AutoMergeDisabled),
         Outcome::Archived => Err(Error::Archived),
         Outcome::MergePending => Err(Error::MergePending),
         Outcome::QueueRequired => Err(Error::MergeQueueRequired),
+    }
+}
+
+async fn change(server: &Server, repo: &Repository, change: Change) -> Result<()> {
+    changed(edit(server, repo, change).await?)
+}
+
+pub(super) async fn candidate_change(
+    server: &Server,
+    repo: &Repository,
+    change: Change,
+) -> Result<bool> {
+    match edit(server, repo, change).await? {
+        Outcome::CandidateNeedsConfirmation => Ok(false),
+        outcome => changed(outcome).map(|()| true),
     }
 }
 
@@ -181,7 +200,7 @@ async fn view(
     principal: &Principal,
     pull: &PullRequest,
 ) -> Result<Json<Value>> {
-    let actor = app::actor(principal)?;
+    let actor = app::repository_actor(principal)?;
     let grant = app::membership(server, principal, repo).await?;
     let can_write = grant.principal.can_write(repo.id);
     let (settings, state, queue_required) = tokio::try_join!(
@@ -266,7 +285,7 @@ async fn enable(
     {
         return Err(Error::MergePermission);
     }
-    let actor = app::actor(&principal)?;
+    let actor = app::repository_actor(&principal)?;
     if input.queue && (!input.method.supports_queue() || !input.message.is_empty()) {
         return Err(Error::Invalid(
             "The merge queue prepares its own candidate and commit message",
@@ -285,7 +304,7 @@ async fn enable(
     let account = crate::repository::access::credential_account(&server, &principal)
         .await?
         .ok_or(Error::NotFound)?;
-    if durable_principal(&server, &repo, account, actor.clone())
+    if durable_principal(&server, &repo, account, Identity::from(&actor.attribution))
         .await?
         .is_none()
     {
@@ -371,7 +390,7 @@ async fn enable(
                 pull: number,
                 id: input.request_id,
                 account,
-                actor: (&actor).into(),
+                actor: actor.attribution.clone(),
                 base_ref: pull.base_ref.clone(),
                 head_ref: pull.head_ref.clone(),
                 head_repository: pull.head_repository,
@@ -425,7 +444,7 @@ async fn disable(
                 .ok_or(Error::NotFound)?;
             let grant = app::membership(server, &principal, repo).await?;
             if !grant.principal.can_write(repo.id)
-                && !super::same_author(&pull.author, &app::actor(&principal)?)
+                && !super::same_author(&pull.author, &app::repository_actor(&principal)?)
             {
                 return Err(Error::Forbidden);
             }
@@ -510,8 +529,10 @@ fn matches_attempt(state: &cell::State, pending: &PullMerge) -> bool {
         && pending.head_oid == job.current_head_oid()
         && pending.method == job.method
         && pending.message == job.message
-        && pending.author.issuer == job.actor.issuer
-        && pending.author.subject == job.actor.subject
+        && pending.author.authority
+            == crate::auth::ActorAuthority::Account {
+                account: job.account,
+            }
         && pending.bypass_rulesets.is_empty()
         && pending.tested_candidate == job.queue.is_some()
 }

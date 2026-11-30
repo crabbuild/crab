@@ -161,7 +161,7 @@ async fn list(
 ) -> Result<Json<Value>> {
     let repo = app::repository(&server, &principal, &key)?;
     if !principal.is_public_reader(repo.id) {
-        app::actor(&principal)?;
+        app::attribution(&principal)?;
     }
     let labels = catalog(&server, &repo).await?;
     let current = app::membership(&server, &principal, &repo).await?.principal;
@@ -183,7 +183,7 @@ async fn create(
         return Err(Error::LabelPermission);
     }
     let Json(input) = input?;
-    let actor = app::actor(&principal)?;
+    let actor = app::repository_actor(&principal)?;
     let routed = crate::app::repository_cell(&server, &repo)?;
     let output = crate::app::command_output(
         routed
@@ -193,7 +193,7 @@ async fn create(
                 crate::app::mutation_identity()?,
                 CreateLabelInput {
                     submission_id: app::submission_id(&input.request_id)?,
-                    author: crate::cells::repository::RepositoryAuthor::from(&actor),
+                    author: actor,
                     name: name(&input.name)?,
                     color: color(&input.color)?,
                     description: description(input.description)?,
@@ -227,7 +227,7 @@ async fn edit(
         return Err(Error::LabelPermission);
     }
     let Json(input) = input?;
-    app::actor(&principal)?;
+    app::attribution(&principal)?;
     let routed = crate::app::repository_cell(&server, &repo)?;
     let output = crate::app::command_output(
         routed
@@ -266,7 +266,7 @@ async fn remove(
         return Err(Error::LabelPermission);
     }
     let Json(input) = input?;
-    app::actor(&principal)?;
+    app::attribution(&principal)?;
     let routed = crate::app::repository_cell(&server, &repo)?;
     match crate::app::command_output(
         routed

@@ -2,6 +2,7 @@ use super::*;
 use crate::cells::repository::push_attribution::RefVersion;
 use uuid::Uuid;
 
+pub(crate) mod candidate;
 pub(crate) mod list;
 mod priority;
 mod window;
@@ -147,6 +148,11 @@ pub(crate) enum Change {
         #[serde(default)]
         ruleset_queue_required: bool,
     },
+    CheckCandidate {
+        pull: u64,
+        id: Uuid,
+    },
+    PinCandidate(candidate::Input),
     Prioritize(Priority),
     Disarm {
         pull: u64,
@@ -165,6 +171,7 @@ pub(crate) enum Outcome {
     Archived,
     MergePending,
     QueueRequired,
+    CandidateNeedsConfirmation,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -677,6 +684,11 @@ impl Mutation for Edit {
                 else {
                     return Ok(Rejected(Outcome::Changed));
                 };
+                // An old captured request cannot become fresh by replaying Test or
+                // automatically choosing a replacement request after cutover.
+                if !candidate::permits_test(context, &job)? {
+                    return Ok(Rejected(Outcome::CandidateNeedsConfirmation));
+                }
                 if attempt.order_revision != priority::revision(context, &job.base_ref)? {
                     return Ok(Rejected(Outcome::Changed));
                 }
@@ -698,9 +710,27 @@ impl Mutation for Edit {
                 let Some(queue) = job.queue.as_mut() else {
                     return Ok(Rejected(Outcome::Changed));
                 };
+                if queue.testing.as_ref() == Some(&attempt) {
+                    return Ok(Success(Outcome::Saved));
+                }
                 queue.testing = Some(attempt);
+                candidate::capture(context, &job)?;
                 context.put_document(&active, &job)?;
             }
+            Change::CheckCandidate { pull, id } => {
+                let Some(job) = context
+                    .document::<Job>(&key(ACTIVE, pull))?
+                    .filter(|job| job.id == id)
+                else {
+                    return Ok(Rejected(Outcome::Changed));
+                };
+                return Ok(if candidate::permits_test(context, &job)? {
+                    Success(Outcome::Saved)
+                } else {
+                    Rejected(Outcome::CandidateNeedsConfirmation)
+                });
+            }
+            Change::PinCandidate(input) => return candidate::pin(context, input),
             Change::Prioritize(input) => return priority::move_front(context, input),
             Change::Disarm {
                 pull,

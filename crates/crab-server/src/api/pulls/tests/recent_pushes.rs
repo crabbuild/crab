@@ -2,10 +2,7 @@ use reqwest::Method;
 use serde_json::{Value, json};
 
 use crate::{
-    cells::{
-        directory::IdentityKey,
-        repository::recent_pushes::{Branch, Intent, Record, RecordInput},
-    },
+    cells::repository::recent_pushes::{Branch, Intent, Record, RecordInput},
     tests::{
         git,
         http::{Harness, browser::Browser},
@@ -41,9 +38,8 @@ async fn recent_pushes_are_private_and_require_the_live_committed_publication() 
             &routed.target,
             crate::app::mutation_identity().unwrap(),
             RecordInput {
-                actor: IdentityKey {
-                    issuer: h.server.auth.as_ref().unwrap().issuer().into(),
-                    subject: "alice-id".into(),
+                actor: crate::auth::ActorAuthority::Account {
+                    account: h.account_id("alice-id").await,
                 },
                 intent: Intent {
                     plan: "a".repeat(64),

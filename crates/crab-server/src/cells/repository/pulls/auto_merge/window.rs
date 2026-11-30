@@ -69,7 +69,7 @@ pub(super) fn predecessor(
         } else {
             &row[4]
         };
-        storage::decode_optional_record::<PullMerge>(chosen)?
+        storage::decode_optional_record(context, pull, chosen)?
             .filter(|record| record.tested_candidate)
             .map(|record| record.commit_oid)
     } else {

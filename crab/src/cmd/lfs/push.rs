@@ -2,7 +2,7 @@
 //!
 //! Wires the CLI push/pre-push subcommands to
 //! [`crate::lfs::batch::BatchResolver`] and
-//! [`crate::lfs::lock::LockManager`].
+//! [`crab_lfs::LfsLockManager`].
 
 use std::path::Path;
 use tokio_util::sync::CancellationToken;
@@ -14,9 +14,9 @@ use crate::lfs::discovery::{
     HistoryOperation, collect_pointers_from_history_in,
     collect_pointers_from_range_in_with_base_refs, pointer_memory, spend_scan_budget,
 };
-use crate::lfs::lock::LockManager;
 use crab_git::lfs_pointer::{LfsPointer, hex_encode};
 use crab_git::pre_push::{PrePushUpdate, read_pre_push};
+use crab_lfs::{LfsLockManager, LockAuthority};
 
 use super::store_setup::{git_user_identity, resolve_lfs_remote_context, validate_git_push_url};
 
@@ -333,10 +333,12 @@ fn run_lfs_pre_push_batch(
     super::block_on_runtime(async {
         // Check lock conflicts.
         let owner = git_user_identity().unwrap_or_default();
-        let lock_store = crate::storage::Store::from_storage(ctx.store.store().clone());
-        let lock_mgr = LockManager::lfs(lock_store, &ctx.prefix);
+        let lock_store = ctx.store.store().clone();
+        let lock_mgr = LfsLockManager::lfs(lock_store, &ctx.prefix);
         let paths: Vec<String> = pointers.iter().map(|(p, _)| p.clone()).collect();
-        let conflicts = lock_mgr.check_conflicts(&paths, &owner).await?;
+        let authority =
+            (!owner.is_empty()).then(|| LockAuthority::DirectStorageAdvisory { identity: owner });
+        let conflicts = lock_mgr.check_conflicts(&paths, authority.as_ref()).await?;
         if !conflicts.is_empty() {
             for c in &conflicts {
                 eprintln!(

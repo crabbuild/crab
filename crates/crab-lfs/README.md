@@ -144,18 +144,31 @@ Four body verifications may run per process; hashing
 runs on blocking workers that retain admission after caller cancellation. The
 ordinary receipt-aware path uses the same body verifier when a receipt misses.
 
-`LfsLockManager` provides the shared CAS-backed LFS lock record format at
-`{prefix}/lfs/locks/{blake3(path)}`. `crab-server` uses this manager for
-the Git LFS File Locking API. The CLI uses the same namespace through a
-separate lock manager, so changes here do not automatically reach that CLI
-surface.
+`LfsLockManager` owns the shared CAS-backed file-lock format used by both
+`crab-server` and the direct-storage CLI. LFS records remain at
+`{prefix}/lfs/locks/{blake3(path)}`; native locks use `locks/files`.
+Format 2 requires an explicit account UUID, local, organization automation,
+or direct-storage advisory authority. The retained `owner` string is historical
+display text and never selects hosted permissions. Direct-storage Git identity
+labels cannot acquire a hosted account's lock.
 
-Malformed shared lock records retain their object key and typed
-`serde_json::Error` source, including its category and location. Shared
-`unlock_with_id` and `force_unlock` return an exact existing tombstone unchanged
-so a caller can recover from a lost success response. Both report `NotFound`
-when the record is absent; the CLI's separate force-unlock treats absence as
-success.
+Each namespace requires a complete source-bound inventory certificate before
+ordinary reads or writes. `lock::preparation` exposes bounded inspection,
+reviewed retirement and two-pass certification for operators who have drained
+HTTP and direct-storage writers. Its private legacy decoder never maps an old
+string to a current account or service. Explicit retirement preserves exact
+original bytes in immutable evidence before CAS-releasing the old record with
+a typed retired authority; the holder can then reissue a new lock after cutover.
+Retired authority is invalid on active records. Old binaries must remain drained;
+mixed-format serving and automatic ownership adoption are unsupported.
+
+Malformed records retain their object key and typed `serde_json::Error` source.
+`unlock_with_id` and `force_unlock_with_id` preserve holder/ID checks across a
+CAS tombstone and return an exact existing tombstone on retry. Expired locks can
+be replaced only through CAS; a stale ID cannot release a replacement. Shared
+force release reports `NotFound` for absence, while the CLI deliberately keeps
+its tagged path-only force-release success behavior. CLI lock mutations share
+the hosted publication lease; direct-storage pre-push checks remain advisory.
 
 ## Usage
 

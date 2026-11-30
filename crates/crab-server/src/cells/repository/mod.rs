@@ -8,9 +8,9 @@ pub(crate) use models::{
     CommitStatusSubmissionKey, CreateCommentInput, CreateCommentOutcome, CreateCommitStatusInput,
     CreateCommitStatusOutcome, CreateIssueInput, CreateIssueOutcome, CreateLabelInput,
     CreateLabelOutcome, DeleteLabelInput, DeleteLabelOutcome, IssueRecord, IssueSummary,
-    LabelCatalog, LabelRecord, ListCommentsInput, RepositoryAuthor, UpdateCommentInput,
-    UpdateCommentOutcome, UpdateIssueInput, UpdateIssueOutcome, UpdateLabelInput,
-    UpdateLabelOutcome,
+    LabelCatalog, LabelRecord, ListCommentsInput, RepositoryActor, RepositoryAuthor,
+    UpdateCommentInput, UpdateCommentOutcome, UpdateIssueInput, UpdateIssueOutcome,
+    UpdateLabelInput, UpdateLabelOutcome,
 };
 
 use crate::cells::application::{SqlBatch, SqlResultSet, SqlStatement, SqlValue};
@@ -26,6 +26,7 @@ pub(crate) use checks::{
     CreateCheckRunOutcome, GetCheckCreateSubmission, GetCheckRun, GetCheckUpdateSubmission,
     ListCheckRuns, ListCheckRunsInput, UpdateCheckRun, UpdateCheckRunInput, UpdateCheckRunOutcome,
 };
+pub(crate) mod actors;
 pub(crate) mod deploy_tokens;
 pub(crate) mod integrations;
 pub(crate) mod webhooks;
@@ -137,14 +138,23 @@ fn statement(sql: &str, parameters: Vec<SqlValue>) -> SqlStatement {
 }
 
 fn insert_issue(context: &Transaction<'_>, record: &IssueRecord) -> crate::cells::Result<()> {
+    actors::bind(
+        context,
+        &actors::ActorAddress::Resource {
+            target: collaboration::Target::Issue {
+                number: record.number,
+            },
+        },
+        &record.author,
+    )?;
     context.sql(&SqlBatch {
         statements: vec![statement(
             "INSERT INTO repository_issues(number, author_issuer, author_subject, author_name, title, body, state, label_ids, assignees, version, created_at_ms, updated_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             vec![
                 integer(record.number)?,
-                SqlValue::Text(record.author.issuer.clone()),
-                SqlValue::Text(record.author.subject.clone()),
-                SqlValue::Text(record.author.name.clone()),
+                SqlValue::Text(record.author.attribution.issuer.clone()),
+                SqlValue::Text(record.author.attribution.subject.clone()),
+                SqlValue::Text(record.author.attribution.name.clone()),
                 SqlValue::Text(record.title.clone()),
                 SqlValue::Text(record.body.clone()),
                 SqlValue::Integer(i64::from(record.state)),
@@ -160,15 +170,25 @@ fn insert_issue(context: &Transaction<'_>, record: &IssueRecord) -> crate::cells
 }
 
 fn insert_comment(context: &Transaction<'_>, record: &CommentRecord) -> crate::cells::Result<()> {
+    actors::bind(
+        context,
+        &actors::ActorAddress::Resource {
+            target: collaboration::Target::IssueComment {
+                issue: record.issue,
+                number: record.number,
+            },
+        },
+        &record.author,
+    )?;
     context.sql(&SqlBatch {
         statements: vec![statement(
             "INSERT INTO repository_issue_comments(issue_number, number, author_issuer, author_subject, author_name, body, version, created_at_ms, updated_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
             vec![
                 integer(record.issue)?,
                 integer(record.number)?,
-                SqlValue::Text(record.author.issuer.clone()),
-                SqlValue::Text(record.author.subject.clone()),
-                SqlValue::Text(record.author.name.clone()),
+                SqlValue::Text(record.author.attribution.issuer.clone()),
+                SqlValue::Text(record.author.attribution.subject.clone()),
+                SqlValue::Text(record.author.attribution.name.clone()),
                 SqlValue::Text(record.body.clone()),
                 integer(record.version)?,
                 integer(record.created_at_ms)?,
@@ -179,28 +199,27 @@ fn insert_comment(context: &Transaction<'_>, record: &CommentRecord) -> crate::c
     Ok(())
 }
 
-pub(super) fn issue_submission_digest(input: &CreateIssueInput) -> blake3::Hash {
-    // Display names are snapshots; stable issuer/subject identity preserves the
-    // retry identity when a user changes their presentation name.
+pub(super) fn issue_submission_digest(
+    input: &CreateIssueInput,
+) -> crate::cells::Result<blake3::Hash> {
     let mut hasher = blake3::Hasher::new();
-    hasher.update(b"crab.repository.issue-submission.v1\0");
-    hash_text(&mut hasher, &input.author.issuer);
-    hash_text(&mut hasher, &input.author.subject);
+    hasher.update(b"crab.repository.issue-submission.v2\0");
+    actors::hash(&mut hasher, input.author.authority)?;
     hash_text(&mut hasher, &input.title);
     hash_text(&mut hasher, &input.body);
     input.metadata.selection.hash(&mut hasher);
-    hasher.finalize()
+    Ok(hasher.finalize())
 }
 
-pub(super) fn comment_submission_digest(input: &CreateCommentInput) -> blake3::Hash {
-    // Keep this identity rule aligned with issue submissions.
+pub(super) fn comment_submission_digest(
+    input: &CreateCommentInput,
+) -> crate::cells::Result<blake3::Hash> {
     let mut hasher = blake3::Hasher::new();
-    hasher.update(b"crab.repository.comment-submission.v1\0");
+    hasher.update(b"crab.repository.comment-submission.v2\0");
     hasher.update(&input.issue.to_be_bytes());
-    hash_text(&mut hasher, &input.author.issuer);
-    hash_text(&mut hasher, &input.author.subject);
+    actors::hash(&mut hasher, input.author.authority)?;
     hash_text(&mut hasher, &input.body);
-    hasher.finalize()
+    Ok(hasher.finalize())
 }
 
 fn hash_optional_text(hasher: &mut blake3::Hasher, value: Option<&str>) {
@@ -283,7 +302,10 @@ fn result_optional_text(row: &[SqlValue], column: usize) -> crate::cells::Result
     }
 }
 
-fn issue_from_row(row: &[SqlValue]) -> crate::cells::Result<IssueRecord> {
+fn issue_from_row(
+    context: &Transaction<'_>,
+    row: &[SqlValue],
+) -> crate::cells::Result<IssueRecord> {
     let state = u8::try_from(result_u64_from_row(row, 6)?)
         .map_err(|_| crate::cells::Error::Invalid("invalid issue state"))?;
     if state > 1 {
@@ -291,11 +313,19 @@ fn issue_from_row(row: &[SqlValue]) -> crate::cells::Result<IssueRecord> {
     }
     let record = IssueRecord {
         number: result_u64_from_row(row, 0)?,
-        author: RepositoryAuthor {
-            issuer: result_text(row, 1)?,
-            subject: result_text(row, 2)?,
-            name: result_text(row, 3)?,
-        },
+        author: actors::load(
+            context,
+            &actors::ActorAddress::Resource {
+                target: collaboration::Target::Issue {
+                    number: result_u64_from_row(row, 0)?,
+                },
+            },
+            &RepositoryAuthor {
+                issuer: result_text(row, 1)?,
+                subject: result_text(row, 2)?,
+                name: result_text(row, 3)?,
+            },
+        )?,
         title: result_text(row, 4)?,
         body: result_text(row, 5)?,
         state,
@@ -309,15 +339,27 @@ fn issue_from_row(row: &[SqlValue]) -> crate::cells::Result<IssueRecord> {
     Ok(record)
 }
 
-fn comment_from_row(row: &[SqlValue]) -> crate::cells::Result<CommentRecord> {
+fn comment_from_row(
+    context: &Transaction<'_>,
+    row: &[SqlValue],
+) -> crate::cells::Result<CommentRecord> {
     let record = CommentRecord {
         issue: result_u64_from_row(row, 0)?,
         number: result_u64_from_row(row, 1)?,
-        author: RepositoryAuthor {
-            issuer: result_text(row, 2)?,
-            subject: result_text(row, 3)?,
-            name: result_text(row, 4)?,
-        },
+        author: actors::load(
+            context,
+            &actors::ActorAddress::Resource {
+                target: collaboration::Target::IssueComment {
+                    issue: result_u64_from_row(row, 0)?,
+                    number: result_u64_from_row(row, 1)?,
+                },
+            },
+            &RepositoryAuthor {
+                issuer: result_text(row, 2)?,
+                subject: result_text(row, 3)?,
+                name: result_text(row, 4)?,
+            },
+        )?,
         body: result_text(row, 5)?,
         version: result_u64_from_row(row, 6)?,
         created_at_ms: result_u64_from_row(row, 7)?,
@@ -391,7 +433,7 @@ fn validate_body(body: &str, required: bool) -> crate::cells::Result<()> {
 
 fn validate_issue(record: &IssueRecord) -> crate::cells::Result<()> {
     validate_number(record.number)?;
-    validate_author(&record.author)?;
+    actors::validate(&record.author)?;
     validate_title(&record.title)?;
     validate_body(&record.body, false)?;
     validate_label_ids(&record.label_ids)?;
@@ -429,8 +471,8 @@ fn validate_list(before: Option<u64>, limit: u8) -> crate::cells::Result<()> {
     Ok(())
 }
 
-fn same_author(left: &RepositoryAuthor, right: &RepositoryAuthor) -> bool {
-    left.issuer == right.issuer && left.subject == right.subject
+fn same_author(left: &RepositoryActor, right: &RepositoryActor) -> bool {
+    left.authority == right.authority
 }
 
 fn encode_label_ids(labels: &[u64]) -> crate::cells::Result<Vec<u8>> {
@@ -480,7 +522,7 @@ fn encoded_size<T: serde::Serialize>(value: &T) -> crate::cells::Result<usize> {
 fn validate_comment(record: &CommentRecord) -> crate::cells::Result<()> {
     validate_number(record.issue)?;
     validate_number(record.number)?;
-    validate_author(&record.author)?;
+    actors::validate(&record.author)?;
     validate_body(&record.body, true)?;
     validate_number(record.version)?;
     if record.updated_at_ms < record.created_at_ms {
@@ -493,3 +535,11 @@ fn validate_comment(record: &CommentRecord) -> crate::cells::Result<()> {
 
 #[cfg(test)]
 mod tests;
+
+pub(in crate::cells) use pulls::StoredPullMerge;
+
+#[cfg(test)]
+pub(crate) use pulls::{
+    MergeQualificationInput, MergeQualificationSnapshot, QualifyLegacyMergeReservation,
+    ReadMergeQualification, legacy_merge_digest,
+};

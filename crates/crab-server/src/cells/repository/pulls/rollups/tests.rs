@@ -1,15 +1,25 @@
 use super::*;
+use crate::cells::repository::RepositoryActor;
 use crate::cells::repository::search::index::{
     GetSearchIndexStatus, RebuildIndex, RebuildSearchInput, SearchIndexStatus,
 };
 use crate::{cells::RepositoryCell, tests::server as fixtures};
 use uuid::Uuid;
 
-fn actor(subject: &str) -> RepositoryAuthor {
-    RepositoryAuthor {
-        issuer: "https://identity.test".into(),
-        subject: subject.into(),
-        name: subject.into(),
+fn actor(subject: &str) -> RepositoryActor {
+    RepositoryActor {
+        authority: crate::auth::ActorAuthority::Account {
+            account: uuid::Uuid::from_bytes(
+                blake3::hash(&serde_json::to_vec(subject).unwrap()).as_bytes()[..16]
+                    .try_into()
+                    .unwrap(),
+            ),
+        },
+        attribution: RepositoryAuthor {
+            issuer: "https://identity.test".into(),
+            subject: subject.into(),
+            name: subject.into(),
+        },
     }
 }
 async fn write<M: Mutation>(cell: &RepositoryCell, input: M::Input) -> M::Output {

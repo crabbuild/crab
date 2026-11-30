@@ -149,7 +149,7 @@ async fn set(
     if !principal.can_write(repo.id) {
         return Err(Error::LinkPermission);
     }
-    let actor = app::actor(&principal)?;
+    let actor = app::repository_actor(&principal)?;
     let Json(input) = input?;
     if input.version > app::MAX_NUMBER {
         return Err(Error::Invalid("Invalid linked work version"));
@@ -168,7 +168,7 @@ async fn set(
                     pair,
                     active: input.active,
                     version: input.version,
-                    actor: (&actor).into(),
+                    actor: actor.clone(),
                     closes_on_merge: input.closes_on_merge,
                 },
             )

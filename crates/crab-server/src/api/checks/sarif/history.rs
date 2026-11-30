@@ -49,7 +49,7 @@ async fn history(
     if principal.is_public_reader(repo.id) {
         return Err(Error::NotFound);
     }
-    app::actor(&principal)?;
+    app::attribution(&principal)?;
     let limit = input.limit.unwrap_or(30);
     if !(1..=check_scans::HISTORY_PAGE_LIMIT).contains(&limit) {
         return Err(Error::Invalid(

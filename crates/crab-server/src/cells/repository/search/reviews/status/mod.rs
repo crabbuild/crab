@@ -2,9 +2,9 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-pub(in crate::cells::repository::search) const UNREVIEWED: &str = "d.kind=1 AND NOT EXISTS (SELECT 1 FROM repository_pull_review_decisions v WHERE v.pull_number=d.number)";
+pub(in crate::cells::repository::search) const UNREVIEWED: &str = "d.kind=1 AND NOT EXISTS (SELECT 1 FROM repository_pull_actor_decisions v WHERE v.active=1 AND v.pull_number=d.number)";
 
-pub(in crate::cells::repository::search) const CHANGES_REQUESTED: &str = "d.kind=1 AND EXISTS (SELECT 1 FROM repository_pull_review_decisions v WHERE v.pull_number=d.number AND v.state=2)";
+pub(in crate::cells::repository::search) const CHANGES_REQUESTED: &str = "d.kind=1 AND EXISTS (SELECT 1 FROM repository_pull_actor_decisions v JOIN repository_pull_reviews r ON r.pull_number=v.pull_number AND r.number=v.review_number WHERE v.active=1 AND v.pull_number=d.number AND r.state=2)";
 
 use super::super::{Expression, Query, Term, navigation};
 use crate::cells::{
@@ -137,12 +137,29 @@ impl Bound {
                 "COALESCE((SELECT value FROM json_each({counts}) WHERE key=pr_source.base_ref),0)"
             )
         };
-        let issuer = bind(SqlValue::Text(prepared.reviewers.issuer.clone()));
-        let subjects = bind(SqlValue::Text(serde_json::to_string(
-            &prepared.reviewers.subjects,
-        )?));
+        let mut keys = prepared
+            .reviewers
+            .accounts
+            .iter()
+            .map(|account| {
+                crate::cells::repository::actors::identity(crate::auth::ActorAuthority::Account {
+                    account: *account,
+                })
+                .map(|value| blake3::Hash::from_bytes(value).to_hex().to_string())
+            })
+            .collect::<Result<Vec<_>>>()?;
+        if prepared.reviewers.local {
+            keys.push(
+                blake3::Hash::from_bytes(crate::cells::repository::actors::identity(
+                    crate::auth::ActorAuthority::Local,
+                )?)
+                .to_hex()
+                .to_string(),
+            );
+        }
+        let keys = bind(SqlValue::Text(serde_json::to_string(&keys)?));
         let reviewers = format!(
-            "(({approvals})=0 OR (v.author_issuer={issuer} AND v.author_subject IN (SELECT value FROM json_each({subjects}))))"
+            "(({approvals})=0 OR lower(hex(v.authority_key)) IN (SELECT value FROM json_each({keys})))"
         );
         Ok(Self {
             approvals,
@@ -155,13 +172,13 @@ impl Bound {
         head: &str,
     ) -> String {
         let approved = format!(
-            "(SELECT COUNT(*) FROM repository_pull_review_decisions v WHERE v.pull_number=d.number AND v.state=1 AND v.commit_oid={head} AND {})",
+            "(SELECT COUNT(*) FROM repository_pull_actor_decisions v JOIN repository_pull_reviews r ON r.pull_number=v.pull_number AND r.number=v.review_number WHERE v.active=1 AND v.pull_number=d.number AND r.state=1 AND r.commit_oid={head} AND {})",
             self.reviewers
         );
         // A push invalidates approvals, but cannot resolve another reviewer’s
         // requested changes. Only a replacement decision or dismissal can do so.
         let changes = format!(
-            "EXISTS (SELECT 1 FROM repository_pull_review_decisions v WHERE v.pull_number=d.number AND v.state=2 AND {})",
+            "EXISTS (SELECT 1 FROM repository_pull_actor_decisions v JOIN repository_pull_reviews r ON r.pull_number=v.pull_number AND r.number=v.review_number WHERE v.active=1 AND v.pull_number=d.number AND r.state=2 AND {})",
             self.reviewers
         );
         let condition = match status {

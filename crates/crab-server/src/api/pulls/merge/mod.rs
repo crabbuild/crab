@@ -1,3 +1,4 @@
+use crate::auth::Identity;
 use std::{sync::Arc, time::Duration};
 
 use axum::{
@@ -138,11 +139,9 @@ fn same_request(record: &PullMerge, input: &NewPullMerge) -> bool {
 
 pub(super) fn validate_bypass_actor(
     record: &PullMerge,
-    actor: &crate::auth::Identity,
+    actor: &crate::cells::repository::RepositoryActor,
 ) -> Result<()> {
-    if !record.bypass_rulesets.is_empty()
-        && (record.author.issuer != actor.issuer || record.author.subject != actor.subject)
-    {
+    if !record.bypass_rulesets.is_empty() && record.author.authority != actor.authority {
         return Err(Error::Forbidden);
     }
     Ok(())
@@ -368,7 +367,7 @@ async fn finish(
     result.await.map_err(|_| Error::MergeBusy)??;
     pull_view(
         number,
-        &app::actor(principal)?,
+        &app::repository_actor(principal)?,
         server,
         repo,
         principal,
@@ -393,7 +392,7 @@ pub(super) async fn finish_locked(
     if !grant.principal.can_write(repo.id) {
         return Err(Error::MergePermission);
     }
-    let actor = app::actor(principal)?;
+    let actor = app::repository_actor(principal)?;
     let pull = storage::pull(server, repo, number)
         .await?
         .ok_or(Error::NotFound)?;
@@ -425,6 +424,18 @@ pub(super) async fn finish_locked(
             // A current writer may recover a committed receipt. An unpublished
             // exception still belongs to the contributor who requested it.
             validate_bypass_actor(record, &actor)?;
+            // A saved owner binding does not qualify an opaque old submission.
+            // Recheck the exact saved reservation before effects or new Git work.
+            if let Err(error) =
+                storage::require_saved_merge_reservation(server, repo, number, record).await
+            {
+                return match error {
+                    Error::Archived | Error::DraftPull | Error::MergeConflict => {
+                        reject_unpublished(server, repo, number, record, &cancel, error).await
+                    }
+                    error => Err(error),
+                };
+            }
             let fork = pull
                 .head_repository
                 .map(|id| super::git::fork_repository(server, repo, id))
@@ -518,7 +529,7 @@ pub(super) async fn finish_locked(
                         source.head_oid,
                         tree::Strategy {
                             method: record.method,
-                            actor: &record.author,
+                            actor: &Identity::from(&record.author.attribution),
                             message: &record.message,
                             seconds: record.created_at / 1_000,
                             allow_empty_rebase: false,
@@ -682,7 +693,7 @@ async fn execute(
             "A tested candidate requires its original method, commit, and branch rules",
         ));
     }
-    let actor = app::actor(&principal)?;
+    let actor = app::repository_actor(&principal)?;
     let request_id = app::submission(&input.request_id)?;
     let pull = storage::pull(&server, &repo, id)
         .await?
@@ -846,7 +857,7 @@ pub(super) async fn admit(
                 oid(&candidate.head_oid)?,
                 tree::Strategy {
                     method: candidate.method,
-                    actor: &candidate.author,
+                    actor: &Identity::from(&candidate.author.attribution),
                     message: &candidate.message,
                     seconds: created_at / 1_000,
                     allow_empty_rebase: false,
@@ -871,3 +882,6 @@ pub(super) async fn admit(
     storage::begin_merge(server, repo, id, &record).await?;
     Ok(record)
 }
+
+#[cfg(test)]
+mod tests;

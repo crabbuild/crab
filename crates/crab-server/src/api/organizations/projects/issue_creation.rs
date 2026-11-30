@@ -48,7 +48,7 @@ pub(super) async fn submit(
             } else {
                 writable(&server, &principal, organization, repository).await?
             };
-            let author = crate::cells::repository::RepositoryAuthor::from(&app::actor(&principal)?);
+            let author = app::repository_actor(&principal)?;
             let actor = authority::viewer(&server, &principal, organization, actor).await?;
             let request = Request {
                 actor,

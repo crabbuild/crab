@@ -104,6 +104,9 @@ async fn sync(
     repository: &Arc<Repository>,
     unattended: bool,
 ) -> Result<Status, ImportError> {
+    if !server.preparation.ready() {
+        return Err(ImportError::Unavailable);
+    }
     let catalog = server.catalog().ok_or(ImportError::Unavailable)?;
     let source = repository.mirror.clone().ok_or(ImportError::NotFound)?;
     // The allowlist bounds where the server fetches from, for every sync.
@@ -238,6 +241,9 @@ pub(crate) async fn run(server: Arc<Server>) -> crate::Result<()> {
         tokio::select! {
             () = server.cancellation.cancelled() => return Ok(()),
             () = tokio::time::sleep(POLL) => {}
+        }
+        if !server.preparation.ready() {
+            continue;
         }
         let mirrors = server
             .repositories

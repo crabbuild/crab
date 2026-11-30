@@ -1,3 +1,4 @@
+use crate::cells::repository::RepositoryActor;
 use crate::{
     cells::repository::search::{Query, index, navigation, people},
     cells::{RepositoryCell, application::Mutation, repository::*},
@@ -5,11 +6,16 @@ use crate::{
 };
 use uuid::Uuid;
 
-fn actor() -> RepositoryAuthor {
-    RepositoryAuthor {
-        issuer: "https://identity.test".into(),
-        subject: "alice".into(),
-        name: "UnsearchableRecordedAuthor".into(),
+fn actor() -> RepositoryActor {
+    RepositoryActor {
+        authority: crate::auth::ActorAuthority::Account {
+            account: uuid::Uuid::from_u128(1),
+        },
+        attribution: RepositoryAuthor {
+            issuer: "https://identity.test".into(),
+            subject: "alice".into(),
+            name: "UnsearchableRecordedAuthor".into(),
+        },
     }
 }
 async fn write<M: Mutation>(cell: &RepositoryCell, input: M::Input) -> M::Output {
@@ -31,7 +37,7 @@ fn input(source: &str) -> SearchInput {
         .into_iter()
         .map(|name| people::Binding {
             name,
-            identity: Some(people::identity(&actor.issuer, &actor.subject).unwrap()),
+            identity: Some(crate::cells::repository::actors::identity(actor.authority).unwrap()),
             account: None,
         })
         .collect();

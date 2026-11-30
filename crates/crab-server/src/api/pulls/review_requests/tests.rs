@@ -1,5 +1,8 @@
-use crate::cells::repository::{CreatePull, CreatePullInput, RepositoryAuthor};
 use crate::tests::{git, http::Harness};
+use crate::{
+    auth::ActorAuthority,
+    cells::repository::{CreatePull, CreatePullInput, RepositoryActor, RepositoryAuthor},
+};
 use axum::http::{StatusCode, header};
 use reqwest::Method;
 use serde_json::{Value, json};
@@ -13,6 +16,7 @@ async fn seed(h: &Harness) {
         .unwrap()
         .repository(h.server.repositories.values()[0].id)
         .unwrap();
+    let account = h.account_id("alice-id").await;
     cell.client
         .command::<CreatePull>(
             &cell.target,
@@ -22,10 +26,13 @@ async fn seed(h: &Harness) {
                 metadata: Default::default(),
                 draft: false,
                 submission_id: *uuid::Uuid::now_v7().as_bytes(),
-                author: RepositoryAuthor {
-                    issuer: h.provider.issuer.clone(),
-                    subject: "alice-id".into(),
-                    name: "Alice".into(),
+                author: RepositoryActor {
+                    authority: ActorAuthority::Account { account },
+                    attribution: RepositoryAuthor {
+                        issuer: h.provider.issuer.clone(),
+                        subject: "alice-id".into(),
+                        name: "Alice".into(),
+                    },
                 },
                 title: "Review requests".into(),
                 body: String::new(),

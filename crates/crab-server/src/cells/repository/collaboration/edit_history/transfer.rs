@@ -58,7 +58,7 @@ pub(in crate::cells::repository) fn capture(
     };
     if revision.number != event.number
         || revision.edited_at != event.created_at
-        || !same_author(&revision.editor, &event.actor)
+        || revision.editor != event.actor
     {
         return Err(invalid());
     }
@@ -103,6 +103,7 @@ pub(in crate::cells::repository) fn install(
     source: Uuid,
     destination: Uuid,
     event: &Event,
+    redactor: Option<crate::auth::ActorAuthority>,
     edit: Edit,
 ) -> Result<()> {
     let history = History::new(event.target);
@@ -121,6 +122,23 @@ pub(in crate::cells::repository) fn install(
     }
     // Activity is imported oldest first. An adjacent source revision maps to
     // the latest retained destination revision. A pruned gap must stay a gap.
+    match (&edit.redaction, redactor) {
+        (Some(redaction), Some(authority)) => actors::bind(
+            context,
+            &actors::ActorAddress::Attribution {
+                target: actors::AttributionTarget::EditRedactor {
+                    target: event.target,
+                    revision: event.number,
+                },
+            },
+            &RepositoryActor {
+                authority,
+                attribution: redaction.author.clone(),
+            },
+        )?,
+        (None, None) => (),
+        _ => return Err(invalid()),
+    }
     let revision = Revision {
         number: event.number,
         editor: event.actor.clone(),

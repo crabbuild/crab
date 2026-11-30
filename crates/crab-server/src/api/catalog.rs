@@ -92,7 +92,7 @@ pub(super) async fn list(
         .await;
     }
     if !principal.is_anonymous() {
-        app::actor(&principal)?;
+        app::attribution(&principal)?;
     }
     let address = selection.owner.as_deref().zip(selection.name.as_deref());
     let mut matches = visible(&server, &principal, address, selection.organization).await?;
@@ -825,7 +825,7 @@ async fn reserve(
     grant_creator: bool,
     input: BrowserCreation,
 ) -> app::Result<CatalogRecord> {
-    let actor = app::actor(principal)?;
+    let actor = app::attribution(principal)?;
     let authority = app::catalog_actor(server, principal).await?;
     let catalog = server.catalog().ok_or(app::Error::CellUnavailable)?;
     let members = if principal.is_local() || !grant_creator {
@@ -872,7 +872,7 @@ async fn publish_initial_commit(
     if !authorized.can_write(repository.id) {
         return Err(app::Error::Forbidden);
     }
-    let actor = app::actor(principal)?;
+    let actor = app::attribution(principal)?;
     let seconds = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()

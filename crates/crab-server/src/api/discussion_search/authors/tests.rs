@@ -50,6 +50,19 @@ async fn author_filters_bind_qualified_accounts_and_rebound_handle_cursors_witho
     .unwrap();
     let repo = h.server.repositories.values()[0].id;
     let client = h.server.cells().unwrap();
+    let other_identity = crate::cells::directory::IdentityKey {
+        issuer: format!("{}/other", h.provider.issuer),
+        subject: "alice-id".into(),
+    };
+    let other_account = client
+        .command::<crate::cells::directory::RegisterAccounts>(
+            crate::cells::Address::Directory,
+            crate::app::mutation_identity().unwrap(),
+            vec![other_identity.clone()],
+        )
+        .await
+        .unwrap()
+        .output[0];
     client
         .command::<CreateIssue>(
             repo,
@@ -57,10 +70,15 @@ async fn author_filters_bind_qualified_accounts_and_rebound_handle_cursors_witho
             CreateIssueInput {
                 metadata: Default::default(),
                 submission_id: *uuid::Uuid::now_v7().as_bytes(),
-                author: RepositoryAuthor {
-                    issuer: format!("{}/other", h.provider.issuer),
-                    subject: "alice-id".into(),
-                    name: "Alice".into(),
+                author: crate::cells::repository::RepositoryActor {
+                    authority: crate::auth::ActorAuthority::Account {
+                        account: other_account,
+                    },
+                    attribution: RepositoryAuthor {
+                        issuer: other_identity.issuer,
+                        subject: other_identity.subject,
+                        name: "Alice".into(),
+                    },
                 },
                 title: "Other issuer".into(),
                 body: String::new(),
@@ -76,11 +94,7 @@ async fn author_filters_bind_qualified_accounts_and_rebound_handle_cursors_witho
                 code_owner_requests: Default::default(),
                 metadata: Default::default(),
                 submission_id: *uuid::Uuid::now_v7().as_bytes(),
-                author: RepositoryAuthor {
-                    issuer: h.provider.issuer.clone(),
-                    subject: "alice-id".into(),
-                    name: "Alice".into(),
-                },
+                author: h.repository_actor("alice-id", "Alice").await,
                 draft: false,
                 title: "Alice pull".into(),
                 body: String::new(),

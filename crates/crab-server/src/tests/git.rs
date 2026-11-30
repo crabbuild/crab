@@ -432,3 +432,12 @@ pub(crate) async fn with_http_token(
         .status
         .success()
 }
+
+pub(crate) async fn push_workspace_fixture(path: &std::path::Path, remote: &url::Url) {
+    let result = git(path, &["push", remote.as_str(), "main"]).await;
+    assert!(
+        result.status.success(),
+        "Fixture push failed: {}",
+        String::from_utf8_lossy(&result.stderr).replace(remote.password().unwrap(), "[redacted]")
+    );
+}

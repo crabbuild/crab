@@ -55,6 +55,7 @@ impl Read for GetIssue {
         context: &mut Transaction<'_>,
         number: Self::Input,
     ) -> crate::cells::Result<Self::Output> {
+        actors::ensure_ready(context)?;
         validate_number(number)?;
         let result = context.sql(&SqlBatch {
             statements: vec![statement(
@@ -65,7 +66,7 @@ impl Read for GetIssue {
         result[0]
             .rows
             .first()
-            .map(|row| issue_from_row(row.as_slice()))
+            .map(|row| issue_from_row(context, row.as_slice()))
             .transpose()
     }
 }
@@ -82,6 +83,7 @@ impl Read for GetComment {
         context: &mut Transaction<'_>,
         key: Self::Input,
     ) -> crate::cells::Result<Self::Output> {
+        actors::ensure_ready(context)?;
         validate_number(key.issue)?;
         validate_number(key.number)?;
         let result = context.sql(&SqlBatch {
@@ -93,7 +95,7 @@ impl Read for GetComment {
         result[0]
             .rows
             .first()
-            .map(|row| comment_from_row(row.as_slice()))
+            .map(|row| comment_from_row(context, row.as_slice()))
             .transpose()
     }
 }
@@ -104,6 +106,7 @@ impl IssueSummary {
         number: u64,
         metrics: search::index::Metrics,
     ) -> crate::cells::Result<Self> {
+        actors::ensure_ready(context)?;
         let result = context.sql(&SqlBatch { statements: vec![statement("SELECT number, author_issuer, author_subject, author_name, title, state, label_ids, assignees, version, created_at_ms, updated_at_ms FROM repository_issues WHERE number = ?", vec![integer(number)?])] })?;
         let row = result[0]
             .rows
@@ -118,11 +121,17 @@ impl IssueSummary {
             lifecycle,
             blocked,
             number: result_u64_from_row(row, 0)?,
-            author: RepositoryAuthor {
-                issuer: result_text(row, 1)?,
-                subject: result_text(row, 2)?,
-                name: result_text(row, 3)?,
-            },
+            author: actors::load(
+                context,
+                &actors::ActorAddress::Resource {
+                    target: Target::Issue { number },
+                },
+                &RepositoryAuthor {
+                    issuer: result_text(row, 1)?,
+                    subject: result_text(row, 2)?,
+                    name: result_text(row, 3)?,
+                },
+            )?,
             title: result_text(row, 4)?,
             state,
             label_ids: decode_label_ids(result_blob(row, 6)?)?,
@@ -148,6 +157,7 @@ impl Read for ListComments {
         context: &mut Transaction<'_>,
         input: Self::Input,
     ) -> crate::cells::Result<Self::Output> {
+        actors::ensure_ready(context)?;
         validate_number(input.issue)?;
         validate_list(input.before, input.limit)?;
         let exists = context.sql(&SqlBatch {
@@ -199,7 +209,7 @@ impl Read for ListComments {
                 let Some(row) = row else {
                     continue;
                 };
-                let comment = comment_from_row(row)?;
+                let comment = comment_from_row(context, row)?;
                 let comment_bytes = encoded_size(&comment)?;
                 if encoded_bytes
                     .checked_add(comment_bytes)

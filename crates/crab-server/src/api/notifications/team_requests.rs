@@ -65,7 +65,7 @@ pub(super) async fn list(
         .map(decode)
         .transpose()?
         .unwrap_or_default();
-    app::account(&principal)?;
+    crate::api::notifications::account(&server, &principal).await?;
     let Some(actor) = crate::repository::access::credential_account(&server, &principal).await?
     else {
         return Ok(Json(Page::default()));
@@ -83,6 +83,7 @@ pub(super) async fn list(
             )
             .await,
     )?;
+    let account = principal.account_id();
     let count = candidates.items.len();
     let mut batches = stream::iter(candidates.items.into_iter().enumerate())
         .map(|(index, candidate): (_, Candidate)| {
@@ -93,6 +94,11 @@ pub(super) async fn list(
                     return Err(Error::CellContract(
                         "Organization candidate has the wrong account",
                     ));
+                }
+                if !crate::auth::tenant_access::account(cells, candidate.organization, account)
+                    .await?
+                {
+                    return Ok((index, candidate, None));
                 }
                 let after = resume
                     .filter(|position| position.organization == candidate.organization)
@@ -124,6 +130,10 @@ pub(super) async fn list(
     let mut completed = cursor.directory.clone();
     let mut next = None;
     while let Some((index, candidate, result)) = batches.try_next().await? {
+        if !crate::auth::tenant_access::account(&cells, candidate.organization, account).await? {
+            completed = Some(candidate.position());
+            continue;
+        }
         if let Some(result) = result.filter(|result| !result.items.is_empty()) {
             let name = result.organization_name.ok_or(Error::CellContract(
                 "Incoming team requests have no organization",
@@ -172,7 +182,7 @@ pub(super) async fn list(
     page.next = next
         .map(|cursor| serde_json::to_vec(&cursor).map(|bytes| URL_SAFE_NO_PAD.encode(bytes)))
         .transpose()?;
-    app::account(&principal)?;
+    crate::api::notifications::account(&server, &principal).await?;
     Ok(Json(page))
 }
 

@@ -2,7 +2,7 @@ use super::*;
 use crate::{
     app,
     catalog::{
-        AccountActor, BrowserNamespace, GitImportReservation, MembershipActor, OrganizationAccess,
+        AccountActor, BrowserNamespace, GitImportReservation, OrganizationAccess,
         RepositoryApplicationState, visibility::Visibility,
     },
     tests::http::{management::request, organizations::bootstrap},
@@ -67,10 +67,7 @@ async fn attach(h: &Harness, owner: &str, name: &str, organization: Uuid) {
                 id: organization,
                 teams: vec![],
             },
-            MembershipActor {
-                issuer: h.provider.issuer.clone(),
-                subject: "test-operator".into(),
-            },
+            AccountActor::local(),
         )
         .await
         .unwrap();
@@ -493,6 +490,126 @@ async fn tenant_revocation_caps_direct_admin_and_old_git_credentials_without_rev
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn local_http_authority_cannot_reuse_its_grant_after_a_tenant_binding() {
+    use crate::cells::{Address, repository::ListLabels};
+
+    let h = Harness::local().await;
+    h.add_repository_in_namespace("local-control", "local-independent")
+        .await;
+    let repository = h
+        .server
+        .repositories
+        .get(&("team".into(), "private".into()))
+        .unwrap();
+    let git_refs = format!(
+        "{}/git/team/private.git/info/refs?service=git-upload-pack",
+        h.origin
+    );
+    assert_eq!(
+        h.http
+            .get(&git_refs)
+            .header("git-protocol", "version=2")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    let organization = Uuid::now_v7();
+    let owner = json!({"issuer":"urn:crab:local","subject":"operator"});
+    let (status, created) = request(
+        &h.server,
+        "POST",
+        &format!("/internal/organizations/{organization}"),
+        json!({"owner":owner,"handle":"team","name":"Local authority"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{created}");
+    let actor = created["owner"].as_str().unwrap();
+    attach(&h, "team", "private", organization).await;
+    let tenant = Uuid::now_v7();
+    let (status, created) = request(
+        &h.server,
+        "POST",
+        &format!("/internal/tenants/{tenant}"),
+        json!({"owner":owner,"name":"Bound local authority"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{created}");
+    assert_eq!(created["administrator"], actor);
+    let (status, binding) = request(
+        &h.server,
+        "POST",
+        &format!("/internal/tenants/{tenant}/organizations/{organization}"),
+        json!({"actor":actor}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{binding}");
+    let cells = h.server.cells().unwrap();
+    let before = cells
+        .query::<ListLabels>(Address::Repository(repository.id), None, ())
+        .await
+        .unwrap()
+        .output;
+    assert_eq!(
+        h.http
+            .get(&git_refs)
+            .header("git-protocol", "version=2")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        h.http
+            .get(format!("{}/api/repos/team/private/labels", h.origin))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(h.write(Method::POST, "/api/repos/team/private/labels", "", json!({"request_id":Uuid::now_v7(),"name":"Cannot borrow a tenant account","color":"abcdef"})).await.status(), StatusCode::NOT_FOUND);
+    assert_eq!(
+        cells
+            .query::<ListLabels>(Address::Repository(repository.id), None, ())
+            .await
+            .unwrap()
+            .output,
+        before
+    );
+    let independent = h
+        .server
+        .repositories
+        .get(&("local-control".into(), "local-independent".into()))
+        .unwrap();
+    let written = h
+        .http
+        .post(format!(
+            "{}/api/repos/local-control/local-independent/labels",
+            h.origin
+        ))
+        .header("x-crab-repository-id", independent.id.to_string())
+        .json(
+            &json!({"request_id":Uuid::now_v7(),"name":"Independent local write","color":"abcdef"}),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(written.status(), StatusCode::CREATED);
+    assert!(
+        h.json("/api/repos/local-control/local-independent/labels", "")
+            .await["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|label| label["name"] == "Independent local write")
+    );
+    h.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn an_ineligible_direct_admin_retains_only_anonymous_public_reads() {
     let h = Harness::new(false).await;
     let alice_cookie = h.login().await;
@@ -573,6 +690,80 @@ async fn an_ineligible_direct_admin_retains_only_anonymous_public_reads() {
         .iter()
         .find(|entry| entry["id"] == json!(repository.id))
         .unwrap();
-    assert_eq!(repository["can_admin"], false);
+    // Browse omits false capabilities; its exact-lookup sibling includes them.
+    assert!(repository.get("can_admin").is_none());
+    h.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn removing_a_reviewers_tenant_eligibility_blocks_an_independently_authorized_merger() {
+    let h = Harness::new(false).await;
+    let alice_cookie = h.login().await;
+    let (organization, alice, bob) = bootstrap(&h).await;
+    let repository = h.server.repositories.values()[0].clone();
+    let catalog = h.server.catalog().unwrap();
+    let mut members = repository.config.members.clone();
+    members
+        .iter_mut()
+        .find(|member| member.account == bob)
+        .unwrap()
+        .access = crate::RepositoryAccess::Write;
+    catalog
+        .set_members("team", "private", members, true)
+        .await
+        .unwrap();
+    catalog.mark_cell_ready(repository.id).await.unwrap();
+    attach(&h, "team", "private", organization).await;
+    let tenant = tenant(&h, organization, alice).await;
+    eligible(&h, tenant, alice, bob, 0, true).await;
+    let token: Value = h
+        .write(
+            Method::POST,
+            "/api/git-token",
+            &alice_cookie,
+            json!({"owner":"team","repository":"private","access":"write"}),
+        )
+        .await
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let mut remote = url::Url::parse(&format!("{}/git/team/private.git", h.origin)).unwrap();
+    remote.set_username("crab").unwrap();
+    remote.set_password(token["token"].as_str()).unwrap();
+    let work = tempfile::tempdir().unwrap();
+    let head = crate::tests::git::push_review_branches(work.path(), remote.as_str()).await;
+    h.write(Method::POST,"/api/repos/team/private/pulls",&alice_cookie,json!({"request_id":Uuid::now_v7(),"title":"Tenant qualified approval","body":"Approval survives as history","base_ref":"refs/heads/main","head_ref":"refs/heads/feature"})).await.error_for_status().unwrap();
+    h.write(
+        Method::PUT,
+        "/api/repos/team/private/settings/branch-protections",
+        &alice_cookie,
+        json!({"expected_version":0,"rules":[{"branch":"main","required_approvals":1}]}),
+    )
+    .await
+    .error_for_status()
+    .unwrap();
+    *h.provider.mode.lock().await = "member".into();
+    let bob_cookie = h.login().await;
+    h.write(Method::POST,"/api/repos/team/private/pulls/1/reviews",&bob_cookie,json!({"request_id":Uuid::now_v7(),"state":"approved","body":"Tenant qualified reviewer","commit_oid":head})).await.error_for_status().unwrap();
+    let before = h
+        .json("/api/repos/team/private/pulls/1", &alice_cookie)
+        .await;
+    assert_eq!(before["can_merge"], true, "{before}");
+    let base = repository.ref_oid("refs/heads/main").await.unwrap();
+    eligible(&h, tenant, alice, bob, 1, false).await;
+    let after = h
+        .json("/api/repos/team/private/pulls/1", &alice_cookie)
+        .await;
+    assert_eq!(after["can_merge"], false, "{after}");
+    assert_eq!(before["version"], after["version"]);
+    let denied=h.write(Method::POST,"/api/repos/team/private/pulls/1/merge",&alice_cookie,json!({"request_id":Uuid::now_v7(),"version":after["version"],"method":"merge_commit","base_oid":after["base_oid"],"head_oid":head,"message":"","tested_candidate_oid":null})).await;
+    assert_eq!(denied.status(), StatusCode::CONFLICT);
+    assert_eq!(repository.ref_oid("refs/heads/main").await.unwrap(), base);
+    let history = h
+        .json("/api/repos/team/private/pulls/1/reviews", &alice_cookie)
+        .await;
+    assert_eq!(history["items"][0]["state"], "approved");
     h.close().await;
 }

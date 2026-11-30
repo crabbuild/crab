@@ -1,6 +1,6 @@
 use super::{
-    CLASS, Error, IdentityKey, Mutation, MutationResult, Read, Result, Subject, ThreadMode,
-    Transaction, activity, identity_key, save_thread, thread_subscription,
+    CLASS, Error, Mutation, MutationResult, Read, Result, Subject, ThreadMode, Transaction,
+    account_key, activity, save_thread, thread_subscription,
 };
 use crate::cells::{
     directory::notifications::Position,
@@ -8,6 +8,7 @@ use crate::cells::{
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
+use uuid::Uuid;
 
 const MAX_BATCH: usize = 50;
 
@@ -40,7 +41,7 @@ pub(crate) struct InboxActivity {
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct InboxVisibilityInput {
-    pub actor: IdentityKey,
+    pub actor: Uuid,
     pub items: Vec<InboxActivity>,
 }
 
@@ -55,7 +56,7 @@ impl Read for InboxVisibility {
         if input.items.len() > MAX_BATCH {
             return Err(Error::Invalid("Notification visibility batch is too large"));
         }
-        let key = identity_key(&input.actor)?;
+        let key = account_key(input.actor)?;
         input
             .items
             .into_iter()
@@ -87,7 +88,7 @@ pub(crate) struct DismissItem {
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct DismissSelection {
-    pub actor: IdentityKey,
+    pub actor: Uuid,
     pub items: Vec<DismissItem>,
 }
 
@@ -114,7 +115,7 @@ impl Mutation for Dismiss {
                 ));
             }
         }
-        let key = identity_key(&input.actor)?;
+        let key = account_key(input.actor)?;
         let choice_after = activity::latest(context)?;
         let mut results = Vec::with_capacity(input.items.len());
         for item in input.items {

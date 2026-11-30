@@ -95,7 +95,8 @@ impl StorageRoot {
     pub(crate) fn repository_prefix(&self, relative: &str) -> Result<String> {
         let relative = crab_git::url::normalize_repository_prefix(relative)
             .map_err(|_| Error::Config("repository prefix is invalid"))?;
-        Ok(format!("{}/{}", self.prefix, relative))
+        // Layout identity and object keys must name the same physical prefix.
+        Ok(self.path(&relative).to_string())
     }
 
     pub(crate) fn repository_layout(&self, repository_prefix: String) -> StoreLayout<Store> {

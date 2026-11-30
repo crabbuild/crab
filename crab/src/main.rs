@@ -299,8 +299,10 @@ enum Cmd {
     /// Run a comprehensive health check on the crab setup.
     Doctor {
         /// Structured JSON output (envelope format).
-        #[arg(long)]
+        #[arg(long, global = true)]
         json: bool,
+        #[command(subcommand)]
+        command: Option<DoctorCommand>,
         /// Run the cost optimizer report instead of the standard health check.
         #[arg(long, conflicts_with_all = ["metadb", "support_bundle"])]
         cost: bool,
@@ -1137,6 +1139,12 @@ enum Cmd {
     /// Git clean/smudge filter driver (invoked by Git, not users).
     #[command(hide = true)]
     FilterProcess,
+}
+
+#[derive(Subcommand)]
+enum DoctorCommand {
+    /// Inspect, retire and certify direct-storage lock metadata.
+    Locks(crab::cmd::doctor::locks::Args),
 }
 
 #[derive(Subcommand)]
@@ -2380,6 +2388,10 @@ impl Cmd {
                 command: crab::cmd::worktree::WorktreeCommand::Unlock(_),
                 ..
             } => crab::cmd::worktree::WORKTREE_UNLOCK_SCHEMA,
+            Self::Doctor {
+                command: Some(DoctorCommand::Locks(_)),
+                ..
+            } => "doctor.lock-preparation",
             Self::Doctor { .. } => "doctor",
             Self::Du { .. } => "du",
             Self::Track { .. } => "track",
@@ -3743,6 +3755,7 @@ async fn run_cli_stub(cli: Cli, cancel: CancellationToken) -> Result<ExitCode> {
         }
         Some(Cmd::Doctor {
             json,
+            command,
             cost,
             metadb,
             support_bundle,
@@ -3765,7 +3778,22 @@ async fn run_cli_stub(cli: Cli, cancel: CancellationToken) -> Result<ExitCode> {
             )
             .entered();
             let mode = OutputMode::from_flags(json, false);
-            if cost {
+            if let Some(DoctorCommand::Locks(args)) = command {
+                if cost
+                    || metadb
+                    || support_bundle
+                    || cache_service_active_probe
+                    || cdn_probe
+                    || output.is_some()
+                    || pricing_file.is_some()
+                    || inventory_source.is_some()
+                    || sample.is_some()
+                    || top_k.is_some()
+                {
+                    return Err(CrabError::Configuration {key:"doctor.locks".into(),origin:"lock preparation cannot be combined with other doctor modes or their options".into()});
+                }
+                crab::cmd::doctor::locks::run(args, mode, &cancel).await?;
+            } else if cost {
                 let config = Config::resolve_local()?;
                 crab::cmd::doctor::run_cost_report(
                     mode,
@@ -6209,6 +6237,92 @@ mod tests {
             .unwrap()
             .join()
             .unwrap();
+    }
+
+    #[test]
+    fn doctor_lock_preparation_requires_namespace_and_explicit_drained_mutations() {
+        with_cli_command(|command| {
+            for namespace in ["lfs", "native"] {
+                for action in ["status", "inspect"] {
+                    assert!(
+                        command
+                            .clone()
+                            .try_get_matches_from([
+                                "crab",
+                                "doctor",
+                                "locks",
+                                action,
+                                "--namespace",
+                                namespace,
+                                "--json"
+                            ])
+                            .is_ok()
+                    );
+                }
+                for action in ["retire", "certify"] {
+                    assert!(
+                        command
+                            .clone()
+                            .try_get_matches_from([
+                                "crab",
+                                "doctor",
+                                "--json",
+                                "locks",
+                                action,
+                                "--namespace",
+                                namespace,
+                                "--input",
+                                "reviewed.json",
+                                "--reason",
+                                "Retire reviewed locks",
+                                "--writers-drained"
+                            ])
+                            .is_ok()
+                    );
+                    assert!(
+                        command
+                            .clone()
+                            .try_get_matches_from([
+                                "crab",
+                                "doctor",
+                                "locks",
+                                action,
+                                "--namespace",
+                                namespace,
+                                "--input",
+                                "reviewed.json",
+                                "--reason",
+                                "Retire reviewed locks"
+                            ])
+                            .is_err()
+                    );
+                }
+            }
+            assert!(
+                command
+                    .clone()
+                    .try_get_matches_from(["crab", "doctor", "locks", "status"])
+                    .is_err()
+            );
+            assert!(
+                command
+                    .clone()
+                    .try_get_matches_from([
+                        "crab",
+                        "doctor",
+                        "locks",
+                        "status",
+                        "--namespace",
+                        "account"
+                    ])
+                    .is_err()
+            );
+            assert!(
+                command
+                    .try_get_matches_from(["crab", "doctor", "--metadb", "--json"])
+                    .is_ok()
+            );
+        });
     }
 
     #[test]

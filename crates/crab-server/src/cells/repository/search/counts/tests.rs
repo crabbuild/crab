@@ -1,4 +1,5 @@
 use super::super::Query;
+use crate::cells::repository::RepositoryActor;
 use crate::{
     cells::{RepositoryCell, application::Mutation, repository::*},
     tests::server as fixtures,
@@ -109,10 +110,15 @@ async fn count_filters_share_live_issue_and_pull_projections_navigation_and_curs
         .unwrap()
         .repository(server.repositories.values()[0].id)
         .unwrap();
-    let actor = RepositoryAuthor {
-        issuer: "https://identity.test".into(),
-        subject: "alice".into(),
-        name: "Alice".into(),
+    let actor = RepositoryActor {
+        authority: crate::auth::ActorAuthority::Account {
+            account: uuid::Uuid::from_u128(1),
+        },
+        attribution: RepositoryAuthor {
+            issuer: "https://identity.test".into(),
+            subject: "alice".into(),
+            name: "Alice".into(),
+        },
     };
     for number in 1..=2 {
         assert!(matches!(

@@ -1,6 +1,6 @@
 //! `crab lfs lock`, `crab lfs unlock`, `crab lfs locks` — advisory file locking.
 //!
-//! Wires the CLI lock subcommands to [`crate::lfs::lock::LockManager`]
+//! Wires the CLI lock subcommands to [`crab_lfs::LfsLockManager`]
 //! via the shared [`super::store_setup`] module.
 
 use std::fs::{File, OpenOptions};
@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use crate::core::error::{CrabError, Result};
 use crate::core::output::{OutputMode, emit_json};
-use crate::lfs::lock::{LockManager, LockRecord};
+use crab_lfs::{LfsLockManager, LockAuthority, LockRecord};
 use fs4::fs_std::FileExt as LockFileExt;
 use serde::Serialize;
 
@@ -55,6 +55,9 @@ pub async fn run_lfs_lock(options: LfsLockOptions) -> Result<()> {
     let path = canonical_lock_path(&options.path, "lfs lock", true)?;
     let ctx = resolve_lfs_remote_for_operation_with_remote_sync("lock", options.remote.as_deref())?;
     let owner = git_user_identity()?;
+    let authority = LockAuthority::DirectStorageAdvisory {
+        identity: owner.clone(),
+    };
 
     let expires_dur = options
         .expires_in
@@ -62,9 +65,14 @@ pub async fn run_lfs_lock(options: LfsLockOptions) -> Result<()> {
         .map(parse_duration)
         .transpose()?;
 
-    let lock_store = crate::storage::Store::from_storage(ctx.store.store().clone());
-    let mgr = LockManager::lfs(lock_store, &ctx.prefix);
-    let record = mgr.lock_with_expiry(&path, &owner, expires_dur).await?;
+    let lock_store = ctx.store.store().clone();
+    let mgr = LfsLockManager::lfs(lock_store, &ctx.prefix);
+    let record = crate::lfs::locking::mutate(&mgr, || async {
+        Ok(mgr
+            .lock_with_expiry(&path, &authority, &owner, expires_dur)
+            .await?)
+    })
+    .await?;
     LockCache::open(&ctx.local_lfs_dir, options.remote.as_deref())?.add_local(&record)?;
     if options.json {
         emit_json("lfs.lock", "1.1", &record)?;
@@ -88,18 +96,39 @@ pub async fn run_lfs_unlock(options: LfsUnlockOptions) -> Result<()> {
     let ctx =
         resolve_lfs_remote_for_operation_with_remote_sync("unlock", options.remote.as_deref())?;
 
-    let lock_store = crate::storage::Store::from_storage(ctx.store.store().clone());
-    let mgr = LockManager::lfs(lock_store, &ctx.prefix);
+    let lock_store = ctx.store.store().clone();
+    let mgr = LfsLockManager::lfs(lock_store, &ctx.prefix);
     let (path, id) = unlock_target(&mgr, &options).await?;
     let path = normalize_lock_path(&path, "lfs unlock")?;
 
-    if options.force {
-        mgr.force_unlock(&path).await?;
-    } else {
+    if !options.force {
         validate_unlock_worktree_path(&path)?;
-        let owner = git_user_identity()?;
-        mgr.unlock_with_id(&path, &owner, id.as_deref()).await?;
     }
+    let authority = if options.force {
+        None
+    } else {
+        Some(LockAuthority::DirectStorageAdvisory {
+            identity: git_user_identity()?,
+        })
+    };
+    crate::lfs::locking::mutate(&mgr, || async {
+        if options.force {
+            if let Some(id) = &id {
+                mgr.force_unlock_with_id(&path, id).await?;
+            } else {
+                // Preserve the tagged path-only force-release result. ID releases
+                // still require the captured holder and cannot target a replacement.
+                match mgr.force_unlock(&path).await {
+                    Ok(_) | Err(crab_lfs::LfsLockError::NotFound { .. }) => {}
+                    Err(error) => return Err(error.into()),
+                }
+            }
+        } else if let Some(authority) = &authority {
+            mgr.unlock_with_id(&path, authority, id.as_deref()).await?;
+        }
+        Ok(())
+    })
+    .await?;
     let cache = LockCache::open(&ctx.local_lfs_dir, options.remote.as_deref())?;
     if let Some(id) = &id {
         cache.remove_local_by_id(id)?;
@@ -233,7 +262,7 @@ fn git_status_clean_for_path(path: &str) -> Result<bool> {
 }
 
 async fn unlock_target(
-    mgr: &LockManager,
+    mgr: &LfsLockManager,
     options: &LfsUnlockOptions,
 ) -> Result<(String, Option<String>)> {
     if let Some(path) = options.path.clone() {
@@ -250,14 +279,8 @@ async fn unlock_target(
     Ok((record.path, Some(id)))
 }
 
-async fn lock_by_id(mgr: &LockManager, id: &str) -> Result<LockRecord> {
-    mgr.list()
-        .await?
-        .into_iter()
-        .find(|lock| lock.id == id)
-        .ok_or_else(|| CrabError::NotFound {
-            path: format!("LFS lock id {id}"),
-        })
+async fn lock_by_id(mgr: &LfsLockManager, id: &str) -> Result<LockRecord> {
+    Ok(mgr.find_by_id_including_released(id).await?)
 }
 
 /// Run `crab lfs locks [--json] [--verify]`.
@@ -280,8 +303,8 @@ pub async fn run_lfs_locks(options: LfsLocksOptions) -> Result<()> {
 
     let ctx =
         resolve_lfs_remote_for_operation_with_remote_sync("locks", options.remote.as_deref())?;
-    let lock_store = crate::storage::Store::from_storage(ctx.store.store().clone());
-    let mgr = LockManager::lfs(lock_store, &ctx.prefix);
+    let lock_store = ctx.store.store().clone();
+    let mgr = LfsLockManager::lfs(lock_store, &ctx.prefix);
     let cache = LockCache::open(&ctx.local_lfs_dir, options.remote.as_deref())?;
 
     if options.verify {
@@ -400,7 +423,11 @@ fn verified_lock_records(
             locked_at: lock.locked_at,
             id: lock.id.clone(),
             expires_at: lock.expires_at,
-            ours: !owner.is_empty() && lock.owner == owner,
+            ours: !owner.is_empty()
+                && lock.authority
+                    == LockAuthority::DirectStorageAdvisory {
+                        identity: owner.to_owned(),
+                    },
             local: local_locks
                 .iter()
                 .any(|local| local.id == lock.id || local.path == lock.path),
@@ -421,7 +448,11 @@ fn verified_lock_records(
             locked_at: local.locked_at,
             id: local.id.clone(),
             expires_at: local.expires_at,
-            ours: !owner.is_empty() && local.owner == owner,
+            ours: !owner.is_empty()
+                && local.authority
+                    == LockAuthority::DirectStorageAdvisory {
+                        identity: owner.to_owned(),
+                    },
             local: true,
             broken: true,
         });
@@ -563,7 +594,13 @@ impl LockCache {
         let _guard = lock_cache_file(&self.local_file)?;
         let owned: Vec<LockRecord> = remote_locks
             .iter()
-            .filter(|lock| !owner.is_empty() && lock.owner == owner)
+            .filter(|lock| {
+                !owner.is_empty()
+                    && lock.authority
+                        == LockAuthority::DirectStorageAdvisory {
+                            identity: owner.to_owned(),
+                        }
+            })
             .cloned()
             .collect();
         write_lock_cache_file(&self.local_file, &owned)
@@ -711,10 +748,30 @@ mod tests {
     use object_store::memory::InMemory;
     use std::sync::Arc;
 
-    fn memory_lock_manager() -> LockManager {
-        let inner: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
-        let store = crate::storage::Store::new(inner);
-        LockManager::lfs(store, "repo")
+    async fn prepared_store() -> crab_storage::Store {
+        use crab_lfs::lock::preparation::{CertificationAction, Certify, Operator};
+        let store =
+            crab_storage::Store::new(Arc::new(InMemory::new())).with_target_identity([7; 32]);
+        let manager = LfsLockManager::lfs(store.clone(), "repo");
+        for revision in 0..2 {
+            manager
+                .certify_preparation(Certify {
+                    source: manager.preparation_source().unwrap(),
+                    expected_revision: revision,
+                    action: CertificationAction::Advance,
+                    operator: Operator {
+                        authority: LockAuthority::Local,
+                        reason: "Prepare isolated CLI fixture".into(),
+                    },
+                    writers_drained: true,
+                })
+                .await
+                .unwrap();
+        }
+        store
+    }
+    async fn memory_lock_manager() -> LfsLockManager {
+        LfsLockManager::lfs(prepared_store().await, "repo")
     }
 
     fn lock_record(path: &str, id: &str) -> LockRecord {
@@ -723,6 +780,10 @@ mod tests {
 
     fn lock_record_owned(path: &str, id: &str, owner: &str) -> LockRecord {
         LockRecord {
+            format: 2,
+            authority: LockAuthority::DirectStorageAdvisory {
+                identity: owner.to_owned(),
+            },
             path: path.to_owned(),
             owner: owner.to_owned(),
             locked_at: 1,
@@ -1004,8 +1065,17 @@ mod tests {
 
     #[tokio::test]
     async fn unlock_target_resolves_id_to_path() {
-        let mgr = memory_lock_manager();
-        let record = mgr.lock("a.bin", "user@example.invalid").await.unwrap();
+        let mgr = memory_lock_manager().await;
+        let record = mgr
+            .lock(
+                "a.bin",
+                &LockAuthority::DirectStorageAdvisory {
+                    identity: "user@example.invalid".into(),
+                },
+                "user@example.invalid",
+            )
+            .await
+            .unwrap();
         let options = LfsUnlockOptions {
             id: Some(record.id.clone()),
             ..LfsUnlockOptions::default()
@@ -1018,10 +1088,29 @@ mod tests {
 
     #[tokio::test]
     async fn lock_by_id_rejects_missing_id() {
-        let mgr = memory_lock_manager();
+        let mgr = memory_lock_manager().await;
 
         let err = lock_by_id(&mgr, "missing").await.unwrap_err();
 
         assert!(matches!(err, CrabError::NotFound { .. }));
+    }
+    #[test]
+    fn matching_display_name_never_marks_a_hosted_account_lock_as_direct_storage_owned() {
+        let mut record = lock_record("hosted.bin", "hosted");
+        record.authority = LockAuthority::Account {
+            account: uuid::Uuid::from_u128(1),
+        };
+        let records = verified_lock_records(&[record], &[], "user@example.invalid");
+        assert!(!records[0].ours);
+    }
+
+    #[test]
+    fn retained_cache_without_authority_refuses_recovery_without_rewriting_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = LockCache::open(dir.path(), None).unwrap();
+        let original = br#"{"locks":[{"path":"a.bin","owner":"user@example.invalid","locked_at":1,"id":"old"}]}"#;
+        std::fs::write(&cache.local_file, original).unwrap();
+        assert!(cache.read_local().is_err());
+        assert_eq!(std::fs::read(&cache.local_file).unwrap(), original);
     }
 }

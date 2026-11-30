@@ -502,7 +502,7 @@ async fn accept(
                 crab_remote::publication::Error::Cancelled,
             ));
         }
-        let signed = app::actor(principal)?;
+        let signed = app::attribution(principal)?;
         if let Some(destination) = destination {
             if catalog
                 .load_snapshot()

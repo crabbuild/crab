@@ -485,7 +485,8 @@ pub(in crate::cells) fn authorize(
             | properties::search::MatchRepositories::ID
             | properties::search::Fields::ID
             | issue_types::Active::ID
-            | automation::Verify::ID,
+            | automation::Verify::ID
+            | automation::IdentityExists::ID,
             false,
         ) => return Ok(()),
         // Linked work is governed by the two repository grants. The trusted
@@ -684,6 +685,7 @@ pub(in crate::cells) fn dispatch_read(
         teams::MentionMembers::ID => invoke_read::<teams::MentionMembers>(context, input),
         automation::List::ID => invoke_read::<automation::List>(context, input),
         automation::Verify::ID => invoke_read::<automation::Verify>(context, input),
+        automation::IdentityExists::ID => invoke_read::<automation::IdentityExists>(context, input),
         GetOrganization::ID => invoke_read::<GetOrganization>(context, input),
         discovery::GetLanding::ID => invoke_read::<discovery::GetLanding>(context, input),
         ListMembers::ID => invoke_read::<ListMembers>(context, input),

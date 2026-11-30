@@ -455,7 +455,7 @@ async fn upload(
         "Expected head must be a full SHA-1 commit ID",
     )?;
     let upload = validate_upload(&input.files)?;
-    let actor = app::actor(&principal)?;
+    let actor = app::attribution(&principal)?;
     let cancellation = server.cancellation.child_token();
     let repository = repo
         .open_current(&server, server.options, &cancellation)
@@ -547,7 +547,7 @@ async fn change(
         input.expected_head(),
         "Expected head must be a full SHA-1 commit ID",
     )?;
-    let actor = app::actor(&principal)?;
+    let actor = app::attribution(&principal)?;
     let cancellation = server.cancellation.child_token();
     let repository = repo
         .open_current(&server, server.options, &cancellation)

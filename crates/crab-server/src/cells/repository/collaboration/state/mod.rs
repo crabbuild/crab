@@ -20,7 +20,7 @@ pub(crate) enum State {
 pub(crate) struct Input {
     pub submission_id: [u8; 16],
     pub subject: Subject,
-    pub actor: RepositoryAuthor,
+    pub actor: RepositoryActor,
     pub can_triage: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub can_post_locked: bool,
@@ -70,15 +70,19 @@ impl Mutation for ChangeState {
     type Input = Input;
     type Output = Outcome;
     fn execute(context: &mut Transaction<'_>, input: Input) -> Result<MutationResult<Outcome>> {
-        let digest = blake3::hash(&serde_json::to_vec(&(
-            input.subject,
-            input.version,
-            input.state,
-            input.reason,
-            &input.body,
-            &input.actor.issuer,
-            &input.actor.subject,
-        ))?)
+        actors::ensure_ready(context)?;
+        actors::validate(&input.actor)?;
+        let digest = blake3::Hash::from_bytes(blake3::derive_key(
+            "crab discussion state command v2",
+            &serde_json::to_vec(&(
+                input.subject,
+                input.version,
+                input.state,
+                input.reason,
+                &input.body,
+                input.actor.authority,
+            ))?,
+        ))
         .to_hex()
         .to_string();
         let kind = Kind::from(input.subject.kind);
@@ -122,7 +126,8 @@ impl Mutation for ChangeState {
 fn apply(context: &mut Transaction<'_>, input: Input) -> Result<MutationResult<Outcome>> {
     validate_number(input.subject.number)?;
     validate_number(input.version)?;
-    validate_author(&input.actor)?;
+    actors::ensure_ready(context)?;
+    actors::validate(&input.actor)?;
     if let Some(body) = &input.body {
         validate_body(body, true)?;
     }

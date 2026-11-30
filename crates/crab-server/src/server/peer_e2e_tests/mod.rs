@@ -173,22 +173,11 @@ async fn qualify_handoff(
     };
     let cell = first.cells.client.repository(repository).unwrap();
     cell.client.initialize(repository).await.unwrap();
-    let input = CreateIssueInput {
-        metadata: Default::default(),
-        submission_id: [1; 16],
-        author: RepositoryAuthor {
-            issuer: "https://identity.test".into(),
-            subject: "alice".into(),
-            name: "Alice".into(),
-        },
-        title: "Remote Cellar issue".into(),
-        body: "Published through the mTLS fleet transport".into(),
-    };
     use crate::cells::{
         Address,
         directory::{
             CompleteHandles, CreateProfile, CreateProfileInput, GetActor, IdentityKey,
-            LookupActors, ProfileOutcome, RegisterAccounts, ResolveHandles,
+            LookupActors, ProfileOutcome, RegisterAccounts, ResolveHandleAccounts,
         },
     };
     first
@@ -212,6 +201,20 @@ async fn qualify_handoff(
         .await
         .unwrap()
         .output[0];
+    let input = CreateIssueInput {
+        metadata: Default::default(),
+        submission_id: [1; 16],
+        author: crate::cells::repository::RepositoryActor {
+            authority: crate::auth::ActorAuthority::Account { account },
+            attribution: RepositoryAuthor {
+                issuer: "https://identity.test".into(),
+                subject: "alice".into(),
+                name: "Alice".into(),
+            },
+        },
+        title: "Remote Cellar issue".into(),
+        body: "Published through the mTLS fleet transport".into(),
+    };
     let profile_input = CreateProfileInput {
         submission_id: Uuid::now_v7(),
         account,
@@ -368,14 +371,14 @@ async fn qualify_handoff(
     assert_eq!(lookup.output, vec![Some(profile.clone().into())]);
     let resolved = remote
         .client
-        .query::<ResolveHandles>(
+        .query::<ResolveHandleAccounts>(
             Address::Directory,
             Some(actor.receipt),
             vec![profile.handle.clone()],
         )
         .await
         .unwrap();
-    assert_eq!(resolved.output, vec![Some(lookup_identity.clone())]);
+    assert_eq!(resolved.output, vec![Some(profile.id)]);
     let completed = remote
         .client
         .query::<CompleteHandles>(Address::Directory, Some(actor.receipt), "al".into())
@@ -393,10 +396,7 @@ async fn qualify_handoff(
                 query: Some("author:@me".into()),
                 people: vec![people::Binding {
                     name: "@me".into(),
-                    identity: Some(
-                        people::identity(&lookup_identity.issuer, &lookup_identity.subject)
-                            .unwrap(),
-                    ),
+                    identity: Some(people::account(profile.id).unwrap()),
                     account: None,
                 }],
                 ..Default::default()

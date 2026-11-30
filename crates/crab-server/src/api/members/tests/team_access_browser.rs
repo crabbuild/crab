@@ -3,7 +3,7 @@ use uuid::Uuid;
 
 use super::*;
 use crate::{
-    catalog::{MembershipActor, OrganizationAccess},
+    catalog::{AccountActor, OrganizationAccess},
     tests::http::{browser::Browser, organizations::bootstrap},
 };
 
@@ -57,10 +57,7 @@ async fn organization_owner_grants_and_revokes_a_team_members_repository_access_
                 id: organization,
                 teams: vec![],
             },
-            MembershipActor {
-                issuer: h.provider.issuer.clone(),
-                subject: "test-operator".into(),
-            },
+            AccountActor::local(),
         )
         .await
         .unwrap();

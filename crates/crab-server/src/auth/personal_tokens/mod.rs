@@ -20,7 +20,7 @@ use uuid::Uuid;
 
 use super::{
     AuthError, Authentication, Identity, Principal,
-    account_credentials::{Credential, Issuance, Issued, expired, manager},
+    account_credentials::{Credential, CredentialIssuer, Issuance, Issued, expired, manager},
     key, now_epoch,
 };
 use crate::{RepositoryAccess, server::Server};
@@ -217,8 +217,7 @@ impl Authentication {
 
     async fn create_personal_token(
         &self,
-        account: Uuid,
-        identity: &Identity,
+        issuer: &CredentialIssuer<'_>,
         request: CreateRequest,
     ) -> Result<Created, AuthError> {
         let scopes: BTreeSet<Scope> = request
@@ -239,7 +238,7 @@ impl Authentication {
             provisioning_revision,
         } = self
             .state
-            .issue::<StoredToken>(account, identity, &request.name, request.expires_in_days)
+            .issue::<StoredToken>(issuer, &request.name, request.expires_in_days)
             .await?;
         let secret = blake3::Hash::from_bytes(rand::random());
         let token = format!("{PREFIX}{}.{secret}", id.simple());
@@ -294,8 +293,11 @@ async fn list(
     State(server): State<Arc<Server>>,
     Extension(principal): Extension<Principal>,
 ) -> Result<Json<Vec<TokenSummary>>, AuthError> {
-    let (auth, account, _) = manager(&server, &principal).await?;
-    let tokens = auth.state.list_credentials::<StoredToken>(account).await?;
+    let (auth, issuer) = manager(&server, &principal).await?;
+    let tokens = auth
+        .state
+        .list_credentials::<StoredToken>(issuer.account())
+        .await?;
     Ok(Json(tokens.iter().map(TokenSummary::from).collect()))
 }
 
@@ -304,10 +306,8 @@ async fn create(
     Extension(principal): Extension<Principal>,
     Json(request): Json<CreateRequest>,
 ) -> Result<(StatusCode, Json<Created>), AuthError> {
-    let (auth, account, identity) = manager(&server, &principal).await?;
-    let created = auth
-        .create_personal_token(account, &identity, request)
-        .await?;
+    let (auth, issuer) = manager(&server, &principal).await?;
+    let created = auth.create_personal_token(&issuer, request).await?;
     Ok((StatusCode::CREATED, Json(created)))
 }
 
@@ -316,9 +316,9 @@ async fn revoke(
     Extension(principal): Extension<Principal>,
     Path(id): Path<Uuid>,
 ) -> Result<StatusCode, AuthError> {
-    let (auth, account, _) = manager(&server, &principal).await?;
+    let (auth, issuer) = manager(&server, &principal).await?;
     auth.state
-        .revoke_credential::<StoredToken>(account, id)
+        .revoke_credential::<StoredToken>(issuer.account(), id)
         .await?;
     Ok(StatusCode::NO_CONTENT)
 }

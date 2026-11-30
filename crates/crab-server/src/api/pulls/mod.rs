@@ -1,3 +1,4 @@
+use crate::cells::repository::RepositoryActor;
 use std::sync::Arc;
 
 use axum::{
@@ -20,7 +21,7 @@ use crate::{
     api::reactions,
     api::statuses::{self, StatusState},
     app::{self, Error, Result},
-    auth::{Identity, Principal},
+    auth::Principal,
     cells::repository::{MergeMethod, MergeReviewers, collaboration::Target},
     repository::{Repository, development_branches::promotion as branch_links, settings},
     server::Server,
@@ -125,8 +126,8 @@ async fn verified_fork_check_head(
     Ok(requested)
 }
 
-fn same_author(left: &Identity, right: &Identity) -> bool {
-    left.issuer == right.issuer && left.subject == right.subject
+fn same_author(left: &RepositoryActor, right: &RepositoryActor) -> bool {
+    left.authority == right.authority
 }
 
 pub(super) fn routes(server: Arc<Server>) -> Router<Arc<Server>> {
@@ -174,7 +175,7 @@ pub(super) fn routes(server: Arc<Server>) -> Router<Arc<Server>> {
 
 async fn pull_view<'a>(
     number: u64,
-    actor: impl Into<Option<&'a Identity>>,
+    actor: impl Into<Option<&'a RepositoryActor>>,
     server: &Server,
     repo: &Repository,
     principal: &Principal,
@@ -203,8 +204,8 @@ async fn pull_view<'a>(
     let branches_available = !private_head && (pull.merge.is_some() || current.is_some());
     let reviewers = if public_reader {
         MergeReviewers {
-            issuer: String::new(),
-            subjects: Vec::new(),
+            accounts: Vec::new(),
+            local: false,
         }
     } else {
         grant.merge_reviewers(server).await?
@@ -378,7 +379,7 @@ async fn pull_view<'a>(
         "can_decide": !public_reader && pull.state == PullState::Open
             && current.is_some()
             && !same_author,
-        "review_counts_for_merge": actor.is_some_and(|actor| reviewers.contains(&actor.issuer, &actor.subject)),
+        "review_counts_for_merge": actor.is_some_and(|actor| reviewers.contains(actor.authority)),
         "can_merge": pull.state == PullState::Open
             && !merge_queued
             && !pull.draft
@@ -707,7 +708,7 @@ pub(crate) async fn authorize_merge_publication(
         })
         .ok_or(Error::MergeConflict)?;
     if !pending.bypass_rulesets.is_empty() {
-        merge::validate_bypass_actor(pending, &app::actor(&grant.principal)?)?;
+        merge::validate_bypass_actor(pending, &app::repository_actor(&grant.principal)?)?;
     }
     let source = publication.head_repository.as_deref().unwrap_or(repo);
     if grant.principal.is_auto_merge() {
@@ -796,7 +797,7 @@ fn merge_requirements(
         if (rule.required_approvals > 0
             || rule.required_code_owner_reviews
             || rule.require_last_push_approval)
-            && !reviewers.contains(&decision.author.issuer, &decision.author.subject)
+            && !reviewers.contains(decision.author.authority)
         {
             continue;
         }
@@ -1001,7 +1002,7 @@ async fn create(
 ) -> Result<axum::response::Response> {
     let repo = app::repository(&server, &principal, &key)?;
     let Json(input) = input?;
-    let actor = app::actor(&principal)?;
+    let actor = app::repository_actor(&principal)?;
     let title = app::title(&input.title)?;
     app::body(&input.body, false)?;
     let request_id = app::submission(&input.request_id)?;
@@ -1290,7 +1291,10 @@ async fn detail(
 ) -> Result<Json<Value>> {
     let repo = app::repository(&server, &principal, &(owner, name))?;
     let repo = repo.as_ref();
-    let actor = principal.member_identity(repo.id);
+    let actor = principal
+        .member_identity(repo.id)
+        .map(|_| app::repository_actor(&principal))
+        .transpose()?;
     let pull = storage::pull(&server, repo, app::number(id)?)
         .await?
         .ok_or(Error::NotFound)?;
@@ -1336,7 +1340,7 @@ async fn edit(
 ) -> Result<Json<Value>> {
     let repo = app::repository(&server, &principal, &(owner, name))?;
     let Json(input) = input?;
-    let actor = app::actor(&principal)?;
+    let actor = app::repository_actor(&principal)?;
     let number = app::number(id)?;
     let pull = storage::pull(&server, &repo, number)
         .await?

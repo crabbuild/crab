@@ -619,3 +619,5 @@ impl Repository {
 
 #[cfg(test)]
 mod tests;
+
+pub(crate) mod publication_previews;

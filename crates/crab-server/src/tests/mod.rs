@@ -5,6 +5,7 @@ pub(crate) mod git;
 pub(crate) mod git_host;
 pub(crate) mod http;
 pub(crate) mod server;
+pub(crate) mod storage;
 pub(crate) mod xet;
 
 #[cfg(unix)]

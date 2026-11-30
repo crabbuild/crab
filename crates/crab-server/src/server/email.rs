@@ -14,10 +14,10 @@ use crate::{
     cells::{
         Address, CellClient,
         directory::{
-            LookupIdentities,
             notifications::email::{
                 ClaimMail, FinishMail, Job, MailAttempt, MailDestination, MailFinish, MailPending,
             },
+            notifications::email::{Consent, GetConsent},
         },
         repository::{GetIssue, collaboration::watches},
     },
@@ -208,6 +208,9 @@ pub(super) async fn deliver_next(
     cells: &CellClient,
     sender: &Sender,
 ) -> Result<bool> {
+    if !server.preparation.ready() {
+        return Ok(false);
+    }
     if !app::query_output(
         cells
             .query::<MailPending>(Address::Directory, None, ())
@@ -234,6 +237,9 @@ pub(super) async fn deliver_next(
                 .query::<MailDestination>(Address::Directory, None, attempt)
                 .await,
         )?;
+        if !server.preparation.ready() {
+            return Ok(false);
+        }
         if let Some(address) = address {
             sender.send(&job, &address).await
         } else {
@@ -242,6 +248,9 @@ pub(super) async fn deliver_next(
     } else {
         None
     };
+    if !server.preparation.ready() {
+        return Ok(false);
+    }
     app::command_output(
         cells
             .command::<FinishMail>(
@@ -261,20 +270,31 @@ async fn can_deliver(server: &Server, cells: &CellClient, job: &Job) -> Result<b
     let Some(auth) = server.auth.as_ref() else {
         return Ok(false);
     };
-    let identities = app::query_output(
+    let consent = app::query_output(
         cells
-            .query::<LookupIdentities>(Address::Directory, None, vec![job.id.actor])
+            .query::<GetConsent>(Address::Directory, None, job.id.actor)
             .await,
     )?;
-    let [identity] = identities.as_slice() else {
-        return Err(Error::CellContract("Identity lookup returned an invalid result count").into());
-    };
-    let Some(identity) = identity
-        .as_ref()
-        .filter(|identity| identity.issuer == auth.issuer())
-    else {
+    let Some(consent) = consent else {
         return Ok(false);
     };
+    let expected = Consent::original(
+        &auth.configured_client_for_import()?,
+        consent.identity.clone(),
+    )
+    .map_err(Error::Cell)?;
+    if consent != expected
+        || auth
+            .account_suspended(
+                job.id.actor,
+                &consent.identity.issuer,
+                &consent.identity.subject,
+            )
+            .await?
+    {
+        return Ok(false);
+    }
+    let identity = &consent.identity;
     if let Some(source) = job.transfer {
         return Ok(!auth
             .account_suspended(job.id.actor, &identity.issuer, &identity.subject)
@@ -282,9 +302,12 @@ async fn can_deliver(server: &Server, cells: &CellClient, job: &Job) -> Result<b
             && transfers::still_pending(server, job.repository, source, job.id.actor).await?);
     }
     if let Some(source) = job.invitation {
-        return Ok(!auth
-            .account_suspended(job.id.actor, &identity.issuer, &identity.subject)
-            .await?
+        return Ok(crate::auth::tenant_access::account(
+            cells,
+            source.organization,
+            Some(job.id.actor),
+        )
+        .await?
             && invitations::pending(cells, source.organization, job.id.actor)
                 .await?
                 .is_some_and(|current| {
@@ -313,19 +336,19 @@ async fn can_deliver(server: &Server, cells: &CellClient, job: &Job) -> Result<b
         let Some(grants) = current_grants(server, &origin).await? else {
             return Ok(false);
         };
-        if !recipient_has_grant(server, &grants, job.id.actor, identity).await? {
+        if !recipient_has_grant(server, &grants, job.id.actor, Some(identity)).await? {
             return Ok(false);
         }
     }
     let Some(grants) = current_grants(server, &repo).await? else {
         return Ok(false);
     };
-    if !recipient_has_grant(server, &grants, job.id.actor, identity).await? {
+    if !recipient_has_grant(server, &grants, job.id.actor, Some(identity)).await? {
         return Ok(false);
     }
     let preference = app::query_output(
         cells
-            .query::<watches::Get>(Address::Repository(repo.id), None, identity.clone())
+            .query::<watches::Get>(Address::Repository(repo.id), None, job.id.actor)
             .await,
     )?;
     if preference.mode == watches::Mode::Muted {
@@ -337,4 +360,4 @@ async fn can_deliver(server: &Server, cells: &CellClient, job: &Job) -> Result<b
 }
 
 #[cfg(test)]
-mod tests;
+pub(in crate::server) mod tests;

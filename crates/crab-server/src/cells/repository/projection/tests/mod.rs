@@ -196,13 +196,15 @@ async fn project(cell: &RepositoryCell) -> Uuid {
             identity(),
             projects::Request {
                 request_id: Uuid::now_v7(),
-                authority: crate::auth::AccountAuthority::Account {
-                    account: Uuid::from_u128(1),
-                },
-                actor: RepositoryAuthor {
-                    issuer: "https://identity.test".into(),
-                    subject: "alice".into(),
-                    name: "Alice".into(),
+                actor: crate::cells::repository::RepositoryActor {
+                    authority: crate::auth::ActorAuthority::Account {
+                        account: Uuid::from_u128(1),
+                    },
+                    attribution: RepositoryAuthor {
+                        issuer: "https://identity.test".into(),
+                        subject: "alice".into(),
+                        name: "Alice".into(),
+                    },
                 },
                 can_write: true,
                 can_triage: false,

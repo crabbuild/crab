@@ -24,6 +24,7 @@ mod directory;
 mod import_jobs;
 mod lifecycle;
 mod organizations;
+mod resource_identities;
 mod search;
 mod tenants;
 mod worker_accounts;
@@ -43,6 +44,7 @@ fn admit(server: &Server) -> crate::app::Result<tokio::sync::SemaphorePermit<'_>
 pub(crate) fn router(server: Arc<Server>, peers: Router) -> Router {
     Router::new()
         .merge(accounts::routes())
+        .merge(resource_identities::routes())
         .merge(search::routes())
         .merge(assignments::routes())
         .merge(directory::routes())

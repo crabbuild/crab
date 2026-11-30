@@ -63,6 +63,8 @@ pub async fn initialize_repository_cell(config: &Config, repository: uuid::Uuid)
 /// Startup and server lifecycle errors with their original sources retained.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
+    #[error("Fresh repository identity namespaces could not be initialized")]
+    ResourceIdentity(#[from] crab_lfs::lock::preparation::Error),
     #[error("invalid server configuration: {0}")]
     Config(&'static str),
     #[error("identity initialization failed")]

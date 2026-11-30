@@ -188,7 +188,7 @@ pub struct CatalogDocument {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     organization_audit_heads: BTreeMap<Uuid, audit::Position>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) pending_membership_audit: Option<audit::AccessAudit>,
+    pub(crate) pending_membership_audit: Option<audit::CapturedAudit>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub(crate) pending_membership_changes: BTreeMap<Uuid, membership_changes::Pending>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -415,9 +415,10 @@ impl CatalogDocument {
                 "unsupported schema or repository count",
             ));
         }
-        if let Some(event) = &self.pending_membership_audit {
+        if let Some(captured) = &self.pending_membership_audit {
+            let event = &captured.event;
             if event.position().revision != self.version
-                || !event.valid()
+                || !captured.valid()
                 || !self.valid_pending_scopes(event)
                 || event.previous() != self.membership_audit_head.as_deref()
             {
@@ -982,7 +983,7 @@ pub struct CatalogStore {
 
 enum InsertMode {
     ExistingPrefix,
-    Reserved(MembershipActor),
+    Reserved(AccountActor),
 }
 
 #[derive(Deserialize)]
@@ -1151,7 +1152,7 @@ impl CatalogStore {
                 transfer: None,
                 mirror: None,
             },
-            InsertMode::Reserved(actor.identity),
+            InsertMode::Reserved(actor),
         )
         .await
     }
@@ -1230,7 +1231,7 @@ impl CatalogStore {
                 transfer: None,
                 mirror,
             },
-            InsertMode::Reserved(actor.identity),
+            InsertMode::Reserved(actor),
         )
         .await
     }
@@ -1356,21 +1357,18 @@ impl CatalogStore {
                 members,
                 groups: snapshot.groups,
             },
-            MembershipActor {
-                issuer: "urn:crab:local".into(),
-                subject: "operator".into(),
-            },
+            AccountActor::local(),
             require_administrator,
         )
         .await
     }
 
-    pub async fn replace_access(
+    pub(crate) async fn replace_access(
         &self,
         owner: &str,
         name: &str,
         input: AccessUpdate,
-        actor: MembershipActor,
+        actor: AccountActor,
         require_administrator: bool,
     ) -> Result<CatalogRecord, CatalogError> {
         let (snapshot, _) = self.load_snapshot().await?;
@@ -1425,7 +1423,7 @@ impl CatalogStore {
         owner: &str,
         name: &str,
         input: AccessUpdate,
-        actor: MembershipActor,
+        actor: AccountActor,
         require_administrator: bool,
     ) -> Result<CatalogRecord, CatalogError> {
         self.edit_access(owner, name, input.expected_revision, actor, |record| {
@@ -1456,7 +1454,7 @@ impl CatalogStore {
         repository: Uuid,
         expected_revision: u64,
         mut organization: OrganizationAccess,
-        actor: MembershipActor,
+        actor: AccountActor,
     ) -> Result<CatalogRecord, CatalogError> {
         organization.validate()?;
         organization.teams.sort_by_key(|grant| grant.team);
@@ -1484,7 +1482,7 @@ impl CatalogStore {
         owner: &str,
         name: &str,
         expected_revision: u64,
-        actor: MembershipActor,
+        actor: AccountActor,
         edit: impl FnOnce(&mut CatalogRecord) -> Result<(), CatalogError>,
     ) -> Result<CatalogRecord, CatalogError> {
         let (mut document, etag) = self.load_for_mutation().await?;
@@ -1521,23 +1519,27 @@ impl CatalogStore {
             .version
             .checked_add(1)
             .ok_or(CatalogError::Invalid("catalog version overflowed"))?;
-        document.queue_membership_audit(MembershipAuditEvent {
-            id: Uuid::now_v7(),
-            outside_grants: None,
-            repository_id: Some(updated.id),
-            actor,
-            previous_members_digest: previous_digest,
-            new_members_digest: new_digest,
-            repository_version: document.version,
-            occurred_at: std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_err(|_| CatalogError::Invalid("system clock is before epoch"))?
-                .as_secs(),
-            previous: document.membership_audit_head.clone(),
-            organizations: audit::Scope::for_record(&updated, audit::Action::AccessChanged)
-                .into_iter()
-                .collect(),
-        });
+        let authority = actor.authority;
+        document.queue_membership_audit(
+            MembershipAuditEvent {
+                id: Uuid::now_v7(),
+                outside_grants: None,
+                repository_id: Some(updated.id),
+                actor: actor.identity,
+                previous_members_digest: previous_digest,
+                new_members_digest: new_digest,
+                repository_version: document.version,
+                occurred_at: std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_err(|_| CatalogError::Invalid("system clock is before epoch"))?
+                    .as_secs(),
+                previous: document.membership_audit_head.clone(),
+                organizations: audit::Scope::for_record(&updated, audit::Action::AccessChanged)
+                    .into_iter()
+                    .collect(),
+            },
+            authority,
+        );
         document.validate(&self.root)?;
         if self.write_document(&document, etag).await? {
             let _ = self.flush_membership_audit().await;
@@ -1549,18 +1551,15 @@ impl CatalogStore {
 
     pub async fn flush_membership_audit(&self) -> Result<(), CatalogError> {
         let (mut document, etag) = self.load().await?;
-        let Some(event) = document.pending_membership_audit.clone() else {
+        let Some(captured) = document.pending_membership_audit.clone() else {
             return Ok(());
         };
+        let event = &captured.event;
         let position = event.position();
         let relative_path = position.path();
         let path = self.root.path(&relative_path);
-        match self
-            .root
-            .store
-            .create_strict(&path, Bytes::from(serde_json::to_vec(&event)?))
-            .await
-        {
+        let bytes = Bytes::from(serde_json::to_vec(event)?);
+        match self.root.store.create_strict(&path, bytes.clone()).await {
             Ok(()) => {}
             Err(StorageError::StateConflict { .. }) => {
                 let (body, _) = self
@@ -1568,12 +1567,16 @@ impl CatalogStore {
                     .store
                     .get_with_etag_bounded(&path, MAX_CATALOG_BYTES)
                     .await?;
-                if serde_json::from_slice::<audit::AccessAudit>(&body)? != event {
+                if body != bytes {
                     return Err(CatalogError::Invalid("immutable membership audit differs"));
                 }
             }
             Err(error) => return Err(error.into()),
         }
+        // The catalog head must not publish an event before its captured owner.
+        // Failure retains the outbox so a restart completes this exact pair.
+        self.write_audit_authority(event, &bytes, captured.authority)
+            .await?;
         // Catalog roots are portable backup units. Persisting a root-qualified
         // key here would make an otherwise byte-exact restore prefix-dependent.
         document.membership_audit_head = Some(relative_path);
@@ -1589,6 +1592,7 @@ impl CatalogStore {
     }
 
     async fn load_for_mutation(&self) -> Result<(CatalogDocument, Option<ETag>), CatalogError> {
+        self.audit_source()?;
         for _ in 0..MAX_CAS_ATTEMPTS {
             let loaded = self.load().await?;
             if loaded.0.pending_membership_audit.is_none() {
@@ -1799,26 +1803,28 @@ impl CatalogStore {
             document.repositories.push(record.clone());
             document.normalize();
             if !record.members.is_empty() || record.organization.is_some() {
-                document.queue_membership_audit(MembershipAuditEvent {
-                    id: Uuid::now_v7(),
-                    outside_grants: None,
-                    repository_id: Some(record.id),
-                    actor: match &mode {
-                        InsertMode::Reserved(actor) => actor.clone(),
-                        _ => MembershipActor {
-                            issuer: "urn:crab:local".into(),
-                            subject: "operator".into(),
-                        },
+                let actor = match &mode {
+                    InsertMode::Reserved(actor) => actor.clone(),
+                    _ => AccountActor::local(),
+                };
+                let authority = actor.authority;
+                document.queue_membership_audit(
+                    MembershipAuditEvent {
+                        id: Uuid::now_v7(),
+                        outside_grants: None,
+                        repository_id: Some(record.id),
+                        actor: actor.identity,
+                        previous_members_digest: membership_digest(&[], &[], None)?,
+                        new_members_digest: record.membership_digest()?,
+                        repository_version: document.version,
+                        occurred_at: now_ms / 1_000,
+                        previous: document.membership_audit_head.clone(),
+                        organizations: audit::Scope::for_record(&record, audit::Action::Registered)
+                            .into_iter()
+                            .collect(),
                     },
-                    previous_members_digest: membership_digest(&[], &[], None)?,
-                    new_members_digest: record.membership_digest()?,
-                    repository_version: document.version,
-                    occurred_at: now_ms / 1_000,
-                    previous: document.membership_audit_head.clone(),
-                    organizations: audit::Scope::for_record(&record, audit::Action::Registered)
-                        .into_iter()
-                        .collect(),
-                });
+                    authority,
+                );
             }
             document.validate(&self.root)?;
             if self.write_document(&document, etag).await? {

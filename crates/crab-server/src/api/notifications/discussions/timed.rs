@@ -7,12 +7,9 @@ use super::{Cursor, Item, Page, Parameters, Sort, visible_repositories};
 use crate::{
     app::{self, Error, Result},
     auth::Principal,
-    cells::{
-        directory::IdentityKey,
-        repository::collaboration::{
-            Subject, SubjectKind,
-            watches::{ListTimedDiscussions, TIMED_PAGE, TimeBound, TimedQuery},
-        },
+    cells::repository::collaboration::{
+        Subject, SubjectKind,
+        watches::{ListTimedDiscussions, TIMED_PAGE, TimeBound, TimedQuery},
     },
     repository::Repository,
     server::Server,
@@ -21,7 +18,7 @@ use crate::{
 pub(super) async fn list(
     server: &Server,
     principal: &Principal,
-    actor: IdentityKey,
+    actor: Uuid,
     params: &Parameters,
     sort: Sort,
     repositories: &[Arc<Repository>],
@@ -47,7 +44,7 @@ pub(super) async fn list(
     // authorized Repository Cell. The global cutoff is applied in each Cell.
     let candidates = stream::iter(repositories.iter().cloned())
         .map(|repo| {
-            let actor = actor.clone();
+            let actor = actor;
             let bound = after.as_ref().map(|cursor| cursor.bound(repo.id));
             async move {
                 let cell = app::repository_cell(server, &repo)?;

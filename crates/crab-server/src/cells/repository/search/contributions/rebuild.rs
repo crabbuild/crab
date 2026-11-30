@@ -53,20 +53,25 @@ pub(in crate::cells::repository::search) fn rebuild(context: &Transaction<'_>) -
     // Seek the canonical composite primary key. OFFSET or a partially covered
     // tuple would make later frames scan all preceding comment history again.
     let sql = format!(
-        "SELECT {parent}, {thread}, number, author_issuer, author_subject, body FROM {table} WHERE ({keys}) > ({placeholders}) ORDER BY {keys} LIMIT 8"
+        "SELECT {parent}, {thread}, number, author_issuer, author_subject, author_name, body FROM {table} WHERE ({keys}) > ({placeholders}) ORDER BY {keys} LIMIT 8"
     );
     let rows = context.query(&sql, &values)?;
     for row in &rows.rows {
         cursor.discussion = result_u64_from_row(row, 0)?;
         cursor.thread = result_u64_from_row(row, 1)?;
         cursor.number = result_u64_from_row(row, 2)?;
-        insert(
+        let actor = actors::load(
             context,
-            &cursor,
-            &result_text(row, 3)?,
-            &result_text(row, 4)?,
-            &result_text(row, 5)?,
+            &actors::ActorAddress::Resource {
+                target: cursor.target(),
+            },
+            &crate::cells::repository::RepositoryAuthor {
+                issuer: result_text(row, 3)?,
+                subject: result_text(row, 4)?,
+                name: result_text(row, 5)?,
+            },
         )?;
+        insert(context, &cursor, actor.authority, &result_text(row, 6)?)?;
     }
     text::flush(context)?;
     if rows.rows.len() < 8 {

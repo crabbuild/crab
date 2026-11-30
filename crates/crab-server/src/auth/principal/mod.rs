@@ -380,6 +380,37 @@ impl Principal {
         }
     }
 
+    pub(crate) fn actor_authority(&self) -> Option<super::ActorAuthority> {
+        if self.is_local() {
+            return Some(super::ActorAuthority::Local);
+        }
+        if let Some(account) = self.account_id() {
+            return Some(super::ActorAuthority::Account { account });
+        }
+        match &self.credential {
+            Credential::Automation(credential) if credential.active() => {
+                Some(credential.actor_authority())
+            }
+            _ => None,
+        }
+    }
+
+    pub(crate) fn lfs_lock_authority(&self) -> Option<crab_lfs::LockAuthority> {
+        use super::ActorAuthority;
+        Some(match self.actor_authority()? {
+            ActorAuthority::Account { account } => crab_lfs::LockAuthority::Account { account },
+            ActorAuthority::Local => crab_lfs::LockAuthority::Local,
+            ActorAuthority::Automation {
+                organization,
+                identity,
+            } => crab_lfs::LockAuthority::Automation {
+                organization,
+                identity,
+            },
+            ActorAuthority::Integration { .. } => return None,
+        })
+    }
+
     pub(crate) fn account_authority(&self) -> Option<AccountAuthority> {
         if self.is_local() {
             return Some(AccountAuthority::Local);

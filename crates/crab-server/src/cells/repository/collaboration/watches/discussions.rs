@@ -1,8 +1,9 @@
 use serde::{Deserialize, Serialize};
+use uuid::Uuid;
 
 use super::{
-    CLASS, IdentityKey, Mode, Mutation, Read, Result, Subject, SubjectKind, SubscriptionOrigin,
-    SubscriptionReason, ThreadPreference, Transaction, identity_key, subscription,
+    CLASS, Mode, Mutation, Read, Result, Subject, SubjectKind, SubscriptionOrigin,
+    SubscriptionReason, ThreadPreference, Transaction, account_key, subscription,
     thread_subscription,
 };
 use crate::cells::{
@@ -15,7 +16,7 @@ const SCAN: usize = 32;
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct DiscussionQuery {
-    pub actor: IdentityKey,
+    pub actor: Uuid,
     pub kind: Option<SubjectKind>,
     pub reason: Option<SubscriptionReason>,
     pub after: Option<Subject>,
@@ -52,7 +53,7 @@ impl Read for ListDiscussions {
                 return Err(Error::Invalid("Subscription cursor kind does not match"));
             }
         }
-        let actor = identity_key(&input.actor)?;
+        let actor = account_key(input.actor)?;
         let mut scanned = Vec::new();
         // Walk the canonical discussion primary keys and probe this actor's
         // preferences. Follows created before this query already use those keys.
@@ -131,7 +132,7 @@ pub(crate) struct SelectedThread {
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ThreadSelection {
-    pub actor: IdentityKey,
+    pub actor: Uuid,
     pub items: Vec<SelectedThread>,
 }
 
@@ -165,7 +166,7 @@ impl Mutation for UnsubscribeDiscussions {
         for item in input.items {
             let change = ThreadChange {
                 subject: item.subject,
-                actor: input.actor.clone(),
+                actor: input.actor,
                 desired: ThreadPreference {
                     mode: ThreadMode::Unsubscribed,
                     version: item.version,

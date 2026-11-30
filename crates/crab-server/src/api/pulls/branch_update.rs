@@ -1,3 +1,4 @@
+use crate::auth::Identity;
 use std::sync::Arc;
 
 use axum::{
@@ -43,6 +44,8 @@ pub(super) fn routes() -> Router<Arc<Server>> {
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Input {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    witness: Option<crate::repository::publication_previews::Witness>,
     request_id: Uuid,
     version: u64,
     base_oid: String,
@@ -53,6 +56,17 @@ struct Input {
     resolutions: Option<Vec<merge::conflicts::Edit>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     new_branch: Option<String>,
+}
+
+impl Input {
+    fn snapshot(&self) -> crate::repository::publication_previews::Snapshot<'_> {
+        crate::repository::publication_previews::Snapshot::BranchUpdate {
+            request: self.request_id,
+            version: self.version,
+            base: &self.base_oid,
+            head: &self.head_oid,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Default, Deserialize, Eq, PartialEq, Serialize)]
@@ -209,11 +223,12 @@ async fn preview_destination(
         return Err(Error::Archived);
     }
     let _read = crate::api::read_admission::acquire_bulk(server).map_err(|_| Error::MergeBusy)?;
-    let ready =
+    let mut ready =
         capture(&destination, &pull)
             .await?
             .and_then(|(base_oid, head_oid, includes_base)| {
                 (!includes_base).then(|| Input {
+                    witness: None,
                     request_id: Uuid::now_v7(),
                     version: pull.version,
                     base_oid,
@@ -223,6 +238,19 @@ async fn preview_destination(
                     new_branch: None,
                 })
             });
+    if let Some(update) = &mut ready {
+        let authority = app::repository_actor(principal)?.authority;
+        update.witness = Some(
+            crate::repository::publication_previews::issue(
+                server,
+                &destination.head,
+                authority,
+                pull.number,
+                &update.snapshot(),
+            )
+            .await?,
+        );
+    }
     let conflicts = if let Some(update) = ready.as_ref().filter(|_| input.conflicts) {
         let git = git_for_update(server, destination.discussion(), &pull).await?;
         let head = crate::api::statuses::parse_oid(&update.head_oid)?;
@@ -294,7 +322,18 @@ async fn update_destination(
         .map(crate::api::branches::branch_ref)
         .transpose()
         .map_err(Error::Invalid)?;
-    let actor = app::actor(&principal)?;
+    let actor = app::repository_actor(&principal)?;
+    let captured_pull = destination.pull(&server).await?;
+    crate::repository::publication_previews::verify(
+        &server,
+        &destination.head,
+        actor.authority,
+        captured_pull.number,
+        &input.snapshot(),
+        input.witness.as_ref(),
+    )
+    .await?;
+
     let base = crate::api::statuses::parse_oid(&input.base_oid)?;
     let head = crate::api::statuses::parse_oid(&input.head_oid)?;
     // The preview supplies a timestamped ID so the same input regenerates
@@ -311,14 +350,16 @@ async fn update_destination(
     let upstream = destination.discussion();
     let pull = destination.pull(&server).await?;
     let digest = crab_metadata::receipts::publication_request_digest(&(
-        "pull_request_branch_update",
+        "pull_request_branch_update/authority-v2",
         destination.head.id,
         upstream.id,
         destination.head.identity.placement_generation(),
         pull.number,
-        &actor.issuer,
-        &actor.subject,
-        &input,
+        actor.authority,
+        input.snapshot(),
+        input.method,
+        &input.resolutions,
+        &input.new_branch,
     ))
     .map_err(|error| merge::map_receive(error.into()))?;
     let plan_id = crate::api::encode_hex(&crab_metadata::receipts::publication_plan_id(
@@ -394,6 +435,7 @@ async fn update_destination(
     } else {
         format!("Merge {base_ref} into {head_ref}")
     };
+    let attribution = Identity::from(&actor.attribution);
     let plan = merge::build_merge_plan(
         &git,
         &server.cancellation,
@@ -401,7 +443,7 @@ async fn update_destination(
         second,
         merge::tree::Strategy {
             method,
-            actor: &actor,
+            actor: &attribution,
             message: &message,
             seconds,
             allow_empty_rebase: rebase,

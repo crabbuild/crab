@@ -3,10 +3,7 @@ use uuid::Uuid;
 
 use crate::{
     catalog::audit,
-    cells::{
-        directory::{ActorSummary, IdentityKey},
-        organization,
-    },
+    cells::{directory::ActorSummary, organization},
 };
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -65,12 +62,7 @@ pub(in crate::api) struct AuditEvent {
     pub(super) detail: Option<String>,
 }
 
-pub(super) struct RawEvent {
-    pub(super) event: AuditEvent,
-    pub(super) identity: Option<IdentityKey>,
-}
-
-impl From<organization::Event> for RawEvent {
+impl From<organization::Event> for AuditEvent {
     fn from(value: organization::Event) -> Self {
         let mut event = AuditEvent {
             id: format!("organization:{}", value.revision),
@@ -268,10 +260,7 @@ impl From<organization::Event> for RawEvent {
                 AuditAction::TeamCreationPolicy
             }
         };
-        Self {
-            event,
-            identity: None,
-        }
+        event
     }
 }
 
@@ -289,7 +278,7 @@ fn member_role(role: organization::Role) -> &'static str {
     }
 }
 
-impl From<audit::Entry> for RawEvent {
+impl From<audit::Entry> for AuditEvent {
     fn from(entry: audit::Entry) -> Self {
         let action = match entry.action {
             audit::Action::Registered => AuditAction::RepositoryRegistered,
@@ -305,33 +294,35 @@ impl From<audit::Entry> for RawEvent {
                 AuditAction::OrganizationMembership
             }
         };
-        let operator = entry.actor.issuer == "urn:crab:local";
+        let operator = entry.actor.authority == crate::auth::AccountAuthority::Local;
         Self {
-            identity: (!operator).then_some(IdentityKey {
-                issuer: entry.actor.issuer,
-                subject: entry.actor.subject,
-            }),
-            event: AuditEvent {
-                id: format!("repository:{}", entry.position.id),
-                occurred_at_ms: entry.occurred_at_ms,
-                action,
-                actor: None,
-                actor_profile: None,
-                operator,
-                account: None,
-                team: None,
-                project: None,
-                repository: entry
-                    .repository
-                    .map(|(id, name)| AuditRepository { id, name }),
-                detail: entry.outside_grants.map(|audit::OutsideGrantChange { collaborators, grants, repositories }| {
+            id: format!("repository:{}", entry.position.id),
+            occurred_at_ms: entry.occurred_at_ms,
+            action,
+            actor: entry.actor.authority.account(),
+            actor_profile: None,
+            operator,
+            account: None,
+            team: None,
+            project: None,
+            repository: entry
+                .repository
+                .map(|(id, name)| AuditRepository { id, name }),
+            detail: entry.outside_grants.map(
+                |audit::OutsideGrantChange {
+                     collaborators,
+                     grants,
+                     repositories,
+                 }| {
                     let description = match entry.action {
                         audit::Action::MemberGrantsRevoked => Some("Direct grants revoked"),
                         audit::Action::MemberGrantsRestored => Some("Direct grants restored"),
                         _ => None,
                     };
                     if let Some(description) = description {
-                        return format!("{description} · {grants} grants · {repositories} repositories");
+                        return format!(
+                            "{description} · {grants} grants · {repositories} repositories"
+                        );
                     }
                     let people = if collaborators == 1 {
                         "collaborator"
@@ -347,8 +338,8 @@ impl From<audit::Entry> for RawEvent {
                     format!(
                         "{collaborators} {people} · {grants} direct {grant} · {repositories} {repo}"
                     )
-                }),
-            },
+                },
+            ),
         }
     }
 }

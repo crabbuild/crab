@@ -1,5 +1,6 @@
 use super::super::people::Binding;
 use super::*;
+use crate::cells::repository::RepositoryActor;
 use crate::{
     cells::{RepositoryCell, repository::*},
     tests::server as fixtures,
@@ -37,8 +38,8 @@ fn author_grammar_and_global_self_selection_keep_boolean_meaning() {
         assert!(Query::parse(Some(source)).is_err(), "{source}");
     }
     assert_ne!(
-        super::super::people::identity("ab", "c").unwrap(),
-        super::super::people::identity("a", "bc").unwrap()
+        super::super::people::account(uuid::Uuid::from_u128(1)).unwrap(),
+        super::super::people::account(uuid::Uuid::from_u128(2)).unwrap()
     );
 }
 
@@ -66,7 +67,7 @@ async fn page(
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn qualified_author_projection_filters_both_kinds_and_binds_cursors_to_resolved_identity() {
+async fn account_author_projection_filters_both_kinds_and_binds_cursors_to_resolved_identity() {
     let server = fixtures::fixture().await;
     let cell = server
         .cells()
@@ -74,15 +75,20 @@ async fn qualified_author_projection_filters_both_kinds_and_binds_cursors_to_res
         .repository(server.repositories.values()[0].id)
         .unwrap();
     let mut actors = Vec::new();
-    for (issuer, subject) in [
-        ("https://one.test", "a"),
-        ("https://one.test", "b"),
-        ("https://two.test", "a"),
+    for (account, issuer, subject) in [
+        (1, "https://one.test", "a"),
+        (2, "https://one.test", "b"),
+        (3, "https://two.test", "a"),
     ] {
-        let author = RepositoryAuthor {
-            issuer: issuer.into(),
-            subject: subject.into(),
-            name: "Same display name".into(),
+        let author = RepositoryActor {
+            authority: crate::auth::ActorAuthority::Account {
+                account: uuid::Uuid::from_u128(account),
+            },
+            attribution: RepositoryAuthor {
+                issuer: issuer.into(),
+                subject: subject.into(),
+                name: "Same display name".into(),
+            },
         };
         cell.client
             .command::<CreateIssue>(
@@ -122,7 +128,7 @@ async fn qualified_author_projection_filters_both_kinds_and_binds_cursors_to_res
         .await
         .unwrap();
     let key = |index: usize| {
-        Some(super::super::people::identity(&actors[index].issuer, &actors[index].subject).unwrap())
+        Some(crate::cells::repository::actors::identity(actors[index].authority).unwrap())
     };
     let binding = |name: &str, index| Binding {
         name: name.into(),
@@ -272,4 +278,94 @@ fn author_choices_replace_global_terms_and_preserve_conditional_authors() {
             .is_none()
     );
     assert!(maximum.author_choice(Some("not a handle")).is_err());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn account_author_projection_merges_aliases_and_separates_identical_provenance() {
+    let server = fixtures::fixture().await;
+    let cell = server
+        .cells()
+        .unwrap()
+        .repository(server.repositories.values()[0].id)
+        .unwrap();
+    let original = RepositoryActor {
+        authority: crate::auth::ActorAuthority::Account {
+            account: uuid::Uuid::from_u128(1),
+        },
+        attribution: RepositoryAuthor {
+            issuer: "https://github.test".into(),
+            subject: "alice".into(),
+            name: "Alice".into(),
+        },
+    };
+    let alias = RepositoryActor {
+        authority: original.authority,
+        attribution: RepositoryAuthor {
+            issuer: "https://okta.test".into(),
+            subject: "enterprise-user".into(),
+            name: "Renamed Alice".into(),
+        },
+    };
+    let different = RepositoryActor {
+        authority: crate::auth::ActorAuthority::Account {
+            account: uuid::Uuid::from_u128(2),
+        },
+        attribution: original.attribution.clone(),
+    };
+    for author in [original.clone(), alias.clone(), different.clone()] {
+        cell.client
+            .command::<CreateIssue>(
+                &cell.target,
+                crate::app::mutation_identity().unwrap(),
+                CreateIssueInput {
+                    metadata: Default::default(),
+                    submission_id: *uuid::Uuid::now_v7().as_bytes(),
+                    author,
+                    title: "Identity boundary".into(),
+                    body: String::new(),
+                },
+            )
+            .await
+            .unwrap();
+    }
+    let binding = |actor: &RepositoryActor| {
+        vec![Binding {
+            name: "alice".into(),
+            identity: Some(
+                super::super::people::account(actor.authority.account().unwrap()).unwrap(),
+            ),
+            account: None,
+        }]
+    };
+    let first = page(&cell, "author:alice", binding(&original), None, 1)
+        .await
+        .unwrap();
+    assert_eq!(first.matching, 2);
+    let next = first.next.unwrap();
+    assert_eq!(
+        page(
+            &cell,
+            "author:alice",
+            binding(&alias),
+            Some(next.clone()),
+            1
+        )
+        .await
+        .unwrap()
+        .items
+        .len(),
+        1
+    );
+    assert!(matches!(
+        page(&cell, "author:alice", binding(&different), Some(next), 1).await,
+        Err(crate::cells::Error::StaleSearch)
+    ));
+    assert_eq!(
+        page(&cell, "author:alice", binding(&different), None, 50)
+            .await
+            .unwrap()
+            .matching,
+        1
+    );
+    fixtures::close(&server).await;
 }

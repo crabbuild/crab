@@ -2,10 +2,15 @@ use super::*;
 
 #[test]
 fn maximum_pull_decisions_fit_the_registered_output_bound() {
-    let author = RepositoryAuthor {
-        issuer: "🦀".repeat(512),
-        subject: "🦀".repeat(512),
-        name: "🦀".repeat(160),
+    let author = RepositoryActor {
+        authority: crate::auth::ActorAuthority::Account {
+            account: uuid::Uuid::from_u128(1),
+        },
+        attribution: RepositoryAuthor {
+            issuer: "🦀".repeat(512),
+            subject: "🦀".repeat(512),
+            name: "🦀".repeat(160),
+        },
     };
     let pull = PullRecord {
         draft: false,
@@ -57,10 +62,15 @@ fn maximum_pull_child_fits_the_registered_record_bound() {
     let comment = PullCommentRecord {
         pull: 1,
         number: 1,
-        author: RepositoryAuthor {
-            issuer: "🦀".repeat(512),
-            subject: "🦀".repeat(512),
-            name: "🦀".repeat(160),
+        author: RepositoryActor {
+            authority: crate::auth::ActorAuthority::Account {
+                account: uuid::Uuid::from_u128(1),
+            },
+            attribution: RepositoryAuthor {
+                issuer: "🦀".repeat(512),
+                subject: "🦀".repeat(512),
+                name: "🦀".repeat(160),
+            },
         },
         body: "\u{1}".repeat(64 * 1024),
         version: 1,

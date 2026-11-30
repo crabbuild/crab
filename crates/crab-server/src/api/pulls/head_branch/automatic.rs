@@ -1,5 +1,6 @@
 use super::*;
 use crate::auth::AccountAuthority;
+use crate::auth::Identity;
 use crate::cells::repository::pull_branch::{
     CleanupJob, CleanupPlan, FinishCleanup, PendingCleanup,
 };
@@ -15,7 +16,8 @@ pub(in crate::api::pulls) async fn capture(
     if !policy.delete_head_branches {
         return Ok(None);
     }
-    let actor = app::actor(publisher)?;
+    let actor = app::repository_actor(publisher)?;
+    let attribution = Identity::from(&actor.attribution);
     let authority = if publisher.is_local() {
         AccountAuthority::Local
     } else {
@@ -26,7 +28,7 @@ pub(in crate::api::pulls) async fn capture(
         };
         AccountAuthority::Account { account }
     };
-    if principal(server, source, &authority, &actor)
+    if principal(server, source, &authority, &attribution)
         .await?
         .is_none()
     {
@@ -48,7 +50,7 @@ pub(in crate::api::pulls) async fn capture(
             setting_generation: policy.delete_head_branches_generation,
             ref_transaction: transaction.clone(),
             authority,
-            actor: (&actor).into(),
+            actor: actor.attribution,
         }))
 }
 
@@ -98,6 +100,9 @@ pub(in crate::api::pulls) async fn reconcile(
     upstream: &Arc<Repository>,
     job: CleanupJob,
 ) -> Result<()> {
+    if !server.preparation.ready() {
+        return Ok(());
+    }
     match apply(server, upstream, &job).await {
         Ok(())
         | Err(
@@ -132,7 +137,7 @@ async fn apply(server: &Arc<Server>, upstream: &Arc<Repository>, job: &CleanupJo
     if source.ownership_epoch != cleanup.ownership_epoch {
         return Ok(());
     }
-    let actor = storage::from_author(cleanup.actor.clone());
+    let actor = Identity::from(&cleanup.actor);
     let Some(principal) = principal(server, &source, &cleanup.authority, &actor).await? else {
         return Ok(());
     };

@@ -2,7 +2,7 @@ use super::*;
 use crate::{
     cells::{
         RepositoryCell,
-        repository::{CreateIssue, CreateIssueInput, RepositoryAuthor},
+        repository::{CreateIssue, CreateIssueInput, RepositoryActor, RepositoryAuthor},
     },
     tests::server as fixtures,
 };
@@ -26,11 +26,16 @@ async fn read<R: Read>(cell: &RepositoryCell, input: R::Input) -> R::Output {
         .unwrap()
         .output
 }
-fn actor() -> RepositoryAuthor {
-    RepositoryAuthor {
-        issuer: "https://identity.test".into(),
-        subject: "alice".into(),
-        name: "Alice".into(),
+fn actor() -> RepositoryActor {
+    RepositoryActor {
+        authority: crate::auth::ActorAuthority::Account {
+            account: Uuid::from_u128(1),
+        },
+        attribution: RepositoryAuthor {
+            issuer: "https://identity.test".into(),
+            subject: "alice".into(),
+            name: "Alice".into(),
+        },
     }
 }
 #[derive(Clone)]

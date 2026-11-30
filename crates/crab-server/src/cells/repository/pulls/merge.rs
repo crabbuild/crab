@@ -5,6 +5,54 @@ use crate::cells::repository::collaboration::{
     links,
 };
 
+impl From<&PullMerge> for StoredPullMerge {
+    fn from(merge: &PullMerge) -> Self {
+        Self {
+            author: merge.author.attribution.clone(),
+            request_id: merge.request_id.clone(),
+            method: merge.method.clone(),
+            pull_version: merge.pull_version.clone(),
+            base_oid: merge.base_oid.clone(),
+            head_oid: merge.head_oid.clone(),
+            commit_oid: merge.commit_oid.clone(),
+            message: merge.message.clone(),
+            created_at_ms: merge.created_at_ms.clone(),
+            publication_plan: merge.publication_plan.clone(),
+            bypass_rulesets: merge.bypass_rulesets.clone(),
+            tested_candidate: merge.tested_candidate.clone(),
+        }
+    }
+}
+
+pub(in crate::cells::repository::pulls) fn owned(
+    context: &Transaction<'_>,
+    pull: u64,
+    merge: StoredPullMerge,
+) -> crate::cells::Result<PullMerge> {
+    let author = actors::load(
+        context,
+        &actors::ActorAddress::Merge {
+            pull,
+            request: uuid::Uuid::from_bytes(merge.request_id),
+        },
+        &merge.author,
+    )?;
+    Ok(PullMerge {
+        author,
+        request_id: merge.request_id,
+        method: merge.method,
+        pull_version: merge.pull_version,
+        base_oid: merge.base_oid,
+        head_oid: merge.head_oid,
+        commit_oid: merge.commit_oid,
+        message: merge.message,
+        created_at_ms: merge.created_at_ms,
+        publication_plan: merge.publication_plan,
+        bypass_rulesets: merge.bypass_rulesets,
+        tested_candidate: merge.tested_candidate,
+    })
+}
+
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct CaptureMergeEffectsInput {
@@ -65,6 +113,7 @@ impl Mutation for ReservePullMerge {
         }
         lifecycle::ensure_ready(context)?;
         validate_number(input.pull)?;
+        actors::ensure_ready(context)?;
         validate_merge(&input.merge)?;
         let Some(pull) = load_pull(context, input.pull)? else {
             return Ok(MutationResult::Rejected(
@@ -74,7 +123,7 @@ impl Mutation for ReservePullMerge {
         if pull.draft {
             return Ok(MutationResult::Rejected(ReservePullMergeOutcome::Draft));
         }
-        let digest = merge_digest(input.pull, &input.merge);
+        let digest = merge_digest(input.pull, &input.merge)?;
         let existing = context.sql(&SqlBatch { statements: vec![statement("SELECT payload_digest, merge_record FROM repository_pull_merge_submissions WHERE pull_number = ? AND request_id = ?", vec![integer(input.pull)?, SqlValue::Blob(input.merge.request_id.to_vec())])] })?;
         if let Some(row) = existing[0].rows.first() {
             if result_blob(row, 0)? != digest.as_bytes() {
@@ -83,10 +132,22 @@ impl Mutation for ReservePullMerge {
                 ));
             }
             return Ok(MutationResult::Success(ReservePullMergeOutcome::Reserved(
-                Box::new(decode_record(result_blob(row, 1)?)?),
+                Box::new(owned(
+                    context,
+                    input.pull,
+                    decode_record(result_blob(row, 1)?)?,
+                )?),
             )));
         }
-        context.sql(&SqlBatch { statements: vec![statement("INSERT INTO repository_pull_merge_submissions(pull_number, request_id, payload_digest, merge_record) VALUES (?, ?, ?, ?)", vec![integer(input.pull)?, SqlValue::Blob(input.merge.request_id.to_vec()), SqlValue::Blob(digest.as_bytes().to_vec()), SqlValue::Blob(encode_record(&input.merge)?)] )] })?;
+        actors::bind(
+            context,
+            &actors::ActorAddress::Merge {
+                pull: input.pull,
+                request: uuid::Uuid::from_bytes(input.merge.request_id),
+            },
+            &input.merge.author,
+        )?;
+        context.sql(&SqlBatch { statements: vec![statement("INSERT INTO repository_pull_merge_submissions(pull_number, request_id, payload_digest, merge_record) VALUES (?, ?, ?, ?)", vec![integer(input.pull)?, SqlValue::Blob(input.merge.request_id.to_vec()), SqlValue::Blob(digest.as_bytes().to_vec()), SqlValue::Blob(encode_record(&StoredPullMerge::from(&input.merge))?)] )] })?;
         advance_revision(context)?;
         Ok(MutationResult::Success(ReservePullMergeOutcome::Reserved(
             Box::new(input.merge),
@@ -108,7 +169,24 @@ impl Mutation for TransitionPullMerge {
     ) -> crate::cells::Result<MutationResult<Self::Output>> {
         lifecycle::ensure_ready(context)?;
         validate_number(input.pull)?;
+        actors::ensure_ready(context)?;
         validate_merge(&input.merge)?;
+        let saved = context.query(
+            "SELECT payload_digest,merge_record FROM repository_pull_merge_submissions WHERE pull_number=? AND request_id=?",
+            &[integer(input.pull)?, SqlValue::Blob(input.merge.request_id.to_vec())],
+        )?;
+        let Some(row) = saved.rows.first() else {
+            return Ok(MutationResult::Rejected(
+                TransitionPullMergeOutcome::Conflict,
+            ));
+        };
+        let reserved = owned(context, input.pull, decode_record(result_blob(row, 1)?)?)?;
+        // A transition advances the captured record; it cannot replace its immutable intent.
+        if reserved != input.merge {
+            return Ok(MutationResult::Rejected(
+                TransitionPullMergeOutcome::Conflict,
+            ));
+        }
         let Some(mut pull) = load_pull(context, input.pull)? else {
             return Ok(MutationResult::Rejected(
                 TransitionPullMergeOutcome::NotFound,
@@ -140,6 +218,13 @@ impl Mutation for TransitionPullMerge {
                             TransitionPullMergeOutcome::Conflict,
                         ))
                     };
+                }
+                // A prepared historical owner does not approve an opaque old command digest.
+                // Existing pending/complete records above retain their captured recovery state.
+                if result_blob(row, 0)? != merge_digest(input.pull, &reserved)?.as_bytes() {
+                    return Ok(MutationResult::Rejected(
+                        TransitionPullMergeOutcome::Conflict,
+                    ));
                 }
                 // Completed/pending retries above do not start new work. Only
                 // a fresh admission must lose to an earlier archive command.
@@ -259,17 +344,16 @@ impl Read for GetPullMergeSubmission {
         result[0]
             .rows
             .first()
-            .map(|row| decode_record(result_blob(row, 0)?))
+            .map(|row| owned(context, pull, decode_record(result_blob(row, 0)?)?))
             .transpose()
     }
 }
 
-fn merge_digest(pull: u64, merge: &PullMerge) -> blake3::Hash {
+fn merge_digest(pull: u64, merge: &PullMerge) -> crate::cells::Result<blake3::Hash> {
     let mut hasher = blake3::Hasher::new();
-    hasher.update(b"crab.repository.pull-merge-submission.v1\0");
+    hasher.update(b"crab.repository.pull-merge-submission.v2\0");
     hasher.update(&pull.to_be_bytes());
-    hash_text(&mut hasher, &merge.author.issuer);
-    hash_text(&mut hasher, &merge.author.subject);
+    actors::hash(&mut hasher, merge.author.authority)?;
     hasher.update(&[match merge.method {
         MergeMethod::FastForward => 0,
         MergeMethod::MergeCommit => 1,
@@ -320,10 +404,10 @@ fn merge_digest(pull: u64, merge: &PullMerge) -> blake3::Hash {
     if merge.tested_candidate {
         hasher.update(b"tested-candidate\0");
     }
-    hasher.finalize()
+    Ok(hasher.finalize())
 }
 fn validate_merge(merge: &PullMerge) -> crate::cells::Result<()> {
-    validate_author(&merge.author)?;
+    actors::validate(&merge.author)?;
     validate_number(merge.pull_version)?;
     validate_oid(&merge.base_oid)?;
     validate_oid(&merge.head_oid)?;
@@ -363,3 +447,6 @@ fn validate_merge(merge: &PullMerge) -> crate::cells::Result<()> {
     }
     Ok(())
 }
+
+#[cfg(test)]
+pub(crate) mod qualification_tests;

@@ -1,7 +1,7 @@
 use super::*;
 
 pub(super) fn validate_create(input: &CreateReleaseInput) -> crate::cells::Result<()> {
-    validate_author(&input.author)?;
+    actors::validate(&input.author)?;
     validate_tag_name(&input.tag_name)?;
     validate_oid(&input.target_oid)?;
     validate_title(&input.title)?;
@@ -40,7 +40,7 @@ pub(super) fn validate_oid(value: &str) -> crate::cells::Result<()> {
 pub(super) fn validate_reservation(value: &ReleaseAssetReservation) -> crate::cells::Result<()> {
     validate_number(value.release)?;
     validate_number(value.expected_version)?;
-    validate_author(&value.uploader)?;
+    actors::validate(&value.uploader)?;
     if value.name.is_empty()
         || value.name.len() > 255
         || !value.name.is_ascii()
@@ -75,11 +75,10 @@ pub(super) fn validate_asset_result(size: u64, digest: &str) -> crate::cells::Re
     Ok(())
 }
 
-pub(super) fn release_digest(input: &CreateReleaseInput) -> blake3::Hash {
+pub(super) fn release_digest(input: &CreateReleaseInput) -> crate::cells::Result<blake3::Hash> {
     let mut hasher = blake3::Hasher::new();
-    hasher.update(b"crab.repository.release-submission.v1\0");
-    hash_text(&mut hasher, &input.author.issuer);
-    hash_text(&mut hasher, &input.author.subject);
+    hasher.update(b"crab.repository.release-submission.v2\0");
+    actors::hash(&mut hasher, input.author.authority)?;
     for value in [
         &input.tag_name,
         &input.target_oid,
@@ -89,19 +88,20 @@ pub(super) fn release_digest(input: &CreateReleaseInput) -> blake3::Hash {
         hash_text(&mut hasher, value);
     }
     hasher.update(&[u8::from(input.prerelease), u8::from(input.draft)]);
-    hasher.finalize()
+    Ok(hasher.finalize())
 }
 
-pub(super) fn asset_reservation_digest(value: &ReleaseAssetReservation) -> blake3::Hash {
+pub(super) fn asset_reservation_digest(
+    value: &ReleaseAssetReservation,
+) -> crate::cells::Result<blake3::Hash> {
     let mut hasher = blake3::Hasher::new();
-    hasher.update(b"crab.repository.release-asset-reservation.v1\0");
+    hasher.update(b"crab.repository.release-asset-reservation.v2\0");
     hasher.update(&value.release.to_be_bytes());
     hasher.update(&value.expected_version.to_be_bytes());
     hash_text(&mut hasher, &value.name);
     hash_text(&mut hasher, &value.content_type);
-    hash_text(&mut hasher, &value.uploader.issuer);
-    hash_text(&mut hasher, &value.uploader.subject);
-    hasher.finalize()
+    actors::hash(&mut hasher, value.uploader.authority)?;
+    Ok(hasher.finalize())
 }
 
 pub(super) fn next_version(value: u64) -> crate::cells::Result<u64> {

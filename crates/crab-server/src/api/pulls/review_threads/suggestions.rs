@@ -1,5 +1,7 @@
 use super::*;
 use crate::api::contents;
+use crate::auth::Identity;
+use crate::cells::repository::RepositoryActor;
 use crate::cells::repository::suggestions::{
     MAX_SUGGESTIONS, PrepareSuggestions, PrepareSuggestionsInput, PrepareSuggestionsOutcome,
     SuggestionSelection, SuggestionVersion, VerifySuggestionVersions,
@@ -90,15 +92,14 @@ async fn apply_batch(
     contents::validate_message(&message)?;
     let head = api::statuses::parse_oid(&input.expected_head)
         .map_err(|_| WriteError::Input("Use the exact head commit to apply suggestions"))?;
-    let actor = app::actor(&principal)?;
+    let actor = app::repository_actor(&principal)?;
     let digest = crab_metadata::receipts::publication_request_digest(&(
-        "pull_request_suggestions",
+        "pull_request_suggestions/authority-v2",
         target.id,
         discussion.id,
         target.identity.placement_generation(),
         number,
-        &actor.issuer,
-        &actor.subject,
+        actor.authority,
         head.to_string(),
         &input.threads,
         &message,
@@ -167,7 +168,7 @@ async fn publish_batch(
     principal: &Principal,
     discussion: &Repository,
     target: &Repository,
-    actor: Identity,
+    actor: RepositoryActor,
     batch: &Batch,
 ) -> std::result::Result<ObjectId, contents::Error> {
     use contents::Error as WriteError;
@@ -218,8 +219,9 @@ async fn publish_batch(
     let mut files: BTreeMap<Vec<u8>, Vec<Replacement>> = BTreeMap::new();
     let mut authors = BTreeMap::new();
     for thread in selected {
-        if thread.author.issuer != actor.issuer || thread.author.subject != actor.subject {
-            let (name, email) = commit_identity(&super::super::storage::from_author(thread.author));
+        if thread.author.authority != actor.authority {
+            let attribution = Identity::from(&thread.author.attribution);
+            let (name, email) = commit_identity(&attribution);
             authors.entry(email).or_insert(name);
         }
         files.entry(thread.path).or_default().push(Replacement {
@@ -250,7 +252,8 @@ async fn publish_batch(
             let _ = write!(message, "\nCo-authored-by: {name} <{email}>");
         }
     }
-    let commit = commit_bytes(tree, &[head], &actor, &message, seconds)
+    let attribution = Identity::from(&actor.attribution);
+    let commit = commit_bytes(tree, &[head], &attribution, &message, seconds)
         .map_err(|error| WriteError::Build(Box::new(error)))?;
     let oid = object_id(Kind::Commit, &commit)
         .map_err(|error| WriteError::Build(Box::new(error.into())))?;

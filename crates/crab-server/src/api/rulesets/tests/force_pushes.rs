@@ -52,7 +52,16 @@ async fn force_pushes_recheck_rules_and_locked_paths_before_publication() {
         .get(&("team".into(), "private".into()))
         .unwrap();
     let locks = crab_lfs::LfsLockManager::lfs(repo.store.clone(), &repo.config.prefix);
-    locks.lock("locked.bin", "bob-id").await.unwrap();
+    locks
+        .lock(
+            "locked.bin",
+            &crab_lfs::LockAuthority::DirectStorageAdvisory {
+                identity: "bob-id".into(),
+            },
+            "bob-id",
+        )
+        .await
+        .unwrap();
     let denied = git::git(path, &undo).await;
     assert!(!denied.status.success());
     assert!(String::from_utf8_lossy(&denied.stderr).contains("path is locked by another user"));

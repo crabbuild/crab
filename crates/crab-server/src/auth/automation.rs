@@ -22,6 +22,13 @@ impl Credential {
         super::now_epoch().is_ok_and(|now| now < self.expires_at)
     }
 
+    pub(super) fn actor_authority(&self) -> super::ActorAuthority {
+        super::ActorAuthority::Automation {
+            organization: self.organization,
+            identity: self.proof.identity,
+        }
+    }
+
     pub(super) fn identity(&self) -> Identity {
         self.verified.clone()
     }

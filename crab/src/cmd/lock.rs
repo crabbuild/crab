@@ -15,19 +15,26 @@ use serde::Serialize;
 
 use crate::core::error::{CrabError, Result};
 use crate::core::output::{OutputMode, emit_json};
-use crate::lfs::lock::LockManager;
+use crab_lfs::{LfsLockManager, LockAuthority};
 
 // --- Public API ---
 
 /// Acquire an advisory lock on one or more files.
 pub async fn run_lock(paths: &[String], mode: OutputMode) -> Result<()> {
     let (mgr, owner) = setup().await?;
+    let authority = LockAuthority::DirectStorageAdvisory {
+        identity: owner.clone(),
+    };
     let mut records = Vec::new();
     let mut had_error = false;
 
     for path in paths {
         let rel = normalize_path(path);
-        match mgr.lock(&rel, &owner).await {
+        match crate::lfs::locking::mutate(&mgr, || async {
+            Ok(mgr.lock(&rel, &authority, &owner).await?)
+        })
+        .await
+        {
             Ok(record) => {
                 if mode == OutputMode::Text {
                     eprintln!("Locked {}", record.path);
@@ -62,16 +69,28 @@ pub async fn run_lock(paths: &[String], mode: OutputMode) -> Result<()> {
 /// Release an advisory lock on one or more files.
 pub async fn run_unlock(paths: &[String], force: bool, mode: OutputMode) -> Result<()> {
     let (mgr, owner) = setup().await?;
+    let authority = LockAuthority::DirectStorageAdvisory {
+        identity: owner.clone(),
+    };
     let mut results = Vec::new();
     let mut had_error = false;
 
     for path in paths {
         let rel = normalize_path(path);
-        let result = if force {
-            mgr.force_unlock(&rel).await
-        } else {
-            mgr.unlock(&rel, &owner).await
-        };
+        let result = crate::lfs::locking::mutate(&mgr, || async {
+            if force {
+                // The tagged CLI treats a missing path-only force release as complete.
+                // A captured ID uses the strict shared check instead.
+                match mgr.force_unlock(&rel).await {
+                    Ok(_) | Err(crab_lfs::LfsLockError::NotFound { .. }) => {}
+                    Err(error) => return Err(error.into()),
+                }
+            } else {
+                mgr.unlock_with_id(&rel, &authority, None).await?;
+            }
+            Ok(())
+        })
+        .await;
 
         match result {
             Ok(()) => {
@@ -133,6 +152,9 @@ pub async fn run_locks(
     limit: Option<usize>,
 ) -> Result<()> {
     let (mgr, current_owner) = setup().await?;
+    let authority = LockAuthority::DirectStorageAdvisory {
+        identity: current_owner.clone(),
+    };
     let mut records = mgr.list().await?;
 
     // Apply filters.
@@ -141,7 +163,7 @@ pub async fn run_locks(
     }
     if let Some(of) = owner_filter {
         if of == "self" {
-            records.retain(|r| r.owner == current_owner);
+            records.retain(|r| r.authority == authority);
         } else {
             records.retain(|r| r.owner == of);
         }
@@ -170,7 +192,7 @@ pub async fn run_locks(
     let max_owner = records.iter().map(|r| r.owner.len()).max().unwrap_or(0);
 
     for record in &records {
-        let own_marker = if record.owner == current_owner {
+        let own_marker = if record.authority == authority {
             "O"
         } else {
             " "
@@ -190,15 +212,15 @@ pub async fn run_locks(
 
 // --- Internals ---
 
-/// Build a `LockManager` from the repo's remote config and an S3 store.
-async fn setup() -> Result<(LockManager, String)> {
+/// Build a `LfsLockManager` from the repo's remote config and an S3 store.
+async fn setup() -> Result<(LfsLockManager, String)> {
     let cwd = std::env::current_dir()?;
     let url = crate::core::project_config::ProjectConfig::remote_url(&cwd)?;
     let parsed = crate::git::url::CrabUrl::parse(&url)?;
     let config = crate::core::config::Config::resolve_local().unwrap_or_default();
     let cancel = tokio_util::sync::CancellationToken::new();
     let store = crate::auth::build_repository_url_store(&config, &parsed, "lock", &cancel).await?;
-    let mgr = LockManager::native(store, &parsed.repo_path);
+    let mgr = LfsLockManager::native(store.into_storage(), &parsed.repo_path);
     let owner = resolve_owner()?;
 
     Ok((mgr, owner))

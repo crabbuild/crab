@@ -1,9 +1,9 @@
+use crate::cells::repository::RepositoryActor;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::{
     app::{self, Error, Result},
-    auth::Identity,
     cells::repository::{
         CaptureMergeEffects, CaptureMergeEffectsInput, CreatePull, CreatePullComment,
         CreatePullCommentInput, CreatePullCommentOutcome, CreatePullInput, CreatePullOutcome,
@@ -27,7 +27,7 @@ pub(super) use crate::cells::repository::{MergeMethod, PullState, ReviewState};
 #[serde(deny_unknown_fields)]
 pub(super) struct PullMerge {
     pub request_id: String,
-    pub author: Identity,
+    pub author: RepositoryActor,
     pub method: MergeMethod,
     pub pull_version: u64,
     pub base_oid: String,
@@ -45,7 +45,7 @@ pub(super) struct PullMerge {
 #[serde(deny_unknown_fields)]
 pub(super) struct PullReviewDecision {
     pub review: u64,
-    pub author: Identity,
+    pub author: RepositoryActor,
     pub state: ReviewState,
     pub commit_oid: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -58,7 +58,7 @@ pub(super) struct PullRequest {
     pub draft: bool,
     pub number: u64,
     pub request_id: String,
-    pub author: Identity,
+    pub author: RepositoryActor,
     pub title: String,
     pub body: String,
     pub state: PullState,
@@ -83,7 +83,7 @@ pub(super) struct PullRequest {
 #[serde(deny_unknown_fields)]
 pub(in crate::api) struct PullComment {
     pub number: u64,
-    pub author: Identity,
+    pub author: RepositoryActor,
     pub body: String,
     pub version: u64,
     pub created_at: u64,
@@ -94,7 +94,7 @@ pub(super) struct NewPullRequest {
     pub metadata: crate::cells::repository::collaboration::creation::Input,
     pub code_owner_requests: crate::cells::repository::review_requests::automatic::Plan,
     pub draft: bool,
-    pub author: Identity,
+    pub author: RepositoryActor,
     pub request_id: String,
     pub title: String,
     pub body: String,
@@ -106,7 +106,7 @@ pub(super) struct NewPullRequest {
 }
 
 pub(super) struct PullEdit {
-    pub actor: Identity,
+    pub actor: RepositoryActor,
     pub can_triage: bool,
     pub version: u64,
     pub title: Option<String>,
@@ -117,7 +117,7 @@ pub(super) struct PullEdit {
 }
 
 pub(super) struct NewPullReview {
-    pub author: Identity,
+    pub author: RepositoryActor,
     pub request_id: String,
     pub body: String,
     pub state: ReviewState,
@@ -137,7 +137,7 @@ impl PullRequest {
 }
 
 pub(super) struct NewPullMerge {
-    pub author: Identity,
+    pub author: RepositoryActor,
     pub request_id: String,
     pub method: MergeMethod,
     pub tested_candidate_oid: Option<String>,
@@ -219,7 +219,7 @@ pub(super) async fn create_pull(
         code_owner_requests: input.code_owner_requests,
         draft: input.draft,
         submission_id: submission_id(&input.request_id)?,
-        author: crate::cells::repository::RepositoryAuthor::from(&input.author),
+        author: input.author.clone(),
         title: input.title,
         body: input.body,
         base_ref: input.base_ref,
@@ -269,7 +269,7 @@ pub(super) async fn update_pull(
                 crate::app::mutation_identity()?,
                 UpdatePullInput {
                     number,
-                    actor: crate::cells::repository::RepositoryAuthor::from(&input.actor),
+                    actor: input.actor.clone(),
                     can_triage: input.can_triage,
                     version: input.version,
                     title: input.title,
@@ -349,7 +349,7 @@ pub(super) async fn create_comment(
     repo: &Repository,
     principal: &crate::auth::Principal,
     pull: u64,
-    author: Identity,
+    author: RepositoryActor,
     request_id: String,
     body: String,
 ) -> Result<PullComment> {
@@ -369,7 +369,7 @@ pub(super) async fn create_comment(
                     can_mark_duplicate: can_write,
                     pull,
                     submission_id: submission_id(&request_id)?,
-                    author: crate::cells::repository::RepositoryAuthor::from(&author),
+                    author: author.clone(),
                     body,
                 },
             )
@@ -389,7 +389,7 @@ pub(super) async fn update_comment(
     principal: &crate::auth::Principal,
     pull: u64,
     number: u64,
-    actor: Identity,
+    actor: RepositoryActor,
     version: u64,
     body: String,
 ) -> Result<PullComment> {
@@ -406,7 +406,7 @@ pub(super) async fn update_comment(
                         .principal
                         .can_write(repo.id),
                     key: PullChildKey { pull, number },
-                    actor: crate::cells::repository::RepositoryAuthor::from(&actor),
+                    actor: actor.clone(),
                     version,
                     body,
                 },
@@ -513,7 +513,7 @@ pub(super) async fn create_review(
                     review_teams: membership.review_teams,
                     pull,
                     submission_id: submission_id(&input.request_id)?,
-                    author: crate::cells::repository::RepositoryAuthor::from(&input.author),
+                    author: input.author.clone(),
                     body: input.body,
                     state: input.state,
                     commit_oid: input.commit_oid,
@@ -553,7 +553,7 @@ pub(super) async fn update_review(
     principal: &crate::auth::Principal,
     pull: u64,
     number: u64,
-    actor: Identity,
+    actor: RepositoryActor,
     version: u64,
     body: String,
 ) -> Result<crate::cells::repository::PullReviewRecord> {
@@ -570,7 +570,7 @@ pub(super) async fn update_review(
                         .principal
                         .can_write(repo.id),
                     key: PullChildKey { pull, number },
-                    actor: crate::cells::repository::RepositoryAuthor::from(&actor),
+                    actor: actor.clone(),
                     version,
                     body,
                 },
@@ -622,8 +622,19 @@ pub(super) async fn reserve_merge(
     created_at: u64,
     publication_plan: String,
 ) -> Result<PullMerge> {
-    let routed = crate::app::repository_cell(server, repo)?;
     let merge = to_merge(input, commit_oid.to_string(), created_at, publication_plan)?;
+    reserve_merge_record(server, repo, pull, merge)
+        .await
+        .map(from_merge)
+}
+
+async fn reserve_merge_record(
+    server: &Server,
+    repo: &Repository,
+    pull: u64,
+    merge: crate::cells::repository::PullMerge,
+) -> Result<crate::cells::repository::PullMerge> {
+    let routed = crate::app::repository_cell(server, repo)?;
     match crate::app::command_output(
         routed
             .client
@@ -634,12 +645,26 @@ pub(super) async fn reserve_merge(
             )
             .await,
     )? {
+        ReservePullMergeOutcome::Reserved(saved) => Ok(*saved),
         ReservePullMergeOutcome::Draft => Err(Error::DraftPull),
         ReservePullMergeOutcome::Archived => Err(Error::Archived),
-        ReservePullMergeOutcome::Reserved(merge) => Ok(from_merge(*merge)),
         ReservePullMergeOutcome::PullNotFound => Err(Error::NotFound),
         ReservePullMergeOutcome::RequestConflict => Err(Error::RequestConflict),
     }
+}
+
+pub(super) async fn require_saved_merge_reservation(
+    server: &Server,
+    repo: &Repository,
+    pull: u64,
+    record: &PullMerge,
+) -> Result<()> {
+    let merge = cell_merge(record)?;
+    let saved = reserve_merge_record(server, repo, pull, merge.clone()).await?;
+    if saved != merge {
+        return Err(Error::MergeConflict);
+    }
+    Ok(())
 }
 
 pub(super) async fn begin_merge(
@@ -740,17 +765,10 @@ fn merge_matches_cell(left: &crate::cells::repository::PullMerge, input: &NewPul
             == input.tested_candidate_oid.as_deref()
 }
 
-pub(super) fn from_author(value: crate::cells::repository::RepositoryAuthor) -> Identity {
-    Identity {
-        issuer: value.issuer,
-        subject: value.subject,
-        name: value.name,
-    }
-}
 fn from_merge(value: crate::cells::repository::PullMerge) -> PullMerge {
     PullMerge {
         request_id: Uuid::from_bytes(value.request_id).to_string(),
-        author: from_author(value.author),
+        author: value.author,
         method: value.method,
         pull_version: value.pull_version,
         base_oid: value.base_oid,
@@ -766,7 +784,7 @@ fn from_merge(value: crate::cells::repository::PullMerge) -> PullMerge {
 fn cell_merge(value: &PullMerge) -> Result<crate::cells::repository::PullMerge> {
     Ok(crate::cells::repository::PullMerge {
         request_id: submission_id(&value.request_id)?,
-        author: crate::cells::repository::RepositoryAuthor::from(&value.author),
+        author: value.author.clone(),
         method: value.method,
         pull_version: value.pull_version,
         base_oid: value.base_oid.clone(),
@@ -787,7 +805,7 @@ fn to_merge(
 ) -> Result<crate::cells::repository::PullMerge> {
     Ok(crate::cells::repository::PullMerge {
         request_id: submission_id(&input.request_id)?,
-        author: crate::cells::repository::RepositoryAuthor::from(&input.author),
+        author: input.author.clone(),
         method: input.method,
         pull_version: input.pull_version,
         base_oid: input.base_oid.clone(),
@@ -805,7 +823,7 @@ pub(super) fn from_pull(value: PullRecord) -> PullRequest {
         draft: value.draft,
         number: value.number,
         request_id: Uuid::from_bytes(value.create_submission_id).to_string(),
-        author: from_author(value.author),
+        author: value.author,
         title: value.title,
         body: value.body,
         state: value.state,
@@ -824,7 +842,7 @@ pub(super) fn from_pull(value: PullRecord) -> PullRequest {
             .into_iter()
             .map(|decision| PullReviewDecision {
                 review: decision.review,
-                author: from_author(decision.author),
+                author: decision.author,
                 state: decision.state,
                 commit_oid: decision.commit_oid,
                 comparison: decision.comparison,
@@ -840,7 +858,7 @@ pub(in crate::api) fn from_comment(
 ) -> PullComment {
     PullComment {
         number: value.number,
-        author: from_author(value.author),
+        author: value.author,
         body: value.body,
         version: value.version,
         created_at: value.created_at_ms,

@@ -23,7 +23,7 @@ use uuid::Uuid;
 
 use super::{
     AuthError, Authentication, Identity, Principal,
-    account_credentials::{Credential, Issuance, Issued, expired, manager},
+    account_credentials::{Credential, CredentialIssuer, Issuance, Issued, expired, manager},
     now_epoch,
 };
 use crate::{RepositoryAccess, server::Server};
@@ -193,8 +193,7 @@ impl Authentication {
 
     async fn create_s3_key(
         &self,
-        account: Uuid,
-        identity: &Identity,
+        issuer: &CredentialIssuer<'_>,
         request: CreateRequest,
     ) -> Result<Created, AuthError> {
         let derivation = self.s3_key.as_ref().ok_or(AuthError::Disabled)?;
@@ -211,7 +210,7 @@ impl Authentication {
             provisioning_revision,
         } = self
             .state
-            .issue::<StoredKey>(account, identity, &request.name, request.expires_in_days)
+            .issue::<StoredKey>(issuer, &request.name, request.expires_in_days)
             .await?;
         let salt: [u8; 32] = rand::random();
         let record = StoredKey {
@@ -265,8 +264,8 @@ struct Created {
 /// guarantees the state key their secrets derive from.
 async fn key_manager<'a>(
     server: &'a Server,
-    principal: &Principal,
-) -> Result<(&'a Authentication, Uuid, Identity), AuthError> {
+    principal: &'a Principal,
+) -> Result<(&'a Authentication, CredentialIssuer<'a>), AuthError> {
     if server.s3.is_none() {
         return Err(AuthError::Disabled);
     }
@@ -286,8 +285,11 @@ async fn list(
     State(server): State<Arc<Server>>,
     Extension(principal): Extension<Principal>,
 ) -> Result<Json<KeyList>, AuthError> {
-    let (auth, account, _) = key_manager(&server, &principal).await?;
-    let keys = auth.state.list_credentials::<StoredKey>(account).await?;
+    let (auth, issuer) = key_manager(&server, &principal).await?;
+    let keys = auth
+        .state
+        .list_credentials::<StoredKey>(issuer.account())
+        .await?;
     Ok(Json(KeyList {
         endpoint: server
             .s3
@@ -304,8 +306,8 @@ async fn create(
     Extension(principal): Extension<Principal>,
     Json(request): Json<CreateRequest>,
 ) -> Result<(StatusCode, Json<Created>), AuthError> {
-    let (auth, account, identity) = key_manager(&server, &principal).await?;
-    let created = auth.create_s3_key(account, &identity, request).await?;
+    let (auth, issuer) = key_manager(&server, &principal).await?;
+    let created = auth.create_s3_key(&issuer, request).await?;
     Ok((StatusCode::CREATED, Json(created)))
 }
 
@@ -314,10 +316,10 @@ async fn revoke(
     Extension(principal): Extension<Principal>,
     Path(access_key_id): Path<String>,
 ) -> Result<StatusCode, AuthError> {
-    let (auth, account, _) = key_manager(&server, &principal).await?;
+    let (auth, issuer) = key_manager(&server, &principal).await?;
     let id = parse_access_key_id(&access_key_id).ok_or(AuthError::Invalid)?;
     auth.state
-        .revoke_credential::<StoredKey>(account, id)
+        .revoke_credential::<StoredKey>(issuer.account(), id)
         .await?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -325,145 +327,217 @@ async fn revoke(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tests::http::Harness;
+    use axum::http::{HeaderMap, header};
 
     #[tokio::test]
-    async fn keys_keep_account_ownership_through_reload_listing_and_revocation() {
-        let store = crab_storage::Store::new(Arc::new(object_store::memory::InMemory::new()));
-        let mut auth = super::super::tests::shared_auth(store.clone());
-        auth.s3_key = Some([7; 32]);
-        let mut replica = super::super::tests::shared_auth(store);
-        replica.s3_key = auth.s3_key;
-        let account = Uuid::now_v7();
-        let other = Uuid::now_v7();
-        let identity = Identity {
-            issuer: auth.issuer().into(),
-            subject: "alice".into(),
-            name: "Alice".into(),
-        };
+    async fn browser_issued_credentials_keep_their_own_lifetime_ownership_and_revocation() {
+        let h = Harness::with_ci_key("issuance-s3").await;
+        let auth = h.server.auth.as_ref().unwrap();
+        let cookie = h.login().await;
+        let mut headers = HeaderMap::new();
+        headers.insert(header::COOKIE, cookie.parse().unwrap());
+        let principal = auth.principal(&headers).await;
+        let account = principal.account_id().unwrap();
+        let (_, issuer) = manager(&h.server, &principal).await.unwrap();
         let created = auth
             .create_s3_key(
-                account,
-                &identity,
+                &issuer,
                 CreateRequest {
-                    name: "S3 client".into(),
+                    name: "client".into(),
                     scope: Scope::Write,
-                    expires_in_days: None,
+                    expires_in_days: Some(90),
                 },
             )
             .await
             .unwrap();
-        let access_key = &created.summary.access_key_id;
-        let (secret, principal) = replica.s3_credential(access_key).await.unwrap().unwrap();
         assert_eq!(
-            (secret, principal.account_id()),
-            (created.secret_access_key, Some(account))
+            created.summary.expires_at - created.summary.created_at,
+            90 * 86400
         );
+        let (secret, verified) = auth
+            .s3_credential(&created.summary.access_key_id)
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(
-            replica
-                .state
+            (secret, verified.account_id()),
+            (created.secret_access_key.clone(), Some(account))
+        );
+        let id = parse_access_key_id(&created.summary.access_key_id).unwrap();
+        assert_eq!(
+            auth.state
                 .list_credentials::<StoredKey>(account)
                 .await
                 .unwrap()
                 .len(),
             1
         );
+        let other = Uuid::now_v7();
         assert!(
-            replica
-                .state
+            auth.state
                 .list_credentials::<StoredKey>(other)
                 .await
                 .unwrap()
                 .is_empty()
         );
-        let id = parse_access_key_id(access_key).unwrap();
-        replica
-            .state
+        auth.state
             .revoke_credential::<StoredKey>(other, id)
             .await
             .unwrap();
-        assert!(auth.s3_credential(access_key).await.unwrap().is_some());
-        replica
-            .state
+        assert!(
+            auth.s3_credential(&created.summary.access_key_id)
+                .await
+                .unwrap()
+                .is_some()
+        );
+        // A long-lived credential survives browser logout, but that browser can
+        // no longer issue another credential from its captured request authority.
+        auth.remove_session(principal.user_session().unwrap().session_key)
+            .await
+            .unwrap();
+        assert!(manager(&h.server, &principal).await.is_err());
+        assert!(matches!(
+            auth.create_s3_key(
+                &issuer,
+                CreateRequest {
+                    name: "client".into(),
+                    scope: Scope::Write,
+                    expires_in_days: Some(90)
+                }
+            )
+            .await,
+            Err(AuthError::AccountChanged)
+        ));
+        assert!(
+            auth.s3_credential(&created.summary.access_key_id)
+                .await
+                .unwrap()
+                .is_some()
+        );
+        auth.state
             .revoke_credential::<StoredKey>(account, id)
             .await
             .unwrap();
-        assert!(auth.s3_credential(access_key).await.unwrap().is_none());
+        assert!(
+            auth.s3_credential(&created.summary.access_key_id)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        h.close().await;
     }
 
     #[tokio::test]
-    async fn uuid_hold_revokes_s3_keys_across_issuers_while_provisioning_stays_scoped() {
-        let store = crab_storage::Store::new(Arc::new(object_store::memory::InMemory::new()));
-        let mut first = super::super::tests::shared_auth(store.clone());
-        let mut second = super::super::tests::shared_auth(store.clone());
-        let operator = super::super::tests::shared_auth(store);
-        first.s3_key = Some([7; 32]);
-        second.s3_key = first.s3_key;
-        second.config.issuer =
-            openidconnect::IssuerUrl::new("https://other.example".into()).unwrap();
-        let account = Uuid::now_v7();
-        let managed = super::super::accounts::Managed {
-            id: Uuid::now_v7(),
-            version: 1,
-            active: true,
-        };
-        first.apply_managed("first", managed).await.unwrap();
-        let mut keys = Vec::new();
-        for (auth, subject) in [(&first, "first"), (&second, "second")] {
-            let created = auth
-                .create_s3_key(
-                    account,
-                    &Identity {
-                        issuer: auth.issuer().into(),
-                        subject: subject.into(),
-                        name: "Alice".into(),
-                    },
-                    CreateRequest {
-                        name: "client".into(),
-                        scope: Scope::Write,
-                        expires_in_days: None,
-                    },
-                )
-                .await
-                .unwrap();
-            keys.push(created.summary.access_key_id);
+    async fn captured_browser_authority_cannot_mint_after_account_or_provisioning_reactivation() {
+        let h = Harness::with_ci_key("issuance-s3").await;
+        let auth = h.server.auth.as_ref().unwrap();
+        let managed_id = Uuid::now_v7();
+        let mut managed_version = 0;
+        for provisioning in [false, true] {
+            for after_manager in [false, true] {
+                let cookie = h.login().await;
+                let mut headers = HeaderMap::new();
+                headers.insert(header::COOKIE, cookie.parse().unwrap());
+                let principal = auth.principal(&headers).await;
+                let account = principal.account_id().unwrap();
+                let issuer = if after_manager {
+                    Some(manager(&h.server, &principal).await.unwrap().1)
+                } else {
+                    None
+                };
+                if provisioning {
+                    for active in [false, true] {
+                        managed_version += 1;
+                        auth.apply_managed(
+                            &principal.identity().unwrap().subject,
+                            super::super::accounts::Managed {
+                                id: managed_id,
+                                version: managed_version,
+                                active,
+                            },
+                        )
+                        .await
+                        .unwrap();
+                    }
+                } else {
+                    let current = auth.account_state(account).await.unwrap();
+                    let held = auth
+                        .set_account_suspended(account, current.revision, true)
+                        .await
+                        .unwrap();
+                    auth.set_account_suspended(account, held.revision, false)
+                        .await
+                        .unwrap();
+                }
+                if let Some(issuer) = issuer {
+                    assert!(
+                        matches!(
+                            auth.create_s3_key(
+                                &issuer,
+                                CreateRequest {
+                                    name: "client".into(),
+                                    scope: Scope::Write,
+                                    expires_in_days: Some(90)
+                                }
+                            )
+                            .await,
+                            Err(AuthError::AccountChanged)
+                        ),
+                        "provisioning={provisioning}"
+                    );
+                } else {
+                    assert!(
+                        matches!(
+                            manager(&h.server, &principal).await,
+                            Err(AuthError::Invalid)
+                        ),
+                        "provisioning={provisioning}"
+                    );
+                }
+                assert!(
+                    auth.state
+                        .list_credentials::<StoredKey>(account)
+                        .await
+                        .unwrap()
+                        .is_empty()
+                );
+            }
         }
-        first
-            .apply_managed(
-                "first",
-                super::super::accounts::Managed {
-                    version: 2,
-                    active: false,
-                    ..managed
+        // A newly authenticated browser pins the resumed revisions and can issue.
+        let cookie = h.login().await;
+        let mut headers = HeaderMap::new();
+        headers.insert(header::COOKIE, cookie.parse().unwrap());
+        let principal = auth.principal(&headers).await;
+        let (_, issuer) = manager(&h.server, &principal).await.unwrap();
+        let created = auth
+            .create_s3_key(
+                &issuer,
+                CreateRequest {
+                    name: "client".into(),
+                    scope: Scope::Write,
+                    expires_in_days: Some(90),
                 },
             )
             .await
             .unwrap();
-        assert!(first.s3_credential(&keys[0]).await.unwrap().is_none());
-        assert!(second.s3_credential(&keys[1]).await.unwrap().is_some());
-        let hold = operator
-            .set_account_suspended(account, 0, true)
-            .await
-            .unwrap();
-        assert!(second.s3_credential(&keys[1]).await.unwrap().is_none());
-        operator
-            .set_account_suspended(account, hold.revision, false)
-            .await
-            .unwrap();
-        first
-            .apply_managed(
-                "first",
-                super::super::accounts::Managed {
-                    version: 3,
-                    active: true,
-                    ..managed
-                },
-            )
-            .await
-            .unwrap();
-        assert!(first.s3_credential(&keys[0]).await.unwrap().is_none());
-        assert!(second.s3_credential(&keys[1]).await.unwrap().is_none());
+        assert!(
+            auth.s3_credential(&created.summary.access_key_id)
+                .await
+                .unwrap()
+                .is_some()
+        );
+        let account = principal.account_id().unwrap();
+        assert_eq!(
+            auth.state
+                .list_credentials::<StoredKey>(account)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        h.close().await;
     }
-
     #[test]
     fn access_key_ids_round_trip_only_in_canonical_form() {
         let id = Uuid::now_v7();

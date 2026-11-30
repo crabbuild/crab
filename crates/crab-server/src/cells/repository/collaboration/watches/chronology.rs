@@ -1,9 +1,10 @@
 use serde::{Deserialize, Serialize};
+use uuid::Uuid;
 
 use super::{
-    CLASS, Error, IdentityKey, Key, Mode, Read, Result, Subject, SubjectKind, SubscriptionOrigin,
-    SubscriptionReason, Transaction, discussions::DiscussionSubscription, identity_key, key_text,
-    subscription, thread_subscription,
+    CLASS, Error, Mode, Read, Result, Subject, SubjectKind, SubscriptionOrigin, SubscriptionReason,
+    Transaction, account_key, discussions::DiscussionSubscription, key_text, subscription,
+    thread_subscription,
 };
 
 pub(crate) const TIMED_PAGE: usize = 20;
@@ -27,7 +28,7 @@ fn prefix(actor: &str, kind: SubjectKind, reason: SubscriptionReason) -> String 
         SubscriptionReason::Assignment => "assignment",
         SubscriptionReason::Unknown => "unknown",
     };
-    format!("collaboration/v2/watches/order/{actor}/{kind}/{reason}/")
+    format!("collaboration/v3/watches/order/{actor}/{kind}/{reason}/")
 }
 
 fn stamp(at: u64, subject: Subject) -> String {
@@ -36,7 +37,7 @@ fn stamp(at: u64, subject: Subject) -> String {
 
 pub(super) fn update(
     context: &Transaction<'_>,
-    actor: Key,
+    actor: Uuid,
     subject: Subject,
     previous: Option<SubscriptionOrigin>,
     current: Option<SubscriptionOrigin>,
@@ -75,7 +76,7 @@ impl TimeBound {
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct TimedQuery {
-    pub actor: IdentityKey,
+    pub actor: Uuid,
     pub kind: Option<SubjectKind>,
     pub reason: Option<SubscriptionReason>,
     pub oldest: bool,
@@ -98,7 +99,7 @@ impl Read for ListTimedDiscussions {
     type Output = TimedPage;
 
     fn execute(context: &mut Transaction<'_>, input: TimedQuery) -> Result<TimedPage> {
-        let actor = identity_key(&input.actor)?;
+        let actor = account_key(input.actor)?;
         let digest = key_text(actor);
         let bound = input.bound.map(|bound| bound.key());
         let mut candidates = Vec::new();

@@ -643,6 +643,9 @@ async fn deliver(
     repo: &Repository,
     delivery: &Delivery,
 ) -> Result<Outcome> {
+    if !server.preparation.ready() {
+        return Err(Error::CellUnavailable);
+    }
     let (client, target): (&reqwest::Client, Url) = if let Some(raw) = &delivery.subscription.url {
         let Ok(url) = sender.validate_managed_url(raw) else {
             server.metrics.record_webhook_attempt(
@@ -826,7 +829,7 @@ async fn drain_with_stats(
 ) -> Result<QueueStatsOutput> {
     let cell = app::repository_cell(server, repo)?;
     for _ in 0..8 {
-        if server.cancellation.is_cancelled() {
+        if server.cancellation.is_cancelled() || !server.preparation.ready() {
             return Ok(QueueStatsOutput::default());
         }
         let Some(pending) =
@@ -852,7 +855,7 @@ async fn drain_with_stats(
         )?;
     }
     for _ in 0..8 {
-        if server.cancellation.is_cancelled() {
+        if server.cancellation.is_cancelled() || !server.preparation.ready() {
             break;
         }
         let cooled_down = sender.cooled_down_destinations(repo.id);

@@ -41,7 +41,7 @@ pub(crate) mod discovery;
 pub mod extension;
 pub mod fetch_filter;
 pub mod lifecycle;
-pub mod lock;
+pub(crate) mod locking;
 pub mod migrate;
 pub mod prune;
 pub(crate) mod publication;

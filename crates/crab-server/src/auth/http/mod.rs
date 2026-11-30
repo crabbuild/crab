@@ -424,6 +424,14 @@ async fn bind_email(
     {
         return Err(AuthError::Suspended);
     }
+    let consent = email::Consent::original(
+        &auth.configured_client_for_import()?,
+        IdentityKey {
+            issuer: identity.issuer.clone(),
+            subject: identity.subject.clone(),
+        },
+    )
+    .map_err(|error| AuthError::Authority(Box::new(app::Error::Cell(error))))?;
     let result = async {
         let cells = server.cells().ok_or(app::Error::CellUnavailable)?;
         app::command_output(
@@ -432,10 +440,8 @@ async fn bind_email(
                     Address::Directory,
                     app::mutation_identity()?,
                     Binding {
-                        identity: IdentityKey {
-                            issuer: identity.issuer.clone(),
-                            subject: identity.subject.clone(),
-                        },
+                        account,
+                        consent,
                         address: address.filter(|address| email::valid_address(address)),
                     },
                 )
@@ -754,6 +760,20 @@ pub(crate) async fn logout(
 }
 
 #[cfg(test)]
+mod check_accounts_tests;
+#[cfg(test)]
+mod issue_accounts_tests;
+#[cfg(test)]
+mod lfs_accounts_tests;
+#[cfg(test)]
 mod project_accounts_tests;
 #[cfg(test)]
+mod pull_accounts_tests;
+#[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod actor_preparation_tests;
+
+#[cfg(test)]
+mod cursor_accounts_tests;

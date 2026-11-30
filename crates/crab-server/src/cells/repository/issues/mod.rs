@@ -65,13 +65,14 @@ impl CreateIssue {
             return Ok(MutationResult::Rejected(CreateIssueOutcome::Archived));
         }
         lifecycle::ensure_ready(context)?;
-        validate_author(&input.author)?;
+        actors::ensure_ready(context)?;
+        actors::validate(&input.author)?;
         validate_title(&input.title)?;
         validate_body(&input.body, false)?;
         input.metadata.selection.validate()?;
         use crate::cells::repository::collaboration::{Subject, SubjectKind, creation};
         let payload_digest = if journal {
-            let payload_digest = issue_submission_digest(&input);
+            let payload_digest = issue_submission_digest(&input)?;
             let reservation = context.sql(&SqlBatch {
                 statements: vec![statement(
                     "SELECT payload_digest, issue_number FROM repository_issue_submissions WHERE request_id = ?",
@@ -102,7 +103,7 @@ impl CreateIssue {
                     ));
                 };
                 return Ok(MutationResult::Success(CreateIssueOutcome::Created(
-                    Box::new(issue_from_row(issue)?),
+                    Box::new(issue_from_row(context, issue)?),
                 )));
             }
             match input.metadata.resolve(
@@ -223,7 +224,8 @@ impl Mutation for CreateComment {
             return Ok(MutationResult::Rejected(CreateCommentOutcome::Archived));
         }
         validate_number(input.issue)?;
-        validate_author(&input.author)?;
+        actors::ensure_ready(context)?;
+        actors::validate(&input.author)?;
         validate_body(&input.body, true)?;
         let exists = context.sql(&SqlBatch {
             statements: vec![statement(
@@ -236,7 +238,7 @@ impl Mutation for CreateComment {
                 CreateCommentOutcome::IssueNotFound,
             ));
         }
-        let payload_digest = comment_submission_digest(&input);
+        let payload_digest = comment_submission_digest(&input)?;
         let reservation = context.sql(&SqlBatch {
             statements: vec![statement(
                 "SELECT payload_digest, comment_number FROM repository_comment_submissions WHERE issue_number = ? AND request_id = ?",
@@ -260,7 +262,7 @@ impl Mutation for CreateComment {
                 "repository comment submission has no comment row",
             ))?;
             return Ok(MutationResult::Success(CreateCommentOutcome::Created(
-                comment_from_row(comment)?,
+                comment_from_row(context, comment)?,
             )));
         }
         if collaboration::locks::blocked(
@@ -302,10 +304,12 @@ impl Mutation for CreateComment {
 pub(in crate::cells::repository) fn append_comment(
     context: &Transaction<'_>,
     issue: u64,
-    author: &RepositoryAuthor,
+    author: &RepositoryActor,
     body: &str,
     can_mark_duplicate: bool,
 ) -> crate::cells::Result<CommentRecord> {
+    actors::ensure_ready(context)?;
+    actors::validate(author)?;
     let now = timestamp(context.now_ms())?;
     let sequence = context.sql(&SqlBatch {
         statements: vec![
@@ -377,7 +381,8 @@ impl Mutation for UpdateIssue {
         lifecycle::ensure_ready(context)?;
         validate_number(input.number)?;
         validate_number(input.version)?;
-        validate_author(&input.actor)?;
+        actors::ensure_ready(context)?;
+        actors::validate(&input.actor)?;
         if input.title.is_none()
             && input.body.is_none()
             && input.state.is_none()
@@ -454,7 +459,7 @@ impl UpdateIssue {
                 .assignees
                 .as_ref()
                 .is_some_and(|value| value != &issue.assignees);
-        let author = same_author(&issue.author, &input.actor);
+        let author = issue.author.authority == input.actor.authority;
         if (input.title.is_some() || input.body.is_some()) && !(author || input.can_moderate)
             || (input.state.is_some() || input.state_reason.is_some())
                 && !(author || input.can_triage)
@@ -635,7 +640,7 @@ pub(in crate::cells::repository) fn close_linked_issue(
     context: &mut Transaction<'_>,
     number: u64,
     source: ClosingSource<'_>,
-    actor: &RepositoryAuthor,
+    actor: &RepositoryActor,
 ) -> crate::cells::Result<()> {
     let Some(issue) = GetIssue::execute(context, number)?.filter(|issue| issue.state == 0) else {
         return Ok(());
@@ -682,7 +687,8 @@ impl Mutation for UpdateComment {
         validate_number(input.key.issue)?;
         validate_number(input.key.number)?;
         validate_number(input.version)?;
-        validate_author(&input.actor)?;
+        actors::ensure_ready(context)?;
+        actors::validate(&input.actor)?;
         validate_body(&input.body, true)?;
         let current = context.sql(&SqlBatch {
             statements: vec![statement(
@@ -693,7 +699,7 @@ impl Mutation for UpdateComment {
         let Some(row) = current[0].rows.first() else {
             return Ok(MutationResult::Rejected(UpdateCommentOutcome::NotFound));
         };
-        let mut comment = comment_from_row(row)?;
+        let mut comment = comment_from_row(context, row)?;
         if collaboration::locks::blocked(
             context,
             Target::Issue {
@@ -703,7 +709,7 @@ impl Mutation for UpdateComment {
         )? {
             return Ok(MutationResult::Rejected(UpdateCommentOutcome::Locked));
         }
-        if !(same_author(&comment.author, &input.actor) || input.can_moderate) {
+        if !(comment.author.authority == input.actor.authority || input.can_moderate) {
             return Ok(MutationResult::Rejected(UpdateCommentOutcome::Forbidden));
         }
         if comment.version != input.version {
@@ -765,3 +771,6 @@ impl Mutation for UpdateComment {
         )))
     }
 }
+
+#[cfg(test)]
+mod tests;

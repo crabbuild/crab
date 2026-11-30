@@ -10,23 +10,26 @@ const MAX_DRAFT_BYTES: usize = 96 * 1024;
 #[serde(deny_unknown_fields)]
 pub(crate) struct Key {
     pub pull: u64,
-    pub actor: RepositoryAuthor,
+    pub actor: RepositoryActor,
 }
 
 impl Key {
-    fn path(&self) -> Result<String> {
+    fn address(&self) -> Result<actors::ActorAddress> {
         validate_number(self.pull)?;
-        validate_author(&self.actor)?;
-        let mut account = blake3::Hasher::new_derive_key("crab pending review account v1");
-        hash_text(&mut account, &self.actor.issuer);
-        hash_text(&mut account, &self.actor.subject);
-        Ok(format!(
-            "collaboration/v1/pulls/{:016x}/pending-reviews/{}",
-            self.pull,
-            account.finalize().to_hex()
-        ))
+        actors::validate(&self.actor)?;
+        Ok(actors::ActorAddress::PrivateOwner {
+            family: actors::PrivateFamily::PendingReview,
+            scope: actors::PrivateScope::Pull { pull: self.pull },
+            owner: self.actor.authority,
+        })
+    }
+    fn path(&self, context: &Transaction<'_>) -> Result<Option<String>> {
+        actors::load_location(context, &self.address()?)
     }
 }
+
+mod stored;
+use stored::{load, store};
 
 #[derive(Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -44,11 +47,14 @@ impl Read for Get {
     type Output = Option<Draft>;
 
     fn execute(context: &mut Transaction<'_>, key: Key) -> Result<Self::Output> {
-        let path = key.path()?;
+        let path = key.path(context)?;
         if load_pull_query(context, key.pull)?.is_none() {
             return Ok(None);
         }
-        Ok(Some(context.document(&path)?.unwrap_or_default()))
+        Ok(Some(match path {
+            Some(path) => load(context, &path, key.actor.authority)?,
+            None => Draft::default(),
+        }))
     }
 }
 
@@ -92,14 +98,15 @@ impl Mutation for Change {
 
     fn execute(context: &mut Transaction<'_>, input: EditInput) -> Result<MutationResult<Edited>> {
         use Edited as Outcome;
-        let path = input.key.path()?;
+        let path = input.key.path(context)?;
         if input.request_id.is_nil() || input.expected == Some(input.request_id) {
             return Err(Error::Invalid("invalid pending review submission ID"));
         }
-        let digest = blake3::hash(&serde_json::to_vec(&(&input.expected, &input.edit))?)
-            .to_hex()
-            .to_string();
-        let mut draft: Draft = context.document(&path)?.unwrap_or_default();
+        let digest = edit_digest(&input)?;
+        let mut draft = match &path {
+            Some(path) => load(context, path, input.key.actor.authority)?,
+            None => Draft::default(),
+        };
         if draft.version == Some(input.request_id) && draft.digest.as_deref() == Some(&digest) {
             return Ok(MutationResult::Success(Outcome::Saved(draft)));
         }
@@ -143,6 +150,7 @@ impl Mutation for Change {
                         return Ok(MutationResult::Rejected(Outcome::Conflict));
                     };
                     comment.submission_id = previous.submission_id;
+                    comment.author = previous.author.clone();
                     *previous = *comment;
                 } else {
                     if draft.comments.len() >= MAX_COMMENTS {
@@ -166,12 +174,16 @@ impl Mutation for Change {
         }
         draft.version = Some(input.request_id);
         draft.digest = Some(digest);
-        if serde_json::to_vec(&draft)?.len() > MAX_DRAFT_BYTES {
+        if stored::size(&draft)? > MAX_DRAFT_BYTES {
             return Ok(MutationResult::Rejected(Outcome::AtCapacity));
         }
         // Retain the version after removing the last comment. A delayed retry
         // from before a discard must never recreate that draft.
-        context.put_document(&path, &draft)?;
+        let path = match path {
+            Some(path) => path,
+            None => actors::allocate_location(context, &input.key.address()?)?,
+        };
+        store(context, &path, &draft)?;
         Ok(MutationResult::Success(Outcome::Saved(draft)))
     }
 }
@@ -229,18 +241,27 @@ impl Mutation for Submit {
         input: SubmitInput,
     ) -> Result<MutationResult<Submitted>> {
         use Submitted as Outcome;
-        let path = input.key.path()?;
+        let path = input.key.path(context)?;
         if input.request_id.is_nil() || input.request_id == input.expected {
             return Err(Error::Invalid("invalid pending review submission ID"));
         }
-        let receipt = format!("{path}/submissions/{}", input.request_id);
-        let fields = (input.expected, input.state, &input.body);
-        let content = if let Some(revision) = input.base_revision {
-            serde_json::to_vec(&(fields, revision))?
-        } else {
-            serde_json::to_vec(&fields)?
+        let Some(path) = path else {
+            return Ok(MutationResult::Rejected(Outcome::Conflict));
         };
-        let digest = blake3::hash(&content).to_hex().to_string();
+        let receipt = format!("{path}/submissions/{}", input.request_id);
+        let content = serde_json::to_vec(&(
+            input.key.actor.authority,
+            input.expected,
+            input.state,
+            &input.body,
+            input.base_revision,
+        ))?;
+        let digest = blake3::Hash::from_bytes(blake3::derive_key(
+            "crab pending review publish v2",
+            &content,
+        ))
+        .to_hex()
+        .to_string();
         if let Some(saved) = context.document::<Receipt>(&receipt)? {
             return Ok(if saved.digest == digest {
                 MutationResult::Success(Outcome::Published(saved.result))
@@ -248,7 +269,7 @@ impl Mutation for Submit {
                 MutationResult::Rejected(Outcome::RequestConflict)
             });
         }
-        let draft: Draft = context.document(&path)?.unwrap_or_default();
+        let draft = load(context, &path, input.key.actor.authority)?;
         let Some(first) = draft
             .comments
             .first()
@@ -309,7 +330,8 @@ impl Mutation for Submit {
             result: Published { review, threads },
         };
         context.put_document(&receipt, &saved)?;
-        context.put_document(
+        store(
+            context,
             &path,
             &Draft {
                 version: Some(input.request_id),
@@ -327,4 +349,34 @@ fn child_id(batch: Uuid, child: Uuid) -> [u8; 16] {
     let mut id = [0; 16];
     id.copy_from_slice(&digest.finalize().as_bytes()[..16]);
     id
+}
+
+fn edit_digest(input: &EditInput) -> Result<String> {
+    let edit = match &input.edit {
+        Edit::Remove(id) => serde_json::to_vec(&("remove", id))?,
+        Edit::Discard => serde_json::to_vec(&"discard")?,
+        Edit::Save { comment, replace } => serde_json::to_vec(&(
+            "save",
+            replace,
+            comment.pull,
+            comment.submission_id,
+            comment.author.authority,
+            &comment.body,
+            &comment.suggested_text,
+            &comment.base_oid,
+            &comment.head_oid,
+            &comment.path,
+            &comment.old_blob_oid,
+            &comment.new_blob_oid,
+            comment.side,
+            comment.start_line,
+            comment.end_line,
+        ))?,
+    };
+    let bytes = serde_json::to_vec(&(input.key.actor.authority, input.expected, edit))?;
+    Ok(
+        blake3::Hash::from_bytes(blake3::derive_key("crab pending review edit v2", &bytes))
+            .to_hex()
+            .to_string(),
+    )
 }

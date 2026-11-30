@@ -119,7 +119,7 @@ pub(super) async fn set(
     if visible.names.is_empty() && (request || !visible.owner) {
         return Err(Error::NotFound);
     }
-    let actor = app::actor(principal)?;
+    let actor = app::repository_actor(principal)?;
     let cell = app::repository_cell(server, repo)?;
     let result = app::command_output(
         cell.client
@@ -129,7 +129,7 @@ pub(super) async fn set(
                 TeamSelection {
                     pull,
                     version,
-                    actor: (&actor).into(),
+                    actor: actor.clone(),
                     team,
                     recipients,
                     routing,

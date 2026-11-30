@@ -101,9 +101,10 @@ impl Mutation for CreateLabel {
         if settings::archived(context)? {
             return Ok(MutationResult::Rejected(CreateLabelOutcome::Archived));
         }
-        validate_author(&input.author)?;
+        actors::ensure_ready(context)?;
+        actors::validate(&input.author)?;
         validate_label_fields(&input.name, &input.color, input.description.as_deref())?;
-        let payload_digest = label_submission_digest(&input);
+        let payload_digest = label_submission_digest(&input)?;
         let reservation = context.sql(&SqlBatch {
             statements: vec![statement(
                 "SELECT payload_digest, label_number FROM repository_label_submissions WHERE request_id = ?",
@@ -383,11 +384,10 @@ impl Read for ListLabels {
     }
 }
 
-fn label_submission_digest(input: &CreateLabelInput) -> blake3::Hash {
+fn label_submission_digest(input: &CreateLabelInput) -> crate::cells::Result<blake3::Hash> {
     let mut hasher = blake3::Hasher::new();
-    hasher.update(b"crab.repository.label-submission.v1\0");
-    hash_text(&mut hasher, &input.author.issuer);
-    hash_text(&mut hasher, &input.author.subject);
+    hasher.update(b"crab.repository.label-submission.v2\0");
+    actors::hash(&mut hasher, input.author.authority)?;
     hash_text(&mut hasher, &input.name);
     hash_text(&mut hasher, &input.color);
     match &input.description {
@@ -399,7 +399,7 @@ fn label_submission_digest(input: &CreateLabelInput) -> blake3::Hash {
             hasher.update(&[0]);
         }
     }
-    hasher.finalize()
+    Ok(hasher.finalize())
 }
 
 pub(in crate::cells::repository) fn label_from_row(

@@ -1,14 +1,24 @@
 use super::*;
+use crate::cells::repository::RepositoryActor;
 use crate::cells::repository::*;
 use crate::cells::{MutationIdentity, RepositoryCell};
 use crate::tests::server as fixtures;
 use uuid::Uuid;
 
-fn actor(name: &str) -> RepositoryAuthor {
-    RepositoryAuthor {
-        issuer: "https://identity.test".into(),
-        subject: name.into(),
-        name: name.into(),
+fn actor(name: &str) -> RepositoryActor {
+    RepositoryActor {
+        authority: crate::auth::ActorAuthority::Account {
+            account: uuid::Uuid::from_bytes(
+                blake3::hash(&serde_json::to_vec(name).unwrap()).as_bytes()[..16]
+                    .try_into()
+                    .unwrap(),
+            ),
+        },
+        attribution: RepositoryAuthor {
+            issuer: "https://identity.test".into(),
+            subject: name.into(),
+            name: name.into(),
+        },
     }
 }
 fn identity() -> MutationIdentity {
@@ -44,7 +54,7 @@ fn query(subject: Option<Subject>, before: Option<u64>, limit: u8) -> Query {
         limit,
     }
 }
-async fn page(cell: &RepositoryCell, input: Query) -> Page<Event> {
+async fn page(cell: &RepositoryCell, input: Query) -> Page<OwnedEvent> {
     cell.client
         .query::<ListActivity>(&cell.target, None, input)
         .await
@@ -88,11 +98,11 @@ async fn command_and_submission_replays_do_not_duplicate_activity() {
         events
             .items
             .iter()
-            .map(|event| (event.number, event.action.clone()))
+            .map(|event| (event.event.number, event.event.action.clone()))
             .collect::<Vec<_>>(),
         vec![(1, Action::Created)]
     );
-    assert_eq!(events.items[0].title, "Issue");
+    assert_eq!(events.items[0].event.title, "Issue");
     fixtures::close(&server).await;
 }
 
@@ -133,7 +143,7 @@ async fn state_and_content_changes_are_ordered_and_rejected_or_noop_edits_emit_n
         events
             .items
             .iter()
-            .map(|event| (event.number, event.action.clone()))
+            .map(|event| (event.event.number, event.event.action.clone()))
             .collect::<Vec<_>>(),
         vec![
             (
@@ -149,7 +159,7 @@ async fn state_and_content_changes_are_ordered_and_rejected_or_noop_edits_emit_n
             (1, Action::Created)
         ]
     );
-    assert_eq!(events.items[0].title, "Updated title");
+    assert_eq!(events.items[0].event.title, "Updated title");
     write::<ReplaceRepositoryLifecycle>(
         &cell,
         ReplaceRepositoryLifecycleInput {
@@ -192,7 +202,7 @@ async fn descending_subject_pages_remain_stable_when_new_events_arrive() {
         first
             .items
             .iter()
-            .map(|event| event.number)
+            .map(|event| event.event.number)
             .collect::<Vec<_>>(),
         vec![7, 6]
     );
@@ -211,17 +221,17 @@ async fn descending_subject_pages_remain_stable_when_new_events_arrive() {
     let mut numbers = first
         .items
         .iter()
-        .map(|event| event.number)
+        .map(|event| event.event.number)
         .collect::<Vec<_>>();
     let mut before = first.next;
     while before.is_some() {
         let next = page(&cell, query(Some(subject(1)), before, 2)).await;
-        numbers.extend(next.items.iter().map(|event| event.number));
+        numbers.extend(next.items.iter().map(|event| event.event.number));
         before = next.next;
     }
     assert_eq!(numbers, vec![7, 6, 5, 4, 3, 1]);
     let other = page(&cell, query(Some(subject(2)), None, 2)).await;
-    assert_eq!(other.items[0].number, 2);
+    assert_eq!(other.items[0].event.number, 2);
     assert_eq!(page(&cell, query(None, None, 50)).await.items.len(), 8);
     fixtures::close(&server).await;
 }
@@ -240,7 +250,7 @@ async fn concurrent_commands_get_unique_ordered_event_numbers() {
         events
             .items
             .iter()
-            .map(|event| event.number)
+            .map(|event| event.event.number)
             .collect::<Vec<_>>(),
         (1..=20).rev().collect::<Vec<_>>()
     );
@@ -321,7 +331,7 @@ async fn event_sequence_subject_index_and_receipts_survive_native_restart() {
         events
             .items
             .iter()
-            .map(|event| event.number)
+            .map(|event| event.event.number)
             .collect::<Vec<_>>(),
         vec![2, 1]
     );
@@ -494,8 +504,8 @@ async fn review_threads_replies_and_merge_completion_record_their_actual_targets
     }
     let events = page(&cell, query(None, None, 50)).await;
     assert_eq!(events.items.len(), 9);
-    assert_eq!(events.items[0].action, Action::Merged);
-    assert_eq!(events.items[1].action, Action::Resolved);
+    assert_eq!(events.items[0].event.action, Action::Merged);
+    assert_eq!(events.items[1].event.action, Action::Resolved);
     for target in [
         Target::Issue { number: 1 },
         Target::IssueComment {
@@ -513,7 +523,10 @@ async fn review_threads_replies_and_merge_completion_record_their_actual_targets
         },
     ] {
         assert!(
-            events.items.iter().any(|event| event.target == target),
+            events
+                .items
+                .iter()
+                .any(|event| event.event.target == target),
             "{target:?}"
         );
     }
@@ -521,7 +534,7 @@ async fn review_threads_replies_and_merge_completion_record_their_actual_targets
         events
             .items
             .iter()
-            .filter(|event| event.action == Action::Approved)
+            .filter(|event| event.event.action == Action::Approved)
             .count(),
         1
     );
@@ -570,7 +583,7 @@ async fn milestone_reassignment_emits_both_relationship_changes_once() {
         events
             .items
             .iter()
-            .map(|event| event.action.clone())
+            .map(|event| event.event.action.clone())
             .collect::<Vec<_>>(),
         vec![
             Action::MilestoneRemoved {
