@@ -332,10 +332,97 @@ mod tests {
             (StatusCode::OK, Some("ready"))
         );
         assert_eq!(
+            private.clone().oneshot(probe()).await.unwrap().status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        let issuer = h.server.auth.as_ref().unwrap().original_client().issuer();
+        let (status, registered) = crate::tests::http::management::request(
+            &h.server,
+            "POST",
+            "/internal/directory/accounts",
+            json!([{"issuer":issuer,"subject":"alice-id"}]),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{registered}");
+        let actor: uuid::Uuid = serde_json::from_value(registered["ids"][0].clone()).unwrap();
+        let connection = uuid::Uuid::now_v7();
+        let base = format!("/internal/directory/platform-connections/{connection}");
+        let (status, draft) = crate::tests::http::management::request(
+            &h.server,
+            "POST",
+            &format!("{base}/import"),
+            json!({"actor":actor,"expected_version":0,"name":"Original login","reason":"Prepare original sign-in before routing traffic"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{draft}");
+        let (status, progress) = crate::tests::http::management::request(
+            &h.server,
+            "POST",
+            "/internal/directory/identity-preparation",
+            json!({"actor":actor,"connection":connection,"connection_version":draft["version"],"reason":"Preserve the registered operator before login"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{progress}");
+        assert_eq!(progress["complete"], true);
+        let source_path = "/internal/accounts/original-source";
+        let (status, source) =
+            crate::tests::http::management::request(&h.server, "GET", source_path, json!(null))
+                .await;
+        assert_eq!(status, StatusCode::OK, "{source}");
+        let (status, qualified) = crate::tests::http::management::request(
+            &h.server,
+            "PUT",
+            source_path,
+            json!({"expected_source":source["source"],"expected_preparation_digest":source["preparation_digest"],"connection":connection,"actor":actor,"reason":"Qualify this physical original namespace","writers_drained":true}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{qualified}");
+        // A prepared Directory alone cannot certify repository owner domains.
+        // The public listener stays closed until their actual two-pass inventory.
+        assert_eq!(
+            private.clone().oneshot(probe()).await.unwrap().status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        crate::tests::storage::prepare_resources(&h.server, actor).await;
+        assert_eq!(
             private.oneshot(probe()).await.unwrap().status(),
             StatusCode::OK
         );
-        let cookie = h.login().await;
+        let (status, test) = crate::tests::http::management::request(
+            &h.server,
+            "POST",
+            &format!("{base}/test"),
+            json!({"actor":actor,"expected_version":0,"expected_draft_version":draft["version"],"reason":"Verify the configured provider before activation"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{test}");
+        let (callback, login_cookie) = h
+            .begin_connection_test(test["authorization_url"].as_str().unwrap())
+            .await;
+        let response = h
+            .http
+            .get(callback)
+            .header(axum::http::header::COOKIE, login_cookie)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(
+            !response
+                .headers()
+                .get_all(axum::http::header::SET_COOKIE)
+                .iter()
+                .any(|value| value.to_str().unwrap().starts_with("crab_session="))
+        );
+        let (status, activated) = crate::tests::http::management::request(
+            &h.server,
+            "POST",
+            &format!("{base}/activate"),
+            json!({"actor":actor,"expected_version":1,"test":test["test"],"reason":"Activate the verified original login"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{activated}");
+        let cookie = h.login_connection(connection).await;
         assert_eq!(h.json("/api/session", &cookie).await["authenticated"], true);
         h.close().await;
     }

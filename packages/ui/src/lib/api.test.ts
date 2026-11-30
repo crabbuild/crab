@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
+  abortSharedRequests,
   displayHex,
   endpoint,
   parentHex,
@@ -187,4 +188,41 @@ it("null error bodies keep their HTTP status and session refresh behavior", asyn
     });
   }
   expect(expired).toHaveBeenCalledOnce();
+});
+
+it("a changed session retires old shared transports without evicting the new owner's read", async () => {
+  const pending: Array<{
+    signal: AbortSignal;
+    resolve: (response: Response) => void;
+  }> = [];
+  const fetchMock = vi.fn(
+    (_url: string, init: RequestInit) =>
+      new Promise<Response>((resolve, reject) => {
+        const signal = init.signal!;
+        pending.push({ signal, resolve });
+        signal.addEventListener("abort", () => reject(signal.reason), {
+          once: true,
+        });
+      }),
+  );
+  vi.stubGlobal("fetch", fetchMock);
+  const first = request("/api/personal-work", new AbortController().signal);
+  const firstFailure = expect(first).rejects.toMatchObject({
+    name: "AbortError",
+  });
+  abortSharedRequests();
+  expect(pending[0].signal.aborted).toBe(true);
+  const second = request("/api/personal-work", new AbortController().signal);
+  await firstFailure;
+  const sibling = request("/api/personal-work", new AbortController().signal);
+  expect(fetchMock).toHaveBeenCalledTimes(2);
+  pending[1].resolve(
+    new Response(JSON.stringify({ items: ["current owner"] })),
+  );
+  await expect(second).resolves.toMatchObject({
+    data: { items: ["current owner"] },
+  });
+  await expect(sibling).resolves.toMatchObject({
+    data: { items: ["current owner"] },
+  });
 });

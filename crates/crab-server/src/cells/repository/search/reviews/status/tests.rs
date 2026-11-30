@@ -581,6 +581,18 @@ async fn merged_source_heads_survive_branch_deletion_and_explicit_bounded_prepar
         bypass_rulesets: Vec::new(),
         tested_candidate: false,
     };
+    let ReservePullMergeOutcome::Reserved(saved) = write::<ReservePullMerge>(
+        &cell,
+        ReservePullMergeInput {
+            pull: 1,
+            merge: merge.clone(),
+        },
+    )
+    .await
+    else {
+        panic!("merge reservation rejected");
+    };
+    assert_eq!(*saved, merge);
     for transition in [PullMergeTransition::Begin, PullMergeTransition::Complete] {
         assert!(matches!(
             write::<TransitionPullMerge>(

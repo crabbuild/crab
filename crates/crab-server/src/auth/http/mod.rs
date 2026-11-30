@@ -92,7 +92,7 @@ async fn runtime(auth: &Authentication, connection: Uuid) -> Result<RuntimeSnaps
 fn browser_failure(error: AuthError) -> Response {
     let code = match error {
         AuthError::Disabled => "connection_unavailable",
-        AuthError::Invalid | AuthError::Verification(_) => "sign_in_failed",
+        AuthError::Suspended | AuthError::Invalid | AuthError::Verification(_) => "sign_in_failed",
         error => return error.into_response(),
     };
     Redirect::to(&format!("/-/sign-in?auth_error={code}")).into_response()

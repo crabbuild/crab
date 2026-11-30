@@ -113,23 +113,32 @@ async fn retained_credentials_cannot_borrow_grants_when_their_account_row_is_mis
         h.json("/api/session", &cookie).await["authenticated"],
         false
     );
-    for path in [
-        route,
-        "/api/repos",
-        "/api/personal-access-tokens",
-        "/api/s3-access-keys",
+    // A retired session receives the ordinary anonymous representation:
+    // membership stays hidden while the public-only catalog remains readable.
+    for (path, expected) in [
+        (route, StatusCode::NOT_FOUND),
+        ("/api/repos", StatusCode::OK),
+        ("/api/personal-access-tokens", StatusCode::UNAUTHORIZED),
+        ("/api/s3-access-keys", StatusCode::UNAUTHORIZED),
     ] {
-        assert_eq!(
-            h.http
-                .get(format!("{}{path}", h.origin))
-                .header(header::COOKIE, &cookie)
-                .send()
-                .await
-                .unwrap()
-                .status(),
-            StatusCode::UNAUTHORIZED,
-            "{path}"
-        );
+        let response = h
+            .http
+            .get(format!("{}{path}", h.origin))
+            .header(header::COOKIE, &cookie)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), expected, "{path}");
+        if path == "/api/repos" {
+            let public: Value = response.json().await.unwrap();
+            let repositories = public["repositories"].as_array().unwrap();
+            assert!(!repositories.is_empty());
+            assert!(
+                repositories
+                    .iter()
+                    .all(|repo| repo["visibility"] == "public")
+            );
+        }
     }
     assert_eq!(
         h.write(

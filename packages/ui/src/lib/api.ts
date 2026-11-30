@@ -181,6 +181,13 @@ type InFlightRequest = {
 
 const inFlightRequests = new Map<string, InFlightRequest>();
 
+// Session ownership changes must fence pending reads before new consumers mount.
+// Same-owner requests retain their existing coalescing and abort behavior.
+export function abortSharedRequests() {
+  for (const request of inFlightRequests.values()) request.controller.abort();
+  inFlightRequests.clear();
+}
+
 function requestKey(url: string) {
   try {
     const parsed = new URL(url, "http://crab.local");

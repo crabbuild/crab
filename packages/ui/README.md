@@ -8,6 +8,11 @@ For implicit current-account reads, pass `privateRequest` as the loader to
 Fragment resets component state but does not partition the global pending transport,
 so the default shared loader can still deliver another account's in-flight response.
 
+The session owner invalidates shared pending reads before accepting a changed
+account/session scope, and resets the read subtree with that accepted snapshot.
+Command recovery stays outside this reset; an unchanged session refresh preserves
+both controls and same-owner request coalescing.
+
 Use **Manage filters** in Notifications to name a view and save its repository,
 organization, reason, notification type, and original author. Saved filters
 follow your account across sessions and use current repository access.

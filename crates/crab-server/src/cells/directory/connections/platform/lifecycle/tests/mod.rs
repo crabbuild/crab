@@ -634,7 +634,9 @@ async fn tested_active_snapshot_and_exact_command_receipts_survive_native_restar
 #[tokio::test(flavor = "multi_thread")]
 async fn github_activation_binds_exact_endpoints_and_opaque_mounted_secret_version() {
     let runtime = runtime::TestRuntime::start("127.0.0.1:8788".parse().unwrap()).await;
-    let (actor, connection, _) = initialize(&runtime.client).await;
+    let (actor, _, _) = initialize(&runtime.client).await;
+    // Protocol is immutable per UUID; this provider needs a separate draft.
+    let connection = Uuid::now_v7();
     let endpoints = crate::GitHubConfig::default();
     let client = ClientConfig::GitHub {
         issuer: "https://github.com".into(),
@@ -650,7 +652,7 @@ async fn github_activation_binds_exact_endpoints_and_opaque_mounted_secret_versi
             super::super::Change {
                 actor,
                 connection,
-                expected_version: 1,
+                expected_version: 0,
                 name: "Platform GitHub".into(),
                 client: client.clone(),
                 reason: "Test GitHub registration".into(),
@@ -658,7 +660,7 @@ async fn github_activation_binds_exact_endpoints_and_opaque_mounted_secret_versi
         )
         .await
         .unwrap();
-    let mut input = tested(actor, connection, client, 0, 2);
+    let mut input = tested(actor, connection, client, 0, 1);
     input.evidence.secret_version = Some([7; 32]);
     input.evidence.capabilities = ProtocolCapabilities::GitHub;
     input.evidence.endpoints = EffectiveEndpoints::GitHub {

@@ -45,7 +45,20 @@ async fn patch(h: &Harness, path: &str, value: Value) -> reqwest::Response {
 }
 
 async fn assert_sign_in_blocked(h: &Harness) {
+    use crate::cells::{Address, directory::GetDirectoryRevision};
+    use std::sync::atomic::Ordering;
+
+    let cells = h.server.cells().unwrap();
+    let revision = async || {
+        cells
+            .query::<GetDirectoryRevision>(Address::Directory, None, ())
+            .await
+            .unwrap()
+            .output
+    };
+    let before = revision().await;
     let (callback, cookie) = h.start_login().await;
+    let exchanges = h.provider.exchanges.load(Ordering::SeqCst);
     let rejected = h
         .http
         .get(callback)
@@ -53,10 +66,21 @@ async fn assert_sign_in_blocked(h: &Harness) {
         .send()
         .await
         .unwrap();
+    assert_eq!(rejected.status(), StatusCode::SEE_OTHER);
     assert_eq!(
         rejected.headers()[header::LOCATION],
-        "/?auth_error=sign_in_failed"
+        "/-/sign-in?auth_error=sign_in_failed"
     );
+    let session_cookie = format!("{}=", h.server.auth.as_ref().unwrap().cookie_name(false));
+    assert!(
+        !rejected
+            .headers()
+            .get_all(header::SET_COOKIE)
+            .iter()
+            .any(|value| { value.to_str().unwrap().starts_with(&session_cookie) })
+    );
+    assert_eq!(h.provider.exchanges.load(Ordering::SeqCst), exchanges + 1);
+    assert_eq!(revision().await, before);
 }
 
 async fn git_token(h: &Harness, cookie: &str) -> String {

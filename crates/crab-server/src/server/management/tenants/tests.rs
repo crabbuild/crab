@@ -439,19 +439,23 @@ async fn platform_import_preserves_references_and_separates_customer_connection_
         assert_eq!(status, StatusCode::OK, "{audit}");
         assert_eq!(audit["items"].as_array().unwrap().len(), 1);
         let preparation_path = "/internal/directory/identity-preparation";
-        let (status, untouched) = request(server, "GET", preparation_path, Value::Null).await;
-        assert_eq!((status, untouched), (StatusCode::OK, Value::Null));
+        let original_connection = harness.initial_connection().await.connection;
+        let (status, original) = request(server, "GET", preparation_path, Value::Null).await;
+        assert_eq!(status, StatusCode::OK, "{original}");
+        assert_eq!(original["complete"], true);
+        assert_eq!(original["connection"], json!(original_connection));
+        assert_ne!(original_connection, connection);
         let preparation = json!({"actor":actor,"connection":connection,"connection_version":1,"reason":"Copy retained accounts before the coordinated identity cutover"});
         let mut stale = preparation.clone();
         stale["connection_version"] = json!(2);
         let (status, _) = request(server, "POST", preparation_path, stale).await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
-        let (status, progress) = request(server, "POST", preparation_path, preparation).await;
-        assert_eq!(status, StatusCode::OK, "{progress}");
-        assert_eq!(progress["complete"], true);
-        assert_eq!(progress["connection"], json!(connection));
+        // Importing metadata cannot reassign the already prepared original
+        // namespace or replace the exact connection recorded by the fixture.
+        let (status, conflict) = request(server, "POST", preparation_path, preparation).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{conflict}");
         let (status, observed) = request(server, "GET", preparation_path, Value::Null).await;
-        assert_eq!((status, observed), (StatusCode::OK, progress));
+        assert_eq!((status, observed), (StatusCode::OK, original));
         let bob_binding = server
             .cells()
             .unwrap()
@@ -459,7 +463,7 @@ async fn platform_import_preserves_references_and_separates_customer_connection_
                 Address::Directory,
                 None,
                 crate::cells::directory::identities::Identity {
-                    connection,
+                    connection: original_connection,
                     identity: IdentityKey {
                         issuer: issuer.clone(),
                         subject: if github { "7777" } else { "bob-id" }.into(),

@@ -3,7 +3,7 @@
 Status: Phase 0/1 and implemented Phase 2 platform runtime under qualification; later phases pending. Date: 2026-11-30. See the [delivery evidence](crab-server-identity-progress.md)
 for implemented boundaries, receipts and open gates.
 Design baseline: `origin/crab-v2` at `e72221ba78aaf07b940817321bcc16788fa73cac`.
-Current implementation checkpoint: `e82aadeb3fa9def38ac513db7698f1bc9564d982`.
+Initial Phase 2 implementation checkpoint: `e82aadeb3fa9def38ac513db7698f1bc9564d982`.
 Contract: [authentication and authorization design](crab-server-identity.md).
 
 This plan defines delivery of self-hosted enterprise identity and managed
@@ -13,10 +13,13 @@ login/linking are implemented in the current source. Required qualification is
 still open; neither Phase 1 completion nor enterprise support is established.
 Tenant-owned login, scoped SCIM and managed service delivery remain later work.
 
-The current bootstrap test build and canonical Rust contract export passed, as
-did full UI typecheck/build, formatting, 16 request/navigation unit tests and 23 focused
-mocked-HTTP browser cases. Final native and embedded-browser qualification of
-the combined source has not run. Keep executable receipts in the
+The bootstrap test build and canonical Rust contract export passed. The first
+complete combined run recorded 906 passing, 13 failing and 64 ignored cases;
+its member-editor and private issue-view native browser journeys passed.
+Successors correct browser denial handling, explicit fixture prerequisites and
+session-bound read ownership. The integrated UI successor passed 58 focused
+mocked-HTTP browser cases, 25 units, typecheck, formatting and its production
+build. Combined native and embedded-browser qualification remains open. Keep executable receipts in the
 [delivery evidence](crab-server-identity-progress.md), separate from implementation
 and planned acceptance below.
 

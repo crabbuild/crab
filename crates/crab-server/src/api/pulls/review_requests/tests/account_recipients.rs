@@ -58,7 +58,22 @@ async fn qualified_recipient(h: &Harness) -> Uuid {
             .output,
         [None]
     );
-    h.choose_username(&cookie, "qualified-recipient").await;
+    let profile: Value = h
+        .write(
+            Method::POST,
+            "/api/profile",
+            &cookie,
+            json!({"request_id":Uuid::now_v7(),"handle":"qualified-recipient","name":"Qualified recipient"}),
+        )
+        .await
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(profile["id"], json!(account));
+    assert_eq!(profile["handle"], "qualified-recipient");
+    assert_eq!(profile["name"], "Qualified recipient");
     account
 }
 

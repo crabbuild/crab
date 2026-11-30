@@ -74,10 +74,11 @@ establishes supported tenant SSO or deployment readiness.
 
 Repository roles are Read, Triage, Moderate, Write, Maintain and Admin.
 Organization Owner and team Maintainer are different authority families.
-Direct catalog members currently store a bare subject, with the global issuer
-supplied by request policy. Roster and reviewer paths also assume that issuer.
+At the design baseline, direct catalog members stored a bare subject, with the
+global issuer supplied by request policy. Roster and reviewer paths also assumed
+that issuer.
 Changing only the provider configuration cannot support multiple issuers safely.
-The staged replacement keeps `[auth]` as canonical application origin, persistent
+The implemented replacement keeps `[auth]` as canonical application origin, persistent
 key/SCIM references and exact original-client migration metadata. Native drafts
 select no runtime authority until an actual purpose-bound provider test and
 revision-bound activation. Connections use distinct UUID callback paths; sessions
@@ -91,7 +92,8 @@ OIDC sessions last no longer than ID-token expiry or eight hours; sessions
 carrying groups have a fifteen-minute ceiling. GitHub sessions last up to eight
 hours. Provider refresh tokens are not retained. Back-channel logout revokes
 matching browser sessions and their derived Git tokens; PAT/S3 lifecycle checks
-are separate. SCIM account revision changes retire existing user credentials.
+are separate. Original-client SCIM revision changes retire credentials carrying that source;
+UUID-global operator suspension remains independent.
 
 SCIM currently bounds each User/Group directory to 4,096 resources and 8 MiB;
 groups hold up to 1,000 direct users. Group sync does not enroll organization

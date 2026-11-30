@@ -580,20 +580,11 @@ async fn read_only_link_results_survive_proof_retirement_and_chosen_request_ids_
     else {
         panic!("other account registration refused")
     };
-    let mut second = first.clone();
-    second.initiator = ExistingIdentity {
-        binding: other.clone(),
-        connection: f.target.digest().unwrap(),
-    };
-    second.step_up = second.initiator.clone();
-    second.target = Identity {
-        connection: f.source.connection,
-        identity: IdentityKey {
-            issuer: f.source.evidence.client.issuer().into(),
-            subject: "other-added-identity".into(),
-        },
-    };
-    second.target_connection = f.source.digest().unwrap();
+    // Each account brings its own qualified source proof, while the chosen
+    // request UUID deliberately matches to exercise account-scoped receipts.
+    let mut second = input_for(client, &f.target, &f.source, &other).await;
+    second.request = first.request;
+    second.target.identity.subject = "other-added-identity".into();
     let two = write::<LinkVerified>(client, second.clone()).await;
     let Outcome::Applied { binding, .. } = &two else {
         panic!("other account link refused")

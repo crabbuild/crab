@@ -1,12 +1,13 @@
 use crate::{
     app,
-    auth::Principal,
+    auth::{ActorAuthority, Principal},
     cells::{
         Address,
-        directory::GetDirectoryRevision,
+        directory::{GetDirectoryRevision, IdentityKey, LookupAccounts},
         repository::{
             CreateIssue, CreateIssueInput, CreatePull, CreatePullInput, CreatePullReview,
-            CreatePullReviewInput, CreatePullReviewOutcome, GetIssue, GetPull, ReviewState,
+            CreatePullReviewInput, CreatePullReviewOutcome, GetIssue, GetPull, RepositoryActor,
+            RepositoryAuthor, ReviewState,
         },
     },
     tests::http::Harness,
@@ -60,7 +61,30 @@ async fn registered_local_handles_find_authors_commenters_and_reviewers_after_pu
     .await
     .error_for_status()
     .unwrap();
-    let alice = h.repository_actor("alice-id", "Alice").await;
+    // Local has no provider connection. Read the separately seeded human UUID;
+    // its pull must stay distinct from the Local authority that reviews it.
+    let accounts = cells
+        .query::<LookupAccounts>(
+            Address::Directory,
+            None,
+            vec![IdentityKey {
+                issuer: h.provider.issuer.clone(),
+                subject: "alice-id".into(),
+            }],
+        )
+        .await
+        .unwrap()
+        .output;
+    let alice = RepositoryActor {
+        authority: ActorAuthority::Account {
+            account: accounts[0].unwrap(),
+        },
+        attribution: RepositoryAuthor {
+            issuer: h.provider.issuer.clone(),
+            subject: "alice-id".into(),
+            name: "Alice".into(),
+        },
+    };
     cells
         .command::<CreatePull>(
             repo,

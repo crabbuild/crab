@@ -47,14 +47,44 @@ Rust 1.99.1. Exact offending source regions/types and locked macro dependencies
 match the integrated base. No dependency override or lint suppression was added.
 Formatting and diff whitespace checks pass.
 
-The next gate rebuilds the final combined native executable after the new UI
+The first final-artifact run at `acd4aaee835` rebuilt all three library test
+targets in 330.977s and the server executable test target in 189.622s. It recorded
+**906 passed, 13 failed and 64 ignored** across 983 unique selected cases, with
+all source and embedded inputs unchanged. The server test executable SHA-256 is
+`f895a1273d35f6dba20530ea2791e5c7f9ae17becf45b58a1fa40e58fcc1972a`.
+The member-editor and private issue-view embedded browser journeys passed. The
+linking browser completed fresh OIDC proof, GitHub linking/sign-in and its actual
+native label write; its final assertion incorrectly assumed no seeded labels.
+The normal product build was not run because the selected tests had failures.
+
+The successor restores safe browser redirects for suspended accounts while
+retaining API denials and native guards. Fixture corrections use actual scoped
+source proof, immutable connection protocol, private preparation, reserved merge
+intent, explicit profile names, Local authority and seeded label baselines.
+A separate controlled UI review reproduced old repository, issue, organization
+and work responses crossing accepted account/session changes. The correction
+accepts the session snapshot and read generation together, cancels shared reads
+before exposing changed scope and resets read state; Project/Team command owners
+retain their exact account-bound recovery. Its isolated source-copy proof passed
+58 browser cases, 25 units, full typecheck, formatting and production build.
+Integrated checkout validation also passed: 58/58 focused mocked-HTTP browser
+cases in 118.131s, 25 units, full typecheck, formatting and a production UI build
+in 15.951s. All 488 UI source/config/contract/SVG inputs stayed unchanged; the
+408 rebuilt asset files remained unchanged after the build. Canonical contracts
+still have SHA-256
+`fd6fa914224f0683691a6c43ff7e215b8a42c47cd4e319278db5689a8c36302b`.
+The new embedding and native execution remain required; these UI results do not
+qualify live providers.
+
+The next gate rebuilds the combined native executable after the corrected UI
 bundle. It must run lifecycle, account/tenant availability, all auth/provider/link
 and SCIM-source tests, retained catalog/actor/import/email/watch/LFS conversion,
 review/queue/search/release ownership, Project retry and canonical contracts
-alongside the affected HTTP consumers. Three explicit embedded browser journeys
-cover member grant/write/revoke, private issue-view persistence/isolation and
-fresh-OIDC-to-GitHub linking followed by GitHub sign-in to the same account,
-profile, grant and actual repository write. Current-source native execution,
+alongside the affected HTTP consumers. Five explicit embedded browser journeys cover member grant/write/revoke,
+private issue-view persistence/isolation, fresh-OIDC-to-GitHub linking followed
+by GitHub sign-in to the same account/profile/grant and an actual repository
+write, organization invitation/consent/removal, and native Project conflict,
+account isolation and exact retry/history. Current-source native execution,
 those browser journeys and the final normal product build remain pending.
 Earlier binaries do not qualify this checkpoint. Seeded durable interruption
 cases and the actor suite's real restart/lost-reply proof do not establish an

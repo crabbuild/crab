@@ -10,6 +10,48 @@ use super::wait_for_state;
 use crate::tests::http::Harness;
 use crate::tests::{git::git as run_git, git::success as git, git_host::GitHost};
 
+#[tokio::test]
+async fn local_mirror_refuses_to_retain_a_token_without_a_state_key() {
+    let h = Harness::local().await;
+    assert!(h.server.auth.is_none());
+    let catalog = h.server.catalog().unwrap();
+    let before = catalog.load().await.unwrap();
+    let request = Uuid::now_v7();
+    let refused = h
+        .write(
+            Method::POST,
+            "/api/imports/git",
+            "",
+            json!({
+                "request_id": request,
+                "source": format!("{}/source.git", h.origin),
+                "owner": "team",
+                "name": "mirror",
+                "mirror": true,
+                "token": "fixture-secret",
+            }),
+        )
+        .await;
+    assert_eq!(refused.status(), StatusCode::BAD_REQUEST);
+    let body: Value = refused.json().await.unwrap();
+    assert_eq!(body["error"]["code"], "invalid_request");
+    assert_eq!(
+        body["error"]["message"],
+        "Mirroring a private source needs auth.state_key_file to protect its token"
+    );
+    assert_eq!(catalog.load().await.unwrap(), before);
+    assert_eq!(
+        h.http
+            .get(format!("{}/api/imports/git/{request}", h.origin))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    h.close().await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn pull_mirror_follows_its_upstream_and_refuses_every_other_write() {
     crate::tests::server::init_test_tracing();
@@ -27,35 +69,18 @@ async fn pull_mirror_follows_its_upstream_and_refuses_every_other_write() {
     git(&source, &["tag", "-a", "v1", "-m", "Release one"]).await;
     let host = GitHost::serve(sources.path()).await;
 
-    let request = |mirror: bool, token: Option<&str>| {
-        json!({
-            "request_id": Uuid::now_v7(),
-            "source": host.url("source"),
-            "owner": "team",
-            "name": "mirror",
-            "mirror": mirror,
-            "token": token,
-        })
-    };
-    let refused = h
-        .write(
-            Method::POST,
-            "/api/imports/git",
-            &cookie,
-            request(true, Some("fixture-secret")),
-        )
-        .await;
-    assert_eq!(
-        refused.status(),
-        StatusCode::BAD_REQUEST,
-        "without auth.state_key_file a mirror cannot keep a source token"
-    );
     let started = h
         .write(
             Method::POST,
             "/api/imports/git",
             &cookie,
-            request(true, None),
+            json!({
+                "request_id": Uuid::now_v7(),
+                "source": host.url("source"),
+                "owner": "team",
+                "name": "mirror",
+                "mirror": true,
+            }),
         )
         .await;
     assert_eq!(started.status(), StatusCode::ACCEPTED);

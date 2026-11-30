@@ -42,7 +42,7 @@ and migration limitations.
    turns S3 off with `s3_access` in its repository policy, which admission
    reads as `app::Membership::s3_access`.
 3. `crates/crab-server/src/app.rs` — `admit / repository`: request repository/principal boundary and error mapping.
-4. `crates/crab-server/src/auth/mod.rs` — `Authentication`: identity and configuration; `auth/principal/` owns account-bound credentials and credential ceilings; `auth/state/` owns durable sessions, `auth/http/mod.rs` owns login/session endpoints, and `auth/transport.rs` bounds provider requests.
+4. `crates/crab-server/src/auth/mod.rs` — `Authentication`: identity and configuration; `auth/principal/` owns account-bound credentials and credential ceilings; `auth/state/` owns durable sessions, `auth/http/mod.rs` owns login/session endpoints, and `auth/connections/provider/` bounds provider requests.
    `auth/personal_tokens/` owns account-bound personal access tokens for
    GitHub clients: issue, list, and revoke from a browser session only, and
    verification against the account revision pinned at issuance. Tokens
@@ -55,7 +55,7 @@ and migration limitations.
    account UUID index, issuance, and revocation both families share. Session and
    PAT/S3 records now retain that UUID; Git credentials pin their parent account.
    UUID-global operator holds and qualified original-client provisioning each
-   have fresh revision checks; v2 credentials pin both and retire old issuance.
+   have fresh revision checks; qualified credentials pin both and retire old issuance.
    `auth/deploy_tokens/` owns administrator issue and revoke plus Git-only
    authentication of read-only repository credentials. The repository Cell
    stores versioned digests and expiry. Authentication verifies each transport
@@ -713,6 +713,13 @@ Logical-file browser delivery is separate: `[downloads]` configures its viewer,
 and the supplied browser deployment profile currently targets CloudFront.
 
 Both library and auto-discovered main binary exist. `crates/crab-server/build.rs` requires packages/ui/dist/index.html and rejects symlink assets. Build the frontend before any Cargo check/test/build for this crate; Node requirements are in its README.
+
+The embedded UI's `packages/ui/src/app/session.ts` accepts one verified session
+snapshot with an opaque read generation. Changed account/session scope aborts
+shared pending reads before publishing that snapshot; `AppContent` owns the
+reset read state. Project and Team command recovery owners remain outside that
+read lifetime. Keep exact pending intent and journals account-bound across
+session changes; do not cancel uncertain writes with discarded reads.
 
 ## Verification
 

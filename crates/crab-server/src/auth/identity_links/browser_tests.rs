@@ -216,6 +216,19 @@ async fn browser_links_github_after_fresh_oidc_and_keeps_account_profile_and_rep
         .run(&["open", &format!("{}/team/private/labels", h.origin)])
         .await;
     browser.run(&["wait", "--text", "New label"]).await;
+    // Initialization seeds labels; this action must add one without rewriting
+    // any existing label records.
+    let before_labels = cells
+        .query::<ListLabels>(Address::Repository(membership.repository_id), None, ())
+        .await
+        .unwrap()
+        .output;
+    assert!(
+        before_labels
+            .labels
+            .iter()
+            .all(|label| label.name != "GitHub-linked write")
+    );
     browser
         .run(&[
             "find",
@@ -249,9 +262,24 @@ async fn browser_links_github_after_fresh_oidc_and_keeps_account_profile_and_rep
         .await
         .unwrap()
         .output;
-    assert_eq!(labels.labels.len(), 1);
-    assert_eq!(labels.labels[0].name, "GitHub-linked write");
-    assert_eq!(labels.labels[0].version, 1);
+    assert_eq!(labels.labels.len(), before_labels.labels.len() + 1);
+    let created_label = labels
+        .labels
+        .iter()
+        .find(|label| label.name == "GitHub-linked write")
+        .unwrap();
+    assert_eq!(created_label.version, 1);
+    assert_eq!(created_label.color, "0969da");
+    assert_eq!(created_label.description, None);
+    assert_eq!(
+        labels
+            .labels
+            .iter()
+            .filter(|label| label.number != created_label.number)
+            .cloned()
+            .collect::<Vec<_>>(),
+        before_labels.labels
+    );
     assert_eq!(
         cells
             .query::<identities::LookupIdentity>(Address::Directory, None, linked_identity)

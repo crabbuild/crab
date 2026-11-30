@@ -78,6 +78,7 @@ async function fixture(page: Page, movedIssue = false) {
   const submissions: { request_id: string; command: WorkspaceCommand }[] = [];
   let defaultRepository: string | null | undefined;
   let lose = false;
+  let hold: Promise<void> | undefined;
   let csrf = "test-csrf";
   const movedItem = "01900000-0000-7000-8000-000000000030";
   if (movedIssue) {
@@ -351,6 +352,11 @@ async function fixture(page: Page, movedIssue = false) {
         lose = false;
         return route.abort("failed");
       }
+      if (hold) {
+        const held = hold;
+        hold = undefined;
+        await held;
+      }
       return route.fulfill({ json: outcome });
     }
     if (path === `${root}/${project.id}`)
@@ -461,6 +467,9 @@ async function fixture(page: Page, movedIssue = false) {
   return {
     submissions,
     items,
+    holdNextReply(pending: Promise<void>) {
+      hold = pending;
+    },
     setDefaultRepository(repository: string | null) {
       defaultRepository = repository;
       for (const repo of repositories) linked.add(repo.id);
@@ -1823,4 +1832,101 @@ test("provider-key project recovery remains untouched and is not replayed as a U
       retained,
     ),
   ).toEqual({ retained: retained.records, draft: actor });
+});
+
+test("a late Project acknowledgement preserves the captured recovery journal through account changes", async ({
+  page,
+}) => {
+  const state = await fixture(page);
+  let account = actor;
+  await page.route("**/api/session", (route) =>
+    route.fulfill({
+      json: {
+        authenticated: true,
+        account,
+        mode: "account",
+        csrf: account === actor ? "test-csrf" : "bob-csrf",
+        user: {
+          issuer: "https://identity.test",
+          subject: account,
+          name: account === actor ? "Alice" : "Bob",
+        },
+      },
+    }),
+  );
+  await page.goto(home);
+  let release: () => void = () => undefined;
+  state.holdNextReply(
+    new Promise<void>((resolve) => {
+      release = resolve;
+    }),
+  );
+  await page.getByRole("button", { name: "New project", exact: true }).click();
+  await page
+    .getByLabel("Project name", { exact: true })
+    .fill("Captured late project");
+  await page
+    .getByRole("button", { name: "Create project", exact: true })
+    .click();
+  await expect.poll(() => state.submissions.length).toBe(1);
+  const original = structuredClone(state.submissions[0]);
+  const saved = await page.evaluate(
+    (account) =>
+      sessionStorage.getItem(`crab.projects.submission.v2:${account}`),
+    actor,
+  );
+  expect(saved).not.toBeNull();
+  account = "01900000-0000-7000-8000-000000000502";
+  await page.evaluate(() =>
+    window.dispatchEvent(new Event("crab-session-expired")),
+  );
+  const explanation = page.getByText(
+    "Sign in with the account that started this submission to recover it.",
+    { exact: true },
+  );
+  await expect(explanation).toBeVisible();
+  const replied = page.waitForResponse(
+    (response) => new URL(response.url()).pathname === `${root}/commands`,
+  );
+  release();
+  await (await replied).finished();
+  await page.evaluate(
+    () =>
+      new Promise((resolve) =>
+        requestAnimationFrame(() => requestAnimationFrame(resolve)),
+      ),
+  );
+  await expect(explanation).toBeVisible();
+  await expect(
+    page.getByRole("button", { name: "Retry submission", exact: true }),
+  ).toHaveCount(0);
+  expect(
+    await page.evaluate(
+      (account) =>
+        sessionStorage.getItem(`crab.projects.submission.v2:${account}`),
+      actor,
+    ),
+  ).toBe(saved);
+  account = actor;
+  await page.evaluate(() =>
+    window.dispatchEvent(new Event("crab-session-expired")),
+  );
+  const retry = page.getByRole("button", {
+    name: "Retry submission",
+    exact: true,
+  });
+  await expect(retry).toBeEnabled();
+  await retry.click();
+  await expect(
+    page.getByText("Project submission", { exact: true }),
+  ).toHaveCount(0);
+  expect(state.submissions).toHaveLength(2);
+  expect(state.submissions[1]).toEqual(original);
+  expect(
+    await page.evaluate(
+      (account) =>
+        sessionStorage.getItem(`crab.projects.submission.v2:${account}`),
+      actor,
+    ),
+  ).toBeNull();
 });
