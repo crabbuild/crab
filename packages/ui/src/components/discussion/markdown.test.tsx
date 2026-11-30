@@ -53,6 +53,10 @@ it("keeps stored incomplete syntax literal and footnote targets consistent", () 
   const target = /href="#([^"]*fn-one)"/.exec(html)?.[1];
   expect(target).toBeTruthy();
   expect(html).toContain(`id="${target}"`);
+  const reference = /href="#([^"]*fnref-one)"/.exec(html)?.[1];
+  expect(reference).toBeTruthy();
+  expect(html).toContain(`id="${reference}"`);
+  expect(html).toContain("data-footnote-ref");
 });
 
 it("rejects raw reference markers and non-web URL schemes without altering relative paths", () => {

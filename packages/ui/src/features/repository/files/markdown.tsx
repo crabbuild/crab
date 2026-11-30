@@ -73,10 +73,11 @@ export function RepositoryMarkdown({
       className={className}
       appearance={{ theme, codeThemes }}
       components={{
-        a: ({ href, children }) => {
+        a: ({ node: _node, href, children, ...props }) => {
           const target = repositoryTarget(directory, href);
           return target ? (
             <Link
+              {...props}
               href={`${repoHref(repo, {
                 rev: revision,
                 path: target.path,
@@ -86,7 +87,7 @@ export function RepositoryMarkdown({
               {children}
             </Link>
           ) : (
-            <a href={href} rel="noreferrer">
+            <a {...props} href={href} rel="noreferrer">
               {children}
             </a>
           );
@@ -96,6 +97,7 @@ export function RepositoryMarkdown({
           if (!target)
             return (
               <a
+                className="inline-flex min-h-6 items-center"
                 href={typeof src === "string" ? src : undefined}
                 rel="noreferrer"
               >
@@ -116,7 +118,9 @@ export function RepositoryMarkdown({
               loading="lazy"
             />
           ) : (
-            <a href={blob}>{alt || "View image"}</a>
+            <a className="inline-flex min-h-6 items-center" href={blob}>
+              {alt || "View image"}
+            </a>
           );
         },
       }}

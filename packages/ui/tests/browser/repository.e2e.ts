@@ -1308,6 +1308,10 @@ test("overview groups files with their commit and opens the tree when navigating
 test("Markdown files switch between source and a repository-aware preview", async ({
   page,
 }) => {
+  const markdown = readme + "\nA footnote[^note].\n\n[^note]: Footnote body.\n";
+  await routePreviewFiles(page, {
+    "README.md": { text: markdown, bytes: strToU8(markdown) },
+  });
   await page.goto(`/team/project/blob/main/README.md`);
   await page.getByRole("button", { name: "Preview", exact: true }).click();
   const preview = page.locator(".file-markdown-preview");
@@ -1326,6 +1330,10 @@ test("Markdown files switch between source and a repository-aware preview", asyn
   await expect(preview.locator("[data-streamdown=code-block]")).toContainText(
     'const project: string = "Crab";',
   );
+  await preview.locator("a[data-footnote-ref]").click();
+  await expect(page).toHaveURL(/#user-content-fn-note$/);
+  await preview.locator("a[data-footnote-backref]").click();
+  await expect(page).toHaveURL(/#user-content-fnref-note$/);
   await page.getByRole("button", { name: "Code", exact: true }).click();
   await expect(preview).toHaveCount(0);
 });

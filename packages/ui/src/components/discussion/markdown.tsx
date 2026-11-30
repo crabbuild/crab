@@ -101,6 +101,7 @@ export function DiscussionMarkdown({ children }: { children: string }) {
             />
           ) : (
             <a
+              className="inline-flex min-h-6 items-center"
               href={typeof src === "string" ? src : undefined}
               rel="noreferrer"
             >
@@ -118,15 +119,17 @@ export function DiscussionMarkdown({ children }: { children: string }) {
             <span {...props}>{children}</span>
           );
         },
-        a: ({ href, children }) =>
+        a: ({ node: _node, href, children, ...props }) =>
           href &&
           !href.includes("\\") &&
           /^\/(?:-\/users\/[\da-f-]+|[^/]+\/[^/]+\/(?:issues|pull)\/\d+)$/i.test(
             href,
           ) ? (
-            <Link href={href}>{children}</Link>
+            <Link {...props} href={href}>
+              {children}
+            </Link>
           ) : (
-            <a href={href} rel="noreferrer">
+            <a {...props} href={href} rel="noreferrer">
               {children}
             </a>
           ),

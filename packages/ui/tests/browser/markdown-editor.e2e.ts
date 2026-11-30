@@ -165,7 +165,7 @@ for (const width of [1740, 375])
     await page.setViewportSize({ width, height: 1000 });
     const fixture = await mockPullRequest(page);
     const source =
-      '# Heading\n\n## Section\n\n- Alpha\n  - Nested\n- Beta\n\n1. First\n2. Second\n\n**Bold** and *emphasis* with `inline code`.\n\n| Name | Status |\n| --- | --- |\n| Item | Ready |\n\n```rust\nfn main() { println!("hello"); }\n```\n\n![External image](https://tracker.example/image.png)\n\n<script>alert(1)</script>';
+      '# Heading\n\n## Section\n\n- Alpha\n  - Nested\n- Beta\n\n1. First\n2. Second\n\n**Bold** and *emphasis* with `inline code`.\n\n| Name | Status |\n| --- | --- |\n| Item | Ready |\n\n```rust\nfn main() { println!("hello"); }\n```\n\n![External image](https://tracker.example/image.png)\n\n<script>alert(1)</script>\n\nA footnote[^note].\n\n[^note]: Footnote body.';
     let saved: { title: string; body: string } | undefined;
     const externalImages: string[] = [];
     page.on("request", (request) => {
@@ -204,7 +204,10 @@ for (const width of [1740, 375])
       "list-style-type",
       "disc",
     );
-    await expect(preview.locator("ol")).toHaveCSS("list-style-type", "decimal");
+    await expect(preview.locator("ol").first()).toHaveCSS(
+      "list-style-type",
+      "decimal",
+    );
     await expect(preview.locator("strong")).toHaveText("Bold");
     await expect(
       preview.getByRole("cell", { name: "Ready", exact: true }),
@@ -235,7 +238,10 @@ for (const width of [1740, 375])
       "list-style-type",
       "disc",
     );
-    await expect(body.locator("ol")).toHaveCSS("list-style-type", "decimal");
+    await expect(body.locator("ol").first()).toHaveCSS(
+      "list-style-type",
+      "decimal",
+    );
     await expect(
       body.locator('[data-streamdown="code-block-body"]'),
     ).toContainText('println!("hello")');
@@ -243,6 +249,12 @@ for (const width of [1740, 375])
     await expect(
       body.getByRole("link", { name: "External image", exact: true }),
     ).toHaveAttribute("href", "https://tracker.example/image.png");
+    const reference = body.locator("a[data-footnote-ref]");
+    await expect(reference).toHaveAttribute("id", "user-content-fnref-note");
+    await reference.click();
+    await expect(page).toHaveURL(/#user-content-fn-note$/);
+    await body.locator("a[data-footnote-backref]").click();
+    await expect(page).toHaveURL(/#user-content-fnref-note$/);
     expect(saved?.body).toBe(source);
     expect(externalImages).toEqual([]);
     expect(

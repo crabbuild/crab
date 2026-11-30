@@ -578,7 +578,7 @@ privacy badge above a full-width selector.
 Markdown previews, discussions, and repository Markdown share Streamdown 2.8.1
 with its Shiki code plugin and the selected code palette. Static mode renders
 saved source literally, including unfinished syntax. Streamdown typography
-owns lists, heading levels, tables, and code layout. The renderer sanitizes HTML,
+owns lists, heading levels, tables, footnotes, and code layout. The renderer sanitizes HTML,
 keeps the supported collapsible-details and alert forms, preserves scoped issue
 references and repository-relative paths, and displays external images as links.
 The merge queue shares the centered 1136px content limit used by Issues.
