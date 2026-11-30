@@ -1,15 +1,24 @@
 # Crab server identity implementation plan
 
-Status: Phase 0/1 under qualification; Phase 2 platform runtime staged, later phases pending. Date: 2026-11-29. See the [delivery evidence](crab-server-identity-progress.md)
+Status: Phase 0/1 and implemented Phase 2 platform runtime under qualification; later phases pending. Date: 2026-11-30. See the [delivery evidence](crab-server-identity-progress.md)
 for implemented boundaries, receipts and open gates.
-Baseline: `origin/crab-v2` at `e72221ba78aaf07b940817321bcc16788fa73cac`.
+Design baseline: `origin/crab-v2` at `e72221ba78aaf07b940817321bcc16788fa73cac`.
+Current implementation checkpoint: `e82aadeb3fa9def38ac513db7698f1bc9564d982`.
 Contract: [authentication and authorization design](crab-server-identity.md).
 
 This plan defines delivery of self-hosted enterprise identity and managed
-multi-tenant identity through one product path. Private Tenant administration and
-explicit Directory preparation are under implementation. Public sign-in and
-repository admission retain their current owners until the corresponding cutover
-and qualification gates pass; see the evidence ledger for the current boundary.
+multi-tenant identity through one product path. Native Tenant administration,
+stable account/resource authority, explicit preparation and platform connection
+login/linking are implemented in the current source. Required qualification is
+still open; neither Phase 1 completion nor enterprise support is established.
+Tenant-owned login, scoped SCIM and managed service delivery remain later work.
+
+The current bootstrap test build and canonical Rust contract export passed, as
+did full UI typecheck/build, formatting, 16 request/navigation unit tests and 23 focused
+mocked-HTTP browser cases. Final native and embedded-browser qualification of
+the combined source has not run. Keep executable receipts in the
+[delivery evidence](crab-server-identity-progress.md), separate from implementation
+and planned acceptance below.
 
 ## Execution rules
 
@@ -34,7 +43,7 @@ and qualification gates pass; see the evidence ledger for the current boundary.
 | --- | --- | --- | --- |
 | 0 | Contract inventory and executable qualification baseline | None | Design ready; no support claim |
 | 1 | Stable account authority and prepared tenant ownership | 0 | Internal substrate; no public multi-provider claim |
-| 2 | GitHub and tenant OIDC connections through one login path | 1 | Controlled identity preview |
+| 2 | Platform GitHub/generic OIDC connections and verified linking through one login path | 1 | Controlled platform identity preview; tenant activation remains gated |
 | 3 | Tenant SSO and credential restrictions on every affected surface | 2 | Controlled tenant-enforcement preview |
 | 4 | Scoped SCIM lifecycle, enrollment and managed teams | 3 | Enterprise provisioning preview |
 | 5 | Qualified self-hosted GitHub/Okta deployment | 4 | Self-hosted support gate |
@@ -85,6 +94,12 @@ and protocol work, but do not mark the associated support gate complete.
 
 ## Phase 1: account authority and tenant ownership
 
+The source implements the work below, including canonical resource actors,
+private preparation and aggregate admission. Acceptance still requires execution
+on the current combined artifact. Native actor preparation includes real runtime
+restart and lost-reply recovery; seeded interruption cases in other owners do
+not establish an exhaustive process-kill matrix at every durable boundary.
+
 ### Work packets
 
 1. Separate Directory account UUID from external identity bindings while
@@ -110,8 +125,8 @@ and protocol work, but do not mark the associated support gate complete.
 
 ### Affected owners
 
-`crates/crab-server/src/cells/directory/`, `src/cells/organization/`, proposed
-Tenant owner, `src/catalog/`, `src/config/`, `src/app.rs`,
+`crates/crab-server/src/cells/directory/`, `src/cells/organization/`,
+`src/cells/tenant/`, `src/catalog/`, `src/config/`, `src/app.rs`,
 `src/repository/access.rs`, `src/api/members/`, `src/server/management/`,
 `src/cli/` and affected native attribution/roster consumers.
 
@@ -128,32 +143,33 @@ Tenant owner, `src/catalog/`, `src/config/`, `src/app.rs`,
 - A fresh single-tenant installation and a prepared retained installation both
   reach a real authorized repository read/write through the new canonical path.
 
-### Repository actor conversion packet
+### Repository actor conversion and retained qualification
 
-Complete this packet before activating additional login connections. The current
-`RepositoryAuthor` contains only issuer, subject and recorded name. Both the
-shared repository `same_author` and the separate review-thread helper compare
-issuer/subject. Changing only browser admission or the shared helper therefore
-leaves native ownership and review rules dependent on the login provider.
+The conversion is implemented and must be qualified before additional login
+connections are supported. The released `v2.0.0-alpha.1` author and ownership
+helpers used issuer/subject. Current `RepositoryAuthor` retains those fields and
+the recorded name as immutable attribution; `RepositoryActor` carries typed
+account/local/service authority. Ownership helpers compare that authority, and
+live records require their canonical companion rather than resolving authority
+from provider claims. The table names current owners and their required proof.
 
 | Boundary | Current source | Required cutover proof |
 | --- | --- | --- |
-| Actor construction | `src/app.rs::actor`, its `From<&Identity>` implementation, `src/auth/principal/mod.rs::identity` | The authenticated human account UUID reaches native commands; display names and provider provenance cannot supply authority |
+| Actor construction | `src/app.rs::repository_actor`, `src/auth/principal/mod.rs::actor_authority`; `app::attribution` and `From<&Identity>` remain provenance-only | The authenticated human account UUID reaches native commands; display names and provider provenance cannot supply authority |
 | Durable authors and self-service ownership | `src/cells/repository/models.rs`, issue/comment SQL readers, pull storage, review-thread storage/validation, `collaboration/target.rs`, `collaboration/edit_history.rs`, `collaboration/attachments.rs` | The same linked account retains edit/redact/upload ownership through another approved login; a distinct account with colliding subject/name cannot acquire it |
 | Review and queue identity | Pull reviews/decisions, reviewers, review requests/routing, pending/viewed review keys, merge/priority digests and search people/reviewer projections | Linking cannot enable self-approval, count one account twice, split its workload or retarget a queued submission; current tenant restrictions still apply |
 | Public attribution | `src/api/profiles/attribution/mod.rs` and roster/code-owner author construction | Account-based public links preserve recorded historical names; missing public profiles never trigger enrollment or email matching |
 | Explicit non-human authority | `src/auth/automation.rs`, `src/cells/repository/integrations.rs`, import principals and explicit local mode | Preserve the owning organization/integration/repository and independent service lifecycle; synthetic machine issuer/subjects are not imported as human Directory accounts |
 | Catalog membership audit | `src/catalog/audit/`, membership/team/visibility/departure/transfer/deletion writers and organization audit read/filter/export | Capture authority with the catalog effect; publish an immutable source-bound companion before advancing audit heads. Preserve shipped raw objects and require bounded explicit mapping/certification for retained history. Read profiles and actor filters by captured UUID, never a current provider lookup. |
-| Retained preparation | Existing SQL author columns, nested native documents and immutable mutation/submission receipts; `src/cells/repository/worker_accounts/mod.rs` already parses retained author shapes | A bounded explicit operator path binds original human origins to existing UUIDs, preserves non-author fields and receipts, refuses ambiguity and resumes after interruption |
+| Retained preparation | `src/cells/repository/actors/preparation/`, `worker_accounts/`, watch/email/lock preparation and the private resource aggregate | Bounded explicit mappings preserve original SQL/document/event bytes, existing UUIDs and opaque submission reservations; ambiguity or incomplete coverage refuses serving and checkpoints resume after interruption |
 
-Paths in this table are relative to `crates/crab-server/`. This is a targeted
-packet map, not a completed authority inventory. Enumerate all callers and stored
-shapes before choosing the durable representation. In particular, adding a
-mandatory field to the live author decoder must not make the private retained
-worker inspector unable to inspect its original input. Retained decoding belongs
-in preparation, not a second serving reader. Rebuild derived reviewer/search
-identities through their existing preparation owners; do not preserve a second
-provider-key authorization path.
+Paths in this table are relative to `crates/crab-server/`. This is a bounded
+owner map, not a claim that every future feature has been inventoried. The current
+private inspector decodes retained shapes independently of mandatory live
+ownership. Preparation alone handles those old shapes; serving has no second
+provider-key authorization reader. Derived reviewer/search identities rebuild
+through their existing preparation owners. Recheck caller and source coverage
+when introducing another durable owner.
 
 Catalog audit preparation includes every raw immutable object, orphan owner evidence,
 global-only history, organization heads and deleted repository history. A raw
@@ -169,15 +185,17 @@ Phase 5 supplies canonical-owner-preserving migration across all affected domain
 
 Qualification must include existing-UUID preparation, verified-link ownership
 continuity, cross-account denial, self-review refusal, attachment/edit-history
-ownership, interrupted preparation and exact submission replay. These requirements
-remain open; the current catalog/import qualification runner does not cover this
-future packet.
+ownership, interrupted preparation and exact submission replay. These cases and
+the current finite runner are authored across native/private HTTP/browser owners;
+their final combined execution remains open. The runner includes retained catalog
+conversion, account author/reviewer search and release-asset reservation cases,
+not only catalog/import happy paths.
 
-Repository Project retry ownership is now implemented as a bounded part of
-this packet, pending combined native qualification. HTTP supplies current
-`AccountAuthority`; the native submission digest covers that explicit account
-UUID or local authority and the immutable command. Provider issuer/subject/name
-remain attribution and cannot claim a different account's submission.
+Repository Project retry ownership is implemented, pending current combined
+qualification. HTTP supplies `RepositoryActor`; the native submission digest
+preserves the account-v2 `AccountAuthority` representation for its account UUID
+or local authority and immutable command. Provider issuer/subject/name remain
+attribution and cannot claim a different account's submission.
 Organization Project submissions already use their native actor UUID.
 
 The repository submission key and saved decision shape remain unchanged. An
@@ -186,22 +204,22 @@ its digest alone: it remains reserved and conflicts under the new domain. Never
 change to an empty namespace or mint a fresh request ID automatically to recover
 an uncertain older submission. Retain original browser bytes; reconcile its
 visible result during the drained upgrade and require an explicit reviewed new
-intent if necessary. This boundary does not prepare all historical author or
-mutation receipts, activate identity linking, or complete the wider packet.
+intent if necessary. This reservation boundary does not adopt unknown historical
+author/mutation receipts or establish completion of the wider cutover. Verified
+identity linking has its separate implemented proof/recovery owner and still
+requires current combined qualification.
 
 ### Shared LFS lock ownership packet
 
 Treat this as a cross-product retained-data boundary. In `v2.0.0-alpha.1`, both
 `crates/crab-lfs/src/lock.rs::LockRecord` and `crab/src/lfs/lock.rs::LockRecord`
-serialize a plain `owner` string under the same
-`{prefix}/lfs/locks/{blake3(path)}` key. The server's create/verify/unlock handlers
-use the authenticated subject; `git/receive/publish.rs` independently compares
-that subject before committing changes to locked paths. The direct-storage CLI
-gets its owner from `git_user_identity` in `crab/src/cmd/lfs/store_setup.rs`, using
-Git email/name. Its commands, hooks and LFS push use its separate lock manager.
-Neither retained record identifies which writer produced that owner string.
-
-The implementation must:
+serialized a plain `owner` string under the same
+`{prefix}/lfs/locks/{blake3(path)}` key. Those server create/verify/unlock and
+publication paths compared the authenticated subject; the direct-storage CLI
+derived its label from Git email/name through its separate lock manager. Neither
+retained record identifies which writer produced that string. Current code uses
+one shared typed lock codec and explicit retirement/certification across server
+and CLI consumers. Its implemented contract, still under qualification, is:
 
 - Bind hosted human lock ownership and publication checks to the stable account
   authority, with explicit local/service cases; display labels cannot supply it.
@@ -229,17 +247,23 @@ stock Git LFS push behavior. Run shared-manager, CLI-manager, HTTP lock and
 publication suites together. The existing local-mode LFS smoke is useful but
 does not prove managed account or tenant isolation.
 
-## Phase 2: connection-aware GitHub and Okta login
+## Phase 2: platform GitHub/OIDC login and verified linking
 
-Staged scope: one native platform runtime for OIDC/GitHub, private
+Implemented scope: one native platform runtime for OIDC/GitHub, private
 `draft → actual browser test → activate/disable`, a redacted chooser, strict
 connection-aware flows/credentials and exact original lifecycle-source
-qualification. The configured-provider exchange path is removed in that packet.
+qualification. The configured-provider exchange path is removed. Public linking
+requires fresh signed authentication through an existing same-account platform
+OIDC binding, target-provider verification and exact parent/session/native proof;
+GitHub-only accounts require audited operator recovery. Its durable uncertain
+commit preserves the captured intent instead of exchanging a code twice or
+retargeting a retry. No email or equal-issuer inference links accounts.
+
 See the [operator sequence](crab-server-identity-preparation.md#platform-connection-runtime-cutover-staged).
-These are source contracts, not completed Phase 2 acceptance. Tenant-owned login,
-public account linking, tenant approvals, live Okta/GitHub qualification and
-release-image/chart validation remain open. No additional connection becomes
-trusted merely because its issuer matches the original client.
+These are implemented source contracts, not completed Phase 2 acceptance.
+Tenant-owned login and approvals remain unavailable until Phase 3 scope policy;
+live Okta/GitHub and release-image/chart qualification remain open. An Okta
+registration can be tested as platform OIDC without claiming tenant SSO support.
 
 ### Work packets
 
@@ -248,28 +272,31 @@ trusted merely because its issuer matches the original client.
    separate from provider settings. Do not retain two authorization paths.
 2. Add revision-bound connection creation/test/activation/disable through private
    management first. Mount secret references; do not return provider secrets.
-3. Bind durable login flows to connection, issuer, client, callback, tenant and
-   config revision. Implement protocol-correct mix-up defenses and safe returns.
-4. Wire platform GitHub OAuth and tenant generic OIDC into the same session/account
-   path. Add verified account linking. Preserve GitHub numeric IDs and minimal
-   scopes; provider access/refresh tokens do not become Crab API credentials.
-   Preserve authenticating-connection trust scope: managed tenant login cannot
-   become platform-wide account authentication after identity linking.
+3. Qualify implemented durable platform flows bound to connection, issuer, client,
+   callback, configuration generation, purpose and initiating session. Preserve
+   mix-up defenses, one-use state/PKCE and safe returns.
+4. Qualify platform GitHub OAuth and generic OIDC through the same session/account
+   path, including the implemented fresh-OIDC linking and recovery protocol.
+   Preserve GitHub numeric IDs and minimal scopes; provider tokens never become
+   Crab API credentials. Keep tenant-owned activation closed until Phase 3 proves
+   its authenticating scope; linking must never widen that scope.
 5. Update login/account UI and generated contracts. Publish only allowed login
    connections; show disabled/provider-failed outcomes without claiming success.
 
 ### Runtime cutover sequence
 
-The first packet replaces the existing configured platform login with its
-explicitly prepared native connection. Additional and tenant connections remain
-inactive until their own binding and scope gates pass. Connection drafts alone
-never select a login client.
+The implemented cutover replaces configured platform login with its explicitly
+prepared native connection. Additional platform connections use the same actual
+test/activate protocol. Tenant-owned drafts remain outside runtime activation
+until their policy and scope gates pass. Drafts alone never select a login client.
+Stable canonical origin and persistent shared state key are required across
+replicas; even loopback authentication requires the configured key file.
 
 | Owner | Required implementation and proof |
 | --- | --- |
-| `auth/mod.rs`, `auth/http/mod.rs`, `auth/state.rs` | Separate application origin/key/session storage from provider resolution. Replace global provider dispatch and callback exchange together. Strict flows bind connection/config revision, issuer/client/callback, owner, purpose and initiating session; sessions retain binding revision/incarnation, authentication time and trust scope. Disabled/replaced connections refuse before code exchange and on subsequent session use. |
-| Directory/Tenant connection owners | Commit tested snapshots, activate/disable revisions and audit in the owning Cell. Test proof must match the exact registration, callback, secret version and qualified outbound endpoints. Native claim and tenant update remain restartable cross-Cell operations. Startup must not discover every tenant provider. |
-| Directory identity owner | Require completed initial-source preparation; use connection-qualified bindings for verified login. Remove runtime `RegisterAccounts(issuer,subject)` fallback. Browser linking requires fresh platform proof and a target-provider verification bound to the initiating account/session; email never merges accounts. |
+| `auth/mod.rs`, `auth/http/mod.rs`, `auth/state/` | Separate application origin/key/session storage from provider resolution. Replace global provider dispatch and callback exchange together. Strict flows bind connection/config revision, issuer/client/callback, owner, purpose and initiating session; sessions retain binding revision/incarnation, authentication time and trust scope. Disabled/replaced connections refuse before code exchange and on subsequent session use. |
+| Directory platform connection lifecycle; Tenant draft owner | Platform test/activate/disable and audit are implemented; proof pins registration, exact UUID callback, secret version, token authentication method, capabilities and endpoints. Tenant drafts do not enable runtime login. Qualify their separate policy before activation; startup performs no provider discovery loop. |
+| Directory identity owner and `auth/identity_links/` | Implemented login uses qualified bindings after complete initial-source preparation, without runtime raw-origin fallback. Public linking requires fresh signed OIDC proof from an existing same-account binding plus target verification, pinned parent/source fences and immutable native result. Qualify refusal, restart and uncertain replay; email never merges accounts. |
 | Account lifecycle, groups and credentials | Only the prepared original connection can cite retained original-client SCIM/group evidence. Equal issuer/subject under another connection cannot inherit it. PAT/S3/Git issuance and validation need qualified provenance or explicit retained-state refusal; UUID suspension stays independent. |
 | Repository/organization and account admission | Before tenant connection activation, enforce authenticating tenant scope on repository, organization and fork paths. Deny personal/private-other-tenant access and unrestricted credential issuance from tenant sessions. Profile, identity-link and platform-account changes require platform authority. Linking never widens session trust. |
 | Login/account UI | Publish only redacted allowed choices, with disabled/provider-failure outcomes and safe returns. Browser input cannot choose issuer, endpoints or owner. Preserve captured account-owned Project work across sign-in changes. |
@@ -298,12 +325,14 @@ GitHub/Okta deployment evidence remains a separate qualification gate.
   cannot swap connection, issuer, client, callback or intended tenant.
 - Disable/replace the connection between login and callback: reject safely.
   Wrong signatures, audience, nonce, PKCE, claims and return paths remain denied.
-- Rotated signing keys work under bounded refresh; IdP outage affects only that
-  connection. No mandatory discovery loop blocks unrelated tenant readiness.
+- Qualify fresh callback discovery and signing-key rotation. The current driver
+  verifies once; rotation during exchange may fail closed and require a fresh
+  login. Never re-exchange a consumed code. Provider outage must not select a
+  fallback connection or block unrelated platform readiness.
 - UI reload/restart retains sessions; the browser never receives provider tokens.
-- A tenant-issued session for a linked account cannot change platform identity
-  links/profile, access personal private repositories or inherit other browser
-  sessions' tenant authorizations.
+- Keep tenant-owned runtime activation unavailable. Before enabling it in
+  Phase 3, prove tenant sessions cannot modify platform links/profile, enter
+  personal private repositories or inherit another session's tenant approval.
 
 ## Phase 3: enforce tenant policy across credentials and transports
 

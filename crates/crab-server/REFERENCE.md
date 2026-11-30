@@ -3288,6 +3288,14 @@ conflicting tokens. It validates issuer, audience, expiry, issuance time, `jti`,
 the back-channel event, and a non-empty `sub`; it rejects `nonce` and
 `sid`-only tokens. The raw token is never logged or stored.
 
+Qualify the provider's actual delivery of this subject-bearing token subset.
+`backchannel_logout_session_required=false` does not require the provider to send
+`sub`; Crab does not retain provider `sid` for session-selective logout.
+[Okta browser SLO](https://developer.okta.com/docs/guides/single-logout/openidconnect/main/)
+and [Okta Universal Logout](https://developer.okta.com/docs/guides/oin-universal-logout-overview/)
+are different protocol boundaries and are not implemented by this form endpoint.
+Successful OIDC login does not qualify either revocation mechanism.
+
 A shipped pending record remains pending until actual qualified session cleanup
 and link-proof retirement finish. A duplicate that observes completed replay
 state cannot revoke a fresh session or retire later proof. Digest/expiry conflicts

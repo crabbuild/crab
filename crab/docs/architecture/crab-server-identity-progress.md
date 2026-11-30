@@ -10,6 +10,69 @@ for enterprise support**.
 
 ## Latest source and qualification
 
+The integrated base is `crab-v2` at `298bf8907a5`. The connection-aware
+implementation checkpoint is `e82aadeb3fa`. It includes native platform
+GitHub/OIDC test/activate/disable, revision-bound callbacks, qualified
+session/credential/logout authority, fresh-OIDC identity linking, exact uncertain
+commit recovery and the login/account UI. GitHub-only accounts require audited
+operator recovery. Email and issuer equality never link accounts. Tenant-owned
+runtime login and tenant trust/credential policy remain later work.
+
+The combined server/CLI/LFS library test build passed in **317.673s**, with all
+**6,131** captured source and embedded inputs unchanged. Its server test
+executable SHA-256 is
+`1d60ff4885722bbaa32d0c35d2a401994b15b48b75ed1310d862b33951aa5654`.
+That bootstrap executable embeds the preceding UI and is used only for canonical
+contract export; it does not qualify the new embedded browser experience.
+The exact Rust `api::contracts::export_browser_contracts` test passed and produced
+the checked-in TypeScript declarations. No declarations were edited by hand.
+
+With those canonical contracts, full UI typecheck, **16 focused request and
+login-navigation units**, production build and formatting passed. The production
+build took 14.891s. **23 focused mocked-HTTP browser cases passed**, with no
+failures, skips or flaky retries, in 18.847s against this checkout's new login,
+account-link and private-account readers. The first browser invocation stopped
+before tests because another process claimed the default port; the isolated
+rerun used its own Vite process and ephemeral port without reusing that server.
+The complete source and final embedded bundle remained unchanged during that
+rerun. This is UI proof; actual provider/native browser qualification is separate.
+
+The successor all-target server Clippy run completed in 192.326s with all inputs
+unchanged and **no remaining diagnostics from these changes**. Its full gate still
+fails on four distinct pre-existing server findings: the S3 content enum's size,
+a download-test path borrow, shutdown-test item ordering and `async_trait`
+shutdown expansion. The dependency-inclusive invocation also reports four
+`double_must_use` diagnostics from unchanged `crab-storage` trait expansions on
+Rust 1.99.1. Exact offending source regions/types and locked macro dependencies
+match the integrated base. No dependency override or lint suppression was added.
+Formatting and diff whitespace checks pass.
+
+The next gate rebuilds the final combined native executable after the new UI
+bundle. It must run lifecycle, account/tenant availability, all auth/provider/link
+and SCIM-source tests, retained catalog/actor/import/email/watch/LFS conversion,
+review/queue/search/release ownership, Project retry and canonical contracts
+alongside the affected HTTP consumers. Three explicit embedded browser journeys
+cover member grant/write/revoke, private issue-view persistence/isolation and
+fresh-OIDC-to-GitHub linking followed by GitHub sign-in to the same account,
+profile, grant and actual repository write. Current-source native execution,
+those browser journeys and the final normal product build remain pending.
+Earlier binaries do not qualify this checkpoint. Seeded durable interruption
+cases and the actor suite's real restart/lost-reply proof do not establish an
+exhaustive process-kill-at-every-boundary matrix.
+
+Tenant SSO/assurance, tenant credential approvals, scoped SCIM, self-hosted
+operational delivery, managed administration/isolation and release qualification
+remain open. Current subject-wide OIDC backchannel logout is a documented
+`sub`/`exp` subset; SID-selective logout and the actual Okta logout protocol and
+delivery require separate qualification. No live GitHub/Okta deployment has been
+supplied. Keep the PR draft; these local receipts do not establish enterprise or
+managed-service support.
+
+## Historical snapshot receipts
+
+### Native04 and pre-bootstrap snapshot
+
+
 The latest integrated base is `crab-v2` at `298bf8907a5`. Native04 froze
 `fed8c93b54affc05087742ebadf4829ce34c57db` and its embedded UI. The combined
 server/CLI/LFS library test build passed in 487.448s; the server executable test
@@ -67,7 +130,8 @@ operational delivery, managed administration/isolation and release qualification
 remain open. No live GitHub/Okta deployment has been supplied. Keep the PR draft;
 these local receipts do not establish enterprise or managed-service support.
 
-## Historical snapshot receipts
+### Earlier snapshots
+
 
 The following receipts belong to their named older snapshots. Statements that
 work was pending describe those snapshots; the current boundary is above.

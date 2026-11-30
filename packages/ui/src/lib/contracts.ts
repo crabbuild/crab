@@ -2,13 +2,43 @@
 // Run npm run contracts:generate to update.
 
 // prettier-ignore
+export type LinkRequest = { request_id: string, source_binding: string, target_connection: string, };
+
+// prettier-ignore
+export type LinkStarted = { request_id: string, authorization_url: string, expires_at: number, };
+
+// prettier-ignore
+export type LinkStatus = { "state": "awaiting_source", expires_at: number, } | { "state": "awaiting_target", expires_at: number, } | { "state": "verifying", expires_at: number, } | { "state": "committing", expires_at: number, } | { "state": "linked", identity: string, } | { "state": "identity_unavailable" } | { "state": "failed", reason: LinkFailure, } | { "state": "expired" };
+
+// prettier-ignore
+export type LinkFailure = "verification_failed" | "account_changed" | "oidc_authentication_required";
+
+// prettier-ignore
+export type AccountIdentities = { items: Array<AccountIdentity>, next: string | null, };
+
+// prettier-ignore
+export type AccountIdentity = { id: string, connection: IdentityConnection, active: boolean, current: boolean, version: number, incarnation: number, };
+
+// prettier-ignore
+export type IdentityConnection = { id: string, name: string, protocol: AuthProvider, active: boolean, };
+
+// prettier-ignore
 export type SessionIdentity = { issuer: string, subject: string, name: string, };
 
 // prettier-ignore
-export type SessionMode = "local" | "oidc" | "github";
+export type SessionMode = "local" | "account";
 
 // prettier-ignore
-export type Session = { authenticated: boolean, mode: SessionMode, account: string | null, user: SessionIdentity | null, csrf: string | null, can_sign_up: boolean, avatar?: AvatarConfig, };
+export type Session = { authenticated: boolean, mode: SessionMode, account: string | null, user: SessionIdentity | null, csrf: string | null, avatar?: AvatarConfig, };
+
+// prettier-ignore
+export type AuthProvider = "oidc" | "github";
+
+// prettier-ignore
+export type AuthChoice = { id: string, name: string, protocol: AuthProvider, can_sign_up: boolean, };
+
+// prettier-ignore
+export type AuthChoices = { items: Array<AuthChoice>, next: string | null, };
 
 // prettier-ignore
 export type MergeQueueState = "waiting" | "preparing" | "candidate_scheduled" | "publishing";
@@ -164,7 +194,7 @@ export type AutomationIdentity = { id: string, name: string, enabled: boolean, g
 export type AutomationSnapshot = { version: number, identities: Array<AutomationIdentity>, };
 
 // prettier-ignore
-export type MemberAccessAccount = "active" | "suspended" | "provider_unavailable";
+export type MemberAccessAccount = "active" | "suspended";
 
 // prettier-ignore
 export type MemberAccessTeam = { id: string, name: string, access: RepositoryAccess, };
@@ -173,7 +203,7 @@ export type MemberAccessTeam = { id: string, name: string, access: RepositoryAcc
 export type AccessRepository = { id: string, owner: string, name: string, access: RepositoryAccess | null, direct: RepositoryAccess | null, fork_creator: RepositoryAccess | null, teams: Array<MemberAccessTeam>, organization_owner: boolean, baseline: RepositoryAccess | null, sso_group_ceiling: RepositoryAccess | null, inherited_from: string | null, };
 
 // prettier-ignore
-export type MemberRepositoryAccess = { account: MemberAccessAccount, managed: boolean, items: Array<AccessRepository>, next: string | null, };
+export type MemberRepositoryAccess = { account: MemberAccessAccount, items: Array<AccessRepository>, next: string | null, };
 
 // prettier-ignore
 export type OutsideRemovalImpact = { collaborators: number, repositories: number, grants: number, };
