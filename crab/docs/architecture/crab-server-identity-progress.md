@@ -91,8 +91,17 @@ cloud/fleet recovery or deployment-scale inventories.
 Receipt owners: `phase3-sso-combined-qualification-03`,
 `phase3-sso-browser-qualification-01`, `phase3-sso-ui-contract-qualification-01`,
 `phase3-sso-private-recovery-qualification-04` and
-`phase3-sso-clippy-03/classification.json`. The normal combined product build is
-pending this checkpoint; these libtest receipts do not substitute for it.
+`phase3-sso-clippy-03/classification.json`.
+
+Normal combined server/CLI/LFS compilation passed in **437.714s** on source
+`d6a1d79377c9c4824e56bc5bc416446340a42926`; all **6,186 inputs** stayed
+unchanged. Both binary help commands, tenant command help, the three qualification
+commands and all six new SSO command help paths passed. Receipt owner:
+`phase3-sso-product-build-01`. Normal server executable:
+`a06cc0591a20d2d43739993c7a0542d8ca6324cb2accd99691a70ec1c866b00b`;
+CLI executable:
+`6281b4c5fc1815cab4cb91fd68a59738bc12f3de50a941c7951affb9e646acfe`.
+This follow-up changes only this evidence document.
 
 Flow envelopes advance 6→7 with uniform drained writers; restart in-flight auth
 attempts. Existing format 4 sessions/Git/PAT/S3/native histories are unchanged.
