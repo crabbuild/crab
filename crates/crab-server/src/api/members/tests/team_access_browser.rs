@@ -174,6 +174,8 @@ async fn organization_owner_grants_and_revokes_a_team_members_repository_access_
     teammate
         .run(&["wait", "--text", "Other administrator"])
         .await;
+    let members = "/api/repos/team/private/members";
+    assert_eq!(h.json(members, &bob).await["can_admin"], true);
 
     owner.run(&["reload"]).await;
     owner
@@ -198,12 +200,67 @@ async fn organization_owner_grants_and_revokes_a_team_members_repository_access_
     teammate
         .run(&["wait", "--text", "This repository is empty"])
         .await;
-    assert!(
-        !teammate
-            .run(&["snapshot"])
-            .await
-            .contains("link \"Settings\"")
+    click(&teammate, "link", "Settings").await;
+    teammate.run(&["wait", "#code-scanning-heading"]).await;
+    let settings = teammate.run(&["snapshot"]).await;
+    assert!(!settings.contains("link \"Members\""), "{settings}");
+    assert!(!settings.contains("link \"Team access\""), "{settings}");
+    teammate
+        .run(&["open", &format!("{repository}/settings/access")])
+        .await;
+    teammate
+        .run(&[
+            "wait",
+            "--text",
+            "Administrator access is required for these settings.",
+        ])
+        .await;
+    let labels = "/api/repos/team/private/labels";
+    assert_eq!(
+        h.write(
+            Method::POST,
+            labels,
+            &bob,
+            json!({"request_id":Uuid::now_v7(),"name":"Team-authorized write","color":"abcdef"}),
+        )
+        .await
+        .status(),
+        StatusCode::CREATED
     );
+    assert!(
+        h.json(labels, &bob).await["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|label| label["name"] == "Team-authorized write")
+    );
+    let before = catalog.membership("team", "private").await.unwrap();
+    let denied = h
+        .http
+        .get(format!("{}{members}", h.origin))
+        .header(header::COOKIE, &bob)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(denied.status(), StatusCode::NOT_FOUND);
+    let mut attempted = before.members.clone();
+    attempted.push(crate::RepositoryMember {
+        account: member,
+        name: "Bob".into(),
+        access: crate::RepositoryAccess::Admin,
+    });
+    assert_eq!(
+        h.write(
+            Method::PUT,
+            members,
+            &bob,
+            json!({"expected_revision":before.revision,"members":attempted,"groups":&before.groups}),
+        )
+        .await
+        .status(),
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(catalog.membership("team", "private").await.unwrap(), before);
 
     click(&owner, "button", "Remove Release engineers").await;
     owner

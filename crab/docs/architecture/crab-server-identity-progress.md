@@ -127,6 +127,19 @@ Write downgrade and revocation effects remain required; no authorization rule
 changes. The normal
 product build was skipped while these browser fixtures failed.
 
+The fourth artifact run at `7bedc29cde6` passed combined test construction in
+**290.278s**, the server CLI test build in **1.256s**, and a fresh canonical
+export in **0.029s**. Its browser-first preflight recorded **six passed and one
+failed** across seven executed cases; the planned 985-case ordinary/combined
+matrix and product build did not run. Organization consent/removal/privacy now
+passed. The remaining Team assertion expected no Settings link for a writer,
+but both current source and the integrated base intentionally expose the
+Security view. The successor preserves that allowed view and instead proves
+administrator navigation and direct Members access are denied, an old session
+can still perform a real Write operation, and a valid self-admin mutation cannot
+change the catalog. Team revocation and removed-user privacy remain required.
+No production policy changes are part of this fixture correction.
+
 The next combined gate rebuilds the current artifact, runs its canonical Rust
 exporter and repeats all selected native owners. Seven sequential embedded
 browser journeys run before the ordinary matrix so fixture failures stop that

@@ -21,6 +21,10 @@ OIDC proof with GitHub linking/sign-in/native write, Project exact retry/history
 cross-account repository transfer. Remaining browser corrections wait for the
 actual organization page and operate the current accessible team-role combobox.
 The own-identity list's qualified SCIM eligibility regression passed.
+The next browser-first preflight passed six journeys; its remaining Team
+assertion used an obsolete Settings-link expectation. The correction proves
+the existing writer Security view, real Write access and denied administration
+without changing policy. Its full combined rerun remains required.
 The integrated UI successor passed 58 focused mocked-HTTP browser cases, 25 units,
 typecheck, formatting and its production build. The next native gate requires
 seven browser journeys, fresh canonical export and the normal product build.
