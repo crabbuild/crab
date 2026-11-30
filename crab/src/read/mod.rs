@@ -25,12 +25,58 @@ use crate::storage::{StoreLayout, resolve_object_url_store};
 use crab_cache_store::CachingStore;
 use crab_git::lfs_pointer::LfsPointer;
 use crab_lfs::LfsObjectStore;
-use crab_types::pointer::Pointer;
+use crab_types::pointer::{MAX_POINTER_SIZE, Pointer};
 
 const DEFAULT_REV: &str = "HEAD";
-const POINTER_PEEK_THRESHOLD: usize = 4096;
-const MAX_BLOB_PEEK: usize = 1024;
 const WRITE_CHUNK_BYTES: usize = 8 * 1024 * 1024;
+
+/// Exact Git representation retained until captured native intent is resolved.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PointerCandidate {
+    pub(crate) path: PathBuf,
+    pub(crate) pointer: Pointer,
+    pub(crate) oid: gix_hash::ObjectId,
+    pub(crate) git_size: u64,
+}
+
+impl PointerCandidate {
+    /// Inspect exact candidate bytes without selecting a native payload recipe.
+    pub fn from_bytes(path: PathBuf, bytes: &[u8]) -> Result<Option<Self>> {
+        let crab_git::PointerKind::Crab(pointer) = crab_git::classify(bytes) else {
+            return Ok(None);
+        };
+        let oid = crab_git::pointer_intent::blob_id(bytes).map_err(std::io::Error::other)?;
+        Ok(Some(Self {
+            path,
+            pointer,
+            oid,
+            git_size: bytes.len() as u64,
+        }))
+    }
+
+    /// Read one bounded worktree candidate before selecting its immutable Git identity.
+    pub fn from_path(path: PathBuf) -> Result<Option<Self>> {
+        use std::io::Read;
+        let mut bytes = Vec::new();
+        std::fs::File::open(&path)?
+            .take(MAX_POINTER_SIZE as u64 + 1)
+            .read_to_end(&mut bytes)?;
+        Self::from_bytes(path, &bytes)
+    }
+
+    pub(crate) fn is_literal(
+        &self,
+        lookup: &crab_metadata::file_index_lookup::SharedFileIndexLookup,
+    ) -> Result<bool> {
+        lookup
+            .is_literal_blob(&self.oid.to_string(), self.git_size)
+            .map_err(Into::into)
+    }
+
+    pub(crate) fn into_managed(self) -> (PathBuf, Pointer) {
+        (self.path, self.pointer)
+    }
+}
 
 /// Build the canonical CLI hydration runtime for a selected read store.
 ///
@@ -64,6 +110,25 @@ pub async fn build_configured_cli_hydrator(
         crate::replication::select_read_store(config, &parsed, operation, cancel).await?;
     let caching_store = CachingStore::new(selection.store, &config.cache)?;
     build_cli_hydrator(caching_store, selection.router, config).map(Some)
+}
+
+/// Refuse advanced native transformations before effects on literal-bearing views.
+/// Unconfigured local repositories retain their explicit syntax-only contract.
+pub(crate) async fn require_native_only_operation(
+    repo_root: &Path,
+    operation: &str,
+    cancel: &CancellationToken,
+) -> Result<()> {
+    use crate::cmd::hydrate::Hydrator;
+    let config = Config::resolve_for_repo(repo_root)?;
+    let Some(runtime) = build_configured_cli_hydrator(&config, operation, cancel).await? else {
+        return Ok(());
+    };
+    let result = runtime
+        .require_native_only_operation(operation, cancel)
+        .await;
+    let close = runtime.shutdown().await;
+    result.and(close)
 }
 
 /// Build the canonical shared-crate hydration runtime for VFS/server callers.
@@ -130,7 +195,7 @@ pub struct SnapshotReader {
     requested_revision: String,
     resolved_revision: String,
     git_dir: PathBuf,
-    file_index_lookup: Option<crab_metadata::file_index_lookup::SharedFileIndexLookup>,
+    file_index_lookup: Arc<OnceCell<crab_metadata::file_index_lookup::SharedFileIndexLookup>>,
 }
 
 /// Materialization strategy for an entry selected from a snapshot.
@@ -225,7 +290,7 @@ impl RepositoryReader {
             requested_revision: requested,
             resolved_revision,
             git_dir,
-            file_index_lookup,
+            file_index_lookup: Arc::new(OnceCell::new_with(file_index_lookup)),
         })
     }
 
@@ -320,17 +385,70 @@ impl SnapshotReader {
         &self.resolved_revision
     }
 
+    async fn captured_lookup(
+        &self,
+    ) -> Result<Option<&crab_metadata::file_index_lookup::SharedFileIndexLookup>> {
+        if let Some(lookup) = self.file_index_lookup.get() {
+            return Ok(Some(lookup));
+        }
+        if self.repo.inner.config.remote_url.is_none() {
+            return Ok(None);
+        }
+        let lookup = self
+            .file_index_lookup
+            .get_or_try_init(|| async {
+                let remote = self.repo.inner.remote().await?;
+                let lookup =
+                    crab_metadata::file_index_lookup::SharedFileIndexLookup::new_for_storage(
+                        remote.router.store().as_storage(),
+                        remote.router.repo_prefix(),
+                    );
+                if let Err(error) = lookup.capture_literal_blobs().await {
+                    if let Err(cleanup) = lookup.close().await {
+                        tracing::warn!(%cleanup, "failed download intent capture cleanup");
+                    }
+                    return Err(CrabError::from(error));
+                }
+                Ok::<_, CrabError>(lookup)
+            })
+            .await?;
+        Ok(Some(lookup))
+    }
+
+    async fn literal_blob(&self, blob: &[u8]) -> Result<bool> {
+        if !matches!(crab_git::classify(blob), crab_git::PointerKind::Crab(_)) {
+            return Ok(false);
+        }
+        let Some(lookup) = self.captured_lookup().await? else {
+            return Ok(false);
+        };
+        let oid = crab_git::pointer_intent::blob_id(blob)
+            .map_err(std::io::Error::other)?
+            .to_string();
+        lookup
+            .is_literal_blob(&oid, blob.len() as u64)
+            .map_err(Into::into)
+    }
+
     /// Return metadata for one exact file path.
     pub async fn entry_for_path(&self, path: &str) -> Result<DownloadEntry> {
         let git_dir = self.git_dir.clone();
         let commit = self.resolved_revision.clone();
         let path_owned = path.to_owned();
-        tokio::task::spawn_blocking(move || {
-            let blob = read_blob_at_commit(&git_dir, &commit, &path_owned)?;
-            classify_blob_bytes(&path_owned, &blob)
+        let blob = tokio::task::spawn_blocking(move || {
+            read_blob_at_commit(&git_dir, &commit, &path_owned)
         })
         .await
-        .map_err(|join_err| CrabError::Internal(format!("entry stat task failed: {join_err}")))?
+        .map_err(|error| CrabError::Io(std::io::Error::other(error)))??;
+        if self.literal_blob(&blob).await? {
+            return Ok(DownloadEntry {
+                path: path.to_owned(),
+                size: blob.len() as u64,
+                kind: DownloadEntryKind::Git,
+                content_hash: None,
+            });
+        }
+        classify_blob_bytes(path, &blob)
     }
 
     pub(crate) async fn entry_for_path_owned(self, path: String) -> Result<DownloadEntry> {
@@ -341,9 +459,22 @@ impl SnapshotReader {
     pub async fn list_entries(&self) -> Result<Vec<DownloadEntry>> {
         let git_dir = self.git_dir.clone();
         let commit = self.resolved_revision.clone();
-        tokio::task::spawn_blocking(move || list_entries_blocking(&git_dir, &commit))
-            .await
-            .map_err(|join_err| CrabError::Internal(format!("tree walk task failed: {join_err}")))?
+        let (mut entries, candidates) =
+            tokio::task::spawn_blocking(move || list_entries_blocking(&git_dir, &commit))
+                .await
+                .map_err(|error| CrabError::Io(std::io::Error::other(error)))??;
+        if !candidates.is_empty()
+            && let Some(lookup) = self.captured_lookup().await?
+        {
+            for (index, oid, size) in candidates {
+                if lookup.is_literal_blob(&oid, size)? {
+                    entries[index].kind = DownloadEntryKind::Git;
+                    entries[index].size = size;
+                    entries[index].content_hash = None;
+                }
+            }
+        }
+        Ok(entries)
     }
 
     /// Materialize one repo-relative file into `dest`.
@@ -361,9 +492,11 @@ impl SnapshotReader {
         .await
         .map_err(|join_err| CrabError::Internal(format!("blob-load task failed: {join_err}")))??;
 
-        if let Ok(ptr) = Pointer::parse(&blob_bytes) {
+        if !self.literal_blob(&blob_bytes).await?
+            && let crab_git::PointerKind::Crab(ptr) = crab_git::classify(&blob_bytes)
+        {
             let remote = self.repo.inner.remote().await?;
-            return match self.file_index_lookup.as_ref() {
+            return match self.captured_lookup().await? {
                 Some(lookup) => {
                     remote
                         .hydrator
@@ -410,9 +543,11 @@ impl SnapshotReader {
         .await
         .map_err(|join_err| CrabError::Internal(format!("blob-load task failed: {join_err}")))??;
 
-        if let Ok(ptr) = Pointer::parse(&blob_bytes) {
+        if !self.literal_blob(&blob_bytes).await?
+            && let crab_git::PointerKind::Crab(ptr) = crab_git::classify(&blob_bytes)
+        {
             let remote = self.repo.inner.remote().await?;
-            return match self.file_index_lookup.as_ref() {
+            return match self.captured_lookup().await? {
                 Some(lookup) => {
                     remote
                         .hydrator
@@ -537,6 +672,12 @@ impl Inner {
                 read_layout,
                 catalog,
             );
+        if let Err(error) = file_index_lookup.capture_literal_blobs().await {
+            if let Err(cleanup) = file_index_lookup.close().await {
+                tracing::warn!(%cleanup, "failed snapshot intent capture cleanup");
+            }
+            return Err(error.into());
+        }
         Ok((resolved, git_dir, Some(file_index_lookup)))
     }
 
@@ -655,6 +796,12 @@ fn read_blob_at_commit(git_dir: &Path, commit_sha: &str, path: &str) -> Result<V
                     data.kind
                 )));
             }
+            if matches!(
+                crab_git::classify(data.data),
+                crab_git::PointerKind::Crab(_)
+            ) {
+                data.verify_checksum(&oid).map_err(std::io::Error::other)?;
+            }
             return Ok(data.data.to_vec());
         }
 
@@ -671,7 +818,10 @@ fn read_blob_at_commit(git_dir: &Path, commit_sha: &str, path: &str) -> Result<V
     })
 }
 
-fn list_entries_blocking(git_dir: &Path, commit_sha: &str) -> Result<Vec<DownloadEntry>> {
+fn list_entries_blocking(
+    git_dir: &Path,
+    commit_sha: &str,
+) -> Result<(Vec<DownloadEntry>, Vec<(usize, String, u64)>)> {
     let odb = open_odb(git_dir)?;
     let commit_oid = ObjectId::from_hex(commit_sha.as_bytes())
         .map_err(|e| CrabError::Internal(format!("invalid commit sha {commit_sha:?}: {e}")))?;
@@ -688,8 +838,9 @@ fn list_entries_blocking(git_dir: &Path, commit_sha: &str) -> Result<Vec<Downloa
     };
 
     let mut entries = Vec::new();
-    walk_tree_blocking(&odb, &tree_id, "", &mut entries)?;
-    Ok(entries)
+    let mut candidates = Vec::new();
+    walk_tree_blocking(&odb, &tree_id, "", &mut entries, &mut candidates)?;
+    Ok((entries, candidates))
 }
 
 fn walk_tree_blocking<F>(
@@ -697,6 +848,7 @@ fn walk_tree_blocking<F>(
     tree_id: &gix_hash::oid,
     prefix: &str,
     entries: &mut Vec<DownloadEntry>,
+    candidates: &mut Vec<(usize, String, u64)>,
 ) -> Result<()>
 where
     F: Find,
@@ -722,10 +874,14 @@ where
 
         match entry.mode.kind() {
             GixEntryKind::Blob | GixEntryKind::BlobExecutable => {
-                entries.push(classify_blob_object(odb, &oid, &full_path)?);
+                let (entry, candidate_size) = classify_blob_object(odb, &oid, &full_path)?;
+                if let Some(size) = candidate_size {
+                    candidates.push((entries.len(), oid.to_string(), size));
+                }
+                entries.push(entry);
             }
             GixEntryKind::Tree => {
-                walk_tree_blocking(odb, &oid, &full_path, entries)?;
+                walk_tree_blocking(odb, &oid, &full_path, entries, candidates)?;
             }
             GixEntryKind::Link | GixEntryKind::Commit => {}
         }
@@ -734,7 +890,11 @@ where
     Ok(())
 }
 
-fn classify_blob_object<F>(odb: &F, oid: &ObjectId, path: &str) -> Result<DownloadEntry>
+fn classify_blob_object<F>(
+    odb: &F,
+    oid: &ObjectId,
+    path: &str,
+) -> Result<(DownloadEntry, Option<u64>)>
 where
     F: Find,
 {
@@ -749,39 +909,38 @@ where
             data.kind
         )));
     }
-    classify_blob_bytes(path, data.data)
+    let native = matches!(
+        crab_git::classify(data.data),
+        crab_git::PointerKind::Crab(_)
+    );
+    if native {
+        data.verify_checksum(oid).map_err(std::io::Error::other)?;
+    }
+    Ok((
+        classify_blob_bytes(path, data.data)?,
+        native.then_some(data.data.len() as u64),
+    ))
 }
 
 fn classify_blob_bytes(path: &str, blob: &[u8]) -> Result<DownloadEntry> {
-    if blob.len() <= POINTER_PEEK_THRESHOLD {
-        let crab_peek_len = blob.len().min(crab_types::pointer::MAX_POINTER_SIZE);
-        if let Ok(ptr) = Pointer::parse(&blob[..crab_peek_len]) {
-            return Ok(DownloadEntry {
-                path: path.to_owned(),
-                size: ptr.size,
-                kind: DownloadEntryKind::CrabPointer,
-                content_hash: Some(hex_encode(&ptr.file_hash)),
-            });
-        }
-
-        if !blob.is_empty() {
-            let lfs_peek_len = blob.len().min(MAX_BLOB_PEEK);
-            if let Ok(lfs_ptr) = LfsPointer::parse(&blob[..lfs_peek_len]) {
-                return Ok(DownloadEntry {
-                    path: path.to_owned(),
-                    size: lfs_ptr.size,
-                    kind: DownloadEntryKind::LfsPointer,
-                    content_hash: Some(hex_encode(&lfs_ptr.oid)),
-                });
-            }
-        }
-    }
-
+    let (size, kind, content_hash) = match crab_git::classify(blob) {
+        crab_git::PointerKind::Crab(pointer) => (
+            pointer.size,
+            DownloadEntryKind::CrabPointer,
+            Some(hex_encode(&pointer.file_hash)),
+        ),
+        crab_git::PointerKind::Lfs(pointer) => (
+            pointer.size,
+            DownloadEntryKind::LfsPointer,
+            Some(hex_encode(&pointer.oid)),
+        ),
+        crab_git::PointerKind::NotAPointer => (blob.len() as u64, DownloadEntryKind::Git, None),
+    };
     Ok(DownloadEntry {
         path: path.to_owned(),
-        size: blob.len() as u64,
-        kind: DownloadEntryKind::Git,
-        content_hash: None,
+        size,
+        kind,
+        content_hash,
     })
 }
 
@@ -994,6 +1153,29 @@ mod tests {
     use super::*;
 
     #[test]
+    fn pointer_candidates_and_download_metadata_share_the_full_blob_cutoff() {
+        let mut bytes = Pointer {
+            file_hash: [5; 32],
+            size: u64::MAX,
+            shard_hint: None,
+        }
+        .serialize();
+        bytes.resize(crab_git::MAX_LFS_POINTER_SIZE, b'\n');
+        assert!(
+            Pointer::parse(&bytes[..MAX_POINTER_SIZE]).is_ok(),
+            "a valid prefix must not classify the complete larger Git blob"
+        );
+        assert!(
+            PointerCandidate::from_bytes("report.bin".into(), &bytes)
+                .unwrap()
+                .is_none()
+        );
+        let entry = classify_blob_bytes("report.bin", &bytes).unwrap();
+        assert_eq!(entry.kind, DownloadEntryKind::Git);
+        assert_eq!(entry.size, bytes.len() as u64);
+    }
+
+    #[test]
     fn resolve_remote_rev_accepts_common_names_and_peels_tags() {
         let refs = std::collections::BTreeMap::from([
             ("refs/heads/main".to_owned(), "a".repeat(40)),
@@ -1028,6 +1210,114 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[tokio::test]
+    async fn captured_literal_reports_keep_git_metadata_and_exact_download_bytes() {
+        use crab_metadata::capsule_protocol::{PointerCatalog, fold_checkpoint_catalog};
+        use crab_metadata::file_index_lookup::SharedFileIndexLookup;
+        use std::sync::Arc;
+        let _git = crate::test::git_repo::CleanGitEnvGuard::new();
+        let root = tempfile::tempdir().unwrap();
+        for args in [
+            vec!["init", "--quiet"],
+            vec!["config", "user.name", "Read Test"],
+            vec!["config", "user.email", "read@example.invalid"],
+        ] {
+            assert!(
+                std::process::Command::new("git")
+                    .current_dir(root.path())
+                    .args(args)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+        let bytes = Pointer {
+            file_hash: [7; 32],
+            size: u64::MAX,
+            shard_hint: None,
+        }
+        .serialize();
+        std::fs::write(root.path().join("report.bin"), &bytes).unwrap();
+        std::fs::write(root.path().join("README.md"), b"ordinary bytes").unwrap();
+        for args in [
+            vec!["add", "report.bin", "README.md"],
+            vec![
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "--quiet",
+                "-m",
+                "literal report",
+            ],
+        ] {
+            assert!(
+                std::process::Command::new("git")
+                    .current_dir(root.path())
+                    .args(args)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+        let counted = Arc::new(crab_storage::test_support::CountingObjectStore::new(
+            Arc::new(object_store::memory::InMemory::new()),
+        ));
+        let layout = crab_storage::StoreLayout::new(
+            crab_storage::Store::new(counted.clone()),
+            "read-test".into(),
+        );
+        let mut catalog = PointerCatalog::new();
+        catalog
+            .insert_literal(
+                crab_git::pointer_intent::blob_id(&bytes)
+                    .unwrap()
+                    .to_string(),
+                bytes.len() as u64,
+            )
+            .unwrap();
+        let folded = fold_checkpoint_catalog(&layout, None, &[catalog], 1024 * 1024)
+            .await
+            .unwrap()
+            .unwrap();
+        let lookup = SharedFileIndexLookup::for_pointer_catalog(
+            layout.clone(),
+            folded.lookup(&layout, 1024 * 1024).unwrap(),
+        );
+        lookup.capture_literal_blobs().await.unwrap();
+        let reader = RepositoryReader::open(
+            root.path().to_str().unwrap(),
+            RepositoryOpenOptions {
+                cache_dir: Some(root.path().join("cache")),
+                config: Config::default(),
+                cancel: CancellationToken::new(),
+            },
+        )
+        .await
+        .unwrap();
+        let snapshot = reader.snapshot(None).await.unwrap();
+        assert!(snapshot.file_index_lookup.set(lookup.clone()).is_ok());
+        let counts = counted.counts();
+        let metadata = snapshot.entry_for_path("report.bin").await.unwrap();
+        assert_eq!(
+            metadata,
+            DownloadEntry {
+                path: "report.bin".into(),
+                size: bytes.len() as u64,
+                kind: DownloadEntryKind::Git,
+                content_hash: None
+            }
+        );
+        assert!(snapshot.list_entries().await.unwrap().contains(&metadata));
+        let dest = root.path().join("downloaded");
+        snapshot
+            .download_to_path("report.bin", &dest)
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read(dest).unwrap(), bytes);
+        assert_eq!(counted.counts(), counts);
+        lookup.close().await.unwrap();
     }
 
     #[test]

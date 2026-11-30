@@ -204,6 +204,560 @@ pub(super) fn memory_client() -> Client {
     }))
 }
 
+async fn tagged_repository_client() -> (
+    Client,
+    crab_storage::StoreLayout<crab_storage::Store>,
+    Arc<crab_storage::test_support::CountingObjectStore>,
+) {
+    let counter = Arc::new(crab_storage::test_support::CountingObjectStore::new(
+        Arc::new(object_store::memory::InMemory::new()),
+    ));
+    let mut client = memory_client();
+    Arc::get_mut(&mut client.0).unwrap().store = crab_storage::Store::new(counter.clone())
+        .with_target_identity([7; 32])
+        .with_bucket_identity(crab_storage::BucketIdentity::new(
+            crab_storage::StorageProviderKind::S3,
+            "memory-test",
+            "bucket",
+        ));
+    let layout = crab_storage::StoreLayout::new(client.0.store.clone(), "repository".to_owned());
+    let directory = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../crab-metadata/tests/fixtures/capsule-v1/repository");
+    let mut pending = vec![directory.clone()];
+    while let Some(path) = pending.pop() {
+        for entry in std::fs::read_dir(path).unwrap() {
+            let entry = entry.unwrap();
+            if entry.file_type().unwrap().is_dir() {
+                pending.push(entry.path());
+                continue;
+            }
+            let path = entry.path();
+            let relative = path.strip_prefix(&directory).unwrap().to_str().unwrap();
+            layout
+                .store()
+                .put_overwrite(
+                    &layout.repo_path(relative),
+                    std::fs::read(path).unwrap().into(),
+                )
+                .await
+                .unwrap();
+        }
+    }
+    (client, layout, counter)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn tagged_v6_resume_is_read_only_after_an_actual_format_upgrade() {
+    for committed in [false, true] {
+        let (client, layout, counter) = tagged_repository_client().await;
+        let original = include_str!("../../tests/fixtures/recovery-v6/direct-native.json");
+        let token = RecoveryToken::from_json(original).unwrap();
+        if committed {
+            let root = crab_write::capsule_protocol::open_root(&layout)
+                .await
+                .unwrap();
+            let transaction = crab_metadata::capsule_protocol::CapsuleTransaction::for_plan(
+                root.record().digest(),
+                token.plan_id(),
+                token
+                    .batch()
+                    .edits()
+                    .iter()
+                    .map(|edit| {
+                        let update = edit.owner().unwrap();
+                        crab_metadata::capsule_protocol::CapsuleRefEdit::new(
+                            update.name,
+                            update.old.map(|oid| oid.to_string()),
+                            update.new.map(|oid| oid.to_string()),
+                            None,
+                        )
+                    })
+                    .collect(),
+            )
+            .unwrap();
+            let intent = crab_metadata::capsule_protocol::prepare_capsule_plan(
+                layout.store(),
+                &layout,
+                &transaction,
+                &"c".repeat(64),
+            )
+            .await
+            .unwrap();
+            let record = crab_metadata::capsule_protocol::CapsuleTransactionRecord::preparing(
+                intent.activation_id().to_owned(),
+                transaction.id().unwrap(),
+            )
+            .unwrap()
+            .commit()
+            .unwrap();
+            layout
+                .store()
+                .put_overwrite(
+                    &layout.capsule_committed_transaction_path(record.activation_id()),
+                    record.encode().unwrap(),
+                )
+                .await
+                .unwrap();
+        }
+        let upgraded = crab_remote::checkpoint::upgrade_repository_format(
+            &layout,
+            8 * 1024 * 1024,
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(upgraded.record().root().format(), 2);
+        let puts = counter.put_requests();
+        let scratch = tempfile::tempdir().unwrap();
+        let missing = scratch.path().join("must-not-be-created");
+        let outcome = client
+            .resume_mutation(token, missing.clone(), OperationOptions::default())
+            .await
+            .unwrap();
+        let recovered = match outcome {
+            MutationOutcome::Committed { receipt, .. } if committed => {
+                receipt.recovery_token().to_json().unwrap()
+            }
+            MutationOutcome::Indeterminate { recovery } if !committed => {
+                recovery.to_json().unwrap()
+            }
+            outcome => panic!("unexpected historical recovery: {outcome:?}"),
+        };
+        assert_eq!(recovered, original.trim());
+        assert_eq!(counter.put_requests(), puts);
+        assert!(!missing.exists());
+        assert_eq!(
+            crab_write::capsule_protocol::open_root(&layout)
+                .await
+                .unwrap()
+                .record()
+                .digest(),
+            upgraded.record().digest()
+        );
+        client.close().await.unwrap();
+    }
+}
+
+#[cfg(feature = "files")]
+#[tokio::test(flavor = "multi_thread")]
+async fn tagged_repository_refuses_new_native_commit_before_recovery_or_content_uploads() {
+    let (client, layout, counter) = tagged_repository_client().await;
+    let root = crab_write::capsule_protocol::open_root(&layout)
+        .await
+        .unwrap();
+    let repository = client
+        .open_remote_with_options(
+            RepositoryLocator::new("repository").unwrap(),
+            OperationOptions::default(),
+        )
+        .await
+        .unwrap();
+    let base = repository
+        .snapshot(Revision::branch("main").unwrap())
+        .await
+        .unwrap()
+        .commit_id()
+        .unwrap();
+    let identity =
+        crate::CommitIdentity::new("SDK author", "sdk@example.invalid", 1_700_000_000, 0).unwrap();
+    let before = (counter.put_requests(), counter.multipart_starts());
+    let scratch = tempfile::tempdir().unwrap();
+    let bytes = b"native content must not upload into a read-only tagged root".repeat(1024);
+    let result = repository
+        .prepare_commit(
+            crate::CommitOptions::new(
+                base,
+                "refs/heads/main",
+                Some(base),
+                identity.clone(),
+                identity,
+                b"requires explicit upgrade\n".to_vec(),
+            )
+            .unwrap(),
+            vec![
+                crate::FileEdit::hydrated(
+                    GitPath::new("model.bin").unwrap(),
+                    crate::EntryMode::Regular,
+                    bytes.len() as u64,
+                    std::io::Cursor::new(bytes),
+                )
+                .unwrap(),
+            ],
+            scratch.path().to_owned(),
+            OperationOptions::default(),
+        )
+        .await;
+    let error = result
+        .err()
+        .unwrap_or_else(|| panic!("a tagged root must refuse new durable preparation"));
+    assert_eq!(error.kind(), ErrorKind::UnsupportedCapability);
+    let mut cause: Option<&(dyn std::error::Error + 'static)> = Some(&error);
+    let mut format_refusal = false;
+    while let Some(error) = cause {
+        format_refusal |= matches!(
+            error.downcast_ref::<crab_metadata::error::MetadataError>(),
+            Some(
+                crab_metadata::error::MetadataError::RepositoryFormatUpgradeRequired {
+                    found: 1,
+                    supported: 2
+                }
+            )
+        );
+        cause = error.source();
+    }
+    assert!(
+        format_refusal,
+        "the exact captured format refusal must remain typed"
+    );
+    assert_eq!((counter.put_requests(), counter.multipart_starts()), before);
+    assert_eq!(
+        crab_write::capsule_protocol::open_root(&layout)
+            .await
+            .unwrap()
+            .record()
+            .digest(),
+        root.record().digest()
+    );
+    client.close().await.unwrap();
+}
+
+#[cfg(feature = "service")]
+#[tokio::test]
+async fn tagged_v6_managed_resume_requires_no_http_resolver_or_scratch() {
+    let client = memory_client();
+    let original = include_str!("../../tests/fixtures/recovery-v6/managed-native.json");
+    let token = RecoveryToken::from_json(original).unwrap();
+    let scratch = tempfile::tempdir().unwrap();
+    let missing = scratch.path().join("must-not-be-created");
+    let result = client
+        .resume_mutation(token, missing.clone(), OperationOptions::default())
+        .await
+        .unwrap();
+    let MutationOutcome::Indeterminate { recovery } = result else {
+        panic!("tagged managed recovery must retain uncertainty");
+    };
+    assert_eq!(recovery.to_json().unwrap(), original.trim());
+    assert!(!missing.exists());
+    client.close().await.unwrap();
+    assert!(
+        client
+            .resume_mutation(recovery, missing, OperationOptions::default())
+            .await
+            .is_err()
+    );
+}
+
+#[cfg(feature = "files")]
+#[tokio::test(flavor = "multi_thread")]
+async fn remote_commit_deduplicates_identical_hydrated_edits_with_exact_oid_bindings() {
+    let payload = b"identical verified native payload".repeat(4096);
+    verify_two_native_payloads([payload.clone(), payload]).await;
+}
+
+#[cfg(feature = "files")]
+#[tokio::test(flavor = "multi_thread")]
+async fn remote_commit_reuses_verified_chunks_across_distinct_hydrated_edits() {
+    let pattern = |bytes: usize, salt: u64| {
+        (0..bytes)
+            .map(|offset| {
+                (offset as u64)
+                    .wrapping_mul(2_654_435_761)
+                    .wrapping_add(salt.wrapping_mul(1_103_515_245))
+                    .wrapping_shr(11) as u8
+            })
+            .collect::<Vec<_>>()
+    };
+    let shared = pattern(3 * 1024 * 1024, 17);
+    let payloads = [29, 41].map(|salt| {
+        let mut bytes = pattern(1024 * 1024, salt);
+        bytes.extend_from_slice(&shared);
+        bytes
+    });
+    let chunks = payloads.each_ref().map(|bytes| {
+        let mut chunker = crab_xet::chunker::GearChunker::new();
+        let mut chunks = chunker.feed(bytes);
+        chunks.extend(chunker.finalize());
+        chunks
+            .into_iter()
+            .map(|chunk| chunk.hash)
+            .collect::<std::collections::HashSet<_>>()
+    });
+    assert!(
+        chunks[0].intersection(&chunks[1]).count() > 8,
+        "fixture must exercise shared CDC chunks"
+    );
+    verify_two_native_payloads(payloads).await;
+}
+
+#[cfg(feature = "files")]
+async fn verify_two_native_payloads(payloads: [Vec<u8>; 2]) {
+    let mut client = memory_client();
+    let locator = RepositoryLocator::new("repository").unwrap();
+    let scratch = tempfile::tempdir().unwrap();
+    Arc::get_mut(&mut client.0).unwrap().cache = Some(
+        crate::ContentCache::new(&scratch.path().join("content-cache"), 16 * 1024 * 1024).unwrap(),
+    );
+    let (_, base) = fixture(&client, &locator, scratch.path()).await;
+    let repo = client
+        .open_remote_with_options(locator.clone(), OperationOptions::default())
+        .await
+        .unwrap();
+    let identity =
+        crate::CommitIdentity::new("SDK author", "sdk@example.invalid", 1_700_000_000, 0).unwrap();
+    let edits = ["first.bin", "second.bin"]
+        .into_iter()
+        .zip(&payloads)
+        .map(|(path, payload)| {
+            crate::FileEdit::hydrated(
+                GitPath::new(path).unwrap(),
+                crate::EntryMode::Regular,
+                payload.len() as u64,
+                std::io::Cursor::new(payload.clone()),
+            )
+            .unwrap()
+        })
+        .collect::<Vec<_>>();
+    let prepared = prepared_or_panic(
+        repo.prepare_commit(
+            crate::CommitOptions::new(
+                base,
+                "refs/heads/main",
+                Some(base),
+                identity.clone(),
+                identity,
+                b"same payload twice\n".to_vec(),
+            )
+            .unwrap(),
+            edits,
+            scratch.path().to_owned(),
+            OperationOptions::default(),
+        )
+        .await,
+    );
+    let commit = prepared.commit_id().unwrap();
+    let json: serde_json::Value =
+        serde_json::from_str(&prepared.recovery_token().to_json().unwrap()).unwrap();
+    assert_eq!(json["version"], 7);
+    assert_eq!(
+        json["request"]["content"]["files"]
+            .as_array()
+            .unwrap()
+            .len(),
+        if payloads[0] == payloads[1] { 1 } else { 2 }
+    );
+    assert!(matches!(
+        prepared.execute().await.unwrap(),
+        MutationOutcome::Committed { .. }
+    ));
+    let current = client
+        .open_remote_with_options(locator, OperationOptions::default())
+        .await
+        .unwrap();
+    let snapshot = current.snapshot(Revision::commit(commit)).await.unwrap();
+    for (path, payload) in ["first.bin", "second.bin"].into_iter().zip(payloads) {
+        let raw = snapshot
+            .read_blob(GitPath::new(path).unwrap())
+            .await
+            .unwrap();
+        let oid = crab_git::pointer_intent::blob_id(&raw).unwrap().to_string();
+        let binding = json["request"]["content"]["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find_map(|file| file["git_blobs"].get(oid.as_str()))
+            .unwrap();
+        assert_eq!(*binding, raw.len() as u64);
+        let mut stream = snapshot
+            .open_file(GitPath::new(path).unwrap())
+            .await
+            .unwrap();
+        let mut bytes = Vec::new();
+        while let Some(chunk) = stream.next().await.unwrap() {
+            bytes.extend_from_slice(&chunk);
+        }
+        assert_eq!(bytes, payload);
+    }
+    client.close().await.unwrap();
+}
+
+#[cfg(feature = "files")]
+#[tokio::test(flavor = "multi_thread")]
+async fn same_payload_native_and_literal_encodings_keep_distinct_exact_git_intent() {
+    let mut client = memory_client();
+    let scratch = tempfile::tempdir().unwrap();
+    Arc::get_mut(&mut client.0).unwrap().cache = Some(
+        crate::ContentCache::new(&scratch.path().join("content-cache"), 8 * 1024 * 1024).unwrap(),
+    );
+    let locator = RepositoryLocator::new("repository").unwrap();
+    let (_, base) = fixture(&client, &locator, scratch.path()).await;
+    let repo = client
+        .open_remote_with_options(locator.clone(), OperationOptions::default())
+        .await
+        .unwrap();
+    let identity =
+        crate::CommitIdentity::new("SDK author", "sdk@example.invalid", 1_700_000_000, 0).unwrap();
+    let payload = b"native bytes with a literal report describing the same hash".repeat(8192);
+    let report = crab_types::pointer::Pointer {
+        file_hash: *blake3::hash(&payload).as_bytes(),
+        size: payload.len() as u64,
+        shard_hint: None,
+    }
+    .serialize();
+    let prepared = prepared_or_panic(
+        repo.prepare_commit(
+            crate::CommitOptions::new(
+                base,
+                "refs/heads/main",
+                Some(base),
+                identity.clone(),
+                identity,
+                b"separate exact Git meanings\n".to_vec(),
+            )
+            .unwrap(),
+            vec![
+                crate::FileEdit::hydrated(
+                    GitPath::new("model.bin").unwrap(),
+                    crate::EntryMode::Regular,
+                    payload.len() as u64,
+                    std::io::Cursor::new(payload.clone()),
+                )
+                .unwrap(),
+                crate::FileEdit::git(
+                    GitPath::new("report.bin").unwrap(),
+                    crate::EntryMode::Regular,
+                    report.len() as u64,
+                    std::io::Cursor::new(report.clone()),
+                )
+                .unwrap(),
+            ],
+            scratch.path().to_owned(),
+            OperationOptions::default(),
+        )
+        .await,
+    );
+    let commit = prepared.commit_id().unwrap();
+    let token = prepared.recovery_token().clone();
+    drop(prepared);
+    assert!(matches!(
+        client
+            .resume_mutation(
+                token,
+                scratch.path().to_owned(),
+                OperationOptions::default()
+            )
+            .await
+            .unwrap(),
+        MutationOutcome::Committed { .. }
+    ));
+    let current = client
+        .open_remote_with_options(locator, OperationOptions::default())
+        .await
+        .unwrap();
+    let snapshot = current.snapshot(Revision::commit(commit)).await.unwrap();
+    let native = snapshot
+        .read_blob(GitPath::new("model.bin").unwrap())
+        .await
+        .unwrap();
+    assert_ne!(
+        native.as_ref(),
+        report,
+        "the advisory encoding remains a distinct Git identity"
+    );
+    for (path, expected) in [("model.bin", payload), ("report.bin", report)] {
+        let mut stream = snapshot
+            .open_file(GitPath::new(path).unwrap())
+            .await
+            .unwrap();
+        let mut bytes = Vec::new();
+        while let Some(chunk) = stream.next().await.unwrap() {
+            bytes.extend_from_slice(&chunk);
+        }
+        assert_eq!(bytes, expected);
+    }
+    client.close().await.unwrap();
+}
+
+#[cfg(feature = "files")]
+#[tokio::test(flavor = "multi_thread")]
+async fn explicit_git_pointer_shaped_edits_preserve_all_git_modes() {
+    for mode in [
+        crate::EntryMode::Regular,
+        crate::EntryMode::Executable,
+        crate::EntryMode::Symlink,
+    ] {
+        let client = memory_client();
+        let locator = RepositoryLocator::new("repository").unwrap();
+        let scratch = tempfile::tempdir().unwrap();
+        let (_, base) = fixture(&client, &locator, scratch.path()).await;
+        let repo = client
+            .open_remote_with_options(locator.clone(), OperationOptions::default())
+            .await
+            .unwrap();
+        let identity =
+            crate::CommitIdentity::new("SDK author", "sdk@example.invalid", 1_700_000_000, 0)
+                .unwrap();
+        let report = format!(
+            "version https://crab.build/spec/v1\nfile-hash {}\nsize {}\n",
+            "07".repeat(32),
+            u64::MAX
+        )
+        .into_bytes();
+        let prepared = prepared_or_panic(
+            repo.prepare_commit(
+                crate::CommitOptions::new(
+                    base,
+                    "refs/heads/main",
+                    Some(base),
+                    identity.clone(),
+                    identity,
+                    b"exact Git bytes\n".to_vec(),
+                )
+                .unwrap(),
+                vec![
+                    crate::FileEdit::git(
+                        GitPath::new("report.bin").unwrap(),
+                        mode,
+                        report.len() as u64,
+                        std::io::Cursor::new(report.clone()),
+                    )
+                    .unwrap(),
+                ],
+                scratch.path().to_owned(),
+                OperationOptions::default(),
+            )
+            .await,
+        );
+        let commit = prepared.commit_id().unwrap();
+        let token = prepared.recovery_token().clone();
+        drop(prepared);
+        assert!(matches!(
+            client
+                .resume_mutation(
+                    token,
+                    scratch.path().to_owned(),
+                    OperationOptions::default()
+                )
+                .await
+                .unwrap(),
+            MutationOutcome::Committed { .. }
+        ));
+        let current = client
+            .open_remote_with_options(locator, OperationOptions::default())
+            .await
+            .unwrap();
+        let snapshot = current.snapshot(Revision::commit(commit)).await.unwrap();
+        assert_eq!(
+            snapshot
+                .read_blob(GitPath::new("report.bin").unwrap())
+                .await
+                .unwrap()
+                .as_ref(),
+            report
+        );
+        client.close().await.unwrap();
+    }
+}
+
 #[test]
 fn recovery_downloads_are_admitted_as_one_aggregate_budget() {
     let content = crate::mutation::ContentBinding {
@@ -222,6 +776,7 @@ fn recovery_downloads_are_admitted_as_one_aggregate_budget() {
             file_hash: [5; 32],
             size: 7,
             shard_hash: [3; 32],
+            git_blobs: None,
         }],
     };
     let input = PackInput::Staged {
@@ -303,6 +858,7 @@ async fn reconciliation_deadline_drains_a_delayed_receipt_read() {
         .unwrap(),
         None,
         None,
+        &std::collections::BTreeMap::new(),
         None,
     )
     .unwrap();

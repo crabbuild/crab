@@ -19,6 +19,8 @@ pub(in crate::capsule_protocol) struct Descriptor {
     pub(super) shards: Option<Reference>,
     pub(super) xorbs: Option<Reference>,
     pub(super) chunks: Option<Reference>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) literals: Option<Reference>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -38,7 +40,7 @@ pub(super) struct XorbRow {
 
 impl Descriptor {
     pub(in crate::capsule_protocol) fn validate(&self) -> Result<()> {
-        if self.version != 1 {
+        if !matches!(self.version, 1 | 2) || (self.version == 1 && self.literals.is_some()) {
             return Err(corrupt("unsupported object catalog version"));
         }
         for (root, kind) in [
@@ -46,6 +48,7 @@ impl Descriptor {
             (&self.shards, Kind::CatalogShards),
             (&self.xorbs, Kind::CatalogXorbs),
             (&self.chunks, Kind::CatalogChunks),
+            (&self.literals, Kind::CatalogLiterals),
         ] {
             if let Some(root) = root {
                 root.validate(kind)?;
@@ -112,11 +115,12 @@ impl Descriptor {
             shards.push((hash(identity)?.to_vec(), json(&row)?));
         }
         let descriptor = Self {
-            version: 1,
+            version: 2,
             files: writer.tree(Kind::CatalogFiles, file_rows(catalog)?)?,
             shards: writer.tree(Kind::CatalogShards, shards)?,
             xorbs: writer.tree(Kind::CatalogXorbs, xorbs)?,
             chunks: writer.tree(Kind::CatalogChunks, chunks.into_iter().collect())?,
+            literals: writer.tree(Kind::CatalogLiterals, literal_rows(catalog)?)?,
         };
         let root = descriptor.encode()?;
         writer.objects.insert(*blake3::hash(&root).as_bytes(), root);
@@ -145,6 +149,14 @@ fn from_json<T: serde::de::DeserializeOwned + Serialize>(bytes: &[u8]) -> Result
         return Err(corrupt("catalog record is not canonical"));
     }
     Ok(value)
+}
+
+pub(super) fn literal_rows(catalog: &PointerCatalog) -> Result<Rows> {
+    catalog
+        .literals
+        .iter()
+        .map(|(oid, size)| Ok((blob_key(oid)?.to_vec(), size.to_be_bytes().to_vec())))
+        .collect()
 }
 
 fn file_rows(catalog: &PointerCatalog) -> Result<Rows> {

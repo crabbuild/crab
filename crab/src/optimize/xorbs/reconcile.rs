@@ -899,6 +899,9 @@ fn capsule_replacement_catalog(
         .collect::<HashMap<_, _>>();
 
     let mut catalog = PointerCatalog::new();
+    for (oid, size) in current.literals() {
+        catalog.insert_literal(oid.clone(), *size)?;
+    }
     let mut required_xorbs = BTreeSet::new();
     for shard_hash in &plan.final_shards {
         if let Some(rewrite) = rewrites.get(shard_hash) {
@@ -1062,6 +1065,7 @@ async fn finalize_capsule(
             },
         )
         .await?;
+        view.root().root().require_current_format()?;
         let current = view.pointer_catalog().await?;
         verify_capsule_sources(&current, mapping)?;
         let (shard_hashes, selected_files) = capsule_selection(&current)?;

@@ -336,6 +336,37 @@ Mixed-version rolling upgrades and rollback against newly written state remain
 unqualified. Do not add Helm `--atomic`: an automatic image rollback cannot undo
 object-store or native schema writes. See [the runtime contract](../../../CELLAR.md).
 
+If existing repositories have Git root format 1, perform the offline transition
+before restarting the serving Deployment. Follow the replacement procedure to
+drain and stop all writers, suspend autoscaling/reconciliation that could restart
+them, and preserve the complete root plus matching external secrets. Scaling only
+this Deployment does not stop direct CLI/SDK writers, other gateways, mirrors or
+maintenance processes.
+
+Run one isolated, non-serving Job with the candidate's immutable image and the
+installed release's configuration/Secret mounts, ServiceAccount, workload identity,
+cloud environment and writable scratch. Its command is:
+
+```sh
+crab-server --config /etc/crab/http-server/server.toml \
+  repository upgrade-format --owner your_team --name your_project
+```
+
+Use a Job with `backoffLimit: 0`; retain its logs/exit status and the exact image
+digest. No public or private HTTP migration endpoint is involved. Do not use
+`kubectl exec` in a serving pod, and do not restore Deployment replicas until
+every selected repository reports a successful JSON receipt containing `format`,
+`root_digest` and `ref_epoch`. The command selects the existing catalog placement
+without a prefix override, preserves adopted repository identity, and bounds
+authenticated metadata/frontier reads to 2 GiB. After a lost reply, an identical
+offline retry is safe: current format is a no-op. SIGINT/SIGTERM requests
+cancellation and waits for owned cleanup. Keep all old writers stopped; the
+command does not prepare native application schemas or qualify rollback against
+newly written state. Pending creation/import entries with an existing root are
+supported without changing application or job state. The reserved import root
+identity is verified before effect; missing roots fail without initialization.
+After restarting compatible servers, resume the original failed import normally.
+
 The Deployment becomes ready only after a pod can read and validate the durable
 catalog and open the current Git view of every discovered repository. Confirm
 the rollout and inspect the catalog:

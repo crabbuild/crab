@@ -389,6 +389,10 @@ impl HydrationService {
         &self.state.cache
     }
 
+    pub(crate) fn pointer_reader(&self) -> Option<&crab_read::PointerReader> {
+        self.pointer_reader.as_deref()
+    }
+
     pub(crate) fn for_reader(&self, reader: Arc<crab_read::PointerReader>) -> Arc<Self> {
         // Catalogs belong to immutable views; admission, retention and shutdown
         // belong to the mount and must not multiply across refreshed views.

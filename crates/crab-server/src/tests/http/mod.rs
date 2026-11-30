@@ -337,9 +337,21 @@ impl Harness {
         catalog_prefix: &str,
         github_actions: Option<TestGitHubActions>,
     ) -> Self {
+        Self::with_ci_key_store(
+            catalog_prefix,
+            github_actions,
+            Store::new(Arc::new(object_store::memory::InMemory::new())),
+        )
+        .await
+    }
+
+    pub(crate) async fn with_ci_key_store(
+        catalog_prefix: &str,
+        github_actions: Option<TestGitHubActions>,
+        store: Store,
+    ) -> Self {
         let file = tempfile::NamedTempFile::new().unwrap();
         std::fs::write(file.path(), [42_u8; 32]).unwrap();
-        let store = Store::new(Arc::new(object_store::memory::InMemory::new()));
         let harness = Self::configured(
             false,
             false,

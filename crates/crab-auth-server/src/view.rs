@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -28,9 +28,8 @@ pub use retention::{ViewRetentionRequest, ViewRetentionResponse, view_retention}
 use capsule::{
     publish as publish_filtered_capsule_view, verify_ready as verify_capsule_view_ready,
 };
-use git_workspace::{
-    ViewGitWorkspace, generate_view_pack, list_view_refs, materialize_bare, resolve_view_head,
-};
+pub(crate) use git_workspace::list_view_refs;
+use git_workspace::{ViewGitWorkspace, generate_view_pack, materialize_bare, resolve_view_head};
 use objects::upload_view_crab_objects;
 use repack::{ViewCrabObjects, ViewCrabRepacker, materialize_crab_pointers_in_fast_export};
 
@@ -50,6 +49,10 @@ async fn read_source_view_identity(router: &StoreLayout) -> Result<SourceViewIde
     let view = capture_source_view(router).await?;
     let catalog = view.pointer_catalog_lookup(router, 2 * 1024 * 1024 * 1024)?;
     let lookup = SharedFileIndexLookup::for_pointer_catalog(router.clone(), catalog);
+    if let Err(error) = lookup.capture_literal_blobs().await {
+        let _ = lookup.close().await;
+        return Err(error.into());
+    }
     Ok(SourceViewIdentity {
         generation: view.root().root().generation(),
         digest: view.state_digest(),
@@ -216,10 +219,11 @@ async fn build_filtered_view(
     let hydrator = source_hydrator(source_router.clone(), workspace.temp_path())?
         .with_file_index_lookup(source.lookup.clone());
     let mut repacker = ViewCrabRepacker::new(hydrator);
-    materialize_crab_pointers_in_fast_export(
+    let (_, literals) = materialize_crab_pointers_in_fast_export(
         workspace.export_stream(),
         workspace.repacked_stream(),
         &mut repacker,
+        &|oid, size| source.lookup.is_literal_blob(oid, size).map_err(Into::into),
     )
     .await?;
     workspace.import_repacked_history()?;
@@ -232,6 +236,7 @@ async fn build_filtered_view(
         store,
         workspace.filtered_git(),
         crab_objects,
+        literals,
     )
     .await?;
     verify_filtered_view_content(workspace.filtered_git(), store, source_repo, repo_prefix).await
@@ -252,7 +257,8 @@ async fn verify_existing_view(router: &StoreLayout) -> Result<()> {
     let source = read_source_view_identity(router).await?;
     let result = async {
         materialize_bare(router, &source.view, &view_git).await?;
-        let scan = scan_reachable_pointers(&view_git)?;
+        let mut scan = scan_reachable_pointers(&view_git)?;
+        select_view_literals(&mut scan, &source.lookup)?;
         verify_crab_pointers_backed_by_view(router, &source.lookup, &scan.crab_pointers).await?;
         let lfs = LfsObjectStore::new(router.store().clone(), router.repo_prefix());
         for pointer in scan.lfs_pointers {
@@ -273,10 +279,11 @@ async fn verify_filtered_view_content(
     source_repo: &str,
     repo_prefix: &str,
 ) -> Result<()> {
-    let scan = scan_reachable_pointers(filtered_git)?;
+    let mut scan = scan_reachable_pointers(filtered_git)?;
     let router = view_store_layout(store, repo_prefix);
     let source = read_source_view_identity(&router).await?;
     let result = async {
+        select_view_literals(&mut scan, &source.lookup)?;
         verify_crab_pointers_backed_by_view(&router, &source.lookup, &scan.crab_pointers).await?;
         copy_lfs_objects(store.clone(), source_repo, repo_prefix, &scan.lfs_pointers).await
     }
@@ -285,6 +292,19 @@ async fn verify_filtered_view_content(
     result?;
     close?;
     Ok(())
+}
+
+fn select_view_literals(
+    scan: &mut crate::git_pointer_scan::ReachablePointerScan,
+    lookup: &SharedFileIndexLookup,
+) -> Result<()> {
+    let mut literals = BTreeMap::new();
+    for (oid, (size, _)) in &scan.native_blobs {
+        if lookup.is_literal_blob(oid, *size)? {
+            literals.insert(oid.clone(), *size);
+        }
+    }
+    scan.select_literals(&literals)
 }
 
 async fn verify_crab_pointers_backed_by_view(
@@ -634,8 +654,38 @@ mod tests {
         )
         .unwrap();
         fs::write(work.join("src").join("allowed.bin"), pointer.serialize()).unwrap();
+        let literal = Pointer {
+            shard_hint: Some([9; 32]),
+            ..pointer.clone()
+        }
+        .serialize();
+        let hidden_literal = Pointer {
+            shard_hint: Some([8; 32]),
+            ..pointer.clone()
+        }
+        .serialize();
+        let literal_oid = crab_git::pointer_intent::blob_id(&literal)
+            .unwrap()
+            .to_string();
+        let hidden_oid = crab_git::pointer_intent::blob_id(&hidden_literal)
+            .unwrap()
+            .to_string();
+        fs::write(work.join("src/literal.txt"), &literal).unwrap();
+        fs::write(work.join("secret/literal.txt"), &hidden_literal).unwrap();
         fs::write(work.join("secret").join("hidden.txt"), b"denied").unwrap();
         run_git(["-C", path_str(&work).unwrap(), "add", "."], None).unwrap();
+        run_git(
+            [
+                "-C",
+                path_str(&work).unwrap(),
+                "update-index",
+                "--add",
+                "--cacheinfo",
+                &format!("120000,{literal_oid},src/link"),
+            ],
+            None,
+        )
+        .unwrap();
         run_git(
             ["-C", path_str(&work).unwrap(), "commit", "-m", "source"],
             None,
@@ -660,6 +710,10 @@ mod tests {
             &store,
             &source_bare,
             source_objects,
+            BTreeMap::from([
+                (literal_oid.clone(), literal.len() as u64),
+                (hidden_oid.clone(), hidden_literal.len() as u64),
+            ]),
         )
         .await
         .unwrap();
@@ -681,6 +735,17 @@ mod tests {
 
         let view_router = view_store_layout(&store, view_prefix);
         let view = read_source_view_identity(&view_router).await.unwrap();
+        assert!(
+            view.lookup
+                .is_literal_blob(&literal_oid, literal.len() as u64)
+                .unwrap()
+        );
+        assert!(
+            !view
+                .lookup
+                .is_literal_blob(&hidden_oid, hidden_literal.len() as u64)
+                .unwrap()
+        );
         let visibility = view.view.git_visibility_index().await.unwrap();
         assert!(
             view.view
@@ -706,6 +771,19 @@ mod tests {
         )
         .unwrap();
         assert!(tree.contains("src/allowed.bin"));
+        for path in ["src/literal.txt", "src/link"] {
+            let actual = run_git_capture(
+                [
+                    "--git-dir",
+                    path_str(&view_git).unwrap(),
+                    "show",
+                    &format!("{}:{path}", view.view.head()),
+                ],
+                None,
+            )
+            .unwrap();
+            assert_eq!(actual.as_bytes(), literal.as_slice());
+        }
         assert!(!tree.contains("secret/hidden.txt"));
         let log_names = run_git_capture(
             [
@@ -877,6 +955,7 @@ mod tests {
                     files: Vec::new(),
                     xorbs: Vec::new(),
                 },
+                BTreeMap::new(),
             )
             .await
             .unwrap();

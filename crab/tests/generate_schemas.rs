@@ -44,7 +44,8 @@ use crab::cmd::fetch::FetchSummary;
 use crab::cmd::fsck::FsckSummary;
 use crab::cmd::gc::GcSummary;
 use crab::cmd::history_recovery::{
-    HistoryListPayload, HistoryPrunePayload, HistoryRestorePayload, HistoryVerificationPayload,
+    HistoryListPayload, HistoryPrunePayload, HistoryRestorePayload, HistoryUpgradePayload,
+    HistoryVerificationPayload,
 };
 use crab::cmd::hydrate::HydrateSummaryPayload;
 use crab::cmd::ls_files::{LsFileEntry, LsFilesPayload};
@@ -105,6 +106,15 @@ fn regenerate_results_schema() {
     write_schema(
         "workflow.results",
         &schema_for!(crab::cmd::results::ResultsPayload),
+    );
+}
+
+#[test]
+#[ignore]
+fn regenerate_history_upgrade_schema() {
+    write_schema(
+        "recover.history.upgrade-format",
+        &schema_for!(HistoryUpgradePayload),
     );
 }
 
@@ -203,6 +213,10 @@ fn regenerate_schemas() {
     write_schema(
         "recover.history.restore",
         &schema_for!(HistoryRestorePayload),
+    );
+    write_schema(
+        "recover.history.upgrade-format",
+        &schema_for!(HistoryUpgradePayload),
     );
     write_schema(
         "recover.history.verify",

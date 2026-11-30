@@ -438,6 +438,36 @@ The bucket or container must already exist. `repository adopt` can publish an
 existing canonical repository; it does not convert arbitrary objects into a
 Crab repository. Every replica discovers catalog changes without a restart.
 
+Existing Git root format 1 requires an explicit offline upgrade before this
+release can write it. Stop and drain **all** serving replicas, mirrors, gateways,
+maintenance, direct CLI/SDK and coordinated writers using that repository,
+including older binaries. Keep object storage available and preserve the complete
+storage root and matching external secrets before the transition. From a process
+with the deployment's configuration and workload credentials, run:
+
+```sh
+"$CARGO_TARGET_DIR/release/crab-server" --config /path/to/server.toml \
+  repository upgrade-format --owner team --name project
+```
+
+The command resolves one existing catalog placement; no prefix override is accepted.
+It preserves the repository's existing identity, Git history and native content,
+upgrades through exclusive writer admission and the conditional root publisher,
+and prints JSON containing the resulting `format`, `root_digest` and `ref_epoch`.
+Retain that receipt with the exact binary/source version. SIGINT/SIGTERM requests
+cancellation and awaits owned cleanup; after a lost reply, repeat the same command
+while writers remain stopped. A current-format repository is an idempotent no-op.
+Pending creation/import entries with an existing root are supported; their
+application and job state remain unchanged. A reserved import root must match its
+existing repository UUID identity contract. Missing roots fail actionably and
+are never initialized by this command. After a failed import's format upgrade,
+restart compatible servers and resume that original job through its normal UI.
+The metadata/frontier bound is 2 GiB, matching repository adoption. This operation
+does not prepare collaboration schemas, start Cellar/listeners, or provide a
+rollback. Reopen traffic only with compatible binaries after every selected
+repository has a successful receipt; see the
+[coordinated replacement procedure](deploy/operations.md#replace-a-version-or-restore-a-deployment).
+
 Without authentication, the server accepts only loopback listeners and trusts
 the local operator. Team deployments need [OIDC or GitHub OAuth configuration](REFERENCE.md#team-sign-in)
 and a canonical HTTPS origin. For container deployment, use the
@@ -827,3 +857,8 @@ same account's tab session. Resume, export or discard them from the project
 workspace. A confirmed applied result clears only its matching draft; a rejected
 or cancelled submission retains it. Storage failures preserve the current form
 and expose retry actions before any new submission.
+
+Resuming an unpublished Git import into a format-1 destination requires the offline
+repository format upgrade first. The import refuses before saving a mirror token,
+staging a new pack, or copying LFS bytes. Already-published snapshot reconciliation
+remains readable and can finish its existing job without re-importing data.

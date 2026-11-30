@@ -48,23 +48,38 @@ permits stay with the workers after caller cancellation; decoding retains no
 store, publication fence or lookup session. These decoders no longer occupy
 async workers during canonical re-encoding and format validation.
 
-Native capsule storage starts at format **1**. This is a development reset,
-not an upgrade: experimental capsule repositories must be republished into a fresh
-bucket with a matching client. The bucket-global hint namespace must also be
-fresh; a new repository prefix inside an experimental bucket is insufficient. There is no old-format reader, conversion
-command or in-place relabeling. Preserve old experimental stores and use their
-original binaries when inspecting historical evidence. Protocol v2, the `v2/`
-namespace and the Crab product version are independent of this schema baseline.
-Git, Xet and LFS dependency formats retain their own specifications.
+New native repository roots and pointer catalogs write format **2**. Tagged
+format-1 roots, checkpoint catalogs and run catalogs remain readable. Reading
+and re-encoding a format-1 root preserves its exact bytes and digest. Ordinary
+writers refuse format-1 roots; upgrade explicitly with all writers stopped,
+using `crab_remote::checkpoint::upgrade_repository_format`. The upgrade shares
+exclusive GC admission and checkpoint/history publication, installs a fresh ref
+epoch with one root CAS, and preserves refs and immutable Git objects. A paused
+old writer's previous-epoch head cannot become visible afterward. Retry observes
+the committed format-2 root; serving never performs migration or resets data.
 
-Root envelopes (`CRBROOT1`), capsules (`CRBCAPS1`), checkpoints (`CRBCKP01`),
-runs (`CRBRUN01`), transactions, ref heads, history, admission, pointer catalogs
-(`CRBCAT01`), visibility, browse readiness/retention, path-state and paged graphs
-all emit and accept version 1. Unchanged page/receipt formats remain version 1.
-Root and payload versions, footer/trailer identity, canonical re-encoding,
-authenticated page references and aggregate admission remain mandatory. Unknown
-versions and malformed or relabeled layouts fail closed. Collectors must mark
-captured-reader claims before deleting any retained dependency.
+Format 2 authenticates ordinary pointer-shaped Git blobs by exact SHA-1 OID and
+Git byte length. External import/mirror inspects committed root and nested Git
+attributes across source history, including macros and overrides. Any occurrence
+selected by `filter=crab` refuses literal classification. One OID has one meaning
+within an authenticated capture; retained literal rows survive ref deletion and
+checkpointing. Metadata-aware merges and logical restore refuse a counterpart-visible
+OID without matching exact literal evidence, including prior symlink-only use.
+This conservative boundary preserves both captures without inferring intent from
+physical pack presence. Reusing an authenticated literal as managed content fails
+before publication. Native pointers without attributes remain managed when
+catalog-backed; missing native or LFS payloads never become ordinary content.
+
+Root envelope (`CRBROOT1`) and pointer catalog (`CRBCAT01`) magic remains stable,
+with explicit version 2 in their descriptors. Capsules (`CRBCAPS1`), checkpoints
+(`CRBCKP01`), runs (`CRBRUN01`), transactions, ref heads, history, admission,
+visibility, browse readiness/retention, path-state and paged graphs remain version
+1. Run catalog directories independently write version 2 and accept tagged version
+1. Mixed old checkpoints and new deltas retain native closure and literal evidence.
+Old readers refuse root version 2. Unknown versions, relabeled data and malformed
+or noncanonical layouts fail closed. Protocol v2, the `v2/` namespace and product
+versions remain independent of these serialized schema versions. No bucket reset
+is required for this upgrade; collectors retain captured-reader dependencies.
 
 `store_read_capture` records a view's checkpoint, exact run pointers and selected
 catalog-member ranks in private immutable pages. It uses the same captured
@@ -183,8 +198,9 @@ remain rejected.
 
 Checkpoint format 1 commits to a small catalog descriptor and
 immutable content-addressed pages under `v2/catalogs/<partition>/<hash>`.
-Descriptor version 1 (`CRBCAT01`) authenticates the roots of file bindings,
-shards, xorbs and reverse chunk placements. Internal directories and nested
+Descriptor version 2 (`CRBCAT01`) authenticates the roots of file bindings,
+shards, xorbs, reverse chunk placements and immutable literal-blob evidence.
+Tagged descriptor version 1 reads as an empty literal set. Internal directories and nested
 recipes use independent pages (`CRABOP01`); unchanged subtrees retain their
 identities across checkpoint publication. New pages and the descriptor are
 verified before checkpoint/history writes and root CAS. Ref-only publication
@@ -1010,6 +1026,7 @@ the distinct-object proof limit remain unchanged. This reduces per-edit network
 round trips; logical replay and distinct historical-object growth remain open
 qualification gates.
 
-Crab remains version 2 while native capsule formats start at version 1. Earlier
-development encodings are unsupported; experiments require fresh buckets rather
-than relabeling existing bytes or selecting a fallback reader.
+Crab's product version and individual capsule format versions are independent.
+Root/catalog version2 retains the explicit tagged version1 read/upgrade boundary
+described above. Other retired development encodings remain unsupported; never
+relabel existing bytes or select a fallback reader.

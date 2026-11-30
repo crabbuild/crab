@@ -68,6 +68,8 @@ pub trait GraphSource {
 #[derive(Debug)]
 pub struct PointerDependency {
     pub blob: ObjectId,
+    /// Exact size of the verified Git representation.
+    pub git_size: u64,
     pub pointer: PointerKind,
 }
 
@@ -111,6 +113,8 @@ impl ValidatedRefUpdates {
 /// A rejected plan leaves both the base refs and the quarantine unchanged.
 #[derive(Debug, thiserror::Error)]
 pub enum ReceivePlanError {
+    #[error("native pointer intent rejected")]
+    Intent(#[from] crate::pointer_intent::IntentError),
     #[error(transparent)]
     Namespace(#[from] crate::refname::RefNamespaceError),
     #[error("invalid ref update for {name}: {reason}")]
@@ -196,7 +200,7 @@ struct Validator<'a, R, S, C> {
     source: &'a mut S,
     nodes: HashMap<ObjectId, Node>,
     trusted: HashMap<ObjectId, Option<Kind>>,
-    pointers: BTreeMap<ObjectId, PointerKind>,
+    pointers: BTreeMap<ObjectId, (PointerKind, u64)>,
     limits: GraphLimits,
     steps: usize,
     bytes: u64,
@@ -350,7 +354,11 @@ pub fn validate<R: Received, S: GraphSource, C: Fn() -> bool>(
         pointers: validator
             .pointers
             .into_iter()
-            .map(|(blob, pointer)| PointerDependency { blob, pointer })
+            .map(|(blob, (pointer, git_size))| PointerDependency {
+                blob,
+                git_size,
+                pointer,
+            })
             .collect(),
         changed_path_hashes,
         linear_history,
@@ -440,7 +448,7 @@ impl<'a, R: Received, S: GraphSource, C: Fn() -> bool> Validator<'a, R, S, C> {
                     .filter(|bytes| *bytes <= self.limits.max_read_bytes)
                     .ok_or(ReceivePlanError::Limit("total object bytes"))?;
                 if !matches!(pointer, PointerKind::NotAPointer) {
-                    self.pointers.insert(oid, pointer);
+                    self.pointers.insert(oid, (pointer, size as u64));
                 }
                 self.nodes.insert(oid, node.clone());
                 return Ok(node);
@@ -485,7 +493,8 @@ impl<'a, R: Received, S: GraphSource, C: Fn() -> bool> Validator<'a, R, S, C> {
             observe(oid, message)?;
         }
         if !matches!(structure.pointer, PointerKind::NotAPointer) {
-            self.pointers.insert(oid, structure.pointer);
+            self.pointers
+                .insert(oid, (structure.pointer, object.data.len() as u64));
         }
         Ok(Node {
             kind: object.kind,

@@ -45,7 +45,11 @@ impl CatalogPages {
         })
     }
 
-    async fn open(&self, store: &Store, work: &mut PageWork) -> Result<()> {
+    pub(in crate::capsule_protocol) async fn open(
+        &self,
+        store: &Store,
+        work: &mut PageWork,
+    ) -> Result<()> {
         work.admit_object(self.hash, self.bytes)?;
         let mut opened = self.opened.lock().await;
         if !*opened {
@@ -67,12 +71,13 @@ impl CatalogPages {
         Ok(())
     }
 
-    fn root(&self, kind: Kind) -> Result<Option<&Reference>> {
+    pub(in crate::capsule_protocol) fn root(&self, kind: Kind) -> Result<Option<&Reference>> {
         Ok(match kind {
             Kind::CatalogFiles => self.descriptor.files.as_ref(),
             Kind::CatalogShards => self.descriptor.shards.as_ref(),
             Kind::CatalogXorbs => self.descriptor.xorbs.as_ref(),
             Kind::CatalogChunks => self.descriptor.chunks.as_ref(),
+            Kind::CatalogLiterals => self.descriptor.literals.as_ref(),
             _ => return Err(corrupt("catalog query selected a nested tree as its root")),
         })
     }
@@ -181,6 +186,18 @@ impl CatalogPages {
             .await?;
         if chunks != expected_chunks.into_iter().collect::<Rows>() {
             return Err(corrupt("catalog reverse placements differ from xorb order"));
+        }
+        let literals = self
+            .pages
+            .scan(
+                store,
+                self.root(Kind::CatalogLiterals)?,
+                Kind::CatalogLiterals,
+                work,
+            )
+            .await?;
+        for (key, value) in literals {
+            catalog.insert_literal(blob_hex(&key)?, literal_size(&value)?)?;
         }
         catalog.validate(true, true)?;
         Ok(catalog)
@@ -293,7 +310,28 @@ impl CatalogPages {
             self.xorb(store, &row, work).await?;
         }
 
+        let literal_keys = delta
+            .literals
+            .keys()
+            .map(|oid| Ok(blob_key(oid)?.to_vec()))
+            .collect::<Result<Vec<_>>>()?;
+        for ((oid, size), existing) in delta.literals.iter().zip(
+            self.rows(store, Kind::CatalogLiterals, &literal_keys, work)
+                .await?,
+        ) {
+            if existing
+                .as_deref()
+                .map(literal_size)
+                .transpose()?
+                .is_some_and(|previous| previous != *size)
+            {
+                return Err(contract_error(format!(
+                    "literal blob {oid} has conflicting sizes"
+                )));
+            }
+        }
         let mut descriptor = self.descriptor.clone();
+        descriptor.version = 2;
         let mut xorbs = Vec::new();
         let mut chunks = BTreeMap::new();
         for (identity, entry) in &delta.xorbs {
@@ -439,6 +477,16 @@ impl CatalogPages {
                 descriptor.chunks.as_ref(),
                 Kind::CatalogChunks,
                 changed,
+                work,
+            )
+            .await?;
+        descriptor.literals = self
+            .pages
+            .edit(
+                store,
+                descriptor.literals.as_ref(),
+                Kind::CatalogLiterals,
+                literal_rows(&delta)?,
                 work,
             )
             .await?;

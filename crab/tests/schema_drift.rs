@@ -39,7 +39,8 @@ use crab::cmd::fetch::FetchSummary;
 use crab::cmd::fsck::FsckSummary;
 use crab::cmd::gc::GcSummary;
 use crab::cmd::history_recovery::{
-    HistoryListPayload, HistoryPrunePayload, HistoryRestorePayload, HistoryVerificationPayload,
+    HistoryListPayload, HistoryPrunePayload, HistoryRestorePayload, HistoryUpgradePayload,
+    HistoryVerificationPayload,
 };
 use crab::cmd::hydrate::HydrateSummaryPayload;
 use crab::cmd::ls_files::{LsFileEntry, LsFilesPayload};
@@ -177,6 +178,10 @@ fn schemas_up_to_date() {
         (
             "recover.history.restore",
             schema_value::<HistoryRestorePayload>(),
+        ),
+        (
+            "recover.history.upgrade-format",
+            schema_value::<HistoryUpgradePayload>(),
         ),
         (
             "recover.history.verify",

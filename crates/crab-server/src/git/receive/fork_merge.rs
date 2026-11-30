@@ -17,7 +17,11 @@ pub(super) async fn select_pack(
     (source, source_ref, source_oid): (&Repository, &str, ObjectId),
     objects: Vec<(Kind, Vec<u8>)>,
     cancel: &CancellationToken,
-) -> Result<(Vec<(Kind, Vec<u8>)>, Option<GeneratedPack>)> {
+) -> Result<(
+    Vec<(Kind, Vec<u8>)>,
+    Option<GeneratedPack>,
+    crab_read::capsule_protocol::CapsuleRepositoryView,
+)> {
     let (upstream_view, (fork_view, git)) = tokio::try_join!(
         async {
             destination
@@ -71,7 +75,7 @@ pub(super) async fn select_pack(
     } else {
         Some(git.generate_pack(&selected, cancel).await?)
     };
-    Ok((generated, pack))
+    Ok((generated, pack, fork_view))
 }
 
 pub(super) async fn restore_pack(

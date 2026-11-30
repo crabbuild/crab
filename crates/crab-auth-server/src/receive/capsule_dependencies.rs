@@ -25,10 +25,51 @@ pub(super) struct DependencyCopy {
 pub(super) async fn select_pointer_catalog(
     view: &crab_read::capsule_protocol::CapsuleRepositoryView,
     layout: &crab_storage::StoreLayout<crab_storage::Store>,
-    pointers: &ReachablePointerScan,
+    pointers: &mut ReachablePointerScan,
     candidate: &PointerCatalog,
     maximum: u64,
 ) -> Result<PointerCatalog> {
+    let lookup = view.pointer_catalog_lookup(layout, maximum)?;
+    let oids = pointers
+        .native_blobs
+        .keys()
+        .cloned()
+        .chain(candidate.literals().keys().cloned())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect::<Vec<_>>();
+    let retained = lookup.literals(layout.store(), &oids).await?;
+    let visible = view
+        .git_visibility_index()
+        .await?
+        .objects_for_refs(view.refs().keys().map(String::as_str))
+        .into_iter()
+        .map(gix_hash::ObjectId::Sha1)
+        .collect();
+    // Schema-one protected plans have no prepared Git-OID claim column. File
+    // hashes cannot substitute for that authority; verify remaining recipes below.
+    crab_git::pointer_intent::admit_literals(
+        candidate.literals(),
+        &pointers.verified_native()?,
+        &retained,
+        &pointers.managed_blobs,
+        &visible,
+        &BTreeSet::new(),
+    )?;
+    if pointers
+        .managed_blobs
+        .iter()
+        .any(|oid| retained.contains_key(&oid.to_string()))
+    {
+        return Err(invalid(
+            "literal Git blob cannot be reused as managed native content",
+        ));
+    }
+    let mut literals = retained.clone();
+    for (oid, size) in candidate.literals() {
+        literals.insert(oid.clone(), *size);
+    }
+    pointers.select_literals(&literals)?;
     let files = pointers
         .crab_pointers
         .iter()
@@ -65,11 +106,16 @@ pub(super) async fn select_pointer_catalog(
         .collect::<Vec<_>>();
     // Delta references may be owned by history rather than carried by the delta.
     // Query every candidate identity too, so selected reads retain collision checks.
-    view.pointer_catalog_lookup(layout, maximum)?
+    let mut selected = lookup
         .dependencies(layout.store(), &files, &shards, &xorbs)
         .await
-        .map_err(crab_read::ReadError::from)
-        .map_err(Into::into)
+        .map_err(crab_read::ReadError::from)?;
+    // Return captured authority only. New claims classify this candidate but
+    // still need their own catalog delta when promoted into the private root.
+    for (oid, size) in retained {
+        selected.insert_literal(oid, size)?;
+    }
+    Ok(selected)
 }
 
 pub(super) fn source_pointer_delta(
@@ -79,6 +125,14 @@ pub(super) fn source_pointer_delta(
     pointers: &ReachablePointerScan,
 ) -> Result<PointerCatalog> {
     let mut delta = PointerCatalog::new();
+    for (oid, size) in candidate.literals() {
+        // Explicit candidate intent must survive promotion into captured state;
+        // otherwise exact retries rebuild different publication bytes.
+        let changed_by_candidate = candidate_delta.literals().contains_key(oid);
+        if changed_by_candidate || source.literals().get(oid) != Some(size) {
+            delta.insert_literal(oid.clone(), *size)?;
+        }
+    }
     for pointer in &pointers.crab_pointers {
         let file_hash = MerkleHash::from(pointer.file_hash).hex();
         let changed_by_candidate = candidate_delta.files().contains_key(&file_hash);

@@ -54,6 +54,12 @@ pub enum CatalogError {
     Metadata(#[from] crab_metadata::error::MetadataError),
     #[error("repository content validation failed")]
     Read(#[from] crab_read::ReadError),
+    #[error("repository format upgrade failed")]
+    FormatUpgrade(#[from] crab_remote::checkpoint::CheckpointError),
+    #[error(
+        "repository has no existing Git root; restore it or resume repository creation/import before retrying"
+    )]
+    UpgradeRootMissing(#[source] StorageError),
     #[error("organization access publication lease failed")]
     AccessLease(#[source] crab_remote::publication::Error),
 }
@@ -998,6 +1004,60 @@ impl CatalogStore {
 
     pub(crate) fn root(&self) -> &StorageRoot {
         &self.root
+    }
+
+    /// Upgrade one existing catalog placement while all repository writers are stopped.
+    ///
+    /// Preserves adopted repository identity and returns the exact committed root.
+    /// Missing roots fail without initialization; pending application state is preserved.
+    pub async fn upgrade_repository_format(
+        &self,
+        owner: &str,
+        name: &str,
+        cancel: &tokio_util::sync::CancellationToken,
+    ) -> Result<crab_metadata::capsule_protocol::RootSnapshot, CatalogError> {
+        if cancel.is_cancelled() {
+            return Err(crab_remote::checkpoint::CheckpointError::Cancelled.into());
+        }
+        let (document, _) = self.load().await?;
+        let record = document
+            .repositories
+            .iter()
+            .find(|record| record.owner == owner && record.name == name)
+            .ok_or(CatalogError::NotFound)?;
+        let runtime = record.runtime_config(&self.root, "main")?;
+        let layout = self.root.repository_layout(runtime.prefix);
+        // Adoption retains its original Git identity. The catalog UUID is not
+        // a substitute; select the exact placement once and preserve its root.
+        let captured = match crab_metadata::capsule_protocol::load_root(&layout).await {
+            Ok(root) => root,
+            Err(crab_metadata::error::MetadataError::Storage {
+                source: source @ StorageError::NotFound { .. },
+            }) => return Err(CatalogError::UpgradeRootMissing(source)),
+            Err(source) => return Err(source.into()),
+        };
+        // Import resume initializes with require_identity=true. Upgrading a
+        // foreign root must not make that reserved destination writable.
+        if record.application == RepositoryApplicationState::GitImportPending
+            && captured.record().root().repository_id()
+                != blake3::hash(record.id.as_bytes()).to_hex().as_str()
+        {
+            return Err(CatalogError::Invalid(
+                "reserved Git prefix contains another repository",
+            ));
+        }
+        let upgraded = crab_remote::checkpoint::upgrade_repository_format(
+            &layout,
+            2 * 1024 * 1024 * 1024,
+            cancel,
+        )
+        .await?;
+        if upgraded.record().root().repository_id() != captured.record().root().repository_id() {
+            return Err(CatalogError::Invalid(
+                "repository identity changed during the offline format upgrade",
+            ));
+        }
+        Ok(upgraded)
     }
 
     pub async fn create_repository(

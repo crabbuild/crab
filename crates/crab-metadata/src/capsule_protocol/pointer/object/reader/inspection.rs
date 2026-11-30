@@ -56,7 +56,12 @@ impl CatalogPages {
             (objects.len() as u64, bytes)
         };
         let mut work = PageWork::new(maximum, 0);
-        for kind in [Kind::CatalogFiles, Kind::CatalogShards, Kind::CatalogXorbs] {
+        for kind in [
+            Kind::CatalogFiles,
+            Kind::CatalogShards,
+            Kind::CatalogXorbs,
+            Kind::CatalogLiterals,
+        ] {
             let mut pending = self.root(kind)?.cloned().into_iter().collect();
             while let Some((_, node)) = self
                 .pages
@@ -65,12 +70,19 @@ impl CatalogPages {
             {
                 if let Node::Leaf(rows) = node.as_ref() {
                     for (key, value) in rows {
-                        let identity = hex(key)?;
+                        let identity = if kind == Kind::CatalogLiterals {
+                            blob_hex(key)?
+                        } else {
+                            hex(key)?
+                        };
                         // The physical pass admits the whole closure. Only this
                         // typed recipe survives until spill; cumulative row
                         // admission would reject copies already released.
                         let mut recipe_work = PageWork::new(maximum, 0);
                         match kind {
+                            Kind::CatalogLiterals => {
+                                output.literal(&identity, literal_size(value)?, 0).await?
+                            }
                             Kind::CatalogFiles => {
                                 output.file(&identity, file_from_bytes(value)?, 0).await?
                             }
@@ -112,6 +124,7 @@ impl CatalogPages {
             Kind::CatalogShards,
             Kind::CatalogXorbs,
             Kind::CatalogChunks,
+            Kind::CatalogLiterals,
         ] {
             let mut pending = self.root(kind)?.cloned().into_iter().collect();
             while let Some(node) = self
@@ -122,6 +135,12 @@ impl CatalogPages {
                     continue;
                 };
                 match kind {
+                    Kind::CatalogLiterals => {
+                        for (oid, size) in rows {
+                            blob_hex(oid)?;
+                            literal_size(size)?;
+                        }
+                    }
                     Kind::CatalogFiles => {
                         for (_, value) in rows {
                             let file = file_from_bytes(value)?;

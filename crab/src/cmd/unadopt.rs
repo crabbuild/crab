@@ -52,6 +52,7 @@ pub async fn run_unadopt(args: &UnadoptArgs, cancel: &CancellationToken) -> Resu
 
     let cwd = std::env::current_dir()?;
     let repo_root = discover_repo_root(&cwd)?;
+    crate::read::require_native_only_operation(&repo_root, "unadopt", cancel).await?;
 
     if args.patterns.is_empty() {
         if !args.mode.is_machine() {

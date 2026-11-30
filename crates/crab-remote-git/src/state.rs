@@ -20,6 +20,8 @@ use crate::{
 /// Immutable repository facts shared by handles and snapshots.
 #[derive(Clone)]
 pub(crate) struct RepositoryState {
+    pub(crate) pointer_intent_unavailable: bool,
+    pub(crate) pointer_catalog: Option<Arc<crab_metadata::capsule_protocol::PointerCatalogLookup>>,
     pub(crate) store: Store,
     pub(crate) layout: StoreLayout<Store>,
     pub(crate) runtime: Arc<RemoteGitRuntime>,

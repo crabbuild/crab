@@ -228,6 +228,16 @@ async fn run_verify(args: &ReleaseVerifyArgs, mode: OutputMode) -> Result<()> {
     } else {
         None
     };
+    if args.deep
+        && let Some(root) = repo_root.as_deref()
+    {
+        crate::read::require_native_only_operation(
+            root,
+            "release verify --deep",
+            &tokio_util::sync::CancellationToken::new(),
+        )
+        .await?;
+    }
     let manifest = match (&args.manifest, &args.name) {
         (Some(path), None) => read_manifest(path)?,
         (None, Some(release_id)) => {
@@ -447,6 +457,12 @@ async fn list_published_releases_from_store(
 
 async fn run_create(args: &ReleaseCreateArgs, mode: OutputMode) -> Result<()> {
     let repo_root = current_repo_root("release create")?;
+    crate::read::require_native_only_operation(
+        &repo_root,
+        "release create",
+        &tokio_util::sync::CancellationToken::new(),
+    )
+    .await?;
     let mut payload = create_payload(args, &repo_root)?;
 
     if let Some(output) = &args.output {

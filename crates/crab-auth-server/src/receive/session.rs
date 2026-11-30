@@ -142,6 +142,7 @@ impl ReceiveContext {
         // Capture only native ref authority before persisting a session; a
         // missing or corrupt root must not authorize legacy metadata or writes.
         let root = crab_metadata::capsule_protocol::load_root(&self.router).await?;
+        root.record().root().require_current_format()?;
         let view = crab_read::capsule_protocol::open_ref_view_from_root(&self.router, root).await?;
         let record = build_capsule_prepare_record(
             &self.repo_prefix,

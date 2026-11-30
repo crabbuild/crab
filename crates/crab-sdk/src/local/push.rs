@@ -391,10 +391,39 @@ impl LocalRepository {
                 let crab = locator
                     .as_ref()
                     .filter(|locator| locator.http_url().is_none());
-                let (advertised, placement, content_origin) = if let Some(locator) = crab {
+                let (advertised, placement, content_origin, literal_blobs) = if let Some(locator) =
+                    crab
+                {
                     let capture = state
                         .capture_repository(locator, &mutation_options, &cancel)
                         .await?;
+                    let origin = crab_storage::StoreLayout::new(
+                        capture.read_store.clone(),
+                        capture.resolved.prefix.clone(),
+                    );
+                    let lookup = capture
+                        .capsule
+                        .pointer_catalog_lookup(
+                            &origin,
+                            mutation_options.read_limits().max_fetched_bytes,
+                        )
+                        .map_err(|source| {
+                            Error::with_source(
+                                ErrorKind::Corruption,
+                                "cannot capture local push pointer intent",
+                                source,
+                            )
+                        })?;
+                    let literals = lookup
+                        .all_literals(origin.store())
+                        .await
+                        .map_err(|source| {
+                            Error::with_source(
+                                ErrorKind::Corruption,
+                                "cannot capture local push literal blobs",
+                                source,
+                            )
+                        })?;
                     (
                         capture.capsule.refs().clone(),
                         Some(*capture.resolved.store.target_identity().ok_or_else(|| {
@@ -403,16 +432,15 @@ impl LocalRepository {
                                 "native push has no placement identity",
                             )
                         })?),
-                        Some(crab_storage::StoreLayout::new(
-                            capture.read_store,
-                            capture.resolved.prefix,
-                        )),
+                        Some(origin),
+                        literals,
                     )
                 } else {
                     (
                         git::remote_refs(&tools.owner, &root, &options.remote, &cancel).await?,
                         None,
                         None,
+                        std::collections::BTreeMap::new(),
                     )
                 };
                 let mut edits = Vec::with_capacity(refspecs.len());
@@ -538,6 +566,7 @@ impl LocalRepository {
                         updates: &local_updates,
                         scratch: pack_directory.path(),
                         origin,
+                        literals: &literal_blobs,
                         limits: mutation_options.read_limits(),
                     },
                     &cancel,

@@ -818,6 +818,7 @@ fn capsule_catalog_replaces_shard_and_prunes_source_xorb() {
         vec![XorbChunkEntry::new(chunk.hex(), 10)],
     );
     let mut current = PointerCatalog::new();
+    current.insert_literal("c".repeat(40), 123).unwrap();
     current
         .insert_xorb(source_xorb.hex(), source_entry)
         .unwrap();
@@ -857,6 +858,7 @@ fn capsule_catalog_replaces_shard_and_prunes_source_xorb() {
     };
 
     let replacement = capsule_replacement_catalog(&current, &plan, &mapping).unwrap();
+    assert_eq!(replacement.literals(), current.literals());
 
     assert_eq!(
         replacement.files()[&file.hex()].shard_hash(),

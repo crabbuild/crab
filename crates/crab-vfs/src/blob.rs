@@ -47,14 +47,10 @@ impl From<crab_types::pointer::Pointer> for FilePointer {
 
 impl FilePointer {
     pub(crate) fn classify(bytes: &[u8]) -> Result<Option<Self>> {
-        if crab_types::pointer::is_pointer(bytes) {
-            return crab_types::pointer::Pointer::parse(bytes)
-                .map(Self::Crab)
-                .map(Some)
-                .map_err(Into::into);
-        }
-        let crab_git::PointerKind::Lfs(pointer) = crab_git::classify(bytes) else {
-            return Ok(None);
+        let pointer = match crab_git::classify(bytes) {
+            crab_git::PointerKind::Crab(pointer) => return Ok(Some(Self::Crab(pointer))),
+            crab_git::PointerKind::Lfs(pointer) => pointer,
+            crab_git::PointerKind::NotAPointer => return Ok(None),
         };
         if !pointer.extensions.is_empty() {
             // The stored object's hash and size describe transformed bytes.

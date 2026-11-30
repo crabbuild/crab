@@ -891,6 +891,7 @@ impl LookupSource {
 
 struct SharedFileIndexLookupInner {
     source: LookupSource,
+    literals: tokio::sync::OnceCell<std::collections::BTreeMap<String, u64>>,
     session: tokio::sync::RwLock<tokio::sync::OnceCell<FileIndexLookupSession>>,
     closed: AtomicBool,
 }
@@ -920,10 +921,88 @@ impl SharedFileIndexLookup {
                     router,
                     lookup: lookup.into(),
                 },
+                literals: tokio::sync::OnceCell::new(),
                 session: tokio::sync::RwLock::new(tokio::sync::OnceCell::new()),
                 closed: AtomicBool::new(false),
             }),
         }
+    }
+
+    /// Capture literal intent before synchronous consumers publish a read generation.
+    ///
+    /// The rows share this lookup's authenticated roots, paging budget and GC
+    /// lifetime. Capture failure must keep the prior filesystem generation.
+    pub async fn capture_literal_blobs(&self) -> Result<()> {
+        if !matches!(
+            self.inner.source,
+            LookupSource::Catalog { .. } | LookupSource::Current { .. }
+        ) {
+            return Ok(());
+        }
+        let session = self.session().await?;
+        self.inner
+            .literals
+            .get_or_try_init(|| async {
+                match &session.catalog {
+                    Some(catalog) => catalog.all_literals(&session.storage).await,
+                    None => Ok(std::collections::BTreeMap::new()),
+                }
+            })
+            .await?;
+        Ok(())
+    }
+
+    /// Report literal-bearing captured views without exposing their directory.
+    /// Catalog callers must capture first; unopened or closed authority is an error.
+    pub fn has_literal_blobs(&self) -> Result<bool> {
+        if self.inner.closed.load(Ordering::Acquire) {
+            return Err(MetadataError::Internal(
+                "file-index lookup is closed".to_owned(),
+            ));
+        }
+        if !matches!(
+            self.inner.source,
+            LookupSource::Catalog { .. } | LookupSource::Current { .. }
+        ) {
+            return Ok(false);
+        }
+        self.inner
+            .literals
+            .get()
+            .map(|literals| !literals.is_empty())
+            .ok_or_else(|| {
+                MetadataError::Internal("literal Git intent was not captured".to_owned())
+            })
+    }
+
+    /// Test exact Git literal evidence without storage I/O.
+    ///
+    /// Catalog consumers must call `capture_literal_blobs` before publishing
+    /// their generation. Older manifest/shard-index sources carry no evidence.
+    pub fn is_literal_blob(&self, oid: &str, size: u64) -> Result<bool> {
+        if self.inner.closed.load(Ordering::Acquire) {
+            return Err(MetadataError::Internal(
+                "file-index lookup is closed".to_owned(),
+            ));
+        }
+        if !matches!(
+            self.inner.source,
+            LookupSource::Catalog { .. } | LookupSource::Current { .. }
+        ) {
+            return Ok(false);
+        }
+        let literals = self.inner.literals.get().ok_or_else(|| {
+            MetadataError::Internal("literal Git intent was not captured".to_owned())
+        })?;
+        let Some(expected) = literals.get(oid) else {
+            return Ok(false);
+        };
+        if *expected != size {
+            return Err(MetadataError::Internal(
+                "literal Git blob length differs from authenticated catalog".to_owned(),
+            ));
+        }
+        Ok(true)
     }
 
     /// Share canonical lookups bound to a caller-captured repository snapshot.
@@ -938,6 +1017,7 @@ impl SharedFileIndexLookup {
         Ok(Self {
             inner: Arc::new(SharedFileIndexLookupInner {
                 source: LookupSource::Snapshot { router, anchor },
+                literals: tokio::sync::OnceCell::new(),
                 session: tokio::sync::RwLock::new(tokio::sync::OnceCell::new()),
                 closed: AtomicBool::new(false),
             }),
@@ -964,6 +1044,7 @@ impl SharedFileIndexLookup {
                     generation,
                     limits,
                 },
+                literals: tokio::sync::OnceCell::new(),
                 session: tokio::sync::RwLock::new(tokio::sync::OnceCell::new()),
                 closed: AtomicBool::new(false),
             }),
@@ -988,6 +1069,7 @@ impl SharedFileIndexLookup {
                     store,
                     repo_prefix: repo_prefix.into(),
                 },
+                literals: tokio::sync::OnceCell::new(),
                 session: tokio::sync::RwLock::new(tokio::sync::OnceCell::new()),
                 closed: AtomicBool::new(false),
             }),

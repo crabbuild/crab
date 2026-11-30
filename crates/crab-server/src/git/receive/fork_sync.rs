@@ -123,7 +123,7 @@ async fn sync_locked(
             Err(ReceiveError::BranchChanged)
         };
     }
-    let (directory, reader) =
+    let (directory, reader, source_view) =
         stage_branch_pack(server, source, &update.name, update.old, new, cancel).await?;
     publish::publish_pack(
         server,
@@ -133,6 +133,7 @@ async fn sync_locked(
         reader,
         update,
         publish::PackPublication {
+            source_view: Some((source.id, source_view)),
             visibility_base: None,
             content: None,
             kind: publish::Publication::ForkSync {
@@ -155,6 +156,7 @@ async fn stage_branch_pack(
 ) -> Result<(
     crate::local_disk::StagingDirectory,
     BufReader<std::fs::File>,
+    crab_read::capsule_protocol::CapsuleRepositoryView,
 )> {
     let (view, git) = source
         .open_capsule_repository(server, upload_pack_repository_options()?, cancel)
@@ -183,7 +185,7 @@ async fn stage_branch_pack(
     }
     let directory = server.local_staging.create(pack.size(), cancel).await?;
     let reader = BufReader::new(tokio::fs::File::open(pack.path()).await?.into_std().await);
-    Ok((directory, reader))
+    Ok((directory, reader, view))
 }
 
 pub(crate) async fn merge_fork_head(
@@ -202,7 +204,7 @@ pub(crate) async fn merge_fork_head(
     let permit = server.acquire_transfer(&cancel).await?;
     let result = async {
         let old = update.old.ok_or(ReceiveError::BranchChanged)?;
-        let (directory, reader) = stage_branch_pack(
+        let (directory, reader, source_view) = stage_branch_pack(
             server,
             &source,
             &pull.head_ref,
@@ -219,6 +221,7 @@ pub(crate) async fn merge_fork_head(
             reader,
             update,
             publish::PackPublication {
+                source_view: Some((source.id, source_view)),
                 visibility_base: None,
                 kind: publish::Publication::PullRequest(pull),
                 content: None,

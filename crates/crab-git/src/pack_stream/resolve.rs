@@ -178,7 +178,30 @@ impl<'t> PackResolver<'t> {
     }
 
     /// Verify the trailer, resolve forward reference deltas, and build sidecars.
-    pub fn finish<S>(mut self, source: &mut dyn EntrySource, sink: &mut S) -> Result<IndexedPack>
+    pub fn finish<S>(self, source: &mut dyn EntrySource, sink: &mut S) -> Result<IndexedPack>
+    where
+        S: FnMut(ResolvedObject<'_>) -> std::result::Result<(), BoxError>,
+    {
+        self.finish_inspecting(source, sink, &mut |_| Ok(()))
+    }
+
+    /// Finish resolving, then inspect verified objects before discarding the index state.
+    ///
+    /// Reads share the resolver's bounded delta/window cache and reverify evicted
+    /// bytes. The inspector owns graph traversal and aggregate read admission.
+    pub fn finish_inspecting<S>(
+        mut self,
+        source: &mut dyn EntrySource,
+        sink: &mut S,
+        inspect: &mut dyn FnMut(
+            &mut dyn FnMut(
+                &ObjectId,
+            ) -> std::result::Result<
+                Option<crate::incoming_pack::BaseObject>,
+                BoxError,
+            >,
+        ) -> std::result::Result<(), BoxError>,
+    ) -> Result<IndexedPack>
     where
         S: FnMut(ResolvedObject<'_>) -> std::result::Result<(), BoxError>,
     {
@@ -232,6 +255,18 @@ impl<'t> PackResolver<'t> {
             }
             pending = waiting;
         }
+        inspect(&mut |oid| {
+            self.check()?;
+            let Some(index) = self.by_oid.get(oid).copied() else {
+                return Ok(None);
+            };
+            let kind = self.kinds[index as usize].ok_or(PackStreamError::Invalid(
+                "inspected pack object is unresolved",
+            ))?;
+            let data = self.base_bytes(index, source)?.to_vec();
+            Ok(Some(crate::incoming_pack::BaseObject { kind, data }))
+        })
+        .map_err(PackStreamError::Sink)?;
         self.into_indexed()
     }
 

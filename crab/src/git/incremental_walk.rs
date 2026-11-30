@@ -496,6 +496,7 @@ fn check_blob_for_pointer(
     if data.data.len() <= crab_types::pointer::MAX_POINTER_SIZE {
         if let Ok(ptr) = Pointer::parse(data.data) {
             pointers.push(PointerBlob {
+                git_size: data.data.len() as u64,
                 oid: oid_to_bytes(blob_id),
                 file_hash: ptr.file_hash,
                 size: ptr.size,

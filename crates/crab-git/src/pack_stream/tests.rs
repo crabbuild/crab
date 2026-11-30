@@ -283,3 +283,51 @@ fn limits_bound_object_count_and_pack_size() {
         Err(PackStreamError::Limit("pack bytes"))
     ));
 }
+
+#[test]
+fn completed_pack_inspection_rereads_verified_objects_after_cache_eviction() {
+    let temp = tempfile::tempdir().unwrap();
+    history(temp.path());
+    let bytes = pack(temp.path(), false);
+    let table = scan(&bytes, 4096).unwrap();
+    let mut expected = std::collections::BTreeMap::new();
+    let mut sink = |object: ResolvedObject<'_>| {
+        expected.insert(object.oid, (object.kind, object.data.to_vec()));
+        Ok(())
+    };
+    let mut source = Memory(&bytes, 0);
+    let mut resolver = PackResolver::new(&table, limits(0), || false).unwrap();
+    resolver.feed(&bytes, &mut source, &mut sink).unwrap();
+    drop(sink);
+    let mut sink = |object: ResolvedObject<'_>| {
+        expected.insert(object.oid, (object.kind, object.data.to_vec()));
+        Ok(())
+    };
+    let mut inspected = 0;
+    // Forward deltas may reach the sink during finish, so the inspector uses
+    // independently captured immutable Git IDs instead of borrowing that sink.
+    let ids = git(
+        temp.path(),
+        &["rev-list", "--objects", "--all", "--no-object-names"],
+        b"",
+    );
+    let ids = ids
+        .split(|byte| *byte == b'\n')
+        .filter(|line| !line.is_empty())
+        .map(|line| ObjectId::from_hex(line).unwrap())
+        .collect::<Vec<_>>();
+    let result = resolver
+        .finish_inspecting(&mut source, &mut sink, &mut |read| {
+            for oid in &ids {
+                let object = read(oid)?.unwrap();
+                assert_eq!(object_id(object.kind, &object.data), *oid);
+                inspected += 1;
+            }
+            assert!(read(&ObjectId::Sha1([0xff; 20]))?.is_none());
+            Ok(())
+        })
+        .unwrap();
+    drop(sink);
+    assert_eq!(inspected, expected.len());
+    assert!(result.reread_bases > 0);
+}

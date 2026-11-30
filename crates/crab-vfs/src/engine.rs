@@ -1073,7 +1073,7 @@ impl VfsEngine {
         let view = self.resolver.capture_view();
         let node = match self.resolver.resolve_path_in(&view, path)? {
             ResolvedNode::Base(base) => {
-                let base = self.classify_unknown_base_node(view.generation, path, base)?;
+                let base = self.classify_unknown_base_node(&view, path, base)?;
                 if base.pointer.is_none()
                     && base.size == 0
                     && base.node_type == NodeType::File
@@ -1093,7 +1093,7 @@ impl VfsEngine {
 
     fn classify_unknown_base_node(
         &self,
-        generation: i64,
+        view: &SnapshotView,
         path: &str,
         mut base: BaseNode,
     ) -> Result<BaseNode> {
@@ -1113,10 +1113,14 @@ impl VfsEngine {
             return Ok(base);
         };
         let blob = reader.read_blob(oid)?;
+        let reader = view
+            .hydration
+            .as_ref()
+            .and_then(|hydration| hydration.pointer_reader());
         let (size, pointer) = if let Some(snapshot) = &self.snapshot {
-            snapshot.update_node_from_blob(generation, path, &blob)?
+            snapshot.update_node_from_blob(view.generation, path, &blob, reader)?
         } else {
-            crate::snapshot::classify_blob(&blob)?
+            crate::snapshot::classify_blob(&blob, reader)?
         };
         base.size = size;
         base.pointer = pointer;
@@ -1202,7 +1206,7 @@ impl VfsEngine {
         let overlay_version = self.overlay_view_version_for_path(&path);
         match node {
             ResolvedNode::Base(base) => {
-                let base = self.classify_unknown_base_node(view.generation, &path, base)?;
+                let base = self.classify_unknown_base_node(&view, &path, base)?;
                 Ok(self.open_base_read(path, view, overlay_version, base))
             }
             ResolvedNode::Overlay(_) => {
@@ -1991,7 +1995,7 @@ impl VfsEngine {
         path: &str,
         ov: &dyn OverlayWriter,
     ) -> Result<()> {
-        let base = self.classify_unknown_base_node(view.generation, path, base.clone())?;
+        let base = self.classify_unknown_base_node(view, path, base.clone())?;
         match base.node_type {
             NodeType::Dir => {
                 // Directories don't need content promotion.
@@ -4085,6 +4089,7 @@ mod tests {
         let mut fixture = test_engine_with_nodes(vec![old_node.clone()]);
         Arc::get_mut(&mut fixture.engine).unwrap().odb_reader =
             Some(Arc::new(OdbReader::new(&git_dir).unwrap()));
+        let old_view = fixture.engine.resolver.capture_view();
         let snapshot = fixture.engine.snapshot.as_ref().unwrap();
         snapshot
             .publish_generation(
@@ -4103,7 +4108,7 @@ mod tests {
             .unwrap();
         fixture
             .engine
-            .classify_unknown_base_node(1, "file.txt", old_node)
+            .classify_unknown_base_node(&old_view, "file.txt", old_node)
             .unwrap();
         assert_eq!(snapshot.get_node(2, "file.txt").unwrap().unwrap().size, 0);
     }

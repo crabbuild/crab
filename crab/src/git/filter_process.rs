@@ -145,7 +145,7 @@ where
         lfs_store,
         None,
         prefetch,
-        hydrator,
+        Ok(hydrator),
         #[cfg(unix)]
         idle,
     )
@@ -164,13 +164,19 @@ pub async fn run_filter_process_with_lfs_loader<R, W>(
     lfs_store: Option<Arc<LfsObjectStore>>,
     lfs_store_loader: Option<LfsStoreLoader>,
     prefetch: Option<Arc<PrefetchQueue>>,
-    hydrator: Option<Arc<crate::cmd::hydrate::HydrationRuntime>>,
+    hydrator: Result<Option<Arc<crate::cmd::hydrate::HydrationRuntime>>>,
     #[cfg(unix)] idle: Option<(std::os::fd::RawFd, std::time::Duration)>,
 ) -> Result<()>
 where
     R: Read + Send + 'static,
     W: Write + Send + 'static,
 {
+    // Preserve provider/setup failure until a native candidate needs semantic
+    // authority; ordinary clean and staging work remains independent of origin.
+    let (hydrator, capture_error) = match hydrator {
+        Ok(hydrator) => (hydrator, None),
+        Err(error) => (None, Some(Arc::new(error))),
+    };
     // Do NOT open the staging area here. Staging is only needed by
     // the `clean` command; deferring the open until the first clean
     // arrives means `git status` — which only drives smudge commands
@@ -238,6 +244,7 @@ where
                 lfs_store,
                 prefetch_clone,
                 hydrator_clone,
+                capture_error,
                 Some(handle_clone),
                 speculation_cell_clone,
             )
@@ -261,6 +268,12 @@ where
     // joins every remaining task.
     if let Some(pf) = prefetch {
         pf.drain_for_shutdown().await;
+    }
+
+    if let Some(hydrator) = hydrator
+        && let Err(error) = crate::cmd::hydrate::Hydrator::shutdown(hydrator.as_ref()).await
+    {
+        tracing::warn!(%error, "filter native capture shutdown failed");
     }
 
     // Final flush: only meaningful if the session actually opened the
@@ -511,6 +524,9 @@ async fn warm_pointer_cache(
     let mut reader = tokio::io::AsyncReadExt::take(file, MAX_POINTER_SIZE as u64 + 1);
     let mut content = Vec::new();
     tokio::io::AsyncReadExt::read_to_end(&mut reader, &mut content).await?;
+    if hydrator.is_literal_pointer(&content).await? {
+        return Ok(());
+    }
     let pointer = Pointer::parse(&content)?;
     // Warming needs verified cache fills, not a retained whole file.
     hydrator.reconstruct_to_writer(&pointer, io::sink()).await?;
@@ -724,6 +740,7 @@ fn run_filter_loop<R: BufRead, W: Write>(
         LfsStoreSource::eager(lfs_store),
         prefetch,
         hydrator,
+        None,
         handle,
         speculation,
     )
@@ -739,6 +756,7 @@ fn run_filter_loop_with_lfs_source<R: BufRead, W: Write>(
     lfs_store: LfsStoreSource,
     prefetch: Option<Arc<PrefetchQueue>>,
     hydrator: Option<Arc<crate::cmd::hydrate::HydrationRuntime>>,
+    capture_error: Option<Arc<CrabError>>,
     handle: Option<tokio::runtime::Handle>,
     speculation: Arc<std::sync::Mutex<Option<Arc<SpeculationState>>>>,
 ) -> Result<()> {
@@ -821,6 +839,7 @@ fn run_filter_loop_with_lfs_source<R: BufRead, W: Write>(
                 &lfs_store,
                 prefetch.as_ref(),
                 hydrator.as_ref(),
+                capture_error.as_ref(),
                 handle.as_ref(),
                 &speculation,
             )
@@ -896,6 +915,9 @@ fn install_clean_file_index_checker(
                 error = %e,
                 "filter clean: remote file-index fast path disabled; remote URL is not crab://"
             );
+            session.set_file_index_checker(Box::new(super::clean::FailedFileIndexChecker(
+                Arc::new(e),
+            )));
             return;
         }
     };
@@ -912,6 +934,9 @@ fn install_clean_file_index_checker(
                 error = %e,
                 "filter clean: remote file-index fast path disabled; failed to build read store"
             );
+            session.set_file_index_checker(Box::new(super::clean::FailedFileIndexChecker(
+                Arc::new(e),
+            )));
             return;
         }
     };
@@ -1088,6 +1113,7 @@ fn dispatch_command<R: Read, W: Write>(
     lfs_store: &LfsStoreSource,
     prefetch: Option<&Arc<PrefetchQueue>>,
     hydrator: Option<&Arc<crate::cmd::hydrate::HydrationRuntime>>,
+    capture_error: Option<&Arc<CrabError>>,
     handle: Option<&tokio::runtime::Handle>,
     speculation: &Arc<std::sync::Mutex<Option<Arc<SpeculationState>>>>,
 ) -> Result<()> {
@@ -1148,6 +1174,20 @@ fn dispatch_command<R: Read, W: Write>(
                 }
             };
             let lazy = ctx.config().checkout.lazy;
+            if matches!(classify(&content), PointerKind::Crab(_)) {
+                if let Some(error) = capture_error {
+                    return Err(CrabError::HydrationFailed {
+                        failed: 1,
+                        source: Arc::clone(error),
+                    });
+                }
+                if let (Some(hydrator), Some(handle)) = (hydrator, handle)
+                    && handle.block_on(hydrator.is_literal_pointer(&content))?
+                {
+                    output.content_response(|output| write_content(output, &content))?;
+                    return Ok(());
+                }
+            }
 
             // Speculative hydration: on smudge of a dehydrated file
             // (crab pointer), fire-and-forget record the access event
@@ -2215,6 +2255,71 @@ mod tests {
             }
             assert_eq!(std::fs::read(&path).unwrap(), pointer_bytes);
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn literal_smudge_returns_before_speculative_or_delayed_native_work() {
+        use crate::cmd::hydrate::Hydrator;
+        let root = tempfile::tempdir().unwrap();
+        let (runtime, pointer, counted, mut catalog) =
+            crate::read::test_support::stored_file_catalog(
+                &root.path().join("cache"),
+                Bytes::from_static(b"native bytes"),
+                false,
+            )
+            .await
+            .unwrap();
+        let bytes = pointer.serialize();
+        catalog
+            .insert_literal(
+                crab_git::pointer_intent::blob_id(&bytes)
+                    .unwrap()
+                    .to_string(),
+                bytes.len() as u64,
+            )
+            .unwrap();
+        let runtime = Arc::new(runtime.with_test_catalog(catalog).await.unwrap());
+        assert!(runtime.is_literal_pointer(&bytes).await.unwrap());
+        let counts = counted.counts();
+        counted.set_body_reads_enabled(false);
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let handle = tokio::runtime::Handle::current();
+        let prefetch = Arc::new(runtime.prefetch_queue(cancel.clone(), handle.clone()));
+        let mut config = crate::core::config::Config::default();
+        config.checkout.lazy = false;
+        config.hydrate.speculative = true;
+        let mut input = build_handshake_input();
+        input.extend(pkt_text("command=smudge"));
+        input.extend(pkt_text("pathname=report.bin"));
+        input.extend(pkt_text("can-delay=1"));
+        input.extend(pkt_flush());
+        input.extend(pkt_data(&bytes));
+        input.extend(pkt_flush());
+        let worker_runtime = runtime.clone();
+        let worker_prefetch = prefetch.clone();
+        let output = tokio::task::spawn_blocking(move || {
+            let mut output = Vec::new();
+            run_filter_loop(
+                std::io::Cursor::new(input),
+                &mut output,
+                AppContext::new(config, cancel),
+                Arc::new(std::sync::Mutex::new(LazyStaging::Unavailable)),
+                None,
+                Some(worker_prefetch),
+                Some(worker_runtime),
+                Some(handle),
+                Arc::new(std::sync::Mutex::new(None)),
+            )
+            .unwrap();
+            output
+        })
+        .await
+        .unwrap();
+        prefetch.drain_for_shutdown().await;
+        assert!(!String::from_utf8_lossy(&output).contains("status=delayed"));
+        assert!(output.windows(bytes.len()).any(|part| part == bytes));
+        assert_eq!(counted.counts(), counts);
+        runtime.shutdown().await.unwrap();
     }
 
     #[test]
@@ -3576,6 +3681,7 @@ size 1048576\n";
             AppContext::default(),
             Arc::new(std::sync::Mutex::new(LazyStaging::Unavailable)),
             source,
+            None,
             None,
             None,
             None,

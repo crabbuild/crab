@@ -42,6 +42,16 @@ async fn content_fixture() -> (tempfile::TempDir, PreparedContent) {
     let shard_path = directory.path().join("content.shard");
     std::fs::write(&xorb_path, &xorb.bytes).unwrap();
     std::fs::write(&shard_path, &shard).unwrap();
+    let pointer = crab_types::pointer::Pointer {
+        file_hash: file_hash.into(),
+        size: data.len() as u64,
+        shard_hint: None,
+    }
+    .serialize();
+    let pointer_blobs = std::collections::BTreeMap::from([(
+        crab_git::pointer_intent::blob_id(&pointer).unwrap(),
+        pointer.len() as u64,
+    )]);
     let content = PreparedContent::new(
         vec![ContentArtifact::new(
             xorb.hash.into(),
@@ -64,6 +74,11 @@ async fn content_fixture() -> (tempfile::TempDir, PreparedContent) {
         &CancellationToken::new(),
     )
     .await
+    .unwrap()
+    .with_pointer_blobs(std::collections::BTreeMap::from([(
+        file_hash.into(),
+        pointer_blobs,
+    )]))
     .unwrap();
     (directory, content)
 }
@@ -318,6 +333,409 @@ async fn prepare_update(
         None => prepared,
     };
     (prepared, view, runtime, leases)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn deleting_the_only_literal_ref_retains_intent_through_checkpoint() {
+    let directory = tempfile::tempdir().unwrap();
+    git(directory.path(), &["init", "--initial-branch=main"]);
+    std::fs::write(directory.path().join("README"), b"main branch\n").unwrap();
+    git(directory.path(), &["add", "README"]);
+    git(directory.path(), &["commit", "-m", "ordinary base"]);
+    let main = String::from_utf8(git(directory.path(), &["rev-parse", "HEAD"]))
+        .unwrap()
+        .trim()
+        .to_owned();
+    let (layout, _) = layout().await;
+    let cancel = CancellationToken::new();
+    let (prepared, view, runtime, leases) = prepare(&layout, directory.path(), None).await;
+    assert!(matches!(
+        prepared
+            .upload_capsule(&view, proof_limits(), &cancel)
+            .await
+            .unwrap()
+            .commit(None, std::time::Duration::from_secs(60), &cancel)
+            .await
+            .unwrap(),
+        crab_remote::prepare::CapsuleCommitOutcome::Committed { .. }
+    ));
+    leases.release_after_commit().await;
+    runtime.shutdown().await;
+    let report = format!(
+        "version https://crab.build/spec/v1\nfile-hash {}\nsize 999999999\n",
+        "07".repeat(32)
+    );
+    std::fs::write(directory.path().join("report"), &report).unwrap();
+    git(directory.path(), &["add", "report"]);
+    git(
+        directory.path(),
+        &["commit", "-m", "literal on isolated feature"],
+    );
+    let oid = crab_git::pointer_intent::blob_id(report.as_bytes()).unwrap();
+    let tip = gix_hash::ObjectId::from_hex(
+        String::from_utf8(git(directory.path(), &["rev-parse", "HEAD"]))
+            .unwrap()
+            .trim()
+            .as_bytes(),
+    )
+    .unwrap();
+    let rows = std::collections::BTreeMap::from([(oid.to_string(), report.len() as u64)]);
+    let (prepared, view, runtime, leases) = prepare_update(
+        &layout,
+        directory.path(),
+        None,
+        "refs/heads/feature",
+        Some(tip),
+    )
+    .await;
+    assert!(matches!(
+        prepared
+            .attach_literal_blobs(&rows)
+            .unwrap()
+            .upload_capsule(&view, proof_limits(), &cancel)
+            .await
+            .unwrap()
+            .commit(None, std::time::Duration::from_secs(60), &cancel)
+            .await
+            .unwrap(),
+        crab_remote::prepare::CapsuleCommitOutcome::Committed { .. }
+    ));
+    leases.release_after_commit().await;
+    runtime.shutdown().await;
+    let (prepared, view, runtime, leases) =
+        prepare_update(&layout, directory.path(), None, "refs/heads/feature", None).await;
+    assert!(matches!(
+        prepared
+            .upload_capsule(&view, proof_limits(), &cancel)
+            .await
+            .unwrap()
+            .commit(None, std::time::Duration::from_secs(60), &cancel)
+            .await
+            .unwrap(),
+        crab_remote::prepare::CapsuleCommitOutcome::Committed { .. }
+    ));
+    leases.release_after_commit().await;
+    runtime.shutdown().await;
+    for checkpoint in [false, true] {
+        if checkpoint {
+            assert!(
+                crab_remote::checkpoint::publish_capsule_checkpoint(&layout, 1, LIMIT, &cancel)
+                    .await
+                    .unwrap()
+                    .published
+            );
+        }
+        let root = crab_write::capsule_protocol::open_root(&layout)
+            .await
+            .unwrap();
+        let captured = crab_read::capsule_protocol::open_view_from_root(
+            &layout,
+            root.clone(),
+            crab_read::capsule_protocol::CapsuleReadLimits {
+                max_capsule_bytes: LIMIT,
+                max_frontier_bytes: LIMIT,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(!captured.refs().contains_key("refs/heads/feature"));
+        assert_eq!(captured.refs()["refs/heads/main"], main);
+        assert_eq!(
+            captured
+                .pointer_catalog_lookup(&layout, LIMIT)
+                .unwrap()
+                .all_literals(layout.store())
+                .await
+                .unwrap(),
+            rows
+        );
+        assert_eq!(
+            crab_metadata::capsule_protocol::load_pointer_catalog_lookup_from_root(&layout, &root)
+                .await
+                .unwrap()
+                .all_literals(layout.store())
+                .await
+                .unwrap(),
+            rows
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn shared_literal_selection_includes_visible_symlink_leaves_and_refuses_target_ambiguity() {
+    for (target_literal, source_literal, source_mode) in [
+        (false, true, "100644"),
+        (true, true, "100644"),
+        (true, false, "100644"),
+        (true, false, "120000"),
+    ] {
+        let (directory, content) = content_fixture().await;
+        let file = &content.files()[0];
+        let bytes = crab_types::pointer::Pointer {
+            file_hash: *file.file_hash(),
+            size: file.size(),
+            shard_hint: None,
+        }
+        .serialize();
+        let oid = crab_git::pointer_intent::blob_id(&bytes).unwrap();
+        let rows = std::collections::BTreeMap::from([(oid.to_string(), bytes.len() as u64)]);
+        git(directory.path(), &["init", "--initial-branch=main"]);
+        let stored = String::from_utf8(git_input(
+            directory.path(),
+            &["hash-object", "-w", "--stdin"],
+            &bytes,
+        ))
+        .unwrap();
+        assert_eq!(stored.trim(), oid.to_string());
+        git(
+            directory.path(),
+            &[
+                "update-index",
+                "--add",
+                "--cacheinfo",
+                &format!("120000,{oid},report.bin"),
+            ],
+        );
+        git(directory.path(), &["commit", "-m", "existing symlink leaf"]);
+        let (target, _) = layout().await;
+        let cancel = CancellationToken::new();
+        let (prepared, view, runtime, leases) = prepare(
+            &target,
+            directory.path(),
+            if target_literal {
+                None
+            } else {
+                Some(content.clone())
+            },
+        )
+        .await;
+        let prepared = if target_literal {
+            prepared.attach_literal_blobs(&rows).unwrap()
+        } else {
+            prepared
+        };
+        assert!(matches!(
+            prepared
+                .upload_capsule(&view, proof_limits(), &cancel)
+                .await
+                .unwrap()
+                .commit(None, std::time::Duration::from_secs(60), &cancel)
+                .await
+                .unwrap(),
+            crab_remote::prepare::CapsuleCommitOutcome::Committed { .. }
+        ));
+        leases.release_after_commit().await;
+        runtime.shutdown().await;
+        let before = crab_write::capsule_protocol::open_root(&target)
+            .await
+            .unwrap();
+        git(
+            directory.path(),
+            &[
+                "update-index",
+                "--cacheinfo",
+                &format!("{source_mode},{oid},report.bin"),
+            ],
+        );
+        git(
+            directory.path(),
+            &[
+                "commit",
+                "--allow-empty",
+                "-m",
+                "exact-byte leaf from shared source",
+            ],
+        );
+        let source = crab_storage::StoreLayout::new(
+            target.store().clone(),
+            "repositories/source".to_owned(),
+        );
+        crab_write::capsule_protocol::initialize(&source, &"2".repeat(64), "refs/heads/main")
+            .await
+            .unwrap();
+        let (prepared, source_before, runtime, leases) =
+            prepare(&source, directory.path(), None).await;
+        let prepared = if source_literal {
+            prepared.attach_literal_blobs(&rows).unwrap()
+        } else {
+            prepared.attach_content(content).unwrap()
+        };
+        assert!(matches!(
+            prepared
+                .upload_capsule(&source_before, proof_limits(), &cancel)
+                .await
+                .unwrap()
+                .commit(None, std::time::Duration::from_secs(60), &cancel)
+                .await
+                .unwrap(),
+            crab_remote::prepare::CapsuleCommitOutcome::Committed { .. }
+        ));
+        leases.release_after_commit().await;
+        runtime.shutdown().await;
+        let source_view = crab_read::capsule_protocol::open_git_view_from_root(
+            &source,
+            crab_write::capsule_protocol::open_root(&source)
+                .await
+                .unwrap(),
+            crab_read::capsule_protocol::CapsuleReadLimits {
+                max_capsule_bytes: LIMIT,
+                max_frontier_bytes: LIMIT,
+            },
+        )
+        .await
+        .unwrap();
+        let (prepared, target_view, runtime, leases) =
+            prepare(&target, directory.path(), None).await;
+        assert!(
+            prepared.plan().pointers().is_empty(),
+            "authenticated visible leaf is deliberately omitted by graph preparation"
+        );
+        let result = prepared
+            .upload_capsule_from_shared_source(
+                &target_view,
+                source.repo_prefix(),
+                &source_view,
+                proof_limits(),
+                &cancel,
+            )
+            .await;
+        if target_literal && source_literal {
+            assert!(matches!(
+                result
+                    .unwrap()
+                    .commit(None, std::time::Duration::from_secs(60), &cancel)
+                    .await
+                    .unwrap(),
+                crab_remote::prepare::CapsuleCommitOutcome::Committed { .. }
+            ));
+            let current = crab_read::capsule_protocol::open_git_view_from_root(
+                &target,
+                crab_write::capsule_protocol::open_root(&target)
+                    .await
+                    .unwrap(),
+                crab_read::capsule_protocol::CapsuleReadLimits {
+                    max_capsule_bytes: LIMIT,
+                    max_frontier_bytes: LIMIT,
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                current
+                    .pointer_catalog_lookup(&target, LIMIT)
+                    .unwrap()
+                    .all_literals(target.store())
+                    .await
+                    .unwrap(),
+                rows
+            );
+        } else {
+            assert!(
+                result.is_err(),
+                "captured source/target intent cannot be masked: target_literal={target_literal}, source_literal={source_literal}, source_mode={source_mode}; error={:?}",
+                result.as_ref().err()
+            );
+            let after = crab_write::capsule_protocol::open_root(&target)
+                .await
+                .unwrap();
+            assert_eq!(after.record().bytes(), before.record().bytes());
+        }
+        leases.release_after_commit().await;
+        runtime.shutdown().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn exact_native_attachment_refuses_unbound_wrong_oid_wrong_length_and_dual_literal_claims() {
+    const TAGGED_PAYLOAD: ContentFile = ContentFile::new([1; 32], 7, [2; 32]);
+    assert!(TAGGED_PAYLOAD.pointer_blobs().is_empty());
+    for case in [
+        "unbound",
+        "wrong_oid",
+        "wrong_length",
+        "native_then_literal",
+        "literal_then_native",
+    ] {
+        let (directory, content) = content_fixture().await;
+        source_commit(directory.path(), &content);
+        let (layout, _) = layout().await;
+        let (prepared, view, runtime, leases) = prepare(&layout, directory.path(), None).await;
+        let original = &content.files()[0];
+        let (oid, length) = original.pointer_blobs().first_key_value().unwrap();
+        let (oid, length) = (*oid, *length);
+        let file_hash = *original.file_hash();
+        let file_size = original.size();
+        let shard_hash = *original.shard_hash();
+        let before = layout
+            .store()
+            .list_prefix(&layout.repo_path(""))
+            .await
+            .unwrap();
+        let rows = std::collections::BTreeMap::from([(oid.to_string(), length)]);
+        let result = match case {
+            "unbound" => {
+                let payload = PreparedContent::new(
+                    content.xorbs().to_vec(),
+                    content.shards().to_vec(),
+                    vec![ContentFile::new(file_hash, file_size, shard_hash)],
+                    LIMIT,
+                    &CancellationToken::new(),
+                )
+                .await
+                .unwrap();
+                prepared.attach_content(payload)
+            }
+            "wrong_oid" | "wrong_length" => {
+                let (claim, size) = if case == "wrong_oid" {
+                    (
+                        gix_hash::ObjectId::from_hex(b"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+                            .unwrap(),
+                        length,
+                    )
+                } else {
+                    (oid, length + 1)
+                };
+                let content = content
+                    .with_pointer_blobs(std::collections::BTreeMap::from([(
+                        file_hash,
+                        std::collections::BTreeMap::from([(claim, size)]),
+                    )]))
+                    .unwrap();
+                prepared.attach_content(content)
+            }
+            "native_then_literal" => prepared
+                .attach_content(content)
+                .unwrap()
+                .attach_literal_blobs(&rows),
+            "literal_then_native" => prepared
+                .attach_literal_blobs(&rows)
+                .unwrap()
+                .attach_content(content),
+            _ => unreachable!(),
+        };
+        assert!(
+            result.is_err(),
+            "{case} cannot authorize native publication"
+        );
+        assert_eq!(
+            crab_write::capsule_protocol::open_root(&layout)
+                .await
+                .unwrap()
+                .record()
+                .digest(),
+            view.root().digest()
+        );
+        assert_eq!(
+            layout
+                .store()
+                .list_prefix(&layout.repo_path(""))
+                .await
+                .unwrap(),
+            before
+        );
+        leases.release().await;
+        runtime.shutdown().await;
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

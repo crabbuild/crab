@@ -76,7 +76,7 @@ pub struct ImportGraph {
     positions: HashMap<ObjectId, u32>,
     nodes: Vec<Node>,
     links: usize,
-    pointers: Vec<(ObjectId, PointerKind)>,
+    pointers: Vec<(ObjectId, PointerKind, u64)>,
 }
 
 impl ImportGraph {
@@ -136,7 +136,8 @@ impl ImportGraph {
             .ok_or(ImportGraphError::Limit("links"))?;
         self.nodes[position as usize].links = links.into_boxed_slice();
         if !matches!(structure.pointer, PointerKind::NotAPointer) {
-            self.pointers.push((oid, structure.pointer));
+            self.pointers
+                .push((oid, structure.pointer, data.len() as u64));
         }
         Ok(())
     }
@@ -188,7 +189,7 @@ pub struct CompleteGraph {
     objects: Vec<ObjectId>,
     kinds: Vec<Kind>,
     links: Vec<Box<[u32]>>,
-    pointers: Vec<(ObjectId, PointerKind)>,
+    pointers: Vec<(ObjectId, PointerKind, u64)>,
 }
 
 impl CompleteGraph {
@@ -271,7 +272,7 @@ impl CompleteGraph {
 
     /// Pointer files found in imported blobs.
     #[must_use]
-    pub fn pointers(&self) -> &[(ObjectId, PointerKind)] {
+    pub fn pointers(&self) -> &[(ObjectId, PointerKind, u64)] {
         &self.pointers
     }
 

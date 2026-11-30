@@ -56,12 +56,14 @@ pub enum RetryClass {
 pub fn retry_class(err: &CrabError) -> RetryClass {
     match err {
         CrabError::Read(error) => error.retry_class(),
-        CrabError::HydrationFailed { source, .. } => match retry_class(source) {
-            // A batch has already completed or discarded its individual writes;
-            // the storage retry loop cannot inspect an inner writer's errno.
-            RetryClass::InspectErrno => RetryClass::Fatal,
-            class => class,
-        },
+        CrabError::HydrationFailed { source, .. } | CrabError::PointerIntentUnknown { source } => {
+            match retry_class(source) {
+                // Owned operation failures preserve their cause, but this retry loop
+                // cannot inspect a nested writer's errno or replay its work.
+                RetryClass::InspectErrno => RetryClass::Fatal,
+                class => class,
+            }
+        }
         CrabError::NetworkTransient(_) => RetryClass::Transient,
         CrabError::Throttled { retry_after, .. } => RetryClass::Throttled {
             retry_after: *retry_after,

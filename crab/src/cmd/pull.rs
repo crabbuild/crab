@@ -3,7 +3,7 @@
 //! Owns Git pull through completion or cancellation, then conditionally
 //! hydrates changed pointer files using repository-root-relative policy.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::Instant;
 
 use tokio_util::sync::CancellationToken;
@@ -13,9 +13,8 @@ use crate::core::error::{Result, check_cancelled};
 use crate::core::output::OutputMode;
 use crate::core::pattern::{PatternFilter, build_filter};
 use crate::core::style::CliStyle;
-use crate::engine::pointer::working_tree_pointer;
 use crate::git::worktree::WorktreeContext;
-use crab_types::pointer::Pointer;
+use crate::read::PointerCandidate;
 
 mod git;
 
@@ -188,7 +187,7 @@ fn find_hydration_candidates(
     changed_files: &[String],
     filter: Option<&PatternFilter>,
     cancel: &CancellationToken,
-) -> Result<Vec<(PathBuf, Pointer)>> {
+) -> Result<Vec<PointerCandidate>> {
     let mut pointers = Vec::new();
 
     for file in changed_files {
@@ -206,8 +205,8 @@ fn find_hydration_candidates(
             Err(error) => return Err(error.into()),
             Ok(_) => {}
         }
-        if let Some(pointer) = working_tree_pointer(&path)? {
-            pointers.push((path, pointer));
+        if let Some(candidate) = PointerCandidate::from_path(path)? {
+            pointers.push(candidate);
         }
     }
 
@@ -240,7 +239,14 @@ mod tests {
             &CancellationToken::new(),
         )
         .unwrap();
-        assert_eq!(paths, [(root.path().join("model.bin"), pointer)]);
+        assert_eq!(
+            paths,
+            [
+                PointerCandidate::from_bytes(root.path().join("model.bin"), &pointer.serialize())
+                    .unwrap()
+                    .unwrap()
+            ]
+        );
     }
 
     #[cfg(unix)]

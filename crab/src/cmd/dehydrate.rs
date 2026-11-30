@@ -107,6 +107,42 @@ pub fn run_dehydrate_in(
     args: &DehydrateArgs,
     cancel: &CancellationToken,
 ) -> Result<()> {
+    crate::cmd::lfs::block_on_runtime(async {
+        let config = crate::core::config::Config::resolve_for_repo(root)?;
+        let runtime =
+            crate::read::build_configured_cli_hydrator(&config, "dehydrate", cancel).await?;
+        dehydrate_captured(root, args, cancel, runtime).await
+    })
+}
+
+async fn dehydrate_captured(
+    root: &Path,
+    args: &DehydrateArgs,
+    cancel: &CancellationToken,
+    runtime: Option<crate::cmd::hydrate::HydrationRuntime>,
+) -> Result<()> {
+    use crate::cmd::hydrate::Hydrator;
+    let result = async {
+        if let Some(runtime) = &runtime {
+            runtime
+                .require_native_only_operation("dehydrate", cancel)
+                .await?;
+        }
+        dehydrate_native_view(root, args, cancel)
+    }
+    .await;
+    let closed = match runtime {
+        Some(runtime) => runtime.shutdown().await,
+        None => Ok(()),
+    };
+    result.and(closed)
+}
+
+fn dehydrate_native_view(
+    root: &Path,
+    args: &DehydrateArgs,
+    cancel: &CancellationToken,
+) -> Result<()> {
     let filter = resolve_patterns(args)?;
 
     let Some(filter) = filter else {
@@ -1194,6 +1230,61 @@ fn format_elapsed(elapsed: std::time::Duration) -> String {
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn literal_catalog_refuses_dehydrate_before_worktree_index_or_staging_changes() {
+        let dir = setup_tracked_dir();
+        let root = dir.path();
+        let content =
+            bytes::Bytes::from_static(b"payload matching an ordinary report's declared hash");
+        let (runtime, pointer, _, mut catalog) =
+            crate::read::test_support::stored_file_catalog(root, content.clone(), false)
+                .await
+                .unwrap();
+        let literal = Pointer {
+            shard_hint: None,
+            ..pointer
+        }
+        .serialize();
+        catalog
+            .insert_literal(
+                crab_git::pointer_intent::blob_id(&literal)
+                    .unwrap()
+                    .to_string(),
+                literal.len() as u64,
+            )
+            .unwrap();
+        let runtime = runtime.with_test_catalog(catalog).await.unwrap();
+        let closed = runtime.shared_file_index_lookup();
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        std::fs::create_dir_all(root.join(".crab/staging")).unwrap();
+        std::fs::write(root.join(".git/index"), b"existing index bytes").unwrap();
+        std::fs::write(
+            root.join(".crab/staging/retained"),
+            b"retained staging bytes",
+        )
+        .unwrap();
+        std::fs::write(root.join("report.bin"), &content).unwrap();
+        let mut args = default_args();
+        args.all = true;
+        let error = dehydrate_captured(root, &args, &CancellationToken::new(), Some(runtime))
+            .await
+            .unwrap_err();
+        assert!(matches!(error, error::CrabError::Configuration { key, .. } if key == "dehydrate"));
+        assert_eq!(std::fs::read(root.join("report.bin")).unwrap(), content);
+        assert_eq!(
+            std::fs::read(root.join(".git/index")).unwrap(),
+            b"existing index bytes"
+        );
+        assert_eq!(
+            std::fs::read(root.join(".crab/staging/retained")).unwrap(),
+            b"retained staging bytes"
+        );
+        assert!(
+            closed.has_literal_blobs().is_err(),
+            "failure drains the same captured lookup"
+        );
+    }
+
     fn sample_hash() -> [u8; 32] {
         let mut h = [0u8; 32];
         for (i, byte) in h.iter_mut().enumerate() {
@@ -2192,7 +2283,7 @@ mod tests {
             ..default_args()
         };
         let cancel = CancellationToken::new();
-        run_dehydrate_in(dir.path(), &args, &cancel).unwrap();
+        dehydrate_native_view(dir.path(), &args, &cancel).unwrap();
 
         // File should remain hydrated because it matches the always profile.
         assert!(!is_working_tree_pointer(&dir.path().join("model.bin")).unwrap());
@@ -2213,7 +2304,7 @@ mod tests {
             ..default_args()
         };
         let cancel = CancellationToken::new();
-        run_dehydrate_in(dir.path(), &args, &cancel).unwrap();
+        dehydrate_native_view(dir.path(), &args, &cancel).unwrap();
 
         // File should be dehydrated because --ignore-profiles was set.
         assert!(is_working_tree_pointer(&dir.path().join("model.bin")).unwrap());
@@ -2234,7 +2325,7 @@ mod tests {
             ..default_args()
         };
         let cancel = CancellationToken::new();
-        run_dehydrate_in(dir.path(), &args, &cancel).unwrap();
+        dehydrate_native_view(dir.path(), &args, &cancel).unwrap();
 
         // *.bin is not protected, so it should be dehydrated.
         assert!(is_working_tree_pointer(&dir.path().join("data.bin")).unwrap());
@@ -2254,7 +2345,7 @@ mod tests {
             ..default_args()
         };
         let cancel = CancellationToken::new();
-        run_dehydrate_in(dir.path(), &args, &cancel).unwrap();
+        dehydrate_native_view(dir.path(), &args, &cancel).unwrap();
 
         // Protected even in pattern mode.
         assert!(!is_working_tree_pointer(&dir.path().join("model.bin")).unwrap());

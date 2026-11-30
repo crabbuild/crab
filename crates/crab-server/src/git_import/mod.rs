@@ -35,7 +35,7 @@ use crate::{
     repository::Repository, server::Server,
 };
 
-const NATIVE_POINTER_MESSAGE: &str = "The source history contains Crab pointer files. External Git imports cannot copy their backing content; pointer-shaped reports and fixtures are also treated as pointers.";
+const NATIVE_POINTER_MESSAGE: &str = "The source history contains managed Crab pointer files. External Git imports cannot copy their backing content; use a Crab-native fork with verified backing content.";
 
 #[derive(Clone)]
 pub(crate) struct ImportContext {
@@ -81,6 +81,7 @@ impl ImportContext {
         snapshot: jobs::Snapshot,
         organization: Option<OrganizationDestination>,
         fork: Option<Arc<ForkSource>>,
+        source_view: Option<(Uuid, crab_read::capsule_protocol::CapsuleRepositoryView)>,
     ) -> ImportGuard {
         self.register(InternalGit::Receive(Arc::new(ReceiveGrant {
             route: repository_route(&repository),
@@ -89,6 +90,7 @@ impl ImportContext {
             snapshot,
             organization,
             fork,
+            source_view,
         })))
     }
 
@@ -217,6 +219,10 @@ impl InternalGit {
 }
 
 pub(crate) struct FetchGrant {
+    capture: Arc<(
+        crab_read::capsule_protocol::CapsuleRepositoryView,
+        crab_remote_git::RemoteGitRepository,
+    )>,
     route: String,
     writer: Arc<jobs::Writer>,
     fork: Arc<ForkSource>,
@@ -224,6 +230,15 @@ pub(crate) struct FetchGrant {
 }
 
 impl FetchGrant {
+    pub(crate) fn capture(
+        &self,
+    ) -> (
+        crab_read::capsule_protocol::CapsuleRepositoryView,
+        crab_remote_git::RemoteGitRepository,
+    ) {
+        (self.capture.0.clone(), self.capture.1.clone())
+    }
+
     async fn principal(&self, server: &Server) -> Result<Principal, ImportError> {
         self.writer.verify().await?;
         if let Some(owner) = self.destination {
@@ -246,6 +261,7 @@ fn repository_route(repository: &Repository) -> String {
 }
 
 pub(crate) struct ReceiveGrant {
+    pub(crate) source_view: Option<(Uuid, crab_read::capsule_protocol::CapsuleRepositoryView)>,
     pub(crate) repository: Arc<Repository>,
     writer: Arc<jobs::Writer>,
     snapshot: jobs::Snapshot,
@@ -417,6 +433,8 @@ enum ImportError {
     History(#[from] crab_git::import_graph::ImportGraphError),
     #[error("staged Git pack storage failed")]
     Stage(#[source] crab_storage::StorageError),
+    #[error("repository storage format must be upgraded before import publication")]
+    RepositoryFormat(#[source] crab_metadata::error::MetadataError),
     #[error("import publication failed")]
     Publication(#[source] Box<dyn std::error::Error + Send + Sync>),
     #[error("fetched Git history failed receive validation")]
@@ -425,7 +443,12 @@ enum ImportError {
 
 impl From<crab_metadata::error::MetadataError> for ImportError {
     fn from(error: crab_metadata::error::MetadataError) -> Self {
-        Self::Publication(Box::new(error))
+        match error {
+            error @ crab_metadata::error::MetadataError::RepositoryFormatUpgradeRequired {
+                ..
+            } => Self::RepositoryFormat(error),
+            error => Self::Publication(Box::new(error)),
+        }
     }
 }
 
@@ -528,6 +551,11 @@ impl IntoResponse for ImportError {
                 StatusCode::BAD_GATEWAY,
                 "git_source_unavailable",
                 "The Git source could not be cloned or published; verify the URL, access, token, and server capacity",
+            ),
+            Self::RepositoryFormat(_) => (
+                StatusCode::CONFLICT,
+                "repository_format_upgrade_required",
+                "An operator must upgrade repository storage before this import can resume",
             ),
             Self::NativePointer(_) => (
                 StatusCode::UNPROCESSABLE_ENTITY,

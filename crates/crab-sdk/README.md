@@ -74,10 +74,30 @@ initialization creates or adopts a native capsule root without converting an
 existing prefix. Matching native browse indexes accelerate reads when available;
 opening never repairs them or ignores corruption in a current descriptor.
 
-Remote recovery tokens use version 6; local push tokens use version 4. Tokens
-from the previous SDK protocol must be prepared again. Git LFS and Crab pointer
-file formats retain their existing version markers; those do not select the
+New remote recovery tokens use version 7; local push tokens use version 4.
+Version 7 binds every prepared native Git blob OID and exact representation
+length, separately from its payload hash/size/shard recipe. Alternative pointer
+encodings of one payload retain their separate Git identities. Explicit literal
+Git intent is also part of the canonical request binding. Git LFS and Crab
+pointer file formats retain their existing markers; those do not select the
 repository storage protocol.
+
+Persisted version-6 tokens from `v2.0.0-alpha.1` retain their original version,
+nonce, digest, plan ID and hash-only content bindings. They are accepted only
+for read-only historical reconciliation. Direct `resume` first reconciles the
+original receipt; missing proof returns `Indeterminate` with the original token
+and creates no leases, scratch content, uploads or new publication identity.
+It never infers exact native Git associations from the old payload hash.
+Managed version-6 finalization has no read-only status API; this runtime returns
+`Indeterminate` with zero HTTP effects rather than replaying finalize POST.
+Resolve those managed attempts using the matching original protocol before
+upgrading. Drain or reconcile outstanding version-6 attempts before a repository
+format upgrade; a new epoch does not prove an old attempt uncommitted. Unknown
+versions and mixed/null version columns are rejected.
+
+Native format-1 repository data remains readable. New ordinary writers require
+format 2 after the explicit epoch-fenced operator upgrade; opening does not
+upgrade or reset a repository.
 
 ## Remote repositories
 

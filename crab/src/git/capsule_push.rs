@@ -187,6 +187,10 @@ async fn run_inner(
             .await?
         }
     };
+    view.root_snapshot()
+        .record()
+        .root()
+        .require_current_format()?;
     let base = view.root_snapshot().clone();
     let push_ref_head_bases = view.push_ref_head_bases().clone();
     let git_dir = config
@@ -373,12 +377,33 @@ async fn run_inner(
         .await?;
         pack_refs.extend(published_base.refs().clone());
     }
+    let lookup =
+        crab_metadata::capsule_protocol::load_pointer_catalog_lookup_from_root(&layout, &base)
+            .await?;
+    let literals = lookup.all_literals(layout.store()).await?;
+    let intent_git_dir = common_git_dir.clone();
+    let intent_updates = updates.clone();
+    let intent_literals = literals.clone();
+    let intent_cancel = cancel.clone();
+    let intent_maximum = config.receive_max_input_size;
+    tokio::task::spawn_blocking(move || {
+        verify_literal_intent(
+            &intent_git_dir,
+            &intent_updates,
+            &intent_literals,
+            intent_maximum,
+            &intent_cancel,
+        )
+    })
+    .await
+    .map_err(std::io::Error::other)??;
     let prepared = prepare_git_packs(
         &common_git_dir,
         &pack_refs,
         &updates,
         config.receive_max_input_size,
         config.force_full_graph,
+        &literals,
     )
     .await?;
     if let Some(progress) = &config.progress {
@@ -1157,6 +1182,7 @@ async fn prepare_git_packs(
     updates: &[RefUpdate],
     max_input_size: u64,
     force_full_graph: bool,
+    literals: &BTreeMap<String, u64>,
 ) -> Result<PreparedGitPush> {
     if updates.is_empty() {
         return Ok(PreparedGitPush::default());
@@ -1194,6 +1220,7 @@ async fn prepare_git_packs(
         generated,
         max_input_size,
         pack_is_exact_visibility_delta,
+        literals,
     )
     .await
 }
@@ -1213,6 +1240,7 @@ async fn prepare_generated_git_packs(
     generated: Vec<crate::git::pack::PackedFileData>,
     max_input_size: u64,
     exact_ref_delta: bool,
+    literals: &BTreeMap<String, u64>,
 ) -> Result<PreparedGitPush> {
     let evidence_dir = Arc::new(
         tempfile::Builder::new()
@@ -1262,7 +1290,7 @@ async fn prepare_generated_git_packs(
         if let Some(objects) = &mut visibility_objects {
             objects.extend(object_ids.iter().copied());
         }
-        let inventory = inspect_generated_objects(git_dir, &object_ids)?;
+        let inventory = inspect_generated_objects(git_dir, &object_ids, literals)?;
         lfs_delta_empty &= !inventory.has_lfs_objects;
         pointers.extend(inventory.pointers);
         let checksum =
@@ -1318,6 +1346,7 @@ struct GeneratedObjectInventory {
 fn inspect_generated_objects(
     git_dir: &Path,
     object_ids: &[gix_hash::ObjectId],
+    literals: &BTreeMap<String, u64>,
 ) -> Result<GeneratedObjectInventory> {
     let objects = gix_odb::at_opts(
         git_dir.join("objects"),
@@ -1365,7 +1394,17 @@ fn inspect_generated_objects(
                 reason: format!("Git blob {oid} failed checksum validation: {error}"),
             })?;
         if let Ok(pointer) = crab_types::pointer::Pointer::parse(data.data) {
-            pointers.push(pointer);
+            match literals.get(&oid.to_string()) {
+                Some(length) if *length != data.data.len() as u64 => {
+                    return Err(CrabError::CorruptObject {
+                        path: oid.to_string(),
+                        reason: "literal Git blob length differs from authenticated catalog"
+                            .to_owned(),
+                    });
+                }
+                Some(_) => {}
+                None => pointers.push(pointer),
+            }
         }
         has_lfs_objects |= matches!(
             crab_git::classify(data.data),
@@ -1377,6 +1416,62 @@ fn inspect_generated_objects(
         pointers,
         has_lfs_objects,
     })
+}
+
+fn verify_literal_intent(
+    git_dir: &Path,
+    updates: &[RefUpdate],
+    literals: &BTreeMap<String, u64>,
+    maximum_bytes: u64,
+    cancel: &CancellationToken,
+) -> Result<()> {
+    if literals.is_empty() {
+        return Ok(());
+    }
+    let roots = updates
+        .iter()
+        .map(|update| &update.new_sha)
+        .map(|oid| gix_hash::ObjectId::from_hex(oid.as_bytes()).map_err(std::io::Error::other))
+        .collect::<std::io::Result<Vec<_>>>()?;
+    let candidates = literals
+        .keys()
+        .map(|oid| gix_hash::ObjectId::from_hex(oid.as_bytes()).map_err(std::io::Error::other))
+        .collect::<std::io::Result<BTreeSet<_>>>()?;
+    let objects = gix_odb::at(git_dir.join("objects")).map_err(std::io::Error::other)?;
+    let managed = crab_git::pointer_intent::managed_blobs(
+        &roots,
+        &candidates,
+        crab_git::receive_plan::GraphLimits {
+            max_ref_updates: 100_000,
+            max_graph_steps: 100_000_000,
+            max_object_bytes: LOCAL_OBJECT_ALLOCATION_BYTES,
+            max_read_bytes: if maximum_bytes == 0 {
+                64 * 1024 * 1024 * 1024
+            } else {
+                maximum_bytes
+            },
+        },
+        &mut |oid| {
+            let mut buffer = Vec::new();
+            let Some(object) = objects.try_find(oid, &mut buffer)? else {
+                return Ok(None);
+            };
+            object.verify_checksum(oid)?;
+            Ok(Some(crab_git::incoming_pack::BaseObject {
+                kind: object.kind,
+                data: object.data.to_vec(),
+            }))
+        },
+        &mut |_, _| Ok(false),
+        || cancel.is_cancelled(),
+    )
+    .map_err(std::io::Error::other)?;
+    if !managed.is_empty() {
+        return Err(CrabError::Protocol(
+            "literal Git blob cannot be reused as managed native content".to_owned(),
+        ));
+    }
+    Ok(())
 }
 
 fn map_push_pack_error(error: CrabError) -> CrabError {

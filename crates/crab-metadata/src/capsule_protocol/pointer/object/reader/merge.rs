@@ -15,12 +15,14 @@ impl CatalogPages {
         work: &mut PageWork,
     ) -> Result<Descriptor> {
         let mut result = newer.descriptor.clone();
+        result.version = 2;
         let mut recipes = RecipeDigests::new();
         for (kind, target) in [
             (Kind::CatalogFiles, &mut result.files),
             (Kind::CatalogShards, &mut result.shards),
             (Kind::CatalogXorbs, &mut result.xorbs),
             (Kind::CatalogChunks, &mut result.chunks),
+            (Kind::CatalogLiterals, &mut result.literals),
         ] {
             if self.root(kind)? == target.as_ref() {
                 continue;
@@ -53,6 +55,12 @@ impl CatalogPages {
                         continue;
                     }
                     match kind {
+                        Kind::CatalogLiterals => {
+                            return Err(contract_error(format!(
+                                "literal blob {} has conflicting sizes",
+                                blob_hex(key)?
+                            )));
+                        }
                         Kind::CatalogFiles => {
                             if file_from_bytes(&prior)?.size != file_from_bytes(incoming)?.size {
                                 return Err(contract_error(format!(

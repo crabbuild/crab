@@ -103,6 +103,11 @@ pub struct Prepared {
     pack: Option<PreparedPack>,
     content: Option<PreparedContent>,
     updates: Vec<RefUpdate>,
+    captured_literals: BTreeMap<String, u64>,
+    captured_visibility: Option<GitVisibilityIndex>,
+    literal_intent: PointerCatalog,
+    managed_blobs: std::collections::BTreeSet<ObjectId>,
+    visible_candidates: std::collections::BTreeSet<ObjectId>,
 }
 
 /// One immutable content artifact prepared on local scratch storage.
@@ -183,6 +188,7 @@ pub struct ContentFile {
     pub(crate) file_hash: [u8; 32],
     pub(crate) size: u64,
     shard_hash: [u8; 32],
+    pointer_blobs: BTreeMap<ObjectId, u64>,
 }
 
 impl ContentFile {
@@ -192,7 +198,14 @@ impl ContentFile {
             file_hash,
             size,
             shard_hash,
+            pointer_blobs: BTreeMap::new(),
         }
+    }
+
+    /// Return claimed exact Git encodings; attachment verifies them against the plan.
+    #[must_use]
+    pub fn pointer_blobs(&self) -> &BTreeMap<ObjectId, u64> {
+        &self.pointer_blobs
     }
 
     #[must_use]
@@ -209,6 +222,24 @@ impl ContentFile {
     pub const fn shard_hash(&self) -> &[u8; 32] {
         &self.shard_hash
     }
+}
+
+fn validate_pointer_blob_claims(files: &[ContentFile]) -> Result<()> {
+    let mut seen = std::collections::BTreeSet::new();
+    for file in files {
+        if file.pointer_blobs.is_empty()
+            || file.pointer_blobs.iter().any(|(oid, size)| {
+                oid.as_bytes().len() != 20
+                    || !(1..=crab_types::pointer::MAX_POINTER_SIZE as u64).contains(size)
+                    || !seen.insert(*oid)
+            })
+        {
+            return Err(Error::Content(
+                "prepared Git pointer associations are empty or invalid".into(),
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Native Crab artifacts that must become durable before their Git pointers.
@@ -426,6 +457,29 @@ impl PreparedContent {
         })
     }
 
+    /// Bind alternative pointer encodings discovered by a local Git producer.
+    ///
+    /// Claims cover each prepared file and do not change its verified payload
+    /// recipe. `Prepared::attach_content` must still match every claim against
+    /// actual admitted Git plan bytes before it can exclude a dependency.
+    pub fn with_pointer_blobs(
+        mut self,
+        mut blobs: BTreeMap<[u8; 32], BTreeMap<ObjectId, u64>>,
+    ) -> Result<Self> {
+        for file in &mut self.files {
+            file.pointer_blobs = blobs.remove(&file.file_hash).ok_or_else(|| {
+                Error::Content("prepared file has no Git pointer association".into())
+            })?;
+        }
+        if !blobs.is_empty() {
+            return Err(Error::Content(
+                "Git pointer association has no prepared file".into(),
+            ));
+        }
+        validate_pointer_blob_claims(&self.files)?;
+        Ok(self)
+    }
+
     /// Prepare LFS payloads without introducing a Crab catalog delta.
     pub fn from_lfs(objects: Vec<ContentArtifact>, maximum_artifact_bytes: u64) -> Result<Self> {
         Self {
@@ -594,35 +648,98 @@ impl Prepared {
         self.content.as_ref()
     }
 
+    /// Return explicit new ordinary-Git intent included in this prepared mutation.
+    #[must_use]
+    pub fn literal_catalog(&self) -> &PointerCatalog {
+        &self.literal_intent
+    }
+
+    /// Admit explicit ordinary-Git pointer-shaped bytes against this exact plan.
+    ///
+    /// Existing literal evidence must agree. New evidence requires a verified
+    /// native-shaped Git dependency, no managed attribute occurrence, and no
+    /// ambiguous destination-visible prior use. No upload or ref changes occur.
+    pub fn attach_literal_blobs(mut self, rows: &BTreeMap<String, u64>) -> Result<Self> {
+        let verified = self
+            .plan
+            .pointers()
+            .iter()
+            .filter(|dependency| matches!(dependency.pointer, crab_git::PointerKind::Crab(_)))
+            .map(|dependency| (dependency.blob, dependency.git_size))
+            .collect();
+        let prepared = self
+            .content
+            .iter()
+            .flat_map(|content| {
+                content
+                    .files
+                    .iter()
+                    .flat_map(|file| file.pointer_blobs.keys().copied())
+            })
+            .collect();
+        crab_git::pointer_intent::admit_literals(
+            rows,
+            &verified,
+            &self.captured_literals,
+            &self.managed_blobs,
+            &self.visible_candidates,
+            &prepared,
+        )
+        .map_err(|source| Error::Request(source.reason()))?;
+        for (oid, size) in rows {
+            self.literal_intent.insert_literal(oid.clone(), *size)?;
+        }
+        Ok(self)
+    }
+
     /// Bind locally validated Crab and LFS content to pointer dependencies.
     pub fn attach_content(mut self, content: PreparedContent) -> Result<Self> {
+        validate_pointer_blob_claims(&content.files)?;
         let files = content
             .files
             .iter()
-            .map(|file| (file.file_hash, file))
+            .flat_map(|file| {
+                file.pointer_blobs
+                    .iter()
+                    .map(move |(oid, size)| (*oid, (file, *size)))
+            })
             .collect::<BTreeMap<_, _>>();
+        if files.keys().any(|oid| {
+            self.captured_literals.contains_key(&oid.to_string())
+                || self
+                    .literal_intent
+                    .literals()
+                    .contains_key(&oid.to_string())
+        }) {
+            return Err(Error::Request(
+                "literal Git blob cannot bind prepared native content",
+            ));
+        }
         let mut used = std::collections::BTreeSet::new();
         for dependency in self.plan.pointers() {
-            let crab_git::pointer_detect::PointerKind::Crab(pointer) = &dependency.pointer else {
+            let Some((file, git_size)) = files.get(&dependency.blob) else {
                 continue;
             };
-            let Some(file) = files.get(&pointer.file_hash) else {
-                continue;
+            let crab_git::PointerKind::Crab(pointer) = &dependency.pointer else {
+                return Err(Error::Request(
+                    "prepared Git association is not a native pointer",
+                ));
             };
-            if pointer.size != file.size
-                || pointer
-                    .shard_hint
-                    .is_some_and(|hint| hint != file.shard_hash)
+            // Hints are encoded in the exact Git OID but never select authority;
+            // regrouping verified content may assign a different canonical shard.
+            if dependency.git_size != *git_size
+                || pointer.file_hash != file.file_hash
+                || pointer.size != file.size
             {
                 return Err(Error::Request(
-                    "prepared content does not match its Git pointer",
+                    "prepared content does not match its exact Git pointer",
                 ));
             }
-            used.insert(file.file_hash);
+            used.insert(dependency.blob);
         }
         if used.len() != files.len() {
             return Err(Error::Request(
-                "prepared content is not reachable from the ref update",
+                "prepared Git pointer association is not reachable from the ref update",
             ));
         }
         let lfs = content
@@ -680,6 +797,8 @@ impl Prepared {
     ///
     /// This creates no ref, journal, visibility, or manifest entry. It makes a
     /// prepared mutation recoverable after its private scratch files disappear.
+    /// The caller must first admit the same captured destination root's current
+    /// write format; this low-level artifact owner carries no root authority.
     pub async fn stage_recovery_artifacts(
         &self,
         plan_id: &str,
@@ -821,6 +940,7 @@ pub(crate) type Result<T> = std::result::Result<T, Error>;
 
 struct Source<'a> {
     operation: &'a OperationContext,
+    literals: BTreeMap<String, u64>,
     proof: Option<GitVisibilityIndex>,
     refs: Vec<String>,
     prior: Option<(String, ObjectId)>,
@@ -1008,6 +1128,62 @@ pub async fn prepare_capsule_with_commit_observer(
                 &mut commit_observer,
                 cancel,
             )?;
+            for dependency in plan.pointers() {
+                if source
+                    .literals
+                    .get(&dependency.blob.to_string())
+                    .is_some_and(|size| *size != dependency.git_size)
+                {
+                    return Err(Error::Request(
+                        "literal Git length differs from verified plan bytes",
+                    ));
+                }
+            }
+            let roots = plan.refs().values().copied().collect::<Vec<_>>();
+            let mut candidates = plan
+                .pointers()
+                .iter()
+                .filter(|dependency| matches!(dependency.pointer, crab_git::PointerKind::Crab(_)))
+                .map(|dependency| dependency.blob)
+                .collect::<std::collections::BTreeSet<_>>();
+            for oid in source.literals.keys() {
+                candidates.insert(ObjectId::from_hex(oid.as_bytes()).map_err(|_| {
+                    Error::Request("literal catalog contains an invalid blob identity")
+                })?);
+            }
+            let mut visible_candidates = std::collections::BTreeSet::new();
+            let managed_blobs = {
+                let source = std::cell::RefCell::new(&mut *source);
+                crab_git::pointer_intent::managed_blobs(
+                    &roots,
+                    &candidates,
+                    options.graph,
+                    &mut |oid| {
+                        if let Some(object) = incoming.read_object(oid)? {
+                            return Ok(Some(object));
+                        }
+                        source.borrow_mut().read(oid)
+                    },
+                    &mut |oid, kind| {
+                        let source = source.borrow_mut();
+                        let visible = source.visible(oid)?;
+                        if visible && kind == Kind::Blob {
+                            visible_candidates.insert(*oid);
+                        }
+                        Ok(visible)
+                    },
+                    || cancel.is_cancelled(),
+                )
+                .map_err(receive_plan::ReceivePlanError::from)?
+            };
+            if managed_blobs
+                .iter()
+                .any(|oid| source.literals.contains_key(&oid.to_string()))
+            {
+                return Err(Error::Request(
+                    "literal Git blob cannot be reused as managed native content",
+                ));
+            }
             let pack = incoming.prepare(space.path(), options.pack.max_pack_bytes, flag)?;
             Ok(Prepared {
                 repository: prepared_repository,
@@ -1016,6 +1192,11 @@ pub async fn prepare_capsule_with_commit_observer(
                 visibility,
                 pack,
                 content: None,
+                captured_literals: source.literals.clone(),
+                captured_visibility: source.proof.take(),
+                literal_intent: PointerCatalog::new(),
+                managed_blobs,
+                visible_candidates,
                 updates,
             })
         },
@@ -1086,6 +1267,10 @@ async fn with_source<T: Send + 'static>(
     let operation = repository
         .operation(OperationKind::Repository, cancel)
         .await?;
+    let literals = match operation.literal_blobs().await {
+        Ok(literals) => literals,
+        Err(error) => return operation.finish(Err(error)).await.map_err(Error::from),
+    };
     let handle = tokio::runtime::Handle::current();
     let cancel = cancel.clone();
     let flag = Arc::new(AtomicBool::new(false));
@@ -1102,6 +1287,7 @@ async fn with_source<T: Send + 'static>(
         let _entered = span.enter();
         let mut source = Source {
             operation: &operation,
+            literals,
             proof,
             refs: base.keys().cloned().collect(),
             prior: None,

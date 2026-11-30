@@ -20,6 +20,21 @@ pub(crate) async fn stored_file(
     content: Bytes,
     corrupt_origin: bool,
 ) -> Result<(HydrationRuntime, Pointer, Arc<CountingObjectStore>)> {
+    let (runtime, pointer, counted, _) =
+        stored_file_catalog(cache_root, content, corrupt_origin).await?;
+    Ok((runtime, pointer, counted))
+}
+
+pub(crate) async fn stored_file_catalog(
+    cache_root: &Path,
+    content: Bytes,
+    corrupt_origin: bool,
+) -> Result<(
+    HydrationRuntime,
+    Pointer,
+    Arc<CountingObjectStore>,
+    crab_metadata::capsule_protocol::PointerCatalog,
+)> {
     let file_hash = *blake3::hash(&content).as_bytes();
     let size = content.len();
     let chunk = crab_xet::xorb::format::Chunk::new(content);
@@ -38,6 +53,26 @@ pub(crate) async fn stored_file(
         metadata_ext: None,
     })?;
     let (shard_bytes, shard_hash) = shard.finalize()?;
+    use crab_metadata::capsule_protocol::{
+        FileCatalogEntry, PointerCatalog, ShardCatalogEntry, XorbCatalogEntry, XorbChunkEntry,
+    };
+    let mut catalog = PointerCatalog::new();
+    catalog.insert_file(
+        crab_xet::hash::MerkleHash::from(file_hash).hex(),
+        FileCatalogEntry::new(size as u64, shard_hash.hex()),
+    )?;
+    catalog.insert_shard(
+        shard_hash.hex(),
+        ShardCatalogEntry::new(shard_bytes.len() as u64, vec![xorb.hash.hex()]),
+    )?;
+    catalog.insert_xorb(
+        xorb.hash.hex(),
+        XorbCatalogEntry::new(
+            xorb.bytes.len() as u64,
+            blake3::hash(&xorb.bytes).to_hex().to_string(),
+            vec![XorbChunkEntry::new(chunk.hash.hex(), size as u32)],
+        ),
+    )?;
     let counted = Arc::new(CountingObjectStore::new(Arc::new(InMemory::new())));
     let store = crate::storage::Store::new(counted.clone());
     let layout = crab_storage::StoreLayout::new(store.clone(), "read-test".into());
@@ -61,5 +96,5 @@ pub(crate) async fn stored_file(
         size: size as u64,
         shard_hint: Some(shard_hash.into()),
     };
-    Ok((hydrator, pointer, counted))
+    Ok((hydrator, pointer, counted, catalog))
 }

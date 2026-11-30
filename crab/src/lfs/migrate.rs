@@ -1504,6 +1504,14 @@ fn migrate_import_with_target(
     include_patterns: &[String],
     exclude_patterns: &[String],
 ) -> Result<()> {
+    if options.from_crab || target == ImportTarget::Crab {
+        let repo_root = std::env::current_dir()?;
+        crate::cmd::lfs::block_on_runtime(crate::read::require_native_only_operation(
+            &repo_root,
+            "lfs migrate import native",
+            &tokio_util::sync::CancellationToken::new(),
+        ))?;
+    }
     if options.no_rewrite {
         if target != ImportTarget::Lfs {
             return Err(mig_err(
@@ -2347,6 +2355,14 @@ pub fn migrate_export(include: &str, _to_crab: bool) -> Result<()> {
 
 /// Convert LFS pointers back to regular files with full options.
 pub fn migrate_export_with_options(options: MigrateExportOptions<'_>) -> Result<()> {
+    if options.to_crab {
+        let repo_root = std::env::current_dir()?;
+        crate::cmd::lfs::block_on_runtime(crate::read::require_native_only_operation(
+            &repo_root,
+            "lfs migrate export native",
+            &tokio_util::sync::CancellationToken::new(),
+        ))?;
+    }
     require_clean_working_tree(options.yes)?;
 
     let repo_root = std::env::current_dir()
@@ -2562,6 +2578,12 @@ pub fn migrate_export_crab_with_options(options: CrabMigrateExportOptions<'_>) -
             "migrate export requires at least one include pattern",
         ));
     }
+    let root = std::env::current_dir()?;
+    crate::cmd::lfs::block_on_runtime(crate::read::require_native_only_operation(
+        &root,
+        "migrate export native",
+        &tokio_util::sync::CancellationToken::new(),
+    ))?;
     require_clean_working_tree(options.yes)?;
 
     let repo_root = std::env::current_dir()

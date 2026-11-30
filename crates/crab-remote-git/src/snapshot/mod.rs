@@ -18,7 +18,7 @@ use crab_xet::hash::MerkleHash;
 use gix_hash::ObjectId;
 
 use crate::commit_graph::CommitGraphIndex;
-use crate::objects::{find_tree_entry_index, materialize_tree, parse_blob};
+use crate::objects::{find_tree_entry_index, materialize_tree};
 use crate::state::RepositoryState;
 use crate::traversal::AheadHistoryOrder;
 use crate::{
@@ -756,7 +756,9 @@ impl RemoteGitSnapshot {
                 operation.charge(BudgetDimension::ArchiveEntries, 1).await?;
                 let (bytes, metadata) =
                     if matches!(entry.kind, EntryKind::Blob | EntryKind::Symlink) {
-                        let blob = parse_blob(operation.read_object(entry.oid).await?, entry.mode)?;
+                        let blob = operation
+                            .parse_blob(operation.read_object(entry.oid).await?, entry.mode)
+                            .await?;
                         operation
                             .charge(BudgetDimension::ArchiveBytes, blob.bytes.len() as u64)
                             .await?;
@@ -1031,7 +1033,7 @@ impl RemoteGitSnapshot {
             let objects = operation.read_objects(&oids).await?;
             for ((position, _), object) in positions_and_oids.into_iter().zip(objects) {
                 let mode = items[position].mode;
-                let blob = parse_blob(object, mode)?;
+                let blob = operation.parse_blob(object, mode).await?;
                 items[position].size = Some(blob.metadata.git_size);
             }
         }
@@ -1102,7 +1104,9 @@ impl RemoteGitSnapshot {
         if !matches!(entry.kind, EntryKind::Blob | EntryKind::Symlink) {
             return Err(Error::EntryNotBlob { actual: entry.kind });
         }
-        let blob = parse_blob(operation.read_object(entry.oid).await?, entry.mode)?;
+        let blob = operation
+            .parse_blob(operation.read_object(entry.oid).await?, entry.mode)
+            .await?;
         operation
             .charge(BudgetDimension::ResponseBytes, blob.bytes.len() as u64)
             .await?;
@@ -1132,11 +1136,13 @@ impl RemoteGitSnapshot {
             });
         }
         if metadata.size <= crab_git::MAX_LFS_POINTER_SIZE as u64 {
-            return parse_blob(
-                operation.read_small_metadata_object(entry.oid).await?,
-                entry.mode,
-            )
-            .map(|blob| blob.metadata);
+            return operation
+                .parse_blob(
+                    operation.read_small_metadata_object(entry.oid).await?,
+                    entry.mode,
+                )
+                .await
+                .map(|blob| blob.metadata);
         }
         Ok(BlobMetadata {
             oid: metadata.oid,
@@ -1158,7 +1164,9 @@ impl RemoteGitSnapshot {
         if entry.kind != EntryKind::Symlink {
             return Err(Error::EntryNotSymlink { actual: entry.kind });
         }
-        let blob = parse_blob(operation.read_object(entry.oid).await?, entry.mode)?;
+        let blob = operation
+            .parse_blob(operation.read_object(entry.oid).await?, entry.mode)
+            .await?;
         operation
             .charge(BudgetDimension::ResponseBytes, blob.bytes.len() as u64)
             .await?;
@@ -1304,8 +1312,9 @@ impl ArchiveReader {
                     operation.charge(BudgetDimension::ArchiveEntries, 1).await?;
                     let (bytes, metadata, content_size) =
                         if matches!(entry.kind, EntryKind::Blob | EntryKind::Symlink) {
-                            let blob =
-                                parse_blob(operation.read_object(entry.oid).await?, entry.mode)?;
+                            let blob = operation
+                                .parse_blob(operation.read_object(entry.oid).await?, entry.mode)
+                                .await?;
                             let content_size = if self.logical_sizes {
                                 blob.metadata.logical_size.ok_or(Error::InternalInvariant {
                                     invariant: "verified archive blob has no logical size",
@@ -1357,7 +1366,10 @@ async fn read_optional_blob(
     if !matches!(entry.kind, EntryKind::Blob | EntryKind::Symlink) {
         return Err(Error::EntryNotBlob { actual: entry.kind });
     }
-    parse_blob(operation.read_object(entry.oid).await?, entry.mode).map(Some)
+    operation
+        .parse_blob(operation.read_object(entry.oid).await?, entry.mode)
+        .await
+        .map(Some)
 }
 
 async fn read_blame_blob(
@@ -1376,7 +1388,9 @@ async fn optional_blame_blob_for_entry(
     entry: TreeEntry,
     operation: &OperationContext,
 ) -> Result<Option<Blob>> {
-    let blob = parse_blob(operation.read_object(entry.oid).await?, entry.mode)?;
+    let blob = operation
+        .parse_blob(operation.read_object(entry.oid).await?, entry.mode)
+        .await?;
     Ok(blame_unsupported_reason(&blob).is_none().then_some(blob))
 }
 
@@ -1386,7 +1400,9 @@ async fn blame_blob_for_entry(entry: TreeEntry, operation: &OperationContext) ->
             reason: BlameUnsupportedReason::EntryKind,
         });
     }
-    let blob = parse_blob(operation.read_object(entry.oid).await?, entry.mode)?;
+    let blob = operation
+        .parse_blob(operation.read_object(entry.oid).await?, entry.mode)
+        .await?;
     if let Some(reason) = blame_unsupported_reason(&blob) {
         return Err(Error::BlameUnsupported { reason });
     }

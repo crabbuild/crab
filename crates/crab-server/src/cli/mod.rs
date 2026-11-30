@@ -15,6 +15,7 @@ use tracing_subscriber::{
 mod assignments;
 mod ecs;
 mod lifecycle;
+mod repository_upgrade;
 mod setup;
 mod teams;
 
@@ -240,6 +241,13 @@ enum RepositoryCommand {
     Create(CreateRepository),
     /// Publish an existing canonical Crab repository to the catalog.
     Adopt(AdoptRepository),
+    /// Upgrade a cataloged Git format with all serving and direct writers stopped.
+    UpgradeFormat {
+        #[arg(long)]
+        owner: String,
+        #[arg(long)]
+        name: String,
+    },
     /// Replace a cataloged repository's membership.
     SetMembers(SetRepositoryMembers),
     /// Bind a repository to an organization or replace its team grants.
@@ -872,6 +880,9 @@ async fn repository(
                 )
                 .await?;
             println!("{}", serde_json::to_string_pretty(&record)?);
+        }
+        RepositoryCommand::UpgradeFormat { owner, name } => {
+            repository_upgrade::run(config, &owner, &name).await?;
         }
         RepositoryCommand::SetOrganization {
             owner,

@@ -43,6 +43,7 @@ impl RootSnapshot {
 
     /// Bind a successful root CAS result to its exact predecessor snapshot.
     pub fn committed_successor(&self, record: RootRecord, etag: ETag) -> Result<Self> {
+        self.record.root().require_current_format()?;
         let generation = self
             .record
             .root()
@@ -62,6 +63,7 @@ impl RootSnapshot {
 
     /// Bind a checkpoint-only root replacement to its exact CAS predecessor.
     pub fn committed_checkpoint(&self, record: RootRecord, etag: ETag) -> Result<Self> {
+        self.record.root().require_current_format()?;
         if record.root().generation() != self.record.root().generation()
             || record.root().parent_root_digest() != Some(self.record.digest())
             || record.root().repository_id() != self.record.root().repository_id()
@@ -81,6 +83,7 @@ impl RootSnapshot {
 
     /// Bind a checkpoint that folds visible per-ref heads into a new root generation.
     pub fn committed_ref_checkpoint(&self, record: RootRecord, etag: ETag) -> Result<Self> {
+        self.record.root().require_current_format()?;
         let generation = self
             .record
             .root()
@@ -102,8 +105,38 @@ impl RootSnapshot {
         Ok(Self { record, etag })
     }
 
+    /// Bind an explicit epoch-rotating format upgrade to its exact CAS predecessor.
+    pub fn committed_format_upgrade(&self, record: RootRecord, etag: ETag) -> Result<Self> {
+        let before = self.record.root();
+        let after = record.root();
+        let generation = if after.checkpoint().is_some() {
+            before
+                .generation()
+                .checked_add(1)
+                .ok_or_else(|| contract_error("root generation overflowed"))?
+        } else {
+            before.generation()
+        };
+        if before.format() != 1
+            || after.format() != 2
+            || after.generation() != generation
+            || after.parent_root_digest() != Some(self.record.digest())
+            || after.repository_id() != before.repository_id()
+            || after.ref_epoch() == before.ref_epoch()
+            || after.head() != before.head()
+            || !after.capsule_frontier().is_empty()
+            || after.gc_fence().is_some()
+        {
+            return Err(contract_error(
+                "committed format upgrade does not replace its exact legacy snapshot",
+            ));
+        }
+        Ok(Self { record, etag })
+    }
+
     /// Bind a HEAD-only root replacement to its exact CAS predecessor.
     pub fn committed_head(&self, record: RootRecord, etag: ETag) -> Result<Self> {
+        self.record.root().require_current_format()?;
         if record.root().generation() != self.record.root().generation()
             || record.root().parent_root_digest() != Some(self.record.digest())
             || record.root().repository_id() != self.record.root().repository_id()
@@ -126,6 +159,7 @@ impl RootSnapshot {
 
     /// Bind a GC fence transition that preserves all logical repository state.
     pub fn committed_maintenance(&self, record: RootRecord, etag: ETag) -> Result<Self> {
+        self.record.root().require_current_format()?;
         if record.root().generation() != self.record.root().generation()
             || record.root().parent_root_digest() != Some(self.record.digest())
             || record.root().repository_id() != self.record.root().repository_id()
@@ -148,6 +182,7 @@ impl RootSnapshot {
 
     /// Bind a fenced history-frontier replacement to its exact CAS predecessor.
     pub fn committed_history(&self, record: RootRecord, etag: ETag) -> Result<Self> {
+        self.record.root().require_current_format()?;
         if self.record.root().gc_fence().is_none()
             || record.root().generation() != self.record.root().generation()
             || record.root().parent_root_digest() != Some(self.record.digest())
@@ -172,6 +207,7 @@ impl RootSnapshot {
 
     /// Bind a restore fence that preserves state while retiring old ref heads.
     pub fn committed_restore_fence(&self, record: RootRecord, etag: ETag) -> Result<Self> {
+        self.record.root().require_current_format()?;
         if record.root().generation() != self.record.root().generation()
             || record.root().parent_root_digest() != Some(self.record.digest())
             || record.root().repository_id() != self.record.root().repository_id()
@@ -194,6 +230,7 @@ impl RootSnapshot {
 
     /// Bind an atomic historical restore to its fenced CAS predecessor.
     pub fn committed_restore(&self, record: RootRecord, etag: ETag) -> Result<Self> {
+        self.record.root().require_current_format()?;
         let generation = self
             .record
             .root()
@@ -221,6 +258,7 @@ impl RootSnapshot {
 
 /// Create the first root at an empty v2 publication key.
 pub async fn create_root(router: &StoreLayout<Store>, record: RootRecord) -> Result<RootSnapshot> {
+    record.root().require_current_format()?;
     if record.root().generation() != 0 {
         return Err(contract_error(
             "initial stored root must be generation zero",

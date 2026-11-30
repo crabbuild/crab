@@ -344,112 +344,162 @@ async fn publish_generated_objects(
         let permit = permit;
         let work = async {
             let source = match &publication {
-                publish::Publication::PullRequest(pull) => pull
-                    .head_repository
-                    .as_deref()
-                    .map(|repo| (repo, pull.head_ref.as_str(), pull.head_oid)),
-                publish::Publication::BranchUpdate(update) => update
-                    .upstream
-                    .as_deref()
-                    .map(|repo| (repo, update.base_ref.as_str(), update.base_oid)),
+                publish::Publication::PullRequest(pull) => pull.head_repository.clone(),
+                publish::Publication::BranchUpdate(update) => update.upstream.clone(),
                 _ => None,
             };
-            let (objects, base_pack) = match source {
-                Some(source) => {
-                    let destination =
-                        target(&worker_server, &principal, &key).ok_or(ReceiveError::NotFound)?;
-                    if !crate::app::membership(&worker_server, &principal, &destination)
-                        .await?
-                        .principal
-                        .can_write(destination.id)
-                    {
-                        return Err(ReceiveError::Forbidden);
-                    }
-                    let previous = visibility_base.as_ref();
-                    let (prior_ref, prior_oid) = if let Some((name, oid)) = previous {
-                        (name.as_str(), *oid)
-                    } else {
-                        (
-                            update.name.as_str(),
-                            update.old.ok_or(ReceiveError::BranchChanged)?,
-                        )
-                    };
-                    let result = update.new.ok_or(ReceiveError::BranchChanged)?;
-                    fork_merge::select_pack(
-                        &worker_server,
-                        &destination,
-                        (prior_ref, prior_oid),
-                        result,
-                        source,
-                        objects,
-                        &worker_cancel,
-                    )
+            let source = if let Some(source) = source {
+                let destination =
+                    target(&worker_server, &principal, &key).ok_or(ReceiveError::NotFound)?;
+                if !crate::app::membership(&worker_server, &principal, &destination)
                     .await?
+                    .principal
+                    .can_write(destination.id)
+                {
+                    return Err(ReceiveError::Forbidden);
                 }
-                _ => (objects, None),
-            };
-            if base_pack
-                .as_ref()
-                .is_some_and(|pack| pack.size() > MAX_BODY)
-            {
-                return Err(ReceiveError::TooLarge);
-            }
-            // The pack holds only these objects and the base pack, so reserve
-            // their size, not the receive limit; capsule scratch grows the
-            // reservation as it needs. An 8 GiB reservation per browser edit
-            // would starve concurrent publications of local staging.
-            let raw = objects
-                .iter()
-                .map(|(_, data)| data.len() as u64)
-                .chain(base_pack.as_ref().map(|pack| pack.size()))
-                .fold(0u64, u64::saturating_add);
-            let reserved = raw
-                .saturating_add(raw / 64)
-                .saturating_add(GENERATED_PACK_OVERHEAD);
-            let directory = worker_server
-                .local_staging
-                .create(reserved, &worker_cancel)
-                .await?;
-            let path = directory.path().join("generated.pack");
-            let pack_path = path.clone();
-            let packing_cancel = worker_cancel.clone();
-            tokio::task::spawn_blocking(move || {
-                let output = std::io::BufWriter::new(std::fs::File::create(pack_path)?);
-                let inputs = objects
-                    .iter()
-                    .map(|(kind, data)| Ok((*kind, data.len() as u64, data.as_slice())));
-                let cancelled = || packing_cancel.is_cancelled();
-                if let Some(pack) = base_pack {
-                    let mut input = std::io::BufReader::new(std::fs::File::open(pack.path())?);
-                    crab_git::pack_writer::append_objects(
-                        output,
-                        &mut input,
-                        pack.size(),
-                        inputs,
-                        MAX_BODY,
-                        cancelled,
+                if source.id != destination.id {
+                    crate::app::require_related_read(
+                        &worker_server,
+                        &principal,
+                        &destination,
+                        &source,
                     )
+                    .await?;
+                    Some(source)
                 } else {
-                    crab_git::pack_writer::write_pack(output, inputs, MAX_BODY, cancelled)
+                    None
                 }
-            })
-            .await??;
-            let file = tokio::task::spawn_blocking(move || std::fs::File::open(path)).await??;
-            publish::publish_pack(
-                &worker_server,
-                &principal,
-                &key,
-                directory,
-                std::io::BufReader::new(file),
-                update,
-                publish::PackPublication {
-                    visibility_base,
-                    kind: publication,
-                    content,
-                },
-                &worker_cancel,
-            )
-            .await
+            } else {
+                None
+            };
+            let publish = |worker_cancel: CancellationToken| async move {
+                let source = match &publication {
+                    publish::Publication::PullRequest(pull) => pull
+                        .head_repository
+                        .as_deref()
+                        .map(|repo| (repo, pull.head_ref.as_str(), pull.head_oid)),
+                    publish::Publication::BranchUpdate(update) => update
+                        .upstream
+                        .as_deref()
+                        .map(|repo| (repo, update.base_ref.as_str(), update.base_oid)),
+                    _ => None,
+                };
+                let (objects, base_pack, source_view) = match source {
+                    Some(source) => {
+                        let destination = target(&worker_server, &principal, &key)
+                            .ok_or(ReceiveError::NotFound)?;
+                        if !crate::app::membership(&worker_server, &principal, &destination)
+                            .await?
+                            .principal
+                            .can_write(destination.id)
+                        {
+                            return Err(ReceiveError::Forbidden);
+                        }
+                        let previous = visibility_base.as_ref();
+                        let (prior_ref, prior_oid) = if let Some((name, oid)) = previous {
+                            (name.as_str(), *oid)
+                        } else {
+                            (
+                                update.name.as_str(),
+                                update.old.ok_or(ReceiveError::BranchChanged)?,
+                            )
+                        };
+                        let result = update.new.ok_or(ReceiveError::BranchChanged)?;
+                        let (objects, pack, view) = fork_merge::select_pack(
+                            &worker_server,
+                            &destination,
+                            (prior_ref, prior_oid),
+                            result,
+                            source,
+                            objects,
+                            &worker_cancel,
+                        )
+                        .await?;
+                        (objects, pack, Some((source.0.id, view)))
+                    }
+                    _ => (objects, None, None),
+                };
+                if base_pack
+                    .as_ref()
+                    .is_some_and(|pack| pack.size() > MAX_BODY)
+                {
+                    return Err(ReceiveError::TooLarge);
+                }
+                // The pack holds only these objects and the base pack, so reserve
+                // their size, not the receive limit; capsule scratch grows the
+                // reservation as it needs. An 8 GiB reservation per browser edit
+                // would starve concurrent publications of local staging.
+                let raw = objects
+                    .iter()
+                    .map(|(_, data)| data.len() as u64)
+                    .chain(base_pack.as_ref().map(|pack| pack.size()))
+                    .fold(0u64, u64::saturating_add);
+                let reserved = raw
+                    .saturating_add(raw / 64)
+                    .saturating_add(GENERATED_PACK_OVERHEAD);
+                let directory = worker_server
+                    .local_staging
+                    .create(reserved, &worker_cancel)
+                    .await?;
+                let path = directory.path().join("generated.pack");
+                let pack_path = path.clone();
+                let packing_cancel = worker_cancel.clone();
+                tokio::task::spawn_blocking(move || {
+                    let output = std::io::BufWriter::new(std::fs::File::create(pack_path)?);
+                    let inputs = objects
+                        .iter()
+                        .map(|(kind, data)| Ok((*kind, data.len() as u64, data.as_slice())));
+                    let cancelled = || packing_cancel.is_cancelled();
+                    if let Some(pack) = base_pack {
+                        let mut input = std::io::BufReader::new(std::fs::File::open(pack.path())?);
+                        crab_git::pack_writer::append_objects(
+                            output,
+                            &mut input,
+                            pack.size(),
+                            inputs,
+                            MAX_BODY,
+                            cancelled,
+                        )
+                    } else {
+                        crab_git::pack_writer::write_pack(output, inputs, MAX_BODY, cancelled)
+                    }
+                })
+                .await??;
+                let file = tokio::task::spawn_blocking(move || std::fs::File::open(path)).await??;
+                publish::publish_pack(
+                    &worker_server,
+                    &principal,
+                    &key,
+                    directory,
+                    std::io::BufReader::new(file),
+                    update,
+                    publish::PackPublication {
+                        source_view,
+                        visibility_base,
+                        kind: publication,
+                        content,
+                    },
+                    &worker_cancel,
+                )
+                .await
+            };
+            if let Some(source) = source {
+                // Empty-ref admission owns the source batch resource and GC
+                // fences from pack capture through publish, without taking its
+                // branch twice; run_request keeps upstream-first ref admission.
+                crab_remote::publication::with_leases(
+                    &source.store,
+                    &source.layout,
+                    Vec::<String>::new(),
+                    publish::TTL,
+                    &worker_cancel,
+                    |_holders, scoped| publish(scoped),
+                )
+                .await
+            } else {
+                publish(worker_cancel.clone()).await
+            }
         };
         tokio::pin!(work);
         let completed = tokio::select! {
@@ -473,6 +523,10 @@ impl IntoResponse for ReceiveError {
     fn into_response(self) -> Response {
         tracing::error!(error = ?self, "Git receive failed");
         let (status, message) = self.staging_status().unwrap_or(match self {
+            Self::Metadata(crab_metadata::error::MetadataError::RepositoryFormatUpgradeRequired { .. }) => (
+                StatusCode::CONFLICT,
+                "An operator must upgrade repository storage before Git writes can continue",
+            ),
             Self::NotFound => (StatusCode::NOT_FOUND, "Repository not found"),
             Self::Forbidden => (StatusCode::FORBIDDEN, "Write access required"),
             Self::Protected => (

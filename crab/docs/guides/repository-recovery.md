@@ -3,6 +3,58 @@
 Operator-visible recovery planning and verified local restore for missing or
 corrupt Crab content.
 
+## Offline Storage-Format Upgrade
+
+Native repository root format 1 remains readable; new ordinary writers require
+format 2. From a worktree with its direct Crab remote configured, inspect the
+authenticated current root, then apply the transition explicitly:
+
+```bash
+crab recover history upgrade-format --json
+crab recover history upgrade-format --apply --json
+```
+
+Before applying, drain and stop every writer to that repository, including old
+and new CLI/SDK processes, servers, gateways, mirrors and coordinated maintenance.
+Keep object storage available. Preserve an independent backup of the complete
+storage root, including shared immutable data, and its matching external keys.
+Active-active apply retains the existing maintenance admission guard; this
+command adds no primary-only override for an unavailable coordinator.
+
+Drain or reconcile outstanding native SDK version-6 attempts before upgrading.
+Their original token, nonce, digest, plan identity and prepared artifacts must be
+retained. Direct version-6 recovery performs read-only historical reconciliation;
+missing proof remains `Indeterminate` without a new publication. Managed
+version-6 finalization has no read-only status API and must be resolved with its
+matching original protocol before upgrading. A new root epoch does not prove an
+old attempt uncommitted, and tokens must not be rewritten into the new format.
+
+JSON uses the `recover.history.upgrade-format` envelope, version `1.0`. Its
+`applied`, `format`, `target_format`, `repository_id`, `root_digest` and `ref_epoch`
+fields report the selected root. Preview reports the existing root and target
+format 2; it does not invent a future digest/epoch or reserve a transition.
+Apply uses the shared exclusive writer fence and conditional root publisher,
+preserves Git identity/history/content, and reports the exact resulting root.
+An already-current repository is a no-op, with the same root and epoch when no
+other writer has changed it. Keep the receipt with the exact CLI/source version.
+Authenticated metadata/frontier work uses the existing 8 GiB history checkpoint
+bound.
+
+Only direct, unscoped origin authority is admitted. Installed managed locators
+are rejected before direct credential resolution; scoped or staged protected
+stores are rejected before upgrade effects. Ask the repository service operator
+to perform its offline upgrade when using those authorities. An existing root
+is required; this command does not initialize a missing repository or require
+adopting a direct repository into a server catalog.
+
+The first SIGINT/SIGTERM requests cancellation, and the operation is awaited
+through owned reader/fence cleanup. A proved committed root is retained even if
+cancellation races the reply. A second signal retains the CLI's existing forced
+exit behavior. After a lost reply or process interruption, repeat the same
+offline command while all writers remain stopped and inspect its receipt before
+reopening compatible writers. The transition does not migrate application
+schemas or qualify mixed-version rollback.
+
 ## Historical Checkpoint Recovery
 
 Protocol-v2 checkpoint publication preserves each compacted repository state
@@ -61,7 +113,11 @@ current state into authenticated history, then rotates the ref authority epoch
 while acquiring the maintenance fence. Stale or in-flight old-epoch ref heads
 cannot override the restore. A single root CAS installs the restored refs,
 symbolic HEAD, visibility, and packs while preserving the current append-only
-xorb/shard catalog, so historical large files remain GC-protected. Failure
+xorb/shard catalog and exact literal Git evidence, so historical large files remain
+GC-protected. Preview and apply refuse a current literal OID visible in the older
+checkpoint without the same exact historical literal evidence, including historical
+symlink-only use. Newer-only literal OIDs remain retained. This conservative check
+runs before replacement catalog or publication writes. Failure
 clears the owned fence without falling back to the v1 manifest-restoration path.
 
 Status: release-manifest large-file and workflow-output inventory, Crab pointer

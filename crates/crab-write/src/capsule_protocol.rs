@@ -25,7 +25,9 @@ mod publication_scaling_tests;
 
 mod compaction;
 use compaction::compact_ref_frontier;
+mod format_upgrade;
 mod ref_commit;
+pub use format_upgrade::{publish_format_upgrade_checkpoint, upgrade_unborn};
 
 /// Derive the exact object IDs for each capsule Git-pack member.
 pub fn capsule_member_oids(capsule: &Capsule) -> Result<Vec<Vec<[u8; 20]>>> {
@@ -408,6 +410,7 @@ pub async fn publish_streamed(
     body: std::sync::Arc<dyn crab_storage::MultipartUploadSource>,
     cancel: &tokio_util::sync::CancellationToken,
 ) -> Result<RootSnapshot> {
+    base.record().root().require_current_format()?;
     if let Some(fence) = base.record().root().gc_fence() {
         return Err(WriteError::CapsuleGcFenced {
             fence_id: fence.id().to_owned(),
@@ -726,6 +729,7 @@ pub async fn materialize_coordinated_repair(
     base: RootSnapshot,
     descriptor: &crab_coordination::write_coordinator::CoordinatedCapsulePublication,
 ) -> Result<CoordinatedRepairOutcome> {
+    base.record().root().require_current_format()?;
     let (run, _, transaction) = load_coordinated_publication(router, descriptor).await?;
     let root = base.record().root();
     let snapshots = futures_util::stream::iter(
@@ -1670,6 +1674,9 @@ async fn rollback_ref_heads(
 
 /// Publish a metadata-only layered checkpoint and atomically replace the
 /// covered root's frontier.
+///
+/// The caller verifies the replacement dependency closure and retains all literal
+/// OID/length evidence; this publisher authenticates structure and exact root CAS.
 pub async fn publish_layered_checkpoint(
     router: &StoreLayout<Store>,
     base: RootSnapshot,
@@ -1679,6 +1686,9 @@ pub async fn publish_layered_checkpoint(
 }
 
 /// Publish a layered checkpoint and fold exact captured per-ref positions.
+///
+/// The caller preserves captured literal OID/length evidence and verifies native
+/// dependency closure before replacing the catalog.
 pub async fn publish_ref_layered_checkpoint(
     router: &StoreLayout<Store>,
     base: RootSnapshot,
@@ -1697,6 +1707,7 @@ pub async fn publish_ref_layered_checkpoint(
             peeled_refs,
             compacted_ref_transactions,
             capsule_runs,
+            upgrade_epoch: None,
         }),
     )
     .await
@@ -1707,6 +1718,7 @@ struct CheckpointRefState {
     peeled_refs: std::collections::BTreeMap<String, String>,
     compacted_ref_transactions: std::collections::BTreeMap<String, String>,
     capsule_runs: Vec<CapsulePointer>,
+    upgrade_epoch: Option<String>,
 }
 
 async fn publish_checkpoint_inner(
@@ -1715,6 +1727,18 @@ async fn publish_checkpoint_inner(
     checkpoint: &LayeredCheckpoint,
     ref_state: Option<CheckpointRefState>,
 ) -> Result<RootSnapshot> {
+    let format_upgrade = ref_state
+        .as_ref()
+        .is_some_and(|state| state.upgrade_epoch.is_some());
+    if format_upgrade {
+        if base.record().root().format() != 1 {
+            return Err(WriteError::Internal(
+                "format upgrade requires a v1 repository".into(),
+            ));
+        }
+    } else {
+        base.record().root().require_current_format()?;
+    }
     if let Some(fence) = base.record().root().gc_fence() {
         return Err(WriteError::CapsuleGcFenced {
             fence_id: fence.id().to_owned(),
@@ -1784,6 +1808,42 @@ async fn publish_checkpoint_inner(
             )
         })
         .transpose()?;
+    let history_pointer = history.as_ref().map(HistorySegment::pointer).transpose()?;
+    let is_ref_checkpoint = ref_state.is_some();
+    let next = match ref_state {
+        Some(state) => {
+            let history_pointer = history_pointer.ok_or_else(|| {
+                WriteError::Internal(
+                    "ref checkpoint did not retain its compacted history".to_owned(),
+                )
+            })?;
+            match state.upgrade_epoch {
+                Some(epoch) => base.record().root().upgrade_ref_checkpoint(
+                    base.record().digest(),
+                    pointer,
+                    history_pointer,
+                    state.refs,
+                    state.peeled_refs,
+                    state.compacted_ref_transactions,
+                    epoch,
+                )?,
+                None => base.record().root().install_ref_checkpoint(
+                    base.record().digest(),
+                    pointer,
+                    history_pointer,
+                    state.refs,
+                    state.peeled_refs,
+                    state.compacted_ref_transactions,
+                )?,
+            }
+        }
+        None => base.record().root().install_checkpoint(
+            base.record().digest(),
+            pointer,
+            history_pointer.or_else(|| base.record().root().history().cloned()),
+        )?,
+    };
+    let candidate = RootRecord::encode(next)?;
     let path = router.capsule_checkpoint_path(checkpoint.hash());
     // The checkpoint advertises immutable catalog roots. Their bytes must be
     // verified and durable before either checkpoint or history can expose them.
@@ -1804,37 +1864,13 @@ async fn publish_checkpoint_inner(
             .put_if_absent_verified(&path, checkpoint.bytes().clone())
             .await?;
     }
-    let history_pointer = history.as_ref().map(HistorySegment::pointer).transpose()?;
-    let is_ref_checkpoint = ref_state.is_some();
-    let next = match ref_state {
-        Some(state) => {
-            let history_pointer = history_pointer.ok_or_else(|| {
-                WriteError::Internal(
-                    "ref checkpoint did not retain its compacted history".to_owned(),
-                )
-            })?;
-            base.record().root().install_ref_checkpoint(
-                base.record().digest(),
-                pointer,
-                history_pointer,
-                state.refs,
-                state.peeled_refs,
-                state.compacted_ref_transactions,
-            )?
-        }
-        None => base.record().root().install_checkpoint(
-            base.record().digest(),
-            pointer,
-            history_pointer.or_else(|| base.record().root().history().cloned()),
-        )?,
-    };
-    let candidate = RootRecord::encode(next)?;
     let root_path = router.capsule_root_path();
     match router
         .store()
         .update(&root_path, candidate.bytes().clone(), base.etag().clone())
         .await
     {
+        Ok(etag) if format_upgrade => Ok(base.committed_format_upgrade(candidate, etag)?),
         Ok(etag) if is_ref_checkpoint => Ok(base.committed_ref_checkpoint(candidate, etag)?),
         Ok(etag) => Ok(base.committed_checkpoint(candidate, etag)?),
         Err(StorageError::StateConflict { .. }) => Err(WriteError::CapsuleRootChanged {
@@ -1907,6 +1943,10 @@ pub async fn begin_restore(
 }
 
 /// Publish one verified historical checkpoint as the new fenced repository state.
+///
+/// The caller merges current literal OID/length evidence into the historical
+/// catalog and verifies dependencies under that merged authority before fencing.
+/// Physical disaster recovery of an earlier full-root backup is a separate RPO.
 pub async fn restore_checkpoint(
     router: &StoreLayout<Store>,
     base: RootSnapshot,
@@ -1915,6 +1955,7 @@ pub async fn restore_checkpoint(
     peeled_refs: std::collections::BTreeMap<String, String>,
     head: String,
 ) -> Result<RootSnapshot> {
+    base.record().root().require_current_format()?;
     if base.record().root().gc_fence().is_none() {
         return Err(WriteError::Internal(
             "checkpoint restore requires a GC fence".to_owned(),
@@ -2015,6 +2056,7 @@ pub async fn replace_history(
     base: RootSnapshot,
     segments: &[HistorySegment],
 ) -> Result<RootSnapshot> {
+    base.record().root().require_current_format()?;
     let fence = base.record().root().gc_fence().ok_or_else(|| {
         WriteError::Internal("history replacement requires a GC fence".to_owned())
     })?;
@@ -2134,6 +2176,7 @@ fn validate_capsule_binding(
     transaction: &CapsuleTransaction,
     capsule: &Capsule,
 ) -> Result<()> {
+    base.record().root().require_current_format()?;
     if let Some(fence) = base.record().root().gc_fence() {
         return Err(WriteError::CapsuleGcFenced {
             fence_id: fence.id().to_owned(),
@@ -4239,6 +4282,161 @@ mod tests {
                 started.elapsed().as_secs_f64()
             );
         }
+    }
+
+    async fn legacy_upgrade_root(store: Store) -> (StoreLayout<Store>, RootSnapshot) {
+        let layout = StoreLayout::new(store, "repositories/format-upgrade".to_owned());
+        layout
+            .store()
+            .put_overwrite(
+                &layout.capsule_root_path(),
+                Bytes::from_static(include_bytes!(
+                    "../../crab-metadata/tests/fixtures/capsule-v1/root.bin"
+                )),
+            )
+            .await
+            .unwrap();
+        let base = open_root(&layout).await.unwrap();
+        (layout, base)
+    }
+
+    #[tokio::test]
+    async fn format_upgrade_unborn_rotates_epoch_without_changing_repository_identity() {
+        let (layout, before) = legacy_upgrade_root(Store::new(Arc::new(InMemory::new()))).await;
+        let after = upgrade_unborn(&layout, before.clone(), "a".repeat(64))
+            .await
+            .unwrap();
+        assert_eq!(after.record().root().format(), 2);
+        assert_eq!(
+            after.record().root().repository_id(),
+            before.record().root().repository_id()
+        );
+        assert_eq!(after.record().root().ref_epoch(), "a".repeat(64));
+        assert_eq!(
+            after.record().root().parent_root_digest(),
+            Some(before.record().digest())
+        );
+    }
+
+    #[tokio::test]
+    async fn format_upgrade_ordinary_and_coordinated_writes_refuse_legacy_before_storage_effects() {
+        let observer = Arc::new(RecordingObserver::default());
+        let store = Store::new(Arc::new(InMemory::new())).with_storage_observer(observer.clone());
+        let (layout, base) = legacy_upgrade_root(store).await;
+        observer.observations.lock().unwrap().clear();
+        let transaction = transaction(&base, None, &"2".repeat(40));
+        let direct = prepare_publication_with_ref_head_bases(
+            &layout,
+            base.clone(),
+            &transaction,
+            capsule(&transaction),
+            &std::collections::BTreeMap::new(),
+        )
+        .await;
+        assert!(matches!(
+            direct,
+            Err(WriteError::Metadata(
+                crab_metadata::error::MetadataError::RepositoryFormatUpgradeRequired {
+                    found: 1,
+                    supported: 2
+                }
+            ))
+        ));
+        let descriptor = coordinated_publication_descriptor(
+            base.record().digest(),
+            &"3".repeat(64),
+            &"4".repeat(64),
+            100,
+        );
+        let repair = materialize_coordinated_repair(&layout, base, &descriptor).await;
+        assert!(matches!(
+            repair,
+            Err(WriteError::Metadata(
+                crab_metadata::error::MetadataError::RepositoryFormatUpgradeRequired {
+                    found: 1,
+                    supported: 2
+                }
+            ))
+        ));
+        assert!(observer.observations.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn format_upgrade_recovers_lost_root_cas_reply() {
+        let inner = Arc::new(InMemory::new());
+        let (seed, _) = legacy_upgrade_root(Store::new(inner.clone())).await;
+        let fault = Arc::new(LostHeadReplyStore {
+            inner,
+            head_path: seed.capsule_root_path().to_string(),
+            lost: AtomicBool::new(false),
+            reject: AtomicBool::new(false),
+            reject_once: AtomicBool::new(false),
+        });
+        let store = Store::with_retry(
+            fault.clone(),
+            crab_storage::RetryPolicy {
+                max_attempts: 1,
+                base: std::time::Duration::ZERO,
+                cap: std::time::Duration::ZERO,
+            },
+        );
+        let layout = StoreLayout::new(store, seed.repo_prefix().to_owned());
+        let before = open_root(&layout).await.unwrap();
+        let after = upgrade_unborn(&layout, before, "a".repeat(64))
+            .await
+            .unwrap();
+        assert!(fault.lost.load(Ordering::Acquire));
+        assert_eq!(after.record().root().format(), 2);
+        assert_eq!(
+            open_root(&layout).await.unwrap().record().digest(),
+            after.record().digest()
+        );
+    }
+
+    #[tokio::test]
+    async fn format_upgrade_retries_an_interrupted_root_cas_without_replacing_source_state() {
+        let inner = Arc::new(InMemory::new());
+        let (seed, _) = legacy_upgrade_root(Store::new(inner.clone())).await;
+        let fault = Arc::new(LostHeadReplyStore {
+            inner,
+            head_path: seed.capsule_root_path().to_string(),
+            lost: AtomicBool::new(true),
+            reject: AtomicBool::new(false),
+            reject_once: AtomicBool::new(true),
+        });
+        let store = Store::with_retry(
+            fault,
+            crab_storage::RetryPolicy {
+                max_attempts: 1,
+                base: std::time::Duration::ZERO,
+                cap: std::time::Duration::ZERO,
+            },
+        );
+        let layout = StoreLayout::new(store, seed.repo_prefix().to_owned());
+        let before = open_root(&layout).await.unwrap();
+        assert!(
+            upgrade_unborn(&layout, before.clone(), "a".repeat(64))
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            open_root(&layout).await.unwrap().record().digest(),
+            before.record().digest()
+        );
+        let after = upgrade_unborn(&layout, before.clone(), "a".repeat(64))
+            .await
+            .unwrap();
+        assert_eq!(after.record().root().format(), 2);
+        let stale = transaction(&before, None, &"2".repeat(40));
+        assert!(
+            publish(&layout, before, &stale, capsule(&stale))
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            open_root(&layout).await.unwrap().record().digest(),
+            after.record().digest()
+        );
     }
 
     #[tokio::test]

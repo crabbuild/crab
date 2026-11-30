@@ -1,4 +1,5 @@
 //! Canonical pages for checkpoint catalogs and publication deltas.
+use super::object::literal_rows;
 use super::*;
 use crate::pages::{Kind, PageRef, Rows, Writer};
 
@@ -23,6 +24,8 @@ pub(in crate::capsule_protocol) struct Descriptor {
     shards: Option<PageRef>,
     xorbs: Option<PageRef>,
     chunks: Option<PageRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    literals: Option<PageRef>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -58,7 +61,7 @@ pub(in crate::capsule_protocol) struct CatalogIndexRow {
 // by logical content. Page offsets can change without changing a descriptor.
 pub(in crate::capsule_protocol) fn index_rows(
     bytes: &[u8],
-) -> Result<(u64, [Vec<CatalogIndexRow>; 4])> {
+) -> Result<(u64, [Vec<CatalogIndexRow>; 5])> {
     let catalog = PointerCatalog::decode_delta(bytes)?;
     let descriptor = Descriptor::decode(bytes)?;
     let body = &bytes[..descriptor.body_bytes as usize];
@@ -69,6 +72,7 @@ pub(in crate::capsule_protocol) fn index_rows(
         (descriptor.shards.as_ref(), Kind::CatalogShards),
         (descriptor.xorbs.as_ref(), Kind::CatalogXorbs),
         (descriptor.chunks.as_ref(), Kind::CatalogChunks),
+        (descriptor.literals.as_ref(), Kind::CatalogLiterals),
     ]
     .into_iter()
     .enumerate()
@@ -124,6 +128,18 @@ fn tree(writer: &mut Writer, kind: Kind, rows: Rows) -> Result<Option<PageRef>> 
 }
 
 pub(super) fn encode(catalog: &PointerCatalog) -> Result<Bytes> {
+    encode_version(catalog, 2)
+}
+
+pub(in crate::capsule_protocol) fn encode_version(
+    catalog: &PointerCatalog,
+    version: u32,
+) -> Result<Bytes> {
+    if !matches!(version, 1 | 2) || (version == 1 && !catalog.literals.is_empty()) {
+        return Err(contract_error(
+            "catalog version cannot represent literal blobs",
+        ));
+    }
     admit_catalog_rows(std::slice::from_ref(catalog), MAX_CATALOG_BYTES)?;
     let mut writer = Writer::default();
     let mut chunks = BTreeMap::new();
@@ -186,14 +202,16 @@ pub(super) fn encode(catalog: &PointerCatalog) -> Result<Bytes> {
         })
         .collect::<Result<_>>()?;
     let files = tree(&mut writer, Kind::CatalogFiles, files)?;
+    let literals = tree(&mut writer, Kind::CatalogLiterals, literal_rows(catalog)?)?;
     let descriptor = Descriptor {
-        version: 1,
+        version,
         body_bytes: writer.bytes.len() as u64,
         body_hash: *blake3::hash(&writer.bytes).as_bytes(),
         files,
         shards,
         xorbs,
         chunks,
+        literals,
     };
     let header = json(&descriptor)?;
     if header.len() > MAX_DESCRIPTOR_BYTES {
@@ -267,9 +285,12 @@ pub(super) fn decode(bytes: &[u8]) -> Result<PointerCatalog> {
             XorbCatalogEntry::new(row.encoded_size, hex(&row.body_digest)?, chunks),
         )?;
     }
+    for (key, value) in scan(descriptor.literals.as_ref(), Kind::CatalogLiterals)? {
+        catalog.insert_literal(blob_hex(&key)?, literal_size(&value)?)?;
+    }
     // Rebuild the reverse chunk index from authenticated xorb order. This also
     // rejects unclaimed bytes, re-signed routing aliases and noncanonical rows.
-    if encode(&catalog)?.as_ref() != bytes {
+    if encode_version(&catalog, descriptor.version)?.as_ref() != bytes {
         return Err(corrupt("catalog pages are not canonical"));
     }
     Ok(catalog)
@@ -305,7 +326,8 @@ impl Descriptor {
 
     pub(in crate::capsule_protocol) fn validate(&self, length: u64) -> Result<()> {
         let header = json(self)?;
-        if self.version != 1
+        if !matches!(self.version, 1 | 2)
+            || (self.version == 1 && self.literals.is_some())
             || header.len() > MAX_DESCRIPTOR_BYTES
             || self
                 .body_bytes
@@ -321,6 +343,7 @@ impl Descriptor {
             (&self.shards, Kind::CatalogShards),
             (&self.xorbs, Kind::CatalogXorbs),
             (&self.chunks, Kind::CatalogChunks),
+            (&self.literals, Kind::CatalogLiterals),
         ] {
             if let Some(root) = root {
                 root.validate(kind, self.body_bytes)?;
@@ -358,6 +381,20 @@ mod tests {
             .insert_file("c".repeat(64), FileCatalogEntry::new(7, shard))
             .unwrap();
         catalog
+    }
+
+    #[test]
+    fn literal_column_splits_and_materializes_every_exact_row() {
+        let mut catalog = PointerCatalog::new();
+        for index in 0..2000 {
+            catalog
+                .insert_literal(format!("{index:040x}"), 100 + index % 156)
+                .unwrap();
+        }
+        let bytes = catalog.encode_delta().unwrap();
+        let descriptor = Descriptor::decode(&bytes).unwrap();
+        assert!(descriptor.literals.as_ref().unwrap().height > 0);
+        assert_eq!(PointerCatalog::decode_delta(&bytes).unwrap(), catalog);
     }
 
     #[test]

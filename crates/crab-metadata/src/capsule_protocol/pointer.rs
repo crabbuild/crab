@@ -7,7 +7,8 @@ use serde::{Deserialize, Serialize};
 use crate::error::{MetadataError, Result};
 use crate::validation::validate_content_hash;
 
-const POINTER_CATALOG_VERSION: u32 = 1;
+const POINTER_CATALOG_VERSION: u32 = 2;
+const MAX_LITERAL_BLOB_BYTES: u64 = 1023;
 
 #[cfg(feature = "storage")]
 pub(super) mod inspection;
@@ -151,13 +152,59 @@ impl ShardCatalogEntry {
 }
 
 /// Complete or incremental authenticated catalog for external pointer data.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct PointerCatalog {
     version: u32,
     files: BTreeMap<String, FileCatalogEntry>,
     shards: BTreeMap<String, ShardCatalogEntry>,
     xorbs: BTreeMap<String, XorbCatalogEntry>,
+    literals: BTreeMap<String, u64>,
+}
+
+impl<'de> Deserialize<'de> for PointerCatalog {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Record {
+            version: u32,
+            files: BTreeMap<String, FileCatalogEntry>,
+            shards: BTreeMap<String, ShardCatalogEntry>,
+            xorbs: BTreeMap<String, XorbCatalogEntry>,
+            #[serde(default, deserialize_with = "literal_column")]
+            literals: Option<BTreeMap<String, u64>>,
+        }
+        fn literal_column<'de, D: serde::Deserializer<'de>>(
+            deserializer: D,
+        ) -> std::result::Result<Option<BTreeMap<String, u64>>, D::Error> {
+            BTreeMap::deserialize(deserializer).map(Some)
+        }
+        let record = Record::deserialize(deserializer)?;
+        // The public Serde contract shipped with alpha.1. Only its exact v1
+        // shape gains empty literal evidence; v2 must declare that column.
+        let literals = match (record.version, record.literals) {
+            (1, None) => BTreeMap::new(),
+            (2, Some(literals)) => literals,
+            _ => {
+                return Err(serde::de::Error::custom(
+                    "invalid pointer catalog version or literal column",
+                ));
+            }
+        };
+        let catalog = Self {
+            version: POINTER_CATALOG_VERSION,
+            files: record.files,
+            shards: record.shards,
+            xorbs: record.xorbs,
+            literals,
+        };
+        catalog
+            .validate(false, true)
+            .map_err(serde::de::Error::custom)?;
+        Ok(catalog)
+    }
 }
 
 impl Default for PointerCatalog {
@@ -167,6 +214,7 @@ impl Default for PointerCatalog {
             files: BTreeMap::new(),
             shards: BTreeMap::new(),
             xorbs: BTreeMap::new(),
+            literals: BTreeMap::new(),
         }
     }
 }
@@ -231,6 +279,49 @@ pub(in crate::capsule_protocol) fn hash(value: &str) -> Result<[u8; 32]> {
     }))
 }
 
+fn blob_key(value: &str) -> Result<[u8; 20]> {
+    if value.len() != 40
+        || !value
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        return Err(contract_error(
+            "literal blob IDs must be canonical lowercase SHA-1",
+        ));
+    }
+    let mut key = [0; 20];
+    for (byte, pair) in key.iter_mut().zip(value.as_bytes().chunks_exact(2)) {
+        let digit = |b: u8| {
+            if b.is_ascii_digit() {
+                b - b'0'
+            } else {
+                b - b'a' + 10
+            }
+        };
+        *byte = digit(pair[0]) << 4 | digit(pair[1]);
+    }
+    Ok(key)
+}
+
+fn blob_hex(bytes: &[u8]) -> Result<String> {
+    if bytes.len() != 20 {
+        return Err(corrupt("literal blob key has an invalid byte length"));
+    }
+    Ok(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
+}
+
+fn literal_size(bytes: &[u8]) -> Result<u64> {
+    let value = u64::from_be_bytes(
+        bytes
+            .try_into()
+            .map_err(|_| corrupt("literal blob size is truncated"))?,
+    );
+    if value == 0 || value > MAX_LITERAL_BLOB_BYTES {
+        return Err(corrupt("literal pointer blob size is invalid"));
+    }
+    Ok(value)
+}
+
 fn hex(bytes: &[u8]) -> Result<String> {
     if bytes.len() != 32 {
         return Err(corrupt("catalog hash has an invalid byte length"));
@@ -253,6 +344,7 @@ pub(in crate::capsule_protocol) fn admit_catalog_rows(
 ) -> Result<()> {
     let bytes = catalogs.iter().try_fold(0u64, |sum, catalog| {
         let sum = sum.checked_add((catalog.files.len() as u64).checked_mul(76)?)?;
+        let sum = sum.checked_add((catalog.literals.len() as u64).checked_mul(44)?)?;
         let sum = catalog.xorbs.values().try_fold(sum, |sum, xorb| {
             sum.checked_add(76)?
                 .checked_add((xorb.chunks.len() as u64).checked_mul(44)?)
@@ -274,6 +366,24 @@ impl PointerCatalog {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Bind a pointer-shaped blob to its exact ordinary Git representation.
+    ///
+    /// Publishers must prove source intent and reject explicit managed use of
+    /// the same blob. A missing native payload never authorizes this evidence.
+    pub fn insert_literal(&mut self, oid: impl Into<String>, size: u64) -> Result<()> {
+        let oid = oid.into();
+        blob_key(&oid)?;
+        if size == 0 || size > MAX_LITERAL_BLOB_BYTES {
+            return Err(contract_error("literal pointer blob size is invalid"));
+        }
+        insert_consistent(&mut self.literals, oid, size, "literal blob")
+    }
+
+    #[must_use]
+    pub fn literals(&self) -> &BTreeMap<String, u64> {
+        &self.literals
     }
 
     pub fn insert_file(
@@ -308,6 +418,9 @@ impl PointerCatalog {
 
     fn merge_delta(&mut self, delta: &Self) -> Result<()> {
         delta.validate(false, false)?;
+        for (oid, size) in &delta.literals {
+            self.insert_literal(oid.clone(), *size)?;
+        }
         for (hash, entry) in &delta.xorbs {
             self.insert_xorb(hash.clone(), entry.clone())?;
         }
@@ -356,7 +469,10 @@ impl PointerCatalog {
 
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.files.is_empty() && self.shards.is_empty() && self.xorbs.is_empty()
+        self.files.is_empty()
+            && self.shards.is_empty()
+            && self.xorbs.is_empty()
+            && self.literals.is_empty()
     }
 
     #[must_use]
@@ -386,6 +502,12 @@ impl PointerCatalog {
             return Err(failure(format!(
                 "catalog version must be {POINTER_CATALOG_VERSION}"
             )));
+        }
+        for (oid, size) in &self.literals {
+            blob_key(oid)?;
+            if *size == 0 || *size > MAX_LITERAL_BLOB_BYTES {
+                return Err(failure("literal pointer blob size is invalid".into()));
+            }
         }
         for (hash, entry) in &self.xorbs {
             validate_hash(hash, "xorb", corrupt_input)?;

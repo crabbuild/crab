@@ -640,6 +640,15 @@ mod tests {
 
     #[tokio::test]
     async fn protected_capsule_receive_verifies_commits_and_retries() -> Result<()> {
+        protected_capsule_receive(false).await
+    }
+
+    #[tokio::test]
+    async fn protected_literal_cannot_hide_a_missing_native_recipe() -> Result<()> {
+        protected_capsule_receive(true).await
+    }
+
+    async fn protected_capsule_receive(missing_native: bool) -> Result<()> {
         let ctx = capsule_context().await?;
         let source = tempfile::tempdir()?;
         run_git(["init", "--initial-branch=main"], Some(source.path()))?;
@@ -659,8 +668,25 @@ mod tests {
         std::fs::write(source.path().join("asset.lfs"), lfs_pointer.serialize())?;
         std::fs::write(source.path().join("tracked.txt"), b"protected capsule\n")?;
         std::fs::write(source.path().join("model.bin"), xet.pointer.serialize())?;
+        let literal = Pointer {
+            shard_hint: Some([9; 32]),
+            ..xet.pointer.clone()
+        }
+        .serialize();
+        let literal_oid = crab_git::pointer_intent::blob_id(&literal)
+            .map_err(std::io::Error::other)?
+            .to_string();
+        let mut mixed_catalog = xet.catalog.clone();
+        mixed_catalog.insert_literal(literal_oid.clone(), literal.len() as u64)?;
+        std::fs::write(source.path().join("literal.txt"), &literal)?;
         run_git(
-            ["add", "tracked.txt", "model.bin", "asset.lfs"],
+            [
+                "add",
+                "tracked.txt",
+                "model.bin",
+                "asset.lfs",
+                "literal.txt",
+            ],
             Some(source.path()),
         )?;
         run_git(["commit", "-m", "capsule candidate"], Some(source.path()))?;
@@ -708,15 +734,19 @@ mod tests {
             update.ref_name.clone(),
             GitVisibilityEdit::from_replacement_objects(None, tip.clone(), object_ids),
         )]))?;
+        let catalog = if missing_native {
+            let mut catalog = PointerCatalog::new();
+            catalog.insert_literal(literal_oid.clone(), literal.len() as u64)?;
+            catalog
+        } else {
+            mixed_catalog
+        };
         let capsule = Capsule::build(
             &transaction,
             vec![pack],
             vec![
                 CapsuleSection::new(CapsuleSectionKind::VisibilityDelta, visibility.encode()?),
-                CapsuleSection::new(
-                    CapsuleSectionKind::CatalogDelta,
-                    xet.catalog.encode_delta()?,
-                ),
+                CapsuleSection::new(CapsuleSectionKind::CatalogDelta, catalog.encode_delta()?),
             ],
         )?;
         let run = CapsuleRun::leaf(capsule)?;
@@ -758,13 +788,32 @@ mod tests {
             staged_objects: objects,
         };
         write_plan(&ctx, &plan).await?;
+        if missing_native {
+            // Distinct Git encodings sharing a payload hash retain independent
+            // intent. Literal evidence cannot excuse the missing native recipe.
+            let error = verify_receive(&ctx)
+                .await
+                .err()
+                .ok_or_else(|| invalid("missing native recipe was accepted"))?;
+            assert!(
+                matches!(error, AuthServerError::Configuration { ref origin, .. } if origin == "Crab pointer is absent from the candidate catalog")
+            );
+            assert_eq!(
+                crab_metadata::capsule_protocol::load_root(ctx.router())
+                    .await?
+                    .record()
+                    .digest(),
+                root.record().digest()
+            );
+            return Ok(());
+        }
 
         let verified = verify_receive(&ctx).await?;
 
         assert_eq!(verified.ref_updates, plan.ref_updates);
         assert_eq!(
             verified.verified_changed_paths,
-            vec!["asset.lfs", "model.bin", "tracked.txt"]
+            vec!["asset.lfs", "literal.txt", "model.bin", "tracked.txt"]
         );
         assert_eq!(
             verified.verified_staged_bytes,
@@ -797,6 +846,11 @@ mod tests {
             )
             .await?;
         assert_eq!(catalog, xet.catalog);
+        let retained = view
+            .pointer_catalog_lookup(ctx.router(), 1024 * 1024)?
+            .literals(ctx.store(), &[literal_oid.clone()])
+            .await?;
+        assert_eq!(retained.get(&literal_oid), Some(&(literal.len() as u64)));
         crab_read::verify_capsule_pointer_catalog_objects(ctx.router(), &catalog).await?;
         let (body, _) = ctx
             .store()
@@ -824,7 +878,7 @@ mod tests {
     #[tokio::test]
     async fn protected_capsule_view_push_preserves_hidden_paths_and_dependencies() -> Result<()> {
         for count in [100, 10_000] {
-            protected_capsule_view_push(false, count, None).await?;
+            protected_capsule_view_push(false, count, None, LiteralCase::Distinct).await?;
         }
         Ok(())
     }
@@ -833,19 +887,61 @@ mod tests {
     async fn checkpointed_capsule_view_push_preserves_hidden_paths_and_dependencies() -> Result<()>
     {
         for count in [100, 10_000] {
-            protected_capsule_view_push(true, count, None).await?;
+            protected_capsule_view_push(true, count, None, LiteralCase::Distinct).await?;
         }
         Ok(())
     }
 
     #[tokio::test]
     async fn scoped_capsule_candidate_cannot_borrow_hidden_source_git_objects() -> Result<()> {
-        protected_capsule_view_push(false, 100, Some("source")).await
+        protected_capsule_view_push(false, 100, Some("source"), LiteralCase::Distinct).await
     }
 
     #[tokio::test]
     async fn scoped_capsule_candidate_cannot_borrow_invisible_retained_git_objects() -> Result<()> {
-        protected_capsule_view_push(true, 100, Some("filtered")).await
+        protected_capsule_view_push(true, 100, Some("filtered"), LiteralCase::Distinct).await
+    }
+
+    #[tokio::test]
+    async fn scoped_literal_claim_cannot_reinterpret_private_visible_native_content() -> Result<()>
+    {
+        protected_capsule_view_push(false, 100, None, LiteralCase::ViewLiteralPrivateNative).await
+    }
+
+    #[derive(Clone, Copy)]
+    enum LiteralCase {
+        Distinct,
+        ViewLiteralPrivateNative,
+        ViewNativePrivateLiteral,
+        ViewSymlinkPrivateLiteral,
+    }
+
+    #[tokio::test]
+    async fn scoped_native_candidate_cannot_be_reclassified_by_a_private_literal() -> Result<()> {
+        for checkpointed in [false, true] {
+            protected_capsule_view_push(
+                checkpointed,
+                100,
+                None,
+                LiteralCase::ViewNativePrivateLiteral,
+            )
+            .await?;
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn scoped_ambiguous_symlink_cannot_cross_private_literal_authority() -> Result<()> {
+        for checkpointed in [false, true] {
+            protected_capsule_view_push(
+                checkpointed,
+                100,
+                None,
+                LiteralCase::ViewSymlinkPrivateLiteral,
+            )
+            .await?;
+        }
+        Ok(())
     }
 
     #[derive(Default)]
@@ -957,6 +1053,7 @@ mod tests {
         checkpointed: bool,
         count: usize,
         borrowed_from: Option<&str>,
+        literal_case: LiteralCase,
     ) -> Result<()> {
         let ctx = capsule_context().await?;
         let counts = Arc::new(CatalogReads::default());
@@ -968,6 +1065,24 @@ mod tests {
         let history = historical_catalog(ctx.router(), count).await?;
         let hidden_content = b"source-only Xet content\n";
         let hidden = xet_fixture(hidden_content)?;
+        let xet_content = b"protected view Xet content\n";
+        let xet = xet_fixture(xet_content)?;
+        let private_literal = if matches!(
+            literal_case,
+            LiteralCase::ViewNativePrivateLiteral | LiteralCase::ViewSymlinkPrivateLiteral
+        ) {
+            xet.pointer.serialize()
+        } else {
+            Pointer {
+                file_hash: [0x91; 32],
+                size: 17,
+                shard_hint: None,
+            }
+            .serialize()
+        };
+        let private_literal_oid = crab_git::pointer_intent::blob_id(&private_literal)
+            .map_err(std::io::Error::other)?
+            .to_string();
         ctx.store()
             .put_exact(
                 &ctx.router().xorb_path(&hidden.xorb_hash),
@@ -982,6 +1097,7 @@ mod tests {
             .await?;
         let mut source_catalog = history.clone();
         source_catalog.apply(&hidden.catalog)?;
+        source_catalog.insert_literal(private_literal_oid.clone(), private_literal.len() as u64)?;
         let temp = tempfile::tempdir()?;
         let source = temp.path().join("source");
         run_git(["init", "--initial-branch=main", path_str(&source)?], None)?;
@@ -992,6 +1108,7 @@ mod tests {
         std::fs::write(source.join("src/app.txt"), b"allowed v1\n")?;
         std::fs::write(source.join("secret/key.txt"), b"classified\n")?;
         std::fs::write(source.join("secret/model.bin"), hidden.pointer.serialize())?;
+        std::fs::write(source.join("secret/ordinary.txt"), &private_literal)?;
         run_git(["add", "."], Some(&source))?;
         run_git(["commit", "-m", "source base"], Some(&source))?;
         let source_old = run_git_capture(["-C", path_str(&source)?, "rev-parse", "HEAD"])?
@@ -1123,8 +1240,7 @@ mod tests {
             &view_old,
             &format!("{view_old}\n"),
         )?;
-        let xet_content = b"protected view Xet content\n";
-        let xet = xet_fixture(xet_content)?;
+
         ctx.store()
             .put_exact(
                 &view_router.xorb_path(&xet.xorb_hash),
@@ -1189,11 +1305,42 @@ mod tests {
         };
         std::fs::write(filtered.join("src/app.txt"), b"allowed v2\n")?;
         std::fs::write(filtered.join("src/model.bin"), xet.pointer.serialize())?;
+        let literal = if matches!(literal_case, LiteralCase::ViewLiteralPrivateNative) {
+            hidden.pointer.serialize()
+        } else {
+            Pointer {
+                shard_hint: Some([9; 32]),
+                ..xet.pointer.clone()
+            }
+            .serialize()
+        };
+        let literal_oid = crab_git::pointer_intent::blob_id(&literal)
+            .map_err(std::io::Error::other)?
+            .to_string();
+        std::fs::write(filtered.join("src/literal.txt"), &literal)?;
         std::fs::write(filtered.join("src/asset.lfs"), lfs_pointer.serialize())?;
         run_git(
-            ["add", "src/app.txt", "src/model.bin", "src/asset.lfs"],
+            [
+                "add",
+                "src/app.txt",
+                "src/model.bin",
+                "src/asset.lfs",
+                "src/literal.txt",
+            ],
             Some(&filtered),
         )?;
+        if matches!(literal_case, LiteralCase::ViewSymlinkPrivateLiteral) {
+            let pointer_oid = crab_git::pointer_intent::blob_id(&xet.pointer.serialize())
+                .map_err(std::io::Error::other)?;
+            run_git(
+                [
+                    "update-index",
+                    "--cacheinfo",
+                    &format!("120000,{pointer_oid},src/model.bin"),
+                ],
+                Some(&filtered),
+            )?;
+        }
         if borrowed_from.is_some() {
             std::fs::write(filtered.join("src/leak.txt"), b"classified\n")?;
             run_git(["add", "src/leak.txt"], Some(&filtered))?;
@@ -1202,6 +1349,18 @@ mod tests {
         let view_new = run_git_capture(["-C", path_str(&filtered)?, "rev-parse", "HEAD"])?
             .trim()
             .to_owned();
+        if matches!(literal_case, LiteralCase::ViewSymlinkPrivateLiteral) {
+            assert!(
+                run_git_capture([
+                    "-C",
+                    path_str(&filtered)?,
+                    "ls-tree",
+                    &view_new,
+                    "src/model.bin",
+                ])?
+                .starts_with("120000 ")
+            );
+        }
         let update = PushRefUpdate {
             ref_name: "refs/heads/main".to_owned(),
             old_oid: Some(view_old.clone()),
@@ -1261,6 +1420,7 @@ mod tests {
             &format!("{view_new}\n"),
         )?;
         let mut candidate_catalog = PointerCatalog::new();
+        candidate_catalog.insert_literal(literal_oid.clone(), literal.len() as u64)?;
         for (hash, entry) in xet.catalog.files() {
             candidate_catalog.insert_file(hash.clone(), entry.clone())?;
         }
@@ -1303,9 +1463,63 @@ mod tests {
         };
         write_plan(&ctx, &plan).await?;
 
+        let root_before_verification = crab_metadata::capsule_protocol::load_root(ctx.router())
+            .await?
+            .record()
+            .digest()
+            .to_owned();
         counts.0.store(0, Ordering::SeqCst);
         counts.1.store(0, Ordering::SeqCst);
         let result = verify_receive(&ctx).await;
+        if matches!(
+            literal_case,
+            LiteralCase::ViewLiteralPrivateNative
+                | LiteralCase::ViewNativePrivateLiteral
+                | LiteralCase::ViewSymlinkPrivateLiteral
+        ) {
+            assert!(
+                matches!(&result, Err(AuthServerError::LiteralAdmission(_))),
+                "expected literal refusal, actual error: {:?}",
+                result.as_ref().err()
+            );
+            assert_eq!(
+                crab_read::capsule_protocol::read_visible_refs(ctx.router()).await?["refs/heads/main"],
+                source_old
+            );
+            let retained_root = crab_metadata::capsule_protocol::load_root(ctx.router()).await?;
+            assert_eq!(retained_root.record().digest(), root_before_verification);
+            let retained_view = crab_read::capsule_protocol::open_git_view_from_root(
+                ctx.router(),
+                retained_root,
+                crab_read::capsule_protocol::CapsuleReadLimits {
+                    max_capsule_bytes: u64::MAX,
+                    max_frontier_bytes: u64::MAX,
+                },
+            )
+            .await?;
+            let retained_git = temp.path().join("refused.git");
+            run_git(["init", "--bare", path_str(&retained_git)?], None)?;
+            crab_read::capsule_protocol::install_git_packs_from_store(
+                &retained_view,
+                ctx.router(),
+                &retained_git,
+                u64::MAX,
+                None,
+                &CancellationToken::new(),
+            )
+            .await?;
+            assert_eq!(
+                run_git_capture([
+                    "--git-dir",
+                    path_str(&retained_git)?,
+                    "show",
+                    &format!("{source_old}:secret/ordinary.txt"),
+                ])?
+                .as_bytes(),
+                private_literal.as_slice()
+            );
+            return Ok(());
+        }
         if borrowed_from.is_some() {
             assert!(
                 result.is_err(),
@@ -1324,9 +1538,29 @@ mod tests {
         );
         assert_eq!(
             verified.verified_changed_paths,
-            vec!["src/app.txt", "src/asset.lfs", "src/model.bin"]
+            vec![
+                "src/app.txt",
+                "src/asset.lfs",
+                "src/literal.txt",
+                "src/model.bin"
+            ]
         );
+        let before = verify_capsule_candidate(&ctx, &plan).await?;
         commit_receive(&ctx, "crab://bucket/org/repo", &verified.plan_digest, None).await?;
+        let after = verify_capsule_candidate(&ctx, &plan).await?;
+        assert_eq!(
+            before.publication.transaction()?,
+            after.publication.transaction()?
+        );
+        assert_eq!(
+            before.publication.git_packs(),
+            after.publication.git_packs()
+        );
+        assert_eq!(
+            before.publication.pointer_catalog_delta()?,
+            after.publication.pointer_catalog_delta()?
+        );
+        assert_eq!(before.replication_objects, after.replication_objects);
         commit_receive(&ctx, "crab://bucket/org/repo", &verified.plan_digest, None).await?;
 
         let source_view = crab_read::capsule_protocol::open_view(
@@ -1397,6 +1631,31 @@ mod tests {
             lfs_pointer
         );
         let source_catalog = source_view.pointer_catalog().await?;
+        assert_eq!(
+            source_catalog.literals().get(&private_literal_oid),
+            Some(&(private_literal.len() as u64))
+        );
+        let retained_private_literal = run_git_capture([
+            "--git-dir",
+            path_str(&final_git)?,
+            "show",
+            &format!("{final_oid}:secret/ordinary.txt"),
+        ])?;
+        assert_eq!(
+            retained_private_literal.as_bytes(),
+            private_literal.as_slice()
+        );
+        assert_eq!(
+            source_catalog.literals().get(&literal_oid),
+            Some(&(literal.len() as u64))
+        );
+        let actual_literal = run_git_capture([
+            "--git-dir",
+            path_str(&final_git)?,
+            "show",
+            &format!("{final_oid}:src/literal.txt"),
+        ])?;
+        assert_eq!(actual_literal.as_bytes(), literal.as_slice());
         assert!(
             source_catalog
                 .files()

@@ -30,6 +30,8 @@ use tokio_util::sync::CancellationToken;
 
 use super::{ImportError, remote::Remote};
 
+mod intent;
+
 const MAX_IMPORT_REFS: usize = 100_000;
 const PART_BYTES: usize = 16 * 1024 * 1024;
 const PARTS_IN_FLIGHT: usize = 4;
@@ -282,6 +284,15 @@ type SinkError = Box<dyn std::error::Error + Send + Sync>;
 /// Structure built from every object a staged pack reconstructs.
 pub(super) trait Admit: Send + 'static {
     fn admit(&mut self, oid: ObjectId, kind: Kind, data: &[u8]) -> Result<(), SinkError>;
+    fn complete(
+        &mut self,
+        _read: &mut dyn FnMut(
+            &ObjectId,
+        )
+            -> Result<Option<crab_git::incoming_pack::BaseObject>, SinkError>,
+    ) -> Result<(), SinkError> {
+        Ok(())
+    }
 }
 
 impl Admit for ImportGraph {
@@ -305,14 +316,27 @@ pub(super) async fn index<G: Admit>(
     path: &Path,
     table: Arc<PackTable>,
     prefix: Bytes,
-    mut graph: G,
+    graph: G,
     cancel: &CancellationToken,
 ) -> Result<Indexed<G>, ImportError> {
-    let (_, _, mut stream) = store.get_stream(path, None).await?;
+    let (_, _, stream) = store.get_stream(path, None).await?;
+    index_stream(store, path, stream, table, prefix, graph, cancel).await
+}
+
+async fn index_stream<G: Admit>(
+    store: &Store,
+    path: &Path,
+    mut stream: crab_storage::store::StorageByteStream,
+    table: Arc<PackTable>,
+    prefix: Bytes,
+    graph: G,
+    cancel: &CancellationToken,
+) -> Result<Indexed<G>, ImportError> {
     let (sender, mut receiver) = tokio::sync::mpsc::channel::<Bytes>(CHANNEL_CHUNKS);
     let handle = tokio::runtime::Handle::current();
     let (reader, reader_path) = (store.clone(), path.clone());
-    let watched = cancel.clone();
+    let worker_cancel = cancel.child_token();
+    let watched = worker_cancel.clone();
     let worker = tokio::task::spawn_blocking(move || {
         let mut hasher = blake3::Hasher::new();
         hasher.update(&prefix);
@@ -326,34 +350,71 @@ pub(super) async fn index<G: Admit>(
             WINDOW_BYTES,
             WINDOW_SLOTS,
         );
+        let graph = std::cell::RefCell::new(graph);
         let mut sink = |object: crab_git::pack_stream::ResolvedObject<'_>| {
-            graph.admit(object.oid, object.kind, object.data)
+            graph
+                .borrow_mut()
+                .admit(object.oid, object.kind, object.data)
         };
-        let mut resolver = PackResolver::new(&table, LIMITS, move || watched.is_cancelled())?;
+        let resolving = watched.clone();
+        let mut resolver = PackResolver::new(&table, LIMITS, move || resolving.is_cancelled())?;
         while let Some(chunk) = receiver.blocking_recv() {
             hasher.update(&chunk);
             resolver.feed(&chunk, &mut source, &mut sink)?;
         }
-        let pack = resolver.finish(&mut source, &mut sink)?;
-        drop(sink);
+        let pack = resolver.finish_inspecting(&mut source, &mut sink, &mut |read| {
+            if watched.is_cancelled() {
+                return Err(Box::new(ImportError::Cancelled) as SinkError);
+            }
+            graph.borrow_mut().complete(read)
+        })?;
+        let graph = graph.into_inner();
         Ok::<_, ImportError>(Indexed {
             pack,
             graph,
             hasher,
         })
     });
-    while let Some(chunk) = tokio::select! {
-        () = cancel.cancelled() => return Err(ImportError::Cancelled),
-        chunk = stream.try_next() => chunk?,
-    } {
-        if sender.send(chunk).await.is_err() {
-            break;
+    let streamed: Result<(), ImportError> = async {
+        loop {
+            let chunk = tokio::select! {
+                biased;
+                () = cancel.cancelled() => return Err(ImportError::Cancelled),
+                chunk = stream.try_next() => chunk?,
+            };
+            let Some(chunk) = chunk else {
+                return Ok(());
+            };
+            let sent = tokio::select! {
+                biased;
+                () = cancel.cancelled() => return Err(ImportError::Cancelled),
+                sent = sender.send(chunk) => sent,
+            };
+            if sent.is_err() {
+                return Ok(());
+            }
         }
     }
+    .await;
+    if streamed.is_err() {
+        worker_cancel.cancel();
+    }
+    // The callback may own captured origin reads. Closing input is insufficient:
+    // drain its blocking worker before source/publication leases can release.
     drop(sender);
-    worker
+    let completed = worker
         .await
-        .map_err(|error| ImportError::Io(std::io::Error::other(error)))?
+        .map_err(|error| ImportError::Io(std::io::Error::other(error)))
+        .and_then(|result| result);
+    match (streamed, completed) {
+        (Ok(()), completed) => completed,
+        (Err(primary), completed) => {
+            if let Err(secondary) = completed {
+                tracing::warn!(error = %secondary, "import index worker cleanup after stream failure");
+            }
+            Err(primary)
+        }
+    }
 }
 
 async fn read_range(
@@ -546,6 +607,7 @@ pub(super) async fn publish(
         cancel,
         move |_holders, cancel| async move {
             let base = crab_write::capsule_protocol::open_root(&repository.layout).await?;
+            base.record().root().require_current_format()?;
             // Peeled tag targets come from the advertisement and are verified
             // against the reconstructed graph before the transaction is used.
             let advertised = discovered
@@ -571,14 +633,19 @@ pub(super) async fn publish(
                 path,
                 Arc::clone(&staged.table),
                 prefix.clone(),
-                ImportGraph::new(GraphLimits {
-                    max_objects: LIMITS.max_objects as usize,
-                    max_links: crab_git::shared_visibility::Limits::default().max_links,
-                }),
+                intent::SourceIntent::new(
+                    ImportGraph::new(GraphLimits {
+                        max_objects: LIMITS.max_objects as usize,
+                        max_links: crab_git::shared_visibility::Limits::default().max_links,
+                    }),
+                    discovered.tips()?,
+                    cancel.clone(),
+                ),
                 &cancel,
             )
             .await?;
-            let graph = graph.finish()?;
+            let catalog = graph.catalog()?;
+            let graph = graph.graph.finish()?;
             let verified = edits(&graph, &discovered.refs)?;
             if verified != transaction.edits() {
                 return Err(ImportError::Git(
@@ -600,15 +667,18 @@ pub(super) async fn publish(
                 .pointers()
                 .iter()
                 .map(
-                    |(blob, pointer)| crab_git::receive_plan::PointerDependency {
+                    |(blob, pointer, git_size)| crab_git::receive_plan::PointerDependency {
                         blob: *blob,
+                        git_size: *git_size,
                         pointer: pointer.clone(),
                     },
                 )
                 .collect::<Vec<_>>();
+            let pointers = intent::dependencies(&pointers, &catalog);
             super::lfs::copy(lfs.url, lfs.token, repository, &pointers, &cancel).await?;
-            let visibility = visibility(graph, &verified, &cancel)?;
-            let run = run(&transaction, staged, pack, hasher, vec![visibility])?;
+            let mut sections = vec![visibility(graph, &verified, &cancel)?];
+            sections.extend(intent::section(&catalog)?);
+            let run = run(&transaction, staged, pack, hasher, sections)?;
             let body = Arc::new(RunBody {
                 store: store.clone(),
                 path: path.clone(),
@@ -680,6 +750,7 @@ pub(super) async fn publish_updates(
                 .open_capsule_repository(server, options, &cancel)
                 .await
                 .map_err(ImportError::Setup)?;
+            view.root().root().require_current_format()?;
             // Bound each ref's capsule frontier before adding another capsule.
             if updates.iter().any(|update| {
                 view.ref_capsule_count(&update.name)
@@ -720,7 +791,24 @@ pub(super) async fn publish_updates(
                     })
                     .collect(),
             )?;
-            let (received, indexed) = match staged {
+            let visibility_index = view
+                .git_visibility_index()
+                .await
+                .map_err(|error| ImportError::Publication(Box::new(error)))?;
+            let lookup = view
+                .pointer_catalog_lookup(
+                    &repository.layout,
+                    crab_metadata::capsule_protocol::MAX_CATALOG_BYTES,
+                )
+                .map_err(|error| ImportError::Publication(Box::new(error)))?;
+            let literals = lookup.all_literals(repository.layout.store()).await?;
+            let source_intent = intent::SourceIntent::new(
+                VerifiedObjects::new(SYNC_GRAPH.max_graph_steps),
+                discovered.tips()?,
+                cancel.clone(),
+            )
+            .with_committed(reader.clone(), visibility_index.clone(), literals)?;
+            let (received, catalog, catalog_delta, indexed) = match staged {
                 Some((staged, path)) => {
                     let prefix = DetachedPackCapsule::prefix(&transaction)?;
                     let Indexed {
@@ -732,13 +820,33 @@ pub(super) async fn publish_updates(
                         path,
                         Arc::clone(&staged.table),
                         prefix.clone(),
-                        VerifiedObjects::new(SYNC_GRAPH.max_graph_steps),
+                        source_intent,
                         &cancel,
                     )
                     .await?;
-                    (graph, Some((pack, hasher, prefix, staged, path)))
+                    let catalog = graph.catalog()?;
+                    let delta = graph.delta_catalog()?;
+                    (
+                        graph.graph,
+                        catalog,
+                        delta,
+                        Some((pack, hasher, prefix, staged, path)),
+                    )
                 }
-                None => (VerifiedObjects::new(0), None),
+                None => {
+                    let graph = tokio::task::spawn_blocking(move || {
+                        let mut source_intent = source_intent;
+                        source_intent
+                            .complete(&mut |_| Ok(None))
+                            .map_err(|error| ImportError::Publication(error))?;
+                        Ok::<_, ImportError>(source_intent)
+                    })
+                    .await
+                    .map_err(|error| ImportError::Io(std::io::Error::other(error)))??;
+                    let catalog = graph.catalog()?;
+                    let delta = graph.delta_catalog()?;
+                    (graph.graph, catalog, delta, None)
+                }
             };
             let linear = updates
                 .iter()
@@ -747,10 +855,6 @@ pub(super) async fn publish_updates(
                 })
                 .map(|update| update.name.clone())
                 .collect::<BTreeSet<_>>();
-            let visibility_index = view
-                .git_visibility_index()
-                .await
-                .map_err(|error| ImportError::Publication(Box::new(error)))?;
             let (plan, evidence) = crab_remote::prepare::plan_verified(
                 reader,
                 visibility_index,
@@ -793,8 +897,9 @@ pub(super) async fn publish_updates(
             rules.check(&updates, view.head(), plan.rewritten_refs(), |reference| {
                 plan.linear_history().get(reference) == Some(&false)
             })?;
-            super::lfs::copy(lfs.url, lfs.token, repository, plan.pointers(), &cancel).await?;
-            let sections = if evidence.is_empty() {
+            let pointers = intent::dependencies(plan.pointers(), &catalog);
+            super::lfs::copy(lfs.url, lfs.token, repository, &pointers, &cancel).await?;
+            let mut sections = if evidence.is_empty() {
                 Vec::new()
             } else {
                 vec![CapsuleSection::new(
@@ -802,6 +907,7 @@ pub(super) async fn publish_updates(
                     CapsuleVisibilityDelta::new(evidence)?.encode()?,
                 )]
             };
+            sections.extend(intent::section(&catalog_delta)?);
             if cancel.is_cancelled() {
                 return Err(ImportError::Cancelled);
             }
@@ -906,3 +1012,6 @@ fn storage(error: object_store::Error) -> ImportError {
         "staged Git pack upload failed: {error}"
     )))
 }
+
+#[cfg(test)]
+mod index_tests;

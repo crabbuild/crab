@@ -518,6 +518,7 @@ async fn run_apply(
     executor::check_gc_not_running(crab_dir)?;
 
     let (store, parsed, root) = try_build_store(cfg, cancel).await?;
+    root.record().root().require_current_format()?;
     let router = StoreLayout::new(store.clone(), parsed.repo_path.clone());
     let capsule_layout =
         crab_storage::StoreLayout::new(store.as_storage().clone(), router.repo_prefix().to_owned());

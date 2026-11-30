@@ -31,6 +31,9 @@ pub enum CursorError {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum RepositoryStateError {
+    /// A raw fetch capture cannot classify native-looking representation bytes.
+    #[error("native pointer classification requires a complete captured catalog")]
+    IncompletePointerCatalog,
     /// A non-empty manifest did not resolve symbolic `HEAD`.
     #[error("repository HEAD does not resolve")]
     HeadDoesNotResolve,
@@ -94,6 +97,9 @@ pub enum RevisionError {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum CorruptionStage {
+    /// Authenticated native-pointer intent metadata.
+    #[error("pointer catalog")]
+    PointerCatalog,
     /// Immutable commit-graph acceleration metadata.
     #[error("split commit graph")]
     CommitGraph,

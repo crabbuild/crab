@@ -26,6 +26,7 @@ impl Prepared {
         &self,
         view: &crab_read::capsule_protocol::CapsuleRepositoryView,
         source_prefix: &str,
+        source_view: &crab_read::capsule_protocol::CapsuleRepositoryView,
         limits: crab_read::dependency_proof::DependencyProofLimits,
         cancel: &CancellationToken,
     ) -> Result<CapsuleArtifacts> {
@@ -37,17 +38,18 @@ impl Prepared {
                 "Shared content requires direct publication from a separate repository",
             ));
         }
-        self.upload_bound_capsule(view, Some(source_prefix), limits, cancel)
+        self.upload_bound_capsule(view, Some((source_prefix, source_view)), limits, cancel)
             .await
     }
 
     async fn upload_bound_capsule(
         &self,
         view: &crab_read::capsule_protocol::CapsuleRepositoryView,
-        source_prefix: Option<&str>,
+        source: Option<(&str, &crab_read::capsule_protocol::CapsuleRepositoryView)>,
         limits: crab_read::dependency_proof::DependencyProofLimits,
         cancel: &CancellationToken,
     ) -> Result<CapsuleArtifacts> {
+        view.root().root().require_current_format()?;
         let started = Instant::now();
         let repository_refs = self
             .repository
@@ -72,10 +74,19 @@ impl Prepared {
             &self.layout,
             crab_metadata::capsule_protocol::MAX_CATALOG_BYTES,
         )?;
+        let blobs = self
+            .plan
+            .pointers()
+            .iter()
+            .filter(|dependency| matches!(dependency.pointer, crab_git::PointerKind::Crab(_)))
+            .map(|dependency| dependency.blob.to_string())
+            .collect::<Vec<_>>();
+        let literals = lookup.literals(self.layout.store(), &blobs).await?;
         let hashes = self
             .plan
             .pointers()
             .iter()
+            .filter(|dependency| !literals.contains_key(&dependency.blob.to_string()))
             .filter_map(|dependency| match &dependency.pointer {
                 crab_git::pointer_detect::PointerKind::Crab(pointer) => {
                     Some(crab_xet::hash::MerkleHash::from(pointer.file_hash).hex())
@@ -90,19 +101,106 @@ impl Prepared {
         } else {
             lookup.files(self.layout.store(), &hashes).await?
         };
+        for (oid, length) in literals {
+            base_catalog.insert_literal(oid, length)?;
+        }
         let mut shared_catalog = PointerCatalog::new();
-        if let Some(source_prefix) = source_prefix {
+        if let Some((source_prefix, source_view)) = source {
             let missing: Vec<_> = hashes
                 .into_iter()
                 .filter(|hash| !base_catalog.files().contains_key(hash))
                 .collect();
-            if !missing.is_empty() {
-                shared_catalog =
-                    load_shared_catalog(&self.layout, source_prefix, &missing, limits, cancel)
-                        .await?;
-                base_catalog.apply(&shared_catalog)?;
+            let (native_catalog, rows, source_visibility) = load_shared_catalog(
+                &self.layout,
+                source_prefix,
+                source_view,
+                &missing,
+                limits,
+                cancel,
+            )
+            .await?;
+            // A trusted leaf can be omitted from the incoming pointer list. Select
+            // source intent by final authenticated visibility, never by pack presence.
+            let mut final_visibility = match &self.captured_visibility {
+                Some(index) => index.clone(),
+                None => {
+                    GitVisibilityIndex::new(0, "0".repeat(64), "0".repeat(64), BTreeMap::new())?
+                }
+            };
+            for (name, edit) in &self.visibility {
+                final_visibility.apply_ref_edit(name.clone(), edit)?;
             }
+            let selected_destination_literals = self
+                .captured_literals
+                .iter()
+                .filter(|(oid, _)| final_visibility.contains_hex_in_any_ref(oid))
+                .map(|(oid, size)| (oid.clone(), *size))
+                .collect::<BTreeMap<_, _>>();
+            let source_visible = selected_destination_literals
+                .keys()
+                .filter(|oid| source_visibility.contains_hex_in_any_ref(oid))
+                .map(|oid| {
+                    ObjectId::from_hex(oid.as_bytes())
+                        .map_err(|_| Error::Request("destination literal identity is invalid"))
+                })
+                .collect::<Result<std::collections::BTreeSet<_>>>()?;
+            // A metadata-aware merge must preserve both captures' intent even
+            // when graph preparation omitted an already-visible Git leaf.
+            crab_git::pointer_intent::verify_literal_overlap(
+                &selected_destination_literals,
+                &rows,
+                &source_visible,
+            )
+            .map_err(|source| Error::Request(source.reason()))?;
+            let rows = rows
+                .into_iter()
+                .filter(|(oid, _)| final_visibility.contains_hex_in_any_ref(oid))
+                .collect::<BTreeMap<_, _>>();
+            let destination_visible = rows
+                .keys()
+                .filter(|oid| {
+                    self.captured_visibility
+                        .as_ref()
+                        .is_some_and(|index| index.contains_hex_in_any_ref(oid))
+                })
+                .map(|oid| {
+                    ObjectId::from_hex(oid.as_bytes())
+                        .map_err(|_| Error::Request("source literal identity is invalid"))
+                })
+                .collect::<Result<std::collections::BTreeSet<_>>>()?;
+            crab_git::pointer_intent::verify_literal_overlap(
+                &rows,
+                &self.captured_literals,
+                &destination_visible,
+            )
+            .map_err(|source| Error::Request(source.reason()))?;
+            let dependencies = self
+                .plan
+                .pointers()
+                .iter()
+                .map(|dependency| (dependency.blob, dependency))
+                .collect::<BTreeMap<_, _>>();
+            shared_catalog = native_catalog;
+            for (oid, size) in rows {
+                let blob = ObjectId::from_hex(oid.as_bytes())
+                    .map_err(|_| Error::Request("source literal identity is invalid"))?;
+                let existing = self.captured_literals.get(&oid);
+                let verified = dependencies.get(&blob).is_some_and(|dependency| {
+                    dependency.git_size == size
+                        && matches!(dependency.pointer, crab_git::PointerKind::Crab(_))
+                });
+                if self.managed_blobs.contains(&blob) || (!verified && existing != Some(&size)) {
+                    return Err(Error::Request(
+                        "source literal conflicts with destination Git intent",
+                    ));
+                }
+                if existing.is_none() {
+                    shared_catalog.insert_literal(oid, size)?;
+                }
+            }
+            base_catalog.apply(&shared_catalog)?;
         }
+        base_catalog.apply(&self.literal_intent)?;
         let prepared_files = self
             .content
             .as_ref()
@@ -110,7 +208,7 @@ impl Prepared {
                 content
                     .files
                     .iter()
-                    .map(|file| file.file_hash)
+                    .flat_map(|file| file.pointer_blobs().keys().copied())
                     .collect::<std::collections::BTreeSet<_>>()
             })
             .unwrap_or_default();
@@ -144,12 +242,13 @@ impl Prepared {
         .await
         .map_err(|error| Error::Dependency(Box::new(error)))?;
 
-        let (pointer_delta, origins) = match &self.content {
+        let (mut pointer_delta, origins) = match &self.content {
             Some(content) => {
                 upload_capsule_content(&self.layout, &lookup, base_catalog, content, cancel).await?
             }
             None => (shared_catalog, HashMap::new()),
         };
+        pointer_delta.apply(&self.literal_intent)?;
         let mut packs = Vec::new();
         if let Some(pack) = &self.pack {
             if cancel.is_cancelled() {
@@ -229,10 +328,11 @@ impl Prepared {
 async fn load_shared_catalog(
     destination: &crab_storage::StoreLayout<crab_storage::Store>,
     source_prefix: &str,
+    source_view: &crab_read::capsule_protocol::CapsuleRepositoryView,
     files: &[String],
     limits: crab_read::dependency_proof::DependencyProofLimits,
     cancel: &CancellationToken,
-) -> Result<PointerCatalog> {
+) -> Result<(PointerCatalog, BTreeMap<String, u64>, GitVisibilityIndex)> {
     use crab_coordination::{DEFAULT_GC_FENCE_TTL, GcFenceHeartbeat, GcFenceLease};
     use crab_read::dependency_proof::DependencyProofError;
 
@@ -255,11 +355,12 @@ async fn load_shared_catalog(
     let heartbeat =
         GcFenceHeartbeat::spawn(&fence, capture_cancel.clone(), DEFAULT_GC_FENCE_TTL / 3);
     let capture = async {
-        let root = crab_metadata::capsule_protocol::load_root(&source).await?;
-        let lookup =
-            crab_metadata::capsule_protocol::load_pointer_catalog_lookup_from_root(&source, &root)
-                .await?;
-        lookup.files(source.store(), files).await
+        let lookup = source_view
+            .pointer_catalog_lookup(&source, crab_metadata::capsule_protocol::MAX_CATALOG_BYTES)?;
+        let catalog = lookup.files(source.store(), files).await?;
+        let literals = lookup.all_literals(source.store()).await?;
+        let visibility = source_view.git_visibility_index().await?;
+        Ok::<_, Error>((catalog, literals, visibility))
     };
     // Source catalog pages are repository-local. After materializing them,
     // the destination's shared GC fence protects all imported payloads.
@@ -267,7 +368,7 @@ async fn load_shared_catalog(
         biased;
         () = capture_cancel.cancelled() => Err(Error::Cancelled),
         result = tokio::time::timeout_at(deadline, capture) => match result {
-            Ok(result) => result.map_err(Error::from),
+            Ok(result) => result,
             Err(_) => Err(Error::Dependency(Box::new(DependencyProofError::Deadline))),
         },
     };
@@ -278,7 +379,7 @@ async fn load_shared_catalog(
     if capture_cancel.is_cancelled() {
         return Err(Error::Cancelled);
     }
-    let catalog = captured?;
+    let (catalog, literals, visibility) = captured?;
     if catalog
         .shards()
         .values()
@@ -300,7 +401,7 @@ async fn load_shared_catalog(
         () = cancel.cancelled() => Err(Error::Cancelled),
         result = tokio::time::timeout_at(deadline, verify) => {
             result.map_err(|_| Error::Dependency(Box::new(DependencyProofError::Deadline)))??;
-            Ok(catalog)
+            Ok((catalog, literals, visibility))
         },
     }
 }

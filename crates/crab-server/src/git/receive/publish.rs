@@ -115,6 +115,10 @@ impl Publication {
 }
 
 pub(super) struct PackPublication {
+    pub source_view: Option<(
+        uuid::Uuid,
+        crab_read::capsule_protocol::CapsuleRepositoryView,
+    )>,
     pub visibility_base: Option<(String, gix_hash::ObjectId)>,
     pub kind: Publication,
     /// Native Crab artifacts the pack's new pointers depend on.
@@ -122,6 +126,10 @@ pub(super) struct PackPublication {
 }
 
 struct ReceiveInput {
+    source_view: Option<(
+        uuid::Uuid,
+        crab_read::capsule_protocol::CapsuleRepositoryView,
+    )>,
     pack: Option<BufReader<std::fs::File>>,
     plan_id: Option<String>,
     publication: Publication,
@@ -214,6 +222,9 @@ pub(super) async fn run(
             Arc::clone(&directory),
             request,
             ReceiveInput {
+                source_view: principal
+                    .import_grant()
+                    .and_then(|grant| grant.source_view.clone()),
                 pack: Some(input),
                 plan_id: Some(plan_id),
                 publication: Publication::NativePush,
@@ -288,6 +299,7 @@ pub(crate) async fn publish_existing_objects(
         Arc::new(directory),
         request,
         ReceiveInput {
+            source_view: None,
             pack: None,
             plan_id: publication.plan_id(),
             publication,
@@ -412,6 +424,7 @@ pub(super) async fn publish_pack(
         Arc::new(directory),
         request,
         ReceiveInput {
+            source_view: publication.source_view,
             pack: Some(pack),
             plan_id: publication.kind.plan_id(),
             publication: publication.kind,
@@ -916,6 +929,7 @@ async fn publish_attempt(
     let (mut view, mut repository) = entry
         .open_capsule_repository(server, repository_options(server)?, cancel)
         .await?;
+    view.root().root().require_current_format()?;
     for _ in 0..2 {
         if request.updates.iter().all(|update| {
             view.ref_capsule_count(&update.name)
@@ -1257,7 +1271,6 @@ async fn publish_attempt(
     let dependency_limits = dependency_limits();
     let pointers = prepared.plan().pointers();
     let source = match &input.publication {
-        _ if pointers.is_empty() => None,
         Publication::ForkSync { source, .. } => Some(Arc::clone(source)),
         Publication::PullRequest(pull) => pull.head_repository.clone(),
         Publication::BranchUpdate(update) => update.upstream.clone(),
@@ -1266,7 +1279,10 @@ async fn publish_attempt(
             None => None,
         },
     };
-    let artifacts = if let Some(source) = source {
+    let artifacts = if let Some((source_id, source_view)) = &input.source_view {
+        let source = source
+            .filter(|source| source.id == *source_id)
+            .ok_or(ReceiveError::NotFound)?;
         super::fork_lfs::copy(
             server,
             principal,
@@ -1281,6 +1297,7 @@ async fn publish_attempt(
             .upload_capsule_from_shared_source(
                 &view,
                 source.layout.repo_prefix(),
+                source_view,
                 dependency_limits,
                 cancel,
             )

@@ -34,6 +34,7 @@ pub const HISTORY_LIST_SCHEMA: &str = "recover.history.list";
 pub const HISTORY_PRUNE_SCHEMA: &str = "recover.history.prune";
 pub const HISTORY_VERIFY_SCHEMA: &str = "recover.history.verify";
 pub const HISTORY_RESTORE_SCHEMA: &str = "recover.history.restore";
+pub const HISTORY_UPGRADE_SCHEMA: &str = "recover.history.upgrade-format";
 pub const HISTORY_SCHEMA_VERSION: &str = "1.0";
 
 #[derive(Debug, Clone, Subcommand)]
@@ -46,6 +47,8 @@ pub enum HistoryCmd {
     Verify(HistoryVerifyArgs),
     /// Preview or apply restoration of one verified historical root.
     Restore(HistoryRestoreArgs),
+    /// Preview or apply an offline repository storage-format upgrade.
+    UpgradeFormat(HistoryUpgradeArgs),
 }
 
 #[derive(Debug, Clone, Args)]
@@ -105,6 +108,16 @@ pub struct HistoryRestoreArgs {
     pub json: bool,
 }
 
+#[derive(Debug, Clone, Args)]
+pub struct HistoryUpgradeArgs {
+    /// Commit the upgrade with all writers stopped. Otherwise show the current root.
+    #[arg(long)]
+    pub apply: bool,
+    /// Structured JSON output.
+    #[arg(long)]
+    pub json: bool,
+}
+
 impl HistoryCmd {
     #[must_use]
     pub fn output_mode(&self) -> OutputMode {
@@ -118,6 +131,7 @@ impl HistoryCmd {
             Self::Prune(_) => HISTORY_PRUNE_SCHEMA,
             Self::Verify(_) => HISTORY_VERIFY_SCHEMA,
             Self::Restore(_) => HISTORY_RESTORE_SCHEMA,
+            Self::UpgradeFormat(_) => HISTORY_UPGRADE_SCHEMA,
         }
     }
 
@@ -131,12 +145,18 @@ impl HistoryCmd {
         matches!(self, Self::Prune(args) if args.apply)
     }
 
+    #[must_use]
+    pub fn applies_upgrade(&self) -> bool {
+        matches!(self, Self::UpgradeFormat(args) if args.apply)
+    }
+
     fn json(&self) -> bool {
         match self {
             Self::List(args) => args.json,
             Self::Prune(args) => args.json,
             Self::Verify(args) => args.json,
             Self::Restore(args) => args.json,
+            Self::UpgradeFormat(args) => args.json,
         }
     }
 }
@@ -194,6 +214,16 @@ pub struct HistoryRestorePayload {
     pub refs_deleted: u64,
     pub acceleration_rebuilt: bool,
     pub verification: HistoryVerificationPayload,
+}
+
+#[derive(Debug, Clone, Serialize, JsonSchema, PartialEq, Eq)]
+pub struct HistoryUpgradePayload {
+    pub applied: bool,
+    pub format: u32,
+    pub target_format: u32,
+    pub repository_id: String,
+    pub root_digest: String,
+    pub ref_epoch: String,
 }
 
 struct VerifiedPack {

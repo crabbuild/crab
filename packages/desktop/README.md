@@ -420,3 +420,21 @@ read limits. SSH, agent orchestration, previews, and
 credentialed cloud workflows require their corresponding qualification evidence.
 
 See [VALIDATION.md](VALIDATION.md) for local proof and remaining launch gates.
+
+The Root2 native-reader change requires the matching installed CLI and sidecar.
+After building/installing the candidate through `crab/Makefile`, qualify the
+paired literal-report path explicitly:
+
+```bash
+CRAB_BIN="$(command -v crab)" CARGO_TARGET_DIR=$HOME/Workspace/crabbuild-target/crab-import-recovery \
+  cargo test -p crab-desktop-agent --locked --bin crab-desktop-agent \
+  repository::content::tests::paired_cli_preserves_literal_report_metadata_reads_and_materialization_boundary \
+  -j2 -- --ignored --exact
+```
+
+This checks list/stat and working/committed reads through the real protocol2
+child with a captured literal catalog: exact raw Git bytes and size remain
+visible, and native materialization cannot replace the report. Its local
+filesystem catalog fixture does not qualify S3, the complete Electron app,
+kernel mounts, or other operating systems. Existing ignored native/LFS preview
+and materialization tests must also use the matching `CRAB_BIN` when run.

@@ -16,6 +16,29 @@ markers are left in the remote store to track the incomplete operation. The
 recovery scan identifies these markers and either retries the operation or
 cleans up the stale state.
 
+## Explicit Repository Format Upgrade
+
+Storage-format upgrades are separate operator actions. For a direct repository
+whose format-1 root already exists, use:
+
+```bash
+crab recover history upgrade-format --json
+crab recover history upgrade-format --apply --json
+```
+
+The first command reports the authenticated current root; `--apply` performs the
+shared epoch-fenced transition to format 2 and returns its exact identity,
+digest and ref epoch. Drain/reconcile outstanding native SDK version-6 attempts,
+stop every serving/direct/coordinated writer, and back up the complete storage
+root plus matching external keys first. Existing format 2 is a no-op; missing
+roots are not initialized. Managed/scoped/staged authorities require their
+service operator's offline upgrade. Active-active maintenance admission remains
+in force. The existing first-signal cancellation waits for cleanup; repeat an
+identical offline command after a lost reply before reopening writers.
+See [repository recovery](repository-recovery.md#offline-storage-format-upgrade)
+for the preview/receipt contract, protected authority boundaries and version-6
+reconciliation limits.
+
 ## How It Works
 
 1. Lists all inflight markers in the remote store.

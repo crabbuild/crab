@@ -17,11 +17,12 @@ const MAX_DESCRIPTOR_BYTES: usize = 16 * 1024;
 const MAX_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 // Values contain fixed-width file/placement rows or one bounded PageRef row.
 const MAX_VALUE_BYTES: usize = 2048;
-const KINDS: [Kind; 4] = [
+const KINDS: [Kind; 5] = [
     Kind::RunCatalogFiles,
     Kind::RunCatalogShards,
     Kind::RunCatalogXorbs,
     Kind::RunCatalogChunks,
+    Kind::RunCatalogLiterals,
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -31,7 +32,7 @@ pub(super) struct CatalogPages {
     capsule_bodies: Vec<Option<u64>>,
     body_bytes: u64,
     body_hash: [u8; 32],
-    roots: [Option<PageRef>; 4],
+    roots: Vec<Option<PageRef>>,
 }
 
 struct Variant {
@@ -47,6 +48,13 @@ fn json<T: Serialize>(value: &T) -> Result<Vec<u8>> {
 
 impl CatalogPages {
     pub(super) fn build<C: CapsuleSource>(capsules: &[C]) -> Result<Option<(Bytes, Self)>> {
+        Self::build_version(capsules, 2)
+    }
+
+    fn build_version<C: CapsuleSource>(
+        capsules: &[C],
+        version: u32,
+    ) -> Result<Option<(Bytes, Self)>> {
         let mut directories = KINDS.map(|_| BTreeMap::<_, Variant>::new());
         let mut capsule_bodies = Vec::with_capacity(capsules.len());
         let mut admitted = 0_u64;
@@ -91,8 +99,14 @@ impl CatalogPages {
             return Ok(None);
         }
         let mut writer = Writer::default();
-        let mut roots = std::array::from_fn(|_| None);
+        let mut roots = vec![None; if version == 1 { 4 } else { 5 }];
         for (position, directory) in directories.into_iter().enumerate() {
+            if position >= roots.len() {
+                if !directory.is_empty() {
+                    return Err(corrupt("v1 run cannot contain literal blobs"));
+                }
+                continue;
+            }
             let mut rows: Rows = Vec::new();
             let mut key = None;
             let mut variants = Vec::new();
@@ -117,7 +131,7 @@ impl CatalogPages {
             }
         }
         let descriptor = Self {
-            version: 1,
+            version,
             capsule_bodies,
             body_bytes: writer.bytes.len() as u64,
             body_hash: *blake3::hash(&writer.bytes).as_bytes(),
@@ -138,8 +152,24 @@ impl CatalogPages {
         pages: Option<&Self>,
         capsules: &[RunCapsuleLocation],
     ) -> Result<()> {
-        let empty = PointerCatalog::new().encode_delta()?;
-        let empty_hash = blake3::hash(&empty).to_hex().to_string();
+        // Tagged v1 runs may omit their empty v1 catalog from the aggregate.
+        // Recognize only exact canonical empty encodings, never arbitrary misses.
+        let empty = [1, 2]
+            .into_iter()
+            .map(|version| {
+                let bytes =
+                    super::super::pointer::paged::encode_version(&PointerCatalog::new(), version)?;
+                Ok((
+                    blake3::hash(&bytes).to_hex().to_string(),
+                    bytes.len() as u64,
+                ))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let empty_range = |range: &RunSectionLocation| {
+            empty
+                .iter()
+                .any(|(hash, length)| range.hash == *hash && range.length == *length)
+        };
         if pages.is_some_and(|pages| pages.capsule_bodies.len() != capsules.len()) {
             return Err(corrupt(
                 "run catalog source count differs from its capsules",
@@ -149,17 +179,12 @@ impl CatalogPages {
             let body = pages.and_then(|pages| pages.capsule_bodies[position]);
             match (&capsule.catalog, body) {
                 (None, None) => {}
-                (Some(range), None)
-                    if pages.is_none()
-                        && range.hash == empty_hash
-                        && range.length == empty.len() as u64 => {}
+                (Some(range), None) if pages.is_none() && empty_range(range) => {}
                 (Some(range), Some(body))
                     if body
                         .checked_add(12)
                         .is_some_and(|length| length < range.length)
-                        && (body != 0
-                            || (range.hash == empty_hash
-                                && range.length == empty.len() as u64)) => {}
+                        && (body != 0 || empty_range(range)) => {}
                 _ => {
                     return Err(corrupt(
                         "run catalog sources differ from their capsule sections",
@@ -171,7 +196,8 @@ impl CatalogPages {
     }
 
     pub(super) fn validate_region(&self, length: u64, capsule_count: usize) -> Result<()> {
-        if self.version != 1
+        if !matches!(self.version, 1 | 2)
+            || self.roots.len() != if self.version == 1 { 4 } else { 5 }
             || capsule_count == 0
             || capsule_count > MAX_CAPSULES_PER_RUN
             || self.capsule_bodies.len() != capsule_count
@@ -232,7 +258,7 @@ impl CatalogPages {
         }
         // Footer roots cannot invent occurrence membership. Full verification
         // ties every variant and physical reference back to the nested capsules.
-        let expected = Self::build(capsules)?
+        let expected = Self::build_version(capsules, self.version)?
             .ok_or_else(|| corrupt("run catalog has no nested catalog contribution"))?;
         if expected.0.as_ref() != bytes || &expected.1 != self {
             return Err(corrupt("run catalog does not match its nested capsules"));

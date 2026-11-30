@@ -66,6 +66,8 @@ fn commit_walk_error(tip: &str, err: gix_traverse::commit::simple::Error) -> Wal
 pub struct PointerBlob {
     /// The git object ID (SHA-1) of the blob.
     pub oid: [u8; 20],
+    /// Exact byte length of the verified Git representation.
+    pub git_size: u64,
     /// The Blake3 file hash from the pointer content.
     pub file_hash: [u8; 32],
     /// The original file size in bytes.
@@ -169,13 +171,14 @@ fn walk_reachable_with_limit(
         source: Box::new(source),
     })?;
 
-    walk_commits(&odb, refs, maximum)
+    walk_commits(&odb, refs, maximum, &mut HashSet::new())
 }
 
 fn walk_commits(
     odb: &(impl Find + FindHeader),
     refs: &[(String, String)],
     maximum: Option<usize>,
+    inspected: &mut HashSet<[u8; 20]>,
 ) -> Result<ReachableSet> {
     let mut result = ReachableSet::new();
 
@@ -228,7 +231,7 @@ fn walk_commits(
         };
 
         // Walk the tree breadth-first, collecting trees and blobs.
-        walk_tree(odb, &tree_id, &mut result, maximum)?;
+        walk_tree(odb, &tree_id, &mut result, maximum, inspected)?;
     }
 
     debug!(
@@ -304,15 +307,21 @@ fn visit_reachable_by_ref(
     let mut seen_objects = maximum.map(|_| HashSet::new());
     for (name, oid) in refs {
         let mut closure = ReachableSet::new();
+        let mut inspected = HashSet::new();
         let (root, kind) = ref_target(odb, name, oid, peeled_refs, &mut closure, maximum)?;
         match kind {
             gix_object::Kind::Commit => {
                 merge_reachable(
                     &mut closure,
-                    walk_commits(odb, &[(name.clone(), root.to_string())], maximum)?,
+                    walk_commits(
+                        odb,
+                        &[(name.clone(), root.to_string())],
+                        maximum,
+                        &mut inspected,
+                    )?,
                 );
             }
-            gix_object::Kind::Tree => walk_tree(odb, &root, &mut closure, maximum)?,
+            gix_object::Kind::Tree => walk_tree(odb, &root, &mut closure, maximum, &mut inspected)?,
             gix_object::Kind::Blob => {
                 closure.blobs.insert(oid_to_bytes(&root));
                 check_blob_for_pointer(odb, &root, &mut closure)?;
@@ -420,6 +429,7 @@ fn walk_ref_union(
     validate_ref_roots(odb, refs)?;
     let mut result = ReachableSet::new();
     let mut commits = Vec::new();
+    let mut inspected = HashSet::new();
     let mut other_roots = Vec::new();
     for (name, oid) in refs {
         let (root, kind) =
@@ -436,12 +446,13 @@ fn walk_ref_union(
     let commit_limit = maximum.saturating_sub(result.tags.len());
     merge_reachable(
         &mut result,
-        walk_commits(odb, &commits, Some(commit_limit))?,
+        walk_commits(odb, &commits, Some(commit_limit), &mut inspected)?,
     );
     for (root, kind) in other_roots {
         if kind == gix_object::Kind::Tree {
-            walk_tree(odb, &root, &mut result, Some(maximum))?;
-        } else if result.blobs.insert(oid_to_bytes(&root)) {
+            walk_tree(odb, &root, &mut result, Some(maximum), &mut inspected)?;
+        } else if inspected.insert(oid_to_bytes(&root)) {
+            result.blobs.insert(oid_to_bytes(&root));
             check_blob_for_pointer(odb, &root, &mut result)?;
             check_reachable_limit(&result, Some(maximum))?;
         }
@@ -521,6 +532,7 @@ fn walk_tree(
     tree_id: &gix_hash::oid,
     result: &mut ReachableSet,
     maximum: Option<usize>,
+    inspected: &mut HashSet<[u8; 20]>,
 ) -> Result<()> {
     let tree_bytes = oid_to_bytes(tree_id);
     if !result.trees.insert(tree_bytes) {
@@ -538,7 +550,7 @@ fn walk_tree(
         })?;
 
     // Use gix-traverse breadth-first tree walk with a custom visitor.
-    let mut visitor = ObjectCollector::new(result, maximum);
+    let mut visitor = ObjectCollector::new(result, maximum, inspected);
     let mut state = gix_traverse::tree::breadthfirst::State::default();
 
     let traversal = gix_traverse::tree::breadthfirst(tree_iter, &mut state, odb, &mut visitor);
@@ -606,6 +618,7 @@ fn check_blob_for_pointer(
 
     match classify(data.data) {
         PointerKind::Crab(pointer) => result.pointers.push(PointerBlob {
+            git_size: data.data.len() as u64,
             oid: oid_to_bytes(blob_id),
             file_hash: pointer.file_hash,
             size: pointer.size,
@@ -627,15 +640,21 @@ struct ObjectCollector<'a> {
     /// after the walk completes (we can't read blobs during the walk because
     /// the visitor borrows the ODB buffer).
     pending_blobs: Vec<ObjectId>,
+    inspected: &'a mut HashSet<[u8; 20]>,
     maximum: Option<usize>,
     overflowed: bool,
 }
 
 impl<'a> ObjectCollector<'a> {
-    fn new(result: &'a mut ReachableSet, maximum: Option<usize>) -> Self {
+    fn new(
+        result: &'a mut ReachableSet,
+        maximum: Option<usize>,
+        inspected: &'a mut HashSet<[u8; 20]>,
+    ) -> Self {
         Self {
             result,
             pending_blobs: Vec::new(),
+            inspected,
             maximum,
             overflowed: false,
         }
@@ -683,7 +702,10 @@ impl gix_traverse::tree::Visit for ObjectCollector<'_> {
         }
 
         let bytes = oid_to_bytes(entry.oid);
-        if self.result.blobs.insert(bytes) && entry.mode.is_blob() {
+        self.result.blobs.insert(bytes);
+        // Visibility includes symlink targets as raw Git blobs, but symlinks
+        // cannot suppress dependency proof for a later regular-file occurrence.
+        if entry.mode.is_blob() && self.inspected.insert(bytes) {
             self.pending_blobs.push(entry.oid.to_owned());
         }
         if self.exceeds_limit() {

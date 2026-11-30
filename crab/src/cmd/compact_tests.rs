@@ -740,6 +740,7 @@ fn capsule_compaction_remaps_every_file_and_prunes_old_shards() {
     let xorb_a = MerkleHash::from([6_u64; 4]).hex();
     let xorb_b = MerkleHash::from([7_u64; 4]).hex();
     let mut current = crab_metadata::capsule_protocol::PointerCatalog::new();
+    current.insert_literal("c".repeat(40), 123).unwrap();
     for (xorb, chunk, digest) in [
         (&xorb_a, "8".repeat(64), "9".repeat(64)),
         (&xorb_b, "a".repeat(64), "b".repeat(64)),
@@ -789,6 +790,7 @@ fn capsule_compaction_remaps_every_file_and_prunes_old_shards() {
     }];
 
     let replacement = compacted_pointer_catalog(&current, &compacted).unwrap();
+    assert_eq!(replacement.literals(), current.literals());
 
     assert_eq!(replacement.shards().len(), 1);
     assert!(!replacement.shards().contains_key(&old_shard_a));

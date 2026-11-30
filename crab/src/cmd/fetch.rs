@@ -5,19 +5,20 @@
 //! same shard, file-index, replica, and xet-core range-cache path as hydrate.
 
 use std::io::Stdout;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Mutex;
 use std::time::Instant;
 
 use serde::Serialize;
 use tokio_util::sync::CancellationToken;
 
-use crate::cmd::hydrate::HydrateArgs;
+use crate::cmd::hydrate::{HydrateArgs, Hydrator};
 use crate::core::config::Config;
 use crate::core::error::{CrabError, Result, check_cancelled};
 use crate::core::output::event_payloads::{PERF_PHASE_SCHEMA, PerfPhasePayload};
 use crate::core::output::{JsonlStream, OutputMode, emit_json};
 use crate::core::perf_phase::PhaseTimer;
+use crate::read::PointerCandidate;
 
 const MAX_FETCH_CANDIDATES: usize = 1_000_000;
 
@@ -78,27 +79,6 @@ pub async fn run_fetch_in(root: &Path, args: &FetchArgs, cancel: &CancellationTo
             ),
         });
     }
-    let logical_bytes = candidates
-        .iter()
-        .try_fold(0u64, |bytes, (_, pointer)| bytes.checked_add(pointer.size))
-        .ok_or_else(|| CrabError::Internal("selected fetch size exceeds u64".to_owned()))?;
-    let selected = u64::try_from(candidates.len())
-        .map_err(|_| CrabError::Internal("selected fetch count exceeds u64".to_owned()))?;
-    let start = Instant::now();
-
-    if args.dry_run {
-        return emit_summary(
-            args.mode,
-            FetchSummary {
-                objects_fetched: 0,
-                bytes_downloaded: 0,
-                objects_skipped: selected,
-                duration_ms: elapsed_millis(start),
-            },
-            Some((selected, logical_bytes)),
-            None,
-        );
-    }
     if candidates.is_empty() {
         return emit_summary(
             args.mode,
@@ -106,13 +86,12 @@ pub async fn run_fetch_in(root: &Path, args: &FetchArgs, cancel: &CancellationTo
                 objects_fetched: 0,
                 bytes_downloaded: 0,
                 objects_skipped: 0,
-                duration_ms: elapsed_millis(start),
+                duration_ms: 0,
             },
-            None,
+            args.dry_run.then_some((0, 0)),
             None,
         );
     }
-
     check_cancelled(cancel)?;
     let (parsed, operation) = match crate::auth::cdn_checkout::Checkout::load()? {
         Some(checkout) => (checkout.source_url().into(), "fetch-content"),
@@ -128,54 +107,101 @@ pub async fn run_fetch_in(root: &Path, args: &FetchArgs, cancel: &CancellationTo
     let hydrator =
         crate::read::build_cli_hydrator(caching_store.clone(), read_router.clone(), &config)?;
 
-    let jsonl_stream = (args.mode == OutputMode::Jsonl)
-        .then(|| Mutex::new(JsonlStream::new("fetch.event", "1.0", std::io::stdout())));
-    let phase = PhaseTimer::start("fetch", "hydration_prefetch");
-    let prefetched = hydrator.prefetch_batch(&candidates, cancel).await?;
-    emit_phase(
-        jsonl_stream.as_ref(),
-        phase.finish(0, prefetched.bytes_prefetched, prefetched.prefetched),
-    );
-    if prefetched.failed > 0 {
-        return Err(CrabError::Protocol(format!(
-            "fetch failed to prewarm {} of {} selected file(s)",
-            prefetched.failed, selected
-        )));
-    }
+    let result = async {
+        let candidates = hydrator.select_candidates(candidates, cancel).await?;
+        // Native work may deduplicate payloads only after exact Git intent resolves.
+        let mut seen = std::collections::HashSet::new();
+        let candidates = candidates
+            .into_iter()
+            .filter(|(_, pointer)| seen.insert(pointer.file_hash))
+            .collect::<Vec<_>>();
+        let logical_bytes = candidates
+            .iter()
+            .try_fold(0u64, |bytes, (_, pointer)| bytes.checked_add(pointer.size))
+            .ok_or_else(|| CrabError::Internal("selected fetch size exceeds u64".to_owned()))?;
+        let selected = u64::try_from(candidates.len())
+            .map_err(|_| CrabError::Internal("selected fetch count exceeds u64".to_owned()))?;
+        let start = Instant::now();
 
-    if !args.no_sync_chunk_index {
-        check_cancelled(cancel)?;
-        let phase = PhaseTimer::start("fetch", "shard_sync");
-        let router = crate::storage::StoreLayout::new(
-            crate::storage::Store::from_storage(caching_store.origin().clone()),
-            read_router.repo_prefix().to_owned(),
+        if args.dry_run {
+            return emit_summary(
+                args.mode,
+                FetchSummary {
+                    objects_fetched: 0,
+                    bytes_downloaded: 0,
+                    objects_skipped: selected,
+                    duration_ms: elapsed_millis(start),
+                },
+                Some((selected, logical_bytes)),
+                None,
+            );
+        }
+        if candidates.is_empty() {
+            return emit_summary(
+                args.mode,
+                FetchSummary {
+                    objects_fetched: 0,
+                    bytes_downloaded: 0,
+                    objects_skipped: 0,
+                    duration_ms: elapsed_millis(start),
+                },
+                None,
+                None,
+            );
+        }
+
+        let jsonl_stream = (args.mode == OutputMode::Jsonl)
+            .then(|| Mutex::new(JsonlStream::new("fetch.event", "1.0", std::io::stdout())));
+        let phase = PhaseTimer::start("fetch", "hydration_prefetch");
+        let prefetched = hydrator.prefetch_batch(&candidates, cancel).await?;
+        emit_phase(
+            jsonl_stream.as_ref(),
+            phase.finish(0, prefetched.bytes_prefetched, prefetched.prefetched),
         );
-        let repo_hash = crate::git::push::compute_repo_hash(&parsed.repo_path);
-        crate::metadata::shard_sync::run_post_fetch_shard_sync(
-            router,
-            &repo_hash,
-            &crate::cache::default_cache_root(),
-            None,
-            args.mode == OutputMode::Text,
-        )
-        .await?;
-        // The sync updates the persistent chunk index and local shard cache;
-        // let that derived-state mutation settle before honoring cancellation.
-        check_cancelled(cancel)?;
-        emit_phase(jsonl_stream.as_ref(), phase.finish(0, 0, 1));
-    }
+        if prefetched.failed > 0 {
+            return Err(CrabError::Protocol(format!(
+                "fetch failed to prewarm {} of {} selected file(s)",
+                prefetched.failed, selected
+            )));
+        }
 
-    emit_summary(
-        args.mode,
-        FetchSummary {
-            objects_fetched: prefetched.prefetched,
-            bytes_downloaded: prefetched.bytes_prefetched,
-            objects_skipped: 0,
-            duration_ms: elapsed_millis(start),
-        },
-        None,
-        jsonl_stream.as_ref(),
-    )
+        if !args.no_sync_chunk_index {
+            check_cancelled(cancel)?;
+            let phase = PhaseTimer::start("fetch", "shard_sync");
+            let router = crate::storage::StoreLayout::new(
+                crate::storage::Store::from_storage(caching_store.origin().clone()),
+                read_router.repo_prefix().to_owned(),
+            );
+            let repo_hash = crate::git::push::compute_repo_hash(&parsed.repo_path);
+            crate::metadata::shard_sync::run_post_fetch_shard_sync(
+                router,
+                &repo_hash,
+                &crate::cache::default_cache_root(),
+                None,
+                args.mode == OutputMode::Text,
+            )
+            .await?;
+            // The sync updates the persistent chunk index and local shard cache;
+            // let that derived-state mutation settle before honoring cancellation.
+            check_cancelled(cancel)?;
+            emit_phase(jsonl_stream.as_ref(), phase.finish(0, 0, 1));
+        }
+
+        emit_summary(
+            args.mode,
+            FetchSummary {
+                objects_fetched: prefetched.prefetched,
+                bytes_downloaded: prefetched.bytes_prefetched,
+                objects_skipped: 0,
+                duration_ms: elapsed_millis(start),
+            },
+            None,
+            jsonl_stream.as_ref(),
+        )
+    }
+    .await;
+    let cleanup = hydrator.shutdown().await;
+    result.and(cleanup)
 }
 
 fn resolve_candidates(
@@ -183,7 +209,7 @@ fn resolve_candidates(
     args: &FetchArgs,
     config: &Config,
     cancel: &CancellationToken,
-) -> Result<Vec<(PathBuf, crab_types::pointer::Pointer)>> {
+) -> Result<Vec<PointerCandidate>> {
     if args.all {
         return crate::cmd::hydrate::resolve_all_ref_pointer_prefetch_candidates(
             root,

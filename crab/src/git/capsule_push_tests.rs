@@ -662,7 +662,8 @@ fn generated_object_inventory_preserves_order_and_physical_pointer_bytes() {
         if packed {
             git(source.path(), &["gc", "--prune=now"]);
         }
-        let inventory = inspect_generated_objects(&source.path().join(".git"), &ids).unwrap();
+        let inventory =
+            inspect_generated_objects(&source.path().join(".git"), &ids, &BTreeMap::new()).unwrap();
         assert_eq!(
             inventory.kinds,
             [
@@ -677,7 +678,8 @@ fn generated_object_inventory_preserves_order_and_physical_pointer_bytes() {
     assert!(
         inspect_generated_objects(
             &source.path().join(".git"),
-            &[gix_hash::ObjectId::from_hex(b"ffffffffffffffffffffffffffffffffffffffff").unwrap()]
+            &[gix_hash::ObjectId::from_hex(b"ffffffffffffffffffffffffffffffffffffffff").unwrap()],
+            &BTreeMap::new(),
         )
         .is_err()
     );
@@ -706,6 +708,7 @@ fn generated_object_inventory_rejects_a_pointer_with_a_forged_object_id() {
     let error = inspect_generated_objects(
         &git_dir,
         &[gix_hash::ObjectId::from_hex(forged.as_bytes()).unwrap()],
+        &BTreeMap::new(),
     )
     .err()
     .unwrap();
@@ -820,6 +823,7 @@ async fn exact_pack_lfs_absence_matches_range_discovery() {
             }],
             16 * 1024 * 1024,
             false,
+            &BTreeMap::new(),
         )
         .await
         .unwrap();
@@ -865,9 +869,16 @@ async fn fast_forward_visibility_reuses_proven_ancestry_for_empty_removals() {
         new_sha: new_oid.clone(),
         force: false,
     }];
-    let prepared = prepare_git_packs(&git_dir, &remote_refs, &updates, 16 * 1024 * 1024, false)
-        .await
-        .expect("prepare incremental Git pack");
+    let prepared = prepare_git_packs(
+        &git_dir,
+        &remote_refs,
+        &updates,
+        16 * 1024 * 1024,
+        false,
+        &BTreeMap::new(),
+    )
+    .await
+    .expect("prepare incremental Git pack");
     assert!(prepared.lfs_delta_empty);
     let mut forced = updates.clone();
     forced[0].force = true;
@@ -880,10 +891,16 @@ async fn fast_forward_visibility_reuses_proven_ancestry_for_empty_removals() {
         (multi.as_slice(), false),
         (updates.as_slice(), true),
     ] {
-        let unproven =
-            prepare_git_packs(&git_dir, &remote_refs, scope, 16 * 1024 * 1024, full_graph)
-                .await
-                .unwrap();
+        let unproven = prepare_git_packs(
+            &git_dir,
+            &remote_refs,
+            scope,
+            16 * 1024 * 1024,
+            full_graph,
+            &BTreeMap::new(),
+        )
+        .await
+        .unwrap();
         assert!(!unproven.lfs_delta_empty);
     }
     let pack_objects = prepared
@@ -963,9 +980,16 @@ async fn sibling_ref_objects_are_not_used_as_a_fast_forward_visibility_delta() {
         force: false,
     }];
 
-    let prepared = prepare_git_packs(&git_dir, &remote_refs, &updates, 16 * 1024 * 1024, false)
-        .await
-        .expect("prepare incremental Git pack");
+    let prepared = prepare_git_packs(
+        &git_dir,
+        &remote_refs,
+        &updates,
+        16 * 1024 * 1024,
+        false,
+        &BTreeMap::new(),
+    )
+    .await
+    .expect("prepare incremental Git pack");
     assert!(prepared.visibility_objects.is_none());
     assert!(!prepared.lfs_delta_empty);
 
@@ -1132,12 +1156,26 @@ async fn full_graph_pack_contains_more_history_than_incremental_pack() {
         force: false,
     }];
 
-    let incremental = prepare_git_packs(&git_dir, &remote_refs, &updates, 16 * 1024 * 1024, false)
-        .await
-        .expect("prepare incremental pack");
-    let full = prepare_git_packs(&git_dir, &remote_refs, &updates, 16 * 1024 * 1024, true)
-        .await
-        .expect("prepare full graph pack");
+    let incremental = prepare_git_packs(
+        &git_dir,
+        &remote_refs,
+        &updates,
+        16 * 1024 * 1024,
+        false,
+        &BTreeMap::new(),
+    )
+    .await
+    .expect("prepare incremental pack");
+    let full = prepare_git_packs(
+        &git_dir,
+        &remote_refs,
+        &updates,
+        16 * 1024 * 1024,
+        true,
+        &BTreeMap::new(),
+    )
+    .await
+    .expect("prepare full graph pack");
     let incremental_bytes = incremental
         .packs
         .iter()

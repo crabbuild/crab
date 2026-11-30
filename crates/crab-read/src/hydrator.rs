@@ -304,6 +304,13 @@ impl ShardHydrator {
         self
     }
 
+    /// Query literal Git intent from this hydrator's immutable captured lookup.
+    pub fn is_literal_blob(&self, oid: &str, size: u64) -> Result<bool> {
+        self.file_index_lookup.as_ref().map_or(Ok(false), |lookup| {
+            lookup.is_literal_blob(oid, size).map_err(Into::into)
+        })
+    }
+
     /// Retain this exact captured catalog through readers and reconstruction workers.
     #[must_use]
     pub fn with_read_retention(

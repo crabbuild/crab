@@ -285,6 +285,9 @@ impl RecoverCmd {
                 crate::cmd::history_recovery::HistoryCmd::Prune(_) => "recover.history.prune",
                 crate::cmd::history_recovery::HistoryCmd::Verify(_) => "recover.history.verify",
                 crate::cmd::history_recovery::HistoryCmd::Restore(_) => "recover.history.restore",
+                crate::cmd::history_recovery::HistoryCmd::UpgradeFormat(_) => {
+                    "recover.history.upgrade-format"
+                }
             },
         }
     }
@@ -308,6 +311,12 @@ impl RecoverCmd {
                     PlanApplyOperation::Apply
                 }
                 crate::cmd::history_recovery::HistoryCmd::Restore(_) => PlanApplyOperation::Preview,
+                crate::cmd::history_recovery::HistoryCmd::UpgradeFormat(args) if args.apply => {
+                    PlanApplyOperation::Apply
+                }
+                crate::cmd::history_recovery::HistoryCmd::UpgradeFormat(_) => {
+                    PlanApplyOperation::Preview
+                }
             },
         }
     }
@@ -320,6 +329,11 @@ impl RecoverCmd {
                 | Self::History {
                     command: crate::cmd::history_recovery::HistoryCmd::Prune(
                         crate::cmd::history_recovery::HistoryPruneArgs { apply: true, .. }
+                    )
+                }
+                | Self::History {
+                    command: crate::cmd::history_recovery::HistoryCmd::UpgradeFormat(
+                        crate::cmd::history_recovery::HistoryUpgradeArgs { apply: true, .. }
                     )
                 }
         )

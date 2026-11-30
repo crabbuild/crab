@@ -67,6 +67,13 @@ impl Dehydration {
                 scope.read_progress.clone(),
             )?
             .for_dehydration(path.into());
+        if matches!(
+            reader.open(&scope.stop).await?.content_kind(),
+            crab_types::pointer_read::ContentKind::Git { .. }
+        ) {
+            reader.close().await?;
+            return Err(no_pointer());
+        }
         let pointer = FileSource {
             source: Arc::new(Source::Pointer {
                 reader,

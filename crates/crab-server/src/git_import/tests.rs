@@ -103,6 +103,7 @@ async fn resumes_published_git_snapshot_after_worker_loss() {
         snapshot.clone(),
         None,
         None,
+        None,
     );
     let request_for = |url: &str| {
         axum::extract::Request::builder()
@@ -137,6 +138,7 @@ async fn resumes_published_git_snapshot_after_worker_loss() {
         private,
         &mirror,
         &cancellation,
+        None,
         None,
         None,
     )
@@ -407,6 +409,7 @@ async fn organization_import_requires_current_ownership_and_resumes_under_anothe
         &mirror,
         &cancellation,
         Some(alice_owner),
+        None,
         None,
     )
     .await

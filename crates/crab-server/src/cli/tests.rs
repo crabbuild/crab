@@ -8,6 +8,97 @@ fn command_line_contract_is_valid() {
 }
 
 #[test]
+fn repository_format_upgrade_requires_only_a_catalog_address() {
+    let arguments = Arguments::try_parse_from([
+        "crab-server",
+        "--config",
+        "server.toml",
+        "repository",
+        "upgrade-format",
+        "--owner",
+        "team",
+        "--name",
+        "project",
+    ])
+    .unwrap();
+    assert!(matches!(
+        arguments.command,
+        Some(Command::Repository {
+            command: RepositoryCommand::UpgradeFormat { owner, name }
+        }) if owner == "team" && name == "project"
+    ));
+    for extra in [
+        vec![],
+        vec!["--name", "project", "--prefix", "another/prefix"],
+    ] {
+        let mut args = vec![
+            "crab-server",
+            "--config",
+            "server.toml",
+            "repository",
+            "upgrade-format",
+            "--owner",
+            "team",
+        ];
+        args.extend(extra);
+        assert!(Arguments::try_parse_from(args).is_err());
+    }
+}
+
+#[tokio::test]
+async fn repository_upgrade_shutdown_awaits_cleanup_after_cancellation() {
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let (started, observed) = tokio::sync::oneshot::channel();
+    let drained = std::cell::Cell::new(false);
+    let upgrade = async {
+        let _ = started.send(());
+        cancel.cancelled().await;
+        tokio::task::yield_now().await;
+        drained.set(true);
+        Err(crab_server::catalog::CatalogError::FormatUpgrade(
+            crab_remote::checkpoint::CheckpointError::Cancelled,
+        ))
+    };
+    let shutdown = async {
+        observed.await.unwrap();
+        Ok(())
+    };
+    let result = repository_upgrade::finish_on_shutdown(upgrade, &cancel, shutdown).await;
+    assert!(drained.get());
+    assert!(matches!(
+        result,
+        Err(crab_server::Error::Catalog(
+            crab_server::catalog::CatalogError::FormatUpgrade(
+                crab_remote::checkpoint::CheckpointError::Cancelled
+            )
+        ))
+    ));
+}
+
+#[tokio::test]
+async fn repository_upgrade_keeps_committed_root_when_signal_observation_fails() {
+    let layout = crab_storage::StoreLayout::new(
+        crab_storage::Store::new(std::sync::Arc::new(object_store::memory::InMemory::new())),
+        "signal-upgrade".into(),
+    );
+    let root =
+        crab_write::capsule_protocol::initialize(&layout, &"7".repeat(64), "refs/heads/main")
+            .await
+            .unwrap();
+    let digest = root.record().digest().to_owned();
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let upgrade = async {
+        cancel.cancelled().await;
+        Ok(root)
+    };
+    let shutdown = async { Err(std::io::Error::other("signal registration unavailable")) };
+    let actual = repository_upgrade::finish_on_shutdown(upgrade, &cancel, shutdown)
+        .await
+        .unwrap();
+    assert_eq!(actual.record().digest(), digest);
+}
+
+#[test]
 fn container_setup_requires_no_config_and_excludes_runtime_commands() {
     assert!(Arguments::try_parse_from(["crab-server", "--container-setup"]).is_ok());
     for args in [

@@ -892,8 +892,11 @@ impl DaemonService {
             },
         )?);
 
+        let reader = read_context.as_ref().map(|context| {
+            crab_read::PointerReader::new(Some(context.hydrator.clone()), None, None)
+        });
         snapshot
-            .publish_generation_from_git(&paths.git_dir, &head_oid, &head_ref)
+            .publish_generation_from_git(&paths.git_dir, &head_oid, &head_ref, reader.as_ref())
             .map_err(|e| {
                 error!(step = "snapshot", error = %e, "failed to build and publish snapshot");
                 e

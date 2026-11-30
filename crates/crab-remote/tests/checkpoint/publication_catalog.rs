@@ -50,6 +50,16 @@ async fn native_content(
         .put_overwrite(&layout.shard_path(&shard_hash), shard.clone())
         .await
         .unwrap();
+    let pointer = format!(
+        "version https://crab.build/spec/v1\nfile-hash {}\nsize {}\n",
+        blake3::Hash::from(hash).to_hex(),
+        data.len()
+    )
+    .into_bytes();
+    let pointer_blobs = std::collections::BTreeMap::from([(
+        crab_git::pointer_intent::blob_id(&pointer).unwrap(),
+        pointer.len() as u64,
+    )]);
     let content = PreparedContent::new(
         vec![ContentArtifact::new(
             xorb.hash.into(),
@@ -68,13 +78,9 @@ async fn native_content(
         &CancellationToken::new(),
     )
     .await
+    .unwrap()
+    .with_pointer_blobs(std::collections::BTreeMap::from([(hash, pointer_blobs)]))
     .unwrap();
-    let pointer = format!(
-        "version https://crab.build/spec/v1\nfile-hash {}\nsize {}\n",
-        blake3::Hash::from(hash).to_hex(),
-        data.len()
-    )
-    .into_bytes();
     (content, pointer, MerkleHash::from(hash).hex())
 }
 

@@ -9,7 +9,7 @@ use crate::validation::{validate_content_hash, validate_sha1};
 use super::{HistorySegmentPointer, valid_ref_name, valid_ref_namespace};
 
 const ROOT_MAGIC: &[u8; 8] = b"CRBROOT1";
-const ROOT_VERSION: u32 = 1;
+const ROOT_VERSION: u32 = 2;
 const ROOT_HEADER_BYTES: usize = ROOT_MAGIC.len() + 4 + 8;
 const ROOT_DIGEST_BYTES: usize = 32;
 /// Maximum encoded repository-root size accepted by readers and writers.
@@ -328,6 +328,7 @@ impl RepositoryRoot {
         capsule_frontier: Vec<CapsulePointer>,
         transaction_id: &str,
     ) -> Result<Self> {
+        self.require_current_format()?;
         if self.gc_fence.is_some() {
             return Err(contract_error(
                 "ref publication is forbidden while the GC fence is active",
@@ -401,6 +402,7 @@ impl RepositoryRoot {
         checkpoint: CheckpointPointer,
         history: Option<HistorySegmentPointer>,
     ) -> Result<Self> {
+        self.require_current_format()?;
         if self.gc_fence.is_some() {
             return Err(contract_error(
                 "checkpoint publication is forbidden while the GC fence is active",
@@ -450,6 +452,7 @@ impl RepositoryRoot {
         peeled_refs: BTreeMap<String, String>,
         compacted_ref_transactions: BTreeMap<String, String>,
     ) -> Result<Self> {
+        self.require_current_format()?;
         if self.gc_fence.is_some() {
             return Err(contract_error(
                 "checkpoint publication is forbidden while the GC fence is active",
@@ -495,6 +498,7 @@ impl RepositoryRoot {
         expected_head: &str,
         head: &str,
     ) -> Result<Self> {
+        self.require_current_format()?;
         if self.gc_fence.is_some() {
             return Err(contract_error(
                 "HEAD publication is forbidden while the GC fence is active",
@@ -512,6 +516,7 @@ impl RepositoryRoot {
 
     /// Install an exclusive GC fence without changing logical repository state.
     pub fn begin_gc(&self, parent_root_digest: &str, fence: GcFence) -> Result<Self> {
+        self.require_current_format()?;
         if self.gc_fence.is_some() {
             return Err(contract_error(
                 "GC fencing requires an unfenced repository root",
@@ -546,6 +551,7 @@ impl RepositoryRoot {
         fence: GcFence,
         ref_epoch: String,
     ) -> Result<Self> {
+        self.require_current_format()?;
         if self.gc_fence.is_some() {
             return Err(contract_error(
                 "restore fencing requires an unfenced repository root",
@@ -583,6 +589,7 @@ impl RepositoryRoot {
 
     /// Remove the exact GC fence after its sweep finishes.
     pub fn end_gc(&self, parent_root_digest: &str, fence_id: &str) -> Result<Self> {
+        self.require_current_format()?;
         if self.gc_fence.as_ref().map(GcFence::id) != Some(fence_id) {
             return Err(contract_error("GC fence owner does not match"));
         }
@@ -599,6 +606,7 @@ impl RepositoryRoot {
         parent_root_digest: &str,
         history: HistorySegmentPointer,
     ) -> Result<Self> {
+        self.require_current_format()?;
         if self.gc_fence.is_none() {
             return Err(contract_error(
                 "history replacement requires an active GC fence",
@@ -631,6 +639,7 @@ impl RepositoryRoot {
         peeled_refs: BTreeMap<String, String>,
         head: String,
     ) -> Result<Self> {
+        self.require_current_format()?;
         if self.gc_fence.is_none() {
             return Err(contract_error(
                 "checkpoint restore requires an active GC fence",
@@ -666,6 +675,89 @@ impl RepositoryRoot {
         };
         validate_root(&root)?;
         Ok(root)
+    }
+
+    /// Upgrade a drained tagged repository while folding its exact captured ref heads.
+    ///
+    /// The caller holds exclusive GC/writer admission. Checkpoint and history
+    /// authenticate the captured state; changing the epoch retires every old
+    /// ref-head record, including one written late by a paused v1 process.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the upgrade binds the complete checkpoint and captured ref authority"
+    )]
+    pub fn upgrade_ref_checkpoint(
+        &self,
+        parent_root_digest: &str,
+        checkpoint: CheckpointPointer,
+        history: HistorySegmentPointer,
+        refs: BTreeMap<String, String>,
+        peeled_refs: BTreeMap<String, String>,
+        compacted_ref_transactions: BTreeMap<String, String>,
+        ref_epoch: String,
+    ) -> Result<Self> {
+        self.upgrade_base(ref_epoch)?.install_ref_checkpoint(
+            parent_root_digest,
+            checkpoint,
+            history,
+            refs,
+            peeled_refs,
+            compacted_ref_transactions,
+        )
+    }
+
+    /// Upgrade an exact unborn repository without fabricating a Git checkpoint.
+    ///
+    /// The caller proves there are no visible per-ref heads under exclusive
+    /// writer admission. Any published state requires the checkpoint upgrade.
+    pub fn upgrade_unborn(&self, parent_root_digest: &str, ref_epoch: String) -> Result<Self> {
+        if self.generation != 0
+            || !self.refs.is_empty()
+            || self.checkpoint.is_some()
+            || !self.capsule_frontier.is_empty()
+            || !self.compacted_ref_transactions.is_empty()
+        {
+            return Err(contract_error(
+                "published repositories require a captured checkpoint upgrade",
+            ));
+        }
+        let mut root = self.upgrade_base(ref_epoch)?;
+        root.parent_root_digest = Some(parent_root_digest.to_owned());
+        validate_root(&root)?;
+        Ok(root)
+    }
+
+    fn upgrade_base(&self, ref_epoch: String) -> Result<Self> {
+        if self.version != 1 || self.gc_fence.is_some() || ref_epoch == self.ref_epoch {
+            return Err(contract_error(
+                "format upgrade requires an unfenced v1 root and a new ref epoch",
+            ));
+        }
+        validate_content_hash(&ref_epoch, "upgraded ref epoch", "capsule-protocol root")?;
+        let mut root = self.clone();
+        root.version = ROOT_VERSION;
+        root.ref_epoch = ref_epoch;
+        Ok(root)
+    }
+
+    /// Return the authenticated repository-root wire version.
+    #[must_use]
+    pub const fn format(&self) -> u32 {
+        self.version
+    }
+
+    /// Reject ordinary writes to a tagged v1 repository before publication effects.
+    ///
+    /// Existing bytes remain readable. Only the explicit writer-drained upgrade
+    /// may change the format and retire the previous ref authority epoch.
+    pub fn require_current_format(&self) -> Result<()> {
+        if self.version != ROOT_VERSION {
+            return Err(MetadataError::RepositoryFormatUpgradeRequired {
+                found: self.version,
+                supported: ROOT_VERSION,
+            });
+        }
+        Ok(())
     }
 
     /// Return the repository identity bound into every generation.
@@ -796,7 +888,7 @@ impl RootRecord {
             .map_err(|_| contract_error("root payload length cannot be represented as u64"))?;
         let mut bytes = Vec::with_capacity(ROOT_HEADER_BYTES + payload.len() + ROOT_DIGEST_BYTES);
         bytes.extend_from_slice(ROOT_MAGIC);
-        bytes.extend_from_slice(&ROOT_VERSION.to_be_bytes());
+        bytes.extend_from_slice(&root.version.to_be_bytes());
         bytes.extend_from_slice(&payload_length.to_be_bytes());
         bytes.extend_from_slice(&payload);
         let digest = blake3::hash(&bytes);
@@ -827,7 +919,7 @@ impl RootRecord {
                 .try_into()
                 .map_err(|_| corrupt("root version is truncated"))?,
         );
-        if version != ROOT_VERSION {
+        if !matches!(version, 1 | 2) {
             return Err(corrupt(format!(
                 "root envelope must use version {ROOT_VERSION}"
             )));
@@ -842,7 +934,7 @@ impl RootRecord {
         let payload_end = ROOT_HEADER_BYTES
             .checked_add(payload_length)
             .ok_or_else(|| corrupt("root payload length overflowed"))?;
-        if payload_end + ROOT_DIGEST_BYTES != bytes.len() {
+        if payload_end.checked_add(ROOT_DIGEST_BYTES) != Some(bytes.len()) {
             return Err(corrupt("root payload length does not match its envelope"));
         }
         let actual_digest = blake3::hash(&bytes[..payload_end]);
@@ -852,6 +944,9 @@ impl RootRecord {
         let root: RepositoryRoot =
             serde_json::from_slice(&bytes[ROOT_HEADER_BYTES..payload_end])
                 .map_err(|source| corrupt(format!("root payload is invalid JSON: {source}")))?;
+        if root.version != version {
+            return Err(corrupt("root payload and envelope versions differ"));
+        }
         validate_root(&root).map_err(|error| corrupt(error.to_string()))?;
         let canonical = serde_json::to_vec(&root).map_err(|source| {
             MetadataError::Internal(format!("root reserialization failed: {source}"))
@@ -975,7 +1070,7 @@ fn validate_gc_fence(fence: &GcFence) -> Result<()> {
 }
 
 fn validate_root(root: &RepositoryRoot) -> Result<()> {
-    if root.version != ROOT_VERSION {
+    if !matches!(root.version, 1 | 2) {
         return Err(corrupt(format!("root must use version {ROOT_VERSION}")));
     }
     validate_content_hash(

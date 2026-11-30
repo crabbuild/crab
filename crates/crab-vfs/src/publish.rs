@@ -309,10 +309,16 @@ pub fn reset_overlay_store(store: &OverlayStore) -> Result<OverlayDiff> {
     Ok(diff)
 }
 
-pub fn commit_overlay(options: &OverlayCommitOptions) -> Result<OverlayCommitResult> {
+/// Commit offline overlay edits using the captured authority for snapshot installation.
+/// Pass `None` only for a source with no native catalog; configured capture failures must propagate before this call.
+pub fn commit_overlay(
+    options: &OverlayCommitOptions,
+    reader: Option<&crab_read::PointerReader>,
+) -> Result<OverlayCommitResult> {
     let snapshot_path = options.cache_dir.join("snapshot.sqlite");
     let mut view = OfflineCommitView {
         snapshot: snapshot_path.exists().then_some(snapshot_path),
+        reader,
     };
     commit_overlay_with_view(options, &mut view)
 }
@@ -327,11 +333,12 @@ pub(crate) trait CommitView {
     ) -> Result<()>;
 }
 
-struct OfflineCommitView {
+struct OfflineCommitView<'a> {
     snapshot: Option<PathBuf>,
+    reader: Option<&'a crab_read::PointerReader>,
 }
 
-impl CommitView for OfflineCommitView {
+impl CommitView for OfflineCommitView<'_> {
     fn head_oid(&self) -> Result<Option<String>> {
         self.snapshot
             .as_ref()
@@ -348,7 +355,12 @@ impl CommitView for OfflineCommitView {
     ) -> Result<()> {
         if let Some(path) = &self.snapshot {
             let snapshot = SnapshotStore::open_or_create(path)?;
-            snapshot.publish_generation_from_git(&options.git_dir, oid, &options.ref_name)?;
+            snapshot.publish_generation_from_git(
+                &options.git_dir,
+                oid,
+                &options.ref_name,
+                self.reader,
+            )?;
         }
         Ok(())
     }
@@ -2419,13 +2431,16 @@ mod tests {
             .unwrap();
         store.remove("scratch.bin").unwrap();
 
-        let result = commit_overlay(&OverlayCommitOptions {
-            cache_dir,
-            git_dir: fixture.bare_git_dir.clone(),
-            ref_name: "refs/heads/main".to_owned(),
-            message: "publish overlay".to_owned(),
-            push: false,
-        })
+        let result = commit_overlay(
+            &OverlayCommitOptions {
+                cache_dir,
+                git_dir: fixture.bare_git_dir.clone(),
+                ref_name: "refs/heads/main".to_owned(),
+                message: "publish overlay".to_owned(),
+                push: false,
+            },
+            None,
+        )
         .unwrap();
 
         assert!(result.commit_oid.is_none());
@@ -2435,6 +2450,76 @@ mod tests {
             git_stdout(&fixture.bare_git_dir, ["rev-parse", "refs/heads/main"]),
             fixture.base_oid
         );
+    }
+
+    #[tokio::test]
+    async fn offline_commit_preserves_captured_literal_in_the_new_snapshot() {
+        let fixture = GitFixture::new();
+        let content = bytes::Bytes::from_static(b"native sibling content");
+        let native = crate::test_support::StoredPointer::new(fixture.root.path(), content).await;
+        let literal = crab_types::pointer::Pointer {
+            file_hash: native.pointer.file_hash,
+            size: u64::MAX,
+            shard_hint: None,
+        }
+        .serialize();
+        let native = native.with_catalog_literals(&[literal.clone()]).await;
+        let reader =
+            crab_read::PointerReader::new(Some(native.context.hydrator.clone()), None, None);
+        std::fs::write(fixture.worktree.join("report.bin"), &literal).unwrap();
+        git_in(&fixture.worktree, ["add", "report.bin"]);
+        git_in(&fixture.worktree, ["commit", "-m", "ordinary report"]);
+        git_in(
+            &fixture.worktree,
+            [
+                "push",
+                fixture.bare_git_dir.to_str().unwrap(),
+                "HEAD:refs/heads/main",
+            ],
+        );
+        let oid = git_stdout(&fixture.bare_git_dir, ["rev-parse", "refs/heads/main"]);
+        let cache_dir = fixture.root.path().join("cache");
+        let paths = OverlayPaths::from_cache_dir(&cache_dir);
+        let snapshot = SnapshotStore::open_or_create(&cache_dir.join("snapshot.sqlite")).unwrap();
+        snapshot
+            .publish_generation_from_git(
+                &fixture.bare_git_dir,
+                &oid,
+                "refs/heads/main",
+                Some(&reader),
+            )
+            .unwrap();
+        let before = snapshot.get_node(1, "report.bin").unwrap().unwrap();
+        let store = OverlayStore::open(&paths.db_path, &paths.upper_dir).unwrap();
+        store.create_file("notes.txt", 0o100_644).unwrap();
+        store
+            .write_file("notes.txt", 0, b"new ordinary note")
+            .unwrap();
+        let result = commit_overlay(
+            &OverlayCommitOptions {
+                cache_dir,
+                git_dir: fixture.bare_git_dir.clone(),
+                ref_name: "refs/heads/main".into(),
+                message: "overlay with retained report".into(),
+                push: false,
+            },
+            Some(&reader),
+        )
+        .unwrap();
+        assert!(result.commit_oid.is_some());
+        let after = snapshot.get_node(2, "report.bin").unwrap().unwrap();
+        assert_eq!(after, before);
+        assert_eq!(after.size, literal.len() as u64);
+        assert!(after.pointer.is_none());
+        let output = Command::new("git")
+            .arg("--git-dir")
+            .arg(&fixture.bare_git_dir)
+            .args(["show", "refs/heads/main:report.bin"])
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        assert_eq!(output.stdout, literal);
+        native.context.catalog.shutdown().await.unwrap();
     }
 
     #[test]
@@ -2450,13 +2535,16 @@ mod tests {
         store.create_file("new.txt", 0o100_644).unwrap();
         store.write_file("new.txt", 0, b"overlay content").unwrap();
 
-        let result = commit_overlay(&OverlayCommitOptions {
-            cache_dir,
-            git_dir: fixture.bare_git_dir.clone(),
-            ref_name: "refs/heads/main".to_owned(),
-            message: "publish overlay".to_owned(),
-            push: false,
-        })
+        let result = commit_overlay(
+            &OverlayCommitOptions {
+                cache_dir,
+                git_dir: fixture.bare_git_dir.clone(),
+                ref_name: "refs/heads/main".to_owned(),
+                message: "publish overlay".to_owned(),
+                push: false,
+            },
+            None,
+        )
         .unwrap();
 
         let commit_oid = result.commit_oid.as_deref().unwrap();
@@ -2517,13 +2605,16 @@ mod tests {
         store.create_file("new.txt", 0o100_644).unwrap();
         store.write_file("new.txt", 0, b"overlay content").unwrap();
 
-        let committed = commit_overlay(&OverlayCommitOptions {
-            cache_dir: cache_dir.clone(),
-            git_dir: fixture.bare_git_dir.clone(),
-            ref_name: "refs/heads/main".to_owned(),
-            message: "publish overlay".to_owned(),
-            push: false,
-        })
+        let committed = commit_overlay(
+            &OverlayCommitOptions {
+                cache_dir: cache_dir.clone(),
+                git_dir: fixture.bare_git_dir.clone(),
+                ref_name: "refs/heads/main".to_owned(),
+                message: "publish overlay".to_owned(),
+                push: false,
+            },
+            None,
+        )
         .unwrap();
         let commit_oid = committed.commit_oid.unwrap();
         assert_eq!(
@@ -2531,13 +2622,16 @@ mod tests {
             fixture.base_oid
         );
 
-        let pushed = commit_overlay(&OverlayCommitOptions {
-            cache_dir,
-            git_dir: fixture.bare_git_dir.clone(),
-            ref_name: "refs/heads/main".to_owned(),
-            message: "publish existing commit".to_owned(),
-            push: true,
-        })
+        let pushed = commit_overlay(
+            &OverlayCommitOptions {
+                cache_dir,
+                git_dir: fixture.bare_git_dir.clone(),
+                ref_name: "refs/heads/main".to_owned(),
+                message: "publish existing commit".to_owned(),
+                push: true,
+            },
+            None,
+        )
         .unwrap();
 
         assert_eq!(pushed.commit_oid.as_deref(), Some(commit_oid.as_str()));
@@ -2585,13 +2679,16 @@ mod tests {
         store.create_file("new.txt", 0o100_644).unwrap();
         store.write_file("new.txt", 0, b"overlay content").unwrap();
 
-        commit_overlay(&OverlayCommitOptions {
-            cache_dir,
-            git_dir: fixture.bare_git_dir.clone(),
-            ref_name: "refs/heads/main".to_owned(),
-            message: "publish overlay".to_owned(),
-            push: false,
-        })
+        commit_overlay(
+            &OverlayCommitOptions {
+                cache_dir,
+                git_dir: fixture.bare_git_dir.clone(),
+                ref_name: "refs/heads/main".to_owned(),
+                message: "publish overlay".to_owned(),
+                push: false,
+            },
+            None,
+        )
         .unwrap();
 
         assert!(!marker.exists());
@@ -2626,9 +2723,9 @@ mod tests {
             message: "policy edit".into(),
             push: false,
         };
-        let first = commit_overlay(&options).unwrap();
+        let first = commit_overlay(&options, None).unwrap();
         let before = rev_parse(&fixture.bare_git_dir, "refs/heads/main").unwrap();
-        let second = commit_overlay(&options).unwrap();
+        let second = commit_overlay(&options, None).unwrap();
         let reopened = OverlayStore::open(&paths.db_path, &paths.upper_dir).unwrap();
         assert_eq!(
             (
@@ -2669,13 +2766,16 @@ mod tests {
         store
             .write_file("ignored.bin", 0, b"private bytes")
             .unwrap();
-        let result = commit_overlay(&OverlayCommitOptions {
-            cache_dir,
-            git_dir: fixture.bare_git_dir.clone(),
-            ref_name: "refs/heads/main".into(),
-            message: "nothing selected".into(),
-            push: false,
-        })
+        let result = commit_overlay(
+            &OverlayCommitOptions {
+                cache_dir,
+                git_dir: fixture.bare_git_dir.clone(),
+                ref_name: "refs/heads/main".into(),
+                message: "nothing selected".into(),
+                push: false,
+            },
+            None,
+        )
         .unwrap();
         assert_eq!(
             (
@@ -2743,13 +2843,13 @@ mod tests {
         recorded.published_paths = Some(vec!["ignored.bin".into()]);
         write_transaction(&options.cache_dir, &recorded).unwrap();
         assert!(
-            commit_overlay(&options).is_err()
+            commit_overlay(&options, None).is_err()
                 && paths.upper_dir.join("included.txt").exists()
                 && paths.upper_dir.join("ignored.bin").exists()
         );
         recorded.published_paths = correct_scope;
         write_transaction(&options.cache_dir, &recorded).unwrap();
-        let retry = commit_overlay(&options).unwrap();
+        let retry = commit_overlay(&options, None).unwrap();
         assert_eq!(
             (
                 view.seen,
@@ -2786,13 +2886,16 @@ mod tests {
         let mut transaction = read_publish_transactions(&cache_dir).unwrap().remove(0);
         transaction.published_paths = None;
         write_transaction(&cache_dir, &transaction).unwrap();
-        let result = commit_overlay(&OverlayCommitOptions {
-            cache_dir,
-            git_dir: fixture.bare_git_dir,
-            ref_name: "refs/heads/main".into(),
-            message: "unknown cleanup scope".into(),
-            push: false,
-        });
+        let result = commit_overlay(
+            &OverlayCommitOptions {
+                cache_dir,
+                git_dir: fixture.bare_git_dir,
+                ref_name: "refs/heads/main".into(),
+                message: "unknown cleanup scope".into(),
+                push: false,
+            },
+            None,
+        );
         assert!(
             matches!(result, Err(CrabError::CorruptObject { path, .. }) if path == id)
                 && std::fs::read(paths.upper_dir.join("pending.txt")).unwrap()
@@ -2829,13 +2932,16 @@ mod tests {
                 store.create_file(path, 0o100_644).unwrap();
                 store.write_file(path, 0, b"user bytes").unwrap();
             }
-            let result = commit_overlay(&OverlayCommitOptions {
-                cache_dir,
-                git_dir: fixture.bare_git_dir.clone(),
-                ref_name: "refs/heads/main".into(),
-                message: "retain ignored content".into(),
-                push: false,
-            })
+            let result = commit_overlay(
+                &OverlayCommitOptions {
+                    cache_dir,
+                    git_dir: fixture.bare_git_dir.clone(),
+                    ref_name: "refs/heads/main".into(),
+                    message: "retain ignored content".into(),
+                    push: false,
+                },
+                None,
+            )
             .unwrap();
             let retained = store.records().unwrap();
             assert_eq!(
@@ -2883,13 +2989,16 @@ mod tests {
         store.create_file("included.txt", 0o100_644).unwrap();
         store.write_file("included.txt", 0, b"included").unwrap();
 
-        commit_overlay(&OverlayCommitOptions {
-            cache_dir,
-            git_dir: fixture.bare_git_dir.clone(),
-            ref_name: "refs/heads/main".to_owned(),
-            message: "publish overlay".to_owned(),
-            push: false,
-        })
+        commit_overlay(
+            &OverlayCommitOptions {
+                cache_dir,
+                git_dir: fixture.bare_git_dir.clone(),
+                ref_name: "refs/heads/main".to_owned(),
+                message: "publish overlay".to_owned(),
+                push: false,
+            },
+            None,
+        )
         .unwrap();
 
         assert!(!git_tree_contains(
@@ -2926,13 +3035,16 @@ mod tests {
                 missing_remote.to_str().unwrap(),
             ],
         );
-        let err = commit_overlay(&OverlayCommitOptions {
-            cache_dir: cache_dir.clone(),
-            git_dir: fixture.bare_git_dir.clone(),
-            ref_name: "refs/heads/main".to_owned(),
-            message: "publish overlay".to_owned(),
-            push: true,
-        })
+        let err = commit_overlay(
+            &OverlayCommitOptions {
+                cache_dir: cache_dir.clone(),
+                git_dir: fixture.bare_git_dir.clone(),
+                ref_name: "refs/heads/main".to_owned(),
+                message: "publish overlay".to_owned(),
+                push: true,
+            },
+            None,
+        )
         .unwrap_err();
 
         assert!(err.to_string().contains("git push failed"));
@@ -2961,13 +3073,16 @@ mod tests {
             ],
         );
 
-        let result = commit_overlay(&OverlayCommitOptions {
-            cache_dir,
-            git_dir: fixture.bare_git_dir.clone(),
-            ref_name: "refs/heads/main".to_owned(),
-            message: "publish overlay retry".to_owned(),
-            push: true,
-        })
+        let result = commit_overlay(
+            &OverlayCommitOptions {
+                cache_dir,
+                git_dir: fixture.bare_git_dir.clone(),
+                ref_name: "refs/heads/main".to_owned(),
+                message: "publish overlay retry".to_owned(),
+                push: true,
+            },
+            None,
+        )
         .unwrap();
 
         let commit_oid = result.commit_oid.as_deref().unwrap();
@@ -2996,13 +3111,16 @@ mod tests {
         store.create_file("new.txt", 0o100_644).unwrap();
         store.write_file("new.txt", 0, b"overlay content").unwrap();
 
-        let error = commit_overlay(&OverlayCommitOptions {
-            cache_dir: cache_dir.clone(),
-            git_dir: fixture.bare_git_dir.clone(),
-            ref_name: "refs/heads/missing".to_owned(),
-            message: "publish overlay".to_owned(),
-            push: false,
-        })
+        let error = commit_overlay(
+            &OverlayCommitOptions {
+                cache_dir: cache_dir.clone(),
+                git_dir: fixture.bare_git_dir.clone(),
+                ref_name: "refs/heads/missing".to_owned(),
+                message: "publish overlay".to_owned(),
+                push: false,
+            },
+            None,
+        )
         .unwrap_err();
 
         let transactions = read_publish_transactions(&cache_dir).unwrap();
@@ -3053,13 +3171,16 @@ mod tests {
             &records,
         );
 
-        let result = commit_overlay(&OverlayCommitOptions {
-            cache_dir: cache_dir.clone(),
-            git_dir: fixture.bare_git_dir.clone(),
-            ref_name: "refs/heads/main".to_owned(),
-            message: "publish overlay retry".to_owned(),
-            push: true,
-        })
+        let result = commit_overlay(
+            &OverlayCommitOptions {
+                cache_dir: cache_dir.clone(),
+                git_dir: fixture.bare_git_dir.clone(),
+                ref_name: "refs/heads/main".to_owned(),
+                message: "publish overlay retry".to_owned(),
+                push: true,
+            },
+            None,
+        )
         .unwrap();
 
         assert_eq!(result.transaction_id, transaction_id);
@@ -3144,13 +3265,16 @@ mod tests {
                 store.write_file("later.txt", 0, b"later change").unwrap();
             }
 
-            let err = commit_overlay(&OverlayCommitOptions {
-                cache_dir,
-                git_dir: fixture.bare_git_dir.clone(),
-                ref_name: "refs/heads/main".to_owned(),
-                message: "publish changed overlay retry".to_owned(),
-                push: true,
-            })
+            let err = commit_overlay(
+                &OverlayCommitOptions {
+                    cache_dir,
+                    git_dir: fixture.bare_git_dir.clone(),
+                    ref_name: "refs/heads/main".to_owned(),
+                    message: "publish changed overlay retry".to_owned(),
+                    push: true,
+                },
+                None,
+            )
             .unwrap_err();
 
             assert!(err.to_string().contains("base ref moved"));
@@ -3228,13 +3352,16 @@ mod tests {
             .unwrap();
         store.rename("old", "new").unwrap();
 
-        let result = commit_overlay(&OverlayCommitOptions {
-            cache_dir,
-            git_dir: fixture.bare_git_dir.clone(),
-            ref_name: "refs/heads/main".to_owned(),
-            message: "publish renamed directory".to_owned(),
-            push: false,
-        })
+        let result = commit_overlay(
+            &OverlayCommitOptions {
+                cache_dir,
+                git_dir: fixture.bare_git_dir.clone(),
+                ref_name: "refs/heads/main".to_owned(),
+                message: "publish renamed directory".to_owned(),
+                push: false,
+            },
+            None,
+        )
         .unwrap();
 
         assert!(result.overlay_cleaned);
@@ -3320,13 +3447,16 @@ mod tests {
             ])
             .unwrap();
 
-        let result = commit_overlay(&OverlayCommitOptions {
-            cache_dir,
-            git_dir: fixture.bare_git_dir.clone(),
-            ref_name: "refs/heads/main".to_owned(),
-            message: "publish base directory rename".to_owned(),
-            push: false,
-        })
+        let result = commit_overlay(
+            &OverlayCommitOptions {
+                cache_dir,
+                git_dir: fixture.bare_git_dir.clone(),
+                ref_name: "refs/heads/main".to_owned(),
+                message: "publish base directory rename".to_owned(),
+                push: false,
+            },
+            None,
+        )
         .unwrap();
 
         assert!(result.overlay_cleaned);
@@ -3359,13 +3489,16 @@ mod tests {
             .unwrap();
         store.create_file("model.bin", 0o100_755).unwrap();
         store.write_file("model.bin", 0, &content).unwrap();
-        commit_overlay(&OverlayCommitOptions {
-            cache_dir,
-            git_dir: fixture.bare_git_dir.clone(),
-            ref_name: "refs/heads/main".into(),
-            message: "LFS overlay".into(),
-            push: false,
-        })
+        commit_overlay(
+            &OverlayCommitOptions {
+                cache_dir,
+                git_dir: fixture.bare_git_dir.clone(),
+                ref_name: "refs/heads/main".into(),
+                message: "LFS overlay".into(),
+                push: false,
+            },
+            None,
+        )
         .unwrap();
         let blob = git_stdout_bytes(&fixture.bare_git_dir, ["show", "refs/heads/main:model.bin"]);
         let pointer = crab_git::LfsPointer::parse(&blob).unwrap();
@@ -3404,13 +3537,16 @@ mod tests {
             store.create_file(path, 0o100_644).unwrap();
             store.write_file(path, 0, bytes).unwrap();
         }
-        commit_overlay(&OverlayCommitOptions {
-            cache_dir,
-            git_dir: fixture.bare_git_dir.clone(),
-            ref_name: "refs/heads/main".into(),
-            message: "mixed content".into(),
-            push: false,
-        })
+        commit_overlay(
+            &OverlayCommitOptions {
+                cache_dir,
+                git_dir: fixture.bare_git_dir.clone(),
+                ref_name: "refs/heads/main".into(),
+                message: "mixed content".into(),
+                push: false,
+            },
+            None,
+        )
         .unwrap();
         let blob = |path| git_stdout_bytes(&fixture.bare_git_dir, ["show", path]);
         assert!(
@@ -3437,13 +3573,16 @@ mod tests {
             store.create_file(path, 0o100_644).unwrap();
             store.write_file(path, 0, bytes).unwrap();
         }
-        let result = commit_overlay(&OverlayCommitOptions {
-            cache_dir,
-            git_dir: fixture.bare_git_dir.clone(),
-            ref_name: "refs/heads/main".into(),
-            message: "unsupported extension".into(),
-            push: false,
-        });
+        let result = commit_overlay(
+            &OverlayCommitOptions {
+                cache_dir,
+                git_dir: fixture.bare_git_dir.clone(),
+                ref_name: "refs/heads/main".into(),
+                message: "unsupported extension".into(),
+                push: false,
+            },
+            None,
+        );
         assert!(
             matches!(result, Err(CrabError::Configuration { .. }))
                 && rev_parse(&fixture.bare_git_dir, "refs/heads/main").unwrap() == fixture.base_oid
@@ -3476,13 +3615,16 @@ mod tests {
         store.write_file("models/model.bin", 0, &content).unwrap();
         store.set_mode("models/model.bin", 0o100_755).unwrap();
 
-        let result = commit_overlay(&OverlayCommitOptions {
-            cache_dir,
-            git_dir: fixture.bare_git_dir.clone(),
-            ref_name: "refs/heads/main".to_owned(),
-            message: "publish overlay".to_owned(),
-            push: false,
-        })
+        let result = commit_overlay(
+            &OverlayCommitOptions {
+                cache_dir,
+                git_dir: fixture.bare_git_dir.clone(),
+                ref_name: "refs/heads/main".to_owned(),
+                message: "publish overlay".to_owned(),
+                push: false,
+            },
+            None,
+        )
         .unwrap();
 
         assert!(result.overlay_cleaned);
@@ -3553,13 +3695,16 @@ mod tests {
         store.create_file("models/model.bin", 0o100_755).unwrap();
         store.write_file("models/model.bin", 0, &content).unwrap();
 
-        let result = commit_overlay(&OverlayCommitOptions {
-            cache_dir,
-            git_dir: fixture.bare_git_dir.clone(),
-            ref_name: "refs/heads/main".to_owned(),
-            message: "publish stable attrs overlay".to_owned(),
-            push: false,
-        })
+        let result = commit_overlay(
+            &OverlayCommitOptions {
+                cache_dir,
+                git_dir: fixture.bare_git_dir.clone(),
+                ref_name: "refs/heads/main".to_owned(),
+                message: "publish stable attrs overlay".to_owned(),
+                push: false,
+            },
+            None,
+        )
         .unwrap();
 
         assert!(result.overlay_cleaned);
@@ -3610,13 +3755,16 @@ mod tests {
             .create_symlink("nested/link.txt", "../base.txt", 0o777)
             .unwrap();
 
-        let result = commit_overlay(&OverlayCommitOptions {
-            cache_dir,
-            git_dir: fixture.bare_git_dir.clone(),
-            ref_name: "refs/heads/main".to_owned(),
-            message: "publish symlink".to_owned(),
-            push: false,
-        })
+        let result = commit_overlay(
+            &OverlayCommitOptions {
+                cache_dir,
+                git_dir: fixture.bare_git_dir.clone(),
+                ref_name: "refs/heads/main".to_owned(),
+                message: "publish symlink".to_owned(),
+                push: false,
+            },
+            None,
+        )
         .unwrap();
 
         assert!(result.overlay_cleaned);
@@ -3652,13 +3800,16 @@ mod tests {
         store.write_file("new.txt", 0, b"overlay content").unwrap();
         fixture.advance_main("remote change");
 
-        let err = commit_overlay(&OverlayCommitOptions {
-            cache_dir,
-            git_dir: fixture.bare_git_dir.clone(),
-            ref_name: "refs/heads/main".to_owned(),
-            message: "publish overlay".to_owned(),
-            push: false,
-        })
+        let err = commit_overlay(
+            &OverlayCommitOptions {
+                cache_dir,
+                git_dir: fixture.bare_git_dir.clone(),
+                ref_name: "refs/heads/main".to_owned(),
+                message: "publish overlay".to_owned(),
+                push: false,
+            },
+            None,
+        )
         .unwrap_err();
 
         assert!(err.to_string().contains("base ref moved"));
