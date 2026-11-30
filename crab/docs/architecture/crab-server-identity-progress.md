@@ -104,12 +104,34 @@ link requests already denied it. The correction reuses the existing qualified
 provisioning check for listing, performs no provider request, and propagates
 authority/storage failures. Its new HTTP/native regression covers deactivation,
 reactivation, the independent parent session, unchanged bindings and corrupt
-policy refusal. This successor still requires execution.
+policy refusal. This regression passed in the third artifact run.
+
+The third run froze `ddb0d2d468d` and the same 6,134 source/bundle inputs.
+Combined library test construction passed in **273.664s** and the server CLI
+test build in **162.985s**. Its fresh exact Rust exporter passed and reproduced
+the canonical contracts byte for byte. The server test executable SHA-256 is
+`81c063fdddce7dfa0101ce9c5fdec97b30f0108d7092050d77ed8c56c9a4d933`.
+All **918 executed ordinary cases passed**, including **180 auth cases**;
+the required browser phase then recorded five passes and two failures. The
+combined result was **923 passed, two failed and 60 ignored** across **985
+unique selections**. Source and embedded inputs remained unchanged.
+
+The passing browsers include member grant/write/revoke, private issue views,
+fresh-OIDC/GitHub linking/sign-in/native write, Project conflict/exact retry and
+cross-account repository transfer. Organization consent still clicked People
+before the post-callback session check completed. Team grant/revocation reached
+the saved Admin role but its fixture treated the current Radix combobox as an
+HTML select. The successors wait for the actual navigation/form state and use
+the existing accessible select helper. Consent/privacy and the Admin grant,
+Write downgrade and revocation effects remain required; no authorization rule
+changes. The normal
+product build was skipped while these browser fixtures failed.
 
 The next combined gate rebuilds the current artifact, runs its canonical Rust
 exporter and repeats all selected native owners. Seven sequential embedded
-browser journeys add team grant/revocation and cross-account repository transfer
-to the five above. Independent ordinary test processes use isolated storage,
+browser journeys run before the ordinary matrix so fixture failures stop that
+attempt early. They include team grant/revocation and cross-account repository
+transfer. Independent ordinary test processes use isolated storage,
 temporary roots and ephemeral listeners; builds and browsers remain sequential.
 The persistent CI browser gate requires all seven exact tests and retains
 per-case log/binary hashes. Current-source execution and the final normal

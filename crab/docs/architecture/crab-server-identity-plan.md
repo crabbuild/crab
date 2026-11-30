@@ -14,12 +14,13 @@ still open; neither Phase 1 completion nor enterprise support is established.
 Tenant-owned login, scoped SCIM and managed service delivery remain later work.
 
 The bootstrap test build and canonical Rust contract export passed. The latest
-combined run at `4a15d5a5b77` recorded 919 passing, three failing and 62 ignored
-cases across 984 unique selections. Four native browser journeys passed,
-including fresh-OIDC-to-GitHub linking/sign-in/native write and Project exact
-retry/history. Remaining fixture corrections preserve catalog denial, the
-qualified SCIM contract and actual organization navigation. A separate correction
-makes the own-identity list honor the same qualified SCIM eligibility as login.
+combined run at `ddb0d2d468d` recorded 923 passing, two failing and 60 ignored
+cases across 985 unique selections. All 918 executed ordinary cases passed,
+including 180 auth cases. Five native browser journeys passed, including fresh
+OIDC proof with GitHub linking/sign-in/native write, Project exact retry/history and
+cross-account repository transfer. Remaining browser corrections wait for the
+actual organization page and operate the current accessible team-role combobox.
+The own-identity list's qualified SCIM eligibility regression passed.
 The integrated UI successor passed 58 focused mocked-HTTP browser cases, 25 units,
 typecheck, formatting and its production build. The next native gate requires
 seven browser journeys, fresh canonical export and the normal product build.

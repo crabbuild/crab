@@ -1831,6 +1831,7 @@ async fn native_browser_invitation_consent_and_removed_member_privacy() {
     let root = format!("{}/-/organizations/{id}", h.origin);
     owner.run(&["open", &root]).await;
     owner.sign_in().await;
+    owner.run(&["wait", "nav[aria-label='Organization']"]).await;
     owner
         .run(&[
             "find", "role", "link", "click", "--name", "People", "--exact",
@@ -1848,6 +1849,7 @@ async fn native_browser_invitation_consent_and_removed_member_privacy() {
         .await;
     invitee.sign_in().await;
     invitee.run(&["wait", "--text", "Public profile"]).await;
+    invitee.run(&["wait", "#profile-handle"]).await;
     invitee
         .run(&["find", "label", "Username", "fill", "bob-qualification"])
         .await;
@@ -1879,6 +1881,12 @@ async fn native_browser_invitation_consent_and_removed_member_privacy() {
         .await;
     owner
         .run(&[
+            "wait",
+            "nav[aria-label='Organization people'] a[aria-current='page'][href$='?tab=invitations']",
+        ])
+        .await;
+    owner
+        .run(&[
             "find",
             "role",
             "button",
@@ -1887,6 +1895,9 @@ async fn native_browser_invitation_consent_and_removed_member_privacy() {
             "Invite member",
             "--exact",
         ])
+        .await;
+    owner
+        .run(&["wait", "[role='dialog'] #invite-username"])
         .await;
     owner
         .run(&["find", "label", "Username", "fill", "bob-qualification"])
@@ -1968,6 +1979,9 @@ async fn native_browser_invitation_consent_and_removed_member_privacy() {
             "View organization",
             "--exact",
         ])
+        .await;
+    invitee
+        .run(&["wait", "nav[aria-label='Organization']"])
         .await;
     invitee
         .run(&[
