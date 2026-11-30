@@ -6,7 +6,34 @@ Contract: [identity design](crab-server-identity.md).
 Execution: [phased plan](crab-server-identity-plan.md).
 
 Current working tree: **implementation in progress; not deployable or qualified
-for enterprise support**. Canonical catalog grants, ownership, import authority
+for enterprise support**.
+
+After resolving `crab-v2` through `6e979d2aa35`, the combined server/CLI/LFS
+library test build passed in 378.827s at merge `78828227478`. Its finite selected
+run recorded **453 passed, 19 failed and 30 ignored**. The actual native member
+editor browser journey passed in 15.996s; CLI/LFS, local replica tests, credential
+retirement, retained import, notification/email/watch and Project cases passed.
+The executable SHA-256 is
+`ce99a1a97a0e4a848e2833a97392ae6328a3bc1c0170d3c860d0ea959d3c01b4`.
+These are exact-snapshot receipts, not current-source qualification.
+
+Applied successors keep a separate real-login administrator while tested actors
+remain readers/writers; use the supported search query; inspect raw JSON so a
+null reservation tombstone survives the RPC boundary; reserve queue publication
+intent before testing order fences; preserve the resource certificate's saved
+operator reason; and use account UUIDs in the download fixture. A tenant Git
+fixture now uses the nonempty storage root required by both deployed validators.
+The wrong-client flow test checks actual durable bytes/ETag without trying to
+qualify a second provider over the original source. The fresh quarantine path now runs its existing empty resource initializer
+after capsule ownership and before Git publication. New native regressions cover
+its exact interrupted first pass and retained-lock refusal without rewriting
+source. Session and identity-marker readers/CAS writers now share 128KiB/32KiB
+serialized budgets; both initial records are checked before any durable write.
+Codec regressions cover accepted UTF8/escaped groups, Git-token cleanup and
+oversized-write refusal without orphan records. These corrections require a
+rebuilt run. A normal product
+binary build and remaining ignored deployment qualification remain open.
+ Canonical catalog grants, ownership, import authority
 and retained-state preparation are implemented. Serving refuses unprepared
 retained identities rather than copying them during login.
 

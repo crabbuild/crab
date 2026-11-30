@@ -7,6 +7,7 @@ use url::Url;
 mod account_ids;
 mod flows;
 mod import;
+mod session_bounds;
 mod session_reads;
 
 #[tokio::test]

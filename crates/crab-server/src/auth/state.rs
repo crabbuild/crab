@@ -12,6 +12,20 @@ use openidconnect::{Nonce, PkceCodeVerifier};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+pub(super) const SESSION_BYTES: u64 = 128 * 1024;
+pub(super) const MARKER_BYTES: u64 = 32 * 1024;
+
+pub(super) fn bounded_record<T: serde::Serialize>(
+    record: &T,
+    limit: u64,
+) -> Result<Bytes, AuthError> {
+    let bytes = serde_json::to_vec(record)?;
+    if bytes.len() as u64 > limit {
+        return Err(AuthError::Invalid);
+    }
+    Ok(Bytes::from(bytes))
+}
+
 pub(crate) struct GroupEvidence(Arc<VerifiedSession>);
 
 impl GroupEvidence {
@@ -196,15 +210,19 @@ impl Authentication {
             expires_at: session.expires_at,
             git_tokens: Vec::new(),
         };
+        // Validate both envelopes before the first durable write; an oversized
+        // parent must not leave a marker that no session reader can complete.
+        let record_bytes = bounded_record(&record, SESSION_BYTES)?;
+        let marker_bytes = bounded_record(&marker, MARKER_BYTES)?;
         state
             .store
-            .create_strict(&marker_path, Bytes::from(serde_json::to_vec(&marker)?))
+            .create_strict(&marker_path, marker_bytes)
             .await?;
         if let Err(error) = state
             .store
             .create_strict(
                 &state.path("account-sessions", &session.session_key),
-                Bytes::from(serde_json::to_vec(&record)?),
+                record_bytes,
             )
             .await
         {
@@ -216,7 +234,7 @@ impl Authentication {
         let verified = async {
             let (body, _) = state
                 .store
-                .get_with_etag_bounded(&marker_path, 8 * 1024)
+                .get_with_etag_bounded(&marker_path, MARKER_BYTES)
                 .await?;
             let current: IdentitySessionMarker = serde_json::from_slice(&body)?;
             if current.schema_version != 3
@@ -310,7 +328,11 @@ impl Authentication {
         let path = state.path("account-sessions", &session_key);
         let mut stored = None;
         for attempt in 0..STATE_CAS_ATTEMPTS {
-            let (body, etag) = match state.store.get_with_etag_bounded(&path, 64 * 1024).await {
+            let (body, etag) = match state
+                .store
+                .get_with_etag_bounded(&path, SESSION_BYTES)
+                .await
+            {
                 Ok(value) => value,
                 Err(StorageError::NotFound { .. }) => break,
                 Err(error) => return Err(error.into()),
@@ -324,7 +346,7 @@ impl Authentication {
             record.expires_at = 0;
             match state
                 .store
-                .update(&path, Bytes::from(serde_json::to_vec(&record)?), etag)
+                .update(&path, bounded_record(&record, SESSION_BYTES)?, etag)
                 .await
             {
                 Ok(_) => {
@@ -353,7 +375,7 @@ impl Authentication {
             // so a failed deletion can resume through the identity marker.
             state
                 .store
-                .put_overwrite(&marker_path, Bytes::from(serde_json::to_vec(&marker)?))
+                .put_overwrite(&marker_path, bounded_record(&marker, MARKER_BYTES)?)
                 .await?;
             state.delete_if_present(&path).await?;
             state.cleanup_marker(&marker, &marker_path).await?;
@@ -386,7 +408,7 @@ impl Authentication {
             let meta = meta?;
             let (body, etag) = match state
                 .store
-                .get_with_etag_bounded(&meta.location, 8 * 1024)
+                .get_with_etag_bounded(&meta.location, MARKER_BYTES)
                 .await
             {
                 Ok(value) => value,
@@ -408,16 +430,12 @@ impl Authentication {
             marker.expires_at = 0;
             state
                 .store
-                .update(
-                    &meta.location,
-                    Bytes::from(serde_json::to_vec(&marker)?),
-                    etag,
-                )
+                .update(&meta.location, bounded_record(&marker, MARKER_BYTES)?, etag)
                 .await?;
             let parent_path = state.path("account-sessions", &marker.session_key);
             match state
                 .store
-                .get_with_etag_bounded(&parent_path, 64 * 1024)
+                .get_with_etag_bounded(&parent_path, SESSION_BYTES)
                 .await
             {
                 Ok((body, _)) => {
@@ -508,7 +526,9 @@ impl AuthState {
         cached_paths: Option<(ObjectPath, ObjectPath, ObjectPath)>,
     ) -> Option<Arc<VerifiedSession>> {
         let session_path = self.path("account-sessions", &session_key);
-        let record = self.store.get_with_etag_bounded(&session_path, 64 * 1024);
+        let record = self
+            .store
+            .get_with_etag_bounded(&session_path, SESSION_BYTES);
         let cached = async {
             let paths = cached_paths.as_ref()?;
             self.read_session_authority(paths).await
@@ -579,7 +599,7 @@ impl AuthState {
         super::accounts::ProvisioningState,
     )> {
         let (marker, account, provisioning) = tokio::join!(
-            self.store.get_with_etag_bounded(marker_path, 8 * 1024),
+            self.store.get_with_etag_bounded(marker_path, MARKER_BYTES),
             self.read_account(account_path),
             self.read_provisioning(provisioning_path),
         );

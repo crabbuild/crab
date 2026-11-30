@@ -315,12 +315,13 @@ async fn browser_delivery_reuses_both_readers_and_rechecks_the_issuing_session()
             url.query().unwrap()
         ));
     }
+    let alice_account = h.json("/api/session", &alice).await["account"].clone();
     let members = h.json("/api/repos/team/private/members", &alice).await;
     let alice_member = members["members"]
         .as_array()
         .unwrap()
         .iter()
-        .find(|member| member["subject"] == "alice-id")
+        .find(|member| member["account"] == alice_account)
         .unwrap();
     h.write(reqwest::Method::PUT, "/api/repos/team/private/members", &alice,
         serde_json::json!({"expected_revision": members["revision"], "members": [alice_member], "groups": members["groups"]}))

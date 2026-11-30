@@ -482,6 +482,16 @@ pub(super) async fn open_destination(
         .initialize_git(record, &snapshot.default_branch, true)
         .await
         .map_err(ImportError::Catalog)?;
+    // Receive checks locks before committing the first ref. Prepare only this
+    // unpublished reservation after its capsule root owns the prefix; retained
+    // lock state still requires explicit drained preparation.
+    crate::server::identity_preparation::resources::initialize_repository(
+        catalog,
+        record.id,
+        RepositoryApplicationState::GitImportPending,
+    )
+    .await
+    .map_err(ImportError::Setup)?;
     crate::repository::catalog::materialize_record(catalog, record)
         .await
         .map(Arc::new)

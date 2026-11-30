@@ -67,21 +67,8 @@ impl Fixture {
         git::push_review_branches(source.path(), remote.as_str()).await;
         let other_account = h.account_id("bob-id").await;
         assert_ne!(account, other_account);
-        let repository = h
-            .server
-            .repositories
-            .get(&("team".into(), "private".into()))
-            .unwrap();
-        let mut members = repository.config.members.clone();
-        for member in &mut members {
-            member.access = RepositoryAccess::Read;
-        }
-        h.server
-            .catalog()
-            .unwrap()
-            .set_members("team", "private", members, true)
-            .await
-            .unwrap();
+        h.set_participant_access(&[account, other_account], RepositoryAccess::Read)
+            .await;
         // Controlled durable aliases test authority, not live provider linking.
         let alias = stored_session(
             &h,
@@ -259,21 +246,12 @@ async fn pending_review_alias_recovery_is_account_scoped_and_published_once() {
 
 async fn publication_fixture() -> Fixture {
     let f = Fixture::new().await;
-    let repo =
-        f.h.server
-            .repositories
-            .get(&("team".into(), "private".into()))
-            .unwrap();
-    let mut members = repo.config.members.clone();
-    for member in &mut members {
-        member.access = RepositoryAccess::Write;
-    }
-    f.h.server
-        .catalog()
-        .unwrap()
-        .set_members("team", "private", members, true)
-        .await
-        .unwrap();
+    let participants = [
+        f.h.account_id("alice-id").await,
+        f.h.account_id("bob-id").await,
+    ];
+    f.h.set_participant_access(&participants, RepositoryAccess::Write)
+        .await;
     let token = write(
         &f.h,
         &f.original,

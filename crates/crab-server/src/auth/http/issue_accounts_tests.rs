@@ -34,21 +34,8 @@ async fn issue_and_comment_http_self_permissions_follow_accounts_and_preserve_hi
     let identity = principal.identity().unwrap();
     let other_account = h.account_id("bob-id").await;
     assert_ne!(account, other_account);
-    let repository = h
-        .server
-        .repositories
-        .get(&("team".into(), "private".into()))
-        .unwrap();
-    let mut members = repository.config.members.clone();
-    for member in &mut members {
-        member.access = RepositoryAccess::Read;
-    }
-    h.server
-        .catalog()
-        .unwrap()
-        .set_members("team", "private", members, true)
-        .await
-        .unwrap();
+    h.set_participant_access(&[account, other_account], RepositoryAccess::Read)
+        .await;
     let path = "/api/repos/team/private/issues";
     let input = json!({"request_id":Uuid::now_v7(),"title":"Account-owned discussion","body":"Original issue"});
     let first: Value = h

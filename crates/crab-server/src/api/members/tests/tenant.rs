@@ -697,7 +697,15 @@ async fn an_ineligible_direct_admin_retains_only_anonymous_public_reads() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn removing_a_reviewers_tenant_eligibility_blocks_an_independently_authorized_merger() {
-    let h = Harness::new(false).await;
+    // Catalog installation rematerializes Git's global GC domain from this root.
+    // Deployed storage roots are nonempty; a bucket-root fixture yields "/.crab".
+    let h = Harness::new_with_store_and_prefix(
+        false,
+        false,
+        Store::new(Arc::new(object_store::memory::InMemory::new())),
+        "tenant-reviewer",
+    )
+    .await;
     let alice_cookie = h.login().await;
     let (organization, alice, bob) = bootstrap(&h).await;
     let repository = h.server.repositories.values()[0].clone();

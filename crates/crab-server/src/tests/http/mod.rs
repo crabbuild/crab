@@ -160,6 +160,60 @@ impl Harness {
         }
     }
 
+    /// Changes tested participants without making either the required administrator.
+    pub(crate) async fn set_participant_access(
+        &self,
+        participants: &[Uuid],
+        access: crate::RepositoryAccess,
+    ) {
+        // Verify a separate account through the real login path. The tested
+        // author and collision account must stay Read/Write, not gain Admin.
+        let previous = {
+            let mut claims = self.provider.claims.lock().await;
+            let previous = claims.clone();
+            claims.insert(
+                "sub".into(),
+                serde_json::json!("fixture-roster-administrator"),
+            );
+            claims.insert(
+                "preferred_username".into(),
+                serde_json::json!("Fixture administrator"),
+            );
+            claims.insert("groups".into(), serde_json::json!([]));
+            previous
+        };
+        let cookie = self.login().await;
+        *self.provider.claims.lock().await = previous;
+        let session = self.json("/api/session", &cookie).await;
+        let administrator: Uuid = serde_json::from_value(session["account"].clone()).unwrap();
+        assert!(!participants.contains(&administrator));
+        let catalog = self.server.catalog().unwrap();
+        // A later Read→Write setup must preserve this administrator rather
+        // than replacing the roster from the routing config's older snapshot.
+        let mut members = catalog.membership("team", "private").await.unwrap().members;
+        assert!(
+            participants
+                .iter()
+                .all(|id| members.iter().any(|member| member.account == *id))
+        );
+        for member in &mut members {
+            if participants.contains(&member.account) {
+                member.access = access;
+            }
+        }
+        if !members.iter().any(|member| member.account == administrator) {
+            members.push(crate::RepositoryMember {
+                account: administrator,
+                name: "Fixture administrator".into(),
+                access: crate::RepositoryAccess::Admin,
+            });
+        }
+        catalog
+            .set_members("team", "private", members, true)
+            .await
+            .unwrap();
+    }
+
     pub(crate) async fn deliver_notifications(&self, owner: &str, name: &str) {
         let repo = self
             .server

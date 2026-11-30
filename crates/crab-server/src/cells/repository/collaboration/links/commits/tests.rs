@@ -54,7 +54,7 @@ async fn snapshot(
     cell: &RepositoryCell,
     plan: &str,
 ) -> (
-    Option<serde_json::Value>,
+    Option<String>,
     Vec<(String, String)>,
     Option<ActorAuthority>,
 ) {
@@ -90,13 +90,15 @@ impl Read for Inspect {
     const ID: u32 = 66614;
     type Input = String;
     type Output = (
-        Option<serde_json::Value>,
+        Option<String>,
         Vec<(String, String)>,
         Option<ActorAuthority>,
     );
     fn execute(context: &mut Transaction<'_>, plan: String) -> Result<Self::Output> {
         Ok((
-            context.document(&job_key(&plan))?,
+            // Option<Value> loses a null tombstone across the RPC JSON boundary.
+            // Raw JSON distinguishes permanent reservation from a missing record.
+            context.raw_document(&job_key(&plan))?,
             documents::<String>(context, PENDING)?,
             actors::authority(context, &ActorAddress::CommitPublication { plan }).ok(),
         ))
@@ -182,12 +184,13 @@ async fn commit_job_keeps_raw_provenance_and_canonical_owner_across_alias_retry_
         .await
         .unwrap();
     let stored = snapshot(&cell, &input.publication.plan).await;
+    let raw: serde_json::Value = serde_json::from_str(stored.0.as_ref().unwrap()).unwrap();
     assert_eq!(
-        stored.0.as_ref().unwrap()["reservation"]["actor"],
+        raw["reservation"]["actor"],
         serde_json::to_value(&input.actor.attribution).unwrap()
     );
     assert_eq!(
-        stored.0.as_ref().unwrap()["reservation"]["issues"],
+        raw["reservation"]["issues"],
         serde_json::json!({"1":"b".repeat(40),"2":"a".repeat(40)})
     );
     let mut alias = input.clone();
@@ -285,7 +288,7 @@ async fn commit_job_keeps_raw_provenance_and_canonical_owner_across_alias_retry_
     assert_eq!(closing.authority, input.actor.authority);
     assert_eq!(closing.event.actor, input.actor.attribution);
     let retired = snapshot(&cell, &input.publication.plan).await;
-    assert_eq!(retired, (Some(serde_json::Value::Null), vec![], None));
+    assert_eq!(retired, (Some("null".into()), vec![], None));
     assert!(
         !cell
             .client
@@ -415,7 +418,7 @@ async fn expired_uncommitted_plan_is_permanently_inert_after_companion_collectio
         .unwrap();
     assert_eq!(
         snapshot(&cell, &plan).await,
-        (Some(serde_json::Value::Null), vec![], None)
+        (Some("null".into()), vec![], None)
     );
     assert!(
         !cell

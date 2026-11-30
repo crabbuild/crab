@@ -18,6 +18,7 @@ use tokio_util::sync::CancellationToken;
 mod members;
 mod mirror;
 mod native;
+mod preparation;
 mod xet;
 
 #[tokio::test(flavor = "multi_thread")]

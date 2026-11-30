@@ -57,7 +57,7 @@ async fn repository_browse_cursor_follows_account_alias_and_refuses_identical_pr
     let original = h.login().await;
     h.add_repository("cursor-extra").await;
     let (alias, foreign) = aliases(&h, &original, "repository-cursor").await;
-    let path = "/api/repos?owner=team&limit=1&q=sort%3Aname-asc";
+    let path = "/api/repos?limit=1&q=sort%3Aname-asc";
     let first = h.json(path, &original).await;
     let cursor = first["next"].as_str().unwrap();
     let continued = format!("{path}&after={cursor}");

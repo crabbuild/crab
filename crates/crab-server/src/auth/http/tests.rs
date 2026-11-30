@@ -401,26 +401,50 @@ async fn shared_flow_cannot_exchange_a_code_through_another_replicas_login_clien
         let store =
             crab_storage::Store::new(std::sync::Arc::new(object_store::memory::InMemory::new()));
         let original = Harness::new_with_store(github, github, store.clone()).await;
-        let replacement = Harness::new_with_store(github, github, store).await;
-        let (callback, cookie) = original.start_login().await;
-        let url = url::Url::parse(&callback).unwrap();
-        let wrong_callback = format!(
-            "{}/auth/callback?{}",
-            replacement.origin,
-            url.query().unwrap()
-        );
-        let response = replacement
-            .http
-            .get(&wrong_callback)
-            .header(header::COOKIE, &cookie)
-            .send()
+        let auth = original.server.auth.as_ref().unwrap();
+        let mut config = auth.config.clone();
+        config.client_id.push_str("-replacement");
+        // This probes the durable guard, not a second deployable source. A
+        // different client cannot certify the original resource namespace.
+        let secret_file = config.client_secret_file.as_ref().map(|_| {
+            let file = tempfile::NamedTempFile::new().unwrap();
+            std::fs::write(file.path(), "fixture-only-secret\r\n").unwrap();
+            file
+        });
+        config.client_secret_file = secret_file.as_ref().map(|file| file.path().to_owned());
+        let catalog = original.server.catalog().unwrap();
+        let replacement = super::super::Authentication::new(config, catalog.root())
             .await
             .unwrap();
-        assert_eq!(
-            response.headers()[header::LOCATION],
-            "/?auth_error=sign_in_failed"
-        );
-        assert_eq!(replacement.provider.exchanges.load(Ordering::SeqCst), 0);
+        let (callback, cookie) = original.start_login().await;
+        let url = url::Url::parse(&callback).unwrap();
+        let state = url
+            .query_pairs()
+            .find(|(name, _)| name == "state")
+            .map(|(_, value)| value.into_owned())
+            .unwrap();
+        let key = super::super::key(&state);
+        let path = auth.state.path("flows", &key);
+        let (before, etag) = auth
+            .state
+            .store
+            .get_with_etag_bounded(&path, 64 * 1024)
+            .await
+            .unwrap();
+        let before = blake3::hash(&before);
+        assert!(matches!(
+            replacement.take_flow(key).await,
+            Err(super::super::AuthError::Invalid)
+        ));
+        let (after, current_etag) = auth
+            .state
+            .store
+            .get_with_etag_bounded(&path, 64 * 1024)
+            .await
+            .unwrap();
+        assert_eq!(blake3::hash(&after), before);
+        assert_eq!(current_etag, etag);
+        assert_eq!(original.provider.exchanges.load(Ordering::SeqCst), 0);
         let response = original
             .http
             .get(callback)
@@ -444,7 +468,6 @@ async fn shared_flow_cannot_exchange_a_code_through_another_replicas_login_clien
             true
         );
         assert_eq!(original.provider.exchanges.load(Ordering::SeqCst), 1);
-        replacement.close().await;
         original.close().await;
     }
 }

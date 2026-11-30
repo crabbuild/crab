@@ -134,16 +134,8 @@ async fn private_http_actor_preparation_validates_original_accounts_and_keeps_ag
         .repositories
         .get(&("team".into(), "private".into()))
         .unwrap();
-    let mut members = repo.config.members.clone();
-    for member in &mut members {
-        member.access = RepositoryAccess::Read;
-    }
-    h.server
-        .catalog()
-        .unwrap()
-        .set_members("team", "private", members, true)
-        .await
-        .unwrap();
+    h.set_participant_access(&[account, other], RepositoryAccess::Read)
+        .await;
     let issue:Value=h.write(Method::POST,"/api/repos/team/private/issues",&cookie,json!({"request_id":Uuid::now_v7(),"title":"Retained account-owned issue","body":"Original retained body"})).await.error_for_status().unwrap().json().await.unwrap();
     let cell = app::repository_cell(&h.server, &repo).unwrap();
     let created = cell

@@ -519,6 +519,24 @@ mod tests {
             })
         };
 
+        let reserve = async |merge: &PullMerge| {
+            cell.client
+                .command::<super::super::super::merge::ReservePullMerge>(
+                    &cell.target,
+                    crate::app::mutation_identity().unwrap(),
+                    crate::cells::repository::ReservePullMergeInput {
+                        pull: 2,
+                        merge: merge.clone(),
+                    },
+                )
+                .await
+                .unwrap()
+                .output
+        };
+        assert!(matches!(
+            reserve(&merge).await,
+            crate::cells::repository::ReservePullMergeOutcome::Reserved(_)
+        ));
         assert!(matches!(
             transition(PullMergeTransition::Begin, &merge).await,
             TransitionPullMergeOutcome::Applied(_)
@@ -541,6 +559,12 @@ mod tests {
             ..merge
         };
 
+        // Capture the stale worker's real immutable intent before changing
+        // queue order; Begin must refuse order drift, not a missing reservation.
+        assert!(matches!(
+            reserve(&stale).await,
+            crate::cells::repository::ReservePullMergeOutcome::Reserved(_)
+        ));
         assert!(matches!(edit(prioritize(1, request)).await, Outcome::Saved));
         assert!(matches!(
             edit(prioritize(2, Uuid::now_v7())).await,

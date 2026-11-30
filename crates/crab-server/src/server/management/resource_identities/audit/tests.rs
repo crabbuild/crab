@@ -16,7 +16,7 @@ const RESOURCES: &str = "/internal/identities/resources/certificate";
 
 async fn call(h: &Harness, method: &str, path: &str, input: Value) -> Value {
     let (status, body) = request(&h.server, method, path, input).await;
-    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(status, StatusCode::OK, "{method} {path}: {body}");
     body
 }
 fn binding(h: &Harness) -> String {
@@ -340,7 +340,7 @@ async fn tagged_local_cli_audits_prepare_under_oidc_without_enrolling_a_local_ac
         if resources["phase"]["state"] == "complete" {
             break;
         }
-        resources = call(&h,"PUT",RESOURCES,json!({"expected_source":resources::source(&h.server).unwrap(),"expected_revision":resources["revision"],"actor":alice,"reason":"Qualify every current identity domain","writers_drained":true,"action":"advance"})).await;
+        resources = call(&h,"PUT",RESOURCES,json!({"expected_source":resources::source(&h.server).unwrap(),"expected_revision":resources["revision"],"actor":alice,"reason":resources["reason"],"writers_drained":true,"action":"advance"})).await;
     }
     assert_eq!(resources["phase"]["state"], "complete");
     assert!(h.server.preparation.ready());

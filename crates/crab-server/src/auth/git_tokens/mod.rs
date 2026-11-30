@@ -1,3 +1,4 @@
+use super::state::{SESSION_BYTES, bounded_record};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 
 use super::{
@@ -238,7 +239,7 @@ impl Authentication {
         for _ in 0..STATE_CAS_ATTEMPTS {
             let (body, etag) = state
                 .store
-                .get_with_etag_bounded(&path, 64 * 1024)
+                .get_with_etag_bounded(&path, SESSION_BYTES)
                 .await
                 .map_err(|error| match error {
                     StorageError::NotFound { .. } => AuthError::Invalid,
@@ -261,7 +262,7 @@ impl Authentication {
             session.git_tokens.push(token_key);
             match state
                 .store
-                .update(&path, Bytes::from(serde_json::to_vec(&session)?), etag)
+                .update(&path, bounded_record(&session, SESSION_BYTES)?, etag)
                 .await
             {
                 Ok(_) => return Ok(()),
@@ -279,7 +280,7 @@ impl Authentication {
         for _ in 0..STATE_CAS_ATTEMPTS {
             let (body, etag) = state
                 .store
-                .get_with_etag_bounded(&session_path, 64 * 1024)
+                .get_with_etag_bounded(&session_path, SESSION_BYTES)
                 .await
                 .map_err(|error| match error {
                     StorageError::NotFound { .. } => AuthError::Invalid,
@@ -292,11 +293,7 @@ impl Authentication {
             let keys = std::mem::take(&mut stored.git_tokens);
             match state
                 .store
-                .update(
-                    &session_path,
-                    Bytes::from(serde_json::to_vec(&stored)?),
-                    etag,
-                )
+                .update(&session_path, bounded_record(&stored, SESSION_BYTES)?, etag)
                 .await
             {
                 Ok(_) => {
