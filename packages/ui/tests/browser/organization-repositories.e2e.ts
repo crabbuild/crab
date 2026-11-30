@@ -691,6 +691,28 @@ test("a personal fork keeps its job scope across reload and resume", async ({
   await expect(defaultBranch).not.toBeChecked();
   await defaultBranch.check();
   await page.getByLabel("Description").fill("Work on release tooling");
+  await page.evaluate(() => {
+    const original = Storage.prototype.setItem;
+    Object.defineProperty(window, "restoreForkStorage", {
+      value: () => {
+        Storage.prototype.setItem = original;
+      },
+      configurable: true,
+    });
+    Storage.prototype.setItem = function (key, value) {
+      if (key.startsWith("crab:fork:"))
+        throw new DOMException("Fork checkpoint denied", "SecurityError");
+      return original.call(this, key, value);
+    };
+  });
+  await page.getByRole("button", { name: "Create fork", exact: true }).click();
+  await expect(page.getByRole("alert")).toContainText("Fork checkpoint denied");
+  expect(jobId).toBeUndefined();
+  await expect(page.getByLabel("Repository name")).toBeEditable();
+  await page.evaluate(() => {
+    const restore: unknown = Reflect.get(window, "restoreForkStorage");
+    if (typeof restore === "function") restore();
+  });
   await expectNoAccessibilityViolations(page);
   await page.getByRole("button", { name: "Create fork", exact: true }).click();
   await expect(

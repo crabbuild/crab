@@ -377,6 +377,16 @@ test("a YAML template validates required answers and posts the rendered issue bo
   await page
     .getByRole("checkbox", { name: "I reviewed the guide Required" })
     .check();
+  await page.reload();
+  await expect(
+    page.getByRole("textbox", { name: "Logs (required)" }),
+  ).toHaveValue("a ``` fenced fragment");
+  await expect(
+    page.getByRole("checkbox", { name: "Web", exact: true }),
+  ).toBeChecked();
+  await expect(
+    page.getByRole("checkbox", { name: "I reviewed the guide Required" }),
+  ).toBeChecked();
   await expectNoAccessibilityViolations(page);
   await submit.click();
   await expect(
@@ -492,6 +502,207 @@ for (const kind of ["issues", "pulls"] as const) {
     await submit.click();
     await expect(page).toHaveURL(/\/2$/);
     expect(state.writes[0].request_id).not.toBe(state.writes[1].request_id);
+    expect(state.effects()).toBe(1);
+  });
+}
+
+for (const kind of ["issues", "pulls"] as const) {
+  test(`${kind}: an edited draft survives reload before submission`, async ({
+    page,
+  }) => {
+    const state = await mockDiscussionCreation(page, kind, "none");
+    await page.goto(
+      `/team/project/${kind === "issues" ? "issues/new" : "compare"}`,
+    );
+    await page
+      .getByRole("textbox", { name: "Title", exact: true })
+      .fill("Retained draft");
+    await page
+      .getByRole("textbox", { name: "Description", exact: true })
+      .fill("Retained description");
+    await chooseMetadata(page);
+    await page.reload();
+    await expect(
+      page.getByRole("textbox", { name: "Title", exact: true }),
+    ).toHaveValue("Retained draft");
+    await expect(
+      page.getByRole("textbox", { name: "Description", exact: true }),
+    ).toHaveValue("Retained description");
+    await expect(
+      page.getByRole("complementary", { name: "Initial metadata" }),
+    ).toContainText("Release");
+    expect(state.writes).toHaveLength(0);
+  });
+  test(`${kind}: reload recovers the exact committed submission after a lost reply`, async ({
+    page,
+  }) => {
+    const state = await mockDiscussionCreation(page, kind, "lost");
+    await page.goto(
+      `/team/project/${kind === "issues" ? "issues/new" : "compare"}`,
+    );
+    await page
+      .getByRole("textbox", { name: "Title", exact: true })
+      .fill("Retained original submission");
+    await page
+      .getByRole("textbox", { name: "Description", exact: true })
+      .fill("Retained original body");
+    await chooseMetadata(page);
+    await page
+      .getByRole("button", {
+        name: kind === "issues" ? "Create issue" : "Create pull request",
+        exact: true,
+      })
+      .click();
+    await expect(
+      page.getByRole("button", {
+        name: "Retry original submission",
+        exact: true,
+      }),
+    ).toBeVisible();
+    await page.reload();
+    await expect(
+      page.getByRole("button", {
+        name: "Retry original submission",
+        exact: true,
+      }),
+    ).toBeVisible();
+    await expect(
+      page.getByRole("textbox", { name: "Title", exact: true }),
+    ).toBeDisabled();
+    await page
+      .getByRole("button", { name: "Retry original submission", exact: true })
+      .click();
+    await expect(
+      page
+        .getByRole("alert")
+        .filter({ hasText: "Current context is unavailable" }),
+    ).toBeVisible();
+    await page
+      .getByRole("button", { name: "Retry original submission", exact: true })
+      .click();
+    await expect(page).toHaveURL(/\/2$/);
+    expect(state.writes).toHaveLength(3);
+    expect(state.writes[1]).toEqual(state.writes[0]);
+    expect(state.writes[2]).toEqual(state.writes[0]);
+    expect(state.effects()).toBe(1);
+  });
+}
+
+for (const kind of ["issues", "pulls"] as const) {
+  test(`${kind}: blocked draft storage prevents HTTP and keeps the form editable`, async ({
+    page,
+  }) => {
+    const state = await mockDiscussionCreation(page, kind, "none");
+    await page.addInitScript(() => {
+      const set = Storage.prototype.setItem;
+      Storage.prototype.setItem = function (key, value) {
+        if (key.startsWith("crab.discussions.creation.v1:"))
+          throw new DOMException("Storage denied", "SecurityError");
+        return set.call(this, key, value);
+      };
+    });
+    await page.goto(
+      `/team/project/${kind === "issues" ? "issues/new" : "compare"}`,
+    );
+    const title = page.getByRole("textbox", { name: "Title", exact: true });
+    await title.fill("Copyable unsaved input");
+    await page
+      .getByRole("button", {
+        name: kind === "issues" ? "Create issue" : "Create pull request",
+        exact: true,
+      })
+      .click();
+    await expect(title).toBeEditable();
+    await expect(title).toHaveValue("Copyable unsaved input");
+    await expect(
+      page.getByRole("alert").filter({ hasText: "Storage denied" }),
+    ).toBeVisible();
+    expect(state.writes).toHaveLength(0);
+  });
+  test(`${kind}: blocked prepared checkpoint does not strand an unsent write as uncertain`, async ({
+    page,
+  }) => {
+    const state = await mockDiscussionCreation(page, kind, "none");
+    await page.addInitScript(() => {
+      const set = Storage.prototype.setItem;
+      Storage.prototype.setItem = function (key, value) {
+        if (
+          key.startsWith("crab.discussions.creation.v1:") &&
+          value.includes('"prepared":')
+        )
+          throw new DOMException(
+            "Prepared checkpoint denied",
+            "QuotaExceededError",
+          );
+        return set.call(this, key, value);
+      };
+    });
+    await page.goto(
+      `/team/project/${kind === "issues" ? "issues/new" : "compare"}`,
+    );
+    const title = page.getByRole("textbox", { name: "Title", exact: true });
+    await title.fill("Not sent");
+    await page
+      .getByRole("button", {
+        name: kind === "issues" ? "Create issue" : "Create pull request",
+        exact: true,
+      })
+      .click();
+    await expect(
+      page.getByRole("alert").filter({ hasText: "Prepared checkpoint denied" }),
+    ).toBeVisible();
+    await expect(title).toBeEditable();
+    await page.reload();
+    await expect(title).toBeEditable();
+    await expect(title).toHaveValue("Not sent");
+    await expect(
+      page.getByRole("button", {
+        name: "Retry original submission",
+        exact: true,
+      }),
+    ).toHaveCount(0);
+    expect(state.writes).toHaveLength(0);
+  });
+  test(`${kind}: a prepared uncertain write stays locked when recovery storage fails`, async ({
+    page,
+  }) => {
+    const state = await mockDiscussionCreation(page, kind, "lost");
+    await page.goto(
+      `/team/project/${kind === "issues" ? "issues/new" : "compare"}`,
+    );
+    await page
+      .getByRole("textbox", { name: "Title", exact: true })
+      .fill("Already possibly created");
+    await page
+      .getByRole("button", {
+        name: kind === "issues" ? "Create issue" : "Create pull request",
+        exact: true,
+      })
+      .click();
+    await expect(
+      page.getByRole("button", {
+        name: "Retry original submission",
+        exact: true,
+      }),
+    ).toBeVisible();
+    await page.evaluate(() => {
+      const set = Storage.prototype.setItem;
+      Storage.prototype.setItem = function (key, value) {
+        if (key.startsWith("crab.discussions.creation.v1:"))
+          throw new DOMException("Recovery denied", "SecurityError");
+        return set.call(this, key, value);
+      };
+    });
+    await page
+      .getByRole("button", { name: "Retry original submission", exact: true })
+      .click();
+    await expect(
+      page.getByRole("textbox", { name: "Title", exact: true }),
+    ).toBeDisabled();
+    await expect(
+      page.getByRole("alert").filter({ hasText: "Recovery denied" }),
+    ).toBeVisible();
+    expect(state.writes).toHaveLength(1);
     expect(state.effects()).toBe(1);
   });
 }

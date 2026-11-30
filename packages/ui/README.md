@@ -20,6 +20,35 @@ their existing settings commands before opening the issue. If a setting fails,
 the page identifies the created issue and retries only the remaining settings;
 Project response recovery uses the saved Project submission.
 
+Issue and pull-request creation drafts are saved in session storage for the
+current account and repository UUID. The saved record includes template answers,
+metadata, issue type/project selections, and the PR's original comparison.
+Unsubmitted PR drafts require explicit review before adopting changed commits;
+fork drafts reopen their original fork context. Captured issue templates and
+milestones restore before current initialization reads, while POST retains
+server authorization. A
+submission checkpoints its exact prepared wire body and request ID before HTTP;
+reloading after a missing reply keeps those fields locked for manual recovery.
+An interrupted preparation without saved wire bytes restores an editable draft;
+no HTTP could have begun. Prepared commands stay locked until recovery, and
+only a canonical rejection allows explicit input review and a new submission.
+Storage failure prevents sending a new write and keeps the current input
+copyable/exportable. Unknown formats remain intact for export and explicit discard.
+
+**Saved discussion drafts and submissions** remains available above repository
+content after navigation or access loss. It exports local records and retries
+uncertain submissions with their original repository identity. No automatic
+replay occurs. Created issues retain their identity and unfinished settings;
+a reload asks the user to finish those settings, checking current type and
+project membership first. A transferred issue retains incomplete selections for
+export or explicit discard; recovery never applies them to a moved target.
+Closing the browser tab ends these saved drafts.
+
+Repository creation and Git import/fork also require a recovery checkpoint before
+sending. Unknown outcomes retain the original request ID and fields. Import
+checkpoints exclude source tokens; recovery may require re-entering a token.
+An unavailable status does not authorize starting a different import.
+
 Repository headers group Watch, Star, and Fork actions across repository pages,
 including local mode. Stars persist per account in the Repository Cell; counts
 and the current choice survive reloads. Starring does not subscribe to activity.

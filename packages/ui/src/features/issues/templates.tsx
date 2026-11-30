@@ -1,9 +1,12 @@
+import { useContext, useState } from "react";
+import { readRecord, recordKey } from "@/components/discussion/create/storage";
 import { Disclosure } from "@/components/ui/collapsible";
 import { Button } from "@/components/ui/button";
 import { Link } from "@/components/navigation/link";
 import { Result } from "@/components/request/result";
 import {
   endpoint,
+  RequestIdentity,
   useRequest,
   type Repository,
   type RepositoryLabel,
@@ -49,14 +52,25 @@ export function IssueTemplatePicker({
   selected: string | null;
   initialMilestone: string | null;
 }) {
-  const resource = useRequest<Catalog>(endpoint(repo, "issues/templates"));
+  const account = useContext(RequestIdentity);
+  const [recovery] = useState(() => {
+    if (!account) return null;
+    try {
+      return readRecord(recordKey(account, repo.id, "issues"), account);
+    } catch {
+      return null;
+    }
+  });
+  const resource = useRequest<Catalog>(
+    recovery ? null : endpoint(repo, "issues/templates"),
+  );
   const milestone = useRequest<MilestoneDetail>(
-    initialMilestone !== null
+    !recovery && initialMilestone !== null
       ? endpoint(repo, `milestones/${encodeURIComponent(initialMilestone)}`)
       : null,
   );
   const permissions = useRequest<{ can_manage: boolean }>(
-    initialMilestone !== null ? endpoint(repo, "assignees") : null,
+    !recovery && initialMilestone !== null ? endpoint(repo, "assignees") : null,
   );
   const context = {
     view: "issues",
@@ -66,6 +80,27 @@ export function IssueTemplatePicker({
   const chooser = repoHref(repo, context);
   const templateHref = (template: string) =>
     repoHref(repo, { ...context, template });
+  // Current initialization reads cannot replace an account's captured form or
+  // hide an uncertain command. POST still rechecks native authority and intent.
+  if (recovery?.draft.issue)
+    return (
+      <NewIssue
+        repo={repo}
+        csrf={csrf}
+        template={recovery.draft.issue.template ?? undefined}
+        initialMilestone={recovery.draft.metadata.milestone ?? undefined}
+        provenance={
+          <p className="muted mt-2">
+            Restored{" "}
+            {recovery.draft.issue.template
+              ? `saved template: ${recovery.draft.issue.template.name}`
+              : "saved blank issue"}
+            . Template content and initial selections come from this draft; the
+            server checks current permissions when submitting.
+          </p>
+        }
+      />
+    );
   return (
     <Result state={resource} timingLabel="Issue templates">
       {(catalog) => {

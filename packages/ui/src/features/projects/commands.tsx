@@ -83,6 +83,13 @@ export function ProjectCommandsProvider({
   }>();
   const [pending, setPending] = useState(false);
   const [journalError, setJournalError] = useState<string>();
+  const mounted = useRef(true);
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+    };
+  }, []);
   const activeAccount = useRef(account);
   activeAccount.current = account;
   const retryStorage = useCallback(() => {
@@ -145,10 +152,13 @@ export function ProjectCommandsProvider({
           signal: AbortSignal.timeout(35000),
         },
       );
+      if (!mounted.current || activeAccount.current !== captured.account)
+        return;
       if (response.status === 401)
         window.dispatchEvent(new Event("crab-session-expired"));
       const result: unknown = await response.json().catch(() => null);
-      if (activeAccount.current !== captured.account) return;
+      if (!mounted.current || activeAccount.current !== captured.account)
+        return;
       const rejected =
         !response.ok &&
         response.headers.get("X-Crab-Write-Outcome") === "rejected";
@@ -275,11 +285,12 @@ export function ProjectCommandsProvider({
       completion.current = null;
       return value;
     } catch (failure) {
-      setError(
-        failure instanceof Error
-          ? failure.message
-          : "The response was lost. Retry this submission.",
-      );
+      if (mounted.current && activeAccount.current === captured.account)
+        setError(
+          failure instanceof Error
+            ? failure.message
+            : "The response was lost. Retry this submission.",
+        );
     } finally {
       busy.current = false;
       setPending(false);

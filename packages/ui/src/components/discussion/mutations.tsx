@@ -38,6 +38,11 @@ export function useMutation(
     method: "POST" | "PUT" | "PATCH" | "DELETE",
     input: object,
     target: typeof repo = repo,
+    checkpoint?: {
+      prepared?: string;
+      save: (body: string) => void;
+      current: () => boolean;
+    },
   ): Promise<T | undefined> {
     if (busy.current) return;
     busy.current = true;
@@ -47,6 +52,7 @@ export function useMutation(
       let payload = input;
       const path = url.split("?", 1)[0];
       if (
+        !checkpoint?.prepared &&
         target &&
         "body" in input &&
         typeof input.body === "string" &&
@@ -77,6 +83,11 @@ export function useMutation(
         }
         payload = { ...input, body: preparedBody.current.body };
       }
+      const serialized = checkpoint?.prepared ?? JSON.stringify(payload);
+      // Capture the normalized wire bytes before HTTP. Recovery must not resolve
+      // textual references again after a rename or permission change.
+      if (!active.current || (checkpoint && !checkpoint.current())) return;
+      checkpoint?.save(serialized);
       const response = await fetch(url, {
         method,
         headers: {
@@ -84,12 +95,14 @@ export function useMutation(
           "X-CSRF-Token": csrf,
           ...(target ? { "X-Crab-Repository-Id": target.id } : {}),
         },
-        body: JSON.stringify(payload),
+        body: serialized,
         signal: AbortSignal.timeout(35_000),
       });
+      if (!active.current || (checkpoint && !checkpoint.current())) return;
       if (response.status === 401)
         window.dispatchEvent(new Event("crab-session-expired"));
       const body: unknown = await response.json().catch(() => null);
+      if (!active.current || (checkpoint && !checkpoint.current())) return;
       if (!response.ok) {
         if (active.current) {
           setStatus(response.status);
@@ -119,9 +132,10 @@ export function useMutation(
           failure?.error?.message ?? `Request failed (${response.status})`,
         );
       }
-      if (active.current) return body as T;
+      if (active.current && (!checkpoint || checkpoint.current()))
+        return body as T;
     } catch (error) {
-      if (active.current)
+      if (active.current && (!checkpoint || checkpoint.current()))
         setError(
           error instanceof Error &&
             error.name !== "TimeoutError" &&

@@ -529,3 +529,371 @@ test("new repository aligns owner and name heights and initializes readme, gitig
   await page.getByRole("button", { name: "Create repository" }).click();
   await expect(page).toHaveURL(`/${owner}/starter-kit`);
 });
+
+for (const operation of ["repository", "import"] as const) {
+  test(`${operation}: a denied recovery checkpoint prevents the POST`, async ({
+    page,
+  }) => {
+    await session(page);
+    let writes = 0;
+    await page.route("**/api/organizations", (route) =>
+      route.fulfill({ json: { items: [], next: null } }),
+    );
+    await page.route(
+      (url) => url.pathname === "/api/repos",
+      (route) => route.fulfill({ json: { repositories: [], next: null } }),
+    );
+    await page.route("**/api/repos/creation", (route) => {
+      if (route.request().method() !== "GET") {
+        writes++;
+        return route.abort("failed");
+      }
+      return route.fulfill({
+        json: {
+          owner: "alice",
+          default_branch: "main",
+          visibilities: ["private", "public"],
+        },
+      });
+    });
+    await page.route("**/api/imports/git", (route) => {
+      writes++;
+      return route.abort("failed");
+    });
+    await page.addInitScript(() => {
+      const set = Storage.prototype.setItem;
+      Storage.prototype.setItem = function (key, value) {
+        if (
+          key.startsWith("crab:repository-creation:") ||
+          key.startsWith("crab:git-import:")
+        )
+          throw new DOMException("Recovery checkpoint denied", "SecurityError");
+        return set.call(this, key, value);
+      };
+    });
+    if (operation === "repository") {
+      await page.goto("/-/new");
+      await page.getByLabel("Repository name").fill("copyable-name");
+      await page
+        .getByRole("button", { name: "Create repository", exact: true })
+        .click();
+      await expect(
+        page.getByText("No new changes were sent.", { exact: false }),
+      ).toBeVisible();
+      await expect(page.getByLabel("Repository name")).toBeEditable();
+    } else {
+      await page.goto("/-/repositories");
+      await page
+        .getByRole("button", { name: "Import from Git", exact: true })
+        .click();
+      await page
+        .getByLabel("Git source")
+        .fill("https://git.example/team/project.git");
+      await page
+        .getByRole("button", { name: "Start import", exact: true })
+        .click();
+      await expect(page.getByRole("alert")).toContainText(
+        "Recovery checkpoint denied",
+      );
+      await expect(page.getByLabel("Git source")).toBeEditable();
+    }
+    expect(writes).toBe(0);
+  });
+}
+
+test("a lost repository reply freezes original fields and reuses its request ID", async ({
+  page,
+}) => {
+  await session(page);
+  const bodies: unknown[] = [];
+  await page.route("**/api/organizations", (route) =>
+    route.fulfill({ json: { items: [], next: null } }),
+  );
+  await page.route(
+    (url) => url.pathname === "/api/repos",
+    (route) => route.fulfill({ json: { repositories: [] } }),
+  );
+  await page.route("**/api/repos/creation", (route) => {
+    if (route.request().method() === "GET")
+      return route.fulfill({
+        json: {
+          owner,
+          default_branch: "main",
+          visibilities: ["private", "public"],
+        },
+      });
+    bodies.push(route.request().postDataJSON());
+    return route.abort("failed");
+  });
+  await page.goto("/-/new");
+  await page.getByLabel("Repository name").fill("original-name");
+  await page
+    .getByRole("button", { name: "Create repository", exact: true })
+    .click();
+  await expect(
+    page.getByText("The response was lost.", { exact: false }),
+  ).toBeVisible();
+  await expect(page.getByLabel("Repository name")).toBeDisabled();
+  await expect(page.getByLabel("Description (optional)")).toBeDisabled();
+  await page.reload();
+  await expect(page.getByLabel("Repository name")).toHaveValue("original-name");
+  await page
+    .getByRole("button", { name: "Create repository", exact: true })
+    .click();
+  await expect.poll(() => bodies.length).toBe(2);
+  expect(bodies[1]).toEqual(bodies[0]);
+});
+
+test("an unreadable repository submission remains exportable and cannot be overwritten", async ({
+  page,
+}) => {
+  await session(page);
+  let writes = 0;
+  const key =
+    'crab:repository-creation:alice:["https://accounts.example","alice"]';
+  const raw = JSON.stringify({
+    format: 99,
+    request_id: "unrecognized",
+    name: "Retain this",
+  });
+  await page.route("**/api/organizations", (route) =>
+    route.fulfill({ json: { items: [], next: null } }),
+  );
+  await page.route(
+    (url) => url.pathname === "/api/repos",
+    (route) => route.fulfill({ json: { repositories: [] } }),
+  );
+  await page.route("**/api/repos/creation", (route) => {
+    if (route.request().method() !== "GET") {
+      writes++;
+      return route.abort("failed");
+    }
+    return route.fulfill({
+      json: { owner, default_branch: "main", visibilities: ["private"] },
+    });
+  });
+  await page.addInitScript(({ key, raw }) => sessionStorage.setItem(key, raw), {
+    key,
+    raw,
+  });
+  await page.goto("/-/new");
+  await page.getByLabel("Repository name").fill("Copyable replacement input");
+  await page
+    .getByRole("button", { name: "Create repository", exact: true })
+    .click();
+  await expect(
+    page.getByText("Its recovery record has been retained", { exact: false }),
+  ).toBeVisible();
+  await expect(
+    page.getByRole("link", {
+      name: "Export saved repository submission",
+      exact: true,
+    }),
+  ).toHaveAttribute("href", /Retain%20this/);
+  expect(await page.evaluate((key) => sessionStorage.getItem(key), key)).toBe(
+    raw,
+  );
+  expect(writes).toBe(0);
+});
+
+test("an import with unknown status reloads and retries its non-secret original intent", async ({
+  page,
+}) => {
+  await session(page);
+  const writes: Array<{ request_id: string; token?: string }> = [];
+  await page.route("**/api/organizations", (route) =>
+    route.fulfill({ json: { items: [], next: null } }),
+  );
+  await page.route(
+    (url) => url.pathname === "/api/repos",
+    (route) => route.fulfill({ json: { repositories: [] } }),
+  );
+  await page.route("**/api/repos/creation", (route) =>
+    route.fulfill({
+      json: {
+        owner,
+        default_branch: "main",
+        visibilities: ["private", "public"],
+      },
+    }),
+  );
+  await page.route("**/api/imports/git", (route) => {
+    writes.push(route.request().postDataJSON());
+    return route.abort("failed");
+  });
+  await page.route("**/api/imports/git/*", (route) =>
+    route.fulfill({
+      status: 404,
+      json: { error: { message: "Import status is unavailable" } },
+    }),
+  );
+  await page.goto("/-/repositories");
+  await page
+    .getByRole("button", { name: "Import from Git", exact: true })
+    .click();
+  await page
+    .getByLabel("Git source")
+    .fill("https://git.example/team/project.git");
+  await page
+    .getByLabel("Source token", { exact: false })
+    .fill("first-private-token");
+  await page.getByRole("button", { name: "Start import", exact: true }).click();
+  await expect(page.getByRole("alert")).toContainText(
+    "Import status is unavailable",
+  );
+  await page.reload();
+  await expect(page.getByRole("alert")).toContainText(
+    "Import status is unavailable",
+  );
+  await expect(page.getByLabel("Git source")).toHaveValue(
+    "https://git.example/team/project.git",
+  );
+  await expect(page.getByLabel("Git source")).toBeDisabled();
+  await expect(page.getByLabel("Source token", { exact: false })).toHaveValue(
+    "",
+  );
+  expect(
+    await page.evaluate(() => Object.values(sessionStorage).join(" ")),
+  ).not.toContain("first-private-token");
+  await page
+    .getByLabel("Source token", { exact: false })
+    .fill("replacement-private-token");
+  await page
+    .getByRole("button", {
+      name: "Retry original import submission",
+      exact: true,
+    })
+    .click();
+  await expect.poll(() => writes.length).toBe(2);
+  expect(writes[1]).toEqual({
+    ...writes[0],
+    token: "replacement-private-token",
+  });
+});
+
+test("a delayed import reply cannot expire a different active account", async ({
+  page,
+}) => {
+  let subject = "alice";
+  await page.route("**/api/session", (route) =>
+    route.fulfill({
+      json: {
+        authenticated: true,
+        mode: "oidc",
+        csrf: "fixture",
+        user: { issuer: "https://accounts.example", subject, name: subject },
+      },
+    }),
+  );
+  await page.route("**/api/organizations", (route) =>
+    route.fulfill({ json: { items: [], next: null } }),
+  );
+  await page.route(
+    (url) => url.pathname === "/api/repos",
+    (route) => route.fulfill({ json: { repositories: [] } }),
+  );
+  await page.route("**/api/repos/creation", (route) =>
+    route.fulfill({
+      json: {
+        owner: subject,
+        default_branch: "main",
+        visibilities: ["private"],
+      },
+    }),
+  );
+  let started = false;
+  let settled = false;
+  let release = () => {};
+  const held = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  await page.route("**/api/imports/git", async (route) => {
+    started = true;
+    await held;
+    await route.fulfill({
+      status: 401,
+      json: { error: { message: "Old import session expired" } },
+    });
+    settled = true;
+  });
+  await page.addInitScript(() =>
+    window.addEventListener("crab-session-expired", () => {
+      document.documentElement.dataset.expired = String(
+        Number(document.documentElement.dataset.expired ?? 0) + 1,
+      );
+    }),
+  );
+  await page.goto("/-/repositories");
+  await page
+    .getByRole("button", { name: "Import from Git", exact: true })
+    .click();
+  await page
+    .getByLabel("Git source")
+    .fill("https://git.example/team/project.git");
+  await page.getByRole("button", { name: "Start import", exact: true }).click();
+  await expect.poll(() => started).toBe(true);
+  subject = "bob";
+  await page.evaluate(() =>
+    window.dispatchEvent(new Event("crab-session-expired")),
+  );
+  await page
+    .getByRole("button", { name: "Import from Git", exact: true })
+    .click();
+  await expect(page.getByLabel("Personal namespace")).toHaveValue("bob");
+  release();
+  await expect.poll(() => settled).toBe(true);
+  await page.evaluate(
+    () =>
+      new Promise<void>((resolve) => requestAnimationFrame(() => resolve())),
+  );
+  await expect(page.locator("html")).toHaveAttribute("data-expired", "1");
+  await expect(page.getByLabel("Git source")).toHaveValue("");
+});
+
+test("an unrecognized import checkpoint remains exportable and blocks a replacement write", async ({
+  page,
+}) => {
+  await session(page);
+  let writes = 0;
+  const key =
+    'crab:git-import:personal:["https://accounts.example","alice"]:intent';
+  const raw = JSON.stringify({ format: 99, content: "Retain future import" });
+  await page.route("**/api/organizations", (route) =>
+    route.fulfill({ json: { items: [], next: null } }),
+  );
+  await page.route(
+    (url) => url.pathname === "/api/repos",
+    (route) => route.fulfill({ json: { repositories: [] } }),
+  );
+  await page.route("**/api/repos/creation", (route) =>
+    route.fulfill({
+      json: { owner, default_branch: "main", visibilities: ["private"] },
+    }),
+  );
+  await page.route("**/api/imports/git", (route) => {
+    writes++;
+    return route.abort("failed");
+  });
+  await page.addInitScript(({ key, raw }) => sessionStorage.setItem(key, raw), {
+    key,
+    raw,
+  });
+  await page.goto("/-/repositories");
+  await page
+    .getByRole("button", { name: "Import from Git", exact: true })
+    .click();
+  await page
+    .getByLabel("Git source")
+    .fill("https://git.example/team/project.git");
+  await page.getByRole("button", { name: "Start import", exact: true }).click();
+  await expect(
+    page.getByRole("link", {
+      name: "Export unrecognized import record",
+      exact: true,
+    }),
+  ).toHaveAttribute("href", /Retain%20future%20import/);
+  expect(await page.evaluate((key) => sessionStorage.getItem(key), key)).toBe(
+    raw,
+  );
+  expect(writes).toBe(0);
+});

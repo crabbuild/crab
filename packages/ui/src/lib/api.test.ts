@@ -1,5 +1,11 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { displayHex, endpoint, parentHex, request } from "./api";
+import {
+  displayHex,
+  endpoint,
+  parentHex,
+  request,
+  startGitImport,
+} from "./api";
 
 const repo = {
   id: "00000000-0000-4000-8000-000000000099",
@@ -168,4 +174,70 @@ it("keeps unbound imperative reads independent across credential changes", async
   responses[1](new Response(JSON.stringify({ actor: "bob" })));
   await expect(first).resolves.toMatchObject({ data: { actor: "alice" } });
   await expect(second).resolves.toMatchObject({ data: { actor: "bob" } });
+});
+
+it("ignores an aborted import's delayed unauthorized reply before session side effects", async () => {
+  const browser = new EventTarget();
+  const expired = vi.fn();
+  browser.addEventListener("crab-session-expired", expired);
+  vi.stubGlobal("window", browser);
+  let reply = (_response: Response) => {};
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(
+      () =>
+        new Promise<Response>((resolve) => {
+          reply = resolve;
+        }),
+    ),
+  );
+  const controller = new AbortController();
+  const pending = startGitImport(
+    {
+      request_id: "request",
+      source: "https://git.example/team/project.git",
+      name: "project",
+      visibility: "private",
+    },
+    "csrf",
+    controller.signal,
+  );
+  controller.abort();
+  reply(
+    new Response(JSON.stringify({ error: { message: "Old session" } }), {
+      status: 401,
+    }),
+  );
+  await expect(pending).rejects.toMatchObject({ name: "AbortError" });
+  expect(expired).not.toHaveBeenCalled();
+});
+
+it("does not return an import result aborted while its body was being read", async () => {
+  let finish = (_body: string) => {};
+  const response = new Response("");
+  const read = vi.spyOn(response, "text").mockImplementation(
+    () =>
+      new Promise<string>((resolve) => {
+        finish = resolve;
+      }),
+  );
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async () => response),
+  );
+  const controller = new AbortController();
+  const pending = startGitImport(
+    {
+      request_id: "request",
+      source: "https://git.example/team/project.git",
+      name: "project",
+      visibility: "private",
+    },
+    "csrf",
+    controller.signal,
+  );
+  await vi.waitFor(() => expect(read).toHaveBeenCalledOnce());
+  controller.abort();
+  finish(JSON.stringify({ id: "original" }));
+  await expect(pending).rejects.toMatchObject({ name: "AbortError" });
 });

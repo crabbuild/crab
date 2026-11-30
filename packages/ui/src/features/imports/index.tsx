@@ -38,6 +38,11 @@ import {
   type RepositoryVisibility,
 } from "@/lib/api";
 import { parseGitRepository } from "./source";
+import {
+  readImportIntent,
+  saveImportIntent,
+  type ImportIntent,
+} from "./recovery";
 import { Link } from "@/components/navigation/link";
 import { OrganizationChoices } from "@/features/organizations/choices";
 import {
@@ -85,6 +90,12 @@ export function GitImport({
   >;
   onImported: (repository: ImportedRepository) => void;
 }) {
+  const lifetime = useRef(new AbortController());
+  useEffect(() => {
+    const controller = new AbortController();
+    lifetime.current = controller;
+    return () => controller.abort();
+  }, [account]);
   const organizationId = organization?.id;
   const canStart = organization?.canStart !== false;
   const storageKey = fork
@@ -94,10 +105,32 @@ export function GitImport({
       : personal
         ? `crab:git-import:personal:${account}`
         : `crab:git-import:${account}`;
+  const intentKey = `${storageKey}:intent`;
+  const [loadedIntent] = useState(() => {
+    try {
+      return {
+        value: readImportIntent(intentKey, account, fork?.id),
+        error: undefined as string | undefined,
+      };
+    } catch (cause) {
+      return {
+        value: null,
+        error:
+          cause instanceof Error
+            ? cause.message
+            : "Import recovery storage is unavailable.",
+      };
+    }
+  });
+  const [frozen, setFrozen] = useState<ImportIntent | null>(loadedIntent.value);
   const [savedJob] = useState(() => {
     if (organization?.requestedJob) return organization.requestedJob;
     try {
-      return sessionStorage.getItem(storageKey) ?? "";
+      return (
+        sessionStorage.getItem(storageKey) ??
+        loadedIntent.value?.body.request_id ??
+        ""
+      );
     } catch {
       return "";
     }
@@ -111,7 +144,11 @@ export function GitImport({
     ? organizationId
     : undefined;
   const [forkDestination, setForkDestination] = useState(
-    (fork && savedId ? savedDestination : defaultForkDestination) ?? "personal",
+    (loadedIntent.value
+      ? loadedIntent.value.organization
+      : fork && savedId
+        ? savedDestination
+        : defaultForkDestination) ?? "personal",
   );
   const jobOrganization = fork
     ? forkDestination === "personal"
@@ -158,19 +195,41 @@ export function GitImport({
       : null,
   );
   const definitions = organizationDestination.data?.properties ?? [];
-  const [source, setSource] = useState("");
-  const [owner, setOwner] = useState(defaultOwner);
+  const [source, setSource] = useState(
+    loadedIntent.value?.kind === "git" ? loadedIntent.value.body.source : "",
+  );
+  const [owner, setOwner] = useState(
+    loadedIntent.value?.kind === "git"
+      ? (loadedIntent.value.body.owner ?? defaultOwner)
+      : defaultOwner,
+  );
   const defaultName = fork
     ? jobOrganization && jobOrganization === organizationId
       ? `${fork.name}-fork`
       : fork.name
     : "";
-  const [name, setName] = useState(defaultName);
-  const [description, setDescription] = useState("");
-  const [defaultBranchOnly, setDefaultBranchOnly] = useState(true);
-  const [mirror, setMirror] = useState(false);
-  const [visibility, setVisibility] = useState<RepositoryVisibility>("private");
-  const [properties, setProperties] = useState<PropertyOverrides>({});
+  const [name, setName] = useState(
+    loadedIntent.value?.body.name ?? defaultName,
+  );
+  const [description, setDescription] = useState(
+    loadedIntent.value?.body.description ?? "",
+  );
+  const [defaultBranchOnly, setDefaultBranchOnly] = useState(
+    loadedIntent.value?.kind === "fork"
+      ? loadedIntent.value.body.default_branch_only
+      : true,
+  );
+  const [mirror, setMirror] = useState(
+    loadedIntent.value?.kind === "git" && !!loadedIntent.value.body.mirror,
+  );
+  const [visibility, setVisibility] = useState<RepositoryVisibility>(
+    loadedIntent.value?.kind === "git"
+      ? loadedIntent.value.body.visibility
+      : "private",
+  );
+  const [properties, setProperties] = useState<PropertyOverrides>(
+    loadedIntent.value?.body.properties ?? {},
+  );
   const incomplete = needsExplicitPropertyValues(definitions, properties);
   const [token, setToken] = useState("");
   const [nameEdited, setNameEdited] = useState(false);
@@ -185,24 +244,19 @@ export function GitImport({
   const selectedVisibility = visibilities.includes(visibility)
     ? visibility
     : visibilities[0];
-  const [error, setError] = useState<string>();
+  const [error, setError] = useState<string | undefined>(loadedIntent.error);
   const [submitting, setSubmitting] = useState(false);
   const [statusCheck, setStatusCheck] = useState(0);
-  const [attempt, setAttempt] = useState<{ id: string; intent: string }>();
   const notifiedJob = useRef<string | undefined>(undefined);
 
   function remember(id: string) {
+    if (id)
+      sessionStorage.setItem(
+        storageKey,
+        fork ? `${forkDestination}:${id}` : id,
+      );
+    else sessionStorage.removeItem(storageKey);
     setJobId(id);
-    try {
-      if (id)
-        sessionStorage.setItem(
-          storageKey,
-          fork ? `${forkDestination}:${id}` : id,
-        );
-      else sessionStorage.removeItem(storageKey);
-    } catch {
-      // The active page can still show status when browser storage is disabled.
-    }
   }
 
   useEffect(() => {
@@ -250,6 +304,7 @@ export function GitImport({
       notifiedJob.current = job.id;
       try {
         sessionStorage.removeItem(storageKey);
+        sessionStorage.removeItem(intentKey);
       } catch {
         // The catalog can still open the imported repository.
       }
@@ -258,10 +313,18 @@ export function GitImport({
   }, [job, onImported, storageKey]);
 
   function reset() {
-    remember("");
+    try {
+      sessionStorage.removeItem(intentKey);
+      remember("");
+    } catch {
+      setError(
+        "The saved import record could not be cleared. Allow site storage, then retry.",
+      );
+      return;
+    }
     if (organization?.requestedJob && organizationPage)
       navigate(organizationPage);
-    setAttempt(undefined);
+    setFrozen(null);
     setSource("");
     setOwner(defaultOwner);
     setName(defaultName);
@@ -287,6 +350,7 @@ export function GitImport({
             job.id,
             token || undefined,
             csrf,
+            lifetime.current.signal,
             jobOrganization,
           ),
         );
@@ -303,14 +367,59 @@ export function GitImport({
       return;
     }
     if (job || !canStart) return;
+    if (frozen) {
+      setSubmitting(true);
+      try {
+        saveImportIntent(intentKey, frozen);
+        remember(frozen.body.request_id);
+        const next =
+          frozen.kind === "fork"
+            ? await startRepositoryFork(
+                frozen.source,
+                frozen.body,
+                csrf,
+                lifetime.current.signal,
+              )
+            : await startGitImport(
+                { ...frozen.body, token: token || undefined },
+                csrf,
+                lifetime.current.signal,
+                frozen.organization,
+              );
+        setJob(next);
+        setError(undefined);
+      } catch (cause) {
+        setError(
+          cause instanceof Error
+            ? cause.message
+            : "The original import could not be recovered.",
+        );
+      } finally {
+        setToken("");
+        setSubmitting(false);
+      }
+      return;
+    }
+    if (jobId) {
+      setError(
+        "The saved import identity still needs a confirmed status. Check its status before starting another import.",
+      );
+      return;
+    }
+    if (loadedIntent.error) {
+      setError(loadedIntent.error);
+      return;
+    }
     if (jobOrganization && (!organizationDestination.data || incomplete))
       return;
     if (!fork && !selectedVisibility) return;
     const sourceValue = source.trim();
     const parsedName = parseGitRepository(sourceValue);
     const repositoryName = name.trim() || parsedName;
-    if (!fork && !sourceValue) {
-      setError("Enter a Git source URL or a GitHub owner/name.");
+    if (!fork && (!sourceValue || !parseGitRepository(sourceValue))) {
+      setError(
+        "Enter a Git source URL or GitHub owner/name without embedded credentials or query parameters.",
+      );
       return;
     }
     const destination = personal
@@ -341,33 +450,49 @@ export function GitImport({
       ...(externalDestination ? { organization: externalDestination } : {}),
       default_branch_only: defaultBranchOnly,
     };
-    const intent = JSON.stringify([fields, fork && forkOptions]);
-    const request_id =
-      attempt?.intent === intent && !job ? attempt.id : crypto.randomUUID();
-    setAttempt({ id: request_id, intent });
-    remember(request_id);
+    const request_id = crypto.randomUUID();
+    const captured: ImportIntent = fork
+      ? {
+          format: 1,
+          account,
+          kind: "fork",
+          organization: jobOrganization,
+          source: { id: fork.id, owner: fork.owner, name: fork.name },
+          body: {
+            request_id,
+            name: fields.name,
+            description: fields.description,
+            ...forkOptions,
+            ...(fields.properties ? { properties: fields.properties } : {}),
+          },
+        }
+      : {
+          format: 1,
+          account,
+          kind: "git",
+          organization: organizationId,
+          body: { ...fields, request_id },
+        };
     try {
-      const next = fork
-        ? await startRepositoryFork(
-            fork,
-            {
-              request_id,
-              name: fields.name,
-              description: fields.description,
-              ...forkOptions,
-              ...(fields.properties ? { properties: fields.properties } : {}),
-            },
-            csrf,
-          )
-        : await startGitImport(
-            {
-              ...fields,
-              request_id,
-              token: token || undefined,
-            },
-            csrf,
-            organizationId,
-          );
+      // Neither provider credentials nor CSRF tokens enter this checkpoint.
+      // Unknown outcomes retain its UUID and routing across reloads.
+      saveImportIntent(intentKey, captured);
+      setFrozen(captured);
+      remember(request_id);
+      const next =
+        captured.kind === "fork"
+          ? await startRepositoryFork(
+              captured.source,
+              captured.body,
+              csrf,
+              lifetime.current.signal,
+            )
+          : await startGitImport(
+              { ...captured.body, token: token || undefined },
+              csrf,
+              lifetime.current.signal,
+              captured.organization,
+            );
       setJob(next);
     } catch (failure) {
       setError(
@@ -381,6 +506,14 @@ export function GitImport({
     }
   }
 
+  let unreadable: string | null = null;
+  if (loadedIntent.error) {
+    try {
+      unreadable = sessionStorage.getItem(intentKey);
+    } catch {
+      /* Retain the error until browser storage can be read again. */
+    }
+  }
   const launcher = canStart ? (
     <Button
       variant="outline"
@@ -406,7 +539,7 @@ export function GitImport({
   const importedHref = job?.repository
     ? `/${encodeURIComponent(job.repository.owner)}/${encodeURIComponent(job.repository.name)}`
     : undefined;
-  const fixedDestination = !!job || running || submitting;
+  const fixedDestination = !!job || !!frozen || running || submitting;
   const savedProperties = definitions.flatMap(({ id, name }) => {
     const value = job?.properties?.[id];
     return value === undefined ? [] : [{ id, name, value }];
@@ -628,7 +761,7 @@ export function GitImport({
                 value={description}
                 onChange={(event) => setDescription(event.target.value)}
                 placeholder="What should people know about this repository?"
-                disabled={running || submitting}
+                disabled={fixedDestination}
               />
             </label>
           )}
@@ -639,7 +772,7 @@ export function GitImport({
               id="git-import-mirror"
               aria-describedby="git-import-mirror-help"
               checked={job ? (job.mirror ?? false) : mirror}
-              disabled={!!job || running || submitting}
+              disabled={fixedDestination}
               onCheckedChange={(checked) => setMirror(checked === true)}
             />
             <FieldContent>
@@ -721,6 +854,32 @@ export function GitImport({
             </Button>
           </div>
         )}
+        {frozen && !job && (
+          <div className="git-import-feedback" role="status">
+            <span>
+              The original submission is retained. Retry it with the same fields
+              and ID; re-enter the source token if required.
+            </span>
+            <Button asChild variant="ghost">
+              <a
+                download="crab-import-recovery.json"
+                href={`data:application/json;charset=utf-8,${encodeURIComponent(JSON.stringify(frozen))}`}
+              >
+                Export import submission
+              </a>
+            </Button>
+          </div>
+        )}
+        {unreadable !== null && (
+          <Button asChild variant="ghost">
+            <a
+              download="crab-unrecognized-import.json"
+              href={`data:application/json;charset=utf-8,${encodeURIComponent(unreadable)}`}
+            >
+              Export unrecognized import record
+            </a>
+          </Button>
+        )}
         {error && (
           <div className="git-import-feedback error" role="alert">
             <AlertIcon aria-hidden="true" />
@@ -785,6 +944,7 @@ export function GitImport({
               disabled={
                 running ||
                 submitting ||
+                (!!jobId && !job && !frozen) ||
                 (!!jobOrganization &&
                   !job &&
                   (!organizationDestination.data || incomplete)) ||
@@ -800,9 +960,11 @@ export function GitImport({
                   ? forkJob
                     ? "Resume fork"
                     : "Resume import"
-                  : forkJob
-                    ? "Create fork"
-                    : "Start import"}
+                  : frozen
+                    ? "Retry original import submission"
+                    : forkJob
+                      ? "Create fork"
+                      : "Start import"}
             </Button>
           )}
           {(job || (organization?.requestedJob && error)) && !running && (

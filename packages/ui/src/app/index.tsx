@@ -1,4 +1,5 @@
 import { GlobeIcon, PersonIcon, RepoIcon } from "@primer/octicons-react";
+import { DiscussionRecovery } from "@/components/discussion/create/recovery";
 import { ProjectCommandsProvider } from "@/features/projects/commands";
 import { OrganizationProjects } from "@/features/projects/workspace";
 import { AppearanceControl, type Theme } from "@/app/theme/control";
@@ -528,6 +529,7 @@ export function App() {
             catalogRepositories={catalog.data?.repositories ?? []}
           />
           <main id="main" tabIndex={-1}>
+            <DiscussionRecovery csrf={session.data?.csrf ?? ""} />
             {(teamCommands.intent ||
               teamCommands.failure ||
               teamCommands.resolved ||

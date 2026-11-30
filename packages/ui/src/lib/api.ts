@@ -298,7 +298,7 @@ export async function request<T>(
           ...(requested ? { "X-Crab-Repository-Id": requested } : {}),
         },
       });
-      const body = await parseResponse<unknown>(response);
+      const body = await parseResponse<unknown>(response, controller.signal);
       return {
         data: body,
         timing: {
@@ -340,10 +340,15 @@ class RequestFailure extends Error {
   }
 }
 
-async function parseResponse<T>(response: Response): Promise<T> {
+async function parseResponse<T>(
+  response: Response,
+  signal?: AbortSignal,
+): Promise<T> {
+  signal?.throwIfAborted();
   if (response.status === 401)
     window.dispatchEvent(new Event("crab-session-expired"));
   const text = await response.text();
+  signal?.throwIfAborted();
   let body: unknown;
   try {
     body = JSON.parse(text);
@@ -376,9 +381,10 @@ function gitImportPath(organization?: string): string {
 export function startGitImport(
   input: GitImportInput,
   csrf: string,
+  signal: AbortSignal,
   organization?: string,
 ): Promise<GitImportJob> {
-  return postGitImport(gitImportPath(organization), input, csrf);
+  return postGitImport(gitImportPath(organization), input, csrf, signal);
 }
 
 export function startRepositoryFork(
@@ -393,8 +399,15 @@ export function startRepositoryFork(
     properties?: PropertyOverrides;
   },
   csrf: string,
+  signal: AbortSignal,
 ): Promise<GitImportJob> {
-  return postGitImport(endpoint(source, "forks"), input, csrf, source.id);
+  return postGitImport(
+    endpoint(source, "forks"),
+    input,
+    csrf,
+    signal,
+    source.id,
+  );
 }
 
 export async function updateForkBranch(
@@ -422,12 +435,14 @@ export function resumeGitImport(
   id: string,
   token: string | undefined,
   csrf: string,
+  signal: AbortSignal,
   organization?: string,
 ): Promise<GitImportJob> {
   return postGitImport(
     `${gitImportPath(organization)}/${encodeURIComponent(id)}/resume`,
     { token },
     csrf,
+    signal,
   );
 }
 
@@ -438,6 +453,7 @@ async function postGitImport(
     | { token?: string }
     | { request_id: string; name: string },
   csrf: string,
+  signal: AbortSignal,
   repository?: string,
 ): Promise<GitImportJob> {
   const response = await fetch(path, {
@@ -449,8 +465,9 @@ async function postGitImport(
       ...(repository ? { "X-Crab-Repository-Id": repository } : {}),
     },
     body: JSON.stringify(input),
+    signal,
   });
-  return parseResponse<GitImportJob>(response);
+  return parseResponse<GitImportJob>(response, signal);
 }
 
 export async function gitImportStatus(

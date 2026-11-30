@@ -1,14 +1,26 @@
-import { useState, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import {
   CheckIcon,
+  GlobeIcon,
   InfoIcon,
+  LockIcon,
+  OrganizationIcon,
   SearchIcon,
   TriangleDownIcon,
+  XIcon,
 } from "@primer/octicons-react";
 import { useMutation } from "@/components/discussion/mutations";
 import { Link } from "@/components/navigation/link";
 import { Result } from "@/components/request/result";
 import { Button } from "@/components/ui/button";
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuLabel,
+  DropdownMenuSeparator,
+  DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu";
 import {
   Popover,
   PopoverContent,
@@ -25,29 +37,33 @@ import {
   FieldSet,
 } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
+import { RadioGroup, RadioGroupItem } from "@/components/ui/radio-group";
+import { UserAvatar } from "@/components/ui/user-avatar";
 import type { OrganizationMembershipEntry } from "@/features/organizations/choices";
 import { useOrganizationDirectory } from "@/features/organizations/directory";
 import {
   RepositoryPropertyFields,
   needsExplicitPropertyValues,
+  type PropertyDefinition,
   type PropertyOverrides,
 } from "@/features/organizations/property-fields";
-import { navigate, useRequest, type RepositoryVisibility } from "@/lib/api";
+import {
+  navigate,
+  useRequest,
+  type Repository,
+  type RepositoryVisibility,
+} from "@/lib/api";
 import type { AvatarConfig, Session } from "@/lib/contracts";
 import { repoHref } from "@/lib/repository-route";
 import { cn } from "@/lib/utils";
-import {
-  Availability,
-  DESCRIPTION_LIMIT,
-  OwnerField,
-  OwnerPicker,
-  VisibilityFieldSet,
-  repositoryName,
-  validName,
-  type Destination,
-} from "./destination-fields";
 import { GITIGNORE_TEMPLATES, LICENSE_TEMPLATES } from "./init-templates";
 
+type Destination = {
+  owner: string;
+  default_branch: string;
+  visibilities: [RepositoryVisibility, ...RepositoryVisibility[]];
+  properties?: PropertyDefinition[];
+};
 type RepositoryAddress = { id: string; owner: string; name: string };
 type Submission = {
   request_id: string;
@@ -61,6 +77,21 @@ type Submission = {
 };
 type Draft = { name: string; description: string };
 
+const DESCRIPTION_LIMIT = 350;
+
+const visibilityOptions = {
+  public: {
+    Icon: GlobeIcon,
+    label: "Public",
+    help: "Anyone can see and clone this repository. You choose who can commit.",
+  },
+  private: {
+    Icon: LockIcon,
+    label: "Private",
+    help: "You choose who can see and commit to this repository.",
+  },
+} as const;
+
 const flavors = ["brave", "bright", "cosmic", "crisp", "fuzzy", "lucky"];
 const places = ["harbor", "kelp", "lagoon", "pebble", "reef", "tide"];
 
@@ -69,34 +100,135 @@ function suggestName() {
   return `${flavors[flavor % flavors.length]}-${places[place % places.length]}`;
 }
 
+// Like GitHub, replace characters the server rejects instead of refusing them.
+function repositoryName(value: string) {
+  return value.trim().replace(/[^A-Za-z0-9._-]+/g, "-");
+}
+
+function validName(name: string) {
+  return name.length > 0 && name.length <= 100 && name !== "." && name !== "..";
+}
+
 function recover(key: string): Submission | undefined {
-  try {
-    const data = JSON.parse(
-      sessionStorage.getItem(key) ?? "null",
-    ) as Partial<Submission> | null;
-    if (
-      typeof data?.request_id === "string" &&
-      typeof data?.name === "string" &&
-      typeof data?.description === "string"
+  const raw = sessionStorage.getItem(key);
+  if (raw === null) return;
+  const data: unknown = JSON.parse(raw);
+  if (typeof data !== "object" || data === null || Array.isArray(data))
+    throw new Error(
+      "The saved repository submission could not be read. Export it before discarding it.",
+    );
+  const value = data as { [key: string]: unknown };
+  if (
+    "format" in value ||
+    typeof value.request_id !== "string" ||
+    !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(value.request_id) ||
+    typeof value.name !== "string" ||
+    typeof value.description !== "string" ||
+    !["public", "private"].includes(String(value.visibility)) ||
+    (value.properties !== undefined &&
+      (typeof value.properties !== "object" ||
+        value.properties === null ||
+        Array.isArray(value.properties) ||
+        !Object.values(value.properties).every(
+          (value) =>
+            typeof value === "string" ||
+            typeof value === "boolean" ||
+            (Array.isArray(value) &&
+              value.every((value) => typeof value === "string")),
+        ))) ||
+    (value.add_readme !== undefined && typeof value.add_readme !== "boolean") ||
+    [value.gitignore_template, value.license_template].some(
+      (value) => value !== undefined && typeof value !== "string",
     )
-      return {
-        request_id: data.request_id,
-        name: data.name,
-        description: data.description,
-        visibility: data.visibility === "public" ? "public" : "private",
-        properties: data.properties,
-        ...(data.add_readme === true ? { add_readme: true } : {}),
-        ...(typeof data.gitignore_template === "string" &&
-        data.gitignore_template
-          ? { gitignore_template: data.gitignore_template }
-          : {}),
-        ...(typeof data.license_template === "string" && data.license_template
-          ? { license_template: data.license_template }
-          : {}),
-      };
+  )
+    throw new Error(
+      "The saved repository submission could not be read. Its recovery record has been retained; export it before discarding it.",
+    );
+  return value as Submission;
+}
+
+function savedRepositoryRecord(key: string) {
+  try {
+    return sessionStorage.getItem(key) ?? "";
   } catch {
-    // Browsers can disable session storage.
+    return "Browser storage is unavailable.";
   }
+}
+
+function OrganizationAvatar({ size }: { size: number }) {
+  return (
+    <span
+      className="inline-flex shrink-0 items-center justify-center rounded-md border bg-muted text-muted-foreground"
+      style={{ width: size, height: size }}
+      aria-hidden="true"
+    >
+      <OrganizationIcon size={Math.round(size * 0.6)} />
+    </span>
+  );
+}
+
+function OwnerPicker({
+  personal,
+  avatar,
+  organizations,
+  selected,
+  onSelect,
+}: {
+  personal: string;
+  avatar: AvatarConfig | null;
+  organizations: OrganizationMembershipEntry[];
+  selected?: OrganizationMembershipEntry;
+  onSelect: (organization?: string) => void;
+}) {
+  const label = selected?.organization.name ?? personal;
+  return (
+    <DropdownMenu modal={false}>
+      <DropdownMenuTrigger asChild>
+        <Button
+          id="new-repository-owner"
+          type="button"
+          variant="outline"
+          className="h-8 max-w-64 justify-start gap-2 px-2.5"
+        >
+          {selected ? (
+            <OrganizationAvatar size={18} />
+          ) : (
+            <UserAvatar name={personal} avatar={avatar} size={18} />
+          )}
+          <span className="truncate">{label}</span>
+          <TriangleDownIcon aria-hidden="true" />
+        </Button>
+      </DropdownMenuTrigger>
+      <DropdownMenuContent align="start" className="w-64">
+        <DropdownMenuLabel>Choose an owner</DropdownMenuLabel>
+        <DropdownMenuItem onSelect={() => onSelect(undefined)}>
+          <UserAvatar name={personal} avatar={avatar} size={20} />
+          <span className="min-w-0 flex-1 truncate">{personal}</span>
+          {!selected && <CheckIcon aria-label="Selected" />}
+        </DropdownMenuItem>
+        {organizations.length > 0 && (
+          <>
+            <DropdownMenuSeparator />
+            <DropdownMenuLabel>Organizations</DropdownMenuLabel>
+            {organizations.map((entry) => (
+              <DropdownMenuItem
+                key={entry.organization.id}
+                onSelect={() => onSelect(entry.organization.id)}
+              >
+                <OrganizationAvatar size={20} />
+                <span className="min-w-0 flex-1 truncate">
+                  {entry.organization.name}
+                </span>
+                {selected?.organization.id === entry.organization.id && (
+                  <CheckIcon aria-label="Selected" />
+                )}
+              </DropdownMenuItem>
+            ))}
+          </>
+        )}
+      </DropdownMenuContent>
+    </DropdownMenu>
+  );
 }
 
 function TemplatePicker({
@@ -238,6 +370,67 @@ function TemplatePicker({
   );
 }
 
+function OwnerField({ children }: { children: ReactNode }) {
+  return (
+    <Field className="w-auto">
+      <FieldLabel htmlFor="new-repository-owner">
+        Owner <span aria-hidden="true">*</span>
+      </FieldLabel>
+      {children}
+    </Field>
+  );
+}
+
+function Availability({
+  owner,
+  label,
+  name,
+}: {
+  owner: string;
+  label: string;
+  name: string;
+}) {
+  const [checked, setChecked] = useState(name);
+  useEffect(() => {
+    const timer = setTimeout(() => setChecked(name), 300);
+    return () => clearTimeout(timer);
+  }, [name]);
+  const lookup = useRequest<{ repositories: Repository[] }>(
+    validName(checked)
+      ? `/api/repos?${new URLSearchParams({ owner, name: checked })}`
+      : null,
+  );
+  if (checked !== name || !lookup.data) return null;
+  const taken = lookup.data.repositories.length > 0;
+  return (
+    <p
+      role="status"
+      className={cn(
+        "flex items-center gap-1.5 text-sm",
+        taken ? "text-destructive" : "text-(--success)",
+      )}
+    >
+      {taken ? <XIcon aria-hidden="true" /> : <CheckIcon aria-hidden="true" />}
+      {taken ? (
+        <span>
+          The repository{" "}
+          <strong>
+            {label}/{name}
+          </strong>{" "}
+          already exists on this account.
+        </span>
+      ) : (
+        <span>
+          <strong>
+            {label}/{name}
+          </strong>{" "}
+          is available.
+        </span>
+      )}
+    </p>
+  );
+}
+
 function RepositoryForm({
   destination,
   owner,
@@ -258,7 +451,26 @@ function RepositoryForm({
   onDraft: (draft: Draft) => void;
 }) {
   const key = `crab:repository-creation:${destination.owner}:${account}`;
-  const [attempt, setAttempt] = useState(() => recover(key));
+  const [recovered] = useState(() => {
+    try {
+      return {
+        value: recover(key),
+        content: sessionStorage.getItem(key),
+        error: undefined as string | undefined,
+      };
+    } catch (cause) {
+      return {
+        value: undefined,
+        content: null,
+        error:
+          cause instanceof Error
+            ? cause.message
+            : "Repository recovery storage is unavailable.",
+      };
+    }
+  });
+  const checkpoint = useRef(recovered.content);
+  const [attempt, setAttempt] = useState(recovered.value);
   const [name, setName] = useState(attempt?.name ?? draft.name);
   const [description, setDescription] = useState(
     attempt?.description ?? draft.description,
@@ -293,24 +505,15 @@ function RepositoryForm({
     ...(gitignoreTemplate ? { gitignore_template: gitignoreTemplate } : {}),
     ...(licenseTemplate ? { license_template: licenseTemplate } : {}),
   };
-  const savedProperties = attempt?.properties ?? {};
-  const retry =
-    attempt?.name === fields.name &&
-    attempt.description === fields.description &&
-    attempt.visibility === visibility &&
-    Boolean(attempt.add_readme) === addReadme &&
-    attempt.gitignore_template === gitignoreTemplate &&
-    attempt.license_template === licenseTemplate &&
-    propertyIds.length === Object.keys(savedProperties).length &&
-    propertyIds.every(
-      (id) =>
-        JSON.stringify(properties[id]) === JSON.stringify(savedProperties[id]),
-    );
+  const retry = Boolean(attempt);
   const incomplete =
     !retry && needsExplicitPropertyValues(definitions, availableProperties);
   const named = validName(fields.name);
   const label = organization ?? destination.owner;
   const mutation = useMutation(csrf, null);
+  const [storageError, setStorageError] = useState<string | undefined>(
+    recovered.error,
+  );
   const edit = (next: Draft) => {
     setName(next.name);
     setDescription(next.description);
@@ -321,23 +524,36 @@ function RepositoryForm({
       className="mt-6"
       onSubmit={async (event) => {
         event.preventDefault();
-        if (!named || !available || incomplete || mutation.pending) return;
-        const next = retry
-          ? attempt
-          : {
-              ...fields,
-              request_id: crypto.randomUUID(),
-              ...(Object.keys(availableProperties).length
-                ? { properties: availableProperties }
-                : {}),
-            };
+        if (mutation.pending || mutation.rejected) return;
+        if (!attempt && (!named || !available || incomplete)) return;
+        if (recovered.error) {
+          setStorageError(recovered.error);
+          return;
+        }
+        const next = attempt ?? {
+          ...fields,
+          request_id: crypto.randomUUID(),
+          ...(Object.keys(availableProperties).length
+            ? { properties: availableProperties }
+            : {}),
+        };
+        try {
+          if (sessionStorage.getItem(key) !== checkpoint.current)
+            throw new Error(
+              "The saved repository submission changed. Reload before continuing.",
+            );
+          const serialized = JSON.stringify(next);
+          sessionStorage.setItem(key, serialized);
+          checkpoint.current = serialized;
+        } catch {
+          setStorageError(
+            "The browser could not save this submission. Copy your input or allow site storage, then retry. No new changes were sent.",
+          );
+          return;
+        }
         setAttempt(next);
         setProperties(next.properties ?? {});
-        try {
-          sessionStorage.setItem(key, JSON.stringify(next));
-        } catch {
-          // The form still retains its submission during this browser session.
-        }
+        setStorageError(undefined);
         const created = await mutation.run<RepositoryAddress>(
           endpoint,
           "POST",
@@ -345,9 +561,15 @@ function RepositoryForm({
         );
         if (created) {
           try {
+            if (sessionStorage.getItem(key) !== checkpoint.current)
+              throw new Error("The saved repository submission changed.");
             sessionStorage.removeItem(key);
+            checkpoint.current = null;
           } catch {
-            // Storage was already unavailable.
+            setStorageError(
+              "The repository was created, but its recovery record could not be cleared. Retry the original submission to confirm it.",
+            );
+            return;
           }
           navigate(repoHref(created));
         }
@@ -374,7 +596,7 @@ function RepositoryForm({
                 autoFocus
                 maxLength={100}
                 value={name}
-                disabled={mutation.pending}
+                disabled={mutation.pending || Boolean(attempt)}
                 aria-describedby="new-repository-name-help"
                 onChange={(event) =>
                   edit({ name: event.target.value, description })
@@ -422,7 +644,7 @@ function RepositoryForm({
             <button
               type="button"
               className="font-semibold text-(--success) hover:underline"
-              disabled={mutation.pending}
+              disabled={mutation.pending || Boolean(attempt)}
               onClick={() => edit({ name: suggestion, description })}
             >
               {suggestion}
@@ -438,7 +660,7 @@ function RepositoryForm({
             id="new-repository-description"
             maxLength={DESCRIPTION_LIMIT}
             value={description}
-            disabled={mutation.pending}
+            disabled={mutation.pending || Boolean(attempt)}
             aria-describedby="new-repository-description-count"
             onChange={(event) =>
               edit({ name, description: event.target.value })
@@ -449,18 +671,67 @@ function RepositoryForm({
           </FieldDescription>
         </Field>
         <FieldSeparator />
-        <VisibilityFieldSet
-          idPrefix="new-repository"
-          visibilities={destination.visibilities}
-          value={visibility}
-          disabled={mutation.pending}
-          onChange={setVisibility}
-          unavailableError={
-            !available
-              ? "Your saved visibility is no longer available. Choose an allowed visibility to continue."
-              : undefined
-          }
-        />
+        <FieldSet>
+          <FieldLegend id="new-repository-visibility" variant="label">
+            Visibility <span aria-hidden="true">*</span>
+          </FieldLegend>
+          <RadioGroup
+            aria-labelledby="new-repository-visibility"
+            value={visibility}
+            disabled={mutation.pending || Boolean(attempt)}
+            className="gap-0 divide-y overflow-hidden rounded-md border"
+            onValueChange={(value) => {
+              setVisibility(value === "public" ? "public" : "private");
+            }}
+          >
+            {destination.visibilities.map((value) => {
+              const id = `new-repository-${value}`;
+              const { Icon, label, help } = visibilityOptions[value];
+              return (
+                <label
+                  key={value}
+                  htmlFor={id}
+                  className={cn(
+                    "flex cursor-pointer items-start gap-3 px-3 py-3 transition-colors",
+                    visibility === value
+                      ? "bg-accent/50"
+                      : "hover:bg-accent/30",
+                  )}
+                >
+                  <RadioGroupItem
+                    id={id}
+                    value={value}
+                    className="mt-1"
+                    aria-labelledby={`${id}-label`}
+                    aria-describedby={`${id}-help`}
+                  />
+                  <Icon
+                    size={24}
+                    className="shrink-0 text-muted-foreground"
+                    aria-hidden="true"
+                  />
+                  <span className="grid gap-0.5">
+                    <span id={`${id}-label`} className="text-sm font-semibold">
+                      {label}
+                    </span>
+                    <span
+                      id={`${id}-help`}
+                      className="text-sm text-muted-foreground"
+                    >
+                      {help}
+                    </span>
+                  </span>
+                </label>
+              );
+            })}
+          </RadioGroup>
+          {!available && (
+            <FieldError>
+              Your saved visibility is no longer available. Choose an allowed
+              visibility to continue.
+            </FieldError>
+          )}
+        </FieldSet>
         <FieldSet>
           <FieldLegend variant="label">
             Initialize this repository with
@@ -487,7 +758,7 @@ function RepositoryForm({
                   role="switch"
                   aria-checked={addReadme}
                   aria-labelledby="new-repository-readme-label"
-                  disabled={mutation.pending}
+                  disabled={mutation.pending || Boolean(attempt)}
                   className={cn(
                     "relative inline-flex h-6 w-11 shrink-0 cursor-pointer items-center rounded-full border transition-colors outline-none focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring/25 disabled:pointer-events-none disabled:opacity-50",
                     addReadme
@@ -530,7 +801,7 @@ function RepositoryForm({
                   value: name,
                   label: name,
                 }))}
-                disabled={mutation.pending}
+                disabled={mutation.pending || Boolean(attempt)}
                 onSelect={setGitignoreTemplate}
               />
             </div>
@@ -557,7 +828,7 @@ function RepositoryForm({
                   value: spdx,
                   label: name,
                 }))}
-                disabled={mutation.pending}
+                disabled={mutation.pending || Boolean(attempt)}
                 onSelect={setLicenseTemplate}
               />
             </div>
@@ -568,14 +839,14 @@ function RepositoryForm({
           definitions={definitions}
           values={properties}
           onChange={setProperties}
-          disabled={mutation.pending}
+          disabled={mutation.pending || Boolean(attempt)}
         />
         {hasUnavailable && (
           <Button
             type="button"
             variant="outline"
             className="self-start"
-            disabled={mutation.pending}
+            disabled={mutation.pending || Boolean(attempt)}
             onClick={() => setProperties(availableProperties)}
           >
             Clear unavailable property values
@@ -610,16 +881,81 @@ function RepositoryForm({
             .
           </span>
         </p>
-        {mutation.error && <FieldError>{mutation.error}</FieldError>}
-        <div className="flex justify-end">
+      </FieldGroup>
+      {(storageError || mutation.error) && (
+        <FieldError className="my-3">
+          {storageError ?? mutation.error}
+        </FieldError>
+      )}
+      {attempt && (
+        <p className="my-3 text-sm" role="status">
+          The original repository submission is retained. Retry it to confirm
+          its outcome before changing these fields.
+        </p>
+      )}
+      {mutation.rejected && (
+        <Button
+          type="button"
+          variant="outline"
+          onClick={() => {
+            try {
+              if (sessionStorage.getItem(key) !== checkpoint.current)
+                throw new Error("The saved submission changed.");
+              sessionStorage.removeItem(key);
+              checkpoint.current = null;
+              setAttempt(undefined);
+              mutation.reset();
+              setStorageError(undefined);
+            } catch {
+              setStorageError(
+                "The rejected submission could not be cleared. Allow browser storage, then retry.",
+              );
+            }
+          }}
+        >
+          Review repository inputs
+        </Button>
+      )}
+      {recovered.error && (
+        <div className="my-3 flex flex-wrap gap-2">
+          <Button asChild variant="outline">
+            <a
+              download="crab-repository-submission.json"
+              href={`data:application/json;charset=utf-8,${encodeURIComponent(savedRepositoryRecord(key))}`}
+            >
+              Export saved repository submission
+            </a>
+          </Button>
           <Button
-            type="submit"
-            disabled={!named || !available || incomplete || mutation.pending}
+            type="button"
+            variant="outline"
+            onClick={() => {
+              try {
+                sessionStorage.removeItem(key);
+                window.location.reload();
+              } catch {
+                setStorageError(
+                  "The saved submission could not be discarded. Allow browser storage, then retry.",
+                );
+              }
+            }}
           >
-            {mutation.pending ? "Creating…" : "Create repository"}
+            Discard saved repository submission
           </Button>
         </div>
-      </FieldGroup>
+      )}
+      <div className="flex justify-end">
+        <Button
+          type="submit"
+          disabled={
+            (!attempt && (!named || !available || incomplete)) ||
+            mutation.pending ||
+            mutation.rejected
+          }
+        >
+          {mutation.pending ? "Creating…" : "Create repository"}
+        </Button>
+      </div>
     </form>
   );
 }
@@ -665,9 +1001,8 @@ export function NewRepository({
       ? JSON.stringify([session.user.issuer, session.user.subject])
       : "local");
   const picker = (
-    <OwnerField htmlFor="new-repository-owner">
+    <OwnerField>
       <OwnerPicker
-        id="new-repository-owner"
         personal={personalName}
         avatar={avatar}
         organizations={organizations}
@@ -676,9 +1011,6 @@ export function NewRepository({
       />
     </OwnerField>
   );
-  const importHref = organization
-    ? `/-/repositories/import?${new URLSearchParams({ organization: organization.organization.id })}`
-    : "/-/repositories/import";
   return (
     <div className="mx-auto w-full max-w-3xl px-4 py-8 sm:px-6">
       <header className="border-b pb-4">
@@ -687,7 +1019,7 @@ export function NewRepository({
           A repository contains all project files, including the revision
           history. Already have a project repository elsewhere?{" "}
           <Link
-            href={importHref}
+            href="/-/repositories"
             className="font-medium text-foreground underline underline-offset-4"
           >
             Import a repository.
