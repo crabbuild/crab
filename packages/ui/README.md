@@ -55,6 +55,16 @@ original request and selected methods. Success refreshes the connected identity
 list. Browser coverage in `tests/browser/account-identities.e2e.ts` uses mocked
 HTTP and does not replace native/provider round-trip qualification.
 
+For the controlled Tenant SSO preview, an administrator supplies a scoped Account
+settings link: `/-/settings/account?tenant=TENANT_UUID`. It lists only your already
+bound, approved organization methods. Confirming one preserves your current Crab
+sign-in and existing resource permissions. Callback request history and usable
+confirmation for the current browser session are shown separately. **Retry
+completion** recovers only the saved request; removal uses its actual server
+request and revocation revision. An expired or recorded request never proves
+current access. This UI does not configure providers, enable required SSO, enroll
+users, approve API credentials or claim live Okta/deployment qualification.
+
 Discussion comments keep their actions in the header’s ellipsis menu: Copy link,
 Copy Markdown, Edit, and moderator-only Hide/Unhide. The same menu serves issue
 and pull request comments, submitted reviews, inline review comments and replies.

@@ -83,6 +83,7 @@ impl Authentication {
             return Ok(if git_transport {
                 super::automation::verify(server, token)
                     .await
+                    .map_err(|error| AuthError::Authority(Box::new(error)))?
                     .unwrap_or_else(Principal::anonymous)
             } else {
                 Principal::anonymous()
@@ -92,6 +93,7 @@ impl Authentication {
             return Ok(if git_transport {
                 super::deploy_tokens::verify(server, token)
                     .await
+                    .map_err(|error| AuthError::Authority(Box::new(error)))?
                     .unwrap_or_else(Principal::anonymous)
             } else {
                 Principal::anonymous()

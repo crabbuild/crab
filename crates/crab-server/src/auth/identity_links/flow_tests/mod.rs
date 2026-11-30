@@ -162,8 +162,10 @@ async fn binding_count(h: &Harness, account: Uuid) -> usize {
         .len()
 }
 async fn target(h: &Harness) -> crate::auth::connections::RuntimeSnapshot {
-    h.configure_connection(h.initial_connection().await.evidence.client)
-        .await
+    h.configure_connection(crate::tests::http::distinct_application(
+        h.initial_connection().await.evidence.client,
+    ))
+    .await
 }
 fn logout_token_and_claims(h: &Harness) -> (String, Value) {
     use jsonwebtoken::{Algorithm, EncodingKey, Header};

@@ -68,45 +68,60 @@ pub(super) fn recognizes(password: &str) -> bool {
     password.starts_with(PREFIX)
 }
 
-pub(super) async fn verify(server: &Server, password: &str) -> Option<Principal> {
-    let tail = password.strip_prefix(PREFIX)?;
-    let (organization, tail) = tail.split_once('.')?;
-    let (identity, tail) = tail.split_once('.')?;
-    let (token, secret) = tail.split_once('.')?;
-    let organization = Uuid::parse_str(organization).ok()?;
-    let identity = Uuid::parse_str(identity).ok()?;
-    let token = Uuid::parse_str(token).ok()?;
-    if organization.is_nil() || identity.is_nil() || token.is_nil() {
-        return None;
-    }
-    blake3::Hash::from_hex(secret).ok()?;
+pub(super) async fn verify(server: &Server, password: &str) -> Result<Option<Principal>> {
+    let parsed = (|| {
+        let tail = password.strip_prefix(PREFIX)?;
+        let (organization, tail) = tail.split_once('.')?;
+        let (identity, tail) = tail.split_once('.')?;
+        let (token, secret) = tail.split_once('.')?;
+        let organization = Uuid::parse_str(organization).ok()?;
+        let identity = Uuid::parse_str(identity).ok()?;
+        let token = Uuid::parse_str(token).ok()?;
+        if organization.is_nil() || identity.is_nil() || token.is_nil() {
+            return None;
+        }
+        blake3::Hash::from_hex(secret).ok()?;
+        Some((
+            organization,
+            stored::Proof {
+                identity,
+                token,
+                digest: key(password),
+            },
+        ))
+    })();
+    let Some((organization, proof)) = parsed else {
+        return Ok(None);
+    };
     // Public credentials cannot create work for an arbitrary Organization Cell.
-    // Read the current catalog so a newly published repository works on peers.
-    let (catalog, _) = server.catalog()?.load_snapshot().await.ok()?;
+    // Source failures remain unavailable rather than becoming anonymous access.
+    let Some(catalog) = server.catalog() else {
+        return Ok(None);
+    };
+    let (catalog, _) = catalog
+        .load_snapshot()
+        .await
+        .map_err(app::repository_access_error)?;
     if !catalog.repositories.iter().any(|record| {
         record.organization_id() == Some(organization)
             && record.application == crate::catalog::RepositoryApplicationState::CellReady
     }) {
-        return None;
+        return Ok(None);
     }
-    let proof = stored::Proof {
-        identity,
-        token,
-        digest: key(password),
+    let Some(value) = verification(server, organization, proof.clone(), None).await? else {
+        return Ok(None);
     };
-    let value = verification(server, organization, proof.clone(), None)
-        .await
-        .ok()??;
-    Some(Principal::automation(Credential {
+    let verified = Identity {
+        issuer: "urn:crab:automation".into(),
+        subject: format!("automation:{}", proof.identity),
+        name: value.name,
+    };
+    Ok(Some(Principal::automation(Credential {
         organization,
         proof,
-        verified: Identity {
-            issuer: "urn:crab:automation".into(),
-            subject: format!("automation:{identity}"),
-            name: value.name,
-        },
+        verified,
         expires_at: value.expires_at,
-    }))
+    })))
 }
 
 async fn verification(
@@ -129,3 +144,6 @@ async fn verification(
         Err(error) => Err(app::Error::Cell(error)),
     }
 }
+
+#[cfg(test)]
+mod tests;

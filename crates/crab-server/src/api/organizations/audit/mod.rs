@@ -14,7 +14,7 @@ use uuid::Uuid;
 use super::{actor, require_owner, target};
 use crate::{
     api::read_admission,
-    app::{self, Error, Result},
+    app::{Error, Result},
     auth::Principal,
     server::Server,
 };
@@ -166,7 +166,7 @@ async fn list(
     let result = result?;
     // Catalog and Directory reads can outlast an owner grant.
     require_owner(&cells, address, owner).await?;
-    app::account(&principal)?;
+    super::actor(&server, &principal, organization).await?;
     let next = result.next.map(|cursor| encode(&key, cursor)).transpose()?;
     let response = if let Some(format) = params.export {
         export(format, result.items, next)?

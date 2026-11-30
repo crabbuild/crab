@@ -30,7 +30,7 @@ async fn schema(
         .query::<Get>(target(id)?, None, Caller { actor })
         .await
         .map_err(read_error)?;
-    app::account(&principal)?;
+    super::actor(&server, &principal, id).await?;
     Ok(Json(reply.output))
 }
 

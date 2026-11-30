@@ -270,6 +270,9 @@ pub(in crate::cells) fn dispatch_read(
     input: Value,
 ) -> Result<Value> {
     match id {
+        connections::oidc_applications::GetOwner::ID => {
+            invoke_read::<connections::oidc_applications::GetOwner>(context, input)
+        }
         notifications::email::GetConsent::ID => {
             invoke_read::<notifications::email::GetConsent>(context, input)
         }
@@ -411,6 +414,13 @@ pub(in crate::cells) fn dispatch_mutation(
         identities::preparation::Prepare::ID => {
             invoke_mutation::<identities::preparation::Prepare>(context, input)
         }
+        #[cfg(test)]
+        connections::oidc_applications::tests::ForgetReservation::ID => invoke_mutation::<
+            connections::oidc_applications::tests::ForgetReservation,
+        >(context, input),
+        connections::oidc_applications::Reserve::ID => {
+            invoke_mutation::<connections::oidc_applications::Reserve>(context, input)
+        }
         connections::platform::lifecycle::RecordTest::ID => {
             invoke_mutation::<connections::platform::lifecycle::RecordTest>(context, input)
         }
@@ -514,6 +524,12 @@ pub(in crate::cells) fn authorize(
     mutation: bool,
     input: &Value,
 ) -> Result<()> {
+    if mutation && operation == connections::oidc_applications::Reserve::ID {
+        connections::oidc_applications::authorize(
+            context,
+            &serde_json::from_value(input.clone())?,
+        )?;
+    }
     if mutation && operation == identities::linking::LinkVerified::ID {
         identities::linking::authorize(context, &serde_json::from_value(input.clone())?)?;
     }

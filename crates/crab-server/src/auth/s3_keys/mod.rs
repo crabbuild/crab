@@ -42,29 +42,26 @@ pub(crate) enum Scope {
 
 /// A verified S3 access key acting for one account.
 pub(crate) struct S3Key {
-    id: Uuid,
-    account: Uuid,
+    capture: super::CredentialCapture,
     identity: Identity,
     scope: Scope,
-    expires_at: u64,
-    context: IdentityContext,
 }
 
 impl S3Key {
-    pub(super) fn id(&self) -> Uuid {
-        self.id
+    pub(in crate::auth) fn capture(&self) -> &super::CredentialCapture {
+        &self.capture
     }
 
     pub(super) fn identity_context(&self) -> &IdentityContext {
-        &self.context
+        &self.capture.identity
     }
 
     pub(super) fn account(&self) -> Uuid {
-        self.account
+        self.capture.account
     }
 
     pub(super) fn active(&self) -> bool {
-        !self.account.is_nil() && now_epoch().is_ok_and(|now| now < self.expires_at)
+        !self.capture.account.is_nil() && now_epoch().is_ok_and(|now| now < self.capture.expires_at)
     }
 
     pub(super) fn identity(&self) -> &Identity {
@@ -82,7 +79,7 @@ impl S3Key {
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct StoredKey {
+pub(super) struct StoredKey {
     format: u8,
     id: Uuid,
     account: Uuid,
@@ -104,6 +101,22 @@ struct StoredKey {
 impl Credential for StoredKey {
     const RECORDS: &'static str = "connection-s3-keys";
     const INDEX: &'static str = "connection-s3-key-index";
+
+    fn personal_credential(&self) -> super::PersonalCredential {
+        super::PersonalCredential::S3Key { id: self.id }
+    }
+    fn repository_ceiling(&self) -> Option<RepositoryAccess> {
+        Some(match self.scope {
+            Scope::Read => RepositoryAccess::Read,
+            Scope::Write => RepositoryAccess::Admin,
+        })
+    }
+    fn organization_read(&self) -> bool {
+        false
+    }
+    fn capture_material(&self) -> Result<Vec<u8>, serde_json::Error> {
+        serde_json::to_vec(&(&self.scope, &self.salt))
+    }
 
     fn issued(&self) -> Issued<'_> {
         Issued {
@@ -186,17 +199,18 @@ impl Authentication {
             return Ok(None);
         };
         let secret = secret(derivation, &record);
+        let Some(capture) = super::CredentialCapture::from_record(&record, &self.cursor_key())?
+        else {
+            return Ok(None);
+        };
         let key = S3Key {
-            id: record.id,
-            account: record.account,
+            capture,
             identity: Identity {
                 issuer: record.issuer,
                 subject: record.subject,
                 name: record.account_name,
             },
-            context: record.context,
             scope: record.scope,
-            expires_at: record.expires_at,
         };
         Ok(Some((secret, Principal::s3_key(Arc::new(key)))))
     }

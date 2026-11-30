@@ -32,6 +32,9 @@ async fn initial_lookup_selects_current_proof_while_late_checks_cannot_adopt_its
         .unwrap()
         .output
         .unwrap();
+    assert_eq!(admitted.request_id, summary.request);
+    assert_eq!(admitted.revocation_revision, summary.revocation_revision);
+    let admitted = admitted.authorization;
     assert_eq!(admitted.authorization, summary.id);
     assert_eq!(admitted.revision, summary.revision);
     assert_eq!(admitted.expires_at, summary.expires_at);
@@ -66,6 +69,9 @@ async fn initial_lookup_selects_current_proof_while_late_checks_cannot_adopt_its
         .unwrap()
         .output
         .unwrap();
+    assert_eq!(current.request_id, second.candidate.request);
+    let revocation_revision = current.revocation_revision;
+    let current = current.authorization;
     assert_eq!(current.authorization, second.candidate.authorization);
     assert_eq!(current.revision, admitted.revision + 1);
     assert_eq!(
@@ -105,7 +111,7 @@ async fn initial_lookup_selects_current_proof_while_late_checks_cannot_adopt_its
     f.write::<authorizations::RevokeAuthorization>(authorizations::RevokeAuthorizationInput {
         actor: f.alice,
         authorization: current.authorization,
-        expected_version: 1,
+        expected_version: revocation_revision,
         reason: "Remove the selected session proof".into(),
     })
     .await;

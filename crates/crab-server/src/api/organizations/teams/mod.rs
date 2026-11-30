@@ -139,7 +139,7 @@ async fn hierarchy_requests(
         .await
         .map_err(read_error)?
         .output;
-    app::account(&principal)?;
+    super::actor(&server, &principal, organization).await?;
     Ok(Json(result))
 }
 #[derive(Default, Deserialize)]
@@ -219,7 +219,7 @@ async fn list(
     else {
         return Err(Error::PageChanged);
     };
-    app::account(&principal)?;
+    super::actor(&server, &principal, id).await?;
     Ok(Json(TeamListing {
         page: super::OrganizationPage {
             items,
@@ -251,7 +251,7 @@ async fn view(
         .map_err(read_error)?
         .output
         .ok_or(Error::NotFound)?;
-    app::account(principal)?;
+    super::actor(server, principal, id).await?;
     Ok(view)
 }
 
@@ -307,7 +307,7 @@ async fn group_status(
         .map_err(read_error)?
         .output
         .ok_or(Error::NotFound)?;
-    app::account(principal)?;
+    super::actor(server, principal, id).await?;
     Ok((actor, value))
 }
 
@@ -362,7 +362,7 @@ async fn policy(
         .await
         .map_err(read_error)?
         .output;
-    app::account(&principal)?;
+    super::actor(&server, &principal, id).await?;
     Ok(Json(policy))
 }
 async fn review_routing(
@@ -381,7 +381,7 @@ async fn review_routing(
         .await
         .map_err(read_error)?
         .output;
-    app::account(&principal)?;
+    super::actor(&server, &principal, id).await?;
     Ok(Json(settings))
 }
 
@@ -450,7 +450,7 @@ async fn people(
     if current.receipt.revision != revision {
         return Err(Error::PageChanged);
     }
-    app::account(principal)?;
+    super::actor(server, principal, id).await?;
     let items = items
         .into_iter()
         .zip(profiles)
@@ -507,7 +507,7 @@ async fn membership(
         .await
         .map_err(read_error)?
         .output;
-    app::account(&principal)?;
+    super::actor(&server, &principal, id).await?;
     Ok(Json(member))
 }
 
@@ -536,7 +536,7 @@ async fn save(
     };
     let actor = actor(server, principal, id).await?;
     let cells = server.cells().ok_or(Error::CellUnavailable)?;
-    app::account(principal)?;
+    super::actor(server, principal, id).await?;
     let creating = matches!(input.command, native::Command::Create { .. })
         && matches!(submission, Submission::Apply);
     let request = native::Request {

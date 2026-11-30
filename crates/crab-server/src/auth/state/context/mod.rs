@@ -330,6 +330,27 @@ pub(crate) struct ProvisioningAuthority {
     pub(in crate::auth) required: bool,
 }
 impl AuthState {
+    pub(in crate::auth) async fn verify_oidc_application(
+        &self,
+        application: crate::cells::directory::connections::oidc_applications::ApplicationKey,
+        connection: Uuid,
+        owner: Owner,
+    ) -> Result<(), AuthError> {
+        let saved = self
+            .cells
+            .query::<crate::cells::directory::connections::oidc_applications::GetOwner>(
+                Address::Directory,
+                None,
+                application,
+            )
+            .await?
+            .output
+            .ok_or(AuthError::PreparationRequired)?;
+        if saved.connection != connection || saved.owner != owner {
+            return Err(AuthError::Disabled);
+        }
+        Ok(())
+    }
     fn callback(&self, connection: Uuid) -> Result<String, AuthError> {
         Ok(self
             .public_url

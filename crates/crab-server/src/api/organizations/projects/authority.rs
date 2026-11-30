@@ -110,7 +110,7 @@ pub(super) async fn workspace(
         .await
         .map_err(read_error)?
         .output;
-    app::account(&principal)?;
+    super::actor(&server, &principal, organization).await?;
     Ok(Json(workspace))
 }
 

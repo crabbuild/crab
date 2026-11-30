@@ -77,29 +77,26 @@ impl Scope {
 
 /// A verified token bound to one account and request.
 pub(crate) struct PersonalToken {
-    id: Uuid,
-    account: Uuid,
+    capture: super::CredentialCapture,
     identity: Identity,
     scopes: BTreeSet<Scope>,
-    expires_at: u64,
-    context: IdentityContext,
 }
 
 impl PersonalToken {
-    pub(super) fn id(&self) -> Uuid {
-        self.id
+    pub(in crate::auth) fn capture(&self) -> &super::CredentialCapture {
+        &self.capture
     }
 
     pub(super) fn identity_context(&self) -> &IdentityContext {
-        &self.context
+        &self.capture.identity
     }
 
     pub(super) fn account(&self) -> Uuid {
-        self.account
+        self.capture.account
     }
 
     pub(super) fn active(&self) -> bool {
-        !self.account.is_nil() && now_epoch().is_ok_and(|now| now < self.expires_at)
+        !self.capture.account.is_nil() && now_epoch().is_ok_and(|now| now < self.capture.expires_at)
     }
 
     pub(super) fn identity(&self) -> &Identity {
@@ -128,7 +125,7 @@ impl PersonalToken {
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct StoredToken {
+pub(super) struct StoredToken {
     format: u8,
     id: Uuid,
     account: Uuid,
@@ -175,6 +172,21 @@ impl Credential for StoredToken {
     const RECORDS: &'static str = "connection-personal-tokens";
     const INDEX: &'static str = "connection-personal-token-index";
 
+    fn personal_credential(&self) -> super::PersonalCredential {
+        super::PersonalCredential::PersonalToken { id: self.id }
+    }
+    fn repository_ceiling(&self) -> Option<RepositoryAccess> {
+        self.scopes
+            .contains(&Scope::Repo)
+            .then_some(RepositoryAccess::Admin)
+    }
+    fn organization_read(&self) -> bool {
+        self.scopes.contains(&Scope::ReadOrg)
+    }
+    fn capture_material(&self) -> Result<Vec<u8>, serde_json::Error> {
+        serde_json::to_vec(&(&self.scopes, &self.digest))
+    }
+
     fn issued(&self) -> Issued<'_> {
         Issued {
             current: self.format == RECORD_FORMAT,
@@ -219,17 +231,18 @@ impl Authentication {
         {
             return Ok(None);
         }
+        let Some(capture) = super::CredentialCapture::from_record(&record, &self.cursor_key())?
+        else {
+            return Ok(None);
+        };
         let token = PersonalToken {
-            id: record.id,
-            account: record.account,
+            capture,
             identity: Identity {
                 issuer: record.issuer,
                 subject: record.subject,
                 name: record.account_name,
             },
-            context: record.context,
             scopes: record.scopes,
-            expires_at: record.expires_at,
         };
         Ok(Some(Principal::token(Arc::new(token))))
     }

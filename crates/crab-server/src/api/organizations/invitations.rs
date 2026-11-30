@@ -61,7 +61,7 @@ async fn read(
         .map_err(read_error)?
         .output
         .ok_or(Error::NotFound)?;
-    app::account(principal)?;
+    super::actor(server, principal, id).await?;
     Ok(Json(view))
 }
 #[derive(Deserialize)]
@@ -101,7 +101,7 @@ async fn invite(
     // Record the candidate before the offer can commit. Discovery and mail
     // disclose only offers that the Organization Cell currently confirms.
     super::discovery::record_candidate(&cells, id, recipient).await?;
-    app::account(&principal)?;
+    super::actor(&server, &principal, id).await?;
     let result = app::command_output(
         cells
             .command::<Invite>(
@@ -223,6 +223,6 @@ async fn candidates(
     if current.role != Role::Owner {
         return Err(Error::NotFound);
     }
-    app::account(&principal)?;
+    super::actor(&server, &principal, id).await?;
     Ok(Json(serde_json::to_value(result)?))
 }

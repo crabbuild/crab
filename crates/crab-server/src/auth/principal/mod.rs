@@ -4,6 +4,9 @@ use uuid::Uuid;
 use super::{AccountAuthority, GitToken, Identity, PersonalCredential, Session};
 use crate::{RepositoryAccess, RepositoryConfig, RepositoryGroup, RepositoryMember};
 
+mod tenant;
+use tenant::Approvals;
+
 pub(super) fn group_access(
     claims: &[String],
     grants: &[RepositoryGroup],
@@ -24,7 +27,7 @@ enum Credential {
     S3(Arc<super::s3_keys::S3Key>),
     Git(Arc<GitToken>),
     Automation(Arc<super::automation::Credential>),
-    Deploy { expires_at: u64 },
+    Deploy(Arc<super::deploy_tokens::Credential>),
     Import(Arc<crate::git_import::ReceiveGrant>),
     AutoMerge { account: Uuid, identity: Identity },
 }
@@ -46,6 +49,7 @@ enum RepositoryScope {
 #[derive(Clone)]
 pub(crate) struct Principal {
     credential: Credential,
+    tenant_approvals: Option<Arc<Approvals>>,
     grant: Option<Grant>,
     repository_scope: RepositoryScope,
     allow_public_reads: bool,
@@ -56,6 +60,7 @@ impl Principal {
     pub(crate) fn anonymous() -> Self {
         Self {
             credential: Credential::Anonymous,
+            tenant_approvals: None,
             grant: None,
             repository_scope: RepositoryScope::Unrestricted,
             allow_public_reads: false,
@@ -65,6 +70,7 @@ impl Principal {
     pub(crate) fn local() -> Self {
         Self {
             credential: Credential::Local,
+            tenant_approvals: None,
             grant: None,
             repository_scope: RepositoryScope::Unrestricted,
             allow_public_reads: false,
@@ -74,6 +80,7 @@ impl Principal {
     pub(super) fn user(session: Arc<Session>) -> Self {
         Self {
             credential: Credential::User(session),
+            tenant_approvals: None,
             grant: None,
             repository_scope: RepositoryScope::Unrestricted,
             allow_public_reads: false,
@@ -83,6 +90,7 @@ impl Principal {
     pub(super) fn token(token: Arc<super::personal_tokens::PersonalToken>) -> Self {
         Self {
             credential: Credential::Token(token),
+            tenant_approvals: Some(Arc::new(Approvals::default())),
             grant: None,
             repository_scope: RepositoryScope::Unrestricted,
             allow_public_reads: false,
@@ -93,6 +101,7 @@ impl Principal {
     pub(super) fn s3_key(key: Arc<super::s3_keys::S3Key>) -> Self {
         Self {
             credential: Credential::S3(key),
+            tenant_approvals: Some(Arc::new(Approvals::default())),
             grant: None,
             repository_scope: RepositoryScope::Unrestricted,
             allow_public_reads: false,
@@ -112,11 +121,13 @@ impl Principal {
     ///
     /// This names its validated record; it supplies no resource or tenant grant.
     pub(crate) fn personal_credential(&self) -> Option<PersonalCredential> {
+        self.personal_capture().map(|capture| capture.credential)
+    }
+
+    pub(in crate::auth) fn personal_capture(&self) -> Option<&super::CredentialCapture> {
         match &self.credential {
-            Credential::Token(token) if token.active() => {
-                Some(PersonalCredential::PersonalToken { id: token.id() })
-            }
-            Credential::S3(key) if key.active() => Some(PersonalCredential::S3Key { id: key.id() }),
+            Credential::Token(token) if token.active() => Some(token.capture()),
+            Credential::S3(key) if key.active() => Some(key.capture()),
             _ => None,
         }
     }
@@ -148,6 +159,7 @@ impl Principal {
     pub(super) fn git(token: Arc<GitToken>) -> Self {
         Self {
             credential: Credential::Git(token),
+            tenant_approvals: None,
             grant: None,
             repository_scope: RepositoryScope::Unrestricted,
             allow_public_reads: false,
@@ -157,6 +169,7 @@ impl Principal {
     pub(super) fn automation(credential: super::automation::Credential) -> Self {
         Self {
             credential: Credential::Automation(Arc::new(credential)),
+            tenant_approvals: None,
             grant: None,
             repository_scope: RepositoryScope::Unrestricted,
             allow_public_reads: false,
@@ -187,9 +200,11 @@ impl Principal {
         }
     }
 
-    pub(super) fn deploy(repository: Uuid, expires_at: u64) -> Self {
+    pub(super) fn deploy(credential: super::deploy_tokens::Credential) -> Self {
+        let repository = credential.repository;
         Self {
-            credential: Credential::Deploy { expires_at },
+            credential: Credential::Deploy(Arc::new(credential)),
+            tenant_approvals: None,
             grant: Some(Grant {
                 repository,
                 access: RepositoryAccess::Read,
@@ -200,13 +215,21 @@ impl Principal {
             public_read: None,
         }
     }
+    pub(crate) fn deploy_credential(&self) -> Option<&super::deploy_tokens::Credential> {
+        match &self.credential {
+            Credential::Deploy(credential) => Some(credential),
+            _ => None,
+        }
+    }
+
     pub(crate) fn is_deploy(&self) -> bool {
-        matches!(self.credential, Credential::Deploy { .. })
+        matches!(self.credential, Credential::Deploy(_))
     }
     pub(crate) fn import(grant: Arc<crate::git_import::ReceiveGrant>) -> Self {
         let repository = grant.repository.id;
         Self {
             credential: Credential::Import(grant),
+            tenant_approvals: None,
             grant: Some(Grant {
                 repository,
                 access: RepositoryAccess::Write,
@@ -229,6 +252,7 @@ impl Principal {
                 account,
                 identity: actor,
             },
+            tenant_approvals: None,
             grant: None,
             repository_scope: RepositoryScope::Target(repository),
             allow_public_reads: false,
@@ -329,17 +353,21 @@ impl Principal {
         }
         // Resolve an independent grant from the browser credential. A Git
         // token or worker scoped to the origin cannot read another repository.
-        if let Some(session) = self.user_session() {
-            Some(Self::user(Arc::clone(session)))
+        let related = if let Some(session) = self.user_session() {
+            Self::user(Arc::clone(session))
         } else if let Credential::Token(token) = &self.credential {
-            Some(Self::token(Arc::clone(token)))
+            Self::token(Arc::clone(token))
         } else if let Credential::S3(key) = &self.credential {
-            Some(Self::s3_key(Arc::clone(key)))
+            Self::s3_key(Arc::clone(key))
         } else if self.is_local() {
-            Some(Self::local())
+            Self::local()
         } else {
-            None
-        }
+            return None;
+        };
+        Some(Self {
+            tenant_approvals: self.tenant_approvals.clone(),
+            ..related
+        })
     }
     /// Whether a human account is acting, through a browser session or one
     /// of its own personal access tokens or S3 access keys.
@@ -349,7 +377,7 @@ impl Principal {
     pub(crate) fn is_git(&self) -> bool {
         matches!(
             self.credential,
-            Credential::Git(_) | Credential::Deploy { .. } | Credential::Automation(_)
+            Credential::Git(_) | Credential::Deploy(_) | Credential::Automation(_)
         )
     }
     pub(crate) fn is_anonymous(&self) -> bool {
@@ -371,9 +399,7 @@ impl Principal {
             Credential::S3(key) => key.active(),
             Credential::Git(token) => token.active(),
             Credential::Automation(credential) => credential.active(),
-            Credential::Deploy { expires_at } => {
-                super::now_epoch().is_ok_and(|now| now < *expires_at)
-            }
+            Credential::Deploy(credential) => credential.active(),
         }
     }
     pub(crate) fn identity(&self) -> Option<Identity> {
@@ -469,7 +495,7 @@ impl Principal {
         let account = match &self.credential {
             // Deploy credentials are checked against the repository's Cell
             // on each transport request. Catalog refresh cannot widen their UUID scope.
-            Credential::Local | Credential::Deploy { .. } => return self.clone(),
+            Credential::Local | Credential::Deploy(_) => return self.clone(),
             Credential::User(session) if session.active() => Some((
                 session.account,
                 session.groups.as_slice(),

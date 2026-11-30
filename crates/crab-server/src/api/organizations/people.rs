@@ -168,7 +168,7 @@ where
     if revision != Some(current.organization.version) {
         return Err(Error::PageChanged);
     }
-    app::account(principal)?;
+    super::actor(server, principal, id).await?;
     let next = if let Some(cursor) = after {
         let bytes = serde_json::to_vec(&cursor)?;
         Some(format!(

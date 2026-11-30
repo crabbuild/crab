@@ -104,6 +104,32 @@ impl Authentication {
             &self.cursor_key(),
         )
         .await?;
+        let application = Application::from_client(&snapshot.client)?.ok_or(AuthError::Invalid)?;
+        let reserved = self
+            .state
+            .cells
+            .command::<crate::cells::directory::connections::oidc_applications::Reserve>(
+                Address::Directory,
+                crate::app::mutation_identity()
+                    .map_err(|error| AuthError::Authority(Box::new(error)))?,
+                crate::cells::directory::connections::oidc_applications::Input {
+                    actor: input.actor,
+                    connection: input.connection,
+                    owner: Owner::Tenant { tenant },
+                    application,
+                    reason: input.reason.clone(),
+                },
+            )
+            .await?
+            .output;
+        if matches!(
+            reserved,
+            crate::cells::directory::connections::oidc_applications::Outcome::Conflict
+        ) {
+            return Ok(runtime::Outcome::Conflict);
+        }
+        // Reservation is permanent even if the later Tenant CAS loses. Retry
+        // this UUID; a new connection cannot adopt the earned app registration.
         Ok(self
             .state
             .cells

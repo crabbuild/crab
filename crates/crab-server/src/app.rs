@@ -1318,7 +1318,10 @@ pub(crate) async fn membership(
             {
                 return Err(Error::NotFound);
             }
-            if !crate::auth::tenant_access::repository(server, principal, &snapshot).await? {
+            if crate::auth::tenant_access::repository(server, principal, &snapshot)
+                .await?
+                .is_none()
+            {
                 return Err(Error::NotFound);
             }
         }
@@ -1425,7 +1428,10 @@ pub(crate) async fn membership_for_config(
 ) -> Result<Membership> {
     let organization = snapshot.organization.as_ref().map(|access| access.id);
     if principal.is_local() {
-        if !crate::auth::tenant_access::repository(server, principal, &snapshot).await? {
+        if crate::auth::tenant_access::repository(server, principal, &snapshot)
+            .await?
+            .is_none()
+        {
             return Err(Error::NotFound);
         }
         return Ok(Membership {
@@ -1448,7 +1454,8 @@ pub(crate) async fn membership_for_config(
     let public_only = principal
         .public_only()
         .scoped_to_repository(Some(snapshot.repository_id));
-    let principal = if crate::auth::tenant_access::repository(server, principal, &snapshot).await? {
+    let ceiling = crate::auth::tenant_access::repository(server, principal, &snapshot).await?;
+    let principal = if ceiling.is_some() {
         principal
     } else {
         &public_only
@@ -1487,6 +1494,9 @@ pub(crate) async fn membership_for_config(
             )
             .await?
     } else {
+        if let Some(credential) = principal.deploy_credential() {
+            credential.authorize(server, snapshot.repository_id).await?;
+        }
         principal
             .with_catalog_membership(
                 snapshot.repository_id,
@@ -1494,6 +1504,10 @@ pub(crate) async fn membership_for_config(
                 inherited,
                 snapshot.renamed,
                 snapshot.fork_owner.as_ref(),
+            )
+            .with_repository_ceiling(
+                snapshot.repository_id,
+                ceiling.unwrap_or(crate::RepositoryAccess::Admin),
             )
             .with_public_visibility(snapshot.repository_id, snapshot.visibility.is_public())
     };
@@ -1527,7 +1541,7 @@ pub(crate) async fn membership_for_config(
         baseline: snapshot.baseline,
         teams,
         review_teams,
-        organization_owner,
+        organization_owner: organization_owner && ceiling == Some(crate::RepositoryAccess::Admin),
         bypass_teams,
         organization_bypass_teams,
         s3_access,

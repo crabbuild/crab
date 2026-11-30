@@ -366,7 +366,7 @@ mod protocol_tests {
             initial.connection
         );
         let (status, draft) = request(&h.server, "PUT", &tenant_path,
-            json!({"actor":actor,"expected_version":0,"name":"Tenant test","client":initial.evidence.client})).await;
+            json!({"actor":actor,"expected_version":0,"name":"Tenant test","client":crate::tests::http::distinct_application(initial.evidence.client)})).await;
         assert_eq!(status, StatusCode::OK, "{draft}");
         let cells = h.server.cells().unwrap();
         let directory_before = cells

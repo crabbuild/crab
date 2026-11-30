@@ -142,7 +142,7 @@ fn rules_valid(age: u64, rules: &[ConnectionRule]) -> bool {
         })
 }
 
-pub(super) fn load(context: &Transaction<'_>) -> Result<Option<Policy>> {
+pub(in crate::cells::tenant) fn load(context: &Transaction<'_>) -> Result<Option<Policy>> {
     let value: Option<Policy> = context.document(KEY)?;
     let tenant = tenant_id(context)?;
     if value.as_ref().is_some_and(|policy| !policy.valid(tenant)) {

@@ -27,8 +27,11 @@ use url::Url;
 use uuid::Uuid;
 
 mod auth;
+pub(crate) use auth::distinct_application;
 mod connections;
 mod provider;
+pub(crate) mod tenant_credentials;
+pub(crate) mod tenant_sso;
 pub(crate) use provider::{KEY_ONE, KEY_TWO, Provider, start_provider};
 
 pub(crate) const TEST_SCIM_TOKEN: &str = "crab-fixture-user-provisioning-token-only";

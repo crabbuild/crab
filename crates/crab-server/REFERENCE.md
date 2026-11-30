@@ -691,6 +691,9 @@ it can write.
 - **Conditions:** `x-amz-copy-source-if-*` apply to the source, and
   `If-Match` and `If-None-Match` to the destination as on PutObject.
 - **ETag:** the response carries the destination object's ETag.
+- **Authority:** the source account, repository ownership and S3 access are
+  rechecked after content materialization and before destination publication;
+  publication also rechecks destination authority.
 
 ### Upload large files in parts
 
@@ -707,10 +710,17 @@ Multipart uploads follow S3, so the AWS CLI and SDKs use them above their
   full-object checksum on completion. Composite checksums are not computed, so
   a completion that sends one answers `InvalidDigest`.
 - **Copies:** UploadPartCopy copies a byte range of any object the account
-  can read into a part, so SDK copies above the multipart threshold work.
-- **Ownership:** an upload belongs to the account that started it, through
-  any of its keys, and every request re-checks the account's write access.
-  ListMultipartUploads lists the account's open uploads in a bucket.
+  can read into a part. Source and destination authority are rechecked after
+  receiving the bytes, before persisting the part. A successful part owns
+  its bytes in destination upload storage; completion needs current destination
+  authority, without reopening the original source or reviving its proof.
+- **Ownership:** an upload belongs to the stable account UUID that started it,
+  through any of its current keys or bindings. Equal provider claims on another
+  account do not own it. Every request rechecks the account's write access;
+  listing exposes only currently authorized uploads. Format 2 uses
+  `.crab/http-server/v2/s3-uploads`. Multipart state was unshipped before this
+  cutover: format-1 temporary uploads must restart; their bytes stay untouched
+  and are neither adopted nor read through a fallback.
 - **Expiry:** an upload, completed or not, is removed a week after it starts.
 
 ### Know what S3 access does not support
@@ -2223,6 +2233,24 @@ not yet implement fresh SSO/credential approval. Follow the
 [identity implementation plan](../../crab/docs/architecture/crab-server-identity-plan.md);
 this partial restriction is not an enterprise support claim.
 
+The staged personal-resource admission packet requires an explicit current
+Tenant authorization whenever a PAT or S3 key acts on an Organization bound to
+that Tenant. Missing policy or approval removes authenticated Tenant access;
+existing explicit anonymous public-read rules remain separate. Approval caps
+existing grants using all six repository roles; it creates no grant. PAT
+`read:org` remains independent of repository access, and S3 keys do not acquire
+Organization roster access. A foreign private fork needs both source and
+destination Tenant approval, at the lower repository ceiling.
+
+The request retains its exact first approval or definitive denial for each
+Tenant across clones, delegated GitHub operations and related repositories.
+Late checks validate that same proof; replacing an approval cannot upgrade work
+already in progress. A fresh outer request may select the replacement. Authority
+outages remain errors. Independent deploy/automation policy, browser/session-Git
+required-SSO activation and queued execution approvals remain separate gates.
+This packet has source and authored regression coverage only until the combined
+native Git/SigV4 proof executes; it is not a deployment qualification claim.
+
 Human sessions and Git/PAT/S3 credentials retain a Directory account UUID.
 Organization grant lookup, profile operations and account preferences use that UUID rather than
 reconstructing the caller from login claims. Avatar, review availability and
@@ -2275,8 +2303,59 @@ denies protected repository/organization access, including scoped deploy and
 automation credentials and captured human import workers. Anonymous public reads
 remain available. Re-enabling restores access only where the credential and its
 current resource grants still permit it; it does not issue new grants or rotate
-credentials. Connection approval and credential reapproval policy remain later
-work.
+credentials. Tenant SSO and credential approval records remain independent of availability;
+Required resource enforcement is a separate closed gate.
+
+Private personal-credential administration uses `tenants personal-credentials`.
+`policy --tenant TENANT_UUID --actor ADMINISTRATOR_ACCOUNT_UUID` reads
+`/internal/tenants/{id}/personal-credential-policy`; no saved policy returns null.
+`set-policy --tenant TENANT_UUID --input-file policy.json` PUTs the same route:
+
+```json
+{
+  "actor": "ADMINISTRATOR_ACCOUNT_UUID",
+  "expected_version": 0,
+  "expected_operator_version": 1,
+  "expected_operator_incarnation": 1,
+  "personal_tokens": { "max_lifetime_secs": 7776000, "ceiling": "write" },
+  "s3_keys": null,
+  "reason": "Explicit personal credential approval bounds"
+}
+```
+
+Supply the exact current policy revision (`0` only when absent) and the current
+administrator account's version/incarnation. Both family fields are mandatory;
+null denies approval for that family. Lifetime is an explicit positive number
+of seconds, bounded again by the credential's own expiry when approving. The
+ceiling uses the existing six repository roles; it restricts current grants and
+never creates one. These rules do not enable Required SSO or change runtime
+resource enforcement. That switch remains closed pending the remaining acting,
+service and worker admission consumers.
+
+`list --tenant TENANT_UUID --actor ADMINISTRATOR_ACCOUNT_UUID --account
+ACCOUNT_UUID [--after AUTHORIZATION_UUID]` reads a bounded page of redacted
+approval facts. `result` takes the same tenant, actor and account plus `--request
+REQUEST_UUID` to inspect an uncertain immutable creation result. Their routes are
+`/internal/tenants/{id}/accounts/{account}/credential-authorizations` and its
+`/requests/{request}` child; actor and optional after are query fields. The
+returned `current` pointer is history, not fresh use authority. Responses expose
+no provider subject, binding, secret or proof commitment.
+
+`revoke --tenant TENANT_UUID --authorization AUTHORIZATION_UUID --input-file
+revoke.json` POSTs `/internal/tenants/{id}/credential-authorizations/{authorization}/revoke`.
+Its JSON fields are `{actor, authorization, expected_version,
+expected_operator_version, expected_operator_incarnation, reason}`. The body
+must name the same authorization; `expected_version` is its current **revocation
+revision**, not the approval or Tenant revision. Both operator pins are supplied,
+never refreshed by the CLI. Private removal checks current administration and
+these pins natively before receipt replay, including when actor owns the approval.
+The public self-removal route retains its separate inactive-owner exception.
+Inspection checks administration before and after its native fact read; this is
+a late disclosure check, not atomic cancellation across independent requests.
+Exact removal retries return the original recorded outcome. Removal affects only
+this Tenant approval, leaving the underlying PAT/S3 record and other Tenants'
+approvals alone. The new routes and CLI remain source-only until their combined
+native/HTTP qualification is recorded; no live provider qualification is implied.
 
 Use `tenants set-availability --tenant TENANT_UUID --input-file change.json`
 through private mTLS management. Input is `{actor, expected_revision, enabled,

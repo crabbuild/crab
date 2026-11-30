@@ -330,7 +330,7 @@ async fn list(
     {
         return Err(Error::PageChanged);
     }
-    app::account(&principal)?;
+    super::actor(&server, &principal, id).await?;
     Ok(read_admission::retain(
         Json(MemberRepositoryAccess {
             account,

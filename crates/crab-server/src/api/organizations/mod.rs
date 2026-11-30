@@ -113,16 +113,14 @@ pub(in crate::api) async fn actor(
     let actor = crate::repository::access::credential_account(server, principal)
         .await?
         .ok_or(Error::NotFound)?;
-    let cells = server.cells().ok_or(Error::CellUnavailable)?;
-    // Organization roles restrict actions inside this boundary; they cannot
-    // override tenant eligibility. Local trust has no tenant account authority.
-    let eligible =
-        crate::auth::tenant_access::account(&cells, organization, principal.account_id())
-            .await
-            .map_err(|error| match error {
-                Error::Cell(error) => read_error(error),
-                other => other,
-            })?;
+    // Roles and transport scopes do not substitute for a personal credential
+    // approval. Repeated calls retain the exact request-selected approval.
+    let eligible = crate::auth::tenant_access::organization(server, principal, organization)
+        .await
+        .map_err(|error| match error {
+            Error::Cell(error) => read_error(error),
+            other => other,
+        })?;
     if !eligible {
         return Err(Error::NotFound);
     }
@@ -149,7 +147,7 @@ async fn load_own(server: &Server, principal: &Principal, id: Uuid) -> Result<Or
     else {
         return Err(Error::NotFound);
     };
-    app::account(principal)?;
+    self::actor(server, principal, id).await?;
     Ok(OrganizationView {
         organization: view.organization,
         role: view.role,
@@ -387,7 +385,7 @@ async fn edit(
         None => return Err(Error::NotFound),
     }
     ensure_handle_available(&server, &handle, id).await?;
-    app::account(&principal)?;
+    self::actor(&server, &principal, id).await?;
     let result = app::command_output(
         cells
             .command::<Edit>(
@@ -474,7 +472,7 @@ async fn member(
         .await
         .map_err(read_error)?
         .output;
-    app::account(&principal)?;
+    self::actor(&server, &principal, id).await?;
     Ok(Json(json!({"member":value})))
 }
 async fn save_member(

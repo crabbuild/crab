@@ -70,6 +70,15 @@ async fn runtime(
     if value.owner != (Owner::Tenant { tenant }) || value.connection != connection {
         return Err(AuthError::Invalid);
     }
+    let application =
+        crate::cells::directory::connections::oidc_applications::Application::from_client(
+            &value.evidence.client,
+        )?
+        .ok_or(AuthError::Invalid)?
+        .key()?;
+    auth.state
+        .verify_oidc_application(application, connection, Owner::Tenant { tenant })
+        .await?;
     Ok(value)
 }
 

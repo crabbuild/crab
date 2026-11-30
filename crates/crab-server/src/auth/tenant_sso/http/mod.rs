@@ -68,12 +68,14 @@ async fn current_session(
     // Select once, then check this exact reference. A failed late check must
     // not adopt a concurrently issued successor or become a successful result.
     let authorization = match current_authorization(auth, tenant, &parent).await? {
-        Some(reference) => check_authorization(auth, tenant, &parent, &reference)
+        Some(current) => check_authorization(auth, tenant, &parent, &current.authorization)
             .await?
             .then_some(SessionAuthorization {
-                authorization: reference.authorization,
-                revision: reference.revision,
-                expires_at: reference.expires_at,
+                request_id: current.request_id,
+                revocation_revision: current.revocation_revision,
+                authorization: current.authorization.authorization,
+                revision: current.authorization.revision,
+                expires_at: current.authorization.expires_at,
             }),
         None => None,
     };

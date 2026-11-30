@@ -19,15 +19,19 @@ pub(crate) struct Progress {
 }
 
 impl Progress {
+    pub(in crate::cells::directory) fn validate_definition(&self) -> Result<()> {
+        if self.connection.is_nil() || !(1..=MAX_VERSION).contains(&self.connection_version) {
+            return Err(Error::Invalid("Identity source preparation is invalid"));
+        }
+        self.client.validate().map_err(Error::Invalid)?;
+        Ok(())
+    }
     /// Digest the completed original registration without mutable audit metadata.
     pub(crate) fn completed_digest(&self) -> Result<[u8; 32]> {
         if !self.complete {
             return Err(Error::Invalid("Identity source preparation is incomplete"));
         }
-        if self.connection.is_nil() || !(1..=MAX_VERSION).contains(&self.connection_version) {
-            return Err(Error::Invalid("Identity source preparation is invalid"));
-        }
-        self.client.validate().map_err(Error::Invalid)?;
+        self.validate_definition()?;
         Ok(blake3::derive_key(
             "crab prepared original identity source v1",
             &serde_json::to_vec(&(self.connection, self.connection_version, &self.client))?,
@@ -62,17 +66,23 @@ impl Read for Status {
     type Input = ();
     type Output = Option<Progress>;
     fn execute(context: &mut Transaction<'_>, _: ()) -> Result<Self::Output> {
-        context.document(SOURCE)
+        selected(context)
     }
+}
+
+pub(in crate::cells::directory) fn selected(context: &Transaction<'_>) -> Result<Option<Progress>> {
+    let progress: Option<Progress> = context.document(SOURCE)?;
+    if let Some(progress) = &progress {
+        progress.validate_definition()?;
+    }
+    Ok(progress)
 }
 
 pub(in crate::cells::directory) fn fences_origin(
     context: &Transaction<'_>,
     issuer: &str,
 ) -> Result<bool> {
-    Ok(context
-        .document::<Progress>(SOURCE)?
-        .is_some_and(|progress| progress.client.issuer() == issuer))
+    Ok(selected(context)?.is_some_and(|progress| progress.client.issuer() == issuer))
 }
 
 pub(in crate::cells::directory) fn validate_draft_change(
@@ -80,8 +90,7 @@ pub(in crate::cells::directory) fn validate_draft_change(
     connection: Uuid,
     client: &ClientConfig,
 ) -> Result<()> {
-    if context
-        .document::<Progress>(SOURCE)?
+    if selected(context)?
         .is_some_and(|progress| progress.connection == connection && progress.client != *client)
     {
         return Err(Error::Invalid(
@@ -110,7 +119,14 @@ impl Mutation for Prepare {
         if draft.version != input.connection_version || draft.client != input.client {
             return Ok(MutationResult::Rejected(Outcome::SourceMismatch));
         }
-        let existing: Option<Progress> = context.document(SOURCE)?;
+        if !connections::oidc_applications::permits_definition(
+            context,
+            &input.client,
+            input.connection,
+        )? {
+            return Ok(MutationResult::Rejected(Outcome::SourceConflict));
+        }
+        let existing = selected(context)?;
         let mut progress = if let Some(existing) = existing {
             if existing.connection != input.connection || existing.client != input.client {
                 return Ok(MutationResult::Rejected(Outcome::SourceConflict));

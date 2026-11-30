@@ -13,7 +13,7 @@ async fn draft(h: &Harness) -> Uuid {
     let original = h.initial_connection().await;
     let connection = Uuid::now_v7();
     let actor = h.operator();
-    let (status,_)=management::request(&h.server,"PUT",&format!("/internal/directory/platform-connections/{connection}"),json!({"actor":actor,"expected_version":0,"name":"Second browser connection","client":original.evidence.client,"reason":"Qualify a separate native connection through real OAuth"})).await;
+    let (status,_)=management::request(&h.server,"PUT",&format!("/internal/directory/platform-connections/{connection}"),json!({"actor":actor,"expected_version":0,"name":"Second browser connection","client":super::distinct_application(original.evidence.client),"reason":"Qualify a separate native connection through real OAuth"})).await;
     assert_eq!(status, StatusCode::OK);
     connection
 }
@@ -463,7 +463,9 @@ async fn a_later_connection_test_uses_the_seeded_operator_after_repository_membe
     );
     h.server.install_catalog(document).await.unwrap();
     assert!(h.server.repositories.by_id(updated.id).is_none());
-    let runtime = h.configure_connection(client).await;
+    let runtime = h
+        .configure_connection(super::distinct_application(client))
+        .await;
     let receipt = h
         .server
         .cells()

@@ -182,7 +182,7 @@ pub(super) async fn remove(
             .await
             .map_err(app::repository_access_error)?
         {
-            app::account(&principal)?;
+            crate::api::organizations::actor(&worker, &principal, organization).await?;
             return Ok(receipt);
         }
         if plan.catalog_revision != snapshot.document.version

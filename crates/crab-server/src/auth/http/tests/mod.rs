@@ -16,7 +16,11 @@ async fn a_shared_flow_cannot_exchange_through_another_connections_callback() {
             Harness::new(false).await
         };
         let initial = h.initial_connection().await;
-        let other = h.configure_connection(initial.evidence.client).await;
+        let other = h
+            .configure_connection(crate::tests::http::distinct_application(
+                initial.evidence.client,
+            ))
+            .await;
         let (callback, cookie) = h.start_login().await;
         let exchanges = h.provider.exchanges.load(Ordering::SeqCst);
         let mut wrong = url::Url::parse(&callback).unwrap();

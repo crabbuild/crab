@@ -34,6 +34,12 @@ pub(super) trait Credential: Serialize + DeserializeOwned {
     /// Directory holding each account's index.
     const INDEX: &'static str;
     fn issued(&self) -> Issued<'_>;
+    fn personal_credential(&self) -> super::PersonalCredential;
+    fn repository_ceiling(&self) -> Option<crate::RepositoryAccess>;
+    fn organization_read(&self) -> bool;
+    // Version material stays inside the keyed capture; never serialize it into
+    // Tenant approvals or use it as an exposed cache/log key.
+    fn capture_material(&self) -> Result<Vec<u8>, serde_json::Error>;
 }
 
 /// The issuance facts of a stored record that every use checks.
@@ -157,9 +163,30 @@ impl AuthState {
         let Some(record) = self.read_credential::<C>(id).await? else {
             return Ok(None);
         };
-        let issued = record.issued();
-        if expired(issued.expires_at) {
+        let live = self.credential_live(record.issued()).await?;
+        Ok(live.then_some(record))
+    }
+
+    pub(super) async fn owned_live_credential<C: Credential>(
+        &self,
+        account: Uuid,
+        id: Uuid,
+    ) -> Result<Option<C>, AuthError> {
+        let Some(record) = self.read_credential::<C>(id).await? else {
             return Ok(None);
+        };
+        // Ownership precedes foreign source probes: another account's record
+        // must remain indistinguishable from absence even if its authority fails.
+        if !record.issued().owned_by(account) {
+            return Ok(None);
+        }
+        let live = self.credential_live(record.issued()).await?;
+        Ok(live.then_some(record))
+    }
+
+    async fn credential_live(&self, issued: Issued<'_>) -> Result<bool, AuthError> {
+        if expired(issued.expires_at) {
+            return Ok(false);
         }
         let identity = crate::cells::directory::IdentityKey {
             issuer: issued.issuer.to_owned(),
@@ -170,13 +197,12 @@ impl AuthState {
             self.validate_identity_context(issued.context, issued.account, &identity),
         )?;
         let Some(provisioning) = provisioning else {
-            return Ok(None);
+            return Ok(false);
         };
-        let live = !account.suspended
+        Ok(!account.suspended
             && account.revision == issued.account_revision
             && !provisioning.state.suspended(provisioning.required)
-            && provisioning.state.revision() == issued.provisioning_revision;
-        Ok(live.then_some(record))
+            && provisioning.state.revision() == issued.provisioning_revision)
     }
 
     async fn credential_ids<C: Credential>(
@@ -358,3 +384,6 @@ pub(super) async fn manager<'a>(
         },
     ))
 }
+
+#[cfg(test)]
+mod tests;

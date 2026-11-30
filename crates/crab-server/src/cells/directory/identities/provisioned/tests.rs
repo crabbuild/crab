@@ -113,6 +113,12 @@ async fn activate(
     connection: Uuid,
 ) -> crate::auth::connections::RuntimeSnapshot {
     use connections::platform::lifecycle;
+    let draft = client
+        .query::<connections::platform::GetDraft>(Address::Directory, None, connection)
+        .await
+        .unwrap()
+        .output
+        .unwrap();
     let test = Uuid::now_v7();
     // These native tests supply the trusted driver's already verified receipt;
     // provider code exchange remains covered by separate HTTP qualification.
@@ -126,7 +132,7 @@ async fn activate(
                 expected_draft_version: 1,
                 test,
                 evidence: TestEvidence {
-                    client: source.client.clone(),
+                    client: draft.client,
                     callback: format!(
                         "https://crab.example/auth/connections/{connection}/callback"
                     ),
@@ -390,6 +396,11 @@ async fn provisioning_rejects_colliding_connection_claims_and_preserves_original
     let runtime = runtime::TestRuntime::start("127.0.0.1:8788".parse().unwrap()).await;
     let source = source(&runtime.client, &["collision"]).await;
     let other = Uuid::now_v7();
+    let mut independent_client = source.client.clone();
+    let ClientConfig::Oidc { client_id, .. } = &mut independent_client else {
+        panic!("independent OIDC app expected")
+    };
+    *client_id = format!("independent-{other}");
     write::<connections::platform::SetDraft>(
         &runtime.client,
         connections::platform::Change {
@@ -397,7 +408,7 @@ async fn provisioning_rejects_colliding_connection_claims_and_preserves_original
             connection: other,
             expected_version: 0,
             name: "Independent login".into(),
-            client: source.client.clone(),
+            client: independent_client,
             reason: "Create separate same-claims registration".into(),
         },
     )

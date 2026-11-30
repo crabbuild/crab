@@ -34,7 +34,8 @@ async fn mention_account(h: &Harness, alice: &str, title: &str) {
 }
 async fn source(h: &Harness) -> crate::auth::connections::RuntimeSnapshot {
     let client = h.server.auth.as_ref().unwrap().original_client().clone();
-    h.configure_connection(client).await
+    h.configure_connection(crate::tests::http::distinct_application(client))
+        .await
 }
 async fn link(h: &Harness, snapshot: &crate::auth::connections::RuntimeSnapshot, account: Uuid) {
     let cells = h.server.cells().unwrap();

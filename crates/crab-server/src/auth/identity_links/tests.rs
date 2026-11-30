@@ -260,7 +260,9 @@ async fn replacing_an_independent_issuer_never_makes_its_old_fixed_method_a_usab
     let cookie = h.login().await;
     let account = h.account_id("alice-id").await;
     let connection = h
-        .configure_connection(h.initial_connection().await.evidence.client)
+        .configure_connection(crate::tests::http::distinct_application(
+            h.initial_connection().await.evidence.client,
+        ))
         .await;
     let identity = Identity {
         connection: connection.connection,

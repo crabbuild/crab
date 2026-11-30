@@ -30,6 +30,7 @@ import type { Session } from "@/lib/contracts";
 import { cn } from "@/lib/utils";
 
 import { AccountIdentitiesSettings } from "./account-identities";
+import { TenantSsoSettings } from "./tenant-sso";
 
 const PINNED_TAB_KEY = "crab-home-pinned-tab";
 
@@ -113,6 +114,7 @@ export function AccountSettings({
       </div>
 
       <AccountIdentitiesSettings session={session} />
+      <TenantSsoSettings session={session} />
 
       <div className="grid gap-3 rounded-lg border border-border bg-card p-4">
         <div className="flex items-center gap-2">

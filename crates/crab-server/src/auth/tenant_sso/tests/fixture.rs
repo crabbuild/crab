@@ -113,7 +113,7 @@ impl Fixture {
         );
         let config = ClientConfig::Oidc {
             issuer: "https://tenant.invalid".into(),
-            client_id: "tenant-driver".into(),
+            client_id: format!("tenant-driver-{connection}"),
             client_secret_file: None,
         };
         assert!(matches!(
@@ -167,6 +167,12 @@ impl Fixture {
         let test = Uuid::now_v7();
         // Native/storage driver tests model provider registration facts only.
         // Real OAuth, secret and signed assurance qualification is separate.
+        let application =
+            crate::cells::directory::connections::oidc_applications::Application::from_client(
+                &config,
+            )
+            .unwrap()
+            .unwrap();
         let evidence = TestEvidence {
             client: config,
             callback: format!("https://git.example/auth/connections/{connection}/callback"),
@@ -205,6 +211,21 @@ impl Fixture {
                 .unwrap()
                 .output,
             qualification::Outcome::Applied(_)
+        ));
+        use crate::cells::directory::connections::oidc_applications;
+        assert!(matches!(
+            crate::tests::auth::write::<oidc_applications::Reserve>(
+                client,
+                oidc_applications::Input {
+                    actor: base.alice.account,
+                    connection,
+                    owner: Owner::Tenant { tenant },
+                    application,
+                    reason: "Model trusted app reservation after the native earned receipt".into(),
+                }
+            )
+            .await,
+            oidc_applications::Outcome::Applied(_)
         ));
         assert!(matches!(
             client

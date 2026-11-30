@@ -167,7 +167,7 @@ impl<'a> Snapshot<'a> {
         {
             return Err(Error::PageChanged);
         }
-        app::account(self.principal)?;
+        super::actor(self.server, self.principal, self.id).await?;
         Ok(())
     }
 }

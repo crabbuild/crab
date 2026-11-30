@@ -308,3 +308,184 @@ async fn native_browser_creates_and_revokes_ci_checkout_credentials() {
     drop(browser);
     h.close().await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn admitted_deploy_proof_is_retired_by_exact_native_revoke_without_retiring_another_token() {
+    let h = Harness::new(false).await;
+    let alice = h.login().await;
+    let mut tokens = Vec::new();
+    for (version, name) in [(0, "First checkout"), (1, "Independent checkout")] {
+        let response = h
+            .write(
+                Method::POST,
+                PATH,
+                &alice,
+                json!({"expected_version":version,
+            "edit":{"kind":"create","name":name,"days":7}}),
+            )
+            .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let issued: Value = response.json().await.unwrap();
+        tokens.push(issued["token"].as_str().unwrap().to_owned());
+    }
+    let repo = h
+        .server
+        .repositories
+        .get(&("team".into(), "private".into()))
+        .unwrap();
+    let mut admitted = Vec::new();
+    for token in &tokens {
+        let verified = super::verify(&h.server, token).await.unwrap().unwrap();
+        let current = crate::app::membership(&h.server, &verified, &repo)
+            .await
+            .unwrap();
+        assert!(current.principal.can_read(repo.id));
+        assert!(!current.principal.can_write(repo.id));
+        admitted.push(current.principal);
+    }
+    let snapshot = h.json(PATH, &alice).await;
+    let first = snapshot["tokens"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|v| v["name"] == "First checkout")
+        .unwrap();
+    assert_eq!(
+        admitted[0]
+            .deploy_credential()
+            .unwrap()
+            .proof
+            .id
+            .to_string(),
+        first["id"].as_str().unwrap()
+    );
+    let response = h
+        .write(
+            Method::POST,
+            PATH,
+            &alice,
+            json!({"expected_version":snapshot["version"],
+        "edit":{"kind":"revoke","id":first["id"]}}),
+        )
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    // This Principal was already admitted and still has a future in-memory
+    // expiry. A second membership check must use its original native proof.
+    assert!(matches!(
+        crate::app::membership(&h.server, &admitted[0], &repo).await,
+        Err(crate::app::Error::NotFound)
+    ));
+    let current = crate::app::membership(&h.server, &admitted[1], &repo)
+        .await
+        .unwrap();
+    assert!(current.principal.can_read(repo.id));
+    assert!(
+        super::verify(&h.server, &tokens[0])
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        super::verify(&h.server, &tokens[1])
+            .await
+            .unwrap()
+            .is_some()
+    );
+    let remote = format!(
+        "{}/git/team/private.git/info/refs?service=git-upload-pack",
+        h.origin
+    );
+    assert_eq!(
+        h.http
+            .get(&remote)
+            .basic_auth("crab", Some(&tokens[0]))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        h.http
+            .get(&remote)
+            .basic_auth("crab", Some(&tokens[1]))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    h.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn deploy_native_outage_retains_authority_error_instead_of_anonymous_credentials() {
+    use crate::auth::AuthError;
+    use axum::http::{HeaderMap, header};
+    let h = Harness::new(false).await;
+    let alice = h.login().await;
+    let response = h
+        .write(
+            Method::POST,
+            PATH,
+            &alice,
+            json!({"expected_version":0,
+        "edit":{"kind":"create","name":"Outage checkout","days":1}}),
+        )
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let issued: Value = response.json().await.unwrap();
+    let token = issued["token"].as_str().unwrap();
+    let encoded = base64::Engine::encode(
+        &base64::engine::general_purpose::STANDARD,
+        format!("crab:{token}"),
+    );
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        header::AUTHORIZATION,
+        format!("Basic {encoded}").parse().unwrap(),
+    );
+    let auth = h.server.auth.as_ref().unwrap();
+    let verified = auth.git_principal(&h.server, &headers, true).await.unwrap();
+    assert!(verified.is_deploy());
+    let repo = h
+        .server
+        .repositories
+        .get(&("team".into(), "private".into()))
+        .unwrap();
+    let admitted = crate::app::membership(&h.server, &verified, &repo)
+        .await
+        .unwrap()
+        .principal;
+    h.server.cells().unwrap().close_admission();
+    let error = match auth.git_principal(&h.server, &headers, true).await {
+        Err(error) => error,
+        Ok(_) => panic!("closed native admission became a credential decision"),
+    };
+    assert!(
+        matches!(error,AuthError::Authority(ref source) if matches!(source.as_ref(),crate::app::Error::Cell(crate::cells::Error::Unavailable)))
+    );
+    assert!(matches!(
+        crate::app::membership(&h.server, &admitted, &repo).await,
+        Err(crate::app::Error::Cell(crate::cells::Error::Unavailable))
+    ));
+    let response = h
+        .http
+        .get(format!(
+            "{}/git/team/private.git/info/refs?service=git-upload-pack",
+            h.origin
+        ))
+        .basic_auth("crab", Some(token))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(response.headers().get(header::WWW_AUTHENTICATE).is_none());
+    let body: Value = response.json().await.unwrap();
+    assert_eq!(
+        body,
+        json!({"error":{"code":"membership_unavailable","message":"Repository permissions are temporarily unavailable."}})
+    );
+    assert!(!body.to_string().contains(token));
+    h.close().await;
+}

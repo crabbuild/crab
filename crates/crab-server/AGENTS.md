@@ -38,7 +38,7 @@ and migration limitations.
    pointer publishes, and content replacing a Crab file is prepared as Xet
    artifacts that `receive::publish_objects` attaches to the capsule;
    multipart state lives under
-   `.crab/http-server/v1/s3-uploads` in the storage root. An organization
+   `.crab/http-server/v2/s3-uploads` in the storage root. An organization
    turns S3 off with `s3_access` in its repository policy, which admission
    reads as `app::Membership::s3_access`.
 3. `crates/crab-server/src/app.rs` — `admit / repository`: request repository/principal boundary and error mapping.

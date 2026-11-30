@@ -294,6 +294,23 @@ impl Mutation for Activate {
         if tested.draft != draft {
             return Ok(MutationResult::Rejected(Outcome::Conflict));
         }
+        if let Some(application) =
+            super::super::oidc_applications::Application::from_client(&draft.client)?
+        {
+            let reservation = super::super::oidc_applications::reserve(
+                context,
+                super::super::oidc_applications::Input {
+                    actor: input.actor,
+                    connection: input.connection,
+                    owner: Owner::Platform,
+                    application,
+                    reason: input.reason.clone(),
+                },
+            )?;
+            if matches!(reservation, MutationResult::Rejected(_)) {
+                return Ok(MutationResult::Rejected(Outcome::Conflict));
+            }
+        }
         if state.active != Some(input.test) {
             state.changed(true)?;
             state.active = Some(input.test);
@@ -384,6 +401,12 @@ impl Read for GetRuntime {
             evidence: receipt.evidence,
         };
         snapshot.validate().map_err(Error::Invalid)?;
+        super::super::oidc_applications::require(
+            context,
+            &snapshot.evidence.client,
+            connection,
+            Owner::Platform,
+        )?;
         Ok(Some(snapshot))
     }
 }

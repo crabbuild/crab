@@ -15,6 +15,13 @@ fn typescript() -> String {
     // integer bound. Export only types present in public HTTP payloads.
     let config = Config::default().with_large_int("number");
     let declarations = [
+        crate::auth::PersonalCredential::decl(&config),
+        crate::cells::tenant::credentials::personal::Summary::decl(&config),
+        crate::cells::tenant::credentials::personal::Page::decl(&config),
+        crate::auth::tenant_credentials::dto::ApprovalRequest::decl(&config),
+        crate::auth::tenant_credentials::dto::Status::decl(&config),
+        crate::auth::tenant_credentials::dto::RevokeRequest::decl(&config),
+        crate::auth::tenant_credentials::dto::Revoked::decl(&config),
         crate::auth::tenant_sso::dto::ConnectionChoice::decl(&config),
         crate::auth::tenant_sso::dto::ConnectionChoices::decl(&config),
         crate::auth::tenant_sso::dto::BeginRequest::decl(&config),

@@ -225,6 +225,10 @@ impl Tenants {
                 if_none_match,
             }
         };
+        // The destination publication gate cannot stand in for the source's
+        // exact read proof after a cross-repository materialization await.
+        self.recheck_source(&located.principal, &located.repository)
+            .await?;
         let message = format!("Copy {source_key} to {}", display(&address.path));
         let edit = Edit {
             path: address.path,

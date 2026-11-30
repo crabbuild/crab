@@ -11,10 +11,14 @@ Contract: [authentication and authorization design](crab-server-identity.md).
 This plan delivers self-hosted enterprise identity and managed multi-tenant
 identity through one product path. Native Tenant administration, stable
 account/resource authority, explicit retained preparation and platform
-GitHub/OIDC connection login/linking are implemented. The next Tenant OIDC
-cohort implements approved-runtime policy, existing-parent SSO proof and source
-logout; qualification is pending. Tenant-origin Platform login, scoped SCIM,
-credential approvals and managed service delivery remain later work.
+GitHub/OIDC connection login/linking are implemented. Tenant OIDC adds approved
+runtime policy, parent-bound SSO proof, source logout and explicit confirmation
+UI. The current closeout adds immutable OIDC application ownership and explicit
+PAT/S3 approvals enforced at resource admission and late checks; integrated
+qualification remains pending. Required browser SSO, Tenant-origin Platform
+login, service/worker Tenant policy, scoped SCIM and managed service delivery
+remain later work. See the latest closeout in the delivery evidence before using
+historical counts below.
 
 Latest merge checkpoint incorporates `crab-v2` at `3add2824d122`: 71 UI browser
 cases and 25 units passed with full UI typecheck/format/build; 244 selected native
@@ -419,21 +423,33 @@ finite controlled-provider/native proof is recorded in the
 private test→approve→policy→proof→native result/current-session/removal, wrong-parent
 and cross-Tenant refusals, real transport-expiry recovery, logout/replay/SID fencing
 and outage cases. These receipts do not qualify a live enterprise deployment.
-Also resolve
-OIDC app-audience ownership before required/managed isolation claims: signed
-logout lacks a Crab connection UUID, so equal issuer/client ID/key authority can
-verify on multiple independent owner paths. UUID-scoped effects do not prove
-separate app provenance. Current source has no app-audience reservation; controlled
-same-app fixtures are not proof of that isolation. Define reviewed control-plane
-preflight/reservation and retained recovery, or an explicit shared-source policy,
-without silently breaking existing connections. Record controlled-provider proof
-separately from live Okta, multiple replicas and release
-installation evidence.
+Also qualify
+the implemented immutable OIDC app-audience ownership contract before
+required/managed isolation claims. The shared Directory reserves each exact
+issuer/client ID for one connection; Platform activation is atomic with that
+reservation, while trusted Tenant approval reserves after its earned test and
+current administrator checks. Ordinary reads never create it. Current/late proof
+and logout checks verify the exact owner. Selected original metadata is protected
+even during incomplete preparation; existing active Platform state requires an
+explicit same-UUID/current-receipt activation command. Reservations survive edits
+and cannot transfer to a new UUID. Qualify conflicting-app refusal, retained
+missing-row closure and explicit preparation, concurrent ownership, distinct-app
+signed logout isolation and exact replay effects. No stored SSO/flow/session shape
+change or shared-app exception is introduced. Signed multi-audience logout
+explicitly targets every named app; uniqueness does not provide cryptographic
+separation from a trusted OP's deliberate multi-app event. Qualify the actual
+issuer/signing authority and audience issuance contract. Record controlled-provider proof
+separately from live Okta, multiple replicas and release installation evidence.
 
-No required-SSO activation, Tenant-origin Platform login, PAT/S3 approvals,
-automatic enrollment or Tenant SCIM is exposed by this cohort. Remaining work
-below must enforce exact proof and policy at each human, machine and queued effect
-before required policy can be enabled.
+Required-SSO activation, Tenant-origin Platform login, automatic enrollment and
+Tenant SCIM remain outside this cohort. Separate source packets implement explicit
+PAT/S3 approval and request-scoped use on Tenant-bound resources, without deriving
+a browser required mode from policy presence. Personal-family admission requires
+both an existing resource grant and current explicit approval; exact selected
+references survive related/delegated calls, and late checks cannot adopt a newer
+approval. Org reads remain independent from repository access. These additions
+still need the combined native Git/SigV4 execution receipt. Service and queued
+work below must gain their own policy before required enforcement can be enabled.
 
 ### Work packets
 

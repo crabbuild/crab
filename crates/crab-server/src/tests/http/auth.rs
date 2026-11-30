@@ -10,6 +10,15 @@ use serde_json::json;
 
 pub(super) const INITIAL_CONNECTION_NAME: &str = "Fixture original connection";
 
+pub(crate) fn distinct_application(mut client: ClientConfig) -> ClientConfig {
+    // One controlled issuer can host many explicit apps. Token issuance binds
+    // the request client ID; independent Crab scopes must not share that audience.
+    if let ClientConfig::Oidc { client_id, .. } = &mut client {
+        *client_id = format!("crab-fixture-{}", Uuid::now_v7());
+    }
+    client
+}
+
 impl Harness {
     pub(super) fn operator(&self) -> Uuid {
         self.bootstrap_operator
@@ -271,7 +280,7 @@ impl Harness {
             // An immutable claim cannot be retargeted. Model a separate approved
             // provider connection before binding the requested fixture account.
             snapshot = self
-                .configure_connection(snapshot.evidence.client.clone())
+                .configure_connection(distinct_application(snapshot.evidence.client.clone()))
                 .await;
             identity.connection = snapshot.connection;
             current = None;

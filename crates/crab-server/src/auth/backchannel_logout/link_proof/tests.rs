@@ -148,7 +148,9 @@ async fn source_logout_does_not_retire_equal_claims_in_another_connection() {
     let source = binding(&h).await;
     let original: RuntimeSnapshot = h.initial_connection().await;
     let other = h
-        .configure_connection(original.evidence.client.clone())
+        .configure_connection(crate::tests::http::distinct_application(
+            original.evidence.client.clone(),
+        ))
         .await;
     let identity = Identity {
         connection: other.connection,

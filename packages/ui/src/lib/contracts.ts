@@ -2,6 +2,27 @@
 // Run npm run contracts:generate to update.
 
 // prettier-ignore
+export type PersonalCredential = { "family": "personal_token", id: string, } | { "family": "s3_key", id: string, };
+
+// prettier-ignore
+export type TenantCredentialAuthorization = { id: string, request: string, tenant: string, account: string, credential: PersonalCredential, revision: number, revocation_revision: number, ceiling: RepositoryAccess, expires_at: number, current: boolean, revoked: boolean, };
+
+// prettier-ignore
+export type TenantCredentialAuthorizations = { items: Array<TenantCredentialAuthorization>, next: string | null, };
+
+// prettier-ignore
+export type TenantCredentialRequest = { request_id: string, credential: PersonalCredential, ceiling: RepositoryAccess, expires_at: number, reason: string, };
+
+// prettier-ignore
+export type TenantCredentialStatus = { "state": "not_found" } | { "state": "committing", expires_at: number, } | { "state": "expired" } | { "state": "recorded", authorization: TenantCredentialAuthorization, };
+
+// prettier-ignore
+export type TenantCredentialRevoke = { request_id: string, revocation_revision: number, reason: string, };
+
+// prettier-ignore
+export type TenantCredentialRevoked = { authorization: string, revocation_revision: number, revoked: boolean, };
+
+// prettier-ignore
 export type TenantSsoConnection = { id: string, connection: string, name: string, protocol: AuthProvider, };
 
 // prettier-ignore
@@ -23,7 +44,7 @@ export type TenantSsoRevoke = { request_id: string, revocation_revision: number,
 export type TenantSsoRevoked = { authorization: string, revocation_revision: number, revoked: boolean, };
 
 // prettier-ignore
-export type TenantSsoAuthorization = { authorization: string, revision: number, expires_at: number, };
+export type TenantSsoAuthorization = { request_id: string, revocation_revision: number, authorization: string, revision: number, expires_at: number, };
 
 // prettier-ignore
 export type TenantSsoSession = { authorization: TenantSsoAuthorization | null, };

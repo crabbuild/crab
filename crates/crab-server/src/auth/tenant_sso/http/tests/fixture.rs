@@ -72,77 +72,18 @@ impl Fixture {
             })).await;
             assert_eq!(status, StatusCode::OK);
         }
-        let tenant = Uuid::now_v7();
-        let (status, _) = management::request(&h.server, "POST", &format!("/internal/tenants/{tenant}"),
-            json!({"owner":{"issuer":h.provider.issuer,"subject":"alice-id"},"name":"Explicit SSO tenant"})).await;
-        assert_eq!(status, StatusCode::OK);
-        let connection = Uuid::now_v7();
-        let base = format!("/internal/tenants/{tenant}/connections/{connection}");
-        let (status, _) = management::request(&h.server, "PUT", &base,
-            json!({"actor":alice,"expected_version":0,"name":"Work identity","client":initial.evidence.client})).await;
-        assert_eq!(status, StatusCode::OK);
-        let (status, candidate) = management::request(
-            &h.server,
-            "GET",
-            &format!("{base}/qualification?actor={alice}"),
-            Value::Null,
-        )
-        .await;
-        assert_eq!(status, StatusCode::OK);
-        let (status, test) = management::request(&h.server, "POST", &format!("{base}/test"), json!({
-            "actor":alice,"expected_version":candidate["version"],"expected_draft_version":candidate["draft_version"],
-            "reason":"Earn Tenant registration evidence through actual OIDC"
-        })).await;
-        assert_eq!(status, StatusCode::OK);
-        let (callback, test_cookie) = h
-            .begin_connection_test(test["authorization_url"].as_str().unwrap())
-            .await;
-        let response = h
-            .http
-            .get(callback)
-            .header(header::COOKIE, test_cookie)
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::OK);
-        let (status, tested) = management::request(
-            &h.server,
-            "GET",
-            &format!("{base}/qualification?actor={alice}"),
-            Value::Null,
-        )
-        .await;
-        assert_eq!(status, StatusCode::OK);
-        let (status, _) = management::request(&h.server, "POST", &format!("{base}/approve-sso"), json!({
-            "actor":alice,"connection":connection,"expected_version":tested["version"],"expected_draft_version":tested["draft_version"],
-            "expected_operator_version":1,"expected_operator_incarnation":1,"test":test["test"],"reason":"Approve the actual earned Tenant OIDC receipt"
-        })).await;
-        assert_eq!(status, StatusCode::OK);
-        let (status, _) = management::request(&h.server, "PUT", &format!("/internal/tenants/{tenant}/sso-policy"), json!({
-            "actor":alice,"expected_version":0,"expected_operator_version":1,"expected_operator_incarnation":1,"max_auth_age_secs":600,
-            "connections":[{"connection":connection,"test":test["test"],"requirement":{"kind":"signed_authentication"}}],
-            "reason":"Explicit age-window SSO policy for the earned receipt"
-        })).await;
-        assert_eq!(status, StatusCode::OK);
-        let (status, _) = management::request(
-            &h.server,
-            "PUT",
-            &format!("/internal/tenants/{tenant}/accounts/{bob}"),
-            json!({"actor":alice,"expected_version":0,"active":true,"administrator":false}),
-        )
-        .await;
-        assert_eq!(status, StatusCode::OK);
-        let mut f = Self {
+        let shared = h.configure_tenant_sso().await;
+        let tenant = shared.tenant;
+        let connection = shared.connection;
+        Self {
             h,
             tenant,
             connection,
             alice,
             bob,
-            binding: Uuid::nil(),
+            binding: shared.binding,
             parent,
-        };
-        f.binding = f.bind(alice, "alice-id").await;
-        f
+        }
     }
 
     pub fn root(&self) -> String {
@@ -150,13 +91,9 @@ impl Fixture {
     }
 
     pub async fn bind(&self, account: Uuid, subject: &str) -> Uuid {
-        let (status, binding) = management::request(&self.h.server, "POST", "/internal/directory/identity-bindings", json!({
-            "actor":self.alice,"connection_version":1,"account":account,"identity":{"connection":self.connection,
-                "identity":{"issuer":self.h.provider.issuer,"subject":subject}},"expected_version":0,"active":true,
-            "reason":"Explicit audited Tenant identity mapping to an existing account"
-        })).await;
-        assert_eq!(status, StatusCode::OK);
-        serde_json::from_value(binding["id"].clone()).unwrap()
+        self.h
+            .bind_tenant_identity(self.connection, self.alice, account, subject)
+            .await
     }
 
     pub async fn start(&self, parent: &str, binding: Uuid, request: Uuid) -> Handoff {
@@ -273,6 +210,7 @@ impl Fixture {
         )
         .await
         .unwrap()
+        .map(|current| current.authorization)
     }
 
     pub async fn checked(&self, cookie: &str, reference: &AuthorizationReference) -> bool {

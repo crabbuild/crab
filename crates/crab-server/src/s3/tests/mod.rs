@@ -2,6 +2,8 @@
 
 mod credential_context;
 mod preparation;
+mod signature_binding;
+mod tenant_credentials;
 
 use axum::http::StatusCode;
 use hmac::{Hmac, Mac};

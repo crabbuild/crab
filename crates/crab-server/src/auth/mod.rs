@@ -4,6 +4,8 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 mod account_credentials;
+mod credential_capture;
+pub(crate) use credential_capture::CredentialCapture;
 pub(crate) mod accounts;
 pub(crate) mod automation;
 mod backchannel_logout;
@@ -11,6 +13,7 @@ pub(crate) mod connections;
 pub(crate) mod deploy_tokens;
 mod git_tokens;
 mod identity_links;
+pub(crate) mod tenant_credentials;
 pub(crate) mod tenant_sso;
 #[cfg(test)]
 pub(crate) use identity_links::dto::{LinkFailure, LinkRequest, LinkStarted, LinkStatus};
@@ -302,7 +305,10 @@ impl GitToken {
 }
 
 /// The verified record naming a personal credential, scoped by its family.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(tag = "family", rename_all = "snake_case", deny_unknown_fields)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, ts(rename = "PersonalCredential"))]
 pub(crate) enum PersonalCredential {
     PersonalToken { id: uuid::Uuid },
     S3Key { id: uuid::Uuid },
@@ -442,6 +448,8 @@ pub(crate) struct Authentication {
     link_commit_fault: std::sync::atomic::AtomicU8,
     #[cfg(test)]
     tenant_sso_commit_fault: std::sync::atomic::AtomicU8,
+    #[cfg(test)]
+    tenant_credential_commit_fault: std::sync::atomic::AtomicU8,
 }
 
 impl Authentication {
@@ -548,6 +556,8 @@ impl Authentication {
             link_commit_fault: std::sync::atomic::AtomicU8::new(0),
             #[cfg(test)]
             tenant_sso_commit_fault: std::sync::atomic::AtomicU8::new(0),
+            #[cfg(test)]
+            tenant_credential_commit_fault: std::sync::atomic::AtomicU8::new(0),
         };
         auth.refresh_accounts_prepared().await;
         Ok(auth)
@@ -707,6 +717,7 @@ pub(crate) fn routes() -> axum::Router<std::sync::Arc<crate::server::Server>> {
         )
         .merge(identity_links::routes())
         .merge(tenant_sso::http::routes())
+        .merge(tenant_credentials::http::routes())
         .merge(personal_tokens::routes())
         .merge(s3_keys::routes())
         .route("/api/session", get(session))

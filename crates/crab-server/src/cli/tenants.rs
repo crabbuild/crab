@@ -7,8 +7,15 @@ use uuid::Uuid;
 
 use super::{management_body, management_request};
 
+mod credentials;
+
 #[derive(Subcommand)]
 pub(super) enum Command {
+    /// Inspect or administer explicit personal credential approvals; no enforcement switch.
+    PersonalCredentials {
+        #[command(subcommand)]
+        command: credentials::Command,
+    },
     /// Explicitly prepare, disable or re-enable a tenant at its expected revision.
     SetAvailability {
         #[arg(long)]
@@ -176,6 +183,7 @@ pub(super) enum Command {
 
 pub(super) async fn run(config: &Config, command: Command) -> Result<()> {
     let body = match command {
+        Command::PersonalCredentials { command } => credentials::run(config, command).await?,
         Command::SetAvailability { tenant, input_file } => {
             let path = format!("/internal/tenants/{tenant}/availability");
             write(config, reqwest::Method::PUT, &path, &input_file).await?

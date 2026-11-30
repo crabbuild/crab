@@ -23,7 +23,7 @@ async fn read(
         .await
         .map_err(read_error)?
         .output;
-    app::account(&principal)?;
+    super::actor(&server, &principal, id).await?;
     Ok(Json(policy))
 }
 
@@ -61,6 +61,6 @@ async fn save(
         .await
     });
     let policy = task.await.map_err(|_| Error::MergeBusy)??;
-    app::account(&principal)?;
+    super::actor(&server, &principal, id).await?;
     Ok(Json(policy))
 }

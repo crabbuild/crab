@@ -16,7 +16,9 @@ async fn read(
     Path(id): Path<Uuid>,
 ) -> Result<Json<Settings>> {
     let actor = actor(&server, &principal, id).await?;
-    Ok(Json(load(&server, id, actor).await?))
+    let settings = load(&server, id, actor).await?;
+    super::actor(&server, &principal, id).await?;
+    Ok(Json(settings))
 }
 
 async fn load(server: &Server, id: Uuid, actor: Uuid) -> Result<Settings> {

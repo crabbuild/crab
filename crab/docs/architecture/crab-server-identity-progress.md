@@ -8,7 +8,61 @@ Execution: [phased plan](crab-server-identity-plan.md).
 Current working tree: **implementation in progress; not deployable or qualified
 for enterprise support**.
 
-## Tenant SSO policy and parent-bound proof packet
+## Personal credential enforcement closeout (qualification pending)
+
+The current source adds immutable Directory ownership of each exact OIDC issuer
+and client ID. Platform activation and earned Tenant approval reserve that owner;
+current proof and logout checks verify it. Existing active state without a row
+requires explicit same-UUID/current-receipt preparation. Original selected
+metadata remains protected, reservations cannot transfer, and deliberately signed
+multi-audience events retain their explicit trusted-issuer meaning.
+
+Tenant-bound PAT and S3 admission now requires explicit personal approval in
+addition to the existing resource grant. Approval pins the exact credential
+record, current enrollment, approved runtime, policy and authorization revisions.
+Request-local selection survives related/delegated calls; late checks validate
+that exact selection without adopting a replacement. Repository role ceilings
+and independent organization-read permission apply at shared admission and
+organization consumers. Missing approval closes authenticated participation.
+Existing public-read rules remain explicit. Private policy, inspection/history
+and administrator revocation are exposed through HTTP and CLI.
+
+Deploy and automation credentials retain their native record proof through late
+checks. S3 no longer caches an access-key-to-principal handoff across requests:
+access verifies the current derived secret against the signature-verified request
+secret before constructing its principal. Multipart state now uses account UUID
+ownership in format/namespace 2; unreleased v1 temporary uploads must restart,
+without reading, adopting or deleting their old state.
+
+Account settings now supports an explicitly selected Tenant's own connection
+choices, parent-bound SSO confirmation, exact retry, current status and removal.
+Current-session inspection atomically projects request and revocation metadata
+without changing the stored authorization reference or existing session formats.
+
+Current-source UI qualification passed: **86 mocked-HTTP browser cases**, **25
+units**, typecheck, formatting and production build. All **492 UI source and 411
+embedded asset inputs** stayed unchanged. Canonical Rust contract export passed;
+contract SHA256 is `c4b8a5889c28c81d4f7ecbeb6bd1224872187b20d18ae329bc6d5357c818fcc7`.
+Receipt owners: `phase3-tenant-sso-ui-qualification-01` and
+`phase3-app-personal-contract-export-01`. These predate the latest upstream UI
+integration and are not its qualification.
+
+The first assembled native preflight passed **365/369** selected cases. Four
+fixture failures exposed incorrect per-app token audiences, a count that included
+a legitimate intervening login, stale expected current-session metadata and a
+shared registration in an isolation fixture. Corrections preserve the refusal,
+replay, ownership and native-effect assertions. Original failure receipts remain.
+Later combined compilation found an owned-server closure capture and then a
+missing test import; both are corrected. The failed builds preserved all **6,229
+inputs**. Combined native, embedded-browser, normal product and lint qualification
+remain pending the integrated successor. Do not count authored tests as passes.
+
+Required browser SSO, Tenant-origin Platform login, service/worker Tenant policy,
+scoped SCIM, complete retained-state interruption proof and self-hosted/managed
+release qualification remain open. No isolated live GitHub/Okta deployment has
+been supplied. This checkpoint is not an enterprise support claim.
+
+## Historical Tenant SSO policy and parent-bound proof packet
 
 The source cohort adds private Tenant assurance policy, earned-connection approval
 and disable, a public existing-member OIDC challenge, own request/result/recovery

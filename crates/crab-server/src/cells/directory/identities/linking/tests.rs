@@ -20,7 +20,7 @@ async fn activate(client: &CellClient, operator: Uuid) -> RuntimeSnapshot {
     let connection = Uuid::now_v7();
     let config = ClientConfig::Oidc {
         issuer: "https://login.example".into(),
-        client_id: "crab".into(),
+        client_id: format!("crab-{connection}"),
         client_secret_file: None,
     };
     write::<platform::SetDraft>(

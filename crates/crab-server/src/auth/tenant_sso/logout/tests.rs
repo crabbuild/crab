@@ -78,7 +78,7 @@ impl Fixture {
             .store(confidential, Ordering::SeqCst);
         let client = ClientConfig::Oidc {
             issuer: h.provider.issuer.clone(),
-            client_id: "crab-browser".into(),
+            client_id: format!("tenant-logout-{connection}"),
             client_secret_file: secret.as_ref().map(|file| file.path().to_owned()),
         };
         let result = command::<connections::SetDraft>(
@@ -150,21 +150,22 @@ impl Fixture {
         else {
             panic!("Actual OAuth test was not recorded")
         };
-        let approved = command::<lifecycle::ApproveConnection>(
-            &h,
-            tenant,
-            lifecycle::ApproveInput {
-                actor,
-                connection,
-                expected_version: status.version,
-                expected_draft_version: candidate.draft.version,
-                expected_operator_version: candidate.operator_version,
-                expected_operator_incarnation: candidate.operator_incarnation,
-                test,
-                reason: "Approve exact tested customer OIDC application".into(),
-            },
-        )
-        .await;
+        let approved = auth
+            .approve_tenant_sso_connection(
+                tenant,
+                lifecycle::ApproveInput {
+                    actor,
+                    connection,
+                    expected_version: status.version,
+                    expected_draft_version: candidate.draft.version,
+                    expected_operator_version: candidate.operator_version,
+                    expected_operator_incarnation: candidate.operator_incarnation,
+                    test,
+                    reason: "Approve exact tested customer OIDC application".into(),
+                },
+            )
+            .await
+            .unwrap();
         assert!(matches!(approved, lifecycle::Outcome::Applied(_)));
         let selected = cells
             .query::<GetRuntime>(Address::Tenant(tenant), None, connection)
@@ -183,7 +184,10 @@ impl Fixture {
     }
     fn claims(&self) -> Value {
         let now = now_epoch().unwrap();
-        json!({"iss":self.h.provider.issuer,"aud":"crab-browser","iat":now,"exp":now+300,"jti":Uuid::now_v7().to_string(),"sub":"alice-id","events":{EVENT:{}}})
+        let ClientConfig::Oidc { client_id, .. } = &self.selected.evidence.client else {
+            panic!("Tenant fixture requires OIDC")
+        };
+        json!({"iss":self.h.provider.issuer,"aud":client_id,"iat":now,"exp":now+300,"jti":Uuid::now_v7().to_string(),"sub":"alice-id","events":{EVENT:{}}})
     }
     fn signed(&self, claims: &Value) -> String {
         let mut header = Header::new(Algorithm::EdDSA);

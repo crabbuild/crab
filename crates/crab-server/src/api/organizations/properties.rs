@@ -55,6 +55,7 @@ async fn read_schema(
         .query::<GetSchema>(target(id)?, None, Caller { actor })
         .await
         .map_err(read_error)?;
+    super::actor(&server, &principal, id).await?;
     Ok(Json(result.output))
 }
 
@@ -273,6 +274,7 @@ async fn read_selection(
         )
         .await
         .map_err(read_error)?;
+    super::actor(&server, &principal, organization).await?;
     Ok(Json(result.output))
 }
 

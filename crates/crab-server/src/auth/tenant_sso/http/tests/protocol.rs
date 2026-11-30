@@ -98,7 +98,8 @@ async fn actual_sso_earns_session_scoped_authority_without_replacing_platform_st
     assert!(f.checked(&f.parent, &reference).await);
     assert_eq!(
         f.h.json(&format!("{}/session", f.root()), &f.parent).await,
-        json!({"authorization":{"authorization":reference.authorization,"revision":reference.revision,"expires_at":reference.expires_at}})
+        json!({"authorization":{"authorization":reference.authorization,"revision":reference.revision,"expires_at":reference.expires_at,
+            "request_id":request,"revocation_revision":recorded["revocation_revision"]}})
     );
     let native = f.native_result(f.alice, request).await.unwrap();
     assert_eq!(
@@ -279,7 +280,24 @@ async fn current_session_checks_actual_source_logout_supersession_and_tenant_sco
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_secs();
-    let claims = json!({"iss":f.h.provider.issuer,"sub":"alice-id","aud":"crab-browser","iat":now,"exp":now+300,
+    let selected =
+        f.h.server
+            .cells()
+            .unwrap()
+            .query::<crate::cells::tenant::connections::runtime::GetRuntime>(
+                crate::cells::Address::Tenant(f.tenant),
+                None,
+                f.connection,
+            )
+            .await
+            .unwrap()
+            .output
+            .unwrap();
+    let crate::auth::connections::ClientConfig::Oidc { client_id, .. } = selected.evidence.client
+    else {
+        panic!("Tenant fixture requires OIDC")
+    };
+    let claims = json!({"iss":f.h.provider.issuer,"sub":"alice-id","aud":client_id,"iat":now,"exp":now+300,
         "jti":Uuid::now_v7(),"events":{"http://schemas.openid.net/event/backchannel-logout":{}}});
     let mut header = Header::new(Algorithm::EdDSA);
     header.kid = Some("one".into());
@@ -371,7 +389,11 @@ async fn independent_zero_origin_platform_account_can_earn_only_its_explicit_ten
 
     let f = Fixture::new().await;
     let initial = f.h.initial_connection().await;
-    let independent = f.h.configure_connection(initial.evidence.client).await;
+    let independent =
+        f.h.configure_connection(crate::tests::http::distinct_application(
+            initial.evidence.client,
+        ))
+        .await;
     let independent_cookie = f.h.login_connection(independent.connection).await;
     let platform = f.h.json("/api/session", &independent_cookie).await;
     let account: Uuid = serde_json::from_value(platform["account"].clone()).unwrap();

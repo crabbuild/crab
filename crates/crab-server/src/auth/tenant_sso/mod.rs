@@ -1,3 +1,4 @@
+use crate::cells::directory::connections::oidc_applications::Application;
 mod approval;
 pub(crate) mod dto;
 pub(in crate::auth) mod flow;
@@ -21,7 +22,7 @@ use crate::{
             connections::runtime,
             sso::{
                 self, ParentSession, SsoCandidate,
-                authorizations::{self, AuthorizationReference},
+                authorizations::{self, AuthorizationReference, CurrentAuthorization},
             },
         },
     },
@@ -85,7 +86,7 @@ async fn binding(
     Ok(binding)
 }
 
-async fn validate_binding(
+pub(in crate::auth) async fn validate_binding(
     state: &AuthState,
     tenant: Uuid,
     account: Uuid,
@@ -139,7 +140,17 @@ pub(in crate::auth) async fn validate_candidate(
     candidate: &SsoCandidate,
 ) -> Result<(), AuthError> {
     candidate.validate_shape()?;
+    let application = Application::from_client(&candidate.runtime.evidence.client)?
+        .ok_or(AuthError::Invalid)?
+        .key()?;
     tokio::try_join!(
+        state.verify_oidc_application(
+            application,
+            candidate.runtime.connection,
+            Owner::Tenant {
+                tenant: candidate.tenant
+            }
+        ),
         state.verify_tenant_parent(candidate.tenant, &candidate.parent),
         validate_binding(
             state,
@@ -237,6 +248,18 @@ pub(in crate::auth) async fn choices(
             continue;
         }
         validate_binding(&auth.state, tenant, parent.account, &binding).await?;
+        let application = Application::from_client(&runtime.evidence.client)?
+            .ok_or(AuthError::Invalid)?
+            .key()?;
+        match auth
+            .state
+            .verify_oidc_application(application, runtime.connection, Owner::Tenant { tenant })
+            .await
+        {
+            Ok(()) => {}
+            Err(AuthError::Disabled) => continue,
+            Err(error) => return Err(error),
+        }
         items.push(dto::ConnectionChoice {
             id: binding.id,
             connection: choice.connection,
@@ -256,7 +279,7 @@ pub(in crate::auth) async fn current_authorization(
     auth: &Authentication,
     tenant: Uuid,
     parent: &ParentSession,
-) -> Result<Option<AuthorizationReference>, AuthError> {
+) -> Result<Option<CurrentAuthorization>, AuthError> {
     auth.state.verify_tenant_parent(tenant, parent).await?;
     let selected = auth
         .state
@@ -272,8 +295,22 @@ pub(in crate::auth) async fn current_authorization(
         .await
         .map_err(native_error)?
         .output;
-    if let Some(reference) = &selected {
+    if let Some(current) = &selected {
+        let reference = &current.authorization;
         validate_binding(&auth.state, tenant, parent.account, &reference.binding).await?;
+        match auth
+            .state
+            .verify_oidc_application(
+                reference.application,
+                reference.binding.identity.connection,
+                Owner::Tenant { tenant },
+            )
+            .await
+        {
+            Ok(()) => {}
+            Err(AuthError::Disabled) => return Ok(None),
+            Err(error) => return Err(error),
+        }
     }
     Ok(selected)
 }
@@ -286,6 +323,19 @@ pub(in crate::auth) async fn check_authorization(
 ) -> Result<bool, AuthError> {
     auth.state.verify_tenant_parent(tenant, parent).await?;
     validate_binding(&auth.state, tenant, parent.account, &reference.binding).await?;
+    match auth
+        .state
+        .verify_oidc_application(
+            reference.application,
+            reference.binding.identity.connection,
+            Owner::Tenant { tenant },
+        )
+        .await
+    {
+        Ok(()) => {}
+        Err(AuthError::Disabled) => return Ok(false),
+        Err(error) => return Err(error),
+    }
     let result = auth
         .state
         .cells
@@ -308,6 +358,7 @@ pub(in crate::auth) async fn check_authorization(
             authorization: reference.authorization,
             revision: reference.revision,
             expires_at: reference.expires_at,
+            application: reference.application,
         })
 }
 

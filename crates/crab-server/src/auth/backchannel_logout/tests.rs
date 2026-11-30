@@ -519,6 +519,35 @@ async fn equal_issuer_and_jti_connections_keep_distinct_original_and_new_replay_
     for (connection, cookie, proof) in &independently_owned {
         assert_eq!(h.json("/api/session", cookie).await["authenticated"], true);
         auth.state.validate_link_proof(proof).await.unwrap();
+        // Independent apps share the issuer/JTI, not the original app's audience.
+        // A token for the original registration must not touch another owner.
+        assert_eq!(
+            post_connection(&h, *connection, &token).await.status(),
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(h.json("/api/session", cookie).await["authenticated"], true);
+        auth.state.validate_link_proof(proof).await.unwrap();
+        let runtime = h
+            .server
+            .cells()
+            .unwrap()
+            .query::<crate::cells::directory::connections::platform::lifecycle::GetRuntime>(
+                crate::cells::Address::Directory,
+                None,
+                *connection,
+            )
+            .await
+            .unwrap()
+            .output
+            .unwrap();
+        let crate::auth::connections::ClientConfig::Oidc { client_id, .. } =
+            runtime.evidence.client
+        else {
+            panic!("independent OIDC app expected")
+        };
+        let mut scoped_claims = claims.clone();
+        scoped_claims["aud"] = json!(client_id);
+        let token = signed(&h, &scoped_claims);
         assert_eq!(
             post_connection(&h, *connection, &token).await.status(),
             StatusCode::OK

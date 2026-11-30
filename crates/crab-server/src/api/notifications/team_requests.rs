@@ -83,11 +83,12 @@ pub(super) async fn list(
             )
             .await,
     )?;
-    let account = principal.account_id();
     let count = candidates.items.len();
     let mut batches = stream::iter(candidates.items.into_iter().enumerate())
         .map(|(index, candidate): (_, Candidate)| {
             let cells = &cells;
+            let server = &server;
+            let principal = &principal;
             let resume = cursor.resume.as_ref();
             async move {
                 if candidate.actor != actor {
@@ -95,8 +96,12 @@ pub(super) async fn list(
                         "Organization candidate has the wrong account",
                     ));
                 }
-                if !crate::auth::tenant_access::account(cells, candidate.organization, account)
-                    .await?
+                if !crate::auth::tenant_access::organization(
+                    server,
+                    principal,
+                    candidate.organization,
+                )
+                .await?
                 {
                     return Ok((index, candidate, None));
                 }
@@ -130,10 +135,6 @@ pub(super) async fn list(
     let mut completed = cursor.directory.clone();
     let mut next = None;
     while let Some((index, candidate, result)) = batches.try_next().await? {
-        if !crate::auth::tenant_access::account(&cells, candidate.organization, account).await? {
-            completed = Some(candidate.position());
-            continue;
-        }
         if let Some(result) = result.filter(|result| !result.items.is_empty()) {
             let name = result.organization_name.ok_or(Error::CellContract(
                 "Incoming team requests have no organization",
@@ -182,6 +183,21 @@ pub(super) async fn list(
     page.next = next
         .map(|cursor| serde_json::to_vec(&cursor).map(|bytes| URL_SAFE_NO_PAD.encode(bytes)))
         .transpose()?;
+    // Later organizations can await independently of an earlier result. Filter
+    // the complete response using the original per-request approval references.
+    let organizations = page
+        .items
+        .iter()
+        .map(|item| item.organization)
+        .collect::<std::collections::BTreeSet<_>>();
+    let mut visible = std::collections::BTreeSet::new();
+    for organization in organizations {
+        if crate::auth::tenant_access::organization(&server, &principal, organization).await? {
+            visible.insert(organization);
+        }
+    }
+    page.items
+        .retain(|item| visible.contains(&item.organization));
     crate::api::notifications::account(&server, &principal).await?;
     Ok(Json(page))
 }

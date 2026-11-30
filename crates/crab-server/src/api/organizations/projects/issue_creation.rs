@@ -107,7 +107,7 @@ pub(super) async fn submit(
             if shutdown.is_cancelled() {
                 return Err(Error::MergeBusy);
             }
-            app::account(&principal)?;
+            super::actor(&server, &principal, organization).await?;
             let source = cells.repository(repository).map_err(Error::Cell)?;
             let receipt = app::command_output(
                 source

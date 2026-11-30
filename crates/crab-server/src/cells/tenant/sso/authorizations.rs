@@ -1,4 +1,5 @@
 use super::*;
+use crate::cells::directory::connections::oidc_applications::{Application, ApplicationKey};
 
 const RECORDS: &str = "tenant/v1/sso-authorizations/";
 const REQUESTS: &str = "tenant/v1/sso-authorization-requests/";
@@ -499,6 +500,7 @@ pub(crate) enum Decision {
         authorization: Uuid,
         revision: u64,
         expires_at: u64,
+        application: ApplicationKey,
     },
     SsoRequired,
     Ineligible,
@@ -513,6 +515,7 @@ pub(crate) struct SessionKey {
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct AuthorizationReference {
+    pub application: ApplicationKey,
     pub authorization: Uuid,
     pub revision: u64,
     pub expires_at: u64,
@@ -527,7 +530,7 @@ fn eligible(context: &Transaction<'_>, actor: Uuid, parent: &ParentSession) -> R
         && account(context, actor)?.is_some_and(|account| account.active))
 }
 
-fn usable(
+pub(in crate::cells::tenant) fn usable(
     context: &Transaction<'_>,
     actor: Uuid,
     parent: &ParentSession,
@@ -553,6 +556,9 @@ fn usable(
         return Ok(None);
     }
     Ok(Some(AuthorizationReference {
+        application: Application::from_client(&candidate.runtime.evidence.client)?
+            .ok_or(Error::Invalid("Tenant SSO requires an OIDC application"))?
+            .key()?,
         authorization: candidate.authorization,
         revision: saved.revision,
         expires_at: saved.expires_at,
@@ -576,6 +582,7 @@ impl Read for CheckSessionAuthorization {
                     authorization: reference.authorization,
                     revision: reference.revision,
                     expires_at: reference.expires_at,
+                    application: reference.application,
                 },
                 None => Decision::SsoRequired,
             },
@@ -583,12 +590,20 @@ impl Read for CheckSessionAuthorization {
     }
 }
 
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct CurrentAuthorization {
+    pub authorization: AuthorizationReference,
+    pub request_id: Uuid,
+    pub revocation_revision: u64,
+}
+
 pub(crate) struct GetSessionAuthorization;
 impl Read for GetSessionAuthorization {
     const CLASS: &'static str = super::CLASS;
     const ID: u32 = 19;
     type Input = SessionKey;
-    type Output = Option<AuthorizationReference>;
+    type Output = Option<CurrentAuthorization>;
     fn execute(context: &mut Transaction<'_>, input: SessionKey) -> Result<Self::Output> {
         if !eligible(context, input.actor, &input.parent)? {
             return Ok(None);
@@ -598,7 +613,20 @@ impl Read for GetSessionAuthorization {
         };
         // Initial lookup selects once. Admitted operations retain this exact
         // reference and check it explicitly; refreshing here would adopt a successor.
-        usable(context, input.actor, &input.parent, pointer.current)
+        let Some(authorization) = usable(context, input.actor, &input.parent, pointer.current)?
+        else {
+            return Ok(None);
+        };
+        // Metadata belongs to the same selected record and transaction. Keep it
+        // outside the reference captured by immutable personal approval intents.
+        let saved =
+            record(context, authorization.authorization)?.ok_or(Error::SchemaUnavailable)?;
+        let revocation = revocation(context, authorization.authorization)?;
+        Ok(Some(CurrentAuthorization {
+            authorization,
+            request_id: saved.input.candidate.request,
+            revocation_revision: revocation.revision,
+        }))
     }
 }
 

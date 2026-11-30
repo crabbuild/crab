@@ -89,6 +89,8 @@ pub(crate) struct Revoked {
 #[cfg_attr(test, derive(ts_rs::TS))]
 #[cfg_attr(test, ts(rename = "TenantSsoAuthorization"))]
 pub(crate) struct SessionAuthorization {
+    pub request_id: Uuid,
+    pub revocation_revision: u64,
     pub authorization: Uuid,
     pub revision: u64,
     pub expires_at: u64,

@@ -162,7 +162,7 @@ impl Tenants {
         let visible = visible_matching(&self.server, &principal, None, |_| true)
             .await
             .map_err(|error| response_error(error.into_response()))?;
-        let visible = self.s3_visible(&principal, visible).await?;
+        let visible = self.s3_visible(visible).await?;
         let mut owners = BTreeMap::<String, Option<u64>>::new();
         for visible in &visible {
             let owner = &visible.repository.config.owner;
@@ -221,38 +221,47 @@ impl Tenants {
         })
         .await
         .map_err(|error| response_error(error.into_response()))?;
-        if self.s3_visible(&reader, visible).await?.is_empty() {
+        if self.s3_visible(visible).await?.is_empty() {
             return Err(s3_error!(NoSuchBucket));
         }
         Ok(())
     }
 
-    /// Drops repositories whose governing organization has turned S3 off,
-    /// as admission does for object requests, with one grant read per
-    /// organization.
+    /// Re-admit every disclosed repository after the catalog scan. This also
+    /// enforces the governing organization's current S3 switch.
     async fn s3_visible(
         &self,
-        principal: &Principal,
         visible: Vec<crate::api::catalog::VisibleRepository>,
     ) -> S3Result<Vec<crate::api::catalog::VisibleRepository>> {
-        let organizations = visible
-            .iter()
-            .filter_map(|visible| visible.repository.organization)
-            .map(|id| (id, false))
-            .collect();
-        let grants =
-            crate::repository::access::organization_grants(&self.server, principal, organizations)
-                .await
-                .map_err(|error| response_error(error.into_response()))?;
-        Ok(visible
-            .into_iter()
-            .filter(|visible| {
-                visible
-                    .repository
-                    .organization
-                    .is_none_or(|id| grants.get(&id).is_some_and(|grant| grant.s3_access))
+        let checked: Vec<_> = futures_util::stream::iter(visible)
+            .map(|mut visible| async move {
+                let original = &visible.repository;
+                let (current, principal) = match self
+                    .admit(
+                        &visible.principal,
+                        &original.config.owner,
+                        &original.config.name,
+                    )
+                    .await
+                {
+                    Ok(Some(admitted)) => admitted,
+                    Ok(None) => return Ok(None),
+                    Err(error) if error.code() == &s3s::S3ErrorCode::AccessDenied => {
+                        return Ok(None);
+                    }
+                    Err(error) => return Err(error),
+                };
+                if current.id != original.id || current.ownership_epoch != original.ownership_epoch
+                {
+                    return Ok(None);
+                }
+                visible.principal = principal;
+                Ok::<_, s3s::S3Error>(Some(visible))
             })
-            .collect())
+            .buffered(SIZE_LOOKUPS)
+            .try_collect()
+            .await?;
+        Ok(checked.into_iter().flatten().collect())
     }
 
     pub(super) async fn objects(
@@ -292,9 +301,12 @@ impl Tenants {
                     .await?
             }
             Some((name, rest)) => match self.admit(&principal, &req.input.bucket, name).await? {
-                Some((repository, _)) => {
-                    self.repository_keys(&repository, name, rest, after, delimiter, limit)
-                        .await?
+                Some((repository, reader)) => {
+                    let page = self
+                        .repository_keys(&repository, name, rest, after, delimiter, limit)
+                        .await?;
+                    self.recheck_source(&reader, &repository).await?;
+                    page
                 }
                 None => Page::default(),
             },
@@ -318,7 +330,7 @@ impl Tenants {
         })
         .await
         .map_err(|error| response_error(error.into_response()))?;
-        let visible = self.s3_visible(&reader, visible).await?;
+        let visible = self.s3_visible(visible).await?;
         if visible.is_empty() {
             return Err(s3_error!(NoSuchBucket));
         }

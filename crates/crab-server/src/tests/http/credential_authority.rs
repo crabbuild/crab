@@ -83,7 +83,9 @@ pub(crate) async fn independent_connection(
     identity: &crate::auth::Identity,
 ) -> Uuid {
     let initial = h.initial_connection().await;
-    let snapshot = h.configure_connection(initial.evidence.client).await;
+    let snapshot = h
+        .configure_connection(super::distinct_application(initial.evidence.client))
+        .await;
     assert_eq!(snapshot.evidence.client.issuer(), identity.issuer);
     // This is an explicit private-operator binding. Protocol evidence was earned
     // above through the public browser callback; no public linking is claimed.

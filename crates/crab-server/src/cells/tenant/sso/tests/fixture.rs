@@ -300,6 +300,24 @@ impl Fixture {
         };
         let receipt = fixture.record_test().await;
         let state = fixture.lifecycle().await;
+        use crate::cells::directory::connections::oidc_applications::{self, Application};
+        assert!(matches!(
+            directory::<oidc_applications::Reserve>(
+                &fixture.client,
+                oidc_applications::Input {
+                    actor: alice,
+                    connection,
+                    owner: Owner::Tenant { tenant },
+                    application: Application::from_client(&receipt.draft.client)
+                        .unwrap()
+                        .unwrap(),
+                    reason: "Native fixture models the trusted approved app reservation".into(),
+                }
+            )
+            .await,
+            oidc_applications::Outcome::Applied(_)
+        ));
+        let state = fixture.lifecycle().await;
         assert!(matches!(
             fixture
                 .write::<connections::runtime::ApproveConnection>(

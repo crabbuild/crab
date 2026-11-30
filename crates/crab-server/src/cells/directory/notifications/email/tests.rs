@@ -45,7 +45,10 @@ async fn zero_origin_consent_is_bound_to_its_actual_account_and_connection() {
     let retained = h.account_id("bob-id").await;
     member_claims(&h, "same@example.test").await;
     let client = h.server.auth.as_ref().unwrap().original_client().clone();
-    let connection = h.configure_connection(client).await.connection;
+    let connection = h
+        .configure_connection(crate::tests::http::distinct_application(client))
+        .await
+        .connection;
     let qualified = identities::Identity {
         connection,
         identity: IdentityKey {

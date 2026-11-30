@@ -321,7 +321,11 @@ async fn verified_oidc_and_github_relogin_reuses_the_native_binding_without_addi
             Harness::new(false).await
         };
         let initial = h.initial_connection().await;
-        let independent = h.configure_connection(initial.evidence.client).await;
+        let independent = h
+            .configure_connection(crate::tests::http::distinct_application(
+                initial.evidence.client,
+            ))
+            .await;
         let auth = h.server.auth.as_ref().unwrap();
         let mut previous = None;
         for _ in 0..2 {

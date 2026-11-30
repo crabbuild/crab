@@ -131,6 +131,6 @@ pub(super) async fn read(
         Ok(json!({"version":event.version,"at_ms":event.at_ms,"actor":{"id":actor,"profile":profiles.get(&actor).cloned().flatten()},"target":target,"changes":changes}))
     }).collect::<Result<Vec<_>>>()?;
     project(&server, &principal, id, who, selected).await?;
-    app::account(&principal)?;
+    super::actor(&server, &principal, id).await?;
     Ok(Json(json!({"items":items,"next":history.next})))
 }

@@ -320,16 +320,40 @@ and proxies. The development exception allows only loopback endpoints when the
 canonical public origin is itself validated HTTP loopback; it is not an enterprise
 private-network exception. Platform trusted endpoint policy is unchanged.
 
-Before independent-trust deployment qualification, require unambiguous OIDC app
-audiences across Platform and Tenant scopes. A Logout Token contains no Crab
-connection UUID: reusing issuer/client ID and signing authority allows that same
-signed token to verify independently at both registered paths. Qualified local
-replay/SID storage does not distinguish the token's intended Crab owner. Current
-source reserves connection UUID ownership, not app-audience uniqueness; controlled
-fixtures deliberately reuse an app and do not qualify that isolation property.
-Required/managed support still needs a reviewed control-plane app reservation or
-preflight and retained-data recovery contract, or an explicit shared-source product
-policy. Do not treat separate callback paths as that proof.
+Each exact OIDC `(issuer, client_id)` has one immutable connection owner in the
+shared deployment Directory. A Logout Token has no Crab connection UUID; separate
+paths alone cannot distinguish a reused app audience. Platform activation reserves
+its earned app in the same native transaction. Tenant approval reserves only after
+actual test/current-administrator/provider checks, before its separate native CAS.
+A later failed CAS keeps the reservation for that UUID's retry. Missing or conflicting
+ownership refuses serving; no ordinary read initializes it. GitHub is unaffected.
+
+Drain all serving writers before this registry cutover. For an already-active
+Platform registration without its new reservation, inspect its lifecycle/test
+receipt and explicitly rerun `identities activate-platform-connection` with the
+same current connection, earned test and lifecycle revision. A fresh operator
+command prepares that reviewed app without advancing its active generation; an
+old transport receipt alone cannot perform a new preparation write. Any selected
+original definition, including an incomplete copy, protects its pair for its
+original Platform UUID. Initial source preparation also refuses a known foreign
+app before fencing/copying accounts. Unknown or malformed authority is a recovery
+case, not permission to choose another owner.
+
+Reservations retain their original actor/reason/time and survive client edits,
+disable and secret rotation. To reuse an old app, use its original connection UUID;
+to use a different UUID, register a different IdP client ID. There is no deletion,
+retarget, shared-app exception or fallback reader. Resolve conflicting retained
+registrations under a drained reviewed recovery; do not rewrite reservations.
+Current/late SSO admission and logout freshly verify Directory ownership using
+the exact stored app key. This adds a namespace/admission requirement, without
+changing stored SSO proofs, OAuth flow format 7 or session/credential format 4.
+The implemented registry and distinct-app controlled-provider tests still require
+execution and live deployment qualification before managed isolation claims. A valid signed
+logout token with several audiences explicitly targets each named RP app; it is
+accepted at each named app. Uniqueness prevents accidental same-app aliases, not
+arbitrary multi-target statements by an issuer trusted for those apps. Qualify
+issuer/signing authority and app audience issuance; native Tenant stop/revocation
+remains scoped separately from an IdP's deliberate sign-out-all-apps event.
 
 ### Operator sequence
 

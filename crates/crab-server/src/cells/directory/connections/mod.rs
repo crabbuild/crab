@@ -2,6 +2,7 @@ use super::*;
 
 const OWNERS: &str = "directory/v1/connection-owners/";
 
+pub(crate) mod oidc_applications;
 pub(crate) mod platform;
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -86,11 +87,15 @@ impl Read for GetConnectionOwner {
     type Input = Uuid;
     type Output = Option<Owner>;
     fn execute(context: &mut Transaction<'_>, connection: Uuid) -> Result<Self::Output> {
-        valid_id(connection)?;
-        let owner: Option<Owner> = context.document(&format!("{OWNERS}{connection}"))?;
-        if let Some(owner) = owner {
-            owner.validate()?;
-        }
-        Ok(owner)
+        owner(context, connection)
     }
+}
+
+fn owner(context: &Transaction<'_>, connection: Uuid) -> Result<Option<Owner>> {
+    valid_id(connection)?;
+    let owner: Option<Owner> = context.document(&format!("{OWNERS}{connection}"))?;
+    if let Some(owner) = owner {
+        owner.validate()?;
+    }
+    Ok(owner)
 }

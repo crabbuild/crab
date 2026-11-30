@@ -117,7 +117,11 @@ async fn private_consent_preparation_refuses_independent_connection_as_original_
     let h = Harness::new(false).await;
     let actor = h.account_id("alice-id").await;
     *h.provider.mode.lock().await = "member".into();
-    let runtime = h.configure_connection(original_client(&h)).await;
+    let runtime = h
+        .configure_connection(crate::tests::http::distinct_application(original_client(
+            &h,
+        )))
+        .await;
     let cookie = h.login_connection(runtime.connection).await;
     let account: Uuid =
         serde_json::from_value(h.json("/api/session", &cookie).await["account"].clone()).unwrap();

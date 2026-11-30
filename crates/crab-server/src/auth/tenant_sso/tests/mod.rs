@@ -78,7 +78,8 @@ async fn initial_and_late_checks_keep_exact_authority_and_public_admin_removal_s
     let admitted = current_authorization(auth, f.tenant, &f.parent)
         .await
         .unwrap()
-        .unwrap();
+        .unwrap()
+        .authorization;
     assert!(
         check_authorization(auth, f.tenant, &f.parent, &admitted)
             .await
@@ -89,7 +90,8 @@ async fn initial_and_late_checks_keep_exact_authority_and_public_admin_removal_s
     let selected = current_authorization(auth, f.tenant, &f.parent)
         .await
         .unwrap()
-        .unwrap();
+        .unwrap()
+        .authorization;
     assert_eq!(selected.authorization, current.id);
     assert!(
         !check_authorization(auth, f.tenant, &f.parent, &admitted)

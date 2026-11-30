@@ -354,6 +354,7 @@ pub(crate) async fn visible_matching(
             .copied();
         let mut team_access = None;
         let mut team_access_inherited = false;
+        let mut tenant_ceiling = Some(RepositoryAccess::Admin);
         let current = if local_listing && repository.organization.is_none() {
             principal.clone()
         } else if let (Some(grants), Some(document)) = (&grants, &document) {
@@ -390,12 +391,17 @@ pub(crate) async fn visible_matching(
             let public_only = principal
                 .public_only()
                 .scoped_to_repository(Some(repository.id));
-            let eligible =
+            let ceiling =
                 crate::auth::tenant_access::repository(server, principal, &snapshot).await?;
-            if !eligible && team.is_some() {
+            tenant_ceiling = ceiling;
+            if ceiling.is_none() && team.is_some() {
                 continue;
             }
-            let principal = if eligible { principal } else { &public_only };
+            let principal = if ceiling.is_some() {
+                principal
+            } else {
+                &public_only
+            };
             let inherited = crate::repository::access::snapshot_organization_access(
                 &snapshot,
                 &organization_grants,
@@ -413,6 +419,7 @@ pub(crate) async fn visible_matching(
                     record.name_version() > 0,
                     record.fork_owner.as_ref(),
                 )
+                .with_repository_ceiling(record.id, ceiling.unwrap_or(RepositoryAccess::Admin))
                 .with_public_visibility(record.id, record.visibility.value.is_public())
         } else {
             principal.clone()
@@ -423,7 +430,10 @@ pub(crate) async fn visible_matching(
         let organization = repository
             .organization
             .and_then(|id| organization_grants.get(&id))
-            .filter(|_| !current.is_anonymous());
+            .filter(|_| {
+                !current.is_anonymous()
+                    && tenant_ceiling.is_some_and(|ceiling| ceiling >= RepositoryAccess::Write)
+            });
         let visibility = record.map_or(crate::catalog::visibility::Visibility::Private, |record| {
             record.visibility.value
         });
@@ -442,6 +452,8 @@ pub(crate) async fn visible_matching(
                     record.forking,
                 )
             });
+        let organization_owner = organization.is_some_and(|grant| grant.owner)
+            && tenant_ceiling == Some(RepositoryAccess::Admin);
         visible.push(VisibleRepository {
             topics: record.map_or_else(
                 || repository.topics.clone(),
@@ -461,8 +473,8 @@ pub(crate) async fn visible_matching(
             metadata_updated_at_ms: record.and_then(|record| record.metadata_updated_at_ms),
             created_at_ms: record.and_then(|record| record.created_at_ms),
             repository,
+            organization_owner,
             principal: current,
-            organization_owner: organization.is_some_and(|grant| grant.owner),
             can_create_at_visibility,
             forking,
             visibility,
@@ -602,7 +614,15 @@ async fn organization_creation(
     Extension(principal): Extension<Principal>,
     Path(organization): Path<Uuid>,
 ) -> app::Result<Json<CreationOptions>> {
-    let actor = super::organizations::actor(&server, &principal, organization).await?;
+    if organization.is_nil() {
+        return Err(app::Error::Invalid("Organization ID is invalid"));
+    }
+    // Creation is a repository action, independent of Org roster disclosure.
+    // Its native role/policy check and repository ceiling do not require ReadOrg.
+    let actor = app::registered_account(&server, &principal).await?;
+    if !crate::auth::tenant_access::creation(&server, &principal, organization).await? {
+        return Err(app::Error::NotFound);
+    }
     let options = server
         .cells()
         .ok_or(app::Error::CellUnavailable)?
@@ -610,6 +630,9 @@ async fn organization_creation(
         .await
         .map_err(super::organizations::read_error)?
         .output;
+    if !crate::auth::tenant_access::creation(&server, &principal, organization).await? {
+        return Err(app::Error::NotFound);
+    }
     app::account(&principal)?;
     Ok(Json(options))
 }
@@ -629,7 +652,15 @@ async fn create_organization(
     Path(organization): Path<Uuid>,
     Json(mut input): Json<BrowserCreation>,
 ) -> app::Result<(StatusCode, Json<CreatedRepository>)> {
-    let actor = super::organizations::actor(&server, &principal, organization).await?;
+    if organization.is_nil() {
+        return Err(app::Error::Invalid("Organization ID is invalid"));
+    }
+    // Creation is a repository action, independent of Org roster disclosure.
+    // Its native role/policy check and repository ceiling do not require ReadOrg.
+    let actor = app::registered_account(&server, &principal).await?;
+    if !crate::auth::tenant_access::creation(&server, &principal, organization).await? {
+        return Err(app::Error::NotFound);
+    }
     input.normalize_templates();
     input.validate()?;
     app::account(&principal)?;
@@ -637,7 +668,10 @@ async fn create_organization(
     let worker = Arc::clone(&server);
     let account = principal.clone();
     let prepare = move |cancel: tokio_util::sync::CancellationToken| async move {
-        super::organizations::actor(&worker, &account, organization).await?;
+        app::registered_account(&worker, &account).await?;
+        if !crate::auth::tenant_access::creation(&worker, &account, organization).await? {
+            return Err(app::Error::NotFound);
+        }
         let cells = worker.cells().ok_or(app::Error::CellUnavailable)?;
         let address = Address::Organization(organization);
         let intent = Creation {
@@ -668,6 +702,9 @@ async fn create_organization(
         };
         // Policy and membership writes share this lease. Bind the
         // decision to the durable reservation before allowing a change.
+        if !crate::auth::tenant_access::creation(&worker, &account, organization).await? {
+            return Err(app::Error::NotFound);
+        }
         app::account(&account)?;
         if cancel.is_cancelled() {
             return Err(app::Error::MergeBusy);
@@ -707,6 +744,9 @@ async fn create_organization(
         super::organizations::with_org_policy(&server, organization, prepare).await?;
     let response = publish(&server, &principal, record, default_branch, initial).await?;
     ensure_can_create(&server, organization, actor).await?;
+    if !crate::auth::tenant_access::creation(&server, &principal, organization).await? {
+        return Err(app::Error::NotFound);
+    }
     app::account(&principal)?;
     Ok(response)
 }

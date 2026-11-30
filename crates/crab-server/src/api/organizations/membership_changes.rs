@@ -282,7 +282,7 @@ pub(super) async fn decide_locked(
                 identity: account.identity,
                 authority: account.authority,
             };
-            app::account(principal)?;
+            super::actor(server, principal, organization).await?;
             catalog
                 .prepare_rejoin(organization, rejoin.clone(), cancel)
                 .await
@@ -295,7 +295,7 @@ pub(super) async fn decide_locked(
                 .ok_or(Error::Conflict);
         }
     }
-    app::account(principal)?;
+    super::actor(server, principal, organization).await?;
     applied(native_decision(&cells, address, decision).await?)
 }
 

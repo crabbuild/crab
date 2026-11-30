@@ -51,15 +51,25 @@ pub(super) async fn list(
             )
             .await,
     )?;
-    let account = principal.account_id();
     let entries: Vec<_> = stream::iter(candidates.items)
         .map(|candidate: Candidate| {
             let cells = &cells;
+            let server = &server;
+            let principal = &principal;
             async move {
                 if candidate.actor != actor {
                     return Err(Error::CellContract(
                         "Organization candidate has the wrong account",
                     ));
+                }
+                if !crate::auth::tenant_access::organization(
+                    server,
+                    principal,
+                    candidate.organization,
+                )
+                .await?
+                {
+                    return Ok(None);
                 }
                 let landing = match cells
                     .query::<GetLanding>(
@@ -73,14 +83,6 @@ pub(super) async fn list(
                     Err(crate::cells::Error::NotInitialized) => None,
                     Err(error) => return Err(read_error(error)),
                 };
-                // Candidates are routing hints. Only a current native landing
-                // may disclose this association, and tenant revocation caps it.
-                if landing.is_some()
-                    && !crate::auth::tenant_access::account(cells, candidate.organization, account)
-                        .await?
-                {
-                    return Ok(None);
-                }
                 Ok(landing.map(|entry| match entry {
                     Landing::Member {
                         view,
@@ -109,8 +111,21 @@ pub(super) async fn list(
         .try_filter_map(|entry| async { Ok(entry) })
         .try_collect()
         .await?;
+    // Routing hints and native landing facts are not disclosure authority.
+    // Recheck every returned owner after all parallel enrichment has finished.
+    let mut visible = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let organization = match &entry {
+            Entry::Member { organization, .. } | Entry::Invitation { organization, .. } => {
+                organization.id
+            }
+        };
+        if crate::auth::tenant_access::organization(&server, &principal, organization).await? {
+            visible.push(entry);
+        }
+    }
     app::account(&principal)?;
-    Ok(Json(json!({"items": entries, "next": candidates.next})))
+    Ok(Json(json!({"items": visible, "next": candidates.next})))
 }
 
 pub(super) async fn record_candidate(

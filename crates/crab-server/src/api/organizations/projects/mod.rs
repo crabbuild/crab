@@ -92,7 +92,7 @@ async fn default_access(
         .await
         .map_err(read_error)?
         .output;
-    app::account(&principal)?;
+    super::actor(&server, &principal, id).await?;
     Ok(Json(preview))
 }
 async fn access(
@@ -127,7 +127,7 @@ async fn access(
         })
         .collect();
     if ids.is_empty() {
-        app::account(&principal)?;
+        super::actor(&server, &principal, id).await?;
         return Ok(Json(serde_json::to_value(initial)?));
     }
     let profiles = app::query_output(
@@ -172,7 +172,7 @@ async fn access(
             _ => (),
         }
     }
-    app::account(&principal)?;
+    super::actor(&server, &principal, id).await?;
     Ok(Json(serde_json::to_value(current)?))
 }
 #[derive(Default, Deserialize)]
@@ -223,7 +223,7 @@ async fn list(
     if let Some(repository) = input.repository {
         owned_repository(&server, &principal, id, repository).await?;
     }
-    app::account(&principal)?;
+    super::actor(&server, &principal, id).await?;
     if actor.guest()
         && !authority::viewer(&server, &principal, id, actor.id())
             .await?
@@ -386,7 +386,7 @@ async fn detail(
             Err(error) => return Err(error),
         }
     }
-    app::account(&principal)?;
+    super::actor(&server, &principal, id).await?;
     Ok(Json(
         json!({"project":public_project(&current.project),"can_manage":current.can_manage,"can_admin":current.can_admin,"repositories":repositories,"restricted_repositories":view.repositories.len()-repositories.len(),"lead":profiles.first().cloned().flatten(),"issue_types":types,"default_repository":default_repository,"default_repository_configured":configured.is_some()}),
     ))
@@ -441,7 +441,7 @@ async fn filter_repositories(
         .try_collect()
         .await?;
     let current = project(&server, &principal, organization, actor, selected).await?;
-    app::account(&principal)?;
+    super::actor(&server, &principal, organization).await?;
     if current.project.version != locations.project_version {
         return Err(Error::PageChanged);
     }
@@ -512,7 +512,7 @@ async fn items(
     }
     sources.recheck_moves(&server).await?;
     let current = project(&server, &principal, id, actor, selected).await?;
-    app::account(&principal)?;
+    super::actor(&server, &principal, id).await?;
     if current.project.version != page.view.project.version {
         return Err(Error::PageChanged);
     }
@@ -629,7 +629,7 @@ async fn candidates(
         .await?
         .ok_or(Error::NotFound)?;
     let current = project(&server, &principal, id, actor, selected).await?;
-    app::account(&principal)?;
+    super::actor(&server, &principal, id).await?;
     if current.project.version != view.project.version || !current.can_manage {
         return Err(Error::PageChanged);
     }

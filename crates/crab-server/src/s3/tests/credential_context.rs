@@ -69,18 +69,14 @@ async fn connection_and_binding_reapproval_require_new_sigv4_keys_and_block_old_
 #[tokio::test(flavor = "multi_thread")]
 async fn native_credential_outage_preserves_its_source_and_returns_a_safe_service_error() {
     use crate::auth::AuthError;
-    use crate::s3::{Keys, SharedKeys};
+    use crate::s3::SharedKeys;
     use s3s::{S3ErrorCode, auth::S3Auth};
-    use std::sync::{Arc, Mutex};
 
     let h = Harness::with_ci_key("s3-authority-outage").await;
     let cookie = h.login().await;
     let key = create_key(&h, &cookie, "read").await;
     let listener = serve(&h).await;
-    let resolver = SharedKeys(Arc::new(Keys {
-        server: h.server.clone(),
-        verified: Mutex::default(),
-    }));
+    let resolver = SharedKeys(h.server.clone());
     assert!(resolver.get_secret_key(&key.id).await.is_ok());
     h.server.cells().unwrap().close_admission();
 
@@ -96,10 +92,9 @@ async fn native_credential_outage_preserves_its_source_and_returns_a_safe_servic
         error.message(),
         Some("Access keys are temporarily unavailable")
     );
-    assert!(resolver.0.verified.lock().unwrap().contains_key(&key.id));
 
-    // The earlier signature handoff must not replace fresh credential checks,
-    // and its native error must never become an invalid-key response or XML detail.
+    // An earlier key lookup cannot replace fresh credential checks. Native
+    // failures must never become an invalid-key response or expose XML detail.
     let (status, body) = text(signed(
         &h,
         Method::GET,
