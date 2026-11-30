@@ -6,7 +6,16 @@ use uuid::Uuid;
 
 const ROUTE: &str = "/api/repos/team/private/issue-views";
 fn view(id: Uuid) -> Value {
-    json!({"id":id,"name":"Triage","query":"is:issue is:open label:bug","sort":"updated","direction":"desc"})
+    json!({"id":id,"name":"Triage","icon":"bug","query":"is:issue is:open label:bug","sort":"updated","direction":"desc"})
+}
+
+#[test]
+fn existing_account_views_default_to_the_bookmark_icon() {
+    use crate::cells::directory::issue_views::{Collection, Icon};
+    let mut item = view(Uuid::now_v7());
+    item.as_object_mut().unwrap().remove("icon");
+    let stored: Collection = serde_json::from_value(json!({"version":4,"items":[item]})).unwrap();
+    assert_eq!(stored.items[0].icon, Icon::Bookmark);
 }
 
 #[tokio::test]
@@ -104,8 +113,14 @@ async fn invalid_or_foreign_scoped_views_do_not_change_saved_state() {
     let too_many: Vec<_> = (0..25).map(|_| view(Uuid::now_v7())).collect();
     let mut invalid_sort = item.clone();
     invalid_sort["sort"] = json!("unsupported");
+    let mut invalid_icon = item.clone();
+    invalid_icon["icon"] = json!("unknown-icon");
     // Axum rejects JSON schema errors before native domain validation.
     for (body, status) in [
+        (
+            json!({"version":0,"items":[invalid_icon]}),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
         (
             json!({"version":0,"items":[invalid_query]}),
             StatusCode::BAD_REQUEST,
@@ -227,6 +242,7 @@ async fn native_browser_issue_views_sync_privately_and_reject_concurrent_edits()
         ])
         .await;
     first.run(&["wait", "--text", "Triage"]).await;
+    assert_eq!(h.json(ROUTE, &alice).await["items"][0]["icon"], "bookmark");
     first.run(&["reload"]).await;
     first.run(&["wait", "--text", "Triage"]).await;
     second.run(&["open", &page]).await;
