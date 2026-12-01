@@ -928,8 +928,8 @@ main {
 .diff-content-omitted p {
   margin: --spacing(1.5) 0 0;
 }
-.diff-markdown-preview {
-  padding: --spacing(2) 0;
+.diff-markdown-preview > .discussion-markdown {
+  padding: --spacing(4);
 }
 .inline-review-header {
   display: flex;
@@ -3220,6 +3220,12 @@ main {
 .discussion-card header > button {
   margin-left: auto;
 }
+.discussion-markdown {
+  padding: --spacing(5);
+  overflow-wrap: anywhere;
+  font-size: var(--text-sm);
+  line-height: 1.6;
+}
 /* Streamdown renders Tailwind defaults; these unlayered rules give every
    Markdown surface GitHub's reading rhythm: one surface per code block, a
    borderless table shell, and consistent heading and list spacing. */
@@ -4948,9 +4954,6 @@ main {
   padding: --spacing(8) --spacing(10);
   font-size: var(--text-base);
   line-height: 1.5;
-}
-.file-markdown-preview > .discussion-markdown {
-  padding: 0;
 }
 .file-markdown-preview img {
   display: block;

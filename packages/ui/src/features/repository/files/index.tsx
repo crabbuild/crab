@@ -106,7 +106,7 @@ export function FileView({
   write,
 }: Props) {
   const preview = previewDescriptor(name);
-  const previewFirst = preview !== null && preview.kind !== "markdown";
+  const previewFirst = preview !== null;
   const state = useRequest<FilePreviewContent>(
     endpoint(repo, "file-preview", { rev, path_hex: path }),
   );
