@@ -1171,9 +1171,22 @@ test("commit page keeps a sticky file tree beside independently scrolling diffs"
   await expect(
     markdownPanel.getByRole("heading", { name: "Old docs" }),
   ).toBeVisible();
-  await expect(markdownPanel.locator(".diff-markdown-preview")).toContainText(
-    "Rendered markdown.",
-  );
+  const markdownPreview = markdownPanel.locator(".diff-markdown-preview");
+  await expect(markdownPreview).toContainText("Rendered markdown.");
+  const previewChrome = await markdownPreview.evaluate((node) => {
+    const style = getComputedStyle(node);
+    const content = node.querySelector(".discussion-markdown");
+    return {
+      border: style.borderTopWidth,
+      margin: style.marginTop,
+      padding: content ? getComputedStyle(content).paddingTop : null,
+    };
+  });
+  expect(previewChrome).toEqual({
+    border: "1px",
+    margin: "12px",
+    padding: "20px",
+  });
   await markdownPanel.getByRole("button", { name: "Raw diff" }).click();
   await expect(markdownPanel.locator(".diff-markdown-preview")).toHaveCount(0);
   await expect(
@@ -1419,8 +1432,11 @@ test("Markdown files switch between source and a repository-aware preview", asyn
     "README.md": { text: markdown, bytes: strToU8(markdown) },
   });
   await page.goto(`/team/project/blob/main/README.md`);
-  await page.getByRole("button", { name: "Preview", exact: true }).click();
   const preview = page.locator(".file-markdown-preview");
+  await expect(preview).toBeVisible();
+  await expect(
+    page.getByRole("button", { name: "Preview", exact: true }),
+  ).toHaveAttribute("aria-pressed", "true");
   await expect(
     preview.getByRole("heading", { name: "Team project" }),
   ).toBeVisible();
