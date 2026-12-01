@@ -753,15 +753,59 @@ main {
   margin: --spacing(4) 0;
 }
 .change-workspace {
-  display: grid;
-  grid-template-columns: minmax(240px, 300px) minmax(0, 1fr);
-  align-items: stretch;
+  display: flex;
+  flex-direction: column;
   height: calc(100vh - 32px);
   min-height: 520px;
   max-height: 960px;
   overflow: hidden;
   border: 1px solid var(--border);
   border-radius: var(--radius);
+}
+.change-workspace-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: --spacing(2) --spacing(3);
+  padding: --spacing(2.5) --spacing(3);
+  border-bottom: 1px solid var(--border);
+  background: var(--background);
+}
+.change-filter {
+  width: min(100%, 18rem);
+}
+.change-display-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: --spacing(1.5) --spacing(3);
+  font-size: var(--text-sm);
+}
+.change-display-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: --spacing(1.5);
+  white-space: nowrap;
+}
+.change-filter-status {
+  margin: 0;
+  color: var(--muted-foreground);
+  font-size: var(--text-xs);
+  font-variant-numeric: tabular-nums;
+}
+.change-workspace-body {
+  display: grid;
+  grid-template-columns: minmax(240px, 300px) minmax(0, 1fr);
+  align-items: stretch;
+  flex: 1 1 0;
+  min-height: 0;
+}
+.change-workspace-empty {
+  margin: 0;
+  padding: --spacing(8) --spacing(4);
+  text-align: center;
 }
 .change-workspace-sticky {
   position: sticky;
@@ -778,7 +822,7 @@ main {
 }
 .change-tree-shell {
   display: grid;
-  grid-template-rows: auto auto minmax(0, 1fr);
+  grid-template-rows: auto minmax(0, 1fr);
   min-height: 0;
   height: 100%;
 }
@@ -787,25 +831,16 @@ main {
   align-items: center;
   justify-content: space-between;
   gap: --spacing(3);
-  min-height: 64px;
-  padding: --spacing(3) --spacing(3.5);
+  min-height: 40px;
+  padding: --spacing(1.5) --spacing(3);
   border-bottom: 1px solid var(--border);
   background: var(--background);
 }
-.change-tree-header > div {
-  display: grid;
-  gap: --spacing(0.5);
-  min-width: 0;
-}
-.change-tree-controls {
-  display: grid;
-  gap: --spacing(1);
-  padding: --spacing(2) --spacing(3);
-}
-.change-tree-actions {
+.change-tree-title {
   display: flex;
-  justify-content: space-between;
-  gap: --spacing(1);
+  align-items: baseline;
+  gap: --spacing(2);
+  min-width: 0;
 }
 .change-tree-header strong {
   font-size: var(--text-sm);
@@ -813,7 +848,12 @@ main {
 .change-tree-hint {
   color: var(--muted-foreground);
   font-size: var(--text-xs);
-  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+.change-tree-actions {
+  display: flex;
+  gap: 2px;
+  margin-left: auto;
 }
 .change-file-tree {
   display: block;
@@ -876,6 +916,20 @@ main {
 }
 .diff-panel {
   margin-top: --spacing(6);
+  scroll-margin-top: --spacing(4);
+}
+.diff-file-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: --spacing(3);
+}
+.diff-content-omitted p {
+  margin: --spacing(1.5) 0 0;
+}
+.diff-markdown-preview {
+  padding: --spacing(2) 0;
 }
 .inline-review-header {
   display: flex;
@@ -940,12 +994,31 @@ main {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.inline-review-form {
-  margin-top: --spacing(5);
-  padding: --spacing(4);
+.diff-selection-composer {
+  margin: --spacing(2) --spacing(3) --spacing(3);
+  padding: --spacing(3);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--background);
+  box-shadow: var(--shadow-raised);
 }
-.inline-review-form h3 {
-  margin-top: 0;
+.diff-selection-form {
+  display: grid;
+  gap: --spacing(3);
+}
+.diff-selection-heading h4 {
+  margin: 0;
+  font-size: var(--text-sm);
+  font-weight: 600;
+}
+.diff-selection-heading p {
+  margin: --spacing(0.5) 0 0;
+  font-size: var(--text-xs);
+}
+.diff-selection-form .discussion-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: --spacing(2);
 }
 .inline-review-suggestion {
   display: grid;
@@ -1437,10 +1510,19 @@ main {
   }
   .change-workspace {
     position: static;
-    grid-template-columns: minmax(0, 1fr);
     height: auto;
     min-height: 0;
     max-height: none;
+  }
+  .change-workspace-body {
+    grid-template-columns: minmax(0, 1fr);
+    flex: 0 0 auto;
+  }
+  .change-workspace-toolbar {
+    align-items: flex-start;
+  }
+  .change-filter {
+    width: 100%;
   }
   .change-tree-pane {
     border-right: 0;
@@ -1481,15 +1563,6 @@ main {
   .inline-review-annotation:hover .inline-review-annotation-number,
   .inline-review-annotation:hover .inline-review-annotation-status {
     color: inherit;
-  }
-  .inline-review-annotation-content {
-    grid-template-columns: auto minmax(0, 1fr);
-  }
-  .inline-review-annotation-status {
-    grid-column: 2;
-  }
-  .inline-review-annotation-preview {
-    grid-column: 1 / -1;
   }
   .tree-sidebar {
     position: static;
@@ -3147,14 +3220,49 @@ main {
 .discussion-card header > button {
   margin-left: auto;
 }
-.discussion-markdown {
-  padding: --spacing(5);
-  overflow-wrap: anywhere;
-  font-size: var(--text-sm);
-  line-height: 1.65;
+/* Streamdown renders Tailwind defaults; these unlayered rules give every
+   Markdown surface GitHub's reading rhythm: one surface per code block, a
+   borderless table shell, and consistent heading and list spacing. */
+.discussion-markdown [data-streamdown^="heading-"] {
+  margin: 0 0 --spacing(4);
+  font-weight: 600;
+  line-height: 1.25;
+}
+.discussion-markdown [data-streamdown^="heading-"]:not(:first-child) {
+  margin-top: --spacing(6);
+}
+.discussion-markdown [data-streamdown="heading-1"] {
+  padding-bottom: 0.3em;
+  border-bottom: 1px solid var(--border);
+  font-size: 2em;
+  letter-spacing: -0.025em;
+}
+.discussion-markdown [data-streamdown="heading-2"] {
+  padding-bottom: 0.3em;
+  border-bottom: 1px solid var(--border);
+  font-size: 1.5em;
+  letter-spacing: -0.02em;
+}
+.discussion-markdown [data-streamdown="heading-3"] {
+  font-size: 1.25em;
+}
+.discussion-markdown [data-streamdown="heading-4"] {
+  font-size: 1em;
+}
+.discussion-markdown [data-streamdown="heading-5"] {
+  font-size: 0.875em;
+}
+.discussion-markdown [data-streamdown="heading-6"] {
+  color: var(--muted-foreground);
+  font-size: 0.85em;
+}
+.discussion-markdown p {
+  margin: 0 0 --spacing(4);
 }
 .discussion-markdown a {
+  color: var(--info);
   text-decoration: underline;
+  text-decoration-thickness: 1px;
   text-underline-offset: 0.15em;
 }
 .discussion-markdown > :first-child {
@@ -3163,12 +3271,220 @@ main {
 .discussion-markdown > :last-child {
   margin-bottom: 0;
 }
-.discussion-markdown .markdown-alert {
-  margin: --spacing(3) 0;
-  padding: --spacing(2) --spacing(3);
-  border: 1px solid var(--border);
-  border-inline-start-color: var(--alert-accent);
+.discussion-markdown [data-streamdown="blockquote"] {
+  margin: 0 0 --spacing(4);
+  padding: 0 1em;
+  color: var(--muted-foreground);
+  border-inline-start: 0.25em solid var(--border);
+}
+.discussion-markdown [data-streamdown="blockquote"] > :last-child {
+  margin-bottom: 0;
+}
+.discussion-markdown [data-streamdown="unordered-list"],
+.discussion-markdown [data-streamdown="ordered-list"] {
+  margin: 0 0 --spacing(4);
+  padding-inline-start: 2em;
+  list-style-position: outside;
+}
+.discussion-markdown
+  [data-streamdown="unordered-list"]
+  [data-streamdown="unordered-list"],
+.discussion-markdown
+  [data-streamdown="unordered-list"]
+  [data-streamdown="ordered-list"],
+.discussion-markdown
+  [data-streamdown="ordered-list"]
+  [data-streamdown="unordered-list"],
+.discussion-markdown
+  [data-streamdown="ordered-list"]
+  [data-streamdown="ordered-list"] {
+  margin-bottom: 0;
+}
+.discussion-markdown [data-streamdown="list-item"] {
+  margin: --spacing(1) 0;
+  padding: 0;
+}
+.discussion-markdown [data-streamdown="list-item"] > p {
+  margin: 0 0 --spacing(2);
+}
+.discussion-markdown [data-streamdown="list-item"] > p:last-child {
+  margin-bottom: 0;
+}
+.discussion-markdown [data-streamdown="horizontal-rule"] {
+  height: 0.25em;
+  margin: --spacing(6) 0;
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius-full);
+  background: var(--border);
+}
+.discussion-markdown img {
+  max-width: 100%;
+}
+.discussion-markdown [data-streamdown="inline-code"] {
+  padding: 0.2em 0.4em;
+  border-radius: 6px;
+  background: color-mix(in srgb, var(--muted-foreground) 14%, transparent);
+  font-family: var(--font-mono);
+  font-size: 85%;
+  white-space: break-spaces;
+}
+.discussion-markdown [data-streamdown="code-block"] {
+  margin: 0 0 --spacing(4);
+  padding: 0;
+  gap: 0;
+  border: 0;
+  border-radius: 6px;
+  background: var(--muted);
+  overflow: hidden;
+}
+.discussion-markdown [data-streamdown="code-block-header"] {
+  min-height: 36px;
+  padding: 0 --spacing(3);
+  border-bottom: 1px solid var(--border);
+  color: var(--muted-foreground);
+  font-size: var(--text-xs);
+}
+.discussion-markdown [data-streamdown="code-block-header"] > span {
+  margin-left: 0;
+}
+.discussion-markdown [data-streamdown="code-block-body"] {
+  padding: --spacing(3) --spacing(4);
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  font-size: var(--text-xs);
+  line-height: 1.55;
+}
+.discussion-markdown [data-streamdown="code-block-body"] pre {
+  margin: 0;
+  background: transparent;
+}
+.discussion-markdown [data-streamdown="code-block-actions"],
+.discussion-markdown [data-streamdown="mermaid-block-actions"] {
+  gap: 2px;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+  backdrop-filter: none;
+}
+.discussion-markdown [data-streamdown="code-block-copy-button"] {
+  display: inline-flex;
+  width: 26px;
+  height: 26px;
+  align-items: center;
+  justify-content: center;
   border-radius: var(--radius-sm);
+  color: var(--muted-foreground);
+}
+.discussion-markdown [data-streamdown="code-block-copy-button"]:hover {
+  background: var(--secondary);
+  color: var(--foreground);
+}
+.discussion-markdown [data-streamdown="table-wrapper"] {
+  display: block;
+  margin: 0 0 --spacing(4);
+  padding: 0;
+  gap: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+}
+.discussion-markdown [data-streamdown="table-wrapper"] > div {
+  max-height: none;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+}
+.discussion-markdown [data-streamdown="table"] {
+  display: table;
+  width: 100%;
+  border-collapse: collapse;
+  border-spacing: 0;
+}
+.discussion-markdown [data-streamdown="table"] thead,
+.discussion-markdown [data-streamdown="table"] tbody,
+.discussion-markdown [data-streamdown="table"] tr {
+  border: 0;
+}
+.discussion-markdown [data-streamdown="table-header"] {
+  background: transparent;
+}
+.discussion-markdown [data-streamdown="table-header-cell"],
+.discussion-markdown [data-streamdown="table-cell"] {
+  padding: 6px 13px;
+  border: 1px solid var(--border);
+}
+.discussion-markdown [data-streamdown="table-header-cell"] {
+  font-weight: 600;
+  white-space: normal;
+}
+.discussion-markdown
+  [data-streamdown="table-body"]
+  [data-streamdown="table-row"] {
+  background: var(--background);
+}
+.discussion-markdown
+  [data-streamdown="table-body"]
+  [data-streamdown="table-row"]:nth-child(2n) {
+  background: var(--muted);
+}
+.discussion-markdown [data-streamdown="table-cell"] > :last-child,
+.discussion-markdown [data-streamdown="table-header-cell"] > :last-child {
+  margin-bottom: 0;
+}
+.discussion-markdown [data-streamdown="mermaid-block"] {
+  margin: 0 0 --spacing(4);
+  padding: 0;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--muted);
+  overflow: hidden;
+}
+.discussion-markdown [data-streamdown="mermaid-block"] > div:first-child {
+  min-height: 36px;
+  padding: 0 --spacing(3);
+  border-bottom: 1px solid var(--border);
+  color: var(--muted-foreground);
+  font-size: var(--text-xs);
+}
+.discussion-markdown [data-streamdown="mermaid-block"] > div:first-child span {
+  margin-inline-start: 0;
+}
+.discussion-markdown [data-streamdown="mermaid-block"] > div:last-child {
+  padding: --spacing(4);
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  overflow: auto;
+}
+.discussion-markdown [data-streamdown="mermaid"] {
+  max-height: none;
+}
+.discussion-markdown [data-streamdown="mermaid-block"] svg {
+  display: block;
+  max-width: 100%;
+  height: auto;
+  margin: 0 auto;
+  background: transparent;
+}
+.discussion-markdown [data-footnotes],
+.discussion-markdown .footnotes {
+  margin-top: --spacing(8);
+  padding-top: --spacing(4);
+  border-top: 1px solid var(--border);
+  color: var(--muted-foreground);
+  font-size: var(--text-xs);
+}
+.discussion-markdown .markdown-alert {
+  margin: 0 0 --spacing(4);
+  padding: --spacing(2) --spacing(4);
+  border: 0;
+  border-inline-start: 0.25em solid var(--alert-accent);
+  border-radius: 0;
+  background: transparent;
   --alert-accent: var(--info);
 }
 .markdown-alert[data-kind="tip"] {
@@ -3188,18 +3504,28 @@ main {
   margin-bottom: 0;
 }
 .discussion-markdown details {
-  margin: --spacing(3) 0;
-  padding: --spacing(2) --spacing(3);
-  border: 1px solid var(--border);
-  border-radius: var(--radius-sm);
+  margin: 0 0 --spacing(4);
+  padding: 0;
+  border: 0;
+  border-radius: 0;
 }
 .discussion-markdown summary {
   cursor: pointer;
-  font-weight: 550;
+  font-weight: 600;
 }
 .discussion-markdown .contains-task-list {
+  padding-inline-start: 1.5em;
   list-style: none;
-  padding-left: --spacing(5);
+}
+.discussion-markdown .task-list-item {
+  position: relative;
+}
+.discussion-markdown .task-list-item > input[type="checkbox"] {
+  position: absolute;
+  inset-inline-start: -1.4em;
+  top: 0.35em;
+  margin: 0;
+  accent-color: var(--info);
 }
 .issue-state-controls {
   margin: --spacing(4) 0 --spacing(8);
@@ -4622,6 +4948,9 @@ main {
   padding: --spacing(8) --spacing(10);
   font-size: var(--text-base);
   line-height: 1.5;
+}
+.file-markdown-preview > .discussion-markdown {
+  padding: 0;
 }
 .file-markdown-preview img {
   display: block;

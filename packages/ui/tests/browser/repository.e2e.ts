@@ -722,7 +722,9 @@ test.beforeEach(async ({ page }) => {
                 size: 12,
                 mode: "100644",
                 classification: "OrdinaryGit",
-                text: "Old content\n",
+                text: deleted
+                  ? "# Old docs\n\nRendered **markdown**.\n"
+                  : "Old content\n",
               },
           new: deleted
             ? null
@@ -1162,6 +1164,51 @@ test("commit page keeps a sticky file tree beside independently scrolling diffs"
       return diffTop - treeBottom;
     })
     .toBeGreaterThanOrEqual(0);
+  const markdownPanel = diff.locator(`#changed-file-${pathHex("docs/old.md")}`);
+  await expect(
+    markdownPanel.getByRole("group", { name: "Markdown view" }),
+  ).toBeVisible();
+  await expect(
+    markdownPanel.getByRole("heading", { name: "Old docs" }),
+  ).toBeVisible();
+  await expect(markdownPanel.locator(".diff-markdown-preview")).toContainText(
+    "Rendered markdown.",
+  );
+  await markdownPanel.getByRole("button", { name: "Raw diff" }).click();
+  await expect(markdownPanel.locator(".diff-markdown-preview")).toHaveCount(0);
+  await expect(
+    markdownPanel.locator("diffs-container [data-code]"),
+  ).toBeVisible();
+  await markdownPanel.getByRole("button", { name: "Preview" }).click();
+  await expect(
+    markdownPanel.getByRole("heading", { name: "Old docs" }),
+  ).toBeVisible();
+
+  await page.getByRole("button", { name: "Theme settings" }).click();
+  const themeMenu = page.getByRole("menu");
+  await expect(page.getByRole("group", { name: "Appearance" })).toBeVisible();
+  await expect(
+    themeMenu.getByRole("menuitem", { name: "github-light-default" }),
+  ).toBeVisible();
+  await themeMenu.getByRole("button", { name: "Dark" }).click();
+  await expect(page.locator("html")).toHaveClass(/dark/);
+  await themeMenu
+    .getByRole("menuitem", { name: "github-light-default" })
+    .click();
+  await themeMenu.getByRole("menuitem", { name: "pierre-light" }).click();
+  await expect
+    .poll(() => page.evaluate(() => localStorage.getItem("crab-code-theme")))
+    .toBe("pierre");
+  await page.keyboard.press("Escape");
+  await page.getByRole("button", { name: "Theme settings" }).click();
+  await themeMenu
+    .getByRole("menuitem", { name: "Reset to default theme" })
+    .click();
+  await page.keyboard.press("Escape");
+  await expect
+    .poll(() => page.evaluate(() => localStorage.getItem("crab-code-theme")))
+    .toBe("github");
+  await selectTheme(page, "light");
   await expectNoAccessibilityViolations(page);
 });
 
@@ -1171,7 +1218,7 @@ test("changed file tree searches nested paths and restores collapsed navigation"
   await page.goto(`/team/project/commit/${oid}`);
   const tree = page.locator(".change-file-tree");
   const search = page.getByRole("searchbox", {
-    name: "Find in changed file tree",
+    name: "Filter changed files",
   });
   await page.getByRole("button", { name: "Collapse all", exact: true }).click();
   await expect(
@@ -1188,11 +1235,14 @@ test("changed file tree searches nested paths and restores collapsed navigation"
     tree.getByRole("treeitem", { name: "old.md", exact: true }),
   ).toHaveCount(0);
   await expect(
-    page.getByRole("status").filter({ hasText: "1 matching files" }),
+    page.getByRole("status").filter({ hasText: /^1 of \d+ files shown$/ }),
   ).toBeVisible();
   await search.fill("no-match");
   await expect(
-    page.getByRole("status").filter({ hasText: "0 matching files" }),
+    page.getByRole("status").filter({ hasText: /^0 of \d+ files shown$/ }),
+  ).toBeVisible();
+  await expect(
+    page.getByText("No changed files match these filters."),
   ).toBeVisible();
   await search.press("Escape");
   await page.getByRole("button", { name: "Expand all", exact: true }).click();
@@ -1360,7 +1410,11 @@ test("overview groups files with their commit and opens the tree when navigating
 test("Markdown files switch between source and a repository-aware preview", async ({
   page,
 }) => {
-  const markdown = readme + "\nA footnote[^note].\n\n[^note]: Footnote body.\n";
+  const markdown =
+    readme +
+    "\nA footnote[^note].\n\n[^note]: Footnote body.\n\n" +
+    "| Command | Meaning |\n| --- | --- |\n| `cargo test` | run tests |\n\n" +
+    "```mermaid\ngraph TD\n  A[Start] --> B[Ship]\n```\n";
   await routePreviewFiles(page, {
     "README.md": { text: markdown, bytes: strToU8(markdown) },
   });
@@ -1386,6 +1440,47 @@ test("Markdown files switch between source and a repository-aware preview", asyn
   await expect(page).toHaveURL(/#user-content-fn-note$/);
   await preview.locator("a[data-footnote-backref]").click();
   await expect(page).toHaveURL(/#user-content-fnref-note$/);
+  const chrome = await preview.evaluate((node) => {
+    const style = (element: Element | null) =>
+      element ? getComputedStyle(element) : null;
+    const codeBlock = node.querySelector('[data-streamdown="code-block"]');
+    const tableWrapper = node.querySelector(
+      '[data-streamdown="table-wrapper"]',
+    );
+    return {
+      blockBorder: style(codeBlock)?.borderTopWidth ?? null,
+      blockRadius: style(codeBlock)?.borderTopLeftRadius ?? null,
+      bodyBorder:
+        style(node.querySelector('[data-streamdown="code-block-body"]'))
+          ?.borderTopWidth ?? null,
+      headerBorder:
+        style(node.querySelector('[data-streamdown="code-block-header"]'))
+          ?.borderBottomWidth ?? null,
+      tableWrapperBorder: style(tableWrapper)?.borderTopWidth ?? null,
+      cellBorder:
+        style(node.querySelector('[data-streamdown="table-cell"]'))
+          ?.borderTopWidth ?? null,
+    };
+  });
+  expect(chrome).toEqual({
+    blockBorder: "0px",
+    blockRadius: "6px",
+    bodyBorder: "0px",
+    headerBorder: "1px",
+    tableWrapperBorder: "0px",
+    cellBorder: "1px",
+  });
+  await expect(
+    preview.getByRole("button", { name: "Copy Code", exact: true }).first(),
+  ).toBeVisible();
+  await expect(preview.locator('[title="Copy table"]')).toHaveCount(0);
+  const mermaid = preview.locator('[data-streamdown="mermaid-block"]');
+  await mermaid.scrollIntoViewIfNeeded();
+  await expect(
+    mermaid
+      .locator('[data-streamdown="mermaid"] svg')
+      .filter({ hasText: "Ship" }),
+  ).toBeVisible({ timeout: 20000 });
   await page.getByRole("button", { name: "Code", exact: true }).click();
   await expect(preview).toHaveCount(0);
 });

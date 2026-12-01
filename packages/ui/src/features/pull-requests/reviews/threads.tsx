@@ -1,11 +1,8 @@
 import { Disclosure } from "@/components/ui/collapsible";
-import { Textarea } from "@/components/ui/textarea";
-import { Checkbox } from "@/components/ui/checkbox";
 import { useCommentVisibility } from "@/components/discussion/conversation/comment-visibility";
 import { useConversationLock } from "@/components/discussion/conversation/lock";
 import { Link } from "@/components/navigation/link";
 import { repoHref } from "@/lib/repository-route";
-import { Editor } from "@/components/discussion/editor";
 import { Failure } from "@/components/discussion/failure";
 import { useSubmission } from "@/components/discussion/hooks";
 import { useMutation } from "@/components/discussion/mutations";
@@ -31,12 +28,12 @@ import {
   type Repository,
 } from "@/lib/api";
 import type { CodeThemes } from "@/lib/code-theme";
-import type { SelectedLineRange } from "@pierre/diffs";
 import { useMemo, useState } from "react";
 
 import type { PullRequest, PullReviewThread } from "../model";
 import { usePagedRequest } from "../pagination";
 import { branch } from "../presentation";
+import { InlineReviewComposer, type InlineDraft } from "./composer";
 import { ReviewThreadCard } from "./thread-card";
 import { useViewedFiles } from "./viewed";
 import type { PendingReview } from "./pending";
@@ -46,12 +43,20 @@ function isOutdatedThread(thread: InlineDiffThread) {
   return thread.outdated || thread.vanished;
 }
 
-type ThreadSelection = {
+type ThreadDraft = InlineDraft & {
   file: Change;
-  range: SelectedLineRange;
   base: string;
   head: string;
 };
+
+function draftKey(
+  pathHex: string,
+  side: "old" | "new",
+  start: number,
+  end: number,
+) {
+  return `${pathHex}:${side}:${start}:${end}`;
+}
 
 type ReviewNavigation = {
   base_oid: string;
@@ -195,10 +200,8 @@ export function PullReviewThreads({
     selected !== undefined,
   );
   const viewed = useViewedFiles(repo, pull.number, csrf, preview?.changes);
-  const [selection, setSelection] = useState<ThreadSelection>();
-  const [body, setBody] = useState("");
-  const [suggestion, setSuggestion] = useState("");
-  const [suggestionEnabled, setSuggestionEnabled] = useState(false);
+  const [drafts, setDrafts] = useState<ThreadDraft[]>([]);
+  const [activeDraft, setActiveDraft] = useState<string>();
   const mutation = useMutation(csrf, repo);
   const submission = useSubmission();
   const fileSummaries = useMemo(() => {
@@ -233,11 +236,16 @@ export function PullReviewThreads({
     setManualJump(undefined);
     navigate(`${location.split("#")[0]}#review-diff-${target}`);
   }
-  function clearSelection() {
-    setSelection(undefined);
-    setBody("");
-    setSuggestion("");
-    setSuggestionEnabled(false);
+  function updateDraft(key: string, patch: Partial<ThreadDraft>) {
+    setDrafts((current) =>
+      current.map((draft) =>
+        draft.key === key ? { ...draft, ...patch } : draft,
+      ),
+    );
+  }
+  function removeDraft(key: string) {
+    setDrafts((current) => current.filter((draft) => draft.key !== key));
+    setActiveDraft((active) => (active === key ? undefined : active));
   }
   function jumpToDiff(thread: InlineDiffThread) {
     setManualJump({
@@ -252,20 +260,39 @@ export function PullReviewThreads({
     isViewed: viewed.isViewed,
     renderFileActions: viewed.renderFileActions,
     onLineSelected(file, range) {
-      if (!range || range.endSide || !preview || pull.merge_pending) {
-        clearSelection();
-        return;
-      }
+      // Deselecting keeps every open draft: feedback is only discarded by an
+      // explicit Cancel or a successful post.
+      if (!range || range.endSide || !preview || pull.merge_pending) return;
+      if (pull.state !== "open" || repo.archived) return;
+      const side = range.side === "deletions" ? "old" : "new";
+      const start = Math.min(range.start, range.end);
+      const end = Math.max(range.start, range.end);
+      const key = draftKey(file.path_hex, side, start, end);
       mutation.reset();
-      setSelection({
-        file,
-        range,
-        base: preview.base,
-        head: preview.commit,
+      setDrafts((current) => {
+        if (current.some((draft) => draft.key === key)) return current;
+        // Drop untouched boxes so browsing lines does not pile up editors.
+        const kept = current.filter(
+          (draft) => draft.body.trim() || draft.suggestionEnabled,
+        );
+        return [
+          ...kept,
+          {
+            key,
+            path: file.path,
+            side,
+            start,
+            end,
+            body: "",
+            suggestion: "",
+            suggestionEnabled: false,
+            file,
+            base: preview.base,
+            head: preview.commit,
+          },
+        ];
       });
-      setBody("");
-      setSuggestion("");
-      setSuggestionEnabled(false);
+      setActiveDraft(key);
     },
     onThreadSelected(thread) {
       const node = document.getElementById(`review-thread-${thread.number}`);
@@ -275,6 +302,40 @@ export function PullReviewThreads({
           : "smooth",
         block: "center",
       });
+    },
+    selections: drafts.map(({ file, side, start, end }) => ({
+      pathHex: file.path_hex,
+      side,
+      start,
+      end,
+    })),
+    renderSelection(_file, selection) {
+      if (pull.state !== "open" || pull.merge_pending || repo.archived)
+        return null;
+      const key = draftKey(
+        selection.pathHex,
+        selection.side,
+        selection.start,
+        selection.end,
+      );
+      const draft = drafts.find((item) => item.key === key);
+      if (!draft) return null;
+      return (
+        <InlineReviewComposer
+          key={draft.key}
+          draft={draft}
+          active={activeDraft === draft.key}
+          canPost={canPost}
+          busy={mutation.pending}
+          pendingBusy={pendingReview.pending}
+          pendingReady={pendingReview.ready}
+          submitting={submittingReview}
+          error={mutation.error}
+          onChange={(patch) => updateDraft(draft.key, patch)}
+          onCancel={() => removeDraft(draft.key)}
+          onSubmit={(event) => void submitDraft(draft, event)}
+        />
+      );
     },
     fileSummary: (pathHex) => fileSummaries.get(pathHex) ?? null,
     fileSummaryPartial: incompleteFiles,
@@ -300,27 +361,21 @@ export function PullReviewThreads({
       );
     },
   };
-  const selectedSide: "old" | "new" =
-    selection?.range.side === "deletions" ? "old" : "new";
-  const selectedStart = selection
-    ? Math.min(selection.range.start, selection.range.end)
-    : 0;
-  const selectedEnd = selection
-    ? Math.max(selection.range.start, selection.range.end)
-    : 0;
-  async function submit(event: React.FormEvent) {
+  async function submitDraft(draft: ThreadDraft, event: React.FormEvent) {
     event.preventDefault();
-    if (!selection || !body.trim()) return;
+    if (!draft.body.trim()) return;
     const input = {
-      body,
+      body: draft.body,
       suggested_text:
-        selectedSide === "new" && suggestionEnabled ? suggestion : null,
-      base_oid: selection.base,
-      head_oid: selection.head,
-      path_hex: selection.file.path_hex,
-      side: selectedSide,
-      start_line: selectedStart,
-      end_line: selectedEnd,
+        draft.side === "new" && draft.suggestionEnabled
+          ? draft.suggestion
+          : null,
+      base_oid: draft.base,
+      head_oid: draft.head,
+      path_hex: draft.file.path_hex,
+      side: draft.side,
+      start_line: draft.start,
+      end_line: draft.end,
     };
     const submitter = (event.nativeEvent as SubmitEvent).submitter;
     if (submitter?.getAttribute("value") === "pending-review") {
@@ -337,7 +392,7 @@ export function PullReviewThreads({
           requestId,
         )
       )
-        clearSelection();
+        removeDraft(draft.key);
       return;
     }
     if (!canPost) return;
@@ -346,7 +401,7 @@ export function PullReviewThreads({
       request_id: submission(input),
     });
     if (created) {
-      clearSelection();
+      removeDraft(draft.key);
       refreshThreads();
     }
   }
@@ -433,91 +488,6 @@ export function PullReviewThreads({
           message={`Could not open the linked thread. ${linkedThread.error}`}
         />
       )}
-      {selection &&
-        pull.state === "open" &&
-        !pull.merge_pending &&
-        !repo.archived && (
-          <form
-            className="panel discussion-form inline-review-form"
-            onSubmit={submit}
-            aria-labelledby="inline-review-composer-heading"
-          >
-            <h3 id="inline-review-composer-heading">
-              Comment on selected lines
-            </h3>
-            <p className="muted">
-              {selectedSide === "old" ? "Old" : "New"}{" "}
-              {selectedStart === selectedEnd
-                ? `line ${selectedStart}`
-                : `lines ${selectedStart}–${selectedEnd}`}{" "}
-              · <code className="wrap-anywhere">{selection.file.path}</code>
-            </p>
-            <Editor
-              id="inline-review-body"
-              label="Comment"
-              value={body}
-              onChange={setBody}
-              disabled={mutation.pending}
-              required
-            />
-            {selectedSide === "new" && (
-              <div className="inline-review-suggestion">
-                <label>
-                  <Checkbox
-                    checked={suggestionEnabled}
-                    disabled={mutation.pending}
-                    onCheckedChange={(checked) =>
-                      setSuggestionEnabled(checked === true)
-                    }
-                  />{" "}
-                  Include suggested replacement
-                </label>
-                {suggestionEnabled && (
-                  <Textarea
-                    aria-label="Suggested replacement"
-                    value={suggestion}
-                    rows={4}
-                    maxLength={65536}
-                    disabled={mutation.pending}
-                    onChange={(event) => setSuggestion(event.target.value)}
-                  />
-                )}
-              </div>
-            )}
-            <Failure message={mutation.error} />
-            <div className="discussion-actions">
-              <Button
-                type="submit"
-                variant="default"
-                disabled={
-                  !canPost ||
-                  mutation.pending ||
-                  pendingReview.pending ||
-                  !body.trim()
-                }
-              >
-                {mutation.pending ? "Posting…" : "Comment"}
-              </Button>
-              <Button
-                type="submit"
-                value="pending-review"
-                variant="outline"
-                disabled={
-                  mutation.pending ||
-                  pendingReview.pending ||
-                  !pendingReview.ready ||
-                  submittingReview ||
-                  !body.trim()
-                }
-              >
-                {pendingReview.pending ? "Saving…" : "Add to review"}
-              </Button>
-              <Button variant="outline" type="button" onClick={clearSelection}>
-                Cancel
-              </Button>
-            </div>
-          </form>
-        )}
       <Result state={threads} timingLabel="Review threads">
         {() => (
           <div className="inline-review-list">

@@ -2,6 +2,7 @@ import { Button } from "@/components/ui/button";
 import { Result } from "@/components/request/result";
 import { Badge } from "@/components/ui/badge";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
+import { Link } from "@/components/navigation/link";
 import {
   endpoint,
   useRequest,
@@ -14,6 +15,7 @@ import {
   enableCodeKeyboardScroll,
   type CodeThemes,
 } from "@/lib/code-theme";
+import { repoHref } from "@/lib/repository-route";
 import {
   parseDiffFromFile,
   type DiffLineAnnotation,
@@ -21,8 +23,22 @@ import {
 } from "@pierre/diffs";
 import { FileDiff } from "@pierre/diffs/react";
 import { useEffect, useMemo, useRef, useState } from "react";
-import type { DiffReviewState, DiffTarget, InlineDiffThread } from "./model";
+import type {
+  DiffReviewState,
+  DiffSelection,
+  DiffTarget,
+  InlineDiffThread,
+} from "./model";
+import { RepositoryMarkdown } from "../files/markdown";
 import { diffIgnoringWhitespace } from "./whitespace";
+
+type DiffAnnotation =
+  | { kind: "thread"; thread: InlineDiffThread }
+  | { kind: "selection"; selection: DiffSelection };
+
+function isMarkdownPath(path: string) {
+  return /\.(?:md|markdown)$/i.test(path);
+}
 
 function changeVariant(kind: string) {
   if (kind === "Added") return "success" as const;
@@ -42,7 +58,9 @@ export function DiffView({
   review,
   target,
   hideWhitespace,
+  layout,
   fileAction,
+  defaultMarkdownView = "preview",
 }: {
   id: string;
   repo: Pick<Repository, "owner" | "name">;
@@ -55,10 +73,20 @@ export function DiffView({
   review?: DiffReviewState;
   target?: DiffTarget;
   hideWhitespace: boolean;
+  layout: "split" | "unified";
   fileAction?: string;
+  defaultMarkdownView?: "preview" | "raw";
 }) {
   const panel = useRef<HTMLElement>(null);
   const [load, setLoad] = useState(eager);
+  const markdown = isMarkdownPath(change.path);
+  const [markdownMode, setMarkdownMode] = useState<"preview" | "raw">(
+    defaultMarkdownView,
+  );
+  // A review jump must land on the diff annotation, not a rendered preview.
+  useEffect(() => {
+    if (target) setMarkdownMode("raw");
+  }, [target]);
   useEffect(() => {
     const node = panel.current;
     if (!node || !target) return;
@@ -113,12 +141,13 @@ export function DiffView({
           })
         : endpoint(repo, "diff", { rev, base, path_hex: change.path_hex }),
   );
-  const [style, setStyle] = useState<"unified" | "split">("split");
   const options = useMemo(
     () => ({
       theme: codeThemes,
       themeType: theme,
-      diffStyle: style,
+      diffStyle: layout,
+      // The panel header owns the filename once; the built-in header repeated it.
+      disableFileHeader: true,
       preferredHighlighter: "highlights" as const,
       onPostRender: enableCodeKeyboardScroll,
       ...(review
@@ -129,7 +158,7 @@ export function DiffView({
           }
         : {}),
     }),
-    [change, codeThemes, review, style, theme],
+    [change, codeThemes, layout, review, theme],
   );
   const files = useMemo(() => {
     const data = state.data;
@@ -158,22 +187,60 @@ export function DiffView({
     if (oldFile) return { oldFile, newFile: null };
     return null;
   }, [state.data]);
-  const lineAnnotations = useMemo<DiffLineAnnotation<InlineDiffThread>[]>(
-    () =>
-      (review?.threads ?? [])
-        .filter(
-          (thread) =>
-            thread.path_hex === change.path_hex &&
-            !thread.outdated &&
-            !thread.vanished,
-        )
-        .map((thread) => ({
-          side: thread.side === "old" ? "deletions" : "additions",
-          lineNumber: thread.start_line,
-          metadata: thread,
-        })),
-    [change.path_hex, review?.threads],
+  const omitted = Boolean(
+    state.data &&
+    (state.data.old?.text === null || state.data.new?.text === null),
   );
+  // text_truncated is set only when the server decoded text but omitted it for
+  // size; a null text without that flag is binary or otherwise unrenderable.
+  const largeText = Boolean(
+    state.data &&
+    (state.data.old?.text_truncated || state.data.new?.text_truncated),
+  );
+  const binary = omitted && !largeText;
+  const markdownSource = markdown
+    ? (state.data?.new?.text ?? state.data?.old?.text ?? null)
+    : null;
+  const previewing =
+    markdown &&
+    markdownMode === "preview" &&
+    markdownSource !== null &&
+    !omitted;
+  const previewRev = change.kind === "Deleted" ? (base ?? rev) : rev;
+  const directory = change.path_hex.split("2f").slice(0, -1).join("2f");
+  const fileHref = repoHref(repo, {
+    rev: change.kind === "Deleted" ? (base ?? rev) : rev,
+    path: change.path,
+    kind: "Blob",
+  });
+  const lineAnnotations = useMemo<DiffLineAnnotation<DiffAnnotation>[]>(() => {
+    const threads = (review?.threads ?? [])
+      .filter(
+        (thread) =>
+          thread.path_hex === change.path_hex &&
+          !thread.outdated &&
+          !thread.vanished,
+      )
+      .map((thread) => ({
+        side:
+          thread.side === "old"
+            ? ("deletions" as const)
+            : ("additions" as const),
+        lineNumber: thread.start_line,
+        metadata: { kind: "thread" as const, thread },
+      }));
+    const selections = (review?.selections ?? [])
+      .filter((selection) => selection.pathHex === change.path_hex)
+      .map((selection) => ({
+        side:
+          selection.side === "old"
+            ? ("deletions" as const)
+            : ("additions" as const),
+        lineNumber: selection.start,
+        metadata: { kind: "selection" as const, selection },
+      }));
+    return [...threads, ...selections];
+  }, [change.path_hex, review?.selections, review?.threads]);
   const complete =
     !state.data?.old?.text_truncated && !state.data?.new?.text_truncated;
   const filteredDiff = useMemo(
@@ -183,20 +250,23 @@ export function DiffView({
         : undefined,
     [complete, files, hideWhitespace],
   );
-  const anchor =
+  const anchorThread =
     target &&
-    lineAnnotations.find(({ metadata }) => metadata.number === target.thread);
+    (review?.threads ?? []).find(
+      (thread) =>
+        thread.number === target.thread && thread.path_hex === change.path_hex,
+    );
   const revealWhitespace = !!(
     filteredDiff &&
-    anchor &&
+    anchorThread &&
     !filteredDiff.hunks.some((hunk) => {
       const start =
-        anchor.side === "additions" ? hunk.additionStart : hunk.deletionStart;
+        anchorThread.side === "old" ? hunk.deletionStart : hunk.additionStart;
       const count =
-        anchor.side === "additions" ? hunk.additionCount : hunk.deletionCount;
+        anchorThread.side === "old" ? hunk.deletionCount : hunk.additionCount;
       return (
-        anchor.metadata.start_line >= start &&
-        anchor.metadata.end_line < start + count
+        anchorThread.start_line >= start &&
+        anchorThread.end_line < start + count
       );
     })
   );
@@ -223,44 +293,79 @@ export function DiffView({
             </code>
           )}
         </div>
-        <div className="flex flex-wrap items-center justify-end gap-3">
+        <div className="diff-file-actions">
+          {markdown && markdownSource !== null && !omitted && (
+            <ToggleGroup
+              role="group"
+              type="single"
+              variant="outline"
+              size="sm"
+              spacing={0}
+              aria-label="Markdown view"
+              value={markdownMode}
+              onValueChange={(value) => {
+                if (value === "preview" || value === "raw")
+                  setMarkdownMode(value);
+              }}
+            >
+              <ToggleGroupItem
+                value="preview"
+                role="button"
+                aria-pressed={markdownMode === "preview"}
+                aria-checked={undefined}
+              >
+                Preview
+              </ToggleGroupItem>
+              <ToggleGroupItem
+                value="raw"
+                role="button"
+                aria-pressed={markdownMode === "raw"}
+                aria-checked={undefined}
+              >
+                Raw diff
+              </ToggleGroupItem>
+            </ToggleGroup>
+          )}
           {review?.renderFileActions?.(change)}
-          <ToggleGroup
-            role="group"
-            type="single"
-            variant="outline"
-            spacing={0}
-            aria-label={`Diff layout for ${change.path}`}
-            value={style}
-            onValueChange={(value) => {
-              if (value === "split" || value === "unified") setStyle(value);
-            }}
-          >
-            <ToggleGroupItem
-              value="split"
-              role="button"
-              aria-pressed={style === "split"}
-              aria-checked={undefined}
-            >
-              Split
-            </ToggleGroupItem>
-            <ToggleGroupItem
-              value="unified"
-              role="button"
-              aria-pressed={style === "unified"}
-              aria-checked={undefined}
-            >
-              Unified
-            </ToggleGroupItem>
-          </ToggleGroup>
         </div>
       </div>
       {load ? (
         <Result state={state}>
           {() =>
-            filteredDiff && !revealWhitespace && !filteredDiff.hunks.length ? (
+            largeText ? (
+              <div className="notice diff-content-omitted">
+                <strong>This file is too large to display in the diff.</strong>
+                <p>
+                  <Link href={fileHref}>Open the file at this revision</Link> to
+                  download it.
+                </p>
+              </div>
+            ) : binary ? (
+              <div className="notice diff-content-omitted">
+                <strong>Binary content changed.</strong>
+                <p>
+                  <Link href={fileHref}>Open the file at this revision</Link> to
+                  download it.
+                </p>
+              </div>
+            ) : filteredDiff &&
+              !revealWhitespace &&
+              !filteredDiff.hunks.length ? (
               <div className="notice">
                 No text changes with whitespace hidden.
+              </div>
+            ) : previewing ? (
+              <div className="diff-markdown-preview">
+                <RepositoryMarkdown
+                  repo={repo}
+                  rev={previewRev}
+                  revision={previewRev}
+                  directory={directory}
+                  theme={theme}
+                  codeThemes={codeThemes}
+                >
+                  {markdownSource ?? ""}
+                </RepositoryMarkdown>
               </div>
             ) : renderedDiff ? (
               <>
@@ -269,13 +374,19 @@ export function DiffView({
                     Showing whitespace for the selected review comment.
                   </p>
                 )}
-                <FileDiff<InlineDiffThread>
-                  key={`${theme}:${codeThemes.light}:${codeThemes.dark}`}
+                <FileDiff<DiffAnnotation>
+                  key={`${theme}:${codeThemes.light}:${codeThemes.dark}:${layout}`}
                   fileDiff={renderedDiff}
                   options={options}
                   lineAnnotations={lineAnnotations}
                   renderAnnotation={(annotation) => {
-                    const thread = annotation.metadata;
+                    const metadata = annotation.metadata;
+                    if (metadata.kind === "selection")
+                      return (
+                        review?.renderSelection?.(change, metadata.selection) ??
+                        null
+                      );
+                    const { thread } = metadata;
                     return (
                       <Button
                         variant="ghost"
@@ -294,9 +405,12 @@ export function DiffView({
                 />
               </>
             ) : (
-              <div className="notice">
-                Binary content changed. Browse the corresponding revision to
-                download it.
+              <div className="notice diff-content-omitted">
+                <strong>This file changed without inline content.</strong>
+                <p>
+                  <Link href={fileHref}>Open the file at this revision</Link> to
+                  download it.
+                </p>
               </div>
             )
           }

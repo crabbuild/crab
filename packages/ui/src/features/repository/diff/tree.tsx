@@ -5,14 +5,14 @@ import {
   type GitStatus,
 } from "@pierre/trees";
 import { FileTree, useFileTree, useFileTreeSearch } from "@pierre/trees/react";
-import { Button } from "@/components/ui/button";
 import {
-  InputGroup,
-  InputGroupAddon,
-  InputGroupInput,
-} from "@/components/ui/input-group";
-import { SearchIcon } from "@primer/octicons-react";
-import { useLayoutEffect, useMemo, useRef } from "react";
+  Tooltip,
+  TooltipContent,
+  TooltipTrigger,
+} from "@/components/ui/tooltip";
+import { Button } from "@/components/ui/button";
+import { ChevronsDownUp, ChevronsUpDown } from "lucide-react";
+import { useEffect, useLayoutEffect, useMemo, useRef } from "react";
 import type { DiffReviewState } from "./model";
 
 function changeStatus(kind: string): GitStatus {
@@ -23,11 +23,13 @@ function changeStatus(kind: string): GitStatus {
 
 export function ChangeTree({
   changes,
+  query,
   selected,
   onSelect,
   review,
 }: {
   changes: Change[];
+  query: string;
   selected?: string;
   onSelect: (change: Change) => void;
   review?: DiffReviewState;
@@ -116,6 +118,14 @@ export function ChangeTree({
     },
   });
   const search = useFileTreeSearch(model);
+  const searchRef = useRef(search);
+  searchRef.current = search;
+  // The workspace owns the only filter input; the tree mirrors it so its file
+  // list hides non-matches alongside the diff pane.
+  useEffect(() => {
+    if ((searchRef.current.value ?? "") !== query)
+      searchRef.current.setValue(query || null);
+  }, [query]);
   function setExpanded(expanded: boolean) {
     const directories = new Set<string>();
     for (const path of treeInput.preparedInput.paths) {
@@ -141,8 +151,13 @@ export function ChangeTree({
       previousInput.current = treeInput;
     }
     if (selected && model.getSelectedPaths()[0] !== selected) {
-      // Review-thread jumps must reveal their file even with a filtered tree.
-      model.setSearch(null);
+      // A review-thread jump may target a file the active filter hides; reveal
+      // it without discarding the reviewer's filter text.
+      if (
+        searchRef.current.value &&
+        !searchRef.current.matchingPaths.includes(selected)
+      )
+        searchRef.current.setValue(null);
       for (const path of model.getSelectedPaths()) {
         if (path !== selected) model.getItem(path)?.deselect();
       }
@@ -154,58 +169,43 @@ export function ChangeTree({
   return (
     <div className="change-tree-shell">
       <header className="change-tree-header">
-        <div>
+        <div className="change-tree-title">
           <strong>{review ? "Review files" : "Changed files"}</strong>
           <span className="change-tree-hint">
             {changes.length} {changes.length === 1 ? "file" : "files"}
           </span>
         </div>
-      </header>
-      <div className="change-tree-controls">
-        <InputGroup>
-          <InputGroupAddon>
-            <SearchIcon aria-hidden="true" />
-          </InputGroupAddon>
-          <InputGroupInput
-            type="search"
-            aria-label="Find in changed file tree"
-            placeholder="Find in file tree…"
-            value={search.value}
-            onChange={(event) => search.setValue(event.target.value)}
-            onKeyDown={(event) => {
-              if (event.key === "Escape") search.setValue(null);
-              if (event.key === "ArrowDown" || event.key === "Enter") {
-                event.preventDefault();
-                search.focusNextMatch();
-              }
-            }}
-          />
-        </InputGroup>
         <div className="change-tree-actions">
-          <Button
-            variant="ghost"
-            size="sm"
-            onClick={() => setExpanded(true)}
-            disabled={!!search.value}
-          >
-            Expand all
-          </Button>
-          <Button
-            variant="ghost"
-            size="sm"
-            onClick={() => setExpanded(false)}
-            disabled={!!search.value}
-          >
-            Collapse all
-          </Button>
+          <Tooltip>
+            <TooltipTrigger asChild>
+              <Button
+                variant="ghost"
+                size="icon-sm"
+                aria-label="Expand all"
+                disabled={!!search.value}
+                onClick={() => setExpanded(true)}
+              >
+                <ChevronsUpDown aria-hidden="true" />
+              </Button>
+            </TooltipTrigger>
+            <TooltipContent>Expand all files</TooltipContent>
+          </Tooltip>
+          <Tooltip>
+            <TooltipTrigger asChild>
+              <Button
+                variant="ghost"
+                size="icon-sm"
+                aria-label="Collapse all"
+                disabled={!!search.value}
+                onClick={() => setExpanded(false)}
+              >
+                <ChevronsDownUp aria-hidden="true" />
+              </Button>
+            </TooltipTrigger>
+            <TooltipContent>Collapse all files</TooltipContent>
+          </Tooltip>
         </div>
-        {search.value && (
-          <p className="change-tree-hint" role="status">
-            {search.matchingPaths.filter((path) => paths.has(path)).length}{" "}
-            matching files
-          </p>
-        )}
-      </div>
+      </header>
       <FileTree
         model={model}
         className="change-file-tree"

@@ -1,8 +1,12 @@
-import { useContext } from "react";
+import { useContext, useEffect, useMemo, useState } from "react";
+import type { MermaidConfig } from "@streamdown/mermaid";
 import { code } from "./code-highlighter";
 import {
   Streamdown,
   defaultRehypePlugins,
+  type DiagramPlugin,
+  type MermaidOptions,
+  type PluginConfig,
   type StreamdownProps,
 } from "streamdown";
 import type { Element, Root, RootContent } from "hast";
@@ -110,7 +114,70 @@ function markdownAlerts() {
   };
 }
 
-const plugins = { code };
+const mermaidFence = /(^|\n)\s*(?:```|~~~)\s*mermaid\b/i;
+
+// GitHub's Markdown affordances: code blocks copy, while tables and images keep
+// GitHub's plain presentation instead of Streamdown's export toolbars. Diagrams
+// keep their fullscreen, download, and pan-zoom controls.
+const controls = {
+  code: { copy: true },
+  table: false,
+  mermaid: { copy: true, download: true, fullscreen: true, panZoom: true },
+  image: false,
+} satisfies StreamdownProps["controls"];
+
+// Mermaid's own palette parsing needs literal colors; these mirror GitHub's
+// light and dark surfaces and keep the diagram background on the page canvas.
+const mermaidThemes = {
+  light: {
+    background: "transparent",
+    mainBkg: "#f6f8fa",
+    primaryColor: "#f6f8fa",
+    primaryBorderColor: "#d1d9e0",
+    primaryTextColor: "#1f2328",
+    secondaryColor: "#eff2f5",
+    tertiaryColor: "#ffffff",
+    lineColor: "#59636e",
+    textColor: "#1f2328",
+    nodeBorder: "#d1d9e0",
+    clusterBkg: "#f6f8fa",
+    clusterBorder: "#d1d9e0",
+    edgeLabelBackground: "#ffffff",
+    titleColor: "#1f2328",
+    actorBkg: "#f6f8fa",
+    actorBorder: "#d1d9e0",
+    actorTextColor: "#1f2328",
+    signalColor: "#59636e",
+    signalTextColor: "#1f2328",
+    noteBkgColor: "#fff8c5",
+    noteTextColor: "#1f2328",
+    noteBorderColor: "#d4a72c",
+  },
+  dark: {
+    background: "transparent",
+    mainBkg: "#151b23",
+    primaryColor: "#151b23",
+    primaryBorderColor: "#3d444d",
+    primaryTextColor: "#e6edf3",
+    secondaryColor: "#212830",
+    tertiaryColor: "#0d1117",
+    lineColor: "#9198a1",
+    textColor: "#e6edf3",
+    nodeBorder: "#3d444d",
+    clusterBkg: "#151b23",
+    clusterBorder: "#3d444d",
+    edgeLabelBackground: "#0d1117",
+    titleColor: "#e6edf3",
+    actorBkg: "#151b23",
+    actorBorder: "#3d444d",
+    actorTextColor: "#e6edf3",
+    signalColor: "#9198a1",
+    signalTextColor: "#e6edf3",
+    noteBkgColor: "#3b2300",
+    noteTextColor: "#e6edf3",
+    noteBorderColor: "#9e6a03",
+  },
+} satisfies Record<"light" | "dark", MermaidConfig["themeVariables"]>;
 const semanticEmphasis: StreamdownProps["components"] = {
   strong: ({ children }) => <strong>{children}</strong>,
   em: ({ children }) => <em>{children}</em>,
@@ -155,6 +222,44 @@ export function MarkdownRenderer({
   const context = useContext(DiscussionCodeTheme);
   const selected = appearance ?? context;
   const themes = selected?.codeThemes ?? codeThemeChoices.github.themes;
+  const [diagram, setDiagram] = useState<DiagramPlugin>();
+  const wantsDiagram = mermaidFence.test(children);
+  // Mermaid is a large dependency. Load the plugin only when a mermaid fence
+  // exists so ordinary comments and READMEs never pay for the diagram bundle.
+  useEffect(() => {
+    if (!wantsDiagram || diagram) return;
+    let cancelled = false;
+    void import("@streamdown/mermaid")
+      .then(({ mermaid }) => {
+        if (!cancelled) setDiagram(mermaid);
+      })
+      .catch(() => {
+        // A failed diagram bundle leaves the fence readable as code.
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [diagram, wantsDiagram]);
+  const plugins = useMemo<PluginConfig>(
+    () => (diagram ? { code, mermaid: diagram } : { code }),
+    [diagram],
+  );
+  const mermaid = useMemo<MermaidOptions>(
+    () => ({
+      config: {
+        theme: "base",
+        fontFamily:
+          '"Geist Variable", "Geist", ui-sans-serif, system-ui, sans-serif',
+        themeVariables: {
+          fontSize: "14px",
+          ...(selected?.theme === "dark"
+            ? mermaidThemes.dark
+            : mermaidThemes.light),
+        },
+      },
+    }),
+    [selected?.theme],
+  );
   return (
     <div
       ref={keyboardCodeScroll}
@@ -168,8 +273,11 @@ export function MarkdownRenderer({
         mode="static"
         parseIncompleteMarkdown={false}
         plugins={plugins}
-        controls={false}
+        controls={controls}
         lineNumbers={false}
+        codeBlockMaxHeight={0}
+        tableMaxHeight={0}
+        mermaid={mermaid}
         shikiTheme={[themes.light, themes.dark]}
         // Streamdown requires its raw plugin to avoid escaping HTML before rehype.
         // Drop unsupported raw nodes first; sanitize before trusted enrichment.
