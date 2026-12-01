@@ -1224,6 +1224,7 @@ main {
 }
 .review-reply > .discussion-markdown {
   grid-column: 1 / -1;
+  padding: 0;
 }
 .review-reply p {
   flex-basis: 100%;
@@ -3221,7 +3222,7 @@ main {
   margin-left: auto;
 }
 .discussion-markdown {
-  padding: --spacing(5);
+  padding: --spacing(4);
   overflow-wrap: anywhere;
   font-size: var(--text-sm);
   line-height: 1.6;
@@ -3649,7 +3650,7 @@ main {
 
   .discussion-markdown,
   .discussion-compose.panel {
-    padding: --spacing(3.5);
+    padding: --spacing(4);
   }
   .discussion-card header {
     gap: --spacing(1.5);
@@ -4537,7 +4538,7 @@ main {
   margin-left: --spacing(2);
 }
 .release-content > .discussion-markdown {
-  padding: --spacing(5) 0;
+  padding: --spacing(4) 0;
 }
 .release-content > footer {
   display: block;
@@ -6788,7 +6789,7 @@ main {
   white-space: pre-wrap;
 }
 .notebook-content .discussion-markdown {
-  padding: --spacing(5) --spacing(6);
+  padding: --spacing(4) --spacing(5);
 }
 .notebook-output {
   overflow: auto;
