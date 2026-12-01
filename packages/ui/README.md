@@ -281,8 +281,9 @@ grant, and this consolidation does not establish full GitHub Enterprise parity.
   **Filter by path** limits both the tree and diffs. Repository-wide **Go to file**
   still uses server search so unexpanded directories remain discoverable.
   Markdown previews resolve relative links against the draft's directory.
-  Markdown files open in the Preview tab by default, and diff previews use 1rem
-  padding so rendered content does not touch the panel edges.
+  Markdown files open in the Preview tab by default. Diff, discussion, issue/PR
+  body, and editor previews share 1rem Markdown body padding; the full file
+  preview keeps its wider page gutter.
   `files/commit.tsx` shares commit fields across the creation review dialog and
   existing edit/upload/delete panels; cancelling review preserves the draft.
 - `src/features/settings/`, `releases/`, and `imports/`: feature screens with

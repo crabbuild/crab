@@ -221,6 +221,10 @@ for (const width of [1740, 375])
     await expect(
       preview.locator('[data-streamdown="code-block-body"]'),
     ).toHaveAttribute("tabindex", "0");
+    await expect(preview.locator(".discussion-markdown")).toHaveCSS(
+      "padding",
+      "16px",
+    );
     await expectNoAccessibilityViolations(page);
     await page.screenshot({
       path: test.info().outputPath("markdown-preview.png"),
@@ -234,6 +238,7 @@ for (const width of [1740, 375])
     const body = page.locator(".discussion-markdown").filter({
       has: page.getByRole("heading", { name: "Heading", exact: true }),
     });
+    await expect(body).toHaveCSS("padding", "16px");
     await expect(body.locator("ul").first()).toHaveCSS(
       "list-style-type",
       "disc",
