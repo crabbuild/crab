@@ -191,7 +191,11 @@ grant, and this consolidation does not establish full GitHub Enterprise parity.
   and recovery. Only current Write capability enables changes; confirmed failures
   require reload and uncertain responses retain their original submission.
   `src/features/pull-requests/` separates lists, creation, detail,
-  conversation, commits, reviews, checks, and merge/recovery. `pull-requests/rollups/`
+  conversation, commits, reviews, checks, and merge/recovery.
+  `reviews/threads.tsx` keeps one inline draft per selected range: every open
+  editor stays anchored to its lines, switching selection cannot discard typed
+  feedback, and only Cancel or a successful post removes a draft.
+  `pull-requests/rollups/`
   owns list check/review summaries in both workspaces; it uses native counts and
   captured source commit identity, with no per-row fetches or merge eligibility claims. PR detail retains
   draft/write state across tab switches and refreshes. Hidden panels pause
@@ -199,6 +203,21 @@ grant, and this consolidation does not establish full GitHub Enterprise parity.
   stay mounted until their discussion unmounts.
 - `src/features/repository/`: browsing, refs, tree, file rendering, commit details,
   and diffs. Preview engines, workers, and their tests stay under `files/`.
+  `diff/workspace.tsx` owns one display bar for the whole comparison: a single
+  path filter that also narrows the file tree, one Split/Unified choice applied
+  to every file, hide-whitespace, hide-viewed, and a DiffsHub-style theme
+  popover (appearance plus light and dark code-theme lists, shared with the
+  global appearance controls). Split is disabled below 900px
+  and the stacked layout scrolls the page to a selected file, so the diff cannot
+  open off-screen behind the tree. `diff/tree.tsx` keeps **Changed files**, the
+  file count, and Expand/Collapse icon actions in one compact header.
+  `diff/file.tsx` keeps one filename header per
+  file (the renderer's header is disabled), opens Markdown changes as rendered
+  previews by default in commit and comparison diffs (PR reviews start on raw
+  lines so comments stay addressable) with a Preview/Raw diff toggle, anchors inline review
+  editors to selected lines, and reports API-omitted text separately from binary
+  content with a link to the blob at that revision. Jumping to a review thread
+  forces the raw diff so annotations stay addressable.
   `files/symbols/` owns parsing and the Symbols panel. `files/workspace.tsx`
   places that panel beside the source, aligned with the Code/Blame toolbar
   below the shared navigation and commit row. Its header stays aligned while
@@ -590,7 +609,13 @@ and Only you badge align in one row on desktop; mobile groups the label and
 privacy badge above a full-width selector.
 
 Markdown previews, discussions, and repository Markdown share Streamdown 2.8.1
-with Highlights tokens and the selected code palette. Streamdown's plugin name
+with Highlights tokens and the selected code palette. The renderer follows
+GitHub's Markdown presentation: one code-block surface with a language header
+and copy control, cell-bordered tables without the wrapper card, GitHub-sized
+inline code and headings, task-list checkboxes, and alert bars. The
+`@streamdown/mermaid` plugin renders Mermaid fences with the active light or
+dark palette; the plugin and the Mermaid runtime load only for documents that
+contain a diagram. Streamdown's plugin name
 and dark-token CSS variables retain its required `shiki` spelling; no Shiki
 backend is initialized. Static mode renders
 saved source literally, including unfinished syntax. Streamdown typography

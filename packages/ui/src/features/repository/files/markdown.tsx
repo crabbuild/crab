@@ -59,7 +59,7 @@ export function RepositoryMarkdown({
   theme,
   codeThemes,
 }: {
-  repo: Repository;
+  repo: Pick<Repository, "owner" | "name">;
   rev: string;
   revision: string;
   directory: string;

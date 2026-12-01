@@ -23,6 +23,13 @@ export interface InlineDiffThread {
   vanished: boolean;
 }
 
+export interface DiffSelection {
+  pathHex: string;
+  side: "old" | "new";
+  start: number;
+  end: number;
+}
+
 export interface DiffReviewFileSummary {
   total: number;
   open: number;
@@ -42,6 +49,8 @@ export interface DiffReviewState {
   isViewed?: (file: Change) => boolean;
   onLineSelected: (file: Change, range: SelectedLineRange | null) => void;
   onThreadSelected: (thread: InlineDiffThread) => void;
+  selections?: DiffSelection[];
+  renderSelection?: (file: Change, selection: DiffSelection) => ReactNode;
   fileSummary?: (pathHex: string) => DiffReviewFileSummary | null;
   fileSummaryPartial?: boolean;
   fileSummaryVersion?: string;
