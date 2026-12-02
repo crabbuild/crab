@@ -31,7 +31,9 @@ test("Personal access tokens show their secret once and revoke from the list", a
       });
     if (request.method() === "GET") {
       expect(path).toBe("/api/personal-access-tokens");
-      return route.fulfill({ json: { state: "ready", items: tokens } });
+      return route.fulfill({
+        json: { state: "ready", items: tokens, pending: [] },
+      });
     }
     expect(request.headers()["x-csrf-token"]).toBe("test-csrf");
     if (request.method() === "POST") {
@@ -131,7 +133,9 @@ for (const boundary of ["sign-in", "view"] as const)
         return route.fulfill({ json: { profile: null } });
       if (path === "/api/personal-access-tokens") {
         if (route.request().method() === "GET")
-          return route.fulfill({ json: { state: "ready", items: tokens } });
+          return route.fulfill({
+            json: { state: "ready", items: tokens, pending: [] },
+          });
         issues += 1;
         const summary = {
           id: "01900000-0000-7000-8000-000000000092",

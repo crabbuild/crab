@@ -52,17 +52,22 @@ async function setup(
     if (path === `/api/${family.family}` && request.method() === "GET")
       return route.fulfill({
         json: missing
-          ? { state: "missing" }
+          ? family.family === "s3-access-keys"
+            ? { state: "missing", enabled: true }
+            : { state: "missing" }
           : family.family === "personal-access-tokens"
             ? {
                 state: "ready",
                 items: item && state === "active" ? [item] : [],
+                pending: item && state === "pending" ? [item] : [],
               }
             : {
                 state: "ready",
+                enabled: true,
                 endpoint: null,
                 region: "us-east-1",
                 keys: item && state === "active" ? [item] : [],
+                pending: item && state === "pending" ? [item] : [],
               },
       });
     if (
@@ -90,7 +95,7 @@ async function setup(
         state =
           state === "active"
             ? "revoked"
-            : state === "absent"
+            : state === "absent" || state === "pending"
               ? "cancelled"
               : state;
       return route.fulfill({
@@ -324,7 +329,9 @@ test("a stale secret body cannot display or clear a newer credential attempt", a
       return route.fulfill({ json: { unread: false } });
     if (path === "/api/personal-access-tokens") {
       if (request.method() === "GET")
-        return route.fulfill({ json: { state: "ready", items: [] } });
+        return route.fulfill({
+          json: { state: "ready", items: [], pending: [] },
+        });
       bodies.push(request.postData()!);
       return route.fulfill({
         status: 201,

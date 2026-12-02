@@ -169,7 +169,7 @@ export function PersonalAccessTokensSettingsPanel({
     }
   }
 
-  async function revoke(token: PersonalTokenSummary) {
+  async function revoke(token: PersonalTokenSummary, unfinished = false) {
     const lifetime = capture();
     setPending(true);
     setMessage(undefined);
@@ -177,7 +177,11 @@ export function PersonalAccessTokensSettingsPanel({
       await send(lifetime, `/api/personal-access-tokens/${token.id}`);
       lifetime.check();
       if (created?.id === token.id) setCreated(undefined);
-      setMessage(`Revoked “${token.name}”.`);
+      setMessage(
+        unfinished
+          ? `Credential fenced: “${token.name}”.`
+          : `Revoked “${token.name}”.`,
+      );
       tokens.retry();
     } catch (error) {
       if (isStaleRequest(error) || !lifetime.current()) return;
@@ -400,6 +404,54 @@ export function PersonalAccessTokensSettingsPanel({
               </ul>
             )}
           </div>
+
+          {tokens.data?.state === "ready" && tokens.data.pending.length > 0 && (
+            <section
+              aria-label="Unfinished token requests"
+              className="grid gap-2"
+            >
+              <h2 className="m-0 text-base font-semibold">
+                Unfinished token requests
+              </h2>
+              <p className="m-0 text-sm text-muted-foreground">
+                These requests have not completed issuance. No usable token or
+                secret can be recovered here. Cancel or revoke a request before
+                replacing it; issuance may finish while you review this list.
+              </p>
+              <ul className="m-0 grid list-none divide-y divide-border rounded-lg border border-border p-0">
+                {tokens.data.pending.map((token) => (
+                  <li
+                    key={token.id}
+                    className="flex flex-wrap items-center justify-between gap-3 p-3"
+                  >
+                    <div className="grid gap-1">
+                      <span className="text-sm font-medium">
+                        {token.name}{" "}
+                        <Badge variant="outline">Unfinished issuance</Badge>
+                      </span>
+                      <code className="text-xs">{token.id}</code>
+                      <span className="text-xs text-muted-foreground">
+                        {token.scopes.length
+                          ? token.scopes.join(", ")
+                          : "No scopes"}{" "}
+                        · Requested {day(token.created_at)} · Requested expiry{" "}
+                        {day(token.expires_at)}
+                      </span>
+                    </div>
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      disabled={pending}
+                      onClick={() => void revoke(token, true)}
+                    >
+                      Cancel or revoke
+                    </Button>
+                  </li>
+                ))}
+              </ul>
+            </section>
+          )}
 
           {message && (
             <p role="status" className="m-0 text-sm text-muted-foreground">

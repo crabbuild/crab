@@ -110,7 +110,13 @@ export function S3AccessKeysSettingsPanel({ session }: { session: Session }) {
   }
 
   async function create() {
-    if (!account || !session.sign_in_id || recovery.locked) return;
+    if (
+      !account ||
+      !session.sign_in_id ||
+      recovery.locked ||
+      !list.data?.enabled
+    )
+      return;
     const lifetime = capture();
     const body: S3KeyCreateRequest = {
       name: name.trim(),
@@ -148,7 +154,7 @@ export function S3AccessKeysSettingsPanel({ session }: { session: Session }) {
     }
   }
 
-  async function revoke(key: S3KeySummary) {
+  async function revoke(key: S3KeySummary, unfinished = false) {
     const lifetime = capture();
     setPending(true);
     setMessage(undefined);
@@ -156,7 +162,11 @@ export function S3AccessKeysSettingsPanel({ session }: { session: Session }) {
       await send(lifetime, `/api/s3-access-keys/${key.access_key_id}`);
       lifetime.check();
       if (created?.access_key_id === key.access_key_id) setCreated(undefined);
-      setMessage(`Revoked “${key.name}”.`);
+      setMessage(
+        unfinished
+          ? `Credential fenced: “${key.name}”.`
+          : `Revoked “${key.name}”.`,
+      );
       list.retry();
     } catch (error) {
       if (isStaleRequest(error) || !lifetime.current()) return;
@@ -184,12 +194,14 @@ export function S3AccessKeysSettingsPanel({ session }: { session: Session }) {
         <p className="m-0 rounded-lg border border-border bg-card p-4 text-sm text-muted-foreground">
           Local sessions do not issue S3 access keys.
         </p>
-      ) : list.unavailable ? (
-        <p className="m-0 rounded-lg border border-border bg-card p-4 text-sm text-muted-foreground">
-          S3 access is not enabled on this server.
-        </p>
       ) : (
         <>
+          {list.data?.enabled === false && (
+            <p className="m-0 rounded-lg border border-border bg-card p-4 text-sm text-muted-foreground">
+              S3 access is not enabled on this server. You can still inspect and
+              fence existing credentials.
+            </p>
+          )}
           <form
             className="grid gap-4 rounded-lg border border-border bg-card p-4"
             onSubmit={(event) => {
@@ -243,6 +255,7 @@ export function S3AccessKeysSettingsPanel({ session }: { session: Session }) {
                 disabled={
                   pending ||
                   recovery.locked ||
+                  !list.data?.enabled ||
                   !session.sign_in_id ||
                   !name.trim()
                 }
@@ -383,6 +396,52 @@ export function S3AccessKeysSettingsPanel({ session }: { session: Session }) {
               </ul>
             )}
           </div>
+
+          {inventory && inventory.pending.length > 0 && (
+            <section
+              aria-label="Unfinished S3 key requests"
+              className="grid gap-2"
+            >
+              <h2 className="m-0 text-base font-semibold">
+                Unfinished S3 key requests
+              </h2>
+              <p className="m-0 text-sm text-muted-foreground">
+                These requests have not completed issuance. No usable key or
+                secret can be recovered here. Cancel or revoke a request before
+                replacing it; issuance may finish while you review this list.
+              </p>
+              <ul className="m-0 grid list-none divide-y divide-border rounded-lg border border-border p-0">
+                {inventory.pending.map((key) => (
+                  <li
+                    key={key.access_key_id}
+                    className="flex flex-wrap items-center justify-between gap-3 p-3"
+                  >
+                    <div className="grid gap-1">
+                      <span className="text-sm font-medium">
+                        {key.name}{" "}
+                        <Badge variant="outline">Unfinished issuance</Badge>
+                      </span>
+                      <code className="text-xs">{key.access_key_id}</code>
+                      <span className="text-xs text-muted-foreground">
+                        {scopeLabel(key.scope)} · Requested{" "}
+                        {day(key.created_at)} · Requested expiry{" "}
+                        {day(key.expires_at)}
+                      </span>
+                    </div>
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      disabled={pending}
+                      onClick={() => void revoke(key, true)}
+                    >
+                      Cancel or revoke
+                    </Button>
+                  </li>
+                ))}
+              </ul>
+            </section>
+          )}
 
           {message && (
             <p role="status" className="m-0 text-sm text-muted-foreground">

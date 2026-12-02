@@ -43,6 +43,8 @@ test("S3 access keys show their secret once and revoke from the list", async ({
       return route.fulfill({
         json: {
           state: "ready",
+          enabled: true,
+          pending: [],
           endpoint: "https://s3.crab.example.com",
           region: "us-east-1",
           keys,
@@ -133,23 +135,18 @@ test("S3 access keys explain when the server does not serve S3", async ({
   page,
 }) => {
   await routeApi(page, (route) =>
-    route.fulfill({
-      status: 404,
-      json: {
-        error: {
-          code: "not_enabled",
-          message: "This feature is not enabled on this server.",
-        },
-      },
-    }),
+    route.fulfill({ json: { state: "missing", enabled: false } }),
   );
   await page.goto("/-/settings/s3-keys");
   await expect(
-    page.getByText("S3 access is not enabled on this server.", {
-      exact: true,
-    }),
+    page.getByText(
+      "S3 access is not enabled on this server. You can still inspect and fence existing credentials.",
+      {
+        exact: true,
+      },
+    ),
   ).toBeVisible();
   await expect(
     page.getByRole("button", { name: "Generate key", exact: true }),
-  ).toHaveCount(0);
+  ).toBeDisabled();
 });
