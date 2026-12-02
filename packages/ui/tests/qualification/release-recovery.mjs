@@ -50,16 +50,21 @@ try {
     const devtools = await page.context().newCDPSession(page);
     let committed;
     let interceptionError;
+    // endpoint() retains an empty query delimiter; accept its suffix here,
+    // while the handler below still requires the exact POST path.
     await devtools.send("Fetch.enable", {
       patterns: [
-        { urlPattern: `${origin.origin}${api}`, requestStage: "Response" },
+        { urlPattern: `${origin.origin}${api}*`, requestStage: "Response" },
       ],
     });
     devtools.on(
       "Fetch.requestPaused",
       async ({ requestId, request, responseStatusCode }) => {
         try {
-          if (request.method !== "POST") {
+          if (
+            request.method !== "POST" ||
+            new URL(request.url).pathname !== api
+          ) {
             await devtools.send("Fetch.continueRequest", { requestId });
             return;
           }
