@@ -1,3 +1,4 @@
+import { captureRequest } from "./request-lifetime";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   displayHex,
@@ -193,6 +194,7 @@ it("ignores an aborted import's delayed unauthorized reply before session side e
   );
   const controller = new AbortController();
   const pending = startGitImport(
+    captureRequest(() => true),
     {
       request_id: "request",
       source: "https://git.example/team/project.git",
@@ -227,6 +229,7 @@ it("does not return an import result aborted while its body was being read", asy
   );
   const controller = new AbortController();
   const pending = startGitImport(
+    captureRequest(() => true),
     {
       request_id: "request",
       source: "https://git.example/team/project.git",
@@ -240,4 +243,105 @@ it("does not return an import result aborted while its body was being read", asy
   controller.abort();
   finish(JSON.stringify({ id: "original" }));
   await expect(pending).rejects.toMatchObject({ name: "AbortError" });
+});
+
+it("does not share a previous sign-in's response with a new sign-in of the same account", async () => {
+  const replies: ((response: Response) => void)[] = [];
+  const browser = new EventTarget();
+  const expired = vi.fn();
+  browser.addEventListener("crab-session-expired", expired);
+  vi.stubGlobal("window", browser);
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(() => new Promise<Response>((resolve) => replies.push(resolve))),
+  );
+  let oldCurrent = true;
+  const old = request(
+    "/api/private",
+    new AbortController().signal,
+    undefined,
+    "alice",
+    { key: "old-sign-in", current: () => oldCurrent },
+  );
+  oldCurrent = false;
+  const fresh = request(
+    "/api/private",
+    new AbortController().signal,
+    undefined,
+    "alice",
+    { key: "new-sign-in", current: () => true },
+  );
+  expect(replies).toHaveLength(2);
+  replies[0](new Response("", { status: 401 }));
+  replies[1](new Response(JSON.stringify({ owner: "new-sign-in" })));
+  await expect(old).rejects.toThrow("earlier view or sign-in");
+  await expect(fresh).resolves.toMatchObject({
+    data: { owner: "new-sign-in" },
+  });
+  expect(expired).not.toHaveBeenCalled();
+});
+
+it("keeps a shared read usable for its current subscriber after another owner disappears", async () => {
+  let reply = (_response: Response) => {};
+  const send = vi.fn(
+    () =>
+      new Promise<Response>((resolve) => {
+        reply = resolve;
+      }),
+  );
+  vi.stubGlobal("fetch", send);
+  const session = { key: "one-sign-in", current: () => true };
+  let mounted = true;
+  const first = request(
+    "/api/shared",
+    new AbortController().signal,
+    undefined,
+    "alice",
+    session,
+    () => mounted,
+  );
+  const second = request(
+    "/api/shared",
+    new AbortController().signal,
+    undefined,
+    "alice",
+    session,
+  );
+  mounted = false;
+  reply(new Response(JSON.stringify({ value: "current" })));
+  expect(send).toHaveBeenCalledOnce();
+  await expect(first).rejects.toThrow("earlier view or sign-in");
+  await expect(second).resolves.toMatchObject({ data: { value: "current" } });
+});
+
+it("does not subscribe a remounted root to a disposed producer with the same sign-in key", async () => {
+  for (const account of ["alice", "local"]) {
+    const replies: ((response: Response) => void)[] = [];
+    const send = vi.fn(
+      () => new Promise<Response>((resolve) => replies.push(resolve)),
+    );
+    vi.stubGlobal("fetch", send);
+    let mounted = true;
+    const url = `/api/remounted/${account}`;
+    const first = request(
+      url,
+      new AbortController().signal,
+      undefined,
+      account,
+      { key: "same-key", current: () => mounted },
+    );
+    mounted = false;
+    const fresh = request(
+      url,
+      new AbortController().signal,
+      undefined,
+      account,
+      { key: "same-key", current: () => true },
+    );
+    expect(send).toHaveBeenCalledTimes(2);
+    replies[0](new Response(JSON.stringify({ old: true })));
+    replies[1](new Response(JSON.stringify({ fresh: true })));
+    await expect(first).rejects.toThrow("earlier view or sign-in");
+    await expect(fresh).resolves.toMatchObject({ data: { fresh: true } });
+  }
 });

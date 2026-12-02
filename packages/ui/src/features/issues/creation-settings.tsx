@@ -1,3 +1,8 @@
+import {
+  useRequestLifetime,
+  isStaleRequest,
+  type RequestLifetime,
+} from "@/lib/request-lifetime";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { IssueOpenedIcon, TableIcon } from "@primer/octicons-react";
 import { SettingsIcon, XIcon } from "lucide-react";
@@ -296,17 +301,34 @@ export function FinishIssueCreation({
         ? "The issue was created. Review and finish the retained issue type and project selections; creation will not be repeated."
         : undefined,
   );
-  const busy = useRef(false);
+  const busy = useRef<RequestLifetime | null>(null);
   const active = useRef(true);
   const lifetime = useRef<AbortController | null>(null);
   const typeSaved = useRef(false);
   const projectsSaved = useRef(new Set<string>());
   const href = repoHref(repo, { view: "issues", issue: String(issue.number) });
+  const capture = useRequestLifetime({
+    scope: `${repo.id}:${issue.number}`,
+    route: true,
+    reset: () => {
+      busy.current = null;
+      setPending(false);
+    },
+  });
   async function finish() {
     const controller = lifetime.current;
-    if (busy.current || transferred || !controller || controller.signal.aborted)
+    if (
+      busy.current?.current() ||
+      transferred ||
+      !controller ||
+      controller.signal.aborted
+    )
       return;
-    busy.current = true;
+    const operation = capture(
+      () => active.current && !controller.signal.aborted,
+    );
+    if (!operation.current()) return;
+    busy.current = operation;
     setPending(true);
     setError(undefined);
     try {
@@ -318,9 +340,11 @@ export function FinishIssueCreation({
         endpoint(repo, `issues/${issue.number}`),
         signal,
         repo.id,
-        commands.account,
+        undefined,
+        undefined,
+        operation.current,
       );
-      if (!active.current) return;
+      if (!operation.current()) return;
       if ("transfer" in latest.data) {
         setTransferred(true);
         setError(
@@ -359,6 +383,7 @@ export function FinishIssueCreation({
             type_id: settings.type.id,
           },
         );
+        if (!operation.current()) return;
         if (!saved) {
           setError(
             "The issue was created, but its issue type could not be saved.",
@@ -376,11 +401,13 @@ export function FinishIssueCreation({
             endpoint(repo, `issues/${issue.number}/projects`),
             membershipSignal,
             repo.id,
-            commands.account,
+            undefined,
+            undefined,
+            operation.current,
           )
         : undefined;
       for (const project of settings.projects) {
-        if (!active.current) return;
+        if (!operation.current()) return;
         if (
           projectsSaved.current.has(project.id) ||
           memberships?.data.items.some((item) => item.project.id === project.id)
@@ -397,6 +424,7 @@ export function FinishIssueCreation({
             subject: { kind: "issue", number: issue.number },
           },
         });
+        if (!operation.current()) return;
         if (outcome?.outcome !== "applied") {
           setError(
             outcome?.outcome === "rejected"
@@ -409,17 +437,17 @@ export function FinishIssueCreation({
       }
       // The caller owns clearing the exact recovery record and navigation;
       // the modal can start another draft after these settings are confirmed.
-      if (active.current) onDone();
+      if (operation.current()) onDone();
     } catch (cause) {
-      if (active.current)
+      if (!isStaleRequest(cause) && operation.current())
         setError(
           cause instanceof Error
             ? cause.message
             : "The remaining issue settings could not be confirmed.",
         );
     } finally {
-      busy.current = false;
-      if (active.current) setPending(false);
+      if (busy.current === operation) busy.current = null;
+      if (operation.current()) setPending(false);
     }
   }
   useEffect(() => {

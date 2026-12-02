@@ -1,3 +1,4 @@
+import { useRequestLifetime, isStaleRequest } from "@/lib/request-lifetime";
 import { FieldSelect } from "@/components/ui/field-select";
 import { useEffect, useRef, useState } from "react";
 import { SearchIcon } from "@primer/octicons-react";
@@ -244,6 +245,16 @@ function Matches({
   const [pending, setPending] = useState(false);
   const [error, setError] = useState<string>();
   const active = useRef<AbortController>(null);
+  const capture = useRequestLifetime({
+    scope: `${repo.id}:${path}`,
+    route: true,
+    reset: () => {
+      active.current?.abort();
+      active.current = null;
+      setPending(false);
+      setError(undefined);
+    },
+  });
   useEffect(() => () => active.current?.abort(), []);
   const next = pages.at(-1)?.next;
   const files = pages.flatMap((page) => page.items);
@@ -252,6 +263,7 @@ function Matches({
   async function more() {
     if (!next || active.current) return;
     const controller = new AbortController();
+    const operation = capture(() => !controller.signal.aborted);
     active.current = controller;
     setPending(true);
     setError(undefined);
@@ -261,20 +273,25 @@ function Matches({
       const { data } = await request<SearchPage>(
         continuation.pathname + continuation.search,
         controller.signal,
+        repo.id,
+        undefined,
+        undefined,
+        operation.current,
       );
+      operation.check();
       if (data.commit !== first.commit)
         throw new Error("The search snapshot changed. Run the search again.");
       setPages((current) => [...current, data]);
     } catch (failure) {
-      if (!controller.signal.aborted)
+      if (!isStaleRequest(failure) && operation.current())
         setError(
           failure instanceof Error
             ? failure.message
             : "Could not scan the next page",
         );
     } finally {
-      active.current = null;
-      if (!controller.signal.aborted) setPending(false);
+      if (active.current === controller) active.current = null;
+      if (operation.current()) setPending(false);
     }
   }
   return (

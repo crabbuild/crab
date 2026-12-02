@@ -93,5 +93,7 @@ preparation, fair retained discovery, permanent native ID/digest receipts and
 captured-sequence JSON/CSV export. Production management installs verified
 PeerTlsIdentity; no new public global-audit authority. Focused source/native/HTTP
 checks, credential siblings, fresh RustFS provider, strict Clippy and formatting
-pass. Actual mTLS/process acceptance remains pending. Session/Git/provider,
+pass. Actual native mTLS certificate attribution, JSON/CSV formula protection,
+duplicate reconciliation/restart persistence and two-process SCIM revocation
+against fresh RustFS also pass. Session/Git/provider,
 PAT/S3, Flow and deploy-token producers remain open; do not mark StageB complete.

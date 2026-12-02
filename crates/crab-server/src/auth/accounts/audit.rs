@@ -22,6 +22,9 @@ pub(crate) struct ReconcileProgress {
 #[derive(Default)]
 pub(crate) struct AccountAuditScan {
     objects: Option<crab_storage::StorageObjectStream>,
+    accounts_complete: bool,
+    sessions_complete: bool,
+    sessions: super::super::session_state::audit::Scan,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -32,11 +35,39 @@ struct Legacy {
     managed: Option<Managed>,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LegacyV2 {
+    format: u32,
+    target: Option<IdentityKey>,
+    revision: u64,
+    suspended: bool,
+    managed: Option<Managed>,
+    outbox: Vec<LegacyPending>,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LegacyPending {
+    delta: Delta,
+    digest: [u8; 32],
+}
 impl Authentication {
     fn preparation_path(&self) -> ObjectPath {
-        ObjectPath::from(format!("{}/security-audit/accounts-v2", self.state.prefix))
+        ObjectPath::from(format!("{}/security-audit/accounts-v3", self.state.prefix))
     }
     pub(crate) async fn account_audit_preparation(&self) -> Result<Preparation, AuthError> {
+        let accounts = self.account_preparation().await?;
+        if accounts != Preparation::Ready {
+            return Ok(accounts);
+        }
+        let path = ObjectPath::from(format!("{}/security-audit/sessions-v2", self.state.prefix));
+        match self.state.store.get_with_etag_bounded(&path, 1024).await {
+            Ok((body, _)) => Ok(serde_json::from_slice(&body)?),
+            Err(StorageError::NotFound { .. }) => Ok(Preparation::Preparing),
+            Err(e) => Err(e.into()),
+        }
+    }
+    async fn account_preparation(&self) -> Result<Preparation, AuthError> {
         match self
             .state
             .store
@@ -50,9 +81,9 @@ impl Authentication {
     }
     pub(crate) async fn prepare_account_audit(&self) -> Result<Preparation, AuthError> {
         let path = self.preparation_path();
-        let status = self.account_audit_preparation().await?;
+        let status = self.account_preparation().await?;
         if status == Preparation::Ready {
-            return Ok(status);
+            return self.prepare_session_audit().await;
         }
         if status == Preparation::Missing {
             match self
@@ -92,7 +123,9 @@ impl Authentication {
                         checkpoint,
                     )
                     .await?;
-                return Ok(Preparation::Ready);
+                // Session migration has its own larger per-object bound and
+                // starts in the next frame, after releasing the account cursor.
+                return Ok(Preparation::Preparing);
             };
             let outcome = async {
                 let meta = meta?;
@@ -102,7 +135,7 @@ impl Authentication {
                     .get_with_etag_bounded(&meta.location, MAX_ACCOUNT_BYTES as u64)
                     .await?;
                 let value: serde_json::Value = serde_json::from_slice(&body)?;
-                if value.get("format").is_some() {
+                if value.get("format").and_then(serde_json::Value::as_u64) == Some(3) {
                     let record: AccountRecord = serde_json::from_slice(&body)?;
                     record.validate()?;
                     if record.target.as_ref().is_some_and(|target| {
@@ -111,6 +144,32 @@ impl Authentication {
                         return Err(AuthError::Invalid);
                     }
                     return Ok(());
+                }
+                if value.get("format").is_some() {
+                    let old: LegacyV2 = serde_json::from_slice(&body)?;
+                    if old.format != 2 {
+                        return Err(AuthError::Invalid);
+                    }
+                    let record = AccountRecord {
+                        revision: old.revision,
+                        target: old.target,
+                        suspended: old.suspended,
+                        managed: old.managed,
+                        outbox: old
+                            .outbox
+                            .into_iter()
+                            .map(|v| PendingEvent {
+                                source: Source::Account,
+                                delta: v.delta,
+                                digest: v.digest,
+                            })
+                            .collect(),
+                        ..AccountRecord::default()
+                    };
+                    return self
+                        .state
+                        .write_record(&meta.location, &record, Some(etag))
+                        .await;
                 }
                 if body.len() > 1024 {
                     return Err(AuthError::Invalid);
@@ -155,69 +214,86 @@ impl Authentication {
             .account_audit_scan
             .try_lock()
             .map_err(|_| AuthError::Busy)?;
-        let objects = scan.objects.get_or_insert_with(|| {
-            self.state
-                .store
-                .list_stream(&ObjectPath::from(self.state.account_prefix.clone()))
-        });
         let mut progress = ReconcileProgress::default();
-        // Keep the provider stream between frames, not a guessed lexicographic
-        // key cursor. Failed objects cannot monopolize the next frame.
-        for _ in 0..8 {
-            let Some(meta) = objects.next().await else {
-                scan.objects = None;
-                progress.sweep_complete = true;
-                break;
-            };
-            let meta = match meta {
-                Ok(meta) => meta,
-                Err(error) => {
-                    scan.objects = None;
-                    return Err(error.into());
-                }
-            };
-            let outcome = async {
-                let (record, _) = self.state.read_record(&meta.location).await?;
-                let Some(target) = record.target.as_ref() else {
-                    return Ok::<_, AuthError>(false);
-                };
-                let Some(pending) = record.outbox.first() else {
-                    return Ok(false);
-                };
-                let ack = app::command_output(
-                    cells
-                        .command::<security_audit::Append>(
-                            Address::Directory,
-                            app::mutation_identity()
-                                .map_err(|e| AuthError::Authority(Box::new(e)))?,
-                            security_audit::AppendInput {
-                                event: pending.event(target),
-                                digest: pending.digest,
-                            },
-                        )
-                        .await,
-                )
-                .map_err(|e| AuthError::Authority(Box::new(e)))?;
-                if ack.id != pending.delta.id || ack.digest != pending.digest {
-                    return Err(AuthError::Invalid);
-                }
+        // Both sources keep bounded service on every frame. Earlier EOF is
+        // progress, not permission to starve arrivals behind the longer stream.
+        {
+            let objects = scan.objects.get_or_insert_with(|| {
                 self.state
-                    .acknowledge_account_event(&meta.location, &ack)
-                    .await?;
-                Ok(true)
-            }
-            .await;
-            progress.attempted += 1;
-            match outcome {
-                Ok(true) => progress.acknowledged += 1,
-                Ok(false) => (),
-                Err(error) => {
-                    // Display stays redacted; the exact source key identifies a
-                    // permanently malformed record without logging its payload.
-                    tracing::warn!(error = %error, record = %meta.location, "account security event delivery will retry");
-                    progress.failed += 1;
+                    .store
+                    .list_stream(&ObjectPath::from(self.state.account_prefix.clone()))
+            });
+            // Keep the provider stream between frames, not a guessed lexicographic
+            // key cursor. Failed objects cannot monopolize the next frame.
+            for _ in 0..8 {
+                let Some(meta) = objects.next().await else {
+                    scan.objects = None;
+                    scan.accounts_complete = true;
+                    break;
+                };
+                let meta = match meta {
+                    Ok(meta) => meta,
+                    Err(error) => {
+                        scan.objects = None;
+                        return Err(error.into());
+                    }
+                };
+                let outcome = async {
+                    let (record, _) = self.state.read_record(&meta.location).await?;
+                    let Some(target) = record.target.as_ref() else {
+                        return Ok::<_, AuthError>(false);
+                    };
+                    let Some(pending) = record.outbox.first() else {
+                        return Ok(false);
+                    };
+                    let ack = app::command_output(
+                        cells
+                            .command::<security_audit::Append>(
+                                Address::Directory,
+                                app::mutation_identity()
+                                    .map_err(|e| AuthError::Authority(Box::new(e)))?,
+                                security_audit::AppendInput {
+                                    event: pending.event(target),
+                                    digest: pending.digest,
+                                },
+                            )
+                            .await,
+                    )
+                    .map_err(|e| AuthError::Authority(Box::new(e)))?;
+                    if ack.id != pending.delta.id || ack.digest != pending.digest {
+                        return Err(AuthError::Invalid);
+                    }
+                    self.state
+                        .acknowledge_account_event(&meta.location, &ack)
+                        .await?;
+                    Ok(true)
+                }
+                .await;
+                progress.attempted += 1;
+                match outcome {
+                    Ok(true) => progress.acknowledged += 1,
+                    Ok(false) => (),
+                    Err(error) => {
+                        // Display stays redacted; the exact source key identifies a
+                        // permanently malformed record without logging its payload.
+                        tracing::warn!(error = %error, record = %meta.location, "account security event delivery will retry");
+                        progress.failed += 1;
+                    }
                 }
             }
+        }
+        let sessions = self
+            .reconcile_session_audit(cells, &mut scan.sessions)
+            .await?;
+        progress.attempted += sessions.attempted;
+        progress.acknowledged += sessions.acknowledged;
+        progress.failed += sessions.failed;
+        scan.sessions_complete |= sessions.sweep_complete;
+        progress.sweep_complete = scan.accounts_complete && scan.sessions_complete;
+        if progress.sweep_complete {
+            // Reset every cursor together so a subsequent idle sweep cannot
+            // count a previous partial tail as complete source coverage.
+            *scan = AccountAuditScan::default();
         }
         Ok(progress)
     }

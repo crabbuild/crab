@@ -1,4 +1,10 @@
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import {
+  useRequestLifetime,
+  isStaleRequest,
+  type RequestLifetime,
+  type RequestSessionOwner,
+} from "@/lib/request-lifetime";
+import { useEffect, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { useRequest, type Repository } from "@/lib/api";
 import { Result } from "@/components/request/result";
@@ -6,6 +12,7 @@ import { Result } from "@/components/request/result";
 export function useMutation(
   csrf: string,
   repo: Pick<Repository, "id" | "owner" | "name"> | null,
+  session?: RequestSessionOwner | null,
 ) {
   const [pending, setPending] = useState(false);
   const [error, setError] = useState<string>();
@@ -22,18 +29,20 @@ export function useMutation(
     setExistingPull(undefined);
     setRejected(false);
   }
-  const active = useRef(true);
-  const busy = useRef(false);
+  const busy = useRef<RequestLifetime | null>(null);
   const preparedBody = useRef<{ key: string; body: string } | undefined>(
     undefined,
   );
-  // Dispose during commit: transition passive cleanup can lag an old reply.
-  useLayoutEffect(() => {
-    active.current = true;
-    return () => {
-      active.current = false;
-    };
-  }, []);
+  const capture = useRequestLifetime({
+    scope: repo?.id,
+    session,
+    reset: () => {
+      busy.current = null;
+      preparedBody.current = undefined;
+      setPending(false);
+      reset();
+    },
+  });
   async function run<T>(
     url: string,
     method: "POST" | "PUT" | "PATCH" | "DELETE",
@@ -45,8 +54,9 @@ export function useMutation(
       current: () => boolean;
     },
   ): Promise<T | undefined> {
-    if (busy.current) return;
-    busy.current = true;
+    if (busy.current?.current()) return;
+    const lifetime = capture(checkpoint?.current);
+    busy.current = lifetime;
     setPending(true);
     reset();
     try {
@@ -71,7 +81,9 @@ export function useMutation(
         if (preparedBody.current?.key !== key) {
           const { bindCrossReferences } =
             await import("./discussion-references");
-          const stable = await bindCrossReferences(body, target);
+          lifetime.check();
+          const stable = await bindCrossReferences(body, target, lifetime);
+          lifetime.check();
           const limit = /\/issues(?:\/|$)|\/state$/.test(path)
             ? 80 * 1024
             : 160 * 1024;
@@ -87,9 +99,9 @@ export function useMutation(
       const serialized = checkpoint?.prepared ?? JSON.stringify(payload);
       // Capture the normalized wire bytes before HTTP. Recovery must not resolve
       // textual references again after a rename or permission change.
-      if (!active.current || (checkpoint && !checkpoint.current())) return;
+      if (!lifetime.current()) return;
       checkpoint?.save(serialized);
-      const response = await fetch(url, {
+      const response = await lifetime.fetch(url, {
         method,
         headers: {
           "Content-Type": "application/json",
@@ -99,13 +111,13 @@ export function useMutation(
         body: serialized,
         signal: AbortSignal.timeout(35_000),
       });
-      if (!active.current || (checkpoint && !checkpoint.current())) return;
-      if (response.status === 401)
-        window.dispatchEvent(new Event("crab-session-expired"));
-      const body: unknown = await response.json().catch(() => null);
-      if (!active.current || (checkpoint && !checkpoint.current())) return;
+      if (!lifetime.current()) return;
+      const body: unknown = await lifetime.read(() =>
+        response.json().catch(() => null),
+      );
+      if (!lifetime.current()) return;
       if (!response.ok) {
-        if (active.current) {
+        if (lifetime.current()) {
           setStatus(response.status);
           setRejected(
             response.headers.get("X-Crab-Write-Outcome") === "rejected",
@@ -114,7 +126,7 @@ export function useMutation(
         const failure = body as {
           error?: { message?: string; code?: string; pull_number?: number };
         } | null;
-        if (active.current) {
+        if (lifetime.current()) {
           setCode(failure?.error?.code);
           const number = failure?.error?.pull_number;
           if (
@@ -133,10 +145,9 @@ export function useMutation(
           failure?.error?.message ?? `Request failed (${response.status})`,
         );
       }
-      if (active.current && (!checkpoint || checkpoint.current()))
-        return body as T;
+      if (lifetime.current()) return body as T;
     } catch (error) {
-      if (active.current && (!checkpoint || checkpoint.current()))
+      if (!isStaleRequest(error) && lifetime.current())
         setError(
           error instanceof Error &&
             error.name !== "TimeoutError" &&
@@ -145,8 +156,8 @@ export function useMutation(
             : "The response was lost. Retry this submission to recover a possible completed write.",
         );
     } finally {
-      busy.current = false;
-      if (active.current) setPending(false);
+      if (busy.current === lifetime) busy.current = null;
+      if (lifetime.current()) setPending(false);
     }
   }
   return {

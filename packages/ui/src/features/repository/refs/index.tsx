@@ -1,3 +1,4 @@
+import { useRequestLifetime, isStaleRequest } from "@/lib/request-lifetime";
 import { Badge } from "@/components/ui/badge";
 import {
   InputGroup,
@@ -75,6 +76,14 @@ function RefRow({
   const [copied, setCopied] = useState(false);
   const [confirmation, setConfirmation] = useState<string>();
   const [deleting, setDeleting] = useState(false);
+  const capture = useRequestLifetime({
+    scope: `${repo.id}:${ref.name}`,
+    route: true,
+    reset: () => {
+      setDeleting(false);
+      setError(undefined);
+    },
+  });
   const [error, setError] = useState<string>();
   const name = refName(ref);
   const preview = useRequest<{ retarget: BranchRetarget | null }>(
@@ -198,11 +207,15 @@ function RefRow({
               disabled={deleting || retarget === undefined}
               onClick={async () => {
                 if (!onDelete || retarget === undefined) return;
+                const lifetime = capture();
                 setDeleting(true);
                 setError(undefined);
                 try {
-                  await onDelete(ref.name, ref.oid, retarget, confirmation);
+                  await lifetime.read(() =>
+                    onDelete(ref.name, ref.oid, retarget, confirmation),
+                  );
                 } catch (failure) {
+                  if (isStaleRequest(failure) || !lifetime.current()) return;
                   setError(
                     failure instanceof Error
                       ? failure.message

@@ -11,7 +11,9 @@ mod http;
 pub(crate) mod personal_tokens;
 pub(crate) mod s3_keys;
 pub(crate) mod scim;
+mod session_state;
 mod state;
+use session_state::IdentitySessionMarker;
 mod transport;
 pub(crate) use accounts::AccountState;
 use backchannel_logout::backchannel_logout;
@@ -58,6 +60,10 @@ pub(crate) enum AuthError {
     Verification(#[source] Box<dyn std::error::Error + Send + Sync>),
     #[error("sign-in capacity exceeded")]
     Busy,
+    #[error("security audit delivery is pending")]
+    AuditPending,
+    #[error("legacy provider logout outcome is uncertain")]
+    LegacyLogoutUncertain,
     #[error("feature not enabled")]
     Disabled,
     #[error("repository authorization unavailable")]
@@ -82,6 +88,7 @@ impl AuthError {
 
 impl IntoResponse for AuthError {
     fn into_response(self) -> Response {
+        let retry = matches!(self, Self::AuditPending);
         let (status, code, message) = match self {
             Self::Suspended => (
                 StatusCode::FORBIDDEN,
@@ -108,6 +115,16 @@ impl IntoResponse for AuthError {
                 "sign_in_busy",
                 "Sign-in is busy. Try again shortly.",
             ),
+            Self::AuditPending => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "security_audit_pending",
+                "Security-event delivery is pending. Retry after it becomes available.",
+            ),
+            Self::LegacyLogoutUncertain => (
+                StatusCode::CONFLICT,
+                "logout_outcome_uncertain",
+                "This historical logout requires operator review; it cannot be resumed.",
+            ),
             Self::Disabled => (
                 StatusCode::NOT_FOUND,
                 "not_enabled",
@@ -125,11 +142,17 @@ impl IntoResponse for AuthError {
             ),
         };
         // Provider errors can contain token endpoint bodies. Only fixed messages cross HTTP.
-        (
+        let mut response = (
             status,
             Json(json!({"error":{"code":code,"message":message}})),
         )
-            .into_response()
+            .into_response();
+        if retry {
+            response
+                .headers_mut()
+                .insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
+        }
+        response
     }
 }
 
@@ -141,6 +164,7 @@ pub(crate) struct Identity {
 }
 
 pub(crate) struct Session {
+    sign_in_id: uuid::Uuid,
     identity: Identity,
     groups: Vec<String>,
     csrf: String,
@@ -188,6 +212,7 @@ struct AuthState {
     prefix: String,
     account_prefix: String,
     require_provisioning: bool,
+    session_preparation_scan: Arc<Mutex<session_state::preparation::Scan>>,
     account_audit_scan: Arc<Mutex<accounts::AccountAuditScan>>,
     account_audit_preparation_scan: Arc<Mutex<accounts::AccountAuditScan>>,
     pending_checks: Arc<Mutex<HashMap<Key, futures_util::future::WeakShared<SessionCheck>>>>,
@@ -196,12 +221,13 @@ struct AuthState {
 // Shared verification must not publish a mutable cache entry. A newer check
 // can revoke a cached session while an earlier batch still has waiting callers.
 struct VerifiedSession {
+    sign_in_id: uuid::Uuid,
     identity: Identity,
     account_revision: u64,
     groups: Vec<String>,
     csrf: String,
     expires_at: u64,
-    git_tokens: Vec<Key>,
+    git_tokens: Vec<(Key, [u8; 32])>,
 }
 
 type SessionCheck = futures_util::future::BoxFuture<'static, Option<Arc<VerifiedSession>>>;
@@ -217,43 +243,30 @@ struct StoredFlow {
     consumed: bool,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct StoredSession {
+    format: u32,
+    sign_in_id: uuid::Uuid,
     identity: Identity,
-    // Sessions issued before account lifecycle was added belong to revision zero.
-    #[serde(default)]
     account_revision: u64,
-    // No group claim is a valid credential. Existing sessions gain no group
-    // authority until a new login verifies that membership with the provider.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    session_generation: u64,
     groups: Vec<String>,
     csrf: String,
     expires_at: u64,
-    git_tokens: Vec<Key>,
 }
 
-#[derive(Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-struct IdentitySessionMarker {
-    schema_version: u32,
-    issuer: String,
-    subject: String,
-    session_key: Key,
-    expires_at: u64,
-    git_tokens: Vec<Key>,
-}
-
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct StoredGitToken {
     format: u8,
+    audit_id: uuid::Uuid,
+    sign_in_id: uuid::Uuid,
     repository_id: uuid::Uuid,
     session_key: Key,
     owner: String,
     repository: String,
     access: RepositoryAccess,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     close_related_issues: bool,
     expires_at: u64,
 }
@@ -303,6 +316,7 @@ impl Authentication {
             prefix: root.path(".crab/http-server/v1/auth").to_string(),
             account_prefix: root.path(".crab/http-server/v1/accounts").to_string(),
             require_provisioning: scim_key.is_some(),
+            session_preparation_scan: Arc::default(),
             account_audit_scan: Arc::default(),
             account_audit_preparation_scan: Arc::default(),
             pending_checks: Arc::default(),

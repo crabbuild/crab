@@ -6,7 +6,7 @@ use axum::{
     http::{Request, StatusCode},
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use reqwest::{Method, Response};
+use reqwest::{Method, RequestBuilder, Response};
 use serde_json::{Value, json};
 use tower::ServiceExt;
 
@@ -58,14 +58,14 @@ async fn replica(h: &Harness, host: &Host) -> (Arc<Server>, String, tokio::task:
     (server, origin, task)
 }
 
-async fn write(
+async fn request(
     h: &Harness,
     origin: &str,
     cookie: &str,
     method: Method,
     path: &str,
     input: Value,
-) -> Response {
+) -> RequestBuilder {
     let session = h.json("/api/session", cookie).await;
     h.http
         .request(method, format!("{origin}{path}"))
@@ -77,6 +77,18 @@ async fn write(
             h.server.repositories.values()[0].id.to_string(),
         )
         .json(&input)
+}
+
+async fn write(
+    h: &Harness,
+    origin: &str,
+    cookie: &str,
+    method: Method,
+    path: &str,
+    input: Value,
+) -> Response {
+    request(h, origin, cookie, method, path, input)
+        .await
         .send()
         .await
         .unwrap()
@@ -152,6 +164,16 @@ async fn organization_team_removal_revokes_existing_browser_git_and_lfs_access_a
         .cells
         .client
         .initialize(Address::Directory)
+        .await
+        .unwrap();
+    first
+        .cells
+        .client
+        .command::<crate::cells::directory::security_audit::Prepare>(
+            Address::Directory,
+            crate::app::mutation_identity().unwrap(),
+            (),
+        )
         .await
         .unwrap();
     let (organization, _, member) = bootstrap_on(&h, &first.cells.client).await;
@@ -261,20 +283,18 @@ async fn organization_team_removal_revokes_existing_browser_git_and_lfs_access_a
     .await
     .error_for_status()
     .unwrap();
-    let token: Value = write(
-        &h,
-        &origin_b,
-        &bob,
-        Method::POST,
-        "/api/git-token",
-        json!({"owner":"team","repository":"private","access":"write"}),
+    let token = super::process::issue_git_token(
+        request(
+            &h,
+            &origin_b,
+            &bob,
+            Method::POST,
+            "/api/git-token",
+            json!({"owner":"team","repository":"private","access":"write"}),
+        )
+        .await,
     )
-    .await
-    .error_for_status()
-    .unwrap()
-    .json()
-    .await
-    .unwrap();
+    .await;
     let token = token["token"].as_str().unwrap();
     publication(&origin_b, token).await;
     let probes = |origin: &str| {

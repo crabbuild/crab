@@ -22,6 +22,7 @@ fn member_repository(access: RepositoryAccess) -> RepositoryConfig {
 
 fn active_session() -> Arc<Session> {
     Arc::new(Session {
+        sign_in_id: uuid::Uuid::new_v4(),
         groups: Vec::new(),
         identity: Identity {
             issuer: "https://identity.example".into(),

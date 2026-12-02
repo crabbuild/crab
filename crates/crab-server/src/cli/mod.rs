@@ -684,6 +684,21 @@ async fn team_preflight(config: &crab_server::Config) -> crab_server::Result<()>
             ));
         }
     }
+    let source: serde_json::Value = serde_json::from_slice(
+        &management_body(config, "/internal/accounts/security-audit").await?,
+    )?;
+    if source["state"] != "ready" {
+        return Err(crab_server::Error::TeamPreflight(
+            "Authentication audit sources are not prepared. Stop old writers; run cells prepare-security-audit then accounts prepare-security-audit before public ingress",
+        ));
+    }
+    let sink: serde_json::Value =
+        serde_json::from_slice(&management_body(config, "/internal/security-audit").await?)?;
+    if sink["state"] != "ready" {
+        return Err(crab_server::Error::TeamPreflight(
+            "Security audit sink is not prepared. Run cells prepare-security-audit",
+        ));
+    }
     healthcheck(config).await?;
     crab_server::probe_storage(config).await?;
     println!("Directory, private readiness, and workload storage access passed.");

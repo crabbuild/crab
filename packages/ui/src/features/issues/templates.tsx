@@ -1,3 +1,4 @@
+import { RequestIdentity } from "@/lib/request-lifetime";
 import { useContext, useState } from "react";
 import { readRecord, recordKey } from "@/components/discussion/create/storage";
 import { Disclosure } from "@/components/ui/collapsible";
@@ -6,7 +7,6 @@ import { Link } from "@/components/navigation/link";
 import { Result } from "@/components/request/result";
 import {
   endpoint,
-  RequestIdentity,
   useRequest,
   type Repository,
   type RepositoryLabel,

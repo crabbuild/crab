@@ -1,3 +1,7 @@
+import {
+  useRequestLifetime,
+  type RequestSessionOwner,
+} from "@/lib/request-lifetime";
 import { useMutation } from "@/components/discussion/mutations";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
@@ -24,12 +28,16 @@ async function loadProgress(
   signal: AbortSignal,
   repositoryId?: string,
   identity?: string | null,
+  session?: RequestSessionOwner | null,
+  current?: () => boolean,
 ) {
   const first = await request<ProgressPage>(
     url,
     signal,
     repositoryId,
     identity,
+    session,
+    current,
   );
   const { version } = first.data;
   let { next } = first.data;
@@ -44,6 +52,8 @@ async function loadProgress(
       signal,
       repositoryId,
       identity,
+      session,
+      current,
     );
     Object.assign(files, page.data.files);
     next = page.data.next;
@@ -65,6 +75,7 @@ export function useViewedFiles(
     loadProgress,
   );
   const mutation = useMutation(csrf, repo);
+  const capture = useRequestLifetime({ scope: url, route: true });
   const [saved, setSaved] = useState<{ loaded: Progress; current: Progress }>();
   const progress =
     saved?.loaded === request.data ? saved?.current : request.data;
@@ -86,11 +97,13 @@ export function useViewedFiles(
           aria-label={`Viewed ${file.path}`}
           disabled={repo.archived || mutation.pending || !!mutation.error}
           onCheckedChange={async (viewed) => {
+            const operation = capture();
             const result = await mutation.run<{ version: number }>(url, "PUT", {
               version: progress.version,
               file: id,
               viewed: viewed === true,
             });
+            if (!operation.current()) return;
             if (result && result.version !== progress.version) {
               const path = id.slice(0, 64);
               const files = { ...progress.files };

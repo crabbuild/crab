@@ -2717,28 +2717,35 @@ Verification reads the current account state alongside the durable session and
 its marker. Sessions and derived Git tokens issued before a change in account
 revision stay invalid after reactivation. See [the operations runbook](deploy/operations.md#manage-membership-and-sessions).
 
-`GET /api/session` returns the current account and CSRF token to the same-origin frontend. Anonymous repository APIs return HTTP 401. No cloud credential reaches the browser.
+`GET /api/session` returns the current account, CSRF token and opaque `sign_in_id`
+to the authenticated browser itself. Anonymous, local and credential-only
+principals receive a null sign-in ID. Draft ownership remains account-bound. Anonymous repository APIs return HTTP 401. No cloud credential reaches the browser.
 
 ### Private account security events
 
 `POST /internal/security-audit` explicitly prepares the version1 Directory sink;
 `GET` reports missing/ready and the highest recorded sequence. It does not change
 the base Directory format or reconstruct earlier events.
-`GET/POST /internal/accounts/security-audit` inspects/prepares AccountV2.
+`GET/POST /internal/accounts/security-audit` inspects/prepares AccountV3 plus
+MarkerV2/static session2/Git token3 and provider ReplayV2.
 Preparation is private, bounded and resumable after draining old writers. Only
 preparation decodes the legacy shape; opaque legacy identities remain unbound
 without an outbox until a future qualified CAS verifies the key and binds them.
 
-The account CAS stores at most three compact deltas: one pending positive change
-and reserved independent operator-suspension and managed-inactivity changes.
+The account CAS stores at most four compact deltas: one pending positive change
+and reserved operator-suspension, managed-inactivity and identity-session fence
+changes. The last uses a separate private session generation, preserving PAT/S3
+account revision policy and AccountState equality.
 Same-activity SCIM version advancement preserves the existing managed proof and
 adds no lifecycle event. AccountState remains the credential authority projection;
 audit metadata does not participate in equality or credential verification.
 Operator attribution uses only the verified management client-certificate SHA256;
 provisioning attribution refers to the event target's authenticated issuer.
 
-The envelope's typed `source` is currently `account`; its delta revisions are
-account lifecycle authority revisions, separate from the sink's recorded sequence.
+The envelope's typed `source` is `account`, `identity_sessions`, or `session`.
+Delta revisions belong respectively to account lifecycle, identity-session
+generation, or the opaque sign-in marker authority; each is independent of the
+sink's recorded sequence.
 JSON and CSV exports include this source. The sink permanently binds opaque event
 UUID + canonical typed-body digest to a recorded sequence. Source removal requires exact UUID/digest acknowledgement in
 an ETag CAS. Reply loss reuses the original sink sequence. Background account
@@ -7266,3 +7273,36 @@ same retry target. Applied requires native completion plus catalog Finish and th
 source checkpoint. Superseded ends only that captured reconciliation attempt; it
 does not prove the original business change applied or had no effect. Inspect
 current state before explicitly choosing a different target.
+
+
+Session authority uses one immutable parent plus MarkerV2. Pending or Revoked
+markers cannot authenticate; exact parent digest, account revision, session
+generation and expiry must match. The marker alone owns Git child inventory;
+static child bytes must match its exact descriptor. Git attachment freezes the
+marker revision before child creation and cannot recapture after a batch fence.
+An empty batch revoke still records an attachment-admission fence and advances
+revision, without claiming an existing token was revoked. Repetition is covered
+only while that negative blocks new positive admission.
+
+SessionIssued and GitIssued include the marker’s frozen account revision and
+identity-session generation, independent of their marker delta revisions. Later
+Git issuance from a prepared sign-in carries these values without inventing a
+historical SessionIssued event.
+
+Each marker reserves one positive, one Git-batch negative and one session
+negative. New issuance returns explicit503/Retry-After while delivery/cleanup is
+pending; clients may retry a proved rejection but must retain uncertain requests.
+Completed sessions-v2 preparation is checked at new sign-in, Git attachment and
+provider-effect admission, without adding a global preparation GET to every read.
+Expiry, sign-out and cleanup retain pending evidence until exact sink ACK. See
+`deploy/operations.md` before changing bucket lifecycle rules.
+
+Provider ReplayV2 freezes a verified opaque delivery and event identity plus the
+exact generation intent before the account CAS. That CAS commits the generation,
+event and bounded receipt together. Durable Replay Fenced precedes exact receipt
+clear; no stale worker can select a newer generation. A pending fence blocks new
+sign-ins, allowing repeated deliveries to record terminal Covered proof without
+an unbounded pending transition queue. Legacy incomplete deliveries remain
+uncertain and effect-free; verified redelivery cannot reconstruct their original
+selection boundary. Sign-in failures and provider delivery-attempt audit remain
+separate from these actual authority transitions.

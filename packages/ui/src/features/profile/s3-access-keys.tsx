@@ -1,3 +1,8 @@
+import {
+  useRequestLifetime,
+  isStaleRequest,
+  type RequestLifetime,
+} from "@/lib/request-lifetime";
 import { KeyIcon } from "@primer/octicons-react";
 import { useState } from "react";
 import { Badge } from "@/components/ui/badge";
@@ -57,7 +62,7 @@ export function S3AccessKeysSettingsPanel({ session }: { session: Session }) {
   const list = useRequest<KeyList>(session.user ? "/api/s3-access-keys" : null);
   const [name, setName] = useState("S3 client");
   const [scope, setScope] = useState<Scope>("read");
-  const [lifetime, setLifetime] = useState("30");
+  const [lifetimeDays, setLifetimeDays] = useState("30");
   const [created, setCreated] = useState<CreatedKey>();
   const [revealed, setRevealed] = useState(false);
   const [pending, setPending] = useState(false);
@@ -65,8 +70,23 @@ export function S3AccessKeysSettingsPanel({ session }: { session: Session }) {
   const endpoint = list.data?.endpoint ?? "https://S3_ENDPOINT";
   const region = list.data?.region ?? "us-east-1";
 
-  async function send(method: "POST" | "DELETE", path: string, body?: object) {
-    const response = await fetch(path, {
+  const capture = useRequestLifetime({
+    route: true,
+    reset: () => {
+      setPending(false);
+      setMessage(undefined);
+      setCreated(undefined);
+      setRevealed(false);
+    },
+  });
+
+  async function send(
+    lifetime: RequestLifetime,
+    method: "POST" | "DELETE",
+    path: string,
+    body?: object,
+  ) {
+    const response = await lifetime.fetch(path, {
       method,
       headers: {
         "X-CSRF-Token": session.csrf ?? "",
@@ -85,37 +105,48 @@ export function S3AccessKeysSettingsPanel({ session }: { session: Session }) {
   }
 
   async function create() {
+    const lifetime = capture();
     setPending(true);
     setMessage(undefined);
     setCreated(undefined);
     setRevealed(false);
     try {
-      const response = await send("POST", "/api/s3-access-keys", {
+      const response = await send(lifetime, "POST", "/api/s3-access-keys", {
         name: name.trim(),
         scope,
-        expires_in_days: Number(lifetime),
+        expires_in_days: Number(lifetimeDays),
       });
-      setCreated((await response.json()) as CreatedKey);
+      const issued = (await lifetime.read(() => response.json())) as CreatedKey;
+      lifetime.check();
+      setCreated(issued);
       list.retry();
     } catch (error) {
+      if (isStaleRequest(error) || !lifetime.current()) return;
       setMessage(error instanceof Error ? error.message : String(error));
     } finally {
-      setPending(false);
+      if (lifetime.current()) setPending(false);
     }
   }
 
   async function revoke(key: KeySummary) {
+    const lifetime = capture();
     setPending(true);
     setMessage(undefined);
     try {
-      await send("DELETE", `/api/s3-access-keys/${key.access_key_id}`);
+      await send(
+        lifetime,
+        "DELETE",
+        `/api/s3-access-keys/${key.access_key_id}`,
+      );
+      lifetime.check();
       if (created?.access_key_id === key.access_key_id) setCreated(undefined);
       setMessage(`Revoked “${key.name}”.`);
       list.retry();
     } catch (error) {
+      if (isStaleRequest(error) || !lifetime.current()) return;
       setMessage(error instanceof Error ? error.message : String(error));
     } finally {
-      setPending(false);
+      if (lifetime.current()) setPending(false);
     }
   }
 
@@ -180,8 +211,8 @@ export function S3AccessKeysSettingsPanel({ session }: { session: Session }) {
                 <FieldSelect
                   id="s3-key-lifetime"
                   label="Expiration"
-                  value={lifetime}
-                  onValueChange={setLifetime}
+                  value={lifetimeDays}
+                  onValueChange={setLifetimeDays}
                   options={LIFETIMES}
                 />
               </div>

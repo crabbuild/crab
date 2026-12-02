@@ -3,7 +3,8 @@ use reqwest::{Client, Method};
 use serde_json::{Value, json};
 
 use super::process::{
-    ProcessFixture, get_session, git, git_authenticated, login, provision, run, scim_response, stop,
+    ProcessFixture, get_session, git, git_authenticated, issue_git_token, login, provision, run,
+    scim_response, stop,
 };
 use crate::tests::http::TEST_SCIM_TOKEN;
 
@@ -31,20 +32,13 @@ async fn set_active(client: &Client, origin: &str, user: &str, active: bool) {
 async fn sign_in(client: &Client, origin: &str, access: &str) -> (String, String) {
     let cookie = login(client, origin, "/team/private").await;
     let session = get_session(client, origin, &cookie).await;
-    let token: Value = client
+    let request = client
         .request(Method::POST, format!("{origin}/api/git-token"))
         .header(header::ORIGIN, origin)
         .header(header::COOKIE, &cookie)
         .header("x-csrf-token", session["csrf"].as_str().unwrap())
-        .json(&json!({"owner":"team", "repository":"private", "access":access}))
-        .send()
-        .await
-        .unwrap()
-        .error_for_status()
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+        .json(&json!({"owner":"team", "repository":"private", "access":access}));
+    let token = issue_git_token(request).await;
     (cookie, token["token"].as_str().unwrap().to_owned())
 }
 
@@ -72,9 +66,23 @@ async fn check_access(
         .output()
         .await
         .unwrap();
+    let lfs = client
+        .post(format!("{remote}/info/lfs/objects/batch"))
+        .basic_auth("crab", Some(token))
+        .header(header::ACCEPT, "application/vnd.git-lfs+json")
+        .header(header::CONTENT_TYPE, "application/vnd.git-lfs+json")
+        .json(&json!({"operation":"download","transfers":["basic"],"hash_algo":"sha256","objects":[]}))
+        .send()
+        .await
+        .unwrap();
     match expected_head {
         Some(head) => {
             assert_eq!(status, StatusCode::OK);
+            assert_eq!(lfs.status(), StatusCode::OK);
+            assert_eq!(
+                lfs.json::<Value>().await.unwrap(),
+                json!({"transfer":"basic","hash_algo":"sha256","objects":[]})
+            );
             assert!(git.status.success());
             assert_eq!(
                 String::from_utf8(git.stdout).unwrap().trim_end(),
@@ -83,6 +91,7 @@ async fn check_access(
         }
         None => {
             assert_eq!(status, StatusCode::UNAUTHORIZED);
+            assert_eq!(lfs.status(), StatusCode::UNAUTHORIZED);
             assert!(!git.status.success() && git.stdout.is_empty());
             assert_eq!(
                 client

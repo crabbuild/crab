@@ -1,3 +1,4 @@
+import { useRequestLifetime, isStaleRequest } from "@/lib/request-lifetime";
 import { Disclosure } from "@/components/ui/collapsible";
 import { FieldSelect } from "@/components/ui/field-select";
 import { useEffect, useRef, useState } from "react";
@@ -35,10 +36,22 @@ export function ReleaseNotesGenerator({
   const [preview, setPreview] = useState<GeneratedNotes>();
   const [error, setError] = useState<string>();
   const current = useRef<AbortController>(null);
+  const capture = useRequestLifetime({
+    scope: JSON.stringify([repo.id, target, previous]),
+    route: true,
+    reset: () => {
+      current.current?.abort();
+      current.current = null;
+      setGenerating(false);
+      setPreview(undefined);
+      setError(undefined);
+    },
+  });
   useEffect(() => () => current.current?.abort(), []);
 
   const generate = async () => {
     const controller = new AbortController();
+    const operation = capture(() => !controller.signal.aborted);
     current.current = controller;
     setGenerating(true);
     setPreview(undefined);
@@ -53,18 +66,22 @@ export function ReleaseNotesGenerator({
         }),
         controller.signal,
         repo.id,
+        undefined,
+        undefined,
+        operation.current,
       );
-      if (controller.signal.aborted || data.target_oid !== target) return;
+      if (!operation.current() || data.target_oid !== target) return;
       setPreview(data);
     } catch (failure) {
-      if (controller.signal.aborted) return;
+      if (isStaleRequest(failure) || !operation.current()) return;
       setError(
         failure instanceof Error
           ? failure.message
           : "Release notes could not be generated",
       );
     } finally {
-      if (!controller.signal.aborted) setGenerating(false);
+      if (current.current === controller) current.current = null;
+      if (operation.current()) setGenerating(false);
     }
   };
 

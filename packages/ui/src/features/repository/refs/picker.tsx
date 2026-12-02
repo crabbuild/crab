@@ -1,3 +1,4 @@
+import { useRequestLifetime, isStaleRequest } from "@/lib/request-lifetime";
 import { Badge } from "@/components/ui/badge";
 import {
   InputGroup,
@@ -44,6 +45,15 @@ export function RevisionPicker({
   const [filter, setFilter] = useState("");
   const [creating, setCreating] = useState(false);
   const [createError, setCreateError] = useState("");
+  const capture = useRequestLifetime({
+    scope: revision,
+    route: true,
+    reset: () => {
+      setCreating(false);
+      setCreateError("");
+      setOpen(false);
+    },
+  });
   const input = useRef<HTMLInputElement>(null);
   const menu = useRef<HTMLDivElement>(null);
   const createAction = useRef<HTMLButtonElement>(null);
@@ -75,19 +85,22 @@ export function RevisionPicker({
     !refs.refs.some((ref) => ref.name === `refs/heads/${candidate}`);
   async function createBranch() {
     if (!onCreateBranch || !canCreate || creating) return;
+    const lifetime = capture();
     setCreating(true);
     setCreateError("");
     try {
-      await onCreateBranch(candidate);
+      await lifetime.read(() => onCreateBranch(candidate));
+      lifetime.check();
       setOpen(false);
     } catch (error) {
+      if (isStaleRequest(error) || !lifetime.current()) return;
       setCreateError(
         error instanceof Error
           ? error.message
           : "The branch could not be created",
       );
     } finally {
-      setCreating(false);
+      if (lifetime.current()) setCreating(false);
     }
   }
   return (

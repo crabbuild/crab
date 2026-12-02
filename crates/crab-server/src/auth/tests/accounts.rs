@@ -9,7 +9,8 @@ use uuid::Uuid;
 async fn managed_proof_never_acknowledges_a_different_lifecycle_revision() {
     let auth = super::shared_auth(crab_storage::Store::new(Arc::new(
         object_store::memory::InMemory::new(),
-    )));
+    )))
+    .await;
     let id = Uuid::now_v7();
     let active = Managed {
         id,
@@ -91,7 +92,8 @@ async fn managed_proof_never_acknowledges_a_different_lifecycle_revision() {
 async fn exact_managed_application_preserves_an_independent_operator_hold() {
     let auth = super::shared_auth(crab_storage::Store::new(Arc::new(
         object_store::memory::InMemory::new(),
-    )));
+    )))
+    .await;
     let held = auth
         .set_account_suspended([1; 32], "managed", 0, true)
         .await

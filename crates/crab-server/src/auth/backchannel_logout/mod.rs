@@ -33,13 +33,8 @@ struct Claims {
     extra: BTreeMap<String, Value>,
 }
 
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Replay {
-    token_digest: String,
-    expires_at: u64,
-    completed: bool,
-}
+mod replay;
+pub(in crate::auth) use replay::{Replay, ReplayPhase};
 
 fn invalid() -> Response {
     (
@@ -87,6 +82,7 @@ pub(crate) async fn backchannel_logout(
     };
     match process(auth, &token).await {
         Ok(()) => StatusCode::OK.into_response(),
+        Err(AuthError::LegacyLogoutUncertain) => AuthError::LegacyLogoutUncertain.into_response(),
         Err(error) => {
             let category = match error {
                 AuthError::Storage(_) | AuthError::Json(_) => "state",
@@ -117,47 +113,7 @@ async fn process(auth: &Authentication, token: &str) -> Result<(), AuthError> {
         "{root}/logout-replays/{}",
         hasher.finalize().to_hex()
     ));
-    let mut replay = Replay {
-        token_digest: blake3::hash(token.as_bytes()).to_hex().to_string(),
-        expires_at: claims.exp,
-        completed: false,
-    };
-    let etag = match state
-        .store
-        .create_strict_with_etag(&path, Bytes::from(serde_json::to_vec(&replay)?))
-        .await
-    {
-        Ok(etag) => etag,
-        Err(StorageError::StateConflict { .. }) => {
-            let (body, etag) = state.store.get_with_etag_bounded(&path, 1024).await?;
-            let previous: Replay = serde_json::from_slice(&body)?;
-            if previous.token_digest != replay.token_digest
-                || previous.expires_at != replay.expires_at
-            {
-                return Err(AuthError::Invalid);
-            }
-            if previous.completed {
-                return Ok(());
-            }
-            etag
-        }
-        Err(error) => return Err(error.into()),
-    };
-    // Pending records allow delivery retries to finish interrupted revocation;
-    // completed records cannot revoke a new session on a duplicate delivery.
-    let revoked = auth.revoke_identity(&claims.iss, &claims.sub).await?;
-    replay.completed = true;
-    match state
-        .store
-        .update(&path, Bytes::from(serde_json::to_vec(&replay)?), etag)
-        .await
-    {
-        Ok(_) | Err(StorageError::StateConflict { .. }) => {
-            tracing::info!(replay_key = %hasher.finalize().to_hex(), issuer = %claims.iss, subject = %claims.sub, revoked, "back-channel logout completed");
-            Ok(())
-        }
-        Err(error) => Err(error.into()),
-    }
+    replay::process_verified(auth, &path, token, &claims).await
 }
 
 async fn verify(auth: &Authentication, token: &str) -> Result<Claims, AuthError> {
@@ -274,3 +230,6 @@ async fn provider_json<T: serde::de::DeserializeOwned>(
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod replay_tests;

@@ -6,6 +6,16 @@
 > authorize stable publication, tagging, merging, or claims about untested
 > source, architecture, provider or deployment.
 
+## Current execution constraint (December2)
+
+Use focused regressions, ordinary CI logs and concise PR notes. Do not add a
+verification receipt/manifest framework, per-file proof inventory or bespoke
+proof-bundle validator. Record exact source, image/chart digest, embedded UI,
+Cellar runtime and provider identity in existing run output and release metadata;
+keep failed/not-run gates explicit. Earlier steps proposing new evidence
+packaging machinery are superseded. Native command/event receipts remain product
+persistence and are unaffected.
+
 ## Status and drift check
 
 - Priority P1; effort L; risk MED; category release/tests.
@@ -117,14 +127,16 @@ or multiarchitecture claims without actual matching artifacts and tests.
 
 ## Local ownership and build environment
 
-The owned Colima profile is `b26f`,6GiB/4CPU, socket
-`/Volumes/Workspace/crabbuild-target/cb26/b26f/docker.sock`. Preserve shared
-preview RustFS, Keycloak, human native Mac8843 process/UI/manual session and
-other owners' resources. No second RustFS or concurrent Linux build/Kind
-bootstrap. Reuse pinned provider with a unique empty bucket/root, distinct
-fixture keys, explicit Object mode and run-owned Kubernetes namespace as005
-requires. Static fixture keys/test-only issuer/provider relays are not production
-identity qualification. Kind nodes share a VM and are not separate cloud zones.
+The original b26f Colima controls were externally deleted. Its orphan VM/old
+Kind and ports18080/32768 remain preserved; do not stop, resize or prune them.
+The default VM hosts fresh RustFS19127 and must remain untouched. The new owned
+profile is `pr800q`, COLIMA_HOME=/Volumes/Workspace/CrabData/colima-pr800,
+6GiB/4CPU/80GiB data disk, created with --activate=false. Its socket is
+/Volumes/Workspace/CrabData/colima-pr800/pr800q/docker.sock. Build only one Linux
+image at a time, then bootstrap Kind; inspect memory/disk admission first.
+The baseline image uses committed bcba0d4c398, not the in-progress B2/UI tree.
+Kind nodes share one VM and are not independent cloud zones. Synthetic fixture
+identity is separate from the human preview; human login remains manual.
 
 All build/VM/image/registry/proof output belongs on the mounted workspace volume.
 Reuse the assigned Cargo target/build dirs and prepared private BuildKit caches.
@@ -134,7 +146,7 @@ Confirm space and actual VM/cgroup limits before packaging. If insufficient,
 preserve failed/open gates rather than shrink the qualifying workload.
 
 Installed pinned tools live under
-`/Volumes/Workspace/crabbuild-target/b26f-kubernetes-tools/` (Kind0.33.0,
+`/Volumes/Workspace/crabbuild-target/crab-b26f/qualification-tools/` (Kind0.33.0,
 Helm3.19.0). Confirm actual versions. Existing local registry ownership checks
 and immutable manifest resolution are the pattern; use only the run-owned
 registry/config/forwards. Stop all owned application writers before deleting
@@ -203,12 +215,12 @@ from an archive filename or chart source.
 Existing command templates:
 
 ```sh
-/Volumes/Workspace/crabbuild-target/b26f-kubernetes-tools/helm lint \
+/Volumes/Workspace/crabbuild-target/crab-b26f/qualification-tools/helm lint \
   crates/crab-server/deploy/helm/crab-server --values "$QUALIFICATION_VALUES"
-/Volumes/Workspace/crabbuild-target/b26f-kubernetes-tools/helm package \
+/Volumes/Workspace/crabbuild-target/crab-b26f/qualification-tools/helm package \
   crates/crab-server/deploy/helm/crab-server \
   --destination "$CARGO_TARGET_DIR/release-candidate"
-/Volumes/Workspace/crabbuild-target/b26f-kubernetes-tools/helm push \
+/Volumes/Workspace/crabbuild-target/crab-b26f/qualification-tools/helm push \
   "$CARGO_TARGET_DIR/release-candidate/crab-server-0.1.0.tgz" \
   "oci://$OWNED_REGISTRY/charts" --plain-http
 ```

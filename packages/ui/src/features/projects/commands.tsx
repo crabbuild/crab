@@ -1,4 +1,9 @@
 import {
+  useRequestLifetime,
+  isStaleRequest,
+  type RequestLifetime,
+} from "@/lib/request-lifetime";
+import {
   createContext,
   Fragment,
   useContext,
@@ -71,7 +76,7 @@ export function ProjectCommandsProvider({
 }) {
   const [intent, setIntent] = useState<Intent | null>(null);
   const current = useRef<Intent | null>(null);
-  const busy = useRef(false);
+  const busy = useRef<RequestLifetime | null>(null);
   const completion = useRef<((outcome: Outcome) => void) | null>(null);
   const [generation, setGeneration] = useState(0);
   const [error, setError] = useState<string>();
@@ -83,13 +88,16 @@ export function ProjectCommandsProvider({
   }>();
   const [pending, setPending] = useState(false);
   const [journalError, setJournalError] = useState<string>();
-  const mounted = useRef(true);
-  useEffect(() => {
-    mounted.current = true;
-    return () => {
-      mounted.current = false;
-    };
-  }, []);
+  const capture = useRequestLifetime({
+    reset: () => {
+      busy.current = null;
+      completion.current = null;
+      setPending(false);
+      setError(undefined);
+      setNotice(undefined);
+      setUndo(undefined);
+    },
+  });
   const activeAccount = useRef(account);
   activeAccount.current = account;
   const retryStorage = useCallback(() => {
@@ -125,8 +133,10 @@ export function ProjectCommandsProvider({
     return () => window.removeEventListener("beforeunload", preserve);
   }, [intent]);
   async function send(captured: Intent, cancel: boolean) {
-    if (busy.current || activeAccount.current !== captured.account) return;
-    busy.current = true;
+    if (busy.current?.current() || activeAccount.current !== captured.account)
+      return;
+    const lifetime = capture();
+    busy.current = lifetime;
     setPending(true);
     setError(undefined);
     setNotice(undefined);
@@ -137,7 +147,7 @@ export function ProjectCommandsProvider({
       saveProjectIntent(captured);
       // The captured repository, account, UUID, and payload survive route changes.
       // An unproven response never releases the intent or permits a replacement write.
-      const response = await fetch(
+      const response = await lifetime.fetch(
         projectEndpoint(captured.target, cancel ? "cancel" : "commands"),
         {
           method: "POST",
@@ -152,12 +162,12 @@ export function ProjectCommandsProvider({
           signal: AbortSignal.timeout(35000),
         },
       );
-      if (!mounted.current || activeAccount.current !== captured.account)
+      if (!lifetime.current() || activeAccount.current !== captured.account)
         return;
-      if (response.status === 401)
-        window.dispatchEvent(new Event("crab-session-expired"));
-      const result: unknown = await response.json().catch(() => null);
-      if (!mounted.current || activeAccount.current !== captured.account)
+      const result: unknown = await lifetime.read(() =>
+        response.json().catch(() => null),
+      );
+      if (!lifetime.current() || activeAccount.current !== captured.account)
         return;
       const rejected =
         !response.ok &&
@@ -281,19 +291,24 @@ export function ProjectCommandsProvider({
             ? "A selected item changed. Refresh the Project and select the items again."
             : "This item changed since you opened it. Your draft is preserved. Review the saved item before saving again.",
         );
+      lifetime.check();
       completion.current?.(value);
       completion.current = null;
       return value;
     } catch (failure) {
-      if (mounted.current && activeAccount.current === captured.account)
+      if (
+        !isStaleRequest(failure) &&
+        lifetime.current() &&
+        activeAccount.current === captured.account
+      )
         setError(
           failure instanceof Error
             ? failure.message
             : "The response was lost. Retry this submission.",
         );
     } finally {
-      busy.current = false;
-      setPending(false);
+      if (busy.current === lifetime) busy.current = null;
+      if (lifetime.current()) setPending(false);
     }
   }
   function submit(
@@ -302,7 +317,7 @@ export function ProjectCommandsProvider({
     draft?: DraftCheckpoint,
     undo?: BulkEdit[],
   ) {
-    if (!account || current.current || busy.current || journalError)
+    if (!account || current.current || busy.current?.current() || journalError)
       return Promise.resolve(undefined);
     const captured: Intent = {
       account,

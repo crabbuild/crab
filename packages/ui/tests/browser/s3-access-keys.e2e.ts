@@ -86,6 +86,10 @@ test("S3 access keys show their secret once and revoke from the list", async ({
     page.getByRole("combobox", { name: "Access", exact: true }),
     "write",
   );
+  await chooseSelectOption(
+    page.getByRole("combobox", { name: "Expiration", exact: true }),
+    "60",
+  );
   await page.getByRole("button", { name: "Generate key", exact: true }).click();
   const secret = page.getByLabel("Secret access key", { exact: true });
   await expect(secret).toHaveValue("f".repeat(40));
@@ -96,7 +100,7 @@ test("S3 access keys show their secret once and revoke from the list", async ({
   expect(created).toEqual({
     name: "Notebook",
     scope: "write",
-    expires_in_days: 30,
+    expires_in_days: 60,
   });
   await expect(
     page.getByText("endpoint_url = https://s3.crab.example.com", {

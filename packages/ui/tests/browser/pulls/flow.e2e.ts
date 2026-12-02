@@ -1046,3 +1046,93 @@ test("review conversations and ambiguous merge recovery preserve the pull workfl
     await page.evaluate(() => document.documentElement.scrollWidth),
   ).toBeLessThanOrEqual(360);
 });
+
+test("a paginated viewed-files read cannot expire a newer sign-in", async ({
+  page,
+}) => {
+  const fixture = await mockPullRequest(page);
+  const path = "1".repeat(64),
+    revision = "2".repeat(64);
+  let signIn = "01900000-0000-7000-8000-000000000090";
+  let sessions = 0,
+    continuations = 0;
+  let finish = () => {};
+  let completed = false;
+  await page.route("**/api/session", (route) => {
+    sessions += 1;
+    return route.fulfill({
+      json: {
+        authenticated: true,
+        mode: "oidc",
+        csrf: "csrf",
+        sign_in_id: signIn,
+        can_sign_up: false,
+        user: { issuer: "fixture", subject: "alice", name: "Alice" },
+      },
+    });
+  });
+  await page.route("**/api/repos/team/project/changes?**", (route) =>
+    route.fulfill({
+      json: {
+        base: fixture.mergeBase,
+        base_tip: fixture.pull().base_oid,
+        commit: fixture.pull().head_oid,
+        changes: [
+          {
+            path: "README.md",
+            path_hex: "524541444d452e6d64",
+            kind: "Modified",
+            old: null,
+            new: null,
+            view_id: path + revision,
+          },
+        ],
+      },
+    }),
+  );
+  await page.route(
+    (url) => url.pathname === "/api/repos/team/project/pulls/1/viewed",
+    async (route) => {
+      const query = new URL(route.request().url()).searchParams;
+      if (!query.has("after"))
+        return route.fulfill({ json: { version: 1, files: {}, next: "page" } });
+      expect(query.get("version")).toBe("1");
+      continuations += 1;
+      if (continuations === 1) {
+        await new Promise<void>((resolve) => {
+          finish = resolve;
+        });
+        await route.fulfill({
+          status: 401,
+          json: { error: { message: "Old sign-in" } },
+        });
+        completed = true;
+        return;
+      }
+      return route.fulfill({
+        json: { version: 1, files: { [path]: revision }, next: null },
+      });
+    },
+  );
+  await page.goto("/team/project/pull/1/files");
+  await expect.poll(() => continuations).toBe(1);
+  signIn = "01900000-0000-7000-8000-000000000091";
+  await page.evaluate(() =>
+    window.dispatchEvent(new Event("crab-session-expired")),
+  );
+  const viewed = page.getByRole("checkbox", {
+    name: "Viewed README.md",
+    exact: true,
+  });
+  await expect(viewed).toBeChecked();
+  expect(continuations).toBe(2);
+  const currentSessions = sessions;
+  finish();
+  await expect.poll(() => completed).toBe(true);
+  await page.evaluate(
+    () =>
+      new Promise<void>((resolve) => requestAnimationFrame(() => resolve())),
+  );
+  expect(sessions).toBe(currentSessions);
+  await expect(viewed).toBeChecked();
+});

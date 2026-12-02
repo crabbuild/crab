@@ -1,3 +1,4 @@
+import { useRequestLifetime, isStaleRequest } from "@/lib/request-lifetime";
 import { Checkbox } from "@/components/ui/checkbox";
 import { FieldSelect } from "@/components/ui/field-select";
 import { Input } from "@/components/ui/input";
@@ -123,6 +124,15 @@ function ReleaseAssetsEditor({
   const [uploading, setUploading] = useState(false);
   const [removing, setRemoving] = useState<string>();
   const current = { ...release, version, assets };
+  const capture = useRequestLifetime({
+    scope: `${repo.id}:${release.number}`,
+    route: true,
+    reset: () => {
+      setUploading(false);
+      setRemoving(undefined);
+      setError(undefined);
+    },
+  });
   return (
     <section
       className="release-assets-editor"
@@ -147,6 +157,7 @@ function ReleaseAssetsEditor({
               const files = Array.from(event.target.files ?? []);
               event.target.value = "";
               if (!files.length) return;
+              const lifetime = capture();
               setUploading(true);
               setError(undefined);
               try {
@@ -156,20 +167,23 @@ function ReleaseAssetsEditor({
                     csrf,
                     current,
                     file,
+                    lifetime,
                   );
+                  lifetime.check();
                   setAssets(updated.assets ?? []);
                   setVersion(updated.version);
                   current.version = updated.version;
                   current.assets = updated.assets ?? [];
                 }
               } catch (failure) {
+                if (isStaleRequest(failure) || !lifetime.current()) return;
                 setError(
                   failure instanceof Error
                     ? failure.message
                     : "The release asset could not be uploaded",
                 );
               } finally {
-                setUploading(false);
+                if (lifetime.current()) setUploading(false);
               }
             }}
           />
@@ -194,6 +208,7 @@ function ReleaseAssetsEditor({
                 aria-label={`Remove ${asset.name}`}
                 disabled={pending || uploading || Boolean(removing)}
                 onClick={async () => {
+                  const lifetime = capture();
                   setRemoving(asset.id);
                   setError(undefined);
                   try {
@@ -202,19 +217,22 @@ function ReleaseAssetsEditor({
                       csrf,
                       current,
                       asset.id,
+                      lifetime,
                     );
+                    lifetime.check();
                     setAssets(updated.assets ?? []);
                     setVersion(updated.version);
                     current.version = updated.version;
                     current.assets = updated.assets ?? [];
                   } catch (failure) {
+                    if (isStaleRequest(failure) || !lifetime.current()) return;
                     setError(
                       failure instanceof Error
                         ? failure.message
                         : "The release asset could not be removed",
                     );
                   } finally {
-                    setRemoving(undefined);
+                    if (lifetime.current()) setRemoving(undefined);
                   }
                 }}
               >
@@ -251,24 +269,42 @@ function EditReleaseForm({
   const [pendingAction, setPendingAction] = useState<"draft" | "publish">();
   const [error, setError] = useState<string>();
   const pending = Boolean(pendingAction);
+  const capture = useRequestLifetime({
+    scope: repo.id,
+    route: true,
+    reset: () => {
+      setPendingAction(undefined);
+      setError(undefined);
+    },
+  });
   const detailHref = repoHref(repo, {
     view: "releases",
     release: release.tag_name,
   });
   const update = async (draft: boolean) => {
+    const lifetime = capture();
     setPendingAction(draft ? "draft" : "publish");
     setError(undefined);
     try {
-      await mutateRelease(repo, csrf, release, "PATCH", {
-        version,
-        title,
-        body,
-        prerelease,
-        draft,
-      });
+      await mutateRelease(
+        repo,
+        csrf,
+        release,
+        "PATCH",
+        {
+          version,
+          title,
+          body,
+          prerelease,
+          draft,
+        },
+        lifetime,
+      );
+      lifetime.check();
       if (release.draft && !draft) onPublished();
       navigate(detailHref);
     } catch (failure) {
+      if (isStaleRequest(failure) || !lifetime.current()) return;
       setError(
         failure instanceof Error
           ? failure.message
@@ -444,8 +480,17 @@ export function NewRelease({
   const selectedBranch = branches.find((ref) => ref.name === branch);
   const target = existingTag?.peeled ?? existingTag?.oid ?? selectedBranch?.oid;
   const pending = Boolean(pendingAction);
+  const capture = useRequestLifetime({
+    scope: repo.id,
+    route: true,
+    reset: () => {
+      setPendingAction(undefined);
+      setError(undefined);
+    },
+  });
 
   const submit = async (draft: boolean) => {
+    const lifetime = capture();
     if (!target) return;
     const input = {
       tag_name: tag.trim(),
@@ -458,7 +503,7 @@ export function NewRelease({
     setPendingAction(draft ? "draft" : "publish");
     setError(undefined);
     try {
-      const response = await fetch(endpoint(repo, "releases"), {
+      const response = await lifetime.fetch(endpoint(repo, "releases"), {
         method: "POST",
         headers: {
           Accept: "application/json",
@@ -468,11 +513,10 @@ export function NewRelease({
         },
         body: JSON.stringify({ request_id: submission(input), ...input }),
       });
-      if (response.status === 401)
-        window.dispatchEvent(new Event("crab-session-expired"));
-      const result = (await response.json()) as Release & {
+      const result = (await lifetime.read(() => response.json())) as Release & {
         error?: { message?: string };
       };
+      lifetime.check();
       if (!response.ok)
         throw new Error(
           result.error?.message ?? `Request failed (${response.status})`,
@@ -485,6 +529,7 @@ export function NewRelease({
         }),
       );
     } catch (failure) {
+      if (isStaleRequest(failure) || !lifetime.current()) return;
       setError(
         failure instanceof Error
           ? failure.message

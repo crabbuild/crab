@@ -1,6 +1,6 @@
 use super::{
     AuthError, AuthState, Authentication, Flow, GROUP_SESSION_LIFETIME, IdentitySessionMarker, Key,
-    STATE_CAS_ATTEMPTS, Session, StoredFlow, StoredSession, VerifiedSession, hex_key, now_epoch,
+    Session, StoredFlow, StoredSession, VerifiedSession, hex_key, now_epoch,
     principal::group_access,
 };
 use crate::RepositoryGroup;
@@ -46,7 +46,10 @@ impl Authentication {
             .session_check(session.session_key, None)
             .await
             .await?;
-        if checked.identity != session.identity || checked.expires_at <= now_epoch().ok()? {
+        if checked.sign_in_id != session.sign_in_id
+            || checked.identity != session.identity
+            || checked.expires_at <= now_epoch().ok()?
+        {
             return None;
         }
         Some(checked.account_revision)
@@ -153,80 +156,6 @@ impl Authentication {
         })
     }
 
-    pub(super) async fn store_session(&self, session: Arc<Session>) -> Result<(), AuthError> {
-        let state = &self.state;
-        let account = state
-            .account_state(&session.identity.issuer, &session.identity.subject)
-            .await?;
-        if account.suspended {
-            return Err(AuthError::Suspended);
-        }
-        let record = StoredSession {
-            identity: session.identity.clone(),
-            account_revision: account.revision,
-            groups: session.groups.clone(),
-            csrf: session.csrf.clone(),
-            expires_at: session.expires_at,
-            git_tokens: Vec::new(),
-        };
-        let marker_path = state.identity_session_path(
-            &session.identity.issuer,
-            &session.identity.subject,
-            &session.session_key,
-        );
-        let marker = IdentitySessionMarker {
-            schema_version: 1,
-            issuer: session.identity.issuer.clone(),
-            subject: session.identity.subject.clone(),
-            session_key: session.session_key,
-            expires_at: session.expires_at,
-            git_tokens: Vec::new(),
-        };
-        state
-            .store
-            .create_strict(&marker_path, Bytes::from(serde_json::to_vec(&marker)?))
-            .await?;
-        if let Err(error) = state
-            .store
-            .create_strict(
-                &state.path("sessions", &session.session_key),
-                Bytes::from(serde_json::to_vec(&record)?),
-            )
-            .await
-        {
-            let _ = state.store.delete(&marker_path).await;
-            return Err(error.into());
-        }
-        // Revocation fences the marker before removing the parent. Recheck after
-        // creation so a login racing that removal cannot publish an unindexed session.
-        let verified = async {
-            let (body, _) = state
-                .store
-                .get_with_etag_bounded(&marker_path, 8 * 1024)
-                .await?;
-            let current: IdentitySessionMarker = serde_json::from_slice(&body)?;
-            if current.schema_version != 1
-                || current.issuer != marker.issuer
-                || current.subject != marker.subject
-                || current.session_key != marker.session_key
-                || current.expires_at != marker.expires_at
-            {
-                return Err(AuthError::Invalid);
-            }
-            // A suspension may have committed while the session was being written.
-            if state.account_state(&marker.issuer, &marker.subject).await? != account {
-                return Err(AuthError::Suspended);
-            }
-            Ok(())
-        }
-        .await;
-        if let Err(error) = verified {
-            let _ = self.remove_session(session.session_key).await;
-            return Err(error);
-        }
-        Ok(())
-    }
-
     pub(super) async fn load_session(&self, session_key: Key) -> Option<Arc<Session>> {
         self.load_session_scoped(session_key, None).await
     }
@@ -234,20 +163,25 @@ impl Authentication {
     pub(super) async fn load_session_scoped(
         &self,
         session_key: Key,
-        required_git_token: Option<Key>,
+        required_git_token: Option<(Key, [u8; 32])>,
     ) -> Option<Arc<Session>> {
         let state = &self.state;
-        let cached_paths = self.sessions.lock().await.get(&session_key).map(|session| {
-            let identity = &session.identity;
-            state.session_authority_paths(&identity.issuer, &identity.subject, &session_key)
-        });
+        let cached_paths = {
+            let mut sessions = self.sessions.lock().await;
+            sessions.retain(|_, session| session.active());
+            sessions.get(&session_key).map(|session| {
+                let identity = &session.identity;
+                state.session_authority_paths(&identity.issuer, &identity.subject, &session_key)
+            })
+        };
         let read = state.session_check(session_key, cached_paths).await;
         let checked = read.await?;
-        // Revocation commits on the parent. Token storage cleanup can finish later.
+        // The marker owns detachment; immutable child storage can outlive revocation.
         if required_git_token.is_some_and(|token| !checked.git_tokens.contains(&token)) {
             return None;
         }
         let session = Arc::new(Session {
+            sign_in_id: checked.sign_in_id,
             identity: checked.identity.clone(),
             groups: checked.groups.clone(),
             csrf: checked.csrf.clone(),
@@ -259,7 +193,8 @@ impl Authentication {
             let mut sessions = self.sessions.lock().await;
             sessions.retain(|_, session| session.active());
             if let Some(cached) = sessions.get(&session_key) {
-                if cached.identity == session.identity
+                if cached.sign_in_id == session.sign_in_id
+                    && cached.identity == session.identity
                     && cached.groups == session.groups
                     && cached.csrf == session.csrf
                     && cached.expires_at == session.expires_at
@@ -273,135 +208,8 @@ impl Authentication {
             }
             Some(session)
         } else {
-            let _ = self.remove_session(session_key).await;
             None
         }
-    }
-
-    pub(super) async fn remove_session(&self, session_key: Key) -> Result<(), AuthError> {
-        let state = &self.state;
-        let path = state.path("sessions", &session_key);
-        let mut stored = None;
-        for attempt in 0..STATE_CAS_ATTEMPTS {
-            let (body, etag) = match state.store.get_with_etag_bounded(&path, 64 * 1024).await {
-                Ok(value) => value,
-                Err(StorageError::NotFound { .. }) => break,
-                Err(error) => return Err(error.into()),
-            };
-            let mut record: StoredSession = serde_json::from_slice(&body)?;
-            // Fence token attachment before taking the cleanup inventory. The
-            // durable expired parent rejects new credentials during a retry.
-            record.expires_at = 0;
-            match state
-                .store
-                .update(&path, Bytes::from(serde_json::to_vec(&record)?), etag)
-                .await
-            {
-                Ok(_) => {
-                    stored = Some(record);
-                    break;
-                }
-                Err(StorageError::StateConflict { .. }) if attempt + 1 < STATE_CAS_ATTEMPTS => {
-                    continue;
-                }
-                Err(error) => return Err(error.into()),
-            }
-        }
-        if let Some(stored) = stored {
-            let marker = IdentitySessionMarker {
-                schema_version: 1,
-                issuer: stored.identity.issuer,
-                subject: stored.identity.subject,
-                session_key,
-                expires_at: 0,
-                git_tokens: stored.git_tokens,
-            };
-            let marker_path =
-                state.identity_session_path(&marker.issuer, &marker.subject, &session_key);
-            // Keep the bounded token cleanup inventory after deleting the parent,
-            // so a failed deletion can resume through the identity marker.
-            state
-                .store
-                .put_overwrite(&marker_path, Bytes::from(serde_json::to_vec(&marker)?))
-                .await?;
-            state.delete_if_present(&path).await?;
-            state.cleanup_marker(&marker, &marker_path).await?;
-        }
-        if let Some(session) = self.sessions.lock().await.remove(&session_key) {
-            session.revoked.store(true, Ordering::Release);
-        }
-        self.git_tokens.lock().await.retain(|_, token| {
-            if token.session.session_key == session_key {
-                token.revoked.store(true, Ordering::Release);
-                token.session.revoked.store(true, Ordering::Release);
-                false
-            } else {
-                true
-            }
-        });
-        Ok(())
-    }
-
-    pub(crate) async fn revoke_identity(
-        &self,
-        issuer: &str,
-        subject: &str,
-    ) -> Result<u64, AuthError> {
-        let state = &self.state;
-        let prefix = state.identity_sessions_prefix(issuer, subject);
-        let mut stream = state.store.list_stream(&prefix);
-        let mut revoked = 0;
-        while let Some(meta) = stream.next().await {
-            let meta = meta?;
-            let (body, etag) = match state
-                .store
-                .get_with_etag_bounded(&meta.location, 8 * 1024)
-                .await
-            {
-                Ok(value) => value,
-                Err(StorageError::NotFound { .. }) => continue,
-                Err(error) => return Err(error.into()),
-            };
-            let mut marker: IdentitySessionMarker = serde_json::from_slice(&body)?;
-            if marker.schema_version != 1
-                || marker.issuer != issuer
-                || marker.subject != subject
-                || meta.location
-                    != state.identity_session_path(issuer, subject, &marker.session_key)
-            {
-                return Err(AuthError::Invalid);
-            }
-            // Fence in-progress creation before inspecting the parent: otherwise
-            // removing a stale-looking marker can race the session's first write.
-            marker.expires_at = 0;
-            state
-                .store
-                .update(
-                    &meta.location,
-                    Bytes::from(serde_json::to_vec(&marker)?),
-                    etag,
-                )
-                .await?;
-            let parent_path = state.path("sessions", &marker.session_key);
-            match state
-                .store
-                .get_with_etag_bounded(&parent_path, 64 * 1024)
-                .await
-            {
-                Ok((body, _)) => {
-                    let parent: StoredSession = serde_json::from_slice(&body)?;
-                    if parent.identity.issuer != issuer || parent.identity.subject != subject {
-                        return Err(AuthError::Invalid);
-                    }
-                }
-                Err(StorageError::NotFound { .. }) => {}
-                Err(error) => return Err(error.into()),
-            }
-            self.remove_session(marker.session_key).await?;
-            state.cleanup_marker(&marker, &meta.location).await?;
-            revoked += 1;
-        }
-        Ok(revoked)
     }
 }
 
@@ -453,7 +261,15 @@ impl AuthState {
         // Cached addresses only overlap I/O. The current record selects the
         // session marker and account revision before any grant is admitted.
         let (record, cached) = tokio::join!(record, cached);
-        let record: StoredSession = serde_json::from_slice(&record.ok()?.0).ok()?;
+        let body = record.ok()?.0;
+        let digest = *blake3::hash(&body).as_bytes();
+        let record: StoredSession = serde_json::from_slice(&body).ok()?;
+        if record.format != 2
+            || record.sign_in_id.is_nil()
+            || record.expires_at <= now_epoch().ok()?
+        {
+            return None;
+        }
         let identity = &record.identity;
         let paths = self.session_authority_paths(&identity.issuer, &identity.subject, &session_key);
         let (marker, account) = if cached_paths.as_ref() == Some(&paths) {
@@ -461,23 +277,26 @@ impl AuthState {
         } else {
             self.read_session_authority(&paths).await?
         };
-        if marker.schema_version != 1
-            || marker.session_key != session_key
-            || marker.issuer != record.identity.issuer
-            || marker.subject != record.identity.subject
-            || marker.expires_at != record.expires_at
-            || account.suspended
-            || account.revision != record.account_revision
+        if !marker.permits(&record, digest, session_key)
+            || account.account.suspended
+            || account.account.revision != record.account_revision
+            || account.generation != record.session_generation
         {
             return None;
         }
         Some(Arc::new(VerifiedSession {
+            sign_in_id: record.sign_in_id,
             identity: record.identity,
             account_revision: record.account_revision,
             groups: super::oidc::groups(record.groups).ok()?,
             csrf: record.csrf,
             expires_at: record.expires_at,
-            git_tokens: record.git_tokens,
+            git_tokens: marker
+                .children
+                .into_iter()
+                .filter(|v| v.active)
+                .map(|v| (v.key, v.digest))
+                .collect(),
         }))
     }
 
@@ -496,25 +315,17 @@ impl AuthState {
     async fn read_session_authority(
         &self,
         (marker_path, account_path): &(ObjectPath, ObjectPath),
-    ) -> Option<(IdentitySessionMarker, super::AccountState)> {
+    ) -> Option<(
+        IdentitySessionMarker,
+        super::accounts::sessions::SessionAuthority,
+    )> {
         let (marker, account) = tokio::join!(
-            self.store.get_with_etag_bounded(marker_path, 8 * 1024),
-            self.read_account(account_path),
+            self.marker(marker_path),
+            self.session_authority_at(account_path),
         );
-        Some((serde_json::from_slice(&marker.ok()?.0).ok()?, account.ok()?))
+        Some((marker.ok()?.0, account.ok()?))
     }
 
-    pub(super) async fn cleanup_marker(
-        &self,
-        marker: &IdentitySessionMarker,
-        path: &ObjectPath,
-    ) -> Result<(), AuthError> {
-        for key in &marker.git_tokens {
-            self.delete_if_present(&self.path("git-tokens", key))
-                .await?;
-        }
-        self.delete_if_present(path).await
-    }
     pub(super) async fn delete_if_present(&self, path: &ObjectPath) -> Result<(), AuthError> {
         match self.store.delete(path).await {
             Ok(()) | Err(StorageError::NotFound { .. }) => Ok(()),

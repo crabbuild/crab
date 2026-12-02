@@ -122,8 +122,10 @@ The identity-session index is mandatory. Sessions without a matching marker are
 rejected; the server neither repairs old records nor scans the entire session
 namespace during revocation.
 
-Scope one-day expiration to `flows/`, `git-tokens/`, `identity-sessions/`,
-`preflight/`, and `sessions/` beneath `.crab/http-server/v1/auth/`. Users
+Scope one-day expiration only to `flows/` and `preflight/` beneath
+`.crab/http-server/v1/auth/`. Remove lifecycle expiration from `git-tokens/`,
+`identity-sessions/` and `sessions/` before admitting credentials: these objects
+retain source events and cleanup inventory until exact sink acknowledgement. Users
 and groups under `auth/scim/` and suspension records under
 `.crab/http-server/v1/accounts/` are persistent.
 
@@ -136,18 +138,35 @@ present. If a directory was expired, verify a version-selected recovery in an
 isolated root. After restoring an older root, reconcile account state and
 group membership with the IdP and verify revoked credentials fail before
 reopening public ingress.
-Account security events in AccountV2 and preparation state under
+Account and identity-session security events in AccountV3 and preparation state under
 `auth/security-audit/` are persistent: exclude them from auth-prefix TTL rules.
 Retain the Directory security-event rows and permanent receipts in full-root
 backups. Source deltas may be cleared only after the same event ID and digest are
 acknowledged; never purge account objects to clear a delivery backlog. Stop all
-old writers, prepare Directory and AccountV2 explicitly before reopening ingress,
+old writers, prepare Directory and AccountV3/session formats explicitly with
+`cells prepare-security-audit` then `accounts prepare-security-audit` before reopening ingress,
 and verify sink export plus credential denial before resuming ordinary operation.
 The account upgrade preserves revision0 and independent holds without creating
-historical events; already-written AccountV2 is not readable by old binaries.
+historical events; already-written AccountV3, MarkerV2, static session2 and Git token3 are not
+readable by old binaries. Preparation preserves valid tagged session pairs and
+only the old parent’s authorizing Git inventory, without historical issue events.
+Missing/mismatched/expired pairs remain denied. Strict serving reads never decode
+legacy credentials. This explicit upgrade applies to native, container and
+Kubernetes installations; bootstrap/health readiness alone is not preparation.
+New human session/Git issuance and provider logout effects require completed
+source preparation. `team-preflight` checks source and sink readiness. Keep public
+ingress closed until these explicit private commands finish. Local-trust containers
+have no human authentication to prepare; entrypoint does not migrate existing
+authentication state automatically.
 
 Logout replay records live separately under `.crab/http-server/v1/logout-replays/`;
-retain them through their signed expiry and collect them with an expiry-aware job.
+retain incomplete and uncertain attempts for operator review. Terminal records
+may be collected after signed expiry only when their source event is acknowledged
+and their exact account receipt is cleared. Legacy incomplete deliveries remain
+explicitly uncertain and cannot resume against later sign-ins. New deliveries
+freeze their session-generation fence before mutation; completed or covered
+replays never select a newer session generation. Provider logout leaves PAT/S3
+account-revision policy unchanged.
 Keep the state key stable across replicas and process replacement. Rotate peer
 certificates with valid overlap under the configured CA and verify mTLS before
 withdrawing the previous certificate.

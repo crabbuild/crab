@@ -149,11 +149,14 @@ async fn mentions_include_group_only_profiles_with_live_signed_grants() {
         .await
         .unwrap();
     assert_eq!(h.json(&by_handle, &alice).await, json!({"items":[]}));
-    h.login().await;
+    let restored_bob = h.login().await;
     assert_eq!(h.json(&by_handle, &alice).await, expected);
-    auth.revoke_identity(&h.provider.issuer, "bob-id")
-        .await
-        .unwrap();
+    assert_eq!(
+        h.write(Method::POST, "/auth/logout", &restored_bob, Value::Null)
+            .await
+            .status(),
+        StatusCode::NO_CONTENT
+    );
     assert_eq!(h.json(&by_handle, &alice).await, json!({"items":[]}));
     h.close().await;
 }

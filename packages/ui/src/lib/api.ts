@@ -1,16 +1,22 @@
+import {
+  RequestIdentity,
+  RequestSession,
+  StaleRequest,
+  isStaleRequest,
+  useRequestLifetime,
+  type RequestSessionOwner,
+  type RequestLifetime,
+} from "./request-lifetime";
 import type { BranchProtection } from "@/lib/contracts";
 import type { PropertyOverrides } from "@/features/organizations/property-fields";
 import {
   useCallback,
-  createContext,
   useContext,
   useEffect,
   useEffectEvent,
   useState,
   useSyncExternalStore,
 } from "react";
-
-export const RequestIdentity = createContext<string | null>(null);
 
 export type RepositoryVisibility = "private" | "public";
 
@@ -24,6 +30,16 @@ export interface GitImportInput {
   properties?: PropertyOverrides;
   token?: string;
   mirror?: boolean;
+}
+
+export interface RepositoryForkInput {
+  request_id: string;
+  name: string;
+  destination: "personal" | "organization";
+  organization?: string;
+  description?: string;
+  default_branch_only: boolean;
+  properties?: PropertyOverrides;
 }
 
 export interface GitImportJob {
@@ -192,6 +208,8 @@ type InFlightRequest = {
   consumers: number;
   settled: boolean;
   abortScheduled: boolean;
+  owners: Set<() => boolean>;
+  session?: RequestSessionOwner | null;
 };
 
 const inFlightRequests = new Map<string | symbol, InFlightRequest>();
@@ -220,9 +238,11 @@ function abortReason(signal: AbortSignal) {
 function withAbort<T>(
   request: InFlightRequest,
   signal: AbortSignal,
+  current: () => boolean,
 ): Promise<{ data: T; timing: Timing }> {
   if (signal.aborted) return Promise.reject(abortReason(signal));
   request.consumers += 1;
+  request.owners.add(current);
   return new Promise((resolve, reject) => {
     let settled = false;
     let released = false;
@@ -230,6 +250,7 @@ function withAbort<T>(
       if (released) return;
       released = true;
       request.consumers -= 1;
+      request.owners.delete(current);
       if (request.consumers !== 0 || request.settled || request.abortScheduled)
         return;
       request.abortScheduled = true;
@@ -254,14 +275,15 @@ function withAbort<T>(
         settled = true;
         cleanup();
         release();
-        resolve(result as { data: T; timing: Timing });
+        if (!current()) reject(new StaleRequest());
+        else resolve(result as { data: T; timing: Timing });
       },
       (error: unknown) => {
         if (settled) return;
         settled = true;
         cleanup();
         release();
-        reject(error);
+        reject(current() ? error : new StaleRequest());
       },
     );
   });
@@ -272,8 +294,12 @@ export async function request<T>(
   signal: AbortSignal,
   repositoryId?: string,
   identity?: string | null,
+  session?: RequestSessionOwner | null,
+  current?: () => boolean,
 ): Promise<{ data: T; timing: Timing }> {
   if (signal.aborted) return Promise.reject(abortReason(signal));
+  if ((session && !session.current()) || (current && !current()))
+    throw new StaleRequest();
   // Stable cross-repository links carry their UUID through the server
   // redirect. Keep reads bound even if the name changes during page loading.
   const page = typeof window !== "undefined" ? window.location : undefined;
@@ -292,14 +318,27 @@ export async function request<T>(
   const key =
     identity === undefined
       ? Symbol()
-      : JSON.stringify([requestKey(url), requested ?? null, identity]);
+      : JSON.stringify([
+          requestKey(url),
+          requested ?? null,
+          identity,
+          session?.key,
+        ]);
   let shared = inFlightRequests.get(key);
-  if (shared?.controller.signal.aborted) {
+  if (
+    shared &&
+    (shared.controller.signal.aborted ||
+      (shared.session && !shared.session.current()))
+  ) {
     inFlightRequests.delete(key);
     shared = undefined;
   }
   if (!shared) {
     const controller = new AbortController();
+    const owners = new Set<() => boolean>();
+    const currentOwner = () =>
+      (!session || session.current()) &&
+      Array.from(owners).some((owner) => owner());
     const promise = (async (): Promise<RequestResult> => {
       const start = performance.now();
       const response = await fetch(url, {
@@ -309,7 +348,11 @@ export async function request<T>(
           ...(requested ? { "X-Crab-Repository-Id": requested } : {}),
         },
       });
-      const body = await parseResponse<unknown>(response, controller.signal);
+      const body = await parseResponse<unknown>(
+        response,
+        controller.signal,
+        currentOwner,
+      );
       return {
         data: body,
         timing: {
@@ -325,6 +368,8 @@ export async function request<T>(
       consumers: 0,
       settled: false,
       abortScheduled: false,
+      owners,
+      session,
     };
     shared = entry;
     inFlightRequests.set(key, entry);
@@ -339,7 +384,11 @@ export async function request<T>(
       },
     );
   }
-  return withAbort<T>(shared, signal);
+  return withAbort<T>(
+    shared,
+    signal,
+    () => !signal.aborted && (!current || current()),
+  );
 }
 
 class RequestFailure extends Error {
@@ -354,12 +403,17 @@ class RequestFailure extends Error {
 async function parseResponse<T>(
   response: Response,
   signal?: AbortSignal,
+  current?: () => boolean,
 ): Promise<T> {
-  signal?.throwIfAborted();
+  const check = () => {
+    signal?.throwIfAborted();
+    if (current && !current()) throw new StaleRequest();
+  };
+  check();
   if (response.status === 401)
     window.dispatchEvent(new Event("crab-session-expired"));
   const text = await response.text();
-  signal?.throwIfAborted();
+  check();
   let body: unknown;
   try {
     body = JSON.parse(text);
@@ -390,29 +444,30 @@ function gitImportPath(organization?: string): string {
 }
 
 export function startGitImport(
+  lifetime: RequestLifetime,
   input: GitImportInput,
   csrf: string,
   signal: AbortSignal,
   organization?: string,
 ): Promise<GitImportJob> {
-  return postGitImport(gitImportPath(organization), input, csrf, signal);
+  return postGitImport(
+    lifetime,
+    gitImportPath(organization),
+    input,
+    csrf,
+    signal,
+  );
 }
 
 export function startRepositoryFork(
+  lifetime: RequestLifetime,
   source: Pick<Repository, "id" | "owner" | "name">,
-  input: {
-    request_id: string;
-    name: string;
-    destination: "personal" | "organization";
-    organization?: string;
-    description?: string;
-    default_branch_only: boolean;
-    properties?: PropertyOverrides;
-  },
+  input: RepositoryForkInput,
   csrf: string,
   signal: AbortSignal,
 ): Promise<GitImportJob> {
   return postGitImport(
+    lifetime,
     endpoint(source, "forks"),
     input,
     csrf,
@@ -422,6 +477,7 @@ export function startRepositoryFork(
 }
 
 export function resumeGitImport(
+  lifetime: RequestLifetime,
   id: string,
   token: string | undefined,
   csrf: string,
@@ -429,6 +485,7 @@ export function resumeGitImport(
   organization?: string,
 ): Promise<GitImportJob> {
   return postGitImport(
+    lifetime,
     `${gitImportPath(organization)}/${encodeURIComponent(id)}/resume`,
     { token },
     csrf,
@@ -437,6 +494,7 @@ export function resumeGitImport(
 }
 
 async function postGitImport(
+  lifetime: RequestLifetime,
   path: string,
   input:
     | GitImportInput
@@ -446,28 +504,39 @@ async function postGitImport(
   signal: AbortSignal,
   repository?: string,
 ): Promise<GitImportJob> {
-  const response = await fetch(path, {
-    method: "POST",
-    headers: {
-      Accept: "application/json",
-      "Content-Type": "application/json",
-      "X-CSRF-Token": csrf,
-      ...(repository ? { "X-Crab-Repository-Id": repository } : {}),
-    },
-    body: JSON.stringify(input),
-    signal,
-  });
-  return parseResponse<GitImportJob>(response, signal);
+  const response = await lifetime.read(() =>
+    fetch(path, {
+      method: "POST",
+      headers: {
+        Accept: "application/json",
+        "Content-Type": "application/json",
+        "X-CSRF-Token": csrf,
+        ...(repository ? { "X-Crab-Repository-Id": repository } : {}),
+      },
+      body: JSON.stringify(input),
+      signal,
+    }),
+  );
+  return lifetime.read(() =>
+    parseResponse<GitImportJob>(response, signal, lifetime.current),
+  );
 }
 
 export async function gitImportStatus(
+  lifetime: RequestLifetime,
   id: string,
   signal: AbortSignal,
   organization?: string,
 ): Promise<GitImportJob> {
-  const result = await request<GitImportJob>(
-    `${gitImportPath(organization)}/${encodeURIComponent(id)}`,
-    signal,
+  const result = await lifetime.read(() =>
+    request<GitImportJob>(
+      `${gitImportPath(organization)}/${encodeURIComponent(id)}`,
+      signal,
+      undefined,
+      undefined,
+      undefined,
+      lifetime.current,
+    ),
   );
   return result.data;
 }
@@ -480,10 +549,13 @@ export function useRequest<T>(
     interval?: (data: T) => number | null;
     revision?: string | number;
     identity?: string | null;
+    session?: RequestSessionOwner | null;
   },
 ): Loaded<T> & { retry: () => void } {
   const inheritedIdentity = useContext(RequestIdentity);
   const identity = live?.identity ?? inheritedIdentity;
+  const inheritedSession = useContext(RequestSession);
+  const session = live?.session === undefined ? inheritedSession : live.session;
   const [attempt, setAttempt] = useState(0);
   const retry = useCallback(() => setAttempt((value) => value + 1), []);
   const [state, setState] = useState<
@@ -491,20 +563,32 @@ export function useRequest<T>(
       url?: string | null;
       repositoryId?: string;
       identity?: string | null;
+      session?: string;
     }
   >({
     loading: true,
   });
   const watch = live?.interval !== undefined;
   const revision = live?.revision;
+  const capture = useRequestLifetime({
+    scope: JSON.stringify([url, repositoryId, identity, attempt, revision]),
+    session,
+  });
   const interval = useEffectEvent((data: T) => live?.interval?.(data) ?? null);
   useEffect(() => {
     if (!url) {
-      setState({ loading: false, url, repositoryId, identity });
+      setState({
+        loading: false,
+        url,
+        repositoryId,
+        identity,
+        session: session?.key,
+      });
       return;
     }
     const address = url;
     const controller = new AbortController();
+    const lifetime = capture(() => !controller.signal.aborted);
     let timer: ReturnType<typeof setTimeout>;
     let busy = false;
     let last: T | undefined;
@@ -514,14 +598,26 @@ export function useRequest<T>(
       previous.url === address &&
       previous.repositoryId === repositoryId &&
       previous.identity === identity &&
+      previous.session === session?.key &&
       (previous.unavailable ||
         (revision !== undefined && previous.data !== undefined))
         ? previous
-        : { loading: true, url: address, repositoryId, identity },
+        : {
+            loading: true,
+            url: address,
+            repositoryId,
+            identity,
+            session: session?.key,
+          },
     );
 
     async function read(quiet: boolean) {
-      if (busy || controller.signal.aborted || (quiet && document.hidden))
+      if (
+        busy ||
+        !lifetime.current() ||
+        controller.signal.aborted ||
+        (quiet && document.hidden)
+      )
         return;
       busy = true;
       let backedOff = false;
@@ -529,8 +625,23 @@ export function useRequest<T>(
         const signal = quiet
           ? AbortSignal.any([controller.signal, AbortSignal.timeout(15_000)])
           : controller.signal;
-        const result = await load(address, signal, repositoryId, identity);
-        if (controller.signal.aborted) return;
+        // The self-session read establishes the next lifetime; it cannot inherit
+        // its own previous sign-in or share a prior refresh's pending promise.
+        const bootstrap = address === "/api/session";
+        const owner = bootstrap
+          ? { key: "bootstrap", current: lifetime.current }
+          : session;
+        const result = await lifetime.read(() =>
+          load(
+            address,
+            signal,
+            repositoryId,
+            bootstrap ? undefined : identity,
+            owner,
+            lifetime.current,
+          ),
+        );
+        if (controller.signal.aborted || !lifetime.current()) return;
         last = result.data;
         setState({
           ...result,
@@ -538,9 +649,15 @@ export function useRequest<T>(
           url: address,
           repositoryId,
           identity,
+          session: session?.key,
         });
       } catch (error) {
-        if (controller.signal.aborted) return;
+        if (
+          controller.signal.aborted ||
+          isStaleRequest(error) ||
+          !lifetime.current()
+        )
+          return;
         const denied =
           error instanceof RequestFailure &&
           error.status >= 400 &&
@@ -555,12 +672,14 @@ export function useRequest<T>(
             url: address,
             repositoryId,
             identity,
+            session: session?.key,
           });
         } else backedOff = true;
       } finally {
         busy = false;
         if (
           watch &&
+          lifetime.current() &&
           !controller.signal.aborted &&
           !document.hidden &&
           last !== undefined
@@ -583,12 +702,23 @@ export function useRequest<T>(
       if (watch)
         document.removeEventListener("visibilitychange", visibilityChanged);
     };
-  }, [url, repositoryId, attempt, load, watch, revision, identity]);
+  }, [
+    url,
+    repositoryId,
+    attempt,
+    load,
+    watch,
+    revision,
+    identity,
+    session,
+    capture,
+  ]);
   // Never paint the preceding route's data while the new effect is pending.
   return {
     ...(state.url === url &&
     state.repositoryId === repositoryId &&
-    state.identity === identity
+    state.identity === identity &&
+    state.session === session?.key
       ? state
       : { loading: !!url }),
     retry,

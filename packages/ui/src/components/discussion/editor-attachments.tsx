@@ -1,3 +1,4 @@
+import { useRequestLifetime, isStaleRequest } from "@/lib/request-lifetime";
 import { Input } from "@/components/ui/input";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { PaperclipIcon, XIcon } from "lucide-react";
@@ -29,6 +30,16 @@ export function useEditorAttachments(
   const [error, setError] = useState<string>();
   const draft = useRef({ value, onChange });
   const transfers = useRef(new Map<string, AbortController>());
+  const capture = useRequestLifetime({
+    scope: repo?.id,
+    route: true,
+    reset: () => {
+      for (const controller of transfers.current.values()) controller.abort();
+      transfers.current.clear();
+      setUploads([]);
+      setError(undefined);
+    },
+  });
   useLayoutEffect(() => {
     draft.current = { value, onChange };
   }, [value, onChange]);
@@ -51,6 +62,7 @@ export function useEditorAttachments(
   async function send(upload: Upload) {
     if (!repo || transfers.current.has(upload.id)) return;
     const controller = new AbortController();
+    const lifetime = capture(() => !controller.signal.aborted);
     transfers.current.set(upload.id, controller);
     setUploads((items) =>
       items.map((item) =>
@@ -58,7 +70,7 @@ export function useEditorAttachments(
       ),
     );
     try {
-      const response = await fetch(
+      const response = await lifetime.fetch(
         endpoint(repo, "discussion-attachments", {
           id: upload.id,
           name: upload.file.name,
@@ -73,20 +85,20 @@ export function useEditorAttachments(
           ]),
         },
       );
-      if (response.status === 401)
-        window.dispatchEvent(new Event("crab-session-expired"));
       if (!response.ok) {
-        const responseError = (await response.json().catch(() => null)) as {
+        const responseError = (await lifetime.read(() =>
+          response.json().catch(() => null),
+        )) as {
           error?: { message?: string };
         } | null;
         throw new Error(
           responseError?.error?.message ?? `Upload failed (${response.status})`,
         );
       }
-      const asset: Asset = await response.json();
+      const asset: Asset = await lifetime.read(() => response.json());
       if (asset.url !== uploadUrl(repo, upload.id))
         throw new Error("Attachment response changed the upload URL");
-      if (controller.signal.aborted) return;
+      if (!lifetime.current()) return;
       edit((text) =>
         text.replace(
           upload.placeholder,
@@ -96,7 +108,12 @@ export function useEditorAttachments(
       );
       setUploads((items) => items.filter((item) => item.id !== upload.id));
     } catch (error) {
-      if (controller.signal.aborted) return;
+      if (
+        controller.signal.aborted ||
+        isStaleRequest(error) ||
+        !lifetime.current()
+      )
+        return;
       setUploads((items) =>
         items.map((item) =>
           item.id === upload.id

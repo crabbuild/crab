@@ -120,3 +120,63 @@ test("attached files can be selected, pasted, dropped, retried, and posted", asy
   await expect(page.getByRole("link", { name: "clipboard.txt" })).toBeVisible();
   expect(saved?.body).not.toContain("Uploading");
 });
+
+test("an attachment's delayed unauthorized reply cannot expire the session after its editor unmounts", async ({
+  page,
+}) => {
+  await mockPullRequest(page);
+  let finish = () => {};
+  let started = false;
+  let completed = false;
+  await page.route(
+    "**/api/repos/team/project/discussion-attachments?*",
+    async (route) => {
+      started = true;
+      await new Promise<void>((resolve) => {
+        finish = resolve;
+      });
+      await route.fulfill({
+        status: 401,
+        json: { error: { message: "Old sign-in" } },
+      });
+      completed = true;
+    },
+  );
+  await page.goto("/team/project/issues/new");
+  await page.evaluate(() => {
+    const state = window as Window & { staleExpiryEvents?: number };
+    state.staleExpiryEvents = 0;
+    window.addEventListener("crab-session-expired", () => {
+      state.staleExpiryEvents = (state.staleExpiryEvents ?? 0) + 1;
+    });
+  });
+  const picker = page.waitForEvent("filechooser");
+  await page.getByRole("button", { name: "Attach files" }).click();
+  await (
+    await picker
+  ).setFiles({
+    name: "held.txt",
+    mimeType: "text/plain",
+    buffer: Buffer.from("owned bytes"),
+  });
+  await expect.poll(() => started).toBe(true);
+  await page
+    .getByRole("link", { name: "Crab repositories", exact: true })
+    .first()
+    .click();
+  await expect(page).toHaveURL("/");
+  finish();
+  await expect.poll(() => completed).toBe(true);
+  await page.evaluate(
+    () =>
+      new Promise<void>((resolve) => requestAnimationFrame(() => resolve())),
+  );
+  await expect
+    .poll(() =>
+      page.evaluate(
+        () =>
+          (window as Window & { staleExpiryEvents?: number }).staleExpiryEvents,
+      ),
+    )
+    .toBe(0);
+});

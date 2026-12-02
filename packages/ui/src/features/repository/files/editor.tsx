@@ -1,3 +1,8 @@
+import {
+  useRequestLifetime,
+  isStaleRequest,
+  type RequestLifetime,
+} from "@/lib/request-lifetime";
 import { Input } from "@/components/ui/input";
 import { Button } from "@/components/ui/button";
 import { Alert, AlertTitle, AlertDescription } from "@/components/ui/alert";
@@ -108,8 +113,9 @@ export async function changeContent(
   csrf: string,
   method: "POST" | "PATCH" | "DELETE",
   body: Record<string, string | undefined>,
+  lifetime: RequestLifetime,
 ) {
-  const response = await fetch(endpoint(repo, "contents"), {
+  const response = await lifetime.fetch(endpoint(repo, "contents"), {
     method,
     headers: {
       Accept: "application/json",
@@ -119,7 +125,7 @@ export async function changeContent(
     },
     body: JSON.stringify(body),
   });
-  const result = (await response.json()) as ResponseBody;
+  const result = (await lifetime.read(() => response.json())) as ResponseBody;
   if (!response.ok || !result.commit || !result.path_hex)
     throw new Error(result.error?.message ?? "The file could not be committed");
   return result;
@@ -142,22 +148,38 @@ export function CreateFile({
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string>();
   const target = useCommitTarget(repo, branch);
+  const capture = useRequestLifetime({
+    scope: `${repo.id}:${branch}`,
+    route: true,
+    reset: () => {
+      setSaving(false);
+      setError(undefined);
+    },
+  });
   const directory = displayHex(directoryHex);
 
   async function submit(event: React.FormEvent) {
+    const lifetime = capture();
     event.preventDefault();
     const pathHex = joinPath(directoryHex, name.trim());
     setSaving(true);
     setError(undefined);
     try {
-      const result = await changeContent(repo, csrf, "POST", {
-        branch,
-        expected_head: expectedHead,
-        new_branch: proposedBranch(target),
-        path_hex: pathHex,
-        content,
-        message: message.trim(),
-      });
+      const result = await changeContent(
+        repo,
+        csrf,
+        "POST",
+        {
+          branch,
+          expected_head: expectedHead,
+          new_branch: proposedBranch(target),
+          path_hex: pathHex,
+          content,
+          message: message.trim(),
+        },
+        lifetime,
+      );
+      lifetime.check();
       window.location.assign(
         commitDestination(repo, branch, result, message, {
           rev: branch,
@@ -166,6 +188,7 @@ export function CreateFile({
         }),
       );
     } catch (failure) {
+      if (isStaleRequest(failure) || !lifetime.current()) return;
       setError(
         failure instanceof Error
           ? failure.message
@@ -304,6 +327,14 @@ export function UploadFiles({
   const [dragging, setDragging] = useState(false);
   const [error, setError] = useState<string>();
   const target = useCommitTarget(repo, branch);
+  const capture = useRequestLifetime({
+    scope: `${repo.id}:${branch}`,
+    route: true,
+    reset: () => {
+      setSaving(false);
+      setError(undefined);
+    },
+  });
 
   function selectFiles(selected: File[]) {
     const next = new Map(files.map((file) => [file.name, file]));
@@ -327,6 +358,7 @@ export function UploadFiles({
   }
 
   async function submit(event: React.FormEvent) {
+    const lifetime = capture();
     event.preventDefault();
     if (!files.length) {
       setError("Choose at least one file");
@@ -335,7 +367,7 @@ export function UploadFiles({
     setSaving(true);
     setError(undefined);
     try {
-      const response = await fetch(endpoint(repo, "uploads"), {
+      const response = await lifetime.fetch(endpoint(repo, "uploads"), {
         method: "POST",
         headers: {
           Accept: "application/json",
@@ -356,11 +388,14 @@ export function UploadFiles({
           message: message.trim(),
         }),
       });
-      const result = (await response.json()) as ResponseBody;
+      const result = (await lifetime.read(() =>
+        response.json(),
+      )) as ResponseBody;
       if (!response.ok || !result.commit || !result.paths_hex?.length)
         throw new Error(
           result.error?.message ?? "The files could not be committed",
         );
+      lifetime.check();
       window.location.assign(
         commitDestination(repo, branch, result, message, {
           rev: branch,
@@ -369,6 +404,7 @@ export function UploadFiles({
         }),
       );
     } catch (failure) {
+      if (isStaleRequest(failure) || !lifetime.current()) return;
       setError(
         failure instanceof Error
           ? failure.message
@@ -514,22 +550,38 @@ function EditFileForm({
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string>();
   const target = useCommitTarget(repo, branch);
+  const capture = useRequestLifetime({
+    scope: `${repo.id}:${branch}`,
+    route: true,
+    reset: () => {
+      setSaving(false);
+      setError(undefined);
+    },
+  });
   const path = displayHex(pathHex);
 
   async function submit(event: React.FormEvent) {
+    const lifetime = capture();
     event.preventDefault();
     setSaving(true);
     setError(undefined);
     try {
-      const result = await changeContent(repo, csrf, "PATCH", {
-        branch,
-        expected_head: expectedHead,
-        new_branch: proposedBranch(target),
-        expected_blob: expectedBlob,
-        path_hex: pathHex,
-        content,
-        message: message.trim(),
-      });
+      const result = await changeContent(
+        repo,
+        csrf,
+        "PATCH",
+        {
+          branch,
+          expected_head: expectedHead,
+          new_branch: proposedBranch(target),
+          expected_blob: expectedBlob,
+          path_hex: pathHex,
+          content,
+          message: message.trim(),
+        },
+        lifetime,
+      );
+      lifetime.check();
       window.location.assign(
         commitDestination(repo, branch, result, message, {
           rev: branch,
@@ -538,6 +590,7 @@ function EditFileForm({
         }),
       );
     } catch (failure) {
+      if (isStaleRequest(failure) || !lifetime.current()) return;
       setError(
         failure instanceof Error
           ? failure.message
@@ -631,22 +684,38 @@ function DeleteFileForm({
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string>();
   const target = useCommitTarget(repo, branch);
+  const capture = useRequestLifetime({
+    scope: `${repo.id}:${branch}`,
+    route: true,
+    reset: () => {
+      setSaving(false);
+      setError(undefined);
+    },
+  });
   const path = displayHex(pathHex);
 
   async function submit(event: React.FormEvent) {
+    const lifetime = capture();
     event.preventDefault();
     setSaving(true);
     setError(undefined);
     try {
-      const result = await changeContent(repo, csrf, "DELETE", {
-        branch,
-        expected_head: expectedHead,
-        new_branch: proposedBranch(target),
-        expected_blob: expectedBlob,
-        path_hex: pathHex,
-        message: message.trim(),
-      });
+      const result = await changeContent(
+        repo,
+        csrf,
+        "DELETE",
+        {
+          branch,
+          expected_head: expectedHead,
+          new_branch: proposedBranch(target),
+          expected_blob: expectedBlob,
+          path_hex: pathHex,
+          message: message.trim(),
+        },
+        lifetime,
+      );
       const parent = parentHex(pathHex);
+      lifetime.check();
       window.location.assign(
         commitDestination(repo, branch, result, message, {
           rev: branch,
@@ -655,6 +724,7 @@ function DeleteFileForm({
         }),
       );
     } catch (failure) {
+      if (isStaleRequest(failure) || !lifetime.current()) return;
       setError(
         failure instanceof Error
           ? failure.message

@@ -1,3 +1,8 @@
+import {
+  useRequestLifetime,
+  isStaleRequest,
+  type RequestLifetime,
+} from "@/lib/request-lifetime";
 import { KeyIcon } from "@primer/octicons-react";
 import { useState } from "react";
 import { Badge } from "@/components/ui/badge";
@@ -77,7 +82,7 @@ export function PersonalAccessTokensSettingsPanel({
     session.user ? "/api/personal-access-tokens" : null,
   );
   const [name, setName] = useState("GitHub CLI");
-  const [lifetime, setLifetime] = useState("30");
+  const [lifetimeDays, setLifetimeDays] = useState("30");
   const [scopes, setScopes] = useState<string[]>(["repo", "read:org", "gist"]);
   const [created, setCreated] = useState<CreatedToken>();
   const [revealed, setRevealed] = useState(false);
@@ -85,8 +90,23 @@ export function PersonalAccessTokensSettingsPanel({
   const [message, setMessage] = useState<string>();
   const host = window.location.host;
 
-  async function send(method: "POST" | "DELETE", path: string, body?: object) {
-    const response = await fetch(path, {
+  const capture = useRequestLifetime({
+    route: true,
+    reset: () => {
+      setPending(false);
+      setMessage(undefined);
+      setCreated(undefined);
+      setRevealed(false);
+    },
+  });
+
+  async function send(
+    lifetime: RequestLifetime,
+    method: "POST" | "DELETE",
+    path: string,
+    body?: object,
+  ) {
+    const response = await lifetime.fetch(path, {
       method,
       headers: {
         "X-CSRF-Token": session.csrf ?? "",
@@ -105,37 +125,51 @@ export function PersonalAccessTokensSettingsPanel({
   }
 
   async function create() {
+    const lifetime = capture();
     setPending(true);
     setMessage(undefined);
     setCreated(undefined);
     setRevealed(false);
     try {
-      const response = await send("POST", "/api/personal-access-tokens", {
-        name: name.trim(),
-        scopes,
-        expires_in_days: Number(lifetime),
-      });
-      setCreated((await response.json()) as CreatedToken);
+      const response = await send(
+        lifetime,
+        "POST",
+        "/api/personal-access-tokens",
+        {
+          name: name.trim(),
+          scopes,
+          expires_in_days: Number(lifetimeDays),
+        },
+      );
+      const issued = (await lifetime.read(() =>
+        response.json(),
+      )) as CreatedToken;
+      lifetime.check();
+      setCreated(issued);
       tokens.retry();
     } catch (error) {
+      if (isStaleRequest(error) || !lifetime.current()) return;
       setMessage(error instanceof Error ? error.message : String(error));
     } finally {
-      setPending(false);
+      if (lifetime.current()) setPending(false);
     }
   }
 
   async function revoke(token: TokenSummary) {
+    const lifetime = capture();
     setPending(true);
     setMessage(undefined);
     try {
-      await send("DELETE", `/api/personal-access-tokens/${token.id}`);
+      await send(lifetime, "DELETE", `/api/personal-access-tokens/${token.id}`);
+      lifetime.check();
       if (created?.id === token.id) setCreated(undefined);
       setMessage(`Revoked “${token.name}”.`);
       tokens.retry();
     } catch (error) {
+      if (isStaleRequest(error) || !lifetime.current()) return;
       setMessage(error instanceof Error ? error.message : String(error));
     } finally {
-      setPending(false);
+      if (lifetime.current()) setPending(false);
     }
   }
 
@@ -185,8 +219,8 @@ export function PersonalAccessTokensSettingsPanel({
                 <FieldSelect
                   id="personal-token-lifetime"
                   label="Expiration"
-                  value={lifetime}
-                  onValueChange={setLifetime}
+                  value={lifetimeDays}
+                  onValueChange={setLifetimeDays}
                   options={LIFETIMES}
                 />
               </div>

@@ -1,3 +1,4 @@
+import { useRequestLifetime, isStaleRequest } from "@/lib/request-lifetime";
 import { Input } from "@/components/ui/input";
 import { Spinner } from "@/components/ui/spinner";
 import { Button } from "@/components/ui/button";
@@ -257,6 +258,14 @@ export function GitImport({
   const [submitting, setSubmitting] = useState(false);
   const [statusCheck, setStatusCheck] = useState(0);
   const notifiedJob = useRef<string | undefined>(undefined);
+  const captureOwner = useRequestLifetime({
+    scope: intentKey,
+    route: true,
+    reset: () => {
+      setSubmitting(false);
+      setToken("");
+    },
+  });
 
   function remember(id: string) {
     if (id)
@@ -276,16 +285,27 @@ export function GitImport({
     )
       return;
     const controller = new AbortController();
+    const requestOwner = captureOwner(() => !controller.signal.aborted);
     const timer = window.setTimeout(
       () => {
-        void gitImportStatus(jobId, controller.signal, jobOrganization)
+        void gitImportStatus(
+          requestOwner,
+          jobId,
+          controller.signal,
+          jobOrganization,
+        )
           .then((next) => {
-            if (controller.signal.aborted) return;
+            if (!requestOwner.current()) return;
             setError(undefined);
+            requestOwner.check();
             setJob(next);
           })
           .catch((failure: unknown) => {
-            if (!controller.signal.aborted) {
+            if (
+              !controller.signal.aborted &&
+              !isStaleRequest(failure) &&
+              requestOwner.current()
+            ) {
               setError(
                 failure instanceof Error
                   ? failure.message
@@ -388,28 +408,33 @@ export function GitImport({
 
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
+    const requestOwner = captureOwner();
     if (job?.resumable) {
       setSubmitting(true);
       setError(undefined);
       try {
-        setJob(
-          await resumeGitImport(
-            job.id,
-            token || undefined,
-            csrf,
-            lifetime.current.signal,
-            jobOrganization,
-          ),
+        const resumed = await resumeGitImport(
+          requestOwner,
+          job.id,
+          token || undefined,
+          csrf,
+          lifetime.current.signal,
+          jobOrganization,
         );
+        requestOwner.check();
+        setJob(resumed);
       } catch (failure) {
+        if (isStaleRequest(failure) || !requestOwner.current()) return;
         setError(
           failure instanceof Error
             ? failure.message
             : `Could not resume ${operation}`,
         );
       } finally {
-        setToken("");
-        setSubmitting(false);
+        if (requestOwner.current()) {
+          setToken("");
+          setSubmitting(false);
+        }
       }
       return;
     }
@@ -422,28 +447,34 @@ export function GitImport({
         const next =
           frozen.kind === "fork"
             ? await startRepositoryFork(
+                requestOwner,
                 frozen.source,
                 frozen.body,
                 csrf,
                 lifetime.current.signal,
               )
             : await startGitImport(
+                requestOwner,
                 { ...frozen.body, token: token || undefined },
                 csrf,
                 lifetime.current.signal,
                 frozen.organization,
               );
+        requestOwner.check();
         setJob(next);
         setError(undefined);
       } catch (cause) {
+        if (isStaleRequest(cause) || !requestOwner.current()) return;
         setError(
           cause instanceof Error
             ? cause.message
             : "The original import could not be recovered.",
         );
       } finally {
-        setToken("");
-        setSubmitting(false);
+        if (requestOwner.current()) {
+          setToken("");
+          setSubmitting(false);
+        }
       }
       return;
     }
@@ -529,27 +560,33 @@ export function GitImport({
       const next =
         captured.kind === "fork"
           ? await startRepositoryFork(
+              requestOwner,
               captured.source,
               captured.body,
               csrf,
               lifetime.current.signal,
             )
           : await startGitImport(
+              requestOwner,
               { ...captured.body, token: token || undefined },
               csrf,
               lifetime.current.signal,
               captured.organization,
             );
+      requestOwner.check();
       setJob(next);
     } catch (failure) {
+      if (isStaleRequest(failure) || !requestOwner.current()) return;
       setError(
         failure instanceof Error
           ? failure.message
           : `Could not start ${operation}`,
       );
     } finally {
-      setToken("");
-      setSubmitting(false);
+      if (requestOwner.current()) {
+        setToken("");
+        setSubmitting(false);
+      }
     }
   }
 

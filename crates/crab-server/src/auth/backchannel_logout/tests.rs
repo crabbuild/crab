@@ -50,7 +50,7 @@ async fn post(h: &Harness, token: &str) -> reqwest::Response {
 }
 
 #[tokio::test]
-async fn pending_delivery_resumes_after_restart_and_already_logged_out_succeeds() {
+async fn legacy_pending_delivery_requires_review_and_preserves_later_sign_ins() {
     let h = Harness::new(false).await;
     let cookie = h.login().await;
     let claims = claims(&h);
@@ -65,21 +65,24 @@ async fn pending_delivery_resumes_after_restart_and_already_logged_out_succeeds(
         ".crab/http-server/v1/logout-replays/{}",
         hasher.finalize().to_hex()
     ));
-    root.store.create_strict(&path,bytes::Bytes::from(json!({"token_digest":blake3::hash(token.as_bytes()).to_hex().to_string(),"expires_at":claims["exp"],"completed":false}).to_string())).await.unwrap();
-    assert_eq!(post(&h, &token).await.status(), StatusCode::OK);
-    assert_eq!(
-        h.json("/api/session", &cookie).await["authenticated"],
-        false
-    );
-    let (body, _) = root.store.get_with_etag_bounded(&path, 1024).await.unwrap();
-    assert_eq!(
-        serde_json::from_slice::<Value>(&body).unwrap()["completed"],
-        true
-    );
-    assert_eq!(
-        post(&h, &signed(&h, &self::claims(&h))).await.status(),
-        StatusCode::OK
-    );
+    root.store.create_strict(&path, bytes::Bytes::from(json!({"token_digest":blake3::hash(token.as_bytes()).to_hex().to_string(),"expires_at":claims["exp"],"completed":false}).to_string())).await.unwrap();
+    let auth = h.server.auth.as_ref().unwrap();
+    root.store
+        .delete(&root.path(".crab/http-server/v1/auth/security-audit/sessions-v2"))
+        .await
+        .unwrap();
+    for _ in 0..100 {
+        if auth.prepare_account_audit().await.unwrap()
+            == crate::auth::accounts::audit::Preparation::Ready
+        {
+            break;
+        }
+    }
+    assert_eq!(post(&h, &token).await.status(), StatusCode::CONFLICT);
+    assert_eq!(h.json("/api/session", &cookie).await["authenticated"], true);
+    let later = h.login().await;
+    assert_eq!(post(&h, &token).await.status(), StatusCode::CONFLICT);
+    assert_eq!(h.json("/api/session", &later).await["authenticated"], true);
     h.close().await;
 }
 
@@ -88,6 +91,9 @@ async fn logout_revokes_all_sessions_and_completed_replay_preserves_new_login() 
     let h = Harness::new(false).await;
     let first = h.login().await;
     let second = h.login().await;
+    *h.provider.mode.lock().await = "member".into();
+    let unrelated = h.login().await;
+    *h.provider.mode.lock().await = "valid".into();
     let session = h.json("/api/session", &first).await;
     let issued = h
         .http
@@ -139,6 +145,11 @@ async fn logout_revokes_all_sessions_and_completed_replay_preserves_new_login() 
             .status(),
         StatusCode::UNAUTHORIZED
     );
+    assert_eq!(
+        h.json("/api/session", &unrelated).await["authenticated"],
+        true
+    );
+    h.drain_account_audit().await;
     let fresh = h.login().await;
     assert_eq!(post(&h, &token).await.status(), StatusCode::OK);
     assert_eq!(h.json("/api/session", &fresh).await["authenticated"], true);
@@ -186,6 +197,7 @@ async fn invalid_claims_do_not_revoke_and_jti_cannot_be_reused() {
         post(&h, &signed(&h, &original)).await.status(),
         StatusCode::OK
     );
+    h.drain_account_audit().await;
     let fresh = h.login().await;
     original["iat"] = json!(original["iat"].as_u64().unwrap() - 1);
     assert_eq!(

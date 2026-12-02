@@ -20,11 +20,37 @@ pub(crate) enum Initiator {
     // The source authenticates this event's target issuer; no duplicate issuer
     // string can disagree with that identity or exhaust negative-event capacity.
     Provisioning,
+    SignIn,
+    Browser { sign_in_id: Uuid },
+    ProviderLogout { delivery_id: Uuid },
+    SessionMaintenance,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum Change {
+    SessionFence,
+    SessionIssued {
+        sign_in_id: Uuid,
+        account_revision: u64,
+        session_generation: u64,
+    },
+    GitIssued {
+        sign_in_id: Uuid,
+        account_revision: u64,
+        session_generation: u64,
+        credential_id: Uuid,
+        repository_id: Uuid,
+        access: crate::RepositoryAccess,
+        close_related_issues: bool,
+    },
+    GitBatchFenced {
+        sign_in_id: Uuid,
+        credential_ids: Vec<Uuid>,
+    },
+    SessionRevoked {
+        sign_in_id: Uuid,
+    },
     OperatorHold {
         before: bool,
         after: bool,
@@ -52,6 +78,8 @@ pub(crate) struct Delta {
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Source {
     Account,
+    IdentitySessions,
+    Session,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -81,6 +109,63 @@ impl Event {
                             && old.version < after.version
                             && old.active != after.active
                     })
+            }
+            (
+                Source::IdentitySessions,
+                Initiator::ProviderLogout { delivery_id },
+                Change::SessionFence,
+            ) => !delivery_id.is_nil(),
+            (Source::Session, Initiator::SignIn, Change::SessionIssued { sign_in_id, .. }) => {
+                !sign_in_id.is_nil()
+            }
+            (
+                Source::Session,
+                Initiator::Browser { sign_in_id: actor },
+                Change::GitIssued {
+                    sign_in_id,
+                    credential_id,
+                    repository_id,
+                    access,
+                    close_related_issues,
+                    ..
+                },
+            ) => {
+                !sign_in_id.is_nil()
+                    && actor == sign_in_id
+                    && !credential_id.is_nil()
+                    && !repository_id.is_nil()
+                    && matches!(
+                        access,
+                        crate::RepositoryAccess::Read | crate::RepositoryAccess::Write
+                    )
+                    && (!close_related_issues || *access == crate::RepositoryAccess::Write)
+            }
+            (
+                Source::Session,
+                Initiator::Browser { sign_in_id: actor },
+                Change::GitBatchFenced {
+                    sign_in_id,
+                    credential_ids,
+                },
+            ) => {
+                !sign_in_id.is_nil()
+                    && actor == sign_in_id
+                    && credential_ids.len() <= 10
+                    && credential_ids.iter().all(|id| !id.is_nil())
+                    && credential_ids
+                        .iter()
+                        .collect::<std::collections::HashSet<_>>()
+                        .len()
+                        == credential_ids.len()
+            }
+            (Source::Session, initiator, Change::SessionRevoked { sign_in_id }) => {
+                !sign_in_id.is_nil()
+                    && match initiator {
+                        Initiator::Browser { sign_in_id: actor } => actor == sign_in_id,
+                        Initiator::ProviderLogout { delivery_id } => !delivery_id.is_nil(),
+                        Initiator::SessionMaintenance => true,
+                        _ => false,
+                    }
             }
             _ => false,
         };

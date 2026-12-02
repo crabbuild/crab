@@ -1,3 +1,4 @@
+import { useRequestLifetime } from "@/lib/request-lifetime";
 import { FieldSelect } from "@/components/ui/field-select";
 import { useEffect, useRef, useState } from "react";
 import { ClockIcon } from "@primer/octicons-react";
@@ -89,6 +90,13 @@ export function AutoMerge({
   const [message, setMessage] = useState("");
   const [missing, setMissing] = useState(false);
   const save = useMutation(csrf, repo);
+  const capture = useRequestLifetime({
+    scope: url,
+    reset: () => {
+      setStatus(undefined);
+      setMissing(false);
+    },
+  });
   const submission = useSubmission();
   const value = status ?? initial.data;
   const queueMethod = value?.queue_method ?? "merge_commit";
@@ -108,17 +116,23 @@ export function AutoMerge({
   useEffect(() => {
     if (!active || save.pending) return;
     const controller = new AbortController();
+    const operation = capture(() => !controller.signal.aborted);
     let timer: ReturnType<typeof setTimeout>;
     async function poll() {
       try {
-        const response = await request<Status>(url, controller.signal);
-        if (!controller.signal.aborted && response.data)
-          setStatus(response.data);
+        const response = await request<Status>(
+          url,
+          controller.signal,
+          repo.id,
+          undefined,
+          undefined,
+          operation.current,
+        );
+        if (operation.current() && response.data) setStatus(response.data);
       } catch {
         // Keep the last observed state during a failed refresh.
       } finally {
-        if (!controller.signal.aborted)
-          timer = setTimeout(() => void poll(), 3000);
+        if (operation.current()) timer = setTimeout(() => void poll(), 3000);
       }
     }
     timer = setTimeout(() => void poll(), 3000);
@@ -126,7 +140,7 @@ export function AutoMerge({
       controller.abort();
       clearTimeout(timer);
     };
-  }, [active, save.pending, url]);
+  }, [active, save.pending, url, capture]);
 
   const refreshState =
     scheduled &&
@@ -146,8 +160,10 @@ export function AutoMerge({
   }, [refresh, refreshState]);
 
   async function change(action: "PUT" | "DELETE", input: object) {
+    const operation = capture();
     setMissing(false);
     const result = await save.run<Status | null>(url, action, input);
+    if (!operation.current()) return;
     setMissing(result === null);
     if (result) {
       setStatus(result);

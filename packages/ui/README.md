@@ -139,6 +139,13 @@ a member manually through the existing versioned member update; provider group
 removal then leaves that independent manual source intact. Source pages report
 pending/errors rather than infer success from provider configuration.
 
+Request lifetimes track the current browser sign-in separately from saved draft
+ownership. A response from an earlier account, sign-in, target or disposed editor
+cannot refresh the new session, navigate the current page or display a credential.
+Saved drafts and uncertain commands remain bound to the original account; a new
+sign-in does not rename or automatically replay them. Ignoring an old response
+does not cancel a server-side effect or prove that its command was rejected.
+
 ## Design system
 
 `src/styles/globals.css` owns the theme for both product CSS and Tailwind/shadcn

@@ -350,6 +350,7 @@ async fn establish_session(
     let token = CsrfToken::new_random_len(32);
     let session_key = key(token.secret());
     let session = Arc::new(Session {
+        sign_in_id: uuid::Uuid::new_v4(),
         groups,
         identity,
         csrf: CsrfToken::new_random_len(32).secret().clone(),
@@ -609,6 +610,7 @@ pub(crate) struct SessionIdentity {
 #[cfg_attr(test, derive(ts_rs::TS))]
 #[cfg_attr(test, ts(rename = "Session"))]
 pub(crate) struct SessionResponse {
+    sign_in_id: Option<uuid::Uuid>,
     authenticated: bool,
     mode: SessionMode,
     user: Option<SessionIdentity>,
@@ -651,6 +653,7 @@ pub(crate) async fn session(
     };
     let value = if principal.is_local() {
         SessionResponse {
+            sign_in_id: None,
             authenticated: true,
             mode: SessionMode::Local,
             user: None,
@@ -660,6 +663,7 @@ pub(crate) async fn session(
         }
     } else if let Some(session) = principal.user_session() {
         SessionResponse {
+            sign_in_id: Some(session.sign_in_id),
             authenticated: true,
             mode,
             // Keep the HTTP projection explicit so future private identity
@@ -675,6 +679,7 @@ pub(crate) async fn session(
         }
     } else {
         SessionResponse {
+            sign_in_id: None,
             authenticated: false,
             mode,
             user: None,

@@ -205,11 +205,20 @@ impl Harness {
             .await
             .unwrap();
         let auth = self.server.auth.as_ref().unwrap();
+        let mut acknowledged_in_sweep = 0;
+        let mut observed_boundary = false;
         for _ in 0..100 {
             let progress = auth.reconcile_account_audit(cells.as_ref()).await.unwrap();
             assert_eq!(progress.failed, 0);
-            if progress.sweep_complete && progress.acknowledged == 0 {
-                return;
+            acknowledged_in_sweep += progress.acknowledged;
+            if progress.sweep_complete {
+                if observed_boundary && acknowledged_in_sweep == 0 {
+                    return;
+                }
+                // An existing cursor may start mid-sweep. Only a whole
+                // subsequently observed idle sweep proves this fixture drained.
+                observed_boundary = true;
+                acknowledged_in_sweep = 0;
             }
         }
         panic!("account security audit fixture did not drain");
@@ -606,6 +615,30 @@ impl Harness {
             .initialize(repository.id)
             .await
             .unwrap();
+        if let Some(auth) = &auth {
+            use crate::cells::{Address, directory::security_audit};
+            cells.client.initialize(Address::Directory).await.unwrap();
+            cells
+                .client
+                .command::<security_audit::Prepare>(
+                    Address::Directory,
+                    crate::app::mutation_identity().unwrap(),
+                    (),
+                )
+                .await
+                .unwrap();
+            for frame in 0..100 {
+                if serde_json::to_value(auth.prepare_account_audit().await.unwrap()).unwrap()["state"]
+                    == "ready"
+                {
+                    break;
+                }
+                assert!(
+                    frame < 99,
+                    "fresh authentication preparation did not finish"
+                );
+            }
+        }
         let server = Arc::new({
             let mut server = Server::for_test(
                 BTreeMap::from([(("team".into(), "private".into()), repository)]).into(),
@@ -785,6 +818,9 @@ impl Harness {
             .to_str()
             .unwrap();
         assert!(full.contains("HttpOnly; SameSite=Lax"));
+        // Most HTTP cases begin after normal event delivery. Backpressure tests
+        // use start_login and the raw callback to retain the actual pending event.
+        self.drain_account_audit().await;
         cookie_pair(&response, "crab_session")
     }
 

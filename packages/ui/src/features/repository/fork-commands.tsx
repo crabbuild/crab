@@ -1,3 +1,4 @@
+import { RequestIdentity } from "@/lib/request-lifetime";
 import {
   createContext,
   useContext,
@@ -9,7 +10,7 @@ import {
 } from "react";
 import { Button } from "@/components/ui/button";
 import { useMutation } from "@/components/discussion/mutations";
-import { endpoint, RequestIdentity, type Repository } from "@/lib/api";
+import { endpoint, type Repository } from "@/lib/api";
 import { forkJournal, type ForkIntent, type ForkUpdate } from "./fork-journal";
 
 interface Commands {

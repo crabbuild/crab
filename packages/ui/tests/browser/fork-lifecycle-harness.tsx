@@ -5,7 +5,8 @@ import {
   ForkCommandsProvider,
   useForkCommands,
 } from "@/features/repository/fork-commands";
-import { RequestIdentity, type Repository } from "@/lib/api";
+import type { Repository } from "@/lib/api";
+import { RequestIdentity } from "@/lib/request-lifetime";
 
 export function mount(
   kind: "mutation" | "fork",

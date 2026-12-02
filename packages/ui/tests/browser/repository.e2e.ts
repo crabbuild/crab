@@ -5537,3 +5537,55 @@ test("repository reads discard the previous account's permissions when the sessi
     page.getByRole("button", { name: "Edit repository details", exact: true }),
   ).toHaveCount(0);
 });
+
+test("a delayed branch creation cannot navigate a surviving repository view after leaving and returning", async ({
+  page,
+}) => {
+  let finish = () => {};
+  let effects = 0;
+  let completed = false;
+  await page.route("**/api/repos/team/project/branches?", async (route) => {
+    if (route.request().method() !== "POST") return route.fallback();
+    const body = route.request().postDataJSON();
+    effects += 1;
+    await new Promise<void>((resolve) => {
+      finish = resolve;
+    });
+    await route.fulfill({
+      json: { branch: `refs/heads/${body.name}`, commit: oid },
+    });
+    completed = true;
+  });
+  await page.goto("/team/project");
+  await page.getByRole("button", { name: /^Switch branches or tags/ }).click();
+  const dialog = page.getByRole("dialog", {
+    name: "Switch branches/tags",
+    exact: true,
+  });
+  await dialog
+    .getByRole("textbox", { name: "Filter branches", exact: true })
+    .fill("held-browser");
+  await dialog
+    .getByRole("button", {
+      name: "Create branch: held-browser from 'main'",
+      exact: true,
+    })
+    .click();
+  await expect.poll(() => effects).toBe(1);
+  await page.keyboard.press("Escape");
+  const navigation = page.getByRole("navigation", {
+    name: "Repository",
+    exact: true,
+  });
+  await navigation.getByRole("link", { name: "Issues", exact: true }).click();
+  await expect(page).toHaveURL(/\/issues$/);
+  await navigation.getByRole("link", { name: "Code", exact: true }).click();
+  await expect(page).toHaveURL("/team/project");
+  finish();
+  await expect.poll(() => completed).toBe(true);
+  await expect(page).toHaveURL("/team/project");
+  await expect(
+    page.getByRole("button", { name: /^Switch branches or tags/ }),
+  ).toHaveText("main");
+  expect(effects).toBe(1);
+});

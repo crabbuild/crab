@@ -1,3 +1,7 @@
+import {
+  useRequestLifetime,
+  type RequestSessionOwner,
+} from "@/lib/request-lifetime";
 import { Disclosure } from "@/components/ui/collapsible";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useMutation } from "@/components/discussion/mutations";
@@ -40,10 +44,15 @@ type Resolution =
       intent: ProvisioningRetryIntent;
       acknowledgement: TeamProvisioningRetryOutcome;
     };
-export function useTeamCommands(csrf: string, account: string | null) {
-  const mutation = useMutation(csrf, null);
+export function useTeamCommands(
+  csrf: string,
+  account: string | null,
+  session?: RequestSessionOwner,
+) {
+  const mutation = useMutation(csrf, null, session);
+  const capture = useRequestLifetime({ session });
   const current = useRef<TeamIntent | null>(null);
-  const busy = useRef(false);
+  const busy = useRef<ReturnType<typeof capture> | null>(null);
   const [intent, setIntent] = useState<TeamIntent | null>(null);
   const [resolved, setResolved] = useState<Resolution>();
   const [failure, setFailure] = useState<TeamIntent>();
@@ -112,12 +121,13 @@ export function useTeamCommands(csrf: string, account: string | null) {
   }, [intent]);
   async function send(captured: TeamIntent, cancel: boolean) {
     if (
-      busy.current ||
+      busy.current?.current() ||
       captured.account !== activeAccount.current ||
       (cancel && !isNativeTeamIntent(captured))
     )
       return;
-    busy.current = true;
+    const lifetime = capture();
+    busy.current = lifetime;
     setInvalid(false);
     setReconciling(false);
     try {
@@ -136,7 +146,12 @@ export function useTeamCommands(csrf: string, account: string | null) {
             current: () => captured.account === activeAccount.current,
           },
         );
-        if (!value || captured.account !== activeAccount.current) return;
+        if (
+          !value ||
+          !lifetime.current() ||
+          captured.account !== activeAccount.current
+        )
+          return;
         if (
           !["applied", "pending", "superseded"].includes(value.state) ||
           value.target?.group !== captured.body.group ||
@@ -168,7 +183,12 @@ export function useTeamCommands(csrf: string, account: string | null) {
             current: () => captured.account === activeAccount.current,
           },
         );
-        if (!value || captured.account !== activeAccount.current) return;
+        if (
+          !value ||
+          !lifetime.current() ||
+          captured.account !== activeAccount.current
+        )
+          return;
         if (!["applied", "no_effect"].includes(value.state)) {
           setInvalid(true);
           return;
@@ -184,7 +204,12 @@ export function useTeamCommands(csrf: string, account: string | null) {
           "POST",
           captured.body,
         );
-        if (!value || captured.account !== activeAccount.current) return;
+        if (
+          !value ||
+          !lifetime.current() ||
+          captured.account !== activeAccount.current
+        )
+          return;
         const { command, request_id } = captured.body;
         const target =
           command.kind === "create"
@@ -227,11 +252,12 @@ export function useTeamCommands(csrf: string, account: string | null) {
           : "Team recovery storage is unavailable.",
       );
     } finally {
-      busy.current = false;
+      if (busy.current === lifetime) busy.current = null;
     }
   }
   async function start(captured: TeamIntent) {
-    if (!account || current.current || busy.current || storageError) return;
+    if (!account || current.current || busy.current?.current() || storageError)
+      return;
     // Keep inputs exportable if checkpoint storage fails; send still saves
     // the immutable record before any HTTP can begin.
     current.current = captured;
@@ -247,7 +273,7 @@ export function useTeamCommands(csrf: string, account: string | null) {
     label: string,
     draft?: TeamDraftCheckpoint,
   ) {
-    if (!account || current.current || busy.current || storageError)
+    if (!account || current.current || busy.current?.current() || storageError)
       return Promise.resolve(undefined);
     const captured: NativeTeamIntent = {
       account,

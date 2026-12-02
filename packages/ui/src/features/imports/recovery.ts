@@ -2,11 +2,10 @@ import {
   type GitImportInput,
   type GitImportJob,
   type Repository,
-  startRepositoryFork,
+  type RepositoryForkInput,
 } from "@/lib/api";
 import { parseGitRepository } from "./source";
 
-type ForkInput = Parameters<typeof startRepositoryFork>[1];
 export type ImportIntent = {
   format: 1;
   account: string;
@@ -16,7 +15,7 @@ export type ImportIntent = {
   | {
       kind: "fork";
       source: Pick<Repository, "id" | "owner" | "name">;
-      body: ForkInput;
+      body: RepositoryForkInput;
     }
 );
 type RecoveryRecord = {

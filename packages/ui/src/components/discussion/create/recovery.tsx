@@ -1,5 +1,6 @@
+import { RequestIdentity } from "@/lib/request-lifetime";
 import { useContext, useEffect, useRef, useState } from "react";
-import { RequestIdentity, endpoint } from "@/lib/api";
+import { endpoint } from "@/lib/api";
 import { repoHref } from "@/lib/repository-route";
 import { Button } from "@/components/ui/button";
 import { Link } from "@/components/navigation/link";

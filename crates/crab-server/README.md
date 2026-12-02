@@ -610,14 +610,20 @@ branch/blob conflicts authoritative.
 
 ### Account security audit preparation
 
-Stop old account writers before this persistent-format upgrade. Initialize/migrate
+Stop all old authentication writers before this persistent-format upgrade. Remove
+TTL rules for sessions, identity markers and Git children first; retain them until
+exact audit acknowledgement and cleanup. Initialize/migrate
 Directory, then run `cells prepare-security-audit` and
 `accounts prepare-security-audit` through private mTLS management. The latter
 converts legacy account objects in restartable eight-record frames, preserving
 revision and independent operator/managed holds. It creates no historical events
 and cannot recover qualified identities from old hashed keys. Such records remain
 unbound until a future qualified mutation binds the same object. Serving reads
-accept only AccountV2; they do not migrate legacy records.
+accept only AccountV3, MarkerV2 and the new static session/Git formats; they do
+not migrate legacy records. New session/Git issuance and provider logout effects
+require completed source preparation. The same command explicitly prepares sessions, Git
+children and provider replay records in bounded resumable frames. Preparation
+retains valid old parent/marker authority and does not reactivate orphan children.
 
 Operator hold and managed lifecycle changes retain compact security events in the
 same account CAS as the credential fence. Background reconciliation publishes them
@@ -629,9 +635,15 @@ bounded frame), or `cells security-audit-status` to inspect preparation/delivery
 `cells export-security-audit` streams every page as JSON; `--csv` protects formula
 cells, and paired `--issuer`/`--subject` flags filter an exact qualified target.
 The export captures a recorded-sequence bound, so later outbox deliveries belong
-to a subsequent export. The scope currently covers account-state events only;
-session/Git/PAT/S3 issuance, provider logout, sign-in outcomes and deploy-token
-events remain separate work. New provider/process qualification is still required.
+to a subsequent export. The scope covers account changes, session activation/revocation, Git issuance and
+batch fences, and identity-session fences from verified provider logout.
+Git issuance records the exact repository UUID/access/close-issue scope, using
+opaque credential/sign-in IDs. PAT/S3 issuance, rejected sign-in outcomes and
+deploy-token events remain separate work. Provider/process qualification of the
+new credential formats is still required. For authenticated native/team/container
+installs, run both commands before public ingress and run `team-preflight` to
+verify sink/source readiness. Container entrypoint does not migrate authentication
+state automatically; local-trust containers have no human credential preparation.
 
 ## SSO and repository access
 

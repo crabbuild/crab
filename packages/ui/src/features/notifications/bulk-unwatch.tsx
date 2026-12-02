@@ -1,3 +1,8 @@
+import {
+  useRequestLifetime,
+  isStaleRequest,
+  type RequestLifetime,
+} from "@/lib/request-lifetime";
 import { FieldSelect } from "@/components/ui/field-select";
 import { useEffect, useId, useRef, useState } from "react";
 import { useMutation } from "@/components/discussion/mutations";
@@ -26,14 +31,23 @@ type Progress = {
   remaining: Selection[];
 };
 
-async function ownerWatches(owner: string, signal: AbortSignal) {
+async function ownerWatches(
+  owner: string,
+  signal: AbortSignal,
+  operation: RequestLifetime,
+) {
   const rows = new Map<string, Selection>();
   const query = new URLSearchParams({ owner, limit: "50" });
   do {
     const { data } = await request<WatchPage>(
       `/api/notifications/watched?${query}`,
       signal,
+      undefined,
+      undefined,
+      undefined,
+      operation.current,
     );
+    operation.check();
     for (const { repository, preference } of data.items)
       rows.set(repository.id, {
         id: repository.id,
@@ -65,18 +79,27 @@ export function BulkUnwatch({
   >();
   const [progress, setProgress] = useState<Progress>();
   const [running, setRunning] = useState(false);
-  const submitting = useRef(false);
+  const submitting = useRef<RequestLifetime | null>(null);
   const ownerId = useId();
   const mutation = useMutation(csrf, null);
+  const capture = useRequestLifetime({
+    scope: JSON.stringify([owner, open, attempt]),
+    route: true,
+    reset: () => {
+      submitting.current = null;
+      setRunning(false);
+    },
+  });
   useEffect(() => {
     if (!open || !owner) return;
     const controller = new AbortController();
-    ownerWatches(owner, controller.signal).then(
+    const operation = capture(() => !controller.signal.aborted);
+    ownerWatches(owner, controller.signal, operation).then(
       (items) => {
-        if (!controller.signal.aborted) setPreview({ owner, attempt, items });
+        if (operation.current()) setPreview({ owner, attempt, items });
       },
       (error: unknown) => {
-        if (!controller.signal.aborted)
+        if (!isStaleRequest(error) && operation.current())
           setPreview({
             owner,
             attempt,
@@ -86,7 +109,7 @@ export function BulkUnwatch({
       },
     );
     return () => controller.abort();
-  }, [open, owner, attempt]);
+  }, [open, owner, attempt, capture]);
   const reviewed =
     preview?.owner === owner && preview.attempt === attempt
       ? preview
@@ -94,8 +117,9 @@ export function BulkUnwatch({
   const pending = progress?.remaining ?? reviewed?.items ?? [];
 
   async function apply() {
-    if (submitting.current || !pending.length) return;
-    submitting.current = true;
+    if (submitting.current?.current() || !pending.length) return;
+    const operation = capture();
+    submitting.current = operation;
     setRunning(true);
     const totals = {
       unwatched: progress?.unwatched ?? 0,
@@ -111,6 +135,7 @@ export function BulkUnwatch({
           "POST",
           { owner, items },
         );
+        if (!operation.current()) return;
         if (!reply) {
           totals.remaining.push(...pending.slice(offset));
           break;
@@ -125,9 +150,11 @@ export function BulkUnwatch({
         }
       }
     } finally {
-      setProgress(totals);
-      submitting.current = false;
-      setRunning(false);
+      if (submitting.current === operation) submitting.current = null;
+      if (operation.current()) {
+        setProgress(totals);
+        setRunning(false);
+      }
     }
   }
 
@@ -135,7 +162,7 @@ export function BulkUnwatch({
     <Dialog
       open={open}
       onOpenChange={(next) => {
-        if (submitting.current) return;
+        if (submitting.current?.current()) return;
         setOpen(next);
         if (next) {
           setOwner(owners.length === 1 ? owners[0] : "");

@@ -7,7 +7,8 @@ use tokio::process::Command;
 use uuid::Uuid;
 
 use super::process::{
-    ProcessFixture, get_session, git, git_authenticated, login, provision, run, stop,
+    ProcessFixture, get_session, git, git_authenticated, issue_git_token, login, provision, run,
+    stop,
 };
 use crate::tests::{git::success as local_git, http::github_workflow_request};
 
@@ -152,16 +153,10 @@ async fn rustfs_protected_pull_enforces_exact_review_and_app_check_then_recovers
     }
     let alice = BrowserSession::new(client, repository, a).await;
     let author_mode = fixture.provider.mode.lock().await.clone();
-    let token = json_response(
+    let token = issue_git_token(
         alice
-            .write(
-                a,
-                Method::POST,
-                "/api/git-token",
-                json!({"owner":"team","repository":"private","access":"write"}),
-            )
-            .await,
-        StatusCode::OK,
+            .request(a, Method::POST, "/api/git-token")
+            .json(&json!({"owner":"team","repository":"private","access":"write"})),
     )
     .await;
     let token = token["token"].as_str().unwrap();

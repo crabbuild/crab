@@ -1,3 +1,10 @@
+import {
+  RequestIdentity,
+  RequestSession,
+  useRequestSession,
+  useRequestLifetime,
+  isStaleRequest,
+} from "@/lib/request-lifetime";
 import { GlobeIcon, PersonIcon, RepoIcon } from "@primer/octicons-react";
 import {
   ForkCommandsProvider,
@@ -52,13 +59,7 @@ import {
   DiscussionCsrf,
   DiscussionRepository,
 } from "@/components/discussion/repository-context";
-import {
-  navigate,
-  RequestIdentity,
-  useLocation,
-  useRequest,
-  type Repository,
-} from "@/lib/api";
+import { navigate, useLocation, useRequest, type Repository } from "@/lib/api";
 import {
   codeThemeChoices,
   codeThemeFrom,
@@ -254,6 +255,11 @@ export function App() {
       : session.data.user
         ? JSON.stringify([session.data.user.issuer, session.data.user.subject])
         : null;
+  const transportSession = useRequestSession(
+    teamAccount,
+    session.data?.sign_in_id ?? null,
+  );
+  const captureSession = useRequestLifetime({ session: transportSession });
   // The organization page and the global header share one read of the
   // organization, so the header can name it like GitHub's breadcrumb.
   const organizationPage =
@@ -269,7 +275,7 @@ export function App() {
     authenticated && organizationEndpoint ? organizationEndpoint : null,
     undefined,
     undefined,
-    { identity: teamAccount },
+    { identity: teamAccount, session: transportSession },
   );
   const viewedOrganization = organizationView.data?.organization;
   useLayoutEffect(() => {
@@ -277,15 +283,22 @@ export function App() {
       document.getElementById("main")?.focus();
   }, [location, authenticated]);
   const importAccount = teamAccount ?? "local";
-  const teamCommands = useTeamCommands(session.data?.csrf ?? "", teamAccount);
+  const teamCommands = useTeamCommands(
+    session.data?.csrf ?? "",
+    teamAccount,
+    transportSession,
+  );
   const [signingOut, setSigningOut] = useState(false);
   const [sessionError, setSessionError] = useState<string>();
   const [avatarState, setAvatarState] = useState<{
     account: string | null;
     avatar: AvatarConfig | null;
+    session: string;
   }>();
   const currentAvatar =
-    avatarState && avatarState.account === teamAccount
+    avatarState &&
+    avatarState.account === teamAccount &&
+    avatarState.session === transportSession.key
       ? avatarState.avatar
       : (session.data?.avatar ?? null);
   useEffect(() => {
@@ -299,7 +312,7 @@ export function App() {
       : null,
     undefined,
     undefined,
-    { identity: teamAccount },
+    { identity: teamAccount, session: transportSession },
   );
   const [importedRepository, setImportedRepository] =
     useState<Pick<Repository, "owner" | "name">>();
@@ -313,21 +326,24 @@ export function App() {
       : null,
     undefined,
     undefined,
-    { identity: teamAccount },
+    { identity: teamAccount, session: transportSession },
   );
   async function signOut() {
+    const lifetime = captureSession();
     setSigningOut(true);
     setSessionError(undefined);
     try {
-      const response = await fetch("/auth/logout", {
+      const response = await lifetime.fetch("/auth/logout", {
         method: "POST",
         headers: { "X-CSRF-Token": session.data?.csrf ?? "" },
       });
       if (!response.ok)
         throw new Error("Sign-out failed. Reload and try again.");
+      lifetime.check();
       // A full reload disposes all repository content held by the previous session.
       window.location.assign("/");
     } catch (error) {
+      if (isStaleRequest(error) || !lifetime.current()) return;
       setSessionError(
         error instanceof Error ? error.message : "Sign-out failed",
       );
@@ -359,7 +375,7 @@ export function App() {
       : null,
     undefined,
     undefined,
-    { identity: teamAccount },
+    { identity: teamAccount, session: transportSession },
   ).data;
   const repositoryOrganization = repositoryOwnership?.organization;
   const publicView =
@@ -476,389 +492,400 @@ export function App() {
       value={{ theme, setTheme, codeTheme, setCodeTheme: selectCodeTheme }}
     >
       <RequestIdentity value={teamAccount}>
-        <ForkCommandsProvider
-          key={teamAccount}
-          account={teamAccount}
-          csrf={session.data?.csrf ?? ""}
-        >
-          <ProjectCommandsProvider
-            csrf={session.data?.csrf ?? ""}
+        <RequestSession value={transportSession}>
+          <ForkCommandsProvider
+            key={transportSession.key}
             account={teamAccount}
+            csrf={session.data?.csrf ?? ""}
           >
-            <div className="app-shell" key={teamAccount}>
-              <a className="skip-link" href="#main">
-                Skip to content
-              </a>
-              <GlobalHeader
-                session={session.data}
-                avatar={currentAvatar}
-                url={url}
-                repo={repo}
-                repositoryOrganization={repositoryOrganization}
-                viewedOrganization={viewedOrganization}
-                discussionCodeTheme={{
-                  theme: resolved,
-                  codeThemes: codeThemeChoices[codeTheme].themes,
-                }}
-                contextLabel={
-                  viewedOrganization
-                    ? viewedOrganization.name
-                    : organizations || newOrganization
-                      ? "Organizations"
-                      : homeDashboard
-                        ? "Dashboard"
-                        : profileSettings
-                          ? "Settings"
-                          : projectWorkspace
-                            ? "Projects"
-                            : allRepositories ||
-                                personalRepositories ||
-                                publicRepositories
-                              ? "Repositories"
-                              : "Dashboard"
-                }
-                contextHref={
-                  viewedOrganization
-                    ? organizationHref(viewedOrganization)
-                    : organizations || newOrganization
-                      ? "/-/organizations"
-                      : homeDashboard
-                        ? "/"
-                        : profileSettings
-                          ? "/-/settings"
-                          : projectWorkspace
-                            ? `/-/organizations/${projectWorkspace}/projects`
-                            : allRepositories ||
-                                personalRepositories ||
-                                publicRepositories
-                              ? "/-/repositories"
-                              : "/"
-                }
-                notificationsActive={notifications}
-                theme={theme}
-                setTheme={setTheme}
-                signingOut={signingOut}
-                onSignOut={() => void signOut()}
-                catalogRepositories={catalog.data?.repositories ?? []}
-              />
-              <main id="main" tabIndex={-1}>
-                <ForkRecovery />
-                <DiscussionRecovery csrf={session.data?.csrf ?? ""} />
-                <TeamDraftRecovery
-                  key={`team-drafts:${teamAccount}`}
-                  account={teamAccount}
-                />
-                <ProjectDraftRecovery
-                  key={`project-drafts:${teamAccount}`}
-                  account={teamAccount}
-                  repositories={
-                    repositoryCatalog.data?.repositories ??
-                    catalog.data?.repositories ??
-                    []
+            <ProjectCommandsProvider
+              csrf={session.data?.csrf ?? ""}
+              account={teamAccount}
+            >
+              <div className="app-shell" key={teamAccount}>
+                <a className="skip-link" href="#main">
+                  Skip to content
+                </a>
+                <GlobalHeader
+                  session={session.data}
+                  avatar={currentAvatar}
+                  url={url}
+                  repo={repo}
+                  repositoryOrganization={repositoryOrganization}
+                  viewedOrganization={viewedOrganization}
+                  discussionCodeTheme={{
+                    theme: resolved,
+                    codeThemes: codeThemeChoices[codeTheme].themes,
+                  }}
+                  contextLabel={
+                    viewedOrganization
+                      ? viewedOrganization.name
+                      : organizations || newOrganization
+                        ? "Organizations"
+                        : homeDashboard
+                          ? "Dashboard"
+                          : profileSettings
+                            ? "Settings"
+                            : projectWorkspace
+                              ? "Projects"
+                              : allRepositories ||
+                                  personalRepositories ||
+                                  publicRepositories
+                                ? "Repositories"
+                                : "Dashboard"
                   }
+                  contextHref={
+                    viewedOrganization
+                      ? organizationHref(viewedOrganization)
+                      : organizations || newOrganization
+                        ? "/-/organizations"
+                        : homeDashboard
+                          ? "/"
+                          : profileSettings
+                            ? "/-/settings"
+                            : projectWorkspace
+                              ? `/-/organizations/${projectWorkspace}/projects`
+                              : allRepositories ||
+                                  personalRepositories ||
+                                  publicRepositories
+                                ? "/-/repositories"
+                                : "/"
+                  }
+                  notificationsActive={notifications}
+                  theme={theme}
+                  setTheme={setTheme}
+                  signingOut={signingOut}
+                  onSignOut={() => void signOut()}
+                  catalogRepositories={catalog.data?.repositories ?? []}
                 />
-                {(teamCommands.intent ||
-                  teamCommands.failure ||
-                  teamCommands.resolved ||
-                  teamCommands.storageError) && (
-                  <div className="mx-auto w-full max-w-6xl px-4 pt-5 sm:px-8">
-                    <TeamFeedback commands={teamCommands} />
-                  </div>
-                )}
-                {sessionError && (
-                  <p className="notice error" role="alert">
-                    {sessionError}
-                  </p>
-                )}
-                {homeDashboard && authenticated ? (
-                  <HomeDashboard
-                    key={teamAccount}
-                    session={session.data}
-                    avatar={currentAvatar}
-                    url={url}
+                <main id="main" tabIndex={-1}>
+                  <ForkRecovery />
+                  <DiscussionRecovery csrf={session.data?.csrf ?? ""} />
+                  <TeamDraftRecovery
+                    key={`team-drafts:${teamAccount}`}
+                    account={teamAccount}
                   />
-                ) : myWork ? (
-                  <PersonalWork key={teamAccount} url={url} />
-                ) : workSearch ? (
-                  <Suspense
-                    fallback={
-                      <p role="status" className="notice">
-                        <Spinner /> Loading search…
-                      </p>
+                  <ProjectDraftRecovery
+                    key={`project-drafts:${teamAccount}`}
+                    account={teamAccount}
+                    repositories={
+                      repositoryCatalog.data?.repositories ??
+                      catalog.data?.repositories ??
+                      []
                     }
-                  >
-                    <WorkSearch key={teamAccount} url={url} />
-                  </Suspense>
-                ) : codeSearch ? (
-                  <Suspense
-                    fallback={
-                      <p role="status" className="notice">
-                        <Spinner /> Loading code search…
-                      </p>
-                    }
-                  >
-                    <WorkspaceCodeSearch key={teamAccount} url={url} />
-                  </Suspense>
-                ) : subscriptions ? (
-                  <DiscussionSubscriptions
-                    key={teamAccount}
-                    csrf={session.data.csrf ?? ""}
-                    repositories={catalog.data?.repositories ?? []}
-                    url={url}
                   />
-                ) : watched ? (
-                  <WatchedRepositories
-                    key={teamAccount}
-                    csrf={session.data.csrf ?? ""}
-                  />
-                ) : inbox ? (
-                  <Notifications
-                    key={teamAccount}
-                    csrf={session.data.csrf ?? ""}
-                    repositories={catalog.data?.repositories ?? []}
-                    url={url}
-                  />
-                ) : transferId ? (
-                  <TransferPage
-                    key={transferId}
-                    id={transferId}
-                    csrf={session.data.csrf ?? ""}
-                  />
-                ) : newOrganization ? (
-                  <NewOrganization
-                    key={teamAccount}
-                    csrf={session.data.csrf ?? ""}
-                  />
-                ) : organizations ? (
-                  <div className="px-4 py-6 sm:px-8">
-                    <OrganizationDirectory
+                  {(teamCommands.intent ||
+                    teamCommands.failure ||
+                    teamCommands.resolved ||
+                    teamCommands.storageError) && (
+                    <div className="mx-auto w-full max-w-6xl px-4 pt-5 sm:px-8">
+                      <TeamFeedback commands={teamCommands} />
+                    </div>
+                  )}
+                  {sessionError && (
+                    <p className="notice error" role="alert">
+                      {sessionError}
+                    </p>
+                  )}
+                  {homeDashboard && authenticated ? (
+                    <HomeDashboard
+                      key={teamAccount}
+                      session={session.data}
+                      avatar={currentAvatar}
+                      url={url}
+                    />
+                  ) : myWork ? (
+                    <PersonalWork key={teamAccount} url={url} />
+                  ) : workSearch ? (
+                    <Suspense
+                      fallback={
+                        <p role="status" className="notice">
+                          <Spinner /> Loading search…
+                        </p>
+                      }
+                    >
+                      <WorkSearch key={teamAccount} url={url} />
+                    </Suspense>
+                  ) : codeSearch ? (
+                    <Suspense
+                      fallback={
+                        <p role="status" className="notice">
+                          <Spinner /> Loading code search…
+                        </p>
+                      }
+                    >
+                      <WorkspaceCodeSearch key={teamAccount} url={url} />
+                    </Suspense>
+                  ) : subscriptions ? (
+                    <DiscussionSubscriptions
+                      key={teamAccount}
+                      csrf={session.data.csrf ?? ""}
+                      repositories={catalog.data?.repositories ?? []}
+                      url={url}
+                    />
+                  ) : watched ? (
+                    <WatchedRepositories
                       key={teamAccount}
                       csrf={session.data.csrf ?? ""}
                     />
-                  </div>
-                ) : newRepository ? (
-                  <NewRepository
-                    key={teamAccount}
-                    session={session.data}
-                    avatar={currentAvatar}
-                    url={url}
-                  />
-                ) : organizationRoute || organizationHandle ? (
-                  <>
-                    {organizationRoute?.[2]?.startsWith("/projects") ? (
-                      <OrganizationProjects
-                        key={`${teamAccount}:${organizationRoute[1]}`}
-                        organization={organizationRoute[1]}
-                        project={organizationRoute[3]}
-                        url={url}
-                      />
-                    ) : organizationRoute?.[2] ? (
-                      <OrganizationInvitation
-                        key={`${teamAccount}:${organizationRoute[1]}`}
-                        id={organizationRoute[1]}
+                  ) : inbox ? (
+                    <Notifications
+                      key={teamAccount}
+                      csrf={session.data.csrf ?? ""}
+                      repositories={catalog.data?.repositories ?? []}
+                      url={url}
+                    />
+                  ) : transferId ? (
+                    <TransferPage
+                      key={transferId}
+                      id={transferId}
+                      csrf={session.data.csrf ?? ""}
+                    />
+                  ) : newOrganization ? (
+                    <NewOrganization
+                      key={teamAccount}
+                      csrf={session.data.csrf ?? ""}
+                    />
+                  ) : organizations ? (
+                    <div className="px-4 py-6 sm:px-8">
+                      <OrganizationDirectory
+                        key={teamAccount}
                         csrf={session.data.csrf ?? ""}
                       />
-                    ) : (
-                      <OrganizationPage
-                        commands={teamCommands}
-                        key={`${teamAccount}:${organizationHandle ?? organizationRoute?.[1]}`}
-                        own={organizationView}
-                        url={url}
-                        csrf={session.data.csrf ?? ""}
-                      />
-                    )}
-                  </>
-                ) : profileSettings ? (
-                  <ProfileSettings
-                    session={session.data}
-                    avatar={currentAvatar}
-                    onAvatarSaved={(next) =>
-                      setAvatarState({ account: teamAccount, avatar: next })
-                    }
-                    csrf={session.data.csrf ?? ""}
-                    suggestedName={session.data.user?.name ?? ""}
-                    section={settingsSection}
-                    url={url}
-                    theme={theme}
-                    setTheme={setTheme}
-                    codeTheme={codeTheme}
-                    setCodeTheme={selectCodeTheme}
-                    signingOut={signingOut}
-                    onSignOut={() => void signOut()}
-                  />
-                ) : actorRoute ? (
-                  <UserProfile
-                    key={actorRoute[1]}
-                    id={actorRoute[1]}
-                    repositories={Boolean(actorRoute[2])}
-                    url={url}
-                  />
-                ) : !repositoryCatalogPage && !route ? (
-                  <div className="notice error" role="alert">
-                    <h1>Page not found</h1>
-                    <Link href="/">Back to repositories</Link>
-                  </div>
-                ) : repositoryCatalogPage ? (
-                  <div className="catalog">
-                    <div className="section-heading">
-                      <h1>
-                        {publicRepositories
-                          ? "Public repositories"
-                          : personalRepositories
-                            ? "Personal repositories"
-                            : "Repositories"}
-                      </h1>
-                      {authenticated && !publicRepositories && (
-                        <RepositoryOwnerActions
-                          key={importAccount}
-                          account={importAccount}
+                    </div>
+                  ) : newRepository ? (
+                    <NewRepository
+                      key={teamAccount}
+                      session={session.data}
+                      avatar={currentAvatar}
+                      url={url}
+                    />
+                  ) : organizationRoute || organizationHandle ? (
+                    <>
+                      {organizationRoute?.[2]?.startsWith("/projects") ? (
+                        <OrganizationProjects
+                          key={`${teamAccount}:${organizationRoute[1]}`}
+                          organization={organizationRoute[1]}
+                          project={organizationRoute[3]}
+                          url={url}
+                        />
+                      ) : organizationRoute?.[2] ? (
+                        <OrganizationInvitation
+                          key={`${teamAccount}:${organizationRoute[1]}`}
+                          id={organizationRoute[1]}
                           csrf={session.data.csrf ?? ""}
-                          personal={personalRepositories}
+                        />
+                      ) : (
+                        <OrganizationPage
+                          commands={teamCommands}
+                          key={`${teamAccount}:${organizationHandle ?? organizationRoute?.[1]}`}
+                          own={organizationView}
+                          url={url}
+                          csrf={session.data.csrf ?? ""}
                         />
                       )}
-                    </div>
-                    {authenticated && (
-                      <nav
-                        aria-label="Repository ownership"
-                        className="mb-5 flex flex-wrap gap-2 border-b pb-3"
-                      >
-                        <Button
-                          asChild
-                          variant={
-                            personalRepositories || publicRepositories
-                              ? "ghost"
-                              : "secondary"
-                          }
-                        >
-                          <Link
-                            href="/-/repositories"
-                            aria-current={
-                              personalRepositories || publicRepositories
-                                ? undefined
-                                : "page"
-                            }
-                          >
-                            <RepoIcon
-                              data-icon="inline-start"
-                              aria-hidden="true"
-                            />
-                            All accessible
-                          </Link>
-                        </Button>
-                        <Button
-                          asChild
-                          variant={personalRepositories ? "secondary" : "ghost"}
-                        >
-                          <Link
-                            href="/-/repositories/personal"
-                            aria-current={
-                              personalRepositories ? "page" : undefined
-                            }
-                          >
-                            <PersonIcon
-                              data-icon="inline-start"
-                              aria-hidden="true"
-                            />
-                            Personal
-                          </Link>
-                        </Button>
-                        <Button
-                          asChild
-                          variant={publicRepositories ? "secondary" : "ghost"}
-                        >
-                          <Link
-                            href="/-/public"
-                            aria-current={
-                              publicRepositories ? "page" : undefined
-                            }
-                          >
-                            <GlobeIcon
-                              data-icon="inline-start"
-                              aria-hidden="true"
-                            />
-                            Public
-                          </Link>
-                        </Button>
-                      </nav>
-                    )}
-                    <BrowseRepositories
-                      url={url}
-                      scope={
-                        publicRepositories
-                          ? { kind: "public" }
-                          : personalRepositories
-                            ? { kind: "personal" }
-                            : {
-                                kind: "all",
-                                subject: session.data.user?.subject,
-                              }
+                    </>
+                  ) : profileSettings ? (
+                    <ProfileSettings
+                      session={session.data}
+                      avatar={currentAvatar}
+                      onAvatarSaved={(next) =>
+                        setAvatarState({
+                          account: teamAccount,
+                          session: transportSession.key,
+                          avatar: next,
+                        })
                       }
+                      csrf={session.data.csrf ?? ""}
+                      suggestedName={session.data.user?.name ?? ""}
+                      section={settingsSection}
+                      url={url}
+                      theme={theme}
+                      setTheme={setTheme}
+                      codeTheme={codeTheme}
+                      setCodeTheme={selectCodeTheme}
+                      signingOut={signingOut}
+                      onSignOut={() => void signOut()}
                     />
-                  </div>
-                ) : (
-                  <Result
-                    state={repositoryCatalog}
-                    timingLabel="Repository catalog"
-                  >
-                    {() =>
-                      repo ? (
-                        <DiscussionRepository.Provider value={repo}>
-                          <DiscussionCsrf.Provider
-                            value={session.data?.csrf ?? ""}
+                  ) : actorRoute ? (
+                    <UserProfile
+                      key={actorRoute[1]}
+                      id={actorRoute[1]}
+                      repositories={Boolean(actorRoute[2])}
+                      url={url}
+                    />
+                  ) : !repositoryCatalogPage && !route ? (
+                    <div className="notice error" role="alert">
+                      <h1>Page not found</h1>
+                      <Link href="/">Back to repositories</Link>
+                    </div>
+                  ) : repositoryCatalogPage ? (
+                    <div className="catalog">
+                      <div className="section-heading">
+                        <h1>
+                          {publicRepositories
+                            ? "Public repositories"
+                            : personalRepositories
+                              ? "Personal repositories"
+                              : "Repositories"}
+                        </h1>
+                        {authenticated && !publicRepositories && (
+                          <RepositoryOwnerActions
+                            key={importAccount}
+                            account={importAccount}
+                            csrf={session.data.csrf ?? ""}
+                            personal={personalRepositories}
+                          />
+                        )}
+                      </div>
+                      {authenticated && (
+                        <nav
+                          aria-label="Repository ownership"
+                          className="mb-5 flex flex-wrap gap-2 border-b pb-3"
+                        >
+                          <Button
+                            asChild
+                            variant={
+                              personalRepositories || publicRepositories
+                                ? "ghost"
+                                : "secondary"
+                            }
                           >
-                            <DiscussionCodeTheme.Provider
-                              value={{
-                                theme: resolved,
-                                codeThemes: codeThemeChoices[codeTheme].themes,
-                              }}
+                            <Link
+                              href="/-/repositories"
+                              aria-current={
+                                personalRepositories || publicRepositories
+                                  ? undefined
+                                  : "page"
+                              }
                             >
-                              <RepositoryPage
-                                key={repo.id}
-                                repo={repo}
-                                ownership={repositoryOwnership}
-                                url={url}
-                                theme={resolved}
-                                codeThemes={codeThemeChoices[codeTheme].themes}
-                                csrf={session.data?.csrf ?? ""}
-                                identity={session.data?.user ?? null}
-                                account={teamAccount}
-                                onRepositoryChanged={() => {
-                                  catalog.retry();
-                                  repositoryCatalog.retry();
-                                }}
+                              <RepoIcon
+                                data-icon="inline-start"
+                                aria-hidden="true"
                               />
-                            </DiscussionCodeTheme.Provider>
-                          </DiscussionCsrf.Provider>
-                        </DiscussionRepository.Provider>
-                      ) : (
-                        <div className="notice">
-                          <h1>Repository not found</h1>
-                          <Link href="/">Back to repositories</Link>
-                        </div>
-                      )
-                    }
-                  </Result>
-                )}
-              </main>
-              <footer className="site-footer">
-                <Link
-                  className="footer-brand"
-                  href="/"
-                  aria-label="Crab repositories"
-                >
-                  <img className="footer-brand-mark" src={crabMark} alt="" />
-                  <strong>Crab</strong>
-                </Link>
-                <span className="footer-divider" aria-hidden="true">
-                  ·
-                </span>
-                <span className="footer-tagline">
-                  Git for any file at any scale
-                </span>
-              </footer>
-            </div>
-          </ProjectCommandsProvider>
-        </ForkCommandsProvider>
+                              All accessible
+                            </Link>
+                          </Button>
+                          <Button
+                            asChild
+                            variant={
+                              personalRepositories ? "secondary" : "ghost"
+                            }
+                          >
+                            <Link
+                              href="/-/repositories/personal"
+                              aria-current={
+                                personalRepositories ? "page" : undefined
+                              }
+                            >
+                              <PersonIcon
+                                data-icon="inline-start"
+                                aria-hidden="true"
+                              />
+                              Personal
+                            </Link>
+                          </Button>
+                          <Button
+                            asChild
+                            variant={publicRepositories ? "secondary" : "ghost"}
+                          >
+                            <Link
+                              href="/-/public"
+                              aria-current={
+                                publicRepositories ? "page" : undefined
+                              }
+                            >
+                              <GlobeIcon
+                                data-icon="inline-start"
+                                aria-hidden="true"
+                              />
+                              Public
+                            </Link>
+                          </Button>
+                        </nav>
+                      )}
+                      <BrowseRepositories
+                        url={url}
+                        scope={
+                          publicRepositories
+                            ? { kind: "public" }
+                            : personalRepositories
+                              ? { kind: "personal" }
+                              : {
+                                  kind: "all",
+                                  subject: session.data.user?.subject,
+                                }
+                        }
+                      />
+                    </div>
+                  ) : (
+                    <Result
+                      state={repositoryCatalog}
+                      timingLabel="Repository catalog"
+                    >
+                      {() =>
+                        repo ? (
+                          <DiscussionRepository.Provider value={repo}>
+                            <DiscussionCsrf.Provider
+                              value={session.data?.csrf ?? ""}
+                            >
+                              <DiscussionCodeTheme.Provider
+                                value={{
+                                  theme: resolved,
+                                  codeThemes:
+                                    codeThemeChoices[codeTheme].themes,
+                                }}
+                              >
+                                <RepositoryPage
+                                  key={repo.id}
+                                  repo={repo}
+                                  ownership={repositoryOwnership}
+                                  url={url}
+                                  theme={resolved}
+                                  codeThemes={
+                                    codeThemeChoices[codeTheme].themes
+                                  }
+                                  csrf={session.data?.csrf ?? ""}
+                                  identity={session.data?.user ?? null}
+                                  account={teamAccount}
+                                  onRepositoryChanged={() => {
+                                    catalog.retry();
+                                    repositoryCatalog.retry();
+                                  }}
+                                />
+                              </DiscussionCodeTheme.Provider>
+                            </DiscussionCsrf.Provider>
+                          </DiscussionRepository.Provider>
+                        ) : (
+                          <div className="notice">
+                            <h1>Repository not found</h1>
+                            <Link href="/">Back to repositories</Link>
+                          </div>
+                        )
+                      }
+                    </Result>
+                  )}
+                </main>
+                <footer className="site-footer">
+                  <Link
+                    className="footer-brand"
+                    href="/"
+                    aria-label="Crab repositories"
+                  >
+                    <img className="footer-brand-mark" src={crabMark} alt="" />
+                    <strong>Crab</strong>
+                  </Link>
+                  <span className="footer-divider" aria-hidden="true">
+                    ·
+                  </span>
+                  <span className="footer-tagline">
+                    Git for any file at any scale
+                  </span>
+                </footer>
+              </div>
+            </ProjectCommandsProvider>
+          </ForkCommandsProvider>
+        </RequestSession>
       </RequestIdentity>
     </ThemeSettingsContext.Provider>
   );

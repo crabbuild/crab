@@ -278,6 +278,35 @@ async fn wait(mut process: Child) {
     );
 }
 
+pub(super) async fn issue_git_token(request: RequestBuilder) -> Value {
+    // This rejection occurs before static child creation. Do not retry a lost
+    // reply, transport error, or any other status: issuance is not idempotent.
+    tokio::time::timeout(Duration::from_secs(30), async {
+        for _ in 0..30 {
+            let response = request.try_clone().unwrap().send().await.unwrap();
+            if response.status() != StatusCode::SERVICE_UNAVAILABLE {
+                assert_eq!(response.status(), StatusCode::OK);
+                return response.json().await.unwrap();
+            }
+            let seconds = response
+                .headers()
+                .get(header::RETRY_AFTER)
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .parse::<u64>()
+                .unwrap();
+            let rejection: Value = response.json().await.unwrap();
+            assert_eq!(rejection["error"]["code"], "security_audit_pending");
+            assert!((1..=30).contains(&seconds));
+            tokio::time::sleep(Duration::from_secs(seconds)).await;
+        }
+        panic!("Git credential audit backpressure did not clear");
+    })
+    .await
+    .expect("Git credential audit delivery exceeded its fixture deadline")
+}
+
 pub(super) async fn scim_response(request: RequestBuilder) -> Response {
     // Positive provisioning can wait for an earlier audit delta to drain. Retry
     // the same frozen HTTP body only on SCIM's explicit unavailable response.

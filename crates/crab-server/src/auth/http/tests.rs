@@ -334,3 +334,46 @@ async fn confidential_client_uses_secret_file_and_authenticated_token_exchange()
     );
     h.close().await;
 }
+
+#[tokio::test]
+async fn sign_in_identity_is_self_only_and_git_issue_waits_for_exact_audit_delivery() {
+    let h = Harness::new(false).await;
+    assert!(h.json("/api/session", "").await["sign_in_id"].is_null());
+    let (callback, login_cookie) = h.start_login().await;
+    let response = h
+        .http
+        .get(callback)
+        .header(header::COOKIE, login_cookie)
+        .send()
+        .await
+        .unwrap();
+    let cookie = crate::tests::http::cookie_pair(&response, "crab_session");
+    let session = h.json("/api/session", &cookie).await;
+    let id = uuid::Uuid::parse_str(session["sign_in_id"].as_str().unwrap()).unwrap();
+    assert!(!id.is_nil());
+    let body = json!({"owner":"team","repository":"private","access":"read"}).to_string();
+    let request = || {
+        h.http
+            .post(format!("{}/api/git-token", h.origin))
+            .header(header::COOKIE, &cookie)
+            .header(header::ORIGIN, &h.origin)
+            .header("x-csrf-token", session["csrf"].as_str().unwrap())
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(body.clone())
+    };
+    let rejected = request().send().await.unwrap();
+    assert_eq!(rejected.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(rejected.headers()[header::RETRY_AFTER], "1");
+    h.drain_account_audit().await;
+    assert_eq!(request().send().await.unwrap().status(), StatusCode::OK);
+    assert_eq!(
+        h.json("/api/session", &cookie).await["sign_in_id"],
+        session["sign_in_id"]
+    );
+    let replacement = h.login().await;
+    assert_ne!(
+        h.json("/api/session", &replacement).await["sign_in_id"],
+        session["sign_in_id"]
+    );
+    h.close().await;
+}

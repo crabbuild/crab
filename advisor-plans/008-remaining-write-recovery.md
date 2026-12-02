@@ -9,6 +9,16 @@
 > the reviewer checkpoint is technical review, not another user permission gate.
 > No automatic replay.
 
+## Current execution constraint (December2)
+
+Use focused regressions, ordinary CI logs and concise PR notes. Do not add a
+verification receipt/manifest framework, per-file proof inventory or bespoke
+proof-bundle validator. Record exact source, image/chart digest, embedded UI,
+Cellar runtime and provider identity in existing run output and release metadata;
+keep failed/not-run gates explicit. Earlier steps proposing new evidence
+packaging machinery are superseded. Native command/event receipts remain product
+persistence and are unaffected.
+
 ## Status, scope order and drift
 
 - Priority P1; effort L; risk HIGH; category correctness/security/UI reliability.

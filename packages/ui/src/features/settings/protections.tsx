@@ -1,3 +1,4 @@
+import { useRequestLifetime, isStaleRequest } from "@/lib/request-lifetime";
 import { Textarea } from "@/components/ui/textarea";
 import { Input } from "@/components/ui/input";
 import { FieldSelect } from "@/components/ui/field-select";
@@ -57,6 +58,14 @@ export function BranchProtectionSettings({
   const [deleting, setDeleting] = useState<number>();
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string>();
+  const capture = useRequestLifetime({
+    scope: repo.id,
+    route: true,
+    reset: () => {
+      setSaving(false);
+      setError(undefined);
+    },
+  });
   const requiredChecks = checks
     .split(/\r?\n/)
     .map((check) => check.trim())
@@ -97,10 +106,11 @@ export function BranchProtectionSettings({
   }
 
   async function replaceRules(rules: ProtectionRule[]) {
+    const lifetime = capture();
     setSaving(true);
     setError(undefined);
     try {
-      const response = await fetch(
+      const response = await lifetime.fetch(
         endpoint(repo, "settings/branch-protections"),
         {
           method: "PUT",
@@ -116,9 +126,8 @@ export function BranchProtectionSettings({
           }),
         },
       );
-      if (response.status === 401)
-        window.dispatchEvent(new Event("crab-session-expired"));
-      const body: unknown = await response.json();
+      const body: unknown = await lifetime.read(() => response.json());
+      lifetime.check();
       if (!response.ok) {
         const failure = body as {
           error?: { code?: string; message?: string };
@@ -133,13 +142,14 @@ export function BranchProtectionSettings({
       setDeleting(undefined);
       onRepositoryChanged();
     } catch (failure) {
+      if (isStaleRequest(failure) || !lifetime.current()) return;
       setError(
         failure instanceof Error
           ? failure.message
           : "Branch protection settings could not be updated",
       );
     } finally {
-      setSaving(false);
+      if (lifetime.current()) setSaving(false);
     }
   }
 

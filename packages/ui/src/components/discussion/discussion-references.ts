@@ -1,3 +1,4 @@
+import type { RequestLifetime } from "@/lib/request-lifetime";
 import type { RootContent } from "mdast";
 import remarkGfm from "remark-gfm";
 import remarkParse from "remark-parse";
@@ -153,6 +154,7 @@ const nonProse = new Set([
 export async function bindCrossReferences(
   body: string,
   repo: Scope,
+  lifetime: RequestLifetime,
 ): Promise<string> {
   if (!body.includes("#") || !body.includes("/")) return body;
   let size = bytes.encode(body).byteLength;
@@ -200,6 +202,10 @@ export async function bindCrossReferences(
           const { data } = await request<ReferenceSearch>(
             url,
             controller.signal,
+            undefined,
+            undefined,
+            undefined,
+            lifetime.current,
           );
           const href = uniqueReferenceHref(data, number);
           if (href) resolved.set(url, href);
@@ -212,6 +218,7 @@ export async function bindCrossReferences(
     clearTimeout(timeout);
   }
 
+  lifetime.check();
   let result = body;
   // Source offsets belong to the original text. Working back to front keeps
   // the following replacement ranges valid.

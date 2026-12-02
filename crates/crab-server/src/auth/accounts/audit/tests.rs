@@ -1,11 +1,11 @@
 use super::*;
-use crate::auth::tests::{drain_account_audit, shared_auth};
+use crate::auth::tests::{drain_account_audit, unprepared_auth};
 use std::sync::Arc;
 
 #[tokio::test]
 async fn two_negative_authorities_fit_while_sink_is_unavailable_and_reopen_preserves_events() {
     let store = crab_storage::Store::new(Arc::new(object_store::memory::InMemory::new()));
-    let auth = shared_auth(store.clone());
+    let auth = unprepared_auth(store.clone());
     let managed = Managed {
         id: Uuid::new_v4(),
         version: 1,
@@ -30,7 +30,7 @@ async fn two_negative_authorities_fit_while_sink_is_unavailable_and_reopen_prese
             .await,
         Err(AuthError::Busy)
     ));
-    let reopened = shared_auth(store);
+    let reopened = unprepared_auth(store);
     assert_eq!(reopened.account_state("unknown").await.unwrap(), before);
     assert_eq!(reopened.account_audit_pending("unknown").await.unwrap(), 3);
     // Repeating the same lifecycle and advancing an inactive source version are
@@ -58,7 +58,7 @@ async fn two_negative_authorities_fit_while_sink_is_unavailable_and_reopen_prese
 
 #[tokio::test]
 async fn explicit_legacy_preparation_preserves_zero_revision_and_binds_without_fake_events() {
-    let auth = shared_auth(crab_storage::Store::new(Arc::new(
+    let auth = unprepared_auth(crab_storage::Store::new(Arc::new(
         object_store::memory::InMemory::new(),
     )));
     let path = auth.state.account_path(auth.issuer(), "legacy");
@@ -71,10 +71,7 @@ async fn explicit_legacy_preparation_preserves_zero_revision_and_binds_without_f
         .await
         .unwrap();
     assert!(auth.account_state("legacy").await.is_err());
-    assert_eq!(
-        auth.prepare_account_audit().await.unwrap(),
-        Preparation::Ready
-    );
+    assert_eq!(prepare_all(&auth).await, Preparation::Ready);
     let (unbound, _) = auth.state.read_record(&path).await.unwrap();
     assert!(unbound.target.is_none() && unbound.outbox.is_empty());
     let state = auth
@@ -185,7 +182,7 @@ fn maximum_unicode_identity_and_all_three_reserved_events_fit_the_source_and_sin
 async fn lost_append_ack_reopens_once_and_stale_ack_cannot_clear_changed_digest() {
     use crate::cells::{Address, directory::security_audit, runtime};
     let store = crab_storage::Store::new(Arc::new(object_store::memory::InMemory::new()));
-    let auth = shared_auth(store.clone());
+    let auth = unprepared_auth(store.clone());
     auth.set_account_suspended([4; 32], "outsider", 0, true)
         .await
         .unwrap();
@@ -216,7 +213,7 @@ async fn lost_append_ack_reopens_once_and_stale_ack_cannot_clear_changed_digest(
         .await
         .unwrap()
         .output;
-    let restarted = shared_auth(store);
+    let restarted = unprepared_auth(store);
     let progress = restarted
         .reconcile_account_audit(&node.client)
         .await
@@ -276,7 +273,7 @@ async fn lost_append_ack_reopens_once_and_stale_ack_cannot_clear_changed_digest(
 #[tokio::test(flavor = "multi_thread")]
 async fn exhaustive_discovery_advances_past_failed_objects_to_unregistered_subjects() {
     use crate::cells::{Address, directory::security_audit, runtime};
-    let auth = shared_auth(crab_storage::Store::new(Arc::new(
+    let auth = unprepared_auth(crab_storage::Store::new(Arc::new(
         object_store::memory::InMemory::new(),
     )));
     // InMemory deliberately lists its BTreeMap in order; place clean objects
@@ -372,7 +369,7 @@ async fn preparation_bounds_already_converted_reads_and_reopens_without_skipping
         .with_read_request_observer(Arc::new(move |_| {
             counted.fetch_add(1, Ordering::Relaxed);
         }));
-    let auth = shared_auth(store.clone());
+    let auth = unprepared_auth(store.clone());
     for i in 1..=17 {
         let path = ObjectPath::from(format!("{}/{i:064x}", auth.state.account_prefix));
         auth.state
@@ -411,7 +408,7 @@ async fn preparation_bounds_already_converted_reads_and_reopens_without_skipping
     );
     // Process replacement loses the iterator, not migration authority. It safely
     // rereads converted records in bounded frames before reaching the old object.
-    let restarted = shared_auth(store);
+    let restarted = unprepared_auth(store);
     let mut frames = 0;
     loop {
         reads.store(0, Ordering::Relaxed);
@@ -431,4 +428,220 @@ async fn preparation_bounds_already_converted_reads_and_reopens_without_skipping
     let (record, _) = restarted.state.read_record(&legacy).await.unwrap();
     assert_eq!(record.revision, 0);
     assert!(record.target.is_none() && record.outbox.is_empty());
+}
+
+async fn prepare_all(auth: &Authentication) -> Preparation {
+    for _ in 0..100 {
+        let state = auth.prepare_account_audit().await.unwrap();
+        if state == Preparation::Ready {
+            return state;
+        }
+    }
+    panic!("bounded preparation did not finish");
+}
+
+#[tokio::test]
+async fn session_fence_fits_with_all_account_slots_without_changing_account_authority() {
+    let auth = unprepared_auth(crab_storage::Store::new(Arc::new(
+        object_store::memory::InMemory::new(),
+    )));
+    let active = Managed {
+        id: Uuid::new_v4(),
+        version: 1,
+        active: true,
+    };
+    auth.apply_managed("alice", active).await.unwrap();
+    auth.set_account_suspended([255; 32], "alice", 1, true)
+        .await
+        .unwrap();
+    auth.apply_managed(
+        "alice",
+        Managed {
+            version: 2,
+            active: false,
+            ..active
+        },
+    )
+    .await
+    .unwrap();
+    let before = auth.account_state("alice").await.unwrap();
+    let intent = super::super::sessions::FenceIntent::new(
+        IdentityKey {
+            issuer: auth.issuer().into(),
+            subject: "alice".into(),
+        },
+        Uuid::new_v4(),
+        0,
+    )
+    .unwrap();
+    auth.state.install_session_fence(&intent).await.unwrap();
+    assert_eq!(auth.account_state("alice").await.unwrap(), before);
+    assert_eq!(auth.account_audit_pending("alice").await.unwrap(), 4);
+    assert!(matches!(
+        auth.state
+            .install_session_fence(
+                &super::super::sessions::FenceIntent::new(intent.target.clone(), Uuid::new_v4(), 1)
+                    .unwrap()
+            )
+            .await,
+        Err(AuthError::AccountChanged)
+    ));
+    let (record, _) = auth
+        .state
+        .read_record(&auth.state.account_path(auth.issuer(), "alice"))
+        .await
+        .unwrap();
+    assert_eq!(record.session_generation, 1);
+    assert!(serde_json::to_vec(&record).unwrap().len() <= MAX_ACCOUNT_BYTES);
+    for pending in &record.outbox {
+        assert!(
+            pending
+                .event(record.target.as_ref().unwrap())
+                .bytes()
+                .unwrap()
+                .len()
+                <= 32 * 1024
+        );
+    }
+}
+
+#[tokio::test]
+async fn account_v2_preparation_preserves_pending_event_bodies_and_digests() {
+    let auth = unprepared_auth(crab_storage::Store::new(Arc::new(
+        object_store::memory::InMemory::new(),
+    )));
+    auth.set_account_suspended([7; 32], "alice", 0, true)
+        .await
+        .unwrap();
+    let path = auth.state.account_path(auth.issuer(), "alice");
+    let (record, _) = auth.state.read_record(&path).await.unwrap();
+    let before = record
+        .outbox
+        .iter()
+        .map(|v| {
+            (
+                v.event(record.target.as_ref().unwrap()).bytes().unwrap(),
+                v.digest,
+            )
+        })
+        .collect::<Vec<_>>();
+    let mut old = serde_json::to_value(&record).unwrap();
+    let object = old.as_object_mut().unwrap();
+    object.insert("format".into(), serde_json::json!(2));
+    object.remove("session_generation");
+    object.remove("pending_session_logout");
+    for event in object.get_mut("outbox").unwrap().as_array_mut().unwrap() {
+        event.as_object_mut().unwrap().remove("source");
+    }
+    auth.state
+        .store
+        .put_overwrite(&path, Bytes::from(serde_json::to_vec(&old).unwrap()))
+        .await
+        .unwrap();
+    assert!(auth.account_state("alice").await.is_err());
+    assert_eq!(prepare_all(&auth).await, Preparation::Ready);
+    let (after, _) = auth.state.read_record(&path).await.unwrap();
+    assert!(after.suspended);
+    assert_eq!(after.revision, record.revision);
+    assert_eq!(after.session_generation, 0);
+    assert_eq!(
+        after
+            .outbox
+            .iter()
+            .map(|v| (
+                v.event(after.target.as_ref().unwrap()).bytes().unwrap(),
+                v.digest
+            ))
+            .collect::<Vec<_>>(),
+        before
+    );
+}
+
+#[tokio::test]
+async fn late_session_event_is_delivered_while_the_account_stream_is_unfinished() {
+    use crate::auth::{
+        key,
+        tests::{active_session, shared_auth},
+    };
+    use crate::cells::{Address, directory::security_audit, runtime};
+    use futures_util::FutureExt;
+    let auth = shared_auth(crab_storage::Store::new(Arc::new(
+        object_store::memory::InMemory::new(),
+    )))
+    .await;
+    for i in 1..=128 {
+        let path = ObjectPath::from(format!("{}/{i:064x}", auth.state.account_prefix));
+        auth.state
+            .store
+            .create_strict(
+                &path,
+                Bytes::from(serde_json::to_vec(&AccountRecord::default()).unwrap()),
+            )
+            .await
+            .unwrap();
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let node = runtime::test_node(temp.path(), "127.0.0.1:8788".parse().unwrap()).await;
+    let outcome = std::panic::AssertUnwindSafe(tokio::time::timeout(
+        std::time::Duration::from_secs(15),
+        async {
+            node.client.initialize(Address::Directory).await.unwrap();
+            node.client
+                .command::<security_audit::Prepare>(
+                    Address::Directory,
+                    app::mutation_identity().unwrap(),
+                    (),
+                )
+                .await
+                .unwrap();
+            for _ in 0..2 {
+                let progress = auth.reconcile_account_audit(&node.client).await.unwrap();
+                assert_eq!(progress.acknowledged, 0);
+                assert!(!progress.sweep_complete);
+            }
+            {
+                let scan = auth.state.account_audit_scan.lock().await;
+                assert!(scan.sessions_complete);
+                assert!(!scan.accounts_complete);
+            }
+            let session = active_session(key("late-during-account-scan"));
+            auth.store_session(session.clone()).await.unwrap();
+            let progress = auth.reconcile_account_audit(&node.client).await.unwrap();
+            assert_eq!(progress.acknowledged, 1);
+            assert_eq!(progress.failed, 0);
+            assert!(!progress.sweep_complete);
+            assert!(!auth.state.account_audit_scan.lock().await.accounts_complete);
+            let path = auth.state.identity_session_path(
+                &session.identity.issuer,
+                &session.identity.subject,
+                &session.session_key,
+            );
+            let marker = auth.state.marker(&path).await.unwrap().0;
+            assert_eq!(
+                serde_json::to_value(marker).unwrap()["outbox"],
+                serde_json::json!([])
+            );
+            assert_eq!(
+                node.client
+                    .query::<security_audit::GetStatus>(Address::Directory, None, ())
+                    .await
+                    .unwrap()
+                    .output,
+                security_audit::Status::Ready {
+                    format: 1,
+                    through: 1
+                }
+            );
+        },
+    ))
+    .catch_unwind()
+    .await;
+    runtime::finish_shutdown(
+        node.node
+            .shutdown(cellar::sdk::ShutdownMode::Preserve)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    outcome.unwrap().unwrap();
 }

@@ -195,6 +195,9 @@ async function fixture(page: Page, local = false) {
       path: string;
     }[];
     lostGroup: boolean;
+    groupHolds: Promise<void>[];
+    groupReplyCount: number;
+    signIn: string;
     provisioning: TeamProvisioningDiagnostics | null;
     appliedRevision?: number;
     provisioningReplies: ("pending" | "lost" | "mismatch")[];
@@ -222,6 +225,9 @@ async function fixture(page: Page, local = false) {
     groups: new Map(),
     groupWrites: [],
     lostGroup: false,
+    groupHolds: [],
+    groupReplyCount: 0,
+    signIn: "01900000-0000-7000-8000-000000000090",
     provisioning: null,
     provisioningReplies: [],
     provisioningWrites: [],
@@ -273,6 +279,7 @@ async function fixture(page: Page, local = false) {
       return route.fulfill({
         json: {
           authenticated: true,
+          sign_in_id: local ? null : state.signIn,
           mode: local ? "local" : "oidc",
           csrf: local ? null : "csrf",
           user: local
@@ -671,6 +678,9 @@ async function fixture(page: Page, local = false) {
             state.members.set(team, []);
           }
           groupReceipts.set(input.request_id, wire);
+          const hold = state.groupHolds.shift();
+          if (hold) await hold;
+          state.groupReplyCount += 1;
           if (state.lostGroup) {
             state.lostGroup = false;
             return route.abort("failed");
@@ -1703,4 +1713,86 @@ test("root preserves malformed team drafts without hiding readable siblings", as
     "href",
     `data:application/json;charset=utf-8,${encodeURIComponent(record[1])}`,
   );
+});
+
+test("a new sign-in keeps the original Team journal and an old finally cannot unlock its newer request", async ({
+  page,
+}) => {
+  const state = await fixture(page);
+  state.syncEnabled = true;
+  await page.goto(`${root}?tab=teams`);
+  await create(page);
+  await page.getByRole("link", { name: "Platform", exact: true }).click();
+  await page
+    .getByRole("navigation", { name: "Team", exact: true })
+    .getByRole("link", { name: "Settings" })
+    .click();
+  const group = page.getByRole("region", { name: "Identity provider group" });
+  await group
+    .getByLabel("SCIM group ID")
+    .fill("01900000-0000-7000-8000-000000000018");
+  await group
+    .getByRole("radio", { name: "Enroll group members", exact: true })
+    .check();
+  let finishOld = () => {};
+  state.groupHolds.push(
+    new Promise<void>((resolve) => {
+      finishOld = resolve;
+    }),
+  );
+  await group
+    .getByRole("button", { name: "Link group and replace roster" })
+    .click();
+  await expect.poll(() => state.groupWrites.length).toBe(1);
+  const original = structuredClone(state.groupWrites[0]);
+  const journal = await page.evaluate(() =>
+    Object.entries(sessionStorage).filter(([key]) =>
+      key.startsWith("crab.teams.submission.v1:"),
+    ),
+  );
+  state.signIn = "01900000-0000-7000-8000-000000000091";
+  await page.evaluate(() =>
+    window.dispatchEvent(new Event("crab-session-expired")),
+  );
+  await expect(
+    page.getByText("Team submission needs confirmation", { exact: true }),
+  ).toBeVisible();
+  expect(
+    await page.evaluate(() =>
+      Object.entries(sessionStorage).filter(([key]) =>
+        key.startsWith("crab.teams.submission.v1:"),
+      ),
+    ),
+  ).toEqual(journal);
+  await page
+    .getByRole("button", { name: "Retry original submission", exact: true })
+    .click();
+  await expect(
+    page.getByRole("status", { name: "Team submission result" }),
+  ).toContainText("Enable managed enrollment completed.");
+  expect(state.groupWrites[1]).toEqual(original);
+  let finishNew = () => {};
+  state.groupHolds.push(
+    new Promise<void>((resolve) => {
+      finishNew = resolve;
+    }),
+  );
+  await group
+    .getByRole("button", { name: "Unlink group", exact: true })
+    .click();
+  await group.getByRole("button", { name: "Clear roster and unlink" }).click();
+  await expect(
+    page.getByText("Unlink identity group…", { exact: true }),
+  ).toBeVisible();
+  finishOld();
+  await expect.poll(() => state.groupReplyCount).toBe(1);
+  await expect(
+    page.getByText("Unlink identity group…", { exact: true }),
+  ).toBeVisible();
+  finishNew();
+  await expect(
+    page.getByRole("status", { name: "Team submission result" }),
+  ).toContainText("Unlink identity group completed.");
+  expect(state.groupWrites).toHaveLength(3);
+  expect(state.teams[0].team.version).toBe(3);
 });

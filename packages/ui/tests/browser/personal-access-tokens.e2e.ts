@@ -1,3 +1,4 @@
+import { chooseSelectOption } from "./select";
 import { expect, test } from "@playwright/test";
 import {
   expectNoAccessibilityViolations,
@@ -65,6 +66,10 @@ test("Personal access tokens show their secret once and revoke from the list", a
   ).toBeVisible();
   await expectNoAccessibilityViolations(page);
 
+  await chooseSelectOption(
+    page.getByRole("combobox", { name: "Expiration", exact: true }),
+    "90",
+  );
   await page
     .getByRole("button", { name: "Generate token", exact: true })
     .click();
@@ -74,7 +79,7 @@ test("Personal access tokens show their secret once and revoke from the list", a
   expect(created).toEqual({
     name: "GitHub CLI",
     scopes: ["repo", "read:org", "gist"],
-    expires_in_days: 30,
+    expires_in_days: 90,
   });
   const host = new URL(page.url()).host;
   await expect(
@@ -94,3 +99,135 @@ test("Personal access tokens show their secret once and revoke from the list", a
   ).toBeVisible();
   expect(revoked).toBe(1);
 });
+
+for (const boundary of ["sign-in", "view"] as const)
+  test(`a token body from an earlier ${boundary} stays hidden without reissuing the credential`, async ({
+    page,
+  }) => {
+    let signIn = "01900000-0000-7000-8000-000000000090";
+    let issues = 0;
+    const tokens: object[] = [];
+    await page.route("**/api/**", async (route) => {
+      const path = new URL(route.request().url()).pathname;
+      if (path === "/api/session")
+        return route.fulfill({
+          json: {
+            authenticated: true,
+            mode: "oidc",
+            csrf: "csrf",
+            sign_in_id: signIn,
+            user: { issuer: "test", subject: "alice", name: "Alice" },
+          },
+        });
+      if (path === "/api/notifications/unread")
+        return route.fulfill({ json: { unread: false } });
+      if (path === "/api/profile")
+        return route.fulfill({ json: { profile: null } });
+      if (path === "/api/personal-access-tokens") {
+        if (route.request().method() === "GET")
+          return route.fulfill({ json: tokens });
+        issues += 1;
+        const summary = {
+          id: "01900000-0000-7000-8000-000000000092",
+          name: "GitHub CLI",
+          scopes: ["repo"],
+          created_at: 1795000000,
+          expires_at: 1797592000,
+          expired: false,
+        };
+        tokens.push(summary);
+        return route.fulfill({
+          status: 201,
+          json: { ...summary, token: "crab_pat_old_signin" },
+        });
+      }
+      return route.fulfill({ json: {} });
+    });
+    await page.goto("/-/settings/tokens");
+    await page.evaluate((boundary) => {
+      const state = window as Window & { releaseTokenBody?: () => void };
+      const original = window.fetch;
+      window.fetch = async (...args: Parameters<typeof fetch>) => {
+        const response = await original(...args);
+        if (
+          args[0] === "/api/personal-access-tokens" &&
+          args[1]?.method === "POST"
+        ) {
+          const read = response.json.bind(response);
+          response.json = async () => {
+            const body: unknown = await read();
+            if (boundary === "view") {
+              if (typeof body !== "object" || body === null)
+                throw new Error("Invalid token fixture");
+              let settlements = 0;
+              return new Proxy(body, {
+                get(target, key, receiver) {
+                  if (key === "then" && ++settlements === 2) {
+                    history.pushState(
+                      null,
+                      "",
+                      location.pathname + "#new-view",
+                    );
+                    window.dispatchEvent(new PopStateEvent("popstate"));
+                  }
+                  return Reflect.get(target, key, receiver);
+                },
+              });
+            }
+            await new Promise<void>((resolve) => {
+              state.releaseTokenBody = resolve;
+            });
+            return body;
+          };
+        }
+        return response;
+      };
+    }, boundary);
+    await page
+      .getByRole("button", { name: "Generate token", exact: true })
+      .click();
+    await expect.poll(() => issues).toBe(1);
+    if (boundary === "sign-in") {
+      await expect
+        .poll(() =>
+          page.evaluate(
+            () =>
+              !!(window as Window & { releaseTokenBody?: () => void })
+                .releaseTokenBody,
+          ),
+        )
+        .toBe(true);
+      signIn = "01900000-0000-7000-8000-000000000091";
+      await page.evaluate(() =>
+        window.dispatchEvent(new Event("crab-session-expired")),
+      );
+      await expect(
+        page.getByRole("button", { name: "Generate token", exact: true }),
+      ).toBeEnabled();
+      await page.evaluate(() =>
+        (
+          window as Window & { releaseTokenBody?: () => void }
+        ).releaseTokenBody?.(),
+      );
+    } else {
+      await expect(page).toHaveURL(/#new-view$/);
+      await expect(
+        page.getByRole("button", { name: "Generate token", exact: true }),
+      ).toBeEnabled();
+    }
+    await page.evaluate(
+      () =>
+        new Promise<void>((resolve) => requestAnimationFrame(() => resolve())),
+    );
+    await expect(
+      page.getByLabel("Personal access token", { exact: true }),
+    ).toHaveCount(0);
+    expect(issues).toBe(1);
+    expect(
+      await page.evaluate(() =>
+        [...Object.values(sessionStorage), ...Object.values(localStorage)].some(
+          (value) => value.includes("crab_pat_old_signin"),
+        ),
+      ),
+    ).toBe(false);
+  });

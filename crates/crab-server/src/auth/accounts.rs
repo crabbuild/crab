@@ -10,7 +10,8 @@ use crate::cells::directory::{
     IdentityKey,
     security_audit::{Change, Delta, Event, Initiator, Source},
 };
-mod audit;
+pub(super) mod audit;
+pub(super) mod sessions;
 pub(crate) use audit::AccountAuditScan;
 const MAX_ACCOUNT_BYTES: usize = 64 * 1024;
 
@@ -23,7 +24,7 @@ pub(crate) struct AccountState {
     pub(crate) managed: bool,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct AccountRecord {
     format: u32,
@@ -31,16 +32,20 @@ struct AccountRecord {
     revision: u64,
     suspended: bool,
     managed: Option<Managed>,
+    session_generation: u64,
+    pending_session_logout: Option<sessions::FenceReceipt>,
     outbox: Vec<PendingEvent>,
 }
 impl Default for AccountRecord {
     fn default() -> Self {
         Self {
-            format: 2,
+            format: 3,
             target: None,
             revision: 0,
             suspended: false,
             managed: None,
+            session_generation: 0,
+            pending_session_logout: None,
             outbox: Vec::new(),
         }
     }
@@ -48,18 +53,22 @@ impl Default for AccountRecord {
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct PendingEvent {
+    source: Source,
     delta: Delta,
     digest: [u8; 32],
 }
 impl AccountRecord {
     fn validate(&self) -> Result<(), AuthError> {
-        if self.format != 2
-            || self.revision == 0 && !self.outbox.is_empty()
-            || self.outbox.len() > 3
+        if self.format != 3
+            || self.revision == 0 && self.outbox.iter().any(|v| v.source == Source::Account)
+            || self.outbox.len() > 4
             || self
                 .managed
                 .is_some_and(|v| v.id.is_nil() || v.version == 0)
-            || self.target.is_none() && !self.outbox.is_empty()
+            || self.target.is_none()
+                && (!self.outbox.is_empty()
+                    || self.pending_session_logout.is_some()
+                    || self.session_generation != 0)
         {
             return Err(AuthError::Invalid);
         }
@@ -70,7 +79,23 @@ impl AccountRecord {
             let (mut positive, mut operator_negative, mut managed_negative) = (0, 0, 0);
             let mut last_operator = None;
             let mut last_managed: Option<Managed> = None;
-            for (index, pending) in self.outbox.iter().enumerate() {
+            if self
+                .outbox
+                .iter()
+                .map(|v| v.delta.id)
+                .collect::<std::collections::HashSet<_>>()
+                .len()
+                != self.outbox.len()
+            {
+                return Err(AuthError::Invalid);
+            }
+            sessions::validate_fence(self, target)?;
+            for (index, pending) in self
+                .outbox
+                .iter()
+                .filter(|v| v.source == Source::Account)
+                .enumerate()
+            {
                 if !ids.insert(pending.delta.id)
                     || pending.delta.revision <= previous
                     || pending.delta.revision > self.revision
@@ -113,6 +138,7 @@ impl AccountRecord {
                             managed_negative += 1;
                         }
                     }
+                    _ => return Err(AuthError::Invalid),
                 }
                 if pending
                     .event(target)
@@ -153,7 +179,13 @@ impl AccountRecord {
         if positive && !self.outbox.is_empty() {
             return Err(AuthError::Busy);
         }
-        if self.outbox.len() >= 3 {
+        if self
+            .outbox
+            .iter()
+            .filter(|v| v.source == Source::Account)
+            .count()
+            >= 3
+        {
             return Err(AuthError::Invalid);
         }
         if self.target.as_ref().is_some_and(|saved| *saved != target) {
@@ -177,7 +209,11 @@ impl AccountRecord {
         };
         let digest = event.digest().map_err(|_| AuthError::Invalid)?;
         self.target = Some(target);
-        self.outbox.push(PendingEvent { delta, digest });
+        self.outbox.push(PendingEvent {
+            source: Source::Account,
+            delta,
+            digest,
+        });
         Ok(())
     }
 }
@@ -185,7 +221,7 @@ impl PendingEvent {
     fn event(&self, target: &IdentityKey) -> Event {
         Event {
             format: 1,
-            source: Source::Account,
+            source: self.source,
             target: target.clone(),
             delta: self.delta.clone(),
         }
@@ -448,7 +484,8 @@ impl AuthState {
         etag: Option<ETag>,
     ) -> Result<(), AuthError> {
         next.validate()?;
-        let body = Bytes::from(serde_json::to_vec(next)?);
+        sessions::reserve_negatives(next)?;
+        let body = super::session_state::encoded(next, MAX_ACCOUNT_BYTES)?;
         if body.len() > MAX_ACCOUNT_BYTES {
             return Err(AuthError::Invalid);
         }

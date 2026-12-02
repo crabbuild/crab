@@ -1,3 +1,4 @@
+import { useRequestLifetime, isStaleRequest } from "@/lib/request-lifetime";
 import { Disclosure } from "@/components/ui/collapsible";
 import { FieldSelect } from "@/components/ui/field-select";
 import { useState } from "react";
@@ -79,6 +80,15 @@ function GrantEditor({
   const [saved, setSaved] = useState(false);
   const [error, setError] = useState<string>();
   const [reloadNeeded, setReloadNeeded] = useState(false);
+  const capture = useRequestLifetime({
+    scope: repositoryId,
+    route: true,
+    reset: () => {
+      setSaving(false);
+      setSaved(false);
+      setError(undefined);
+    },
+  });
   const original = state.organization.teams;
   const selected = new Set(draft.map((grant) => grant.team));
   const changed =
@@ -100,6 +110,7 @@ function GrantEditor({
   }
 
   async function save() {
+    const lifetime = capture();
     if (locked || !changed || unavailable) return;
     setSaving(true);
     setSaved(false);
@@ -109,7 +120,7 @@ function GrantEditor({
         expected_revision: state.revision,
         teams: draft,
       };
-      const response = await fetch(url, {
+      const response = await lifetime.fetch(url, {
         method: "PUT",
         headers: {
           Accept: "application/json",
@@ -119,8 +130,7 @@ function GrantEditor({
         },
         body: JSON.stringify(update),
       });
-      if (response.status === 401)
-        window.dispatchEvent(new Event("crab-session-expired"));
+      lifetime.check();
       if (
         response.status === 409 ||
         response.status === 404 ||
@@ -134,7 +144,8 @@ function GrantEditor({
         );
         return;
       }
-      const body = await response.json();
+      const body = await lifetime.read(() => response.json());
+      lifetime.check();
       if (!response.ok) {
         setError(body?.error?.message ?? "Team access could not be saved.");
         return;
@@ -144,12 +155,13 @@ function GrantEditor({
       setDraft(current.organization.teams);
       setNames(current.team_names);
       setSaved(true);
-    } catch {
+    } catch (failure) {
+      if (isStaleRequest(failure) || !lifetime.current()) return;
       setError(
         "Couldn’t confirm that team access was saved. Try again or reload the grants.",
       );
     } finally {
-      setSaving(false);
+      if (lifetime.current()) setSaving(false);
     }
   }
 

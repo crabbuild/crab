@@ -1,3 +1,4 @@
+import { useRequestLifetime, isStaleRequest } from "@/lib/request-lifetime";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -22,7 +23,7 @@ import type {
   RepositoryGroup,
   Session,
 } from "@/lib/contracts";
-import { endpoint, navigate, type Repository } from "@/lib/api";
+import { endpoint, navigate, useRequest, type Repository } from "@/lib/api";
 import { repoHref } from "@/lib/repository-route";
 import {
   AlertIcon,
@@ -116,7 +117,11 @@ export function MemberSettings({
   const [error, setError] = useState<string>();
   const [success, setSuccess] = useState<string>();
   const [conflict, setConflict] = useState(false);
-  const [loading, setLoading] = useState(true);
+  const membershipRead = useRequest<MembershipState>(
+    endpoint(repo, "members"),
+    repo.id,
+  );
+  const loading = membershipRead.loading;
   const [saving, setSaving] = useState(false);
   const [editing, setEditing] = useState<number>();
   const [form, setForm] = useState<RepositoryMember>();
@@ -154,46 +159,47 @@ export function MemberSettings({
     }));
   }
 
-  async function load() {
-    setLoading(true);
+  const capture = useRequestLifetime({
+    scope: repo.id,
+    route: true,
+    reset: () => {
+      setSaving(false);
+      setError(undefined);
+    },
+  });
+  function load() {
+    membershipRead.retry();
     setError(undefined);
-    try {
-      const response = await fetch(endpoint(repo, "members"), {
-        headers: { Accept: "application/json" },
-      });
-      const body: unknown = await response.json();
-      if (!response.ok)
-        throw new Error(failureMessage(body, "Membership could not be loaded"));
-      const membership = body as MembershipState;
-      setState(membership);
-      setDraft(membersToDraft(membership.members));
-      setGroups(membership.groups);
-      setEditing(undefined);
-      setForm(undefined);
-      setRemoving(undefined);
-      setConflict(false);
-      setSuccess(undefined);
-    } catch (failure) {
-      setError(
-        failure instanceof Error
-          ? failure.message
-          : "Membership could not be loaded",
-      );
-    } finally {
-      setLoading(false);
-    }
+    setSuccess(undefined);
   }
   useEffect(() => {
-    void load();
-  }, [repo.owner, repo.name]);
+    if (membershipRead.error) {
+      setError(membershipRead.error);
+      return;
+    }
+    const membership = membershipRead.data;
+    if (!membership) return;
+    setState(membership);
+    setDraft(membersToDraft(membership.members));
+    setGroups(membership.groups);
+    setEditing(undefined);
+    setForm(undefined);
+    setRemoving(undefined);
+    setConflict(false);
+    setSuccess(undefined);
+  }, [membershipRead.data, membershipRead.error]);
 
   useEffect(() => {
     if (!redirecting) return;
-    const timer = window.setTimeout(() => navigate(repoHref(repo)), 750);
+    const lifetime = capture();
+    const timer = window.setTimeout(() => {
+      if (lifetime.current()) navigate(repoHref(repo));
+    }, 750);
     return () => window.clearTimeout(timer);
-  }, [redirecting, repo]);
+  }, [redirecting, repo, capture]);
 
   async function save() {
+    const lifetime = capture();
     if (!state) return;
     setError(undefined);
     setSuccess(undefined);
@@ -204,7 +210,7 @@ export function MemberSettings({
         members: normalizedMembers(),
         groups,
       };
-      const response = await fetch(endpoint(repo, "members"), {
+      const response = await lifetime.fetch(endpoint(repo, "members"), {
         method: "PUT",
         headers: {
           Accept: "application/json",
@@ -214,9 +220,8 @@ export function MemberSettings({
         },
         body: JSON.stringify(update),
       });
-      if (response.status === 401)
-        window.dispatchEvent(new Event("crab-session-expired"));
-      const body: unknown = await response.json();
+      const body: unknown = await lifetime.read(() => response.json());
+      lifetime.check();
       if (!response.ok) {
         const failure = body as MembershipFailure;
         if (failure.error?.code === "membership_changed") {
@@ -237,13 +242,14 @@ export function MemberSettings({
       setSuccess("Access updated.");
       if (identity && !membership.can_admin) setRedirecting(true);
     } catch (failure) {
+      if (isStaleRequest(failure) || !lifetime.current()) return;
       setError(
         failure instanceof Error
           ? failure.message
           : "Membership could not be updated",
       );
     } finally {
-      setSaving(false);
+      if (lifetime.current()) setSaving(false);
     }
   }
 
