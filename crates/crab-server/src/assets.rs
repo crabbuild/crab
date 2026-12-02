@@ -30,10 +30,10 @@ pub(crate) async fn serve(request: Request) -> Response {
         [
             "-",
             "profile" | "notifications" | "code-search" | "discussion-search" | "organizations"
-            | "public" | "work" | "repositories" | "settings" | "new",
+            | "public" | "work" | "repositories" | "settings" | "new" | "import",
         ]
         | ["-", "notifications", "watched" | "subscriptions"]
-        | ["-", "repositories", "personal"]
+        | ["-", "repositories", "personal" | "new" | "import"]
         | ["-", "organizations", "new"]
         | [
             "-",
@@ -247,6 +247,18 @@ mod tests {
             ("/-/repositories", StatusCode::OK),
             ("/-/repositories?q=crab", StatusCode::OK),
             ("/-/repositories/personal", StatusCode::OK),
+            ("/-/repositories/new", StatusCode::OK),
+            (
+                "/-/repositories/new?organization=01900000-0000-7000-8000-000000000001",
+                StatusCode::OK,
+            ),
+            ("/-/repositories/new/unknown", StatusCode::NOT_FOUND),
+            ("/-/repositories/import", StatusCode::OK),
+            (
+                "/-/repositories/import?organization=01900000-0000-7000-8000-000000000001",
+                StatusCode::OK,
+            ),
+            ("/-/repositories/import/unknown", StatusCode::NOT_FOUND),
             ("/-/repositories/unknown", StatusCode::NOT_FOUND),
             ("/-/public?q=open-library", StatusCode::OK),
             ("/-/public/unknown", StatusCode::NOT_FOUND),
@@ -257,6 +269,12 @@ mod tests {
                 StatusCode::OK,
             ),
             ("/-/new/unknown", StatusCode::NOT_FOUND),
+            ("/-/import", StatusCode::OK),
+            (
+                "/-/import?organization=01900000-0000-7000-8000-000000000001",
+                StatusCode::OK,
+            ),
+            ("/-/import/unknown", StatusCode::NOT_FOUND),
             ("/-/organizations/new", StatusCode::OK),
             ("/-/organizations/new/unknown", StatusCode::NOT_FOUND),
             (

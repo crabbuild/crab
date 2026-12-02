@@ -1025,8 +1025,10 @@ searches during construction completed eight pages at 56 ms p95.
 
 ### Create a repository in the browser
 
-Choose **New repository** to open the `/-/new` page. Pick the owner, either
-your personal account or an organization that allows you to create
+Choose **New repository** to open the `/-/repositories/new` page (also available
+at `/-/new`), or **Import from Git** to open the standalone
+`/-/repositories/import` page (also available at `/-/import`). Pick the owner,
+either your personal account or an organization that allows you to create
 repositories. The page provisions an empty Git repository with `main` as its
 default branch. Your profile username names your personal namespace, so a
 repository is addressed as `username/repository`. Without a username, Crab uses

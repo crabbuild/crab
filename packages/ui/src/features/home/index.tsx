@@ -96,9 +96,13 @@ export function HomeDashboard({
   const newRepository = () =>
     navigate(
       context.kind === "organization" && context.entry.can_create
-        ? `/-/new?${new URLSearchParams({ organization: context.entry.organization.id })}`
-        : "/-/new",
+        ? `/-/repositories/new?${new URLSearchParams({ organization: context.entry.organization.id })}`
+        : "/-/repositories/new",
     );
+  const importHref =
+    context.kind === "organization" && context.entry.can_create
+      ? `/-/repositories/import?${new URLSearchParams({ organization: context.entry.organization.id })}`
+      : "/-/repositories/import";
 
   const ownProfile = useRequest<OwnProfile>(
     session.authenticated ? "/api/profile" : null,
@@ -183,6 +187,7 @@ export function HomeDashboard({
                     : undefined
                 }
                 onNewRepository={newRepository}
+                importHref={importHref}
               />
               <HomeWorkSection kind="pull" scopeOwner={scopeOwner} />
               <HomeWorkSection kind="issue" scopeOwner={scopeOwner} />
@@ -203,11 +208,13 @@ function HomeCommandHero({
   repositories,
   organization,
   onNewRepository,
+  importHref,
 }: {
   greetingName: string;
   repositories: Repository[];
   organization?: { id: string; handle: string; name: string };
   onNewRepository: () => void;
+  importHref: string;
 }) {
   const [query, setQuery] = useState("");
   const [mode, setMode] = useState<SearchMode>("code");
@@ -478,9 +485,9 @@ function HomeCommandHero({
           size="sm"
           className="h-8 rounded-lg bg-card px-3 text-xs font-medium"
         >
-          <Link href="/-/repositories">
+          <Link href={importHref}>
             <RepoCloneIcon size={14} aria-hidden="true" />
-            Import &amp; browse
+            Import repository
           </Link>
         </Button>
         <Button

@@ -181,7 +181,9 @@ test("organization repository creation recovers its owner-scoped request after r
   ).toBeVisible();
   await expectNoAccessibilityViolations(page);
   await page.getByRole("link", { name: "New repository" }).click();
-  await expect(page).toHaveURL(`/-/new?organization=${organization}`);
+  await expect(page).toHaveURL(
+    `/-/repositories/new?organization=${organization}`,
+  );
   const form = page.getByRole("main");
   await expect(page.getByLabel("Owner")).toContainText("Crab Engineering");
   await expect(form).toContainText("in the Crab Engineering organization");
@@ -310,6 +312,33 @@ test("an eligible member imports with the allowed visibility and an owner can re
           },
         },
       });
+    if (pathname === "/api/organizations")
+      return route.fulfill({
+        json: {
+          next: null,
+          items: [
+            {
+              kind: "member",
+              actor,
+              role,
+              can_create: actor === alice || role === "owner",
+              organization: {
+                id: organization,
+                name: "Crab Engineering",
+                description: "",
+              },
+            },
+          ],
+        },
+      });
+    if (pathname === "/api/repos/creation")
+      return route.fulfill({
+        json: {
+          owner: "user-personal",
+          default_branch: "main",
+          visibilities: ["private", "public"],
+        },
+      });
     if (pathname === orgApi)
       return route.fulfill({
         json: {
@@ -417,13 +446,11 @@ test("an eligible member imports with the allowed visibility and an owner can re
 
   await page.setViewportSize({ width: 390, height: 844 });
   await page.goto(orgPage);
-  await page.getByRole("button", { name: "Import from Git" }).click();
-  const target = page.getByRole("textbox", {
-    name: "Organization",
-    exact: true,
-  });
-  await expect(target).toBeDisabled();
-  await expect(target).toHaveValue("Crab Engineering");
+  await page.getByRole("link", { name: "Import from Git" }).click();
+  await expect(page).toHaveURL(
+    `/-/repositories/import?organization=${organization}`,
+  );
+  await expect(page.getByLabel("Owner")).toContainText("Crab Engineering");
   await expectNoAccessibilityViolations(page);
   expect(
     await page.evaluate(
@@ -433,51 +460,55 @@ test("an eligible member imports with the allowed visibility and an owner can re
     ),
   ).toBe(true);
   await page.getByLabel("Git source").fill(source);
-  await page.getByLabel("Source token").fill("initial-token");
+  await page
+    .getByLabel("Source token (optional, HTTPS private repos)")
+    .fill("initial-token");
   await expect(
     page.getByRole("button", { name: "Start import" }),
   ).toBeDisabled();
   await page.getByLabel("service_area").fill("Tools");
-  const visibility = page
-    .getByRole("region", { name: "Bring a repository from Git" })
-    .getByRole("combobox", { name: "Visibility" });
-  await expect(visibility).toHaveText("Public");
-  await visibility.click();
-  await expect(
-    page.getByRole("option", { name: "Private", exact: true }),
-  ).toHaveCount(0);
-  await page.keyboard.press("Escape");
+  const publicRadio = page.getByRole("radio", { name: "Public" });
+  await expect(publicRadio).toBeChecked();
+  await expect(page.getByRole("radio", { name: "Private" })).toHaveCount(0);
   await page.getByRole("button", { name: "Start import" }).click();
   const statusLink = page.getByRole("link", { name: "Import status link" });
   await expect(statusLink).toBeVisible();
   const sharedLink = await statusLink.getAttribute("href");
-  expect(sharedLink).toBe(`${orgPage}&import=${jobId}`);
+  expect(sharedLink).toBe(
+    `/-/repositories/import?organization=${organization}&import=${jobId}`,
+  );
 
   actor = bob;
   role = "member";
   await page.goto(sharedLink!);
   await expect(
-    page.getByRole("heading", { name: "Organization repositories" }),
+    page.getByRole("heading", { name: "Import a repository" }),
   ).toBeVisible();
-  await expect(
-    page.getByRole("button", { name: "Import from Git" }),
-  ).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "Start import" })).toHaveCount(
+    0,
+  );
   await expect(page.getByRole("button", { name: "Resume import" })).toHaveCount(
     0,
   );
-  await expect(page.getByRole("alert")).toContainText("Import job not found");
+  await expect(page.getByRole("alert").last()).toContainText(
+    "Import job not found",
+  );
 
   role = "owner";
   await page.reload();
   await expect(
     page.getByText("The import worker stopped reporting progress."),
   ).toBeVisible();
-  await expect(page.getByLabel("Source token")).toHaveValue("");
-  await expect(visibility).toBeDisabled();
-  await expect(visibility).toHaveText("Public");
+  await expect(
+    page.getByLabel("Source token (optional, HTTPS private repos)"),
+  ).toHaveValue("");
+  await expect(publicRadio).toBeDisabled();
+  await expect(publicRadio).toBeChecked();
   await expect(page.locator("dl")).toContainText("Tools");
   await expect(page.getByLabel("service_area")).toHaveCount(0);
-  await page.getByLabel("Source token").fill("replacement-token");
+  await page
+    .getByLabel("Source token (optional, HTTPS private repos)")
+    .fill("replacement-token");
   await page.getByRole("button", { name: "Resume import" }).click();
   await expect(page).toHaveURL(`/${owner}/widgets`);
   await expect(page.locator(".global-repository h1")).toContainText("widgets");
