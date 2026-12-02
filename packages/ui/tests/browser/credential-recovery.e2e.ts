@@ -24,11 +24,12 @@ const families = [
 async function setup(
   page: Page,
   family: (typeof families)[number],
-  initial: "absent" | "active" = "active",
+  initial: "absent" | "pending" | "active" = "active",
 ) {
   const posts: { path: string; raw: string }[] = [];
   let signIn = originalSignIn;
-  let state: "absent" | "active" | "cancelled" = initial;
+  let state: "absent" | "pending" | "active" | "revoked" | "cancelled" =
+    initial;
   let missing = false;
   await page.route("**/api/**", async (route) => {
     const request = route.request();
@@ -62,7 +63,13 @@ async function setup(
       posts.push({ path, raw: request.postData()! });
       if (path === `/api/${family.family}`) return route.abort("failed");
       const input = request.postDataJSON();
-      if (path.endsWith("/cancel")) state = "cancelled";
+      if (path.endsWith("/cancel"))
+        state =
+          state === "active"
+            ? "revoked"
+            : state === "absent"
+              ? "cancelled"
+              : state;
       return route.fulfill({
         json: {
           request_id: input.request_id,
@@ -124,7 +131,7 @@ for (const family of families) {
       .getByRole("button", { name: "Cancel or revoke original credential" })
       .click();
     await expect(recovery.getByRole("status")).toContainText(
-      "Original request: cancelled",
+      "Original request: revoked",
     );
     expect(server.posts.map(({ raw }) => raw)).toEqual([
       original,
