@@ -31,6 +31,7 @@ async function setup(
   let state: "absent" | "pending" | "active" | "revoked" | "cancelled" =
     initial;
   let missing = false;
+  let item: Record<string, unknown> | undefined;
   await page.route("**/api/**", async (route) => {
     const request = route.request();
     const path = new URL(request.url()).pathname;
@@ -53,16 +54,38 @@ async function setup(
         json: missing
           ? { state: "missing" }
           : family.family === "personal-access-tokens"
-            ? { state: "ready", items: [] }
-            : { state: "ready", endpoint: null, region: "us-east-1", keys: [] },
+            ? {
+                state: "ready",
+                items: item && state === "active" ? [item] : [],
+              }
+            : {
+                state: "ready",
+                endpoint: null,
+                region: "us-east-1",
+                keys: item && state === "active" ? [item] : [],
+              },
       });
     if (
       path.startsWith(`/api/${family.family}`) &&
       request.method() === "POST"
     ) {
       posts.push({ path, raw: request.postData()! });
-      if (path === `/api/${family.family}`) return route.abort("failed");
       const input = request.postDataJSON();
+      if (path === `/api/${family.family}`) {
+        item = {
+          name: input.name,
+          created_at: 1795000000,
+          expires_at: 1797592000,
+          expired: false,
+          ...(family.family === "personal-access-tokens"
+            ? { id: credential, scopes: input.scopes }
+            : {
+                access_key_id: `CRAB${credential.replaceAll("-", "").toUpperCase()}`,
+                scope: input.scope,
+              }),
+        };
+        return route.abort("failed");
+      }
       if (path.endsWith("/cancel"))
         state =
           state === "active"
@@ -121,6 +144,9 @@ for (const family of families) {
       page.getByRole("button", { name: family.generate, exact: true }),
     ).toBeDisabled();
     expect(server.posts).toHaveLength(1);
+    await expect(
+      page.getByRole("button", { name: "Revoke", exact: true }),
+    ).toHaveCount(1);
     await recovery
       .getByRole("button", { name: "Inspect original credential request" })
       .click();
@@ -133,6 +159,17 @@ for (const family of families) {
     await expect(recovery.getByRole("status")).toContainText(
       "Original request: revoked",
     );
+    await expect(
+      page.getByRole("button", { name: "Revoke", exact: true }),
+    ).toHaveCount(0);
+    await expect(
+      page.getByText(
+        family.family === "personal-access-tokens"
+          ? "You have no personal access tokens."
+          : "You have no S3 access keys.",
+        { exact: true },
+      ),
+    ).toBeVisible();
     expect(server.posts.map(({ raw }) => raw)).toEqual([
       original,
       original,

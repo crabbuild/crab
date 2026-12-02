@@ -66,6 +66,14 @@ export function S3AccessKeysSettingsPanel({ session }: { session: Session }) {
 
   useEffect(() => {
     if (
+      recovery.status &&
+      ["cancelled", "revoked"].includes(recovery.status.state)
+    )
+      list.retry();
+  }, [recovery.status, list.retry]);
+
+  useEffect(() => {
+    if (
       createdCheckpoint !== recovery.raw ||
       !recovery.status ||
       !["cancelled", "revoked"].includes(recovery.status.state)

@@ -90,6 +90,14 @@ export function PersonalAccessTokensSettingsPanel({
 
   useEffect(() => {
     if (
+      recovery.status &&
+      ["cancelled", "revoked"].includes(recovery.status.state)
+    )
+      tokens.retry();
+  }, [recovery.status, tokens.retry]);
+
+  useEffect(() => {
+    if (
       createdCheckpoint !== recovery.raw ||
       !recovery.status ||
       !["cancelled", "revoked"].includes(recovery.status.state)
