@@ -1,0 +1,91 @@
+{
+  "schema": 1,
+  "scope": "PR800 rebase and CI-fix component evidence; not RustFS, Kubernetes or enterprise release qualification",
+  "observed_at": "2026-12-02T06:28:47.915170+00:00",
+  "source": {
+    "rebased_head": "3d098a5cedd3e587ccca1e18c614afbe414d8ed8",
+    "upstream_base": "c79c740a2680192fadf1a77b7f7577235e09de91",
+    "manifest_sha256": "ae0fd59ad1152daae2209fb8ef78e43dfd4aba22744dfb625ae140e2aa306b51",
+    "files": {
+      ".github/workflows/desktop.yml": "b51dc9bf4db6af2da3d97fe788c7da1953102a1e0f6bacc543a8936570382679",
+      ".github/workflows/s3-gateway.yml": "b18e9bc480dee5df441df0f652b0f3db84a79b56a19c5b00f9597f47c765bc12",
+      "crab/src/git/capsule_push.rs": "704d33ba22b434e175c9ff0e9cb48dc971faf5a1dbf400c7ec57e69bd0f75652",
+      "crab/src/git/capsule_push_policy_tests.rs": "7d180c090595ae979578a1614b45aebe7712a701fceec0accf7f25b3b1da0008",
+      "crates/crab-git/src/url.rs": "0dff46f23bb4a90d79a35d9be693380d0acf653e4bd6953385126e7fe37df01d",
+      "crates/crab-remote-git/src/pack.rs": "592870d6330da0cf2c345c31a78bae2a7e7d9e0643775f97b9abb543eddb896f",
+      "crates/crab-remote-git/src/reader/duplicate_representation_tests.rs": "9dbc4f5198b9670528440053c8f63a0b31337c9622cb45e65c1b78218229f657",
+      "crates/crab-sdk/Cargo.toml": "7283d0736c328f6995290f5132efb1cf0d4201985c87e64e0d032aa0df7af15b",
+      "crates/crab-sdk/examples/s3_gateway_fixture.rs": "c6d401b40770bd843858bd802e3d90a432ecdeeca99fe0478e3efc39a35ced63",
+      "crates/crab-sdk/src/client/mutation.rs": "de2f326fd440efbbd03d2e1b58aa4b18417c6b2b1d36966efce9eb763adbbb3e",
+      "crates/crab-sdk/src/client/mutation_tests.rs": "dd4cc475ac7252f6efdcd41f3547af1ec73d1fd20c6837df98850f5eacaeb646",
+      "crates/crab-sdk/src/mutation.rs": "32a96650d050f1f9fbb19f6d6384770dae1216f7eb0c048b22b7a1eb157af1e3",
+      "crates/crab-types/ADMISSION.md": "aa3273eaf96ff3f75fec3ee25bfd41337e914c1bb7e7740c2cfb0cb73ec432df",
+      "packages/ui/src/app/index.tsx": "9a9c014a578e84799a231319d8fa78f874b6751bdeb8666c6d9a3ca17933041f"
+    },
+    "changed_after_freeze": [],
+    "cargo_lock_sha256": "b557b593197b0c0e75b29ae90793e643a181a370efeccc75e9196214f1e6c568"
+  },
+  "executor_receipt_sha256": "cbd1d6ce848cab5d4a918c2b0e4ea28bd915e9e694f57d9440224416f85ad12a",
+  "rust": {
+    "toolchain": "rustc 1.99.1 (58cf8f9c3 2026-10-13)",
+    "locked": true,
+    "host_sccache_wrapper": true,
+    "incremental": false,
+    "worktree_target_on_workspace_volume": true,
+    "build_jobs": 2,
+    "cli_cases_passed": 8,
+    "cli_executable_sha256": "6d2458922f9189a2d3c23b4037359652d5555fbe20f855ab495fc4f259781277",
+    "remote_git_cases_passed": 8,
+    "sdk_cases_passed": 30,
+    "sdk_cases_ignored": 1,
+    "object_url_cases_passed_on_macos": 17
+  },
+  "ui": {
+    "clean_npm_ci_passed": true,
+    "lockfile_changed_locally": false,
+    "unit_cases_passed": 202,
+    "typecheck_passed": true,
+    "production_build_passed": true,
+    "browser_cases_passed": 179,
+    "browser_cases_failed": 1,
+    "browser_failure": "Unchanged upstream calendar fixture expects November 2026 days without navigating from the current December calendar; reproduced, no product/test workaround."
+  },
+  "checks": {
+    "workspace_format_passed": true,
+    "changed_ui_prettier_passed": true,
+    "diff_check_passed": true,
+    "admission_ledger_passed": true,
+    "crab_types_normal_dependencies": [
+      "schemars",
+      "serde"
+    ],
+    "strict_sdk_clippy_passed": false,
+    "diagnostic_sdk_clippy_passed": true,
+    "diagnostic_allowances": [
+      "double_must_use",
+      "large_enum_variant",
+      "needless_borrows_for_generic_args",
+      "chunks_exact_to_as_chunks"
+    ]
+  },
+  "independent_review": {
+    "source_files_verified": 14,
+    "source_mismatches": 0,
+    "exact_cli_cases_passed": 3,
+    "cases": [
+      "real_git_incremental_push_round_trips_with_bounded_requests",
+      "shallow_incremental_push_reuses_complete_remote_ancestry",
+      "retained_literals_survive_ref_deletion_but_reused_blobs_cannot_gain_native_intent"
+    ],
+    "cli_executable_sha256": "6d2458922f9189a2d3c23b4037359652d5555fbe20f855ab495fc4f259781277"
+  },
+  "remaining": [
+    "Strict Clippy NOT passed: unchanged-origin async_trait double_must_use and SDK local chunks_exact_to_as_chunks under rustc1.99.1. Diagnostic run with four named lint classes excepted passed.",
+    "180 browser cases previously observed179passed1unchanged-calendar-fixture failure; oldexternal full log deleted; existing failure artifact copied before npmci.",
+    "Windows-specific drive case remains unexecuted onMac.",
+    "S3fixture producer NOT runtime qualified yet; pairedcleancommit CLI/SDK build and freshprovider run pending.",
+    "Literal-bearing physically shallow push is explicit unqualified sibling; ordinary-shallow test alone is not general support proof.",
+    "Oldcb26provider profile and oldserver42b targetbinary unavailable afterexternalcleanup; no survivingruntime claim.",
+    "Managed SCIM continuation and Owner UI remain unimplemented; use the December1 checkpoint before source changes."
+  ]
+}

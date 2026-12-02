@@ -330,7 +330,7 @@ jobs:
           cargo build --release --locked -p crab --bin crab \
             --no-default-features --features simd-accel,gix-pathmatch
           cargo build --release --locked -p crab-sdk \
-            --example s3_gateway_fixture --features files,publish
+            --example s3_gateway_fixture --features local
 
       - name: Build locked gateway image
         id: build
@@ -544,7 +544,9 @@ jobs:
             "${xet_root}/publisher-cache" \
             "${source_root}/qualification/xet-large.bin" \
             "${xet_root}/xet-pointer" \
-            "${source_root}/qualification/listing"
+            "${source_root}/qualification/listing" \
+            "$(command -v git)" \
+            "${RUNNER_TEMP}/crab-s3-gateway-publisher-target/release/crab"
           cp "${xet_root}/xet-pointer" "${xet_root}/xet-duplicate-pointer"
           aws s3api create-bucket \
             --bucket crab-s3-gateway-listing-baseline >/dev/null

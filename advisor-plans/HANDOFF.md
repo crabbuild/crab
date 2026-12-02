@@ -1,5 +1,30 @@
 # Enterprise server continuation
 
+December1 resume: PR800 rebased onto `origin/crab-v2`
+`c79c740a2680192fadf1a77b7f7577235e09de91`; introduced verification regressions
+are being corrected before003C. The original source is retained in backup branch
+`codex/backup-pr800-09b93b1-20261201`. Read the December1 continuation checkpoint
+in `003-schema-api-checkpoint.md` for the accepted single-issuer owner, permanent
+Team-ledger consent receipts and Catalog capture/barrier ordering.
+
+External cleanup removed the active checkout's final-artifact target and part of
+its per-checkout build directory during verification. This removed the retained
+server binary, final-target component logs/receipts and CLI test executable,
+interrupting new CI-fix proof. Some test executables survive in the shared build
+directory and require individual identity checks. The user confirmed cleanup
+finished and authorized rebuilding the same target. Old hashes below identify
+historical runs; missing artifacts must not be reported as retained or as proof
+of rebuilt bytes. The original RustFS import receipt and provider/configuration
+references survived. The old Colima profile directory/socket later became
+unavailable too; previous container/node checks are historical. Do not stop an
+orphan VM to reclaim memory or claim its data recovered. Port8843 was already
+down when this turn began; restore needs a rebuilt verified runtime and a fresh
+isolated provider environment.
+Fresh build/evidence recovery starts in
+`$CARGO_TARGET_DIR/rebuild-after-cleanup/`. Source and HEAD survived unchanged.
+
+The following records the November30 delivery and its original evidence:
+
 Closeout requested November30,2026. PR: https://github.com/crabbuild/crab/pull/800,
 base `crab-v2`, remote head `codex/crab-v2-verification-b26f`. Continue the
 existing `crab-import-recovery/Crab` checkout and PR; do not create another one.

@@ -4066,6 +4066,8 @@ mod tests {
             let repository = RemoteGitRepository {
                 generated_pack_lease_provider: None,
                 state: Arc::new(crate::state::RepositoryState {
+                    pointer_catalog: None,
+                    pointer_intent_unavailable: false,
                     store,
                     layout,
                     runtime: runtime.clone(),
@@ -4173,6 +4175,8 @@ mod tests {
         let repository = RemoteGitRepository {
             generated_pack_lease_provider: None,
             state: Arc::new(crate::state::RepositoryState {
+                pointer_catalog: None,
+                pointer_intent_unavailable: false,
                 layout: crab_storage::StoreLayout::new(store.clone(), "repository".to_owned()),
                 store,
                 runtime: runtime.clone(),

@@ -99,6 +99,130 @@ Permanent owner-request proof is a separate native Organization responsibility. 
 
 Expose a bounded `auth::scim::reconcile_pending(&Arc<Server>, cursor)` entry to the existing `server/background.rs` task lifecycle; wire in `server/mod.rs`. Each sweep advances a bounded number of User/Group/target frames and persists exact completion. Fair rotation continues past one failed target; no error can reset discovery to the same first target indefinitely. Reuse existing cancellation, retry scheduling and task supervision. One request need not reconcile1000 people synchronously: bounded progress may return existing SCIM503+Retry-After while work remains durable. 200/201/204 only after that request's required fence/handoff/projection is complete; GET desired-resource ETag is not a projection-completion claim. Restart must complete with **no further IdP request**. No local-clock permission expiry, recursive settlement or new reconciliation-deadline product promise.
 
+### December 1 continuation checkpoint
+
+The resumed execution first repairs PR800's rebase and introduced verification
+regressions. C remains unimplemented until the source owner below replaces both
+old serving stores. These are implementation constraints, not runtime evidence.
+
+Reuse `organization_team_submissions(request_id,actor,digest,outcome)` for
+permanent identity-group Owner requests. Ordinary Team request digests stay
+unchanged; the identity-group family uses a separate hash domain and the exact
+typed request plus organization/team/actor scope. Check actor and digest before
+decoding an outcome. Cross-family UUID reuse conflicts; ordinary Team cancellation
+cannot alter an identity-group receipt. No new table or ALTER: locked SQLite
+quick-checks populated STRICT tables after ADD COLUMN.
+
+The existing identity-group PUT accepts
+`{request_id,version,change:link{group,enrollment}|unlink{generation}}`. Link
+generation may equal its request UUID. The native projection input requires
+`Automatic{issuer}` or `Owner{issuer,consent}`; Automatic permits Refresh only.
+Consent pins the original request UUID, actor, qualified identity, member version,
+actual membership epoch and verified session account revision. Preserve that
+stamp through every frame. Extend private `VerifiedSession` with the revision it
+already checked and expose a narrow fresh verification hook; do not borrow a
+new account revision for an older session or add a public authority token.
+
+First Finalize writes the minimal admitted request receipt atomically with native
+consent/binding and the existing frame receipt. Later frames advance only that
+exact request; the final frame is terminal. Read known terminal proof before
+mutable Owner/binding checks, including in the HTTP handler: current group_status
+must not reject the original actor before historical receipt lookup. A different
+actor/body sees only SubmissionConflict, never another actor's saved detail.
+Proposed unused IDs: Read115 for request recovery,
+Read116 for Owner-incarnation capture, Mutation115 for an exact no-effect terminal
+decision under the organization policy lease after Catalog recovery. Recheck
+dispatch before allocation. A no-effect terminal must prove no admitted frame
+is being discarded; bare Stale or source-intent persistence is insufficient.
+Keep the128KiB encoded native bound and lifetime PK receipts, without roster
+copies or expiring transport receipts as recovery authority.
+
+The strict issuer envelope contains format/issuer/revision/phase, Users, Groups,
+fair scheduler cursors, immutable preparation evidence references and any exact
+legacy review disposition. Each User row retains its resource, optional known
+actor, typed fence proof, current work and a reserved inactive successor. Work
+binds exact version/activity and affected Group-to-internal-revision requirements.
+Each Group row retains its resource, separate internal/applied projection
+revisions, current/pending links, one immutable captured ProjectionWork and a
+reserved negative Demand interval. Capture one roster per work. A target holds
+its frozen binding/origin, frame cursor, terminal proof and bounded diagnostic.
+Serialize composite target keys as sorted unique records, not JSON object keys:
+organization/team/generation tuples are not JSON map keys, and generation UUID
+alone is not a global cross-organization key. Keep32 logical link targets,
+including pending reservations; retirement retains exact captured generations.
+
+A User mutation CAS records its exact work, all affected Group requirements and
+their negative demands together. Discovery includes desired rosters, captured
+old rosters, current bindings and pending link generations. Include pending
+consent requests owned by that exact qualified identity even when the Owner is
+not a member of the projected provider group. Unadmitted consent must not escape
+offboarding just because its Owner is absent from the desired roster. Already
+committed consent remains binding authority and drains as admitted work; do not
+unlink a previously consented team merely because its former Owner is disabled.
+First admission checks the original qualified account, not a same-subject record
+under the source issuer. A staged matching SCIM inactive state cannot admit new
+consent while its account-fence application is still pending. Later unadmitted
+automatic negative demands may combine an explicit revision-coverage interval
+and sticky target union. Never combine Owner requests or account transitions,
+invent native execution receipts for skipped revisions, or drop old target scope.
+Positive changes/link/reactivation wait behind conflicting captured work; an
+already reserved inactive successor still fences a known subject promptly.
+
+Account fencing precedes slow Directory/Organization work. `apply_managed()`
+returning Ok does not prove an exact fence: it currently also returns Ok for a
+higher stored version. Extend the accounts owner with a narrow typed proof of
+the exact managed id/version/activity, or explicit higher-inactive coverage.
+SCIM must not decode AccountRecord independently. Persist that proof only with
+a CAS still matching the exact UserWork. Divergent restored versions stay
+pending/conflict. User success additionally requires registration and every
+required Group coverage frontier, including native terminal proof and matching
+Catalog Finish for every retained target. Desired Group ETag is not completion.
+
+Before first Check/CatalogPrepare, the organization-lease callback recovers
+Pending, captures Catalog version V, then freshly reads the exact current
+source-work/target key and captured activity/account fence. Native Check and
+identity gathering follow. Prepare must retain V: its existing owner reloads
+the document but rejects a version other than V. Never recapture a newer V
+around an old decision; a conflict restarts at capture plus fresh admission.
+An old CAS loses against User deactivation; work admitted first is included in
+the newer User's required retirement and drains behind its credential fence.
+A superseded closure cannot start after the newer target has completed. Define
+the exact native/monotonic no-effect proof before clearing unadmitted work; keep
+the captured intent until that proof exists. Already-admitted frozen recovery
+must continue without recapturing a later Owner or account revision.
+
+Terminal unadmitted NoEffect also needs a Catalog CAS barrier under the policy
+lease, advancing the existing document.version while Pending is absent. A
+lease-loss cancellation cannot revoke an already-issued provider CAS. If old
+Prepare commits first, the barrier conflicts: recover that journal and complete
+the required newer retirement plus Finish before ACK. If the barrier wins, the
+old V cannot prepare. Capture-before-admission is essential: otherwise an old
+worker could validate source v1, pause, then load a fresh Catalog ETag after the
+successor's barrier and acknowledge stale authority. No extra epoch registry,
+source journal or latest-account check in frozen Finalize. Test both pause
+locations, provider commit versus response loss, both CAS orderings, restart
+and absence of late journal/grant after terminal ACK.
+
+Every writer checks a conservative encoded future-state bound before effects:
+8MiB per User/Group section including work/reservations,16MiB for the complete
+envelope. Reserve actual affected-group references for active Users' inactive
+successors, target retirement demands, frozen unlink intent, maximum numeric/
+cursor growth and fixed allowlisted diagnostics. Negative work consumes its
+reservation; grant/link/reactivation/profile growth cannot steal it. No extra
+count cap or runtime option. Near-full old states may refuse preparation safely.
+
+Persist rotating User/Group/target cursors; attempt eight bounded units per
+sweep and move past failures. A unit is a fence/registration/handoff step or
+one native50-person target frame. No recursively settling read or in-memory-only
+queue. Prepare explicitly from verified immutable original bytes/identities,
+bounded Preparing frames and a final Ready CAS. Old `/groups` is historical
+input only. Drain old Pending/partial native projections with their matching
+runtime before the required-origin cutover; do not default absent consent.
+Unproved legacy intent retains its exact body/generation/digest/evidence for
+manual review. A disposition names that exact evidence and preserves history;
+replacement consent is a separate explicit action/UUID, never an automatic
+replay or a fabricated historical receipt.
+
 ## 4. Current grants versus archived incarnations
 
 First enrollment preserves current explicit outside repository ACL rows, matching human first invitation join. Those rows do not establish manual organization membership. Final managed-only departure uses the normal current direct-grant/fork removal journal. Managed rejoin never calls `prepare_rejoin`, archive restoration or `teams::restore_memberships`: new epoch, no old direct grants/forks/manual edges. Current newer direct grants cannot be replaced with archived ones. Explicit human invitation consent retains its existing exact-invitation restoration contract.

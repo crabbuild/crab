@@ -502,7 +502,7 @@ impl RefBatch {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct RequestBinding {
+pub(crate) struct RequestBinding {
     placement: [u8; 32],
     repository: String,
     refs: RefBatch,
@@ -650,6 +650,29 @@ impl ContentBinding {
 }
 
 impl RequestBinding {
+    pub(crate) fn new(
+        placement: [u8; 32],
+        repository: String,
+        refs: RefBatch,
+        pack: Option<&crab_remote::prepare::PackBinding>,
+        content: Option<&crab_remote::prepare::PreparedContent>,
+        git_literals: &std::collections::BTreeMap<String, u64>,
+        commit: Option<ObjectId>,
+    ) -> Self {
+        Self {
+            placement,
+            repository,
+            refs,
+            pack: pack.map(|pack| PackBinding {
+                pack_id: pack.pack_id().to_owned(),
+                size: pack.size(),
+            }),
+            content: content.map(ContentBinding::from_owner),
+            commit: commit.map(|oid| oid.to_string()),
+            git_literals: Some(git_literals.clone()),
+        }
+    }
+
     fn validate(&self, backend: &RecoveryBackend, version: u32) -> Result<()> {
         match (version, &self.git_literals) {
             (TAGGED_RECOVERY_TOKEN_VERSION, None) => {}
@@ -780,70 +803,28 @@ impl RecoveryToken {
         git_literals: &std::collections::BTreeMap<String, u64>,
         commit: Option<ObjectId>,
     ) -> Result<Self> {
-        let backend = RecoveryBackend::Direct;
-        let request = RequestBinding {
+        let request = RequestBinding::new(
             placement,
-            repository: repository.direct_prefix()?.to_owned(),
+            repository.direct_prefix()?.to_owned(),
             refs,
-            pack: pack.map(|pack| PackBinding {
-                pack_id: pack.pack_id().to_owned(),
-                size: pack.size(),
-            }),
-            content: content.map(ContentBinding::from_owner),
-            commit: commit.map(|oid| oid.to_string()),
-            git_literals: Some(git_literals.clone()),
-        };
-        request.validate(&backend, RECOVERY_TOKEN_VERSION)?;
-        let digest = crab_metadata::receipts::publication_request_digest(&(
-            RECOVERY_TOKEN_VERSION,
-            &backend,
-            &request,
-        ))
-        .map_err(metadata_error)?;
-        let nonce = *uuid::Uuid::now_v7().as_bytes();
-        let plan = crab_metadata::receipts::publication_plan_id(&digest, &nonce);
-        let token = Self(TokenBinding {
-            version: RECOVERY_TOKEN_VERSION,
-            backend,
-            operation_nonce: nonce,
-            request,
-            request_digest: digest,
-            plan_id: blake3::Hash::from(plan).to_hex().to_string(),
-        });
-        if token.to_json()?.len() > MAX_TOKEN_BYTES {
-            return Err(invalid("recovery token exceeds 1 MiB"));
-        }
-        Ok(token)
+            pack,
+            content,
+            git_literals,
+            commit,
+        );
+        Self::bind(request, RecoveryBackend::Direct)
     }
 
     #[cfg(feature = "service")]
     pub(crate) fn new_managed(
-        placement: [u8; 32],
-        repository: &RepositoryLocator,
-        refs: RefBatch,
-        pack: Option<&crab_remote::prepare::PackBinding>,
-        content: Option<&crab_remote::prepare::PreparedContent>,
-        git_literals: &std::collections::BTreeMap<String, u64>,
-        commit: Option<ObjectId>,
+        request: RequestBinding,
         push_id: uuid::Uuid,
         finalize: crab_auth::managed::PushFinalizeRequest,
     ) -> Result<Self> {
-        let repository = repository
-            .managed_url()
-            .ok_or_else(|| invalid("managed recovery requires a managed repository"))?;
-        let backend = RecoveryBackend::Managed { push_id, finalize };
-        let request = RequestBinding {
-            placement,
-            repository,
-            refs,
-            pack: pack.map(|pack| PackBinding {
-                pack_id: pack.pack_id().to_owned(),
-                size: pack.size(),
-            }),
-            content: content.map(ContentBinding::from_owner),
-            commit: commit.map(|oid| oid.to_string()),
-            git_literals: Some(git_literals.clone()),
-        };
+        Self::bind(request, RecoveryBackend::Managed { push_id, finalize })
+    }
+
+    fn bind(request: RequestBinding, backend: RecoveryBackend) -> Result<Self> {
         request.validate(&backend, RECOVERY_TOKEN_VERSION)?;
         let digest = crab_metadata::receipts::publication_request_digest(&(
             RECOVERY_TOKEN_VERSION,

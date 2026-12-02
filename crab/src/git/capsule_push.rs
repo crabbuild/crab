@@ -377,10 +377,40 @@ async fn run_inner(
         .await?;
         pack_refs.extend(published_base.refs().clone());
     }
-    let lookup =
-        crab_metadata::capsule_protocol::load_pointer_catalog_lookup_from_root(&layout, &base)
-            .await?;
-    let literals = lookup.all_literals(layout.store()).await?;
+    let candidate_git_dir = common_git_dir.clone();
+    let candidate_updates = updates.clone();
+    let candidate_cancel = cancel.clone();
+    let candidates = tokio::task::spawn_blocking(move || {
+        incoming_native_candidates(&candidate_git_dir, &candidate_updates, &candidate_cancel)
+    })
+    .await
+    .map_err(std::io::Error::other)??;
+    let literals = if candidates.as_ref().is_some_and(BTreeMap::is_empty) {
+        BTreeMap::new()
+    } else {
+        // Selected ref heads are not complete catalog authority. Only a complete
+        // local closure can prove no native-shaped bytes need that authority;
+        // shallow or bounded-out histories retain the canonical full capture.
+        let lookup =
+            crab_metadata::capsule_protocol::load_pointer_catalog_lookup_from_root(&layout, &base)
+                .await?;
+        match &candidates {
+            Some(candidates) => {
+                let keys = candidates.keys().cloned().collect::<Vec<_>>();
+                let literals = lookup.literals(layout.store(), &keys).await?;
+                if literals
+                    .iter()
+                    .any(|(oid, size)| candidates.get(oid) != Some(size))
+                {
+                    return Err(CrabError::Protocol(
+                        "literal Git blob length differs from authenticated catalog".to_owned(),
+                    ));
+                }
+                literals
+            }
+            None => lookup.all_literals(layout.store()).await?,
+        }
+    };
     let intent_git_dir = common_git_dir.clone();
     let intent_updates = updates.clone();
     let intent_literals = literals.clone();
@@ -1393,8 +1423,8 @@ fn inspect_generated_objects(
                 path: git_dir.display().to_string(),
                 reason: format!("Git blob {oid} failed checksum validation: {error}"),
             })?;
-        if let Ok(pointer) = crab_types::pointer::Pointer::parse(data.data) {
-            match literals.get(&oid.to_string()) {
+        match crab_git::classify(data.data) {
+            crab_git::PointerKind::Crab(pointer) => match literals.get(&oid.to_string()) {
                 Some(length) if *length != data.data.len() as u64 => {
                     return Err(CrabError::CorruptObject {
                         path: oid.to_string(),
@@ -1404,18 +1434,110 @@ fn inspect_generated_objects(
                 }
                 Some(_) => {}
                 None => pointers.push(pointer),
-            }
+            },
+            crab_git::PointerKind::Lfs(pointer) => has_lfs_objects |= pointer.size > 0,
+            crab_git::PointerKind::NotAPointer => {}
         }
-        has_lfs_objects |= matches!(
-            crab_git::classify(data.data),
-            crab_git::PointerKind::Lfs(pointer) if pointer.size > 0
-        );
     }
     Ok(GeneratedObjectInventory {
         kinds,
         pointers,
         has_lfs_objects,
     })
+}
+
+// Absence is a bounded local optimization; larger or incomplete histories still
+// use complete captured catalog authority instead of expanding push memory.
+fn incoming_native_candidates(
+    git_dir: &Path,
+    updates: &[RefUpdate],
+    cancel: &CancellationToken,
+) -> Result<Option<BTreeMap<String, u64>>> {
+    if gix_shallow::read(&git_dir.join("shallow"))
+        .map_err(std::io::Error::other)?
+        .is_some()
+    {
+        return Ok(None);
+    }
+    let maximum =
+        usize::try_from(crab_metadata::git_visibility::MAX_SYNCHRONOUS_GIT_VISIBILITY_OBJECTS)
+            .map_err(|_| {
+                CrabError::Internal("Git visibility limit does not fit usize".to_owned())
+            })?;
+    let roots = updates
+        .iter()
+        .map(|update| update.new_sha.as_str())
+        .collect::<BTreeSet<_>>();
+    let mut objects = BTreeSet::new();
+    let mut remaining_objects = maximum;
+    for root in roots {
+        check_cancelled(cancel)?;
+        if remaining_objects == 0 {
+            return Ok(None);
+        }
+        let Some(closure) =
+            super::push::enumerate_visibility_difference(git_dir, root, None, remaining_objects)?
+        else {
+            return Ok(None);
+        };
+        remaining_objects -= closure.len();
+        objects.extend(closure);
+    }
+    let objects = objects
+        .into_iter()
+        .map(|oid| gix_hash::ObjectId::from_hex(oid.as_bytes()).map_err(std::io::Error::other))
+        .collect::<std::io::Result<Vec<_>>>()?;
+    let database = gix_odb::at_opts(
+        git_dir.join("objects"),
+        [],
+        gix_odb::store::init::Options {
+            alloc_limit_bytes: Some(LOCAL_OBJECT_ALLOCATION_BYTES),
+            ..Default::default()
+        },
+    )
+    .map_err(std::io::Error::other)?;
+    let mut candidates = BTreeMap::new();
+    let mut remaining = LOCAL_OBJECT_ALLOCATION_BYTES as u64;
+    let mut buffer = Vec::new();
+    for oid in objects {
+        check_cancelled(cancel)?;
+        let missing = || CrabError::CorruptObject {
+            path: oid.to_string(),
+            reason: "incoming Git closure object is missing".to_owned(),
+        };
+        let header = database
+            .try_header(&oid)
+            .map_err(std::io::Error::other)?
+            .ok_or_else(missing)?;
+        if header.size > remaining {
+            return Ok(None);
+        }
+        let object = database
+            .try_find(&oid, &mut buffer)
+            .map_err(std::io::Error::other)?
+            .ok_or_else(missing)?;
+        if object.data.len() as u64 != header.size || object.kind != header.kind {
+            return Err(CrabError::CorruptObject {
+                path: oid.to_string(),
+                reason: "incoming Git object changed during inspection".to_owned(),
+            });
+        }
+        // A header alone cannot prove absence: corrupt excluded trees can hide
+        // a retained literal, and corrupt excluded blobs can fake a large size.
+        object
+            .verify_checksum(&oid)
+            .map_err(std::io::Error::other)?;
+        remaining -= header.size;
+        if object.kind == gix_object::Kind::Blob
+            && matches!(
+                crab_git::classify(object.data),
+                crab_git::PointerKind::Crab(_)
+            )
+        {
+            candidates.insert(oid.to_string(), header.size);
+        }
+    }
+    Ok(Some(candidates))
 }
 
 fn verify_literal_intent(

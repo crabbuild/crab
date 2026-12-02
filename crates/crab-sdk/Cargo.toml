@@ -97,7 +97,7 @@ required-features = ["files", "publish"]
 
 [[example]]
 name = "s3_gateway_fixture"
-required-features = ["files", "publish"]
+required-features = ["local"]
 
 [[example]]
 name = "resolve_conflict"

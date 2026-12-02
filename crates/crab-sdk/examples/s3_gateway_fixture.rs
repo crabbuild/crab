@@ -1,5 +1,6 @@
 use std::path::{Path, PathBuf};
 
+use crab_sdk::local::{CloneOptions, Options as LocalOptions, PushOptions, PushOutcome, Tools};
 use crab_sdk::operation::{Options as OperationOptions, ReadLimits};
 use crab_sdk::remote::EntryMode;
 use crab_sdk::remote::write::{CommitIdentity, CommitOptions, FileEdit, MutationOutcome};
@@ -18,10 +19,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             })
         })
         .collect::<Result<Vec<_>, _>>()?;
-    let [bucket, repository, scratch, large, pointer, listing] = args.as_slice() else {
+    let [
+        bucket,
+        repository,
+        scratch,
+        large,
+        pointer,
+        listing,
+        git,
+        crab,
+    ] = args.as_slice()
+    else {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
-            "usage: s3_gateway_fixture BUCKET REPOSITORY SCRATCH LARGE_FILE POINTER_FILE LISTING_DIRECTORY",
+            "usage: s3_gateway_fixture BUCKET REPOSITORY SCRATCH LARGE_FILE POINTER_FILE LISTING_DIRECTORY GIT_BINARY CRAB_BINARY",
         )
         .into());
     };
@@ -42,6 +53,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let client = Client::builder()
         .direct_store(DirectStoreOptions::s3_from_env(bucket)?)
         .content_cache(ContentCache::new(&cache, 512 * 1024 * 1024)?)
+        .local(LocalOptions::new(Tools::new(git, crab)?))
         .build()?;
     let result = publish(
         &client,
@@ -50,6 +62,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         &large,
         &pointer,
         &listing,
+        Path::new(git),
     )
     .await;
     let close = client.close().await;
@@ -68,6 +81,7 @@ async fn publish(
     large: &Path,
     pointer: &Path,
     listing: &Path,
+    git: &Path,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let operation = OperationOptions::default().with_limits(ReadLimits {
         max_logical_objects: 100_000,
@@ -137,56 +151,62 @@ async fn publish(
     std::fs::write(pointer, &pointer_bytes)?;
     write_listing_files(listing, &pointer_bytes)?;
 
-    let mut edits = Vec::with_capacity(LISTING_OBJECTS + 33);
-    edits.push(FileEdit::git(
-        GitPath::new("qualification/xet-duplicate.bin")?,
-        EntryMode::Regular,
-        pointer_bytes.len() as u64,
-        std::io::Cursor::new(pointer_bytes.clone()),
-    )?);
-    for index in 0..LISTING_OBJECTS {
-        edits.push(pointer_edit(
-            format!("qualification/listing/flat-{index:05}.pointer"),
-            &pointer_bytes,
-        )?);
-    }
-    for group in ["group-a", "group-b"] {
-        for index in 0..16 {
-            edits.push(pointer_edit(
-                format!("qualification/listing/{group}/item-{index:02}.pointer"),
-                &pointer_bytes,
-            )?);
-        }
-    }
-    let final_commit = client
-        .open(crab_sdk::OpenOptions::remote(locator))
-        .await?
-        .remote()?
-        .prepare_commit(
-            CommitOptions::new(
-                first,
-                "refs/heads/main",
-                Some(first),
-                identity.clone(),
-                identity,
-                b"add projected Xet listing fixtures\n".to_vec(),
-            )?,
-            edits,
-            scratch.to_owned(),
+    // These aliases retain the already authenticated native blob identity.
+    // FileEdit::git would instead assert literal intent and must reject that OID.
+    let workspace = tempfile::tempdir_in(scratch)?;
+    let repository = client
+        .clone_local(
+            locator,
+            workspace.path().join("repository"),
+            CloneOptions::default().lazy(),
         )
         .with_options(operation.clone())
         .await?;
-    committed(final_commit.execute().with_options(operation).await?)?;
+    let local = repository.local()?;
+    let qualification = local.path().join("qualification");
+    if std::fs::read(qualification.join("xet-large.bin"))? != pointer_bytes {
+        return Err("lazy clone changed the authenticated native pointer".into());
+    }
+    std::fs::write(qualification.join("xet-duplicate.bin"), &pointer_bytes)?;
+    write_listing_files(&qualification.join("listing"), &pointer_bytes)?;
+    git_command(git, local.path(), &["add", "--", "qualification"])?;
+    git_command(
+        git,
+        local.path(),
+        &["commit", "-m", "add projected Xet listing fixtures"],
+    )?;
+    let prepared = local
+        .prepare_push(PushOptions::current_branch().with_destination("refs/heads/main")?)
+        .with_options(operation.clone())
+        .await?;
+    if !matches!(
+        prepared.execute().with_options(operation).await?,
+        PushOutcome::Committed { .. }
+    ) {
+        return Err("native alias publication was not committed".into());
+    }
     Ok(())
 }
 
-fn pointer_edit(path: String, pointer: &[u8]) -> Result<FileEdit, crab_sdk::Error> {
-    FileEdit::git(
-        GitPath::new(path)?,
-        EntryMode::Regular,
-        pointer.len() as u64,
-        std::io::Cursor::new(pointer.to_vec()),
-    )
+fn git_command(git: &Path, root: &Path, arguments: &[&str]) -> std::io::Result<()> {
+    let output = std::process::Command::new(git)
+        .current_dir(root)
+        .args([
+            "-c",
+            "user.name=S3 gateway qualification",
+            "-c",
+            "user.email=qualification@example.invalid",
+            "-c",
+            "commit.gpgsign=false",
+        ])
+        .args(arguments)
+        .output()?;
+    if !output.status.success() {
+        return Err(std::io::Error::other(
+            String::from_utf8_lossy(&output.stderr).into_owned(),
+        ));
+    }
+    Ok(())
 }
 
 fn write_listing_files(root: &Path, pointer: &[u8]) -> std::io::Result<()> {

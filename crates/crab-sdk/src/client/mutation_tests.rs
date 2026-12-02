@@ -232,11 +232,17 @@ async fn tagged_repository_client() -> (
                 continue;
             }
             let path = entry.path();
-            let relative = path.strip_prefix(&directory).unwrap().to_str().unwrap();
+            let relative = path
+                .strip_prefix(&directory)
+                .unwrap()
+                .components()
+                .map(|component| component.as_os_str().to_str().unwrap())
+                .collect::<Vec<_>>()
+                .join("/");
             layout
                 .store()
                 .put_overwrite(
-                    &layout.repo_path(relative),
+                    &layout.repo_path(&relative),
                     std::fs::read(path).unwrap().into(),
                 )
                 .await

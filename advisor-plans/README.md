@@ -16,10 +16,22 @@ Planned November 30, 2026, against ea56146fd17864f0303d2829d71c2fc6fbd2b0ea. Exi
 
 Implementation and focused verification precede local RustFS/Kubernetes acceptance. An existing test or prior runtime receipt does not qualify a different source tree.
 
-Current iteration closed at the user's request. Resume from [HANDOFF.md](HANDOFF.md)
+Implementation resumed December 1 after PR800 developed merge conflicts. The
+checkout rebased onto `origin/crab-v2` at `c79c740a2680192fadf1a77b7f7577235e09de91`;
+the UI startup resolution preserves upstream theme/highlighting and account-bound
+draft/request recovery. Introduced CI corrections have focused component proof
+in [the rebase evidence](evidence/pr800-rebase-components.json); paired runtime
+build and fresh RustFS acceptance still precede push. The previous component
+receipts remain historical; rebasing does not qualify a new source tree.
+External cleanup removed the old native binary and later the Colima profile.
+The user authorized rebuilding. Port8843 was already down at resume; local
+runtime/Kubernetes qualification requires a rebuilt isolated environment.
+
+The previous iteration closed at the user's request. Resume from [HANDOFF.md](HANDOFF.md)
 and the [sanitized component evidence](evidence/003-membership-components.json).
 The next implementation is003C, followed by003D and provider acceptance; keep003
 PARTIAL until those gates pass. Strict Clippy/CI and enterprise release gates remain
-open. Native8843 remains the qualified009 source, not the new membership build.
+open. The recorded009 runtime identity is historical; no native8843 serving
+claim follows from this source update.
 
 009 acceptance: source `28da0926ce6d32e9ca016b8918753c0e754b5744`, native binary SHA256 `42b59ddd723f69ff5e9232a558d91a3b8f98ff718b29cf0e2e5da4f23724be63`, UI manifest SHA256 `2eafc2b5d29d44fe727f6640a89cd5ab5034af3893591bd164d22cd15fe9a378`, Cellar0.1.2. Single-run receipt `c569a245468942d3859a007541ba4e9a` SHA256 `67918739b9750830a4857da2f81b085502f6b32a078159ebf8700d3dfc7f6a9b`; original-import pure inspection `79301dc023c748bb9643447a29e207df` SHA256 `980f9e3d2dd653f7718000fe7cb7ae6190fec1d7e32ce11b9d37fe96d9cd15df`; native preview restore `617b796b2ba7413d94eb4958ee44b047` SHA256 `e3c9a964648f3c5e4782ca7e98f3d6a23610b14b499824ff4bb75fc9503bbc8b`. Provider-backed evidence remains local qualification; strict Clippy and queued CI remain open, as do enterprise/Kubernetes fault, restore, capacity and release gates.

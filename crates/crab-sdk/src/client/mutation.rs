@@ -564,22 +564,26 @@ pub(super) async fn finish_preparation(
             replication: managed_push.request.replication,
         };
         let pack = prepared.pack_binding();
-        let token = RecoveryToken::new_managed(
+        let request = crate::mutation::RequestBinding::new(
             *store.target_identity().ok_or_else(|| {
                 Error::new(
                     ErrorKind::Corruption,
                     "managed push store has no placement identity",
                 )
             })?,
-            &locator,
+            locator.managed_url().ok_or_else(|| {
+                Error::new(
+                    ErrorKind::InvalidInput,
+                    "managed recovery requires a managed repository",
+                )
+            })?,
             batch,
             pack.as_ref(),
             prepared.content(),
             prepared.literal_catalog().literals(),
             commit,
-            push_id,
-            finalize,
-        )?;
+        );
+        let token = RecoveryToken::new_managed(request, push_id, finalize)?;
         let artifacts = prepared
             .upload_capsule(&capsule, dependency_limits(options.read_limits()), cancel)
             .await
