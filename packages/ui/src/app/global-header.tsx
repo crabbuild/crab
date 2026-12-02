@@ -11,6 +11,7 @@ import {
   RepoCloneIcon,
   RepoIcon,
   SearchIcon,
+  TableIcon,
   TriangleDownIcon,
 } from "@primer/octicons-react";
 import {
@@ -60,6 +61,7 @@ import {
   TooltipContent,
   TooltipTrigger,
 } from "@/components/ui/tooltip";
+import { NewIssueDialog, NewProjectDialog } from "@/app/create-new-dialogs";
 import { signInHref } from "@/features/auth/sign-in";
 import { NotificationLink } from "@/features/notifications";
 import { navigate, useRequest, type Repository } from "@/lib/api";
@@ -82,6 +84,7 @@ export function GlobalHeader({
   url,
   repo,
   repositoryOrganization,
+  viewedOrganization,
   contextLabel,
   contextHref,
   notificationsActive,
@@ -96,6 +99,7 @@ export function GlobalHeader({
   url: URL;
   repo?: Repository;
   repositoryOrganization?: Organization;
+  viewedOrganization?: Organization;
   contextLabel: string;
   contextHref: string;
   notificationsActive: boolean;
@@ -108,6 +112,9 @@ export function GlobalHeader({
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [searchOpen, setSearchOpen] = useState(false);
   const [searchText, setSearchText] = useState("");
+  const [createDialog, setCreateDialog] = useState<"issue" | "project" | null>(
+    null,
+  );
   const searchInputRef = useRef<HTMLInputElement>(null);
 
   const authenticated = session.authenticated;
@@ -358,34 +365,58 @@ export function GlobalHeader({
                 </Button>
               </DropdownMenuTrigger>
               <DropdownMenuContent align="end" className="w-52 p-1.5">
-                <DropdownMenuItem
-                  asChild
-                  className="h-8.5 gap-2 rounded-md px-2"
-                >
-                  <Link href="/-/new">
-                    <RepoIcon size={15} aria-hidden="true" />
-                    New repository
-                  </Link>
-                </DropdownMenuItem>
-                <DropdownMenuItem
-                  asChild
-                  className="h-8.5 gap-2 rounded-md px-2"
-                >
-                  <Link href="/-/repositories">
-                    <RepoCloneIcon size={15} aria-hidden="true" />
-                    Import repository
-                  </Link>
-                </DropdownMenuItem>
+                <DropdownMenuGroup>
+                  <DropdownMenuItem
+                    onSelect={() => setCreateDialog("issue")}
+                    className="h-8.5 gap-2 rounded-md px-2"
+                  >
+                    <IssueOpenedIcon size={15} aria-hidden="true" />
+                    New issue
+                  </DropdownMenuItem>
+                  <DropdownMenuItem
+                    asChild
+                    className="h-8.5 gap-2 rounded-md px-2"
+                  >
+                    <Link
+                      href={
+                        viewedOrganization
+                          ? `/-/new?${new URLSearchParams({ organization: viewedOrganization.id })}`
+                          : "/-/new"
+                      }
+                    >
+                      <RepoIcon size={15} aria-hidden="true" />
+                      New repository
+                    </Link>
+                  </DropdownMenuItem>
+                  <DropdownMenuItem
+                    asChild
+                    className="h-8.5 gap-2 rounded-md px-2"
+                  >
+                    <Link href="/-/repositories">
+                      <RepoCloneIcon size={15} aria-hidden="true" />
+                      Import repository
+                    </Link>
+                  </DropdownMenuItem>
+                </DropdownMenuGroup>
                 <DropdownMenuSeparator className="my-1" />
-                <DropdownMenuItem
-                  asChild
-                  className="h-8.5 gap-2 rounded-md px-2"
-                >
-                  <Link href="/-/organizations/new">
-                    <OrganizationIcon size={15} aria-hidden="true" />
-                    New organization
-                  </Link>
-                </DropdownMenuItem>
+                <DropdownMenuGroup>
+                  <DropdownMenuItem
+                    asChild
+                    className="h-8.5 gap-2 rounded-md px-2"
+                  >
+                    <Link href="/-/organizations/new">
+                      <OrganizationIcon size={15} aria-hidden="true" />
+                      New organization
+                    </Link>
+                  </DropdownMenuItem>
+                  <DropdownMenuItem
+                    onSelect={() => setCreateDialog("project")}
+                    className="h-8.5 gap-2 rounded-md px-2"
+                  >
+                    <TableIcon size={15} aria-hidden="true" />
+                    New project
+                  </DropdownMenuItem>
+                </DropdownMenuGroup>
               </DropdownMenuContent>
             </DropdownMenu>
           )}
@@ -958,6 +989,20 @@ export function GlobalHeader({
           </div>
         </DialogContent>
       </Dialog>
+      <NewIssueDialog
+        open={createDialog === "issue"}
+        onOpenChange={(next) => setCreateDialog(next ? "issue" : null)}
+        currentRepo={repo}
+        catalogRepositories={quickRepos}
+      />
+
+      <NewProjectDialog
+        open={createDialog === "project"}
+        onOpenChange={(next) => setCreateDialog(next ? "project" : null)}
+        currentRepo={repo}
+        currentOrganization={viewedOrganization ?? repositoryOrganization}
+        catalogRepositories={quickRepos}
+      />
     </>
   );
 }

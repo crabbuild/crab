@@ -22,9 +22,11 @@ import { useProjectDraft } from "../drafts";
 
 export function NewProject({
   organization,
+  organizationName,
   onClose,
 }: {
   organization: string;
+  organizationName?: string;
   onClose: () => void;
 }) {
   const saved = useProjectDraft(
@@ -59,7 +61,9 @@ export function NewProject({
         <DialogHeader>
           <DialogTitle>New project</DialogTitle>
           <DialogDescription>
-            Bring work from multiple repositories into one plan.
+            {organizationName
+              ? `Bring work from multiple repositories in ${organizationName} into one plan.`
+              : "Bring work from multiple repositories into one plan."}
           </DialogDescription>
         </DialogHeader>
         <form
@@ -79,8 +83,10 @@ export function NewProject({
               },
               checkpoint,
             );
-            if (mounted.current && result?.outcome === "applied")
+            if (mounted.current && result?.outcome === "applied") {
+              onClose();
               navigate(workspaceHref(organization, project));
+            }
           }}
         >
           <fieldset disabled={commands.locked}>

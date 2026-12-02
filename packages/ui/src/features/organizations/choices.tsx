@@ -26,10 +26,12 @@ export function OrganizationChoices({
   eligible,
   select,
   selectedId,
+  emptyDescription = "Organizations where you can create repositories will appear here.",
 }: {
   eligible: (entry: OrganizationMembershipEntry) => boolean;
   select: (entry: OrganizationMembershipEntry) => void;
   selectedId?: string;
+  emptyDescription?: string;
 }) {
   const [after, setAfter] = useState<string>();
   const state = useOrganizationDirectory(after);
@@ -115,10 +117,7 @@ export function OrganizationChoices({
                 <p className="font-medium text-foreground">
                   No eligible organizations on this page.
                 </p>
-                <p className="mt-1 text-xs">
-                  Organizations where you can create repositories will appear
-                  here.
-                </p>
+                <p className="mt-1 text-xs">{emptyDescription}</p>
               </div>
             )}
             {(after || next) && (

@@ -473,6 +473,7 @@ export function App() {
               url={url}
               repo={repo}
               repositoryOrganization={repositoryOrganization}
+              viewedOrganization={viewedOrganization}
               contextLabel={
                 viewedOrganization
                   ? viewedOrganization.name
