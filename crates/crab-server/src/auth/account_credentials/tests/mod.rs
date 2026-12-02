@@ -182,7 +182,7 @@ async fn all_fifty_reservations_are_visible_and_concurrent_overflow_cannot_grant
     let session = actor(&h, &cookie).await;
     let auth = h.server.auth.as_ref().unwrap();
     let mut ids = std::collections::BTreeSet::new();
-    for _ in 0..50 {
+    for _ in 0..49 {
         let authority::Creation::Issued(created) = auth
             .issue_credential(&session.identity, &session, input(&session), material)
             .await
@@ -196,15 +196,24 @@ async fn all_fifty_reservations_are_visible_and_concurrent_overflow_cannot_grant
     let attempts = (0..16).map(|_| {
         let input = input(&session);
         async move {
-            auth.issue_credential(&session_ref.identity, session_ref, input, |_| {
-                panic!("overflow generated material")
-            })
-            .await
+            auth.issue_credential(&session_ref.identity, session_ref, input, material)
+                .await
         }
     });
+    let mut winners = 0;
     for result in futures_util::future::join_all(attempts).await {
-        assert!(matches!(result, Err(AuthError::CredentialCapacity)));
+        match result {
+            Ok(authority::Creation::Issued(created)) => {
+                winners += 1;
+                ids.insert(created.summary.id);
+                assert!(auth.verify_personal_token(&created.secret).await.is_some());
+            }
+            Err(AuthError::CredentialCapacity) => (),
+            _ => panic!("unexpected final-slot admission result"),
+        }
     }
+    assert_eq!(winners, 1);
+    assert_eq!(ids.len(), 50);
     let items = auth
         .credential_inventory(&session.identity, Family::PersonalToken)
         .await

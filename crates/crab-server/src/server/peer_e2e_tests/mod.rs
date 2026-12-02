@@ -4,6 +4,7 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 mod automation;
+mod credential_recovery;
 mod process;
 mod protected_pull;
 mod release_recovery;
