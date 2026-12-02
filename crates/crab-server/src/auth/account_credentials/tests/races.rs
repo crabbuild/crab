@@ -304,7 +304,8 @@ async fn s3_recovery_and_revocation_remain_available_without_the_listener() {
     let mut config = original.config.clone();
     config.state_key_file = Some(key.path().to_owned());
     let mut server = Server::for_test(
-        Default::default(),
+        crate::repository::catalog::RepositoryIndex::new(0, std::collections::BTreeMap::new())
+            .into(),
         crate::transfer_admission::TransferAdmission::new(
             original.state.store.clone(),
             format!("{}/listener-recovery-admission", original.state.prefix),
