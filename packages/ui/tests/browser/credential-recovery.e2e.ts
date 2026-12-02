@@ -131,6 +131,9 @@ for (const family of families) {
         name: "Inspect original credential request",
       }),
     ).toBeEnabled();
+    await expect(recovery.getByRole("alert")).toHaveText(
+      "The issuance outcome is uncertain. Inspect the original credential request, then cancel or revoke it if its secret was not saved. Do not submit issuance again.",
+    );
     expect(server.posts).toHaveLength(1);
     const original = server.posts[0].raw;
     const saved = await page.evaluate(

@@ -125,6 +125,11 @@ function useFamilyRecovery(
   const raw =
     saved.raw ??
     (saved.intent ? JSON.stringify({ format: 1, intent: saved.intent }) : null);
+  const lostReply =
+    mutation.error && mutation.status === undefined && saved.raw !== null;
+  const requestError = lostReply
+    ? "The issuance outcome is uncertain. Inspect the original credential request, then cancel or revoke it if its secret was not saved. Do not submit issuance again."
+    : mutation.error;
   return {
     locked:
       !!saved.raw || !!current.current || !!saved.error || mutation.pending,
@@ -132,7 +137,7 @@ function useFamilyRecovery(
     raw,
     intent: saved.intent,
     status,
-    error: saved.error ?? mutation.error,
+    error: saved.error ?? requestError,
     unsent: !!saved.intent && saved.raw === null,
     reload,
     inspect: () => resolve("status"),
