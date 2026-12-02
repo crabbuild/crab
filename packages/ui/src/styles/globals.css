@@ -2210,15 +2210,13 @@ main {
   }
 }
 
-.git-access,
-.clone-menu {
+.git-access {
   position: relative;
 }
 .git-access-icon {
   display: none;
 }
-.git-access > [data-slot="collapsible-trigger"],
-.clone-menu > [data-slot="collapsible-trigger"] {
+.git-access > [data-slot="collapsible-trigger"] {
   color: var(--foreground);
   cursor: pointer;
   border: 1px solid var(--border);
@@ -2286,48 +2284,6 @@ main {
   gap: --spacing(2);
   margin-top: --spacing(3);
   flex-wrap: wrap;
-}
-.clone-menu > [data-slot="collapsible-trigger"] {
-  display: flex;
-  align-items: center;
-  gap: --spacing(2);
-  list-style: none;
-  padding: --spacing(1.5) --spacing(3.5);
-  font-size: var(--text-sm);
-  font-weight: 600;
-  color: var(--primary-foreground);
-  background: var(--primary);
-  border-color: var(--primary);
-}
-.clone-menu > [data-slot="collapsible-trigger"]:hover {
-  background: var(--foreground);
-}
-.clone-menu.compact > [data-slot="collapsible-trigger"] {
-  display: grid;
-  width: 32px;
-  height: 32px;
-  padding: 0;
-  place-items: center;
-  color: var(--foreground);
-  background: var(--background);
-  border-color: var(--border);
-}
-.clone-menu.compact > [data-slot="collapsible-trigger"]:hover {
-  background: var(--muted);
-}
-.download-archive {
-  display: flex;
-  align-items: center;
-  gap: --spacing(2);
-  margin: --spacing(3) -16px -16px;
-  padding: --spacing(3) --spacing(4);
-  color: var(--foreground);
-  border-top: 1px solid var(--border);
-  text-decoration: none;
-}
-.download-archive:hover {
-  background: var(--secondary);
-  text-decoration: none;
 }
 
 @media (max-width: 640px) {
@@ -5053,20 +5009,6 @@ main {
 
 .dark .folder-icon {
   color: var(--muted-foreground);
-}
-
-@media (max-width: 640px) {
-  .repository-actions {
-    position: relative;
-  }
-  .clone-menu {
-    position: static;
-  }
-  .clone-menu .git-popover {
-    left: 0;
-    right: auto;
-    top: calc(100% + 8px);
-  }
 }
 
 .global-repository {
