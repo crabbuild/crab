@@ -140,7 +140,7 @@ for (const family of families) {
         .getByRole("button", { name: "Cancel or revoke", exact: true })
         .click();
       await expect(page.getByRole("status")).toHaveText(
-        "Credential fenced: “Lost checkpoint”.",
+        "Cancelled or revoked “Lost checkpoint”.",
       );
       await expect(unfinished).toHaveCount(0);
       await expect(
@@ -174,7 +174,9 @@ for (const family of families) {
         new Promise<void>((resolve) => requestAnimationFrame(() => resolve())),
     );
     await expect(
-      page.getByText("Credential fenced: “Lost checkpoint”.", { exact: true }),
+      page.getByText("Cancelled or revoked “Lost checkpoint”.", {
+        exact: true,
+      }),
     ).toHaveCount(0);
     expect(server.bobReads()).toBe(reads);
     expect(server.posts()).toBe(0);
@@ -191,7 +193,7 @@ test("disabled S3 listener blocks issuance and retains pending credential cancel
   await page.goto("/-/settings/s3-keys");
   await expect(
     page.getByText(
-      "S3 access is not enabled on this server. You can still inspect and fence existing credentials.",
+      "S3 access is not enabled on this server. You can still inspect, cancel or revoke existing requests and credentials.",
       { exact: true },
     ),
   ).toBeVisible();
@@ -203,7 +205,7 @@ test("disabled S3 listener blocks issuance and retains pending credential cancel
     .getByRole("button", { name: "Cancel or revoke", exact: true })
     .click();
   await expect(page.getByRole("status")).toHaveText(
-    "Credential fenced: “Lost checkpoint”.",
+    "Cancelled or revoked “Lost checkpoint”.",
   );
   await expect(unfinished).toHaveCount(0);
   expect(server.deletes).toEqual([`/api/s3-access-keys/${family.id}`]);

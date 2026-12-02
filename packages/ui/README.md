@@ -168,10 +168,10 @@ empty credential list. Local discard does not revoke a credential.
 Credential inventories also expose indexed unfinished issuance separately from
 active credentials, even when this tab has lost its local request checkpoint.
 These rows show requested facts and the exact credential ID, never a secret.
-**Cancel or revoke** uses that ID directly and reports **Credential fenced**:
+**Cancel or revoke** uses that ID directly and reports **Cancelled or revoked**:
 activation can race the displayed pending snapshot. No creation request or lost
 request body is reconstructed. With the S3 listener disabled, new key issuance
-stays disabled while inventory inspection and credential fencing remain available.
+stays disabled while inventory inspection, cancellation and revocation remain available.
 
 Request lifetimes track the current browser sign-in separately from saved draft
 ownership. A response from an earlier account, sign-in, target or disposed editor

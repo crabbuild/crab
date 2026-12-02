@@ -140,7 +140,7 @@ test("S3 access keys explain when the server does not serve S3", async ({
   await page.goto("/-/settings/s3-keys");
   await expect(
     page.getByText(
-      "S3 access is not enabled on this server. You can still inspect and fence existing credentials.",
+      "S3 access is not enabled on this server. You can still inspect, cancel or revoke existing requests and credentials.",
       {
         exact: true,
       },

@@ -128,7 +128,9 @@ export function PersonalAccessTokensSettingsPanel({
       },
     });
     if (!response.ok) {
-      throw new Error("Could not revoke the token. Reload and try again.");
+      throw new Error(
+        "Could not cancel or revoke this request or credential. Reload and try again.",
+      );
     }
     return response;
   }
@@ -179,7 +181,7 @@ export function PersonalAccessTokensSettingsPanel({
       if (created?.id === token.id) setCreated(undefined);
       setMessage(
         unfinished
-          ? `Credential fenced: “${token.name}”.`
+          ? `Cancelled or revoked “${token.name}”.`
           : `Revoked “${token.name}”.`,
       );
       tokens.retry();

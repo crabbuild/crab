@@ -104,7 +104,9 @@ export function S3AccessKeysSettingsPanel({ session }: { session: Session }) {
       },
     });
     if (!response.ok) {
-      throw new Error("Could not revoke the key. Reload and try again.");
+      throw new Error(
+        "Could not cancel or revoke this request or credential. Reload and try again.",
+      );
     }
     return response;
   }
@@ -164,7 +166,7 @@ export function S3AccessKeysSettingsPanel({ session }: { session: Session }) {
       if (created?.access_key_id === key.access_key_id) setCreated(undefined);
       setMessage(
         unfinished
-          ? `Credential fenced: “${key.name}”.`
+          ? `Cancelled or revoked “${key.name}”.`
           : `Revoked “${key.name}”.`,
       );
       list.retry();
@@ -198,8 +200,8 @@ export function S3AccessKeysSettingsPanel({ session }: { session: Session }) {
         <>
           {list.data?.enabled === false && (
             <p className="m-0 rounded-lg border border-border bg-card p-4 text-sm text-muted-foreground">
-              S3 access is not enabled on this server. You can still inspect and
-              fence existing credentials.
+              S3 access is not enabled on this server. You can still inspect,
+              cancel or revoke existing requests and credentials.
             </p>
           )}
           <form
