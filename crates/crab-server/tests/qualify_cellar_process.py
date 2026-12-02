@@ -200,6 +200,9 @@ with open(run / "commands.log", "w") as log:
              "--volume", storage_volume + ":/data", object_store_image,
              "-c", "chown 10001:10001 /data"])
         bucket = urllib.parse.urlsplit(storage_url).netloc
+        # A Docker VM's free port may already belong to another VM's host
+        # forwarding. Select on the invoking host, as for the server listeners.
+        storage_port = port()
         cmd(
             [
                 "docker",
@@ -208,7 +211,7 @@ with open(run / "commands.log", "w") as log:
                 "--name",
                 name,
                 "--publish",
-                "127.0.0.1::9000",
+                f"127.0.0.1:{storage_port}:9000",
                 "--env",
                 "RUSTFS_ACCESS_KEY=crab-local-access",
                 "--env",
@@ -223,6 +226,8 @@ with open(run / "commands.log", "w") as log:
         endpoint = subprocess.check_output(
             ["docker", "port", name, "9000/tcp"], text=True
         ).strip()
+        if endpoint != f"127.0.0.1:{storage_port}":
+            raise RuntimeError("RustFS did not publish the selected loopback port; see commands.log")
         endpoint = "http://" + endpoint
         env = os.environ.copy()
         env.pop("AWS_SESSION_TOKEN", None)

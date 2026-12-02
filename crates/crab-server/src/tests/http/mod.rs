@@ -400,16 +400,18 @@ impl Harness {
         .await;
         harness.initialize_directory().await;
         for frame in 0..100 {
-            if harness
-                .server
-                .auth
-                .as_ref()
-                .unwrap()
-                .prepare_credentials()
-                .await
-                .unwrap()
-                == crate::auth::accounts::audit::Preparation::Ready
-            {
+            let state = serde_json::to_value(
+                harness
+                    .server
+                    .auth
+                    .as_ref()
+                    .unwrap()
+                    .prepare_credentials()
+                    .await
+                    .unwrap(),
+            )
+            .unwrap();
+            if state["state"] == "ready" {
                 break;
             }
             assert!(
