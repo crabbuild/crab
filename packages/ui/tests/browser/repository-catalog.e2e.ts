@@ -258,9 +258,30 @@ test("repository search pages on the server and restores a stale continuation", 
     )
     .toBeGreaterThan(280);
   await organizationSearch.fill("project prop");
-  await expect(
-    page.getByRole("option", { name: "props.region:" }),
-  ).toBeVisible();
+  const propertyOption = page.getByRole("option", { name: "props.region:" });
+  await expect(propertyOption).toBeVisible();
+  const propertyStyle = await propertyOption.evaluate((option) => {
+    const name = option.querySelector('[data-slot="filter-name"]');
+    const svgs = option.querySelectorAll("svg");
+    if (!name || svgs.length < 2) return null;
+    const center = (element: Element) => {
+      const rect = element.getBoundingClientRect();
+      return rect.top + rect.height / 2;
+    };
+    const description = option.querySelector(
+      '[data-slot="filter-description"]',
+    );
+    const elements: Element[] = [svgs[0], name, svgs[svgs.length - 1]];
+    if (description) elements.push(description);
+    const centers = elements.map(center);
+    return {
+      fontWeight: Number(getComputedStyle(name).fontWeight),
+      maxSpread: Math.max(...centers) - Math.min(...centers),
+    };
+  });
+  expect(propertyStyle).not.toBeNull();
+  expect(propertyStyle!.fontWeight).toBeGreaterThanOrEqual(700);
+  expect(propertyStyle!.maxSpread).toBeLessThanOrEqual(1);
   await organizationSearch.press("Escape");
   await expect(page.getByRole("listbox")).toHaveCount(0);
   await expect(organizationSearch).toHaveValue("project prop");

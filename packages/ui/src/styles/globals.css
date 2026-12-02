@@ -2430,7 +2430,7 @@ main {
   color: transparent;
   background: color-mix(in srgb, var(--info) 25%, transparent);
 }
-.discussion-search [data-query-part="qualifier"] {
+.discussion-query-highlight [data-query-part="qualifier"] {
   color: var(--muted-foreground);
 }
 .discussion-search [data-query-part="value"] {

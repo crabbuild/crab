@@ -103,6 +103,47 @@ test("search completes native suggestions with Unicode caret ranges and preserve
   await expect(
     page.getByRole("listbox", { name: "Search suggestions" }),
   ).toBeVisible();
+  const labelOption = page.getByRole("option", {
+    name: "label: Filter by repository label",
+  });
+  await expect(labelOption).toBeVisible();
+  const labelStyle = await labelOption.evaluate((option) => {
+    const name = option.querySelector('[data-slot="filter-name"]');
+    const description = option.querySelector(
+      '[data-slot="filter-description"]',
+    );
+    const svgs = option.querySelectorAll("svg");
+    const icon = svgs[0];
+    const chevron = svgs[svgs.length - 1];
+    if (!name || !description || svgs.length < 2) return null;
+    const center = (rect: DOMRect) => rect.top + rect.height / 2;
+    const textRect = (element: Element) => {
+      const range = document.createRange();
+      range.selectNodeContents(element);
+      return range.getBoundingClientRect();
+    };
+    const nameRect = textRect(name);
+    const descRect = textRect(description);
+    const centers = [
+      center(icon.getBoundingClientRect()),
+      center(name.getBoundingClientRect()),
+      center(description.getBoundingClientRect()),
+      center(chevron.getBoundingClientRect()),
+    ];
+    return {
+      fontWeight: Number(getComputedStyle(name).fontWeight),
+      maxSpread: Math.max(...centers) - Math.min(...centers),
+      textTopDiff: Math.abs(nameRect.top - descRect.top),
+      textBottomDiff: Math.abs(nameRect.bottom - descRect.bottom),
+      textCenterDiff: Math.abs(center(nameRect) - center(descRect)),
+    };
+  });
+  expect(labelStyle).not.toBeNull();
+  expect(labelStyle!.fontWeight).toBeGreaterThanOrEqual(700);
+  expect(labelStyle!.maxSpread).toBeLessThanOrEqual(1);
+  expect(labelStyle!.textTopDiff).toBeLessThanOrEqual(1);
+  expect(labelStyle!.textBottomDiff).toBeLessThanOrEqual(1);
+  expect(labelStyle!.textCenterDiff).toBeLessThanOrEqual(1);
   await expectNoAccessibilityViolations(page);
   await input.fill("label:");
   await expect(search.getByRole("status")).toContainText("needs a value");

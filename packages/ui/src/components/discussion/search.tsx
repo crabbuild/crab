@@ -332,7 +332,7 @@ export function DiscussionSearch({
                         role="option"
                         aria-selected={index === selected}
                         className={cn(
-                          "flex cursor-pointer flex-wrap items-baseline justify-between gap-x-4 gap-y-1 rounded-sm px-3 py-2 text-sm",
+                          "flex cursor-pointer items-center gap-x-2.5 rounded-sm px-3 py-2 text-sm",
                           index === selected &&
                             "bg-accent text-accent-foreground",
                         )}
@@ -340,22 +340,30 @@ export function DiscussionSearch({
                         onPointerMove={() => setActive(index)}
                         onClick={() => apply(index)}
                       >
-                        <span className="flex min-w-0 items-center gap-2 font-mono wrap-anywhere">
-                          <Icon
-                            aria-hidden="true"
-                            className="size-4 shrink-0 text-muted-foreground"
-                          />
-                          <span>
+                        <Icon
+                          aria-hidden="true"
+                          className="size-4 shrink-0 text-muted-foreground"
+                        />
+                        <span className="flex min-w-0 flex-1 flex-wrap items-baseline gap-x-1.5 gap-y-0.5">
+                          <span
+                            data-slot="filter-name"
+                            className="font-mono text-[13px] leading-5 font-bold text-foreground wrap-anywhere"
+                          >
                             <QuerySyntax value={item.value} />
                           </span>
-                        </span>
-                        <span className="min-w-0 text-xs text-muted-foreground wrap-anywhere">
-                          {item.description}
+                          {item.description && (
+                            <span
+                              data-slot="filter-description"
+                              className="min-w-0 text-[13px] leading-5 text-muted-foreground wrap-anywhere"
+                            >
+                              {item.description}
+                            </span>
+                          )}
                         </span>
                         {item.value.endsWith(":") && (
                           <ChevronRightIcon
                             aria-hidden="true"
-                            className="ms-auto size-3.5 text-muted-foreground"
+                            className="size-3.5 shrink-0 text-muted-foreground"
                           />
                         )}
                       </li>

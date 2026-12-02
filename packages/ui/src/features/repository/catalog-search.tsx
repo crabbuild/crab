@@ -1,4 +1,4 @@
-import { SearchIcon, TagIcon } from "lucide-react";
+import { ChevronRightIcon, SearchIcon, TagIcon } from "lucide-react";
 import {
   useEffect,
   useId,
@@ -271,24 +271,38 @@ export function CatalogSearchInput({
               role="option"
               aria-selected={selected === index}
               className={cn(
-                "flex cursor-pointer items-start gap-2 rounded-sm px-2 py-2 text-sm hover:bg-accent",
+                "flex cursor-pointer items-center gap-x-2.5 rounded-sm px-3 py-2 text-sm hover:bg-accent hover:text-accent-foreground",
                 selected === index && "bg-accent text-accent-foreground",
               )}
               onPointerDown={(event) => event.preventDefault()}
               onClick={() => insert(index)}
             >
               <TagIcon
-                className="mt-0.5 size-4 shrink-0 text-muted-foreground"
+                className="size-4 shrink-0 text-muted-foreground"
                 aria-hidden="true"
               />
-              <span className="grid min-w-0 gap-0.5 wrap-anywhere">
-                <code>{item.value}</code>
+              <span className="flex min-w-0 flex-1 flex-wrap items-baseline gap-x-1.5 gap-y-0.5">
+                <code
+                  data-slot="filter-name"
+                  className="font-mono text-[13px] leading-5 font-bold text-foreground wrap-anywhere"
+                >
+                  {item.value}
+                </code>
                 {item.description && (
-                  <span className="text-xs text-muted-foreground">
+                  <span
+                    data-slot="filter-description"
+                    className="min-w-0 text-[13px] leading-5 text-muted-foreground wrap-anywhere"
+                  >
                     {item.description}
                   </span>
                 )}
               </span>
+              {item.value.endsWith(":") && (
+                <ChevronRightIcon
+                  aria-hidden="true"
+                  className="size-3.5 shrink-0 text-muted-foreground"
+                />
+              )}
             </li>
           ))}
         </ul>
