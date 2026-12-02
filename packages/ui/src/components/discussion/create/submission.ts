@@ -76,5 +76,10 @@ export function useCreateSubmission<T>({
         mutation.reset();
       }
     },
+    reset() {
+      setAttempt(undefined);
+      setValidation(undefined);
+      mutation.reset();
+    },
   };
 }

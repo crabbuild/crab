@@ -356,6 +356,7 @@ test("Create new menu supports issues, repositories, organizations, and reposito
 }) => {
   const orgId = "01900000-0000-7000-8000-000000000010";
   const writableRepoId = "00000000-0000-4000-8000-000000000001";
+  const personalRepoId = "00000000-0000-4000-8000-000000000005";
   const readOnlyRepoId = "00000000-0000-4000-8000-000000000002";
   const archivedRepoId = "00000000-0000-4000-8000-000000000003";
   const publicReadOnlyRepoId = "00000000-0000-4000-8000-000000000004";
@@ -363,9 +364,25 @@ test("Create new menu supports issues, repositories, organizations, and reposito
 
   const repos = [
     {
+      id: personalRepoId,
+      owner: "forhappy",
+      name: "notes",
+      description: "Personal scratchpad",
+      visibility: "private",
+      public_read_only: false,
+      archived: false,
+      fork: false,
+      access: "write",
+      can_admin: true,
+      archive_version: 0,
+      protection_version: 0,
+      protected_branches: [],
+    },
+    {
       id: writableRepoId,
       owner: "crabbuild",
       name: "crab",
+      organization_id: orgId,
       description: "Primary repository",
       visibility: "private",
       public_read_only: false,
@@ -381,6 +398,7 @@ test("Create new menu supports issues, repositories, organizations, and reposito
       id: readOnlyRepoId,
       owner: "crabbuild",
       name: "readonly-repo",
+      organization_id: orgId,
       description: "Read-only mirror",
       visibility: "private",
       public_read_only: false,
@@ -396,6 +414,7 @@ test("Create new menu supports issues, repositories, organizations, and reposito
       id: archivedRepoId,
       owner: "crabbuild",
       name: "archived-repo",
+      organization_id: orgId,
       description: "Archived repository",
       visibility: "private",
       public_read_only: false,
@@ -411,6 +430,7 @@ test("Create new menu supports issues, repositories, organizations, and reposito
       id: publicReadOnlyRepoId,
       owner: "crabbuild",
       name: "public-ro",
+      organization_id: orgId,
       description: "Public read-only repository",
       visibility: "public",
       public_read_only: true,
@@ -423,6 +443,45 @@ test("Create new menu supports issues, repositories, organizations, and reposito
       protected_branches: [],
     },
   ];
+
+  const issueLabel = {
+    id: 1,
+    name: "bug",
+    color: "1d76db",
+    description: "Confirmed defect",
+    version: 1,
+    created_at: now,
+    updated_at: now,
+  };
+  const issueType = {
+    id: "00000000-0000-4000-8000-000000000030",
+    name: "Bug",
+    color: "red",
+    description: "A defect",
+  };
+  const issueWrites: Array<{
+    request_id: string;
+    title: string;
+    body: string;
+    metadata: {
+      label_ids: number[];
+      assignee_ids: string[];
+      milestone: number | null;
+    };
+  }> = [];
+  const issueTypeWrites: Array<{ expected_version: number; type_id: string }> =
+    [];
+  const createdIssues = new Map<
+    number,
+    {
+      number: number;
+      title: string;
+      body: string;
+      labels: (typeof issueLabel)[];
+      issue_type: typeof issueType | null;
+      issue_type_version: number;
+    }
+  >();
 
   const repoProjectCommands: Array<{
     command: { kind: string; id: string; name: string };
@@ -524,6 +583,24 @@ test("Create new menu supports issues, repositories, organizations, and reposito
         },
       });
     }
+    if (pathname === `/api/organizations/${orgId}`) {
+      return route.fulfill({
+        json: {
+          organization: {
+            id: orgId,
+            handle: "crabbuild",
+            name: "crabbuild",
+            description: "Crab engineering",
+            version: 1,
+            created_at_ms: now,
+            updated_at_ms: now,
+          },
+          actor: "actor-1",
+          role: "owner",
+          can_create: true,
+        },
+      });
+    }
     if (pathname === "/api/repos/crabbuild/crab/refs") {
       return route.fulfill({
         json: {
@@ -543,13 +620,131 @@ test("Create new menu supports issues, repositories, organizations, and reposito
       });
     }
     if (pathname === "/api/repos/crabbuild/crab/labels") {
-      return route.fulfill({ json: { labels: [] } });
+      return route.fulfill({
+        json: { items: [issueLabel], can_manage: true },
+      });
     }
     if (pathname === "/api/repos/crabbuild/crab/assignees") {
-      return route.fulfill({ json: { assignees: [] } });
+      return route.fulfill({
+        json: {
+          items: [
+            {
+              id: "00000000-0000-4000-8000-000000000001",
+              name: "Haiping Fu",
+              profile: null,
+            },
+          ],
+          can_manage: true,
+        },
+      });
     }
     if (pathname === "/api/repos/crabbuild/crab/milestones") {
-      return route.fulfill({ json: { milestones: [] } });
+      return route.fulfill({ json: { items: [], can_manage: true } });
+    }
+    if (
+      pathname === "/api/repos/crabbuild/crab/discussion-search/issue-types"
+    ) {
+      return route.fulfill({
+        json: {
+          items: [
+            {
+              id: issueType.id,
+              title: issueType.name,
+              description: issueType.description,
+            },
+          ],
+          truncated: false,
+        },
+      });
+    }
+    if (
+      pathname === "/api/repos/crabbuild/crab/issues" &&
+      request.method() === "POST"
+    ) {
+      const input = request.postDataJSON() as (typeof issueWrites)[number];
+      issueWrites.push(input);
+      const number = issueWrites.length;
+      const issue = {
+        number,
+        title: input.title,
+        body: input.body,
+        labels: input.metadata.label_ids.length ? [issueLabel] : [],
+        issue_type: null,
+        issue_type_version: 0,
+      };
+      createdIssues.set(number, issue);
+      return route.fulfill({
+        status: 201,
+        json: {
+          ...issue,
+          id: `issue-${number}`,
+          state: "open",
+          state_reason: null,
+          closed_at: null,
+          created_at: now,
+          updated_at: now,
+          author: { name: "Haiping Fu", profile: null },
+          assignees: [],
+          milestone: null,
+          locked: false,
+          active_lock_reason: null,
+          version: 1,
+          can_label: true,
+          can_assign: true,
+          can_close: true,
+        },
+      });
+    }
+    const typeMatch =
+      /^\/api\/repos\/crabbuild\/crab\/issues\/(\d+)\/type$/.exec(pathname);
+    if (typeMatch && request.method() === "PUT") {
+      const body = request.postDataJSON() as {
+        expected_version: number;
+        type_id: string;
+      };
+      issueTypeWrites.push(body);
+      const entry = createdIssues.get(Number(typeMatch[1]));
+      if (entry) {
+        entry.issue_type = issueType;
+        entry.issue_type_version = 1;
+      }
+      return route.fulfill({ json: { version: 1 } });
+    }
+    const issueDetailMatch =
+      /^\/api\/repos\/crabbuild\/crab\/issues\/(\d+)$/.exec(pathname);
+    if (issueDetailMatch && request.method() === "GET") {
+      const entry = createdIssues.get(Number(issueDetailMatch[1]));
+      if (!entry) return route.fulfill({ status: 404, json: {} });
+      return route.fulfill({
+        json: {
+          ...entry,
+          id: `issue-${entry.number}`,
+          state: "open",
+          state_reason: null,
+          closed_at: null,
+          created_at: now,
+          updated_at: now,
+          author: { name: "Haiping Fu", profile: null },
+          assignees: [],
+          milestone: null,
+          locked: false,
+          active_lock_reason: null,
+          version: 1,
+          can_label: true,
+          can_assign: true,
+          can_close: true,
+          issue_types: [issueType],
+        },
+      });
+    }
+    if (
+      /^\/api\/repos\/crabbuild\/crab\/issues\/\d+\/(comments|timeline|projects|hierarchy|references|reactions)$/.test(
+        pathname,
+      )
+    ) {
+      return route.fulfill({
+        json: { items: [], next: null, parents: [], children: [], links: [] },
+      });
     }
     if (pathname === "/api/repos/crabbuild/crab/projects/templates") {
       return route.fulfill({
@@ -759,17 +954,105 @@ test("Create new menu supports issues, repositories, organizations, and reposito
     menu.getByRole("menuitem", { name: "New organization", exact: true }),
   ).toHaveAttribute("href", "/-/organizations/new");
 
-  // 1. New issue chooser filters out archived and public read-only repositories
+  // 1. New issue chooser groups personal & org repositories, then opens Create issue modal
   await menu.getByRole("menuitem", { name: "New issue", exact: true }).click();
-  const issueDialog = page.getByRole("dialog", { name: "New issue" });
-  await expect(issueDialog).toBeVisible();
-  await expect(issueDialog.getByText("crabbuild/archived-repo")).toHaveCount(0);
-  await expect(issueDialog.getByText("crabbuild/public-ro")).toHaveCount(0);
-  await expect(issueDialog.getByText("crabbuild/readonly-repo")).toBeVisible();
-  await issueDialog.getByLabel("Filter repositories").fill("crabbuild/crab");
-  await issueDialog.getByRole("button", { name: /crabbuild\/crab/ }).click();
-  await expect(page).toHaveURL("/crabbuild/crab/issues/new");
-  await expect(issueDialog).toHaveCount(0);
+  const issueChooser = page.getByRole("dialog", { name: "New issue" });
+  await expect(issueChooser).toBeVisible();
+  await expect(issueChooser.getByText("crabbuild/archived-repo")).toHaveCount(
+    0,
+  );
+  await expect(issueChooser.getByText("crabbuild/public-ro")).toHaveCount(0);
+  await expect(
+    issueChooser.getByRole("list", { name: "Your repositories" }),
+  ).toContainText("forhappy / notes");
+  await expect(
+    issueChooser.getByRole("list", { name: "crabbuild" }),
+  ).toContainText("crabbuild / crab");
+  await expect(
+    issueChooser.getByRole("list", { name: "crabbuild" }),
+  ).toContainText("crabbuild / readonly-repo");
+
+  const scopeGroup = issueChooser.getByRole("radiogroup", {
+    name: "Repository ownership scope",
+  });
+  await expectNoAccessibilityViolations(page);
+  await scopeGroup
+    .getByRole("radio", { name: "Personal", exact: true })
+    .click();
+  await expect(
+    issueChooser.getByRole("list", { name: "Your repositories" }),
+  ).toBeVisible();
+  await expect(
+    issueChooser.getByRole("list", { name: "crabbuild" }),
+  ).toHaveCount(0);
+  await scopeGroup
+    .getByRole("radio", { name: "Organizations", exact: true })
+    .click();
+  await expect(
+    issueChooser.getByRole("list", { name: "crabbuild" }),
+  ).toBeVisible();
+  await expect(
+    issueChooser.getByRole("list", { name: "Your repositories" }),
+  ).toHaveCount(0);
+  await scopeGroup.getByRole("radio", { name: "All", exact: true }).click();
+
+  await issueChooser.getByLabel("Filter repositories").fill("crabbuild/crab");
+  await issueChooser.getByRole("button", { name: /crabbuild \/ crab/ }).click();
+
+  const issueModal = page.getByRole("dialog", {
+    name: "Create new issue in crabbuild/crab",
+  });
+  await expect(issueModal).toBeVisible();
+  await issueModal
+    .getByRole("button", { name: "Change repository", exact: true })
+    .click();
+  await expect(issueChooser).toBeVisible();
+  await issueChooser.getByRole("button", { name: /crabbuild \/ crab/ }).click();
+  await expect(issueModal).toBeVisible();
+  await expectNoAccessibilityViolations(page);
+
+  await issueModal
+    .getByRole("textbox", { name: /Add a title/ })
+    .fill("First modal issue");
+  await issueModal
+    .getByRole("textbox", { name: "Add a description", exact: true })
+    .fill("Created from the GitHub-style modal");
+  await issueModal
+    .getByRole("button", { name: "Choose labels", exact: true })
+    .click();
+  await page.getByRole("checkbox", { name: "bug", exact: true }).check();
+  await page.getByRole("button", { name: "Done", exact: true }).click();
+  await issueModal
+    .getByRole("button", { name: "Choose issue type", exact: true })
+    .click();
+  await page.getByRole("radio", { name: "Bug", exact: true }).check();
+  await page.getByRole("button", { name: "Done", exact: true }).click();
+
+  await issueModal.getByLabel("Create more", { exact: true }).check();
+  await issueModal.getByRole("button", { name: /^Create/ }).click();
+  await expect(issueModal).toBeVisible();
+  await expect(
+    issueModal.getByText("Created #1: First modal issue"),
+  ).toBeVisible();
+  await expect(
+    issueModal.getByRole("textbox", { name: /Add a title/ }),
+  ).toHaveValue("");
+  expect(issueWrites[0]).toMatchObject({
+    title: "First modal issue",
+    body: "Created from the GitHub-style modal",
+    metadata: { label_ids: [1], assignee_ids: [], milestone: null },
+  });
+  expect(issueTypeWrites).toEqual([
+    { expected_version: 0, type_id: issueType.id },
+  ]);
+
+  await issueModal.getByLabel("Create more", { exact: true }).uncheck();
+  await issueModal
+    .getByRole("textbox", { name: /Add a title/ })
+    .fill("Second modal issue");
+  await issueModal.getByRole("button", { name: /^Create/ }).click();
+  await expect(issueModal).toHaveCount(0);
+  await expect(page).toHaveURL("/crabbuild/crab/issues/2");
 
   // 2. New project (Repository level)
   await page.goto("/");
@@ -779,15 +1062,17 @@ test("Create new menu supports issues, repositories, organizations, and reposito
     .click();
   const projectDialog = page.getByRole("dialog", { name: "New project" });
   await expect(projectDialog).toBeVisible();
-  await expect(projectDialog.getByText("crabbuild/readonly-repo")).toHaveCount(
-    0,
-  );
-  await expect(projectDialog.getByText("crabbuild/archived-repo")).toHaveCount(
-    0,
-  );
+  await expect(
+    projectDialog.getByText("crabbuild / readonly-repo"),
+  ).toHaveCount(0);
+  await expect(
+    projectDialog.getByText("crabbuild / archived-repo"),
+  ).toHaveCount(0);
   await expectNoAccessibilityViolations(page);
 
-  await projectDialog.getByRole("button", { name: /crabbuild\/crab/ }).click();
+  await projectDialog
+    .getByRole("button", { name: /crabbuild \/ crab/ })
+    .click();
   const createRepoProjectDialog = page.getByRole("dialog", {
     name: "Create a project",
   });
