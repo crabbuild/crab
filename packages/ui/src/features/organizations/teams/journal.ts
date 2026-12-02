@@ -1,14 +1,29 @@
-import type { TeamSubmission } from "@/lib/contracts";
+import type { TeamIdentityGroupRequest, TeamSubmission } from "@/lib/contracts";
 import { submissionJournal } from "@/lib/submission-journal";
 import { teamDraftPrefix, type TeamDraftCheckpoint } from "./draft";
 
-export interface TeamIntent {
+interface TeamContext {
   account: string;
   organization: string;
   actor: string;
-  body: TeamSubmission;
   label: string;
+}
+export interface NativeTeamIntent extends TeamContext {
+  body: TeamSubmission;
   draft?: TeamDraftCheckpoint;
+}
+export interface IdentityGroupIntent extends TeamContext {
+  team: string;
+  body: TeamIdentityGroupRequest;
+  prepared: string;
+  draft?: TeamDraftCheckpoint;
+}
+export type TeamIntent = NativeTeamIntent | IdentityGroupIntent;
+
+export function isIdentityGroupIntent(
+  intent: TeamIntent,
+): intent is IdentityGroupIntent {
+  return "change" in intent.body;
 }
 
 function object(value: unknown): value is Record<string, unknown> {
@@ -33,7 +48,37 @@ function parse(intent: Record<string, unknown>, account: string): TeamIntent {
         !intent.draft.key.startsWith(teamDraftPrefix(account)) ||
         typeof intent.draft.content !== "string")) ||
     !object(intent.body) ||
-    !uuid(intent.body.request_id) ||
+    !uuid(intent.body.request_id)
+  )
+    throw new Error(
+      "The saved team submission does not match this account or team format. Its recovery record has been retained.",
+    );
+  if ("change" in intent.body) {
+    const { change, version } = intent.body;
+    if (
+      !uuid(intent.team) ||
+      "command" in intent.body ||
+      !Number.isSafeInteger(version) ||
+      typeof version !== "number" ||
+      version < 1 ||
+      !object(change) ||
+      (change.kind === "link"
+        ? !uuid(change.group) ||
+          !["existing_members", "enroll_members"].includes(
+            String(change.enrollment),
+          )
+        : change.kind !== "unlink" || !uuid(change.generation)) ||
+      typeof intent.prepared !== "string" ||
+      intent.prepared !== JSON.stringify(intent.body)
+    )
+      throw new Error(
+        "The saved identity group submission is invalid. Its recovery record has been retained.",
+      );
+    return intent as unknown as IdentityGroupIntent;
+  }
+  if (
+    intent.team !== undefined ||
+    intent.prepared !== undefined ||
     !object(intent.body.command) ||
     ![
       "create",
@@ -54,6 +99,6 @@ function parse(intent: Record<string, unknown>, account: string): TeamIntent {
     );
   // Only identity and routing are trusted here. The native owner validates
   // the original payload again; a browser checkpoint grants no authority.
-  return intent as unknown as TeamIntent;
+  return intent as unknown as NativeTeamIntent;
 }
 export const teamJournal = submissionJournal("team", parse);

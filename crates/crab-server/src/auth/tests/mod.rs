@@ -4,6 +4,7 @@ use openidconnect::{ClientId, core::CoreProviderMetadata};
 use serde_json::json;
 use url::Url;
 
+mod accounts;
 mod session_reads;
 
 #[tokio::test]

@@ -6,7 +6,8 @@ pub(in crate::cells::organization) fn handles(operation: u32, mutation: bool) ->
     } else {
         matches!(
             operation,
-            GetPreparation::ID
+            CheckChange::ID
+                | GetPreparation::ID
                 | List::ID
                 | Get::ID
                 | sync::GetSync::ID
@@ -27,6 +28,9 @@ pub(in crate::cells::organization) fn authorize(
     mutation: bool,
     input: &serde_json::Value,
 ) -> Result<()> {
+    if !mutation && operation == CheckChange::ID {
+        return Ok(());
+    }
     #[derive(Deserialize)]
     struct Person {
         actor: Uuid,

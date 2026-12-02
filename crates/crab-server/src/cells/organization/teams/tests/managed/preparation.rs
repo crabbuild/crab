@@ -49,6 +49,7 @@ async fn preparation_preserves_manual_epochs_human_holds_and_deleted_binding_gen
         &client,
         f.organization,
         MemberChange {
+            request_id: uuid::Uuid::now_v7(),
             actor: f.owner,
             member: f.bob,
             version: 1,

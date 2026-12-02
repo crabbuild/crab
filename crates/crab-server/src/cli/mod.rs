@@ -16,6 +16,7 @@ mod assignments;
 mod ecs;
 mod import_recovery;
 mod lifecycle;
+mod provisioning;
 mod repository_upgrade;
 mod setup;
 mod teams;
@@ -71,6 +72,11 @@ enum Command {
         #[command(subcommand)]
         command: AccountCommand,
     },
+    /// Prepare the issuer snapshot after draining old provisioning writers.
+    Provisioning {
+        #[command(subcommand)]
+        command: ProvisioningCommand,
+    },
     /// Create, adopt, or list cataloged repositories.
     Repository {
         #[command(subcommand)]
@@ -92,6 +98,24 @@ enum Command {
 enum S3GatewayCommand {
     /// Initialize the hosted gateway's configured repository prefixes.
     Initialize,
+}
+
+#[derive(Subcommand)]
+enum ProvisioningCommand {
+    Status,
+    Prepare,
+    Seal {
+        #[arg(long)]
+        group: uuid::Uuid,
+        #[arg(long)]
+        organization: uuid::Uuid,
+        #[arg(long)]
+        team: uuid::Uuid,
+        #[arg(long)]
+        generation: uuid::Uuid,
+        #[arg(long)]
+        digest: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -431,6 +455,7 @@ pub(super) async fn run() -> crab_server::Result<()> {
         Command::StorageProbe => crab_server::probe_storage(&config).await,
         Command::TeamPreflight => team_preflight(&config).await,
         Command::Accounts { command } => accounts(&config, command).await,
+        Command::Provisioning { command } => provisioning::run(&config, command).await,
         Command::Repository { command } => repository(&config, command).await,
         Command::Cells { command } => cells(&config, command).await,
         Command::S3Gateway {

@@ -11,6 +11,8 @@ import type {
   TeamPolicy,
   TeamSubmission,
   TeamView,
+  TeamIdentityGroupRequest,
+  TeamIdentityGroupStatus,
 } from "@/lib/contracts";
 const id = "01900000-0000-7000-8000-000000000010";
 const alice = "01900000-0000-7000-8000-000000000011";
@@ -183,7 +185,14 @@ async function fixture(page: Page, local = false) {
   const state: {
     teams: TeamView[];
     syncEnabled: boolean;
-    groups: Map<string, { id: string; name: string }>;
+    canLink: boolean;
+    groups: Map<string, NonNullable<TeamIdentityGroupStatus["group"]>>;
+    groupWrites: {
+      body: TeamIdentityGroupRequest;
+      wire: string;
+      path: string;
+    }[];
+    lostGroup: boolean;
     members: Map<string, TeamMember[]>;
     writes: { body: TeamSubmission; cancel: boolean; path: string }[];
     policy: TeamPolicy;
@@ -198,7 +207,10 @@ async function fixture(page: Page, local = false) {
   } = {
     teams: [],
     syncEnabled: false,
+    canLink: true,
     groups: new Map(),
+    groupWrites: [],
+    lostGroup: false,
     members: new Map(),
     writes: [],
     policy: { version: 1, member_creation: true },
@@ -215,6 +227,7 @@ async function fixture(page: Page, local = false) {
     string,
     { outcome: "applied" | "cancelled"; id: string }
   >();
+  const groupReceipts = new Map<string, string>();
   const profile = (actor: string) => ({
     id: actor,
     name: actor === alice ? "Alice" : "Bob",
@@ -462,7 +475,11 @@ async function fixture(page: Page, local = false) {
       }
       return route.fulfill({ json: receipt });
     }
-    if (state.revoked && path.startsWith(`${base}/teams`))
+    if (
+      state.revoked &&
+      path.startsWith(`${base}/teams`) &&
+      !(request.method() === "PUT" && path.endsWith("/identity-group"))
+    )
       return route.fulfill({
         status: 404,
         json: { error: { message: "Team not found" } },
@@ -559,32 +576,54 @@ async function fixture(page: Page, local = false) {
       if (match[2] === "identity-group") {
         if (request.method() === "PUT") {
           expect(request.headers()["x-csrf-token"]).toBe("csrf");
-          const input = request.postDataJSON() as {
-            group: string | null;
-            version: number;
-          };
+          const input = request.postDataJSON() as TeamIdentityGroupRequest;
+          const wire = request.postData()!;
+          state.groupWrites.push({ body: input, wire, path });
+          const prior = groupReceipts.get(input.request_id);
+          if (prior) {
+            expect(wire).toBe(prior);
+            return route.fulfill({ json: { state: "applied" } });
+          }
+          if (state.denied || state.revoked)
+            return route.fulfill({
+              status: 403,
+              headers: { "X-Crab-Write-Outcome": "rejected" },
+              json: { error: { message: "Owner access changed" } },
+            });
           expect(input.version).toBe(view.team.version);
           view.team.version += 1;
-          if (input.group) {
+          if (input.change.kind === "link") {
             state.groups.set(team, {
-              id: input.group,
+              id: input.change.group,
               name: "Release engineers",
+              generation: input.request_id,
+              enrollment: input.change.enrollment,
             });
             state.members.set(team, [
               { actor: bob, role: "member", version: 1, profile: profile(bob) },
             ]);
           } else {
+            expect(input.change.generation).toBe(
+              state.groups.get(team)?.generation,
+            );
             state.groups.delete(team);
             state.members.set(team, []);
           }
-          return route.fulfill({ json: { applied: true } });
+          groupReceipts.set(input.request_id, wire);
+          if (state.lostGroup) {
+            state.lostGroup = false;
+            return route.abort("failed");
+          }
+          return route.fulfill({ json: { state: "applied" } });
         }
         return route.fulfill({
           json: {
             group: state.groups.get(team) ?? null,
             version: view.team.version,
-            can_link: true,
+            can_link: state.canLink,
             enabled: state.syncEnabled,
+            applied_revision: state.groups.has(team) ? 1 : null,
+            pending: false,
           },
         });
       }
@@ -640,6 +679,9 @@ test("organization owners link and unlink a provisioned group from team settings
     .getByLabel("SCIM group ID")
     .fill("01900000-0000-7000-8000-000000000018");
   await group
+    .getByRole("radio", { name: "Sync existing organization members" })
+    .check();
+  await group
     .getByRole("button", { name: "Link group and replace roster" })
     .click();
   await expect(group.getByText("Release engineers")).toBeVisible();
@@ -651,10 +693,174 @@ test("organization owners link and unlink a provisioned group from team settings
     0,
   );
   await nav.getByRole("link", { name: "Settings" }).click();
+  const first = state.groupWrites[0].body;
+  await group
+    .getByRole("button", { name: "Enroll group members", exact: true })
+    .click();
+  state.canLink = false;
+  await group.getByRole("button", { name: "Refresh group status" }).click();
+  await expect(
+    group.getByRole("button", { name: "Confirm managed enrollment" }),
+  ).toBeDisabled();
+  state.canLink = true;
+  state.syncEnabled = false;
+  await group.getByRole("button", { name: "Refresh group status" }).click();
+  await expect(
+    group.getByRole("button", { name: "Confirm managed enrollment" }),
+  ).toBeDisabled();
+  state.syncEnabled = true;
+  await group.getByRole("button", { name: "Refresh group status" }).click();
+  await expect(
+    group.getByRole("button", { name: "Confirm managed enrollment" }),
+  ).toBeEnabled();
+  await group
+    .getByRole("button", { name: "Confirm managed enrollment" })
+    .click();
+  await expect(
+    group.getByText("Managed enrollment can add group members", {
+      exact: false,
+    }),
+  ).toBeVisible();
+  expect(state.groupWrites[1].body.request_id).not.toBe(first.request_id);
+  expect(state.groupWrites[1].body.change).toEqual({
+    kind: "link",
+    group: "01900000-0000-7000-8000-000000000018",
+    enrollment: "enroll_members",
+  });
   await group.getByRole("button", { name: "Unlink group" }).click();
   await group.getByRole("button", { name: "Clear roster and unlink" }).click();
   await expect(group.getByLabel("SCIM group ID")).toBeVisible();
+  expect(state.groupWrites[2].body.change).toEqual({
+    kind: "unlink",
+    generation: state.groupWrites[1].body.request_id,
+  });
   await expectNoAccessibilityViolations(page);
+});
+
+for (const failure of ["lost", "denied"] as const)
+  test(`identity group ${failure} response retains exact consent across reload and access loss`, async ({
+    page,
+  }) => {
+    const state = await fixture(page);
+    state.syncEnabled = true;
+    await page.goto(`${root}?tab=teams`);
+    await create(page);
+    await page.getByRole("link", { name: "Platform", exact: true }).click();
+    await page
+      .getByRole("navigation", { name: "Team", exact: true })
+      .getByRole("link", { name: "Settings" })
+      .click();
+    const group = page.getByRole("region", { name: "Identity provider group" });
+    await group
+      .getByLabel("SCIM group ID")
+      .fill("01900000-0000-7000-8000-000000000018");
+    await group
+      .getByRole("radio", { name: "Enroll group members", exact: true })
+      .check();
+    state.lostGroup = failure === "lost";
+    state.denied = failure === "denied";
+    await group
+      .getByRole("button", { name: "Link group and replace roster" })
+      .click();
+    await expect(
+      page.getByText("Team submission needs confirmation", { exact: true }),
+    ).toBeVisible();
+    await expect(
+      page.getByRole("button", {
+        name: "Cancel or recover submission",
+        exact: true,
+      }),
+    ).toHaveCount(0);
+    const original = structuredClone(state.groupWrites[0]);
+    state.account = "bob";
+    await page.reload();
+    await expect(
+      page.getByText("Original submission", { exact: true }),
+    ).toHaveCount(0);
+    expect(state.groupWrites).toHaveLength(1);
+    state.account = "alice";
+    state.revoked = true;
+    await page.reload();
+    await expect(
+      page.getByText("Organization not found", { exact: true }),
+    ).toBeVisible();
+    await page.getByText("Original submission", { exact: true }).click();
+    const exported = await page
+      .getByRole("link", { name: "Export original submission", exact: true })
+      .getAttribute("href");
+    const saved = JSON.parse(decodeURIComponent(exported!.split(",")[1]));
+    expect(saved.intent).toMatchObject({
+      organization: id,
+      actor: alice,
+      team: state.teams[0].team.id,
+      prepared: original.wire,
+      body: original.body,
+    });
+    expect(state.groupWrites).toHaveLength(1);
+    state.denied = false;
+    await page
+      .getByRole("button", { name: "Retry original submission", exact: true })
+      .click();
+    if (failure === "denied") {
+      await expect(
+        page.getByText("Owner access changed", { exact: true }),
+      ).toBeVisible();
+      expect(state.groupWrites[1]).toEqual(original);
+      expect(state.teams[0].team.version).toBe(1);
+      state.revoked = false;
+      await page
+        .getByRole("button", { name: "Retry original submission", exact: true })
+        .click();
+    }
+    await expect(
+      page.getByRole("status", { name: "Team submission result" }),
+    ).toContainText("Enable managed enrollment completed.");
+    expect(state.groupWrites.slice(1)).toEqual(
+      Array.from({ length: failure === "denied" ? 2 : 1 }, () => original),
+    );
+    expect(state.teams[0].team.version).toBe(2);
+  });
+
+test("unsent identity enrollment draft survives reload and remains exportable after access loss", async ({
+  page,
+}) => {
+  const state = await fixture(page);
+  state.syncEnabled = true;
+  await page.goto(`${root}?tab=teams`);
+  await create(page);
+  await page.getByRole("link", { name: "Platform", exact: true }).click();
+  await page
+    .getByRole("navigation", { name: "Team", exact: true })
+    .getByRole("link", { name: "Settings" })
+    .click();
+  const group = page.getByRole("region", { name: "Identity provider group" });
+  await group
+    .getByLabel("SCIM group ID")
+    .fill("01900000-0000-7000-8000-000000000018");
+  await group
+    .getByRole("radio", { name: "Enroll group members", exact: true })
+    .check();
+  await page.reload();
+  await expect(group.getByLabel("SCIM group ID")).toHaveValue(
+    "01900000-0000-7000-8000-000000000018",
+  );
+  await expect(
+    group.getByRole("radio", { name: "Enroll group members", exact: true }),
+  ).toBeChecked();
+  expect(state.groupWrites).toHaveLength(0);
+  state.revoked = true;
+  await page.reload();
+  const recovery = page.getByRole("region", { name: "Saved team drafts" });
+  await expect(recovery).toContainText("Identity group draft");
+  const href = await recovery
+    .getByRole("link", { name: "Export saved draft" })
+    .getAttribute("href");
+  expect(JSON.parse(decodeURIComponent(href!.split(",")[1])).data).toEqual({
+    group: "01900000-0000-7000-8000-000000000018",
+    enrollment: "enroll_members",
+    version: 1,
+  });
+  expect(state.groupWrites).toHaveLength(0);
 });
 
 for (const mobile of [false, true])

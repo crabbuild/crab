@@ -3,11 +3,18 @@ import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import type { Draft } from "./model";
 import type { TeamChoice } from "./hierarchy";
+import type { OrganizationEnrollment } from "@/lib/contracts";
 
 interface Data {
   draft: Draft;
   parent: TeamChoice | null;
 }
+interface IdentityGroupDraft {
+  group: string;
+  enrollment: OrganizationEnrollment | "";
+  version: number;
+}
+type DraftData = { team: Data; identity_group: IdentityGroupDraft };
 export interface TeamDraftCheckpoint {
   key: string;
   content: string;
@@ -20,8 +27,22 @@ export function teamDraftPrefix(account: string) {
 function object(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
-function data(value: unknown): value is Data {
-  if (!object(value) || !object(value.draft)) return false;
+function data<K extends keyof DraftData>(
+  value: unknown,
+  kind: K,
+): value is DraftData[K] {
+  if (kind === "identity_group")
+    return (
+      object(value) &&
+      !("draft" in value) &&
+      typeof value.group === "string" &&
+      ["", "existing_members", "enroll_members"].includes(
+        String(value.enrollment),
+      ) &&
+      Number.isSafeInteger(value.version) &&
+      Number(value.version) > 0
+    );
+  if (!object(value) || "group" in value || !object(value.draft)) return false;
   const { draft, parent } = value;
   return (
     typeof draft.name === "string" &&
@@ -49,14 +70,17 @@ export function clearTeamDraft(checkpoint: TeamDraftCheckpoint) {
   );
   return true;
 }
-export function useTeamDraft(
+export function useTeamDraft<K extends keyof DraftData = "team">(
   account: string | null,
   organization: string,
   team: string | null,
   locked: boolean,
+  kind: K = "team" as K,
 ) {
-  const key = `${teamDraftPrefix(account ?? "")}${organization}:${team ?? "new"}`;
-  function load(): { value: Data | null; error?: string } {
+  // Team fields and group consent commit independently. Their acknowledgements
+  // must not clear each other's unsubmitted inputs.
+  const key = `${teamDraftPrefix(account ?? "")}${organization}:${team ?? "new"}${kind === "identity_group" ? ":identity-group" : ""}`;
+  function load(): { value: DraftData[K] | null; error?: string } {
     try {
       const raw = sessionStorage.getItem(key);
       if (raw === null) return { value: null };
@@ -67,7 +91,7 @@ export function useTeamDraft(
         saved.account !== account ||
         saved.organization !== organization ||
         saved.team !== team ||
-        !data(saved.data)
+        !data(saved.data, kind)
       )
         throw new Error(
           "The saved team draft could not be read. Its recovery record has been retained.",
@@ -83,8 +107,21 @@ export function useTeamDraft(
       };
     }
   }
-  const [state, setState] = useState(load);
-  const content = (value: Data) =>
+  const [owned, setOwned] = useState(() => ({ key, state: load() }));
+  const state = owned.key === key ? owned.state : load();
+  if (owned.key !== key) setOwned({ key, state });
+  // A mounted account/scope change must never relabel the previous inputs.
+  const setState = (
+    next:
+      | ReturnType<typeof load>
+      | ((old: ReturnType<typeof load>) => ReturnType<typeof load>),
+  ) =>
+    setOwned((old) =>
+      old.key !== key
+        ? old
+        : { key, state: typeof next === "function" ? next(old.state) : next },
+    );
+  const content = (value: DraftData[K]) =>
     JSON.stringify({ format: 1, account, organization, team, data: value });
   let exported: string | null = null;
   try {
@@ -92,7 +129,7 @@ export function useTeamDraft(
   } catch {
     // Current text stays exportable even when the saved record is unavailable.
   }
-  function save(value: Data) {
+  function save(value: DraftData[K]) {
     try {
       if (!account)
         throw new Error("Sign in with the account that started this draft.");
@@ -212,7 +249,11 @@ export function listTeamDrafts(account: string) {
       const content = sessionStorage.getItem(key);
       if (content === null) return [];
       let location:
-        | { organization: string; team: string | null; data: Data }
+        | {
+            organization: string;
+            team: string | null;
+            data: Data | IdentityGroupDraft;
+          }
         | undefined;
       try {
         const saved: unknown = JSON.parse(content);
@@ -225,8 +266,9 @@ export function listTeamDrafts(account: string) {
           saved.account === account &&
           uuid(saved.organization) &&
           (saved.team === null || uuid(saved.team)) &&
-          data(saved.data) &&
-          key === `${prefix}${saved.organization}:${saved.team ?? "new"}`
+          (data(saved.data, "team") || data(saved.data, "identity_group")) &&
+          key ===
+            `${prefix}${saved.organization}:${saved.team ?? "new"}${"group" in saved.data ? ":identity-group" : ""}`
         )
           location = {
             organization: String(saved.organization),

@@ -24,7 +24,7 @@ struct AccountRecord {
     managed: Option<Managed>,
 }
 
-#[derive(Clone, Copy, Deserialize, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Managed {
     pub(super) id: Uuid,
@@ -32,7 +32,48 @@ pub(super) struct Managed {
     pub(super) active: bool,
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub(super) enum ManagedProof {
+    Exact {
+        id: Uuid,
+        version: u64,
+        active: bool,
+        account_revision: u64,
+    },
+    InactiveCoverage {
+        id: Uuid,
+        requested_version: u64,
+        applied_version: u64,
+        account_revision: u64,
+    },
+}
+
 impl Authentication {
+    pub(super) async fn managed_proof(
+        &self,
+        subject: &str,
+    ) -> Result<Option<ManagedProof>, AuthError> {
+        validate_subject(subject)?;
+        let (record, _) = self
+            .state
+            .read_record(&self.state.account_path(self.issuer(), subject))
+            .await?;
+        Ok(record
+            .managed
+            .map(|managed| ManagedProof::new(managed, record.revision)))
+    }
+
+    pub(crate) async fn consent_account_state(
+        &self,
+        identity: &crate::cells::directory::IdentityKey,
+    ) -> Result<AccountState, AuthError> {
+        identity.validate().map_err(|_| AuthError::Invalid)?;
+        self.state
+            .account_state(&identity.issuer, &identity.subject)
+            .await
+    }
+
     pub(crate) async fn account_state(&self, subject: &str) -> Result<AccountState, AuthError> {
         validate_subject(subject)?;
         self.state.account_state(self.issuer(), subject).await
@@ -62,8 +103,11 @@ impl Authentication {
         &self,
         subject: &str,
         managed: Managed,
-    ) -> Result<(), AuthError> {
+    ) -> Result<ManagedProof, AuthError> {
         validate_subject(subject)?;
+        if managed.id.is_nil() || managed.version == 0 {
+            return Err(AuthError::Invalid);
+        }
         let path = self.state.account_path(self.issuer(), subject);
         for _ in 0..8 {
             let (mut current, etag) = self.state.read_record(&path).await?;
@@ -71,8 +115,23 @@ impl Authentication {
                 if previous.id != managed.id {
                     return Err(AuthError::Invalid);
                 }
-                if previous.version >= managed.version {
-                    return Ok(());
+                if previous.version > managed.version {
+                    return if previous.active {
+                        Err(AuthError::AccountChanged)
+                    } else {
+                        Ok(ManagedProof::InactiveCoverage {
+                            id: managed.id,
+                            requested_version: managed.version,
+                            applied_version: previous.version,
+                            account_revision: current.revision,
+                        })
+                    };
+                }
+                if previous.version == managed.version && previous != managed {
+                    return Err(AuthError::AccountChanged);
+                }
+                if previous == managed {
+                    return Ok(ManagedProof::new(managed, current.revision));
                 }
             }
             // Preserve the independent operator hold. Advancing the account
@@ -86,10 +145,22 @@ impl Authentication {
             current.managed = Some(managed);
             match self.state.write_record(&path, &current, etag).await {
                 Err(AuthError::AccountChanged) => continue,
-                result => return result,
+                Ok(()) => return Ok(ManagedProof::new(managed, current.revision)),
+                Err(error) => return Err(error),
             }
         }
         Err(AuthError::AccountChanged)
+    }
+}
+
+impl ManagedProof {
+    fn new(managed: Managed, account_revision: u64) -> Self {
+        Self::Exact {
+            id: managed.id,
+            version: managed.version,
+            active: managed.active,
+            account_revision,
+        }
     }
 }
 

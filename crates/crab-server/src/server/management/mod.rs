@@ -23,6 +23,7 @@ mod assignments;
 mod directory;
 mod lifecycle;
 mod organizations;
+mod provisioning;
 mod search;
 
 fn admit(server: &Server) -> crate::app::Result<tokio::sync::SemaphorePermit<'_>> {
@@ -45,6 +46,7 @@ pub(crate) fn router(server: Arc<Server>, peers: Router) -> Router {
         .merge(directory::routes())
         .merge(lifecycle::routes())
         .merge(organizations::routes())
+        .merge(provisioning::routes())
         .route("/healthz", get(|| async { Json(json!({"status": "ok"})) }))
         .route("/readyz", get(readiness))
         .route("/capacity", get(render_capacity))

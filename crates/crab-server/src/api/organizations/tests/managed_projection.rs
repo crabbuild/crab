@@ -50,16 +50,25 @@ async fn native_managed_retirement_denies_existing_browser_and_git_before_catalo
             actor: owner,
             version: 1,
         },
+        origin: membership::ProjectionOrigin::Owner {
+            issuer: issuer.clone(),
+            consent: Box::new(membership::OwnerConsent {
+                request_id: Uuid::now_v7(),
+                actor: owner,
+                identity: crate::cells::directory::IdentityKey {
+                    issuer: issuer.clone(),
+                    subject: "alice-id".into(),
+                },
+                member_version: 1,
+                membership_epoch: 1,
+                account_revision: 0,
+            }),
+        },
         after: None,
     };
-    organization_membership::project(
-        &h.server,
-        organization,
-        h.provider.issuer.clone(),
-        input.clone(),
-    )
-    .await
-    .unwrap();
+    organization_membership::project(&h.server, organization, input.clone(), || async { Ok(()) })
+        .await
+        .unwrap();
     let created: Value = h
         .write(
             Method::POST,
@@ -122,6 +131,9 @@ async fn native_managed_retirement_denies_existing_browser_and_git_before_catalo
     input.binding.revision = 2;
     input.members.clear();
     input.action = SyncAction::Refresh;
+    input.origin = membership::ProjectionOrigin::Automatic {
+        issuer: issuer.clone(),
+    };
     let catalog = h.server.catalog().unwrap();
     let cells = h.server.cells().unwrap();
     let captured_catalog = catalog.clone();

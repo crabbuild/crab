@@ -52,7 +52,11 @@ export function TeamDraftRecovery({ account }: { account: string | null }) {
       {drafts.map((draft) => (
         <div key={draft.key} className="flex flex-wrap items-center gap-2">
           <span>
-            {draft.location?.data.draft.name || "Unreadable team draft"}
+            {draft.location
+              ? "group" in draft.location.data
+                ? "Identity group draft"
+                : draft.location.data.draft.name || "Unnamed team draft"
+              : "Unreadable team draft"}
           </span>
           {draft.location && (
             <Button asChild variant="outline" size="sm">

@@ -33,9 +33,10 @@ pub(crate) struct EditInput {
     #[serde(default)]
     pub avatar: Option<crate::cells::directory::avatar::AvatarConfig>,
 }
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct MemberChange {
+    pub request_id: Uuid,
     pub actor: Uuid,
     pub member: Uuid,
     pub version: u64,
@@ -203,7 +204,24 @@ impl Mutation for ChangeMember {
         context: &mut Transaction<'_>,
         input: Self::Input,
     ) -> Result<MutationResult<Self::Output>> {
-        change_member(context, input)
+        teams::ensure_ready(context)?;
+        membership::ensure_ready(context)?;
+        if !input.valid() {
+            return Err(Error::Invalid("member request is invalid"));
+        }
+        if let Some(saved) = recover_member_change(context, &input)? {
+            return Ok(MutationResult::Success(saved));
+        }
+        let outcome = if record(context)?.is_some_and(|record| record.version >= MAX_VERSION) {
+            ChangeOutcome::Conflict
+        } else {
+            match change_member(context, input.clone())? {
+                MutationResult::Success(value) | MutationResult::Rejected(value) => value,
+            }
+        };
+        let digest = member_change_digest(context, &input)?;
+        context.query("INSERT INTO organization_team_submissions(request_id,actor,digest,outcome) VALUES (?,?,?,?)", &[blob(input.request_id), blob(input.actor), SqlValue::Blob(digest.as_bytes().to_vec()), SqlValue::Blob(serde_json::to_vec(&outcome)?)])?;
+        Ok(MutationResult::Success(outcome))
     }
 }
 
@@ -487,4 +505,64 @@ fn apply_member(
         active,
         version,
     })
+}
+
+impl MemberChange {
+    pub(crate) fn valid(&self) -> bool {
+        !self.request_id.is_nil()
+            && !self.actor.is_nil()
+            && !self.member.is_nil()
+            && (1..MAX_VERSION).contains(&self.version)
+            && serde_json::to_vec(self)
+                .is_ok_and(|bytes| bytes.len() <= crate::cells::application::MAX_DOCUMENT_BYTES)
+    }
+}
+fn member_change_digest(context: &Transaction<'_>, request: &MemberChange) -> Result<blake3::Hash> {
+    let mut digest =
+        blake3::Hasher::new_derive_key("crab organization member authority request v1");
+    digest.update(record(context)?.ok_or(Error::NotInitialized)?.id.as_bytes());
+    digest.update(&serde_json::to_vec(request)?);
+    Ok(digest.finalize())
+}
+pub(super) fn recover_member_change(
+    context: &Transaction<'_>,
+    request: &MemberChange,
+) -> Result<Option<ChangeOutcome<Member>>> {
+    let rows = context.query(
+        "SELECT actor,digest,outcome FROM organization_team_submissions WHERE request_id=?",
+        &[blob(request.request_id)],
+    )?;
+    let Some(row) = rows.rows.first() else {
+        return Ok(None);
+    };
+    let [actor, SqlValue::Blob(digest), SqlValue::Blob(outcome)] = row.as_slice() else {
+        return Err(Error::Invalid("member authority receipt is invalid"));
+    };
+    if uuid(actor)? != request.actor
+        || digest.as_slice() != member_change_digest(context, request)?.as_bytes()
+    {
+        return Ok(Some(ChangeOutcome::Conflict));
+    }
+    Ok(Some(serde_json::from_slice(outcome)?))
+}
+
+pub(crate) struct CheckMemberChange;
+impl Read for CheckMemberChange {
+    const CLASS: &'static str = CLASS;
+    const ID: u32 = 118;
+    type Input = MemberChange;
+    type Output = ();
+    fn execute(context: &mut Transaction<'_>, input: MemberChange) -> Result<()> {
+        teams::ensure_ready(context)?;
+        membership::ensure_ready(context)?;
+        if !input.valid() {
+            return Err(Error::Invalid("member request is invalid"));
+        }
+        super::authorize(
+            context,
+            ChangeMember::ID,
+            true,
+            &serde_json::to_value(input)?,
+        )
+    }
 }

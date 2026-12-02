@@ -58,11 +58,25 @@ impl Fixture {
                 actor: self.owner,
                 version: 1,
             },
+            origin: membership::ProjectionOrigin::Owner {
+                issuer: ISSUER.into(),
+                consent: Box::new(membership::OwnerConsent {
+                    request_id: Uuid::now_v7(),
+                    actor: self.owner,
+                    identity: IdentityKey {
+                        issuer: ISSUER.into(),
+                        subject: "owner".into(),
+                    },
+                    member_version: 1,
+                    membership_epoch: 1,
+                    account_revision: 0,
+                }),
+            },
             after: None,
         }
     }
     async fn project(&self, input: SyncInput) -> membership::Progress {
-        project(&self.server, self.organization, ISSUER.into(), input)
+        project(&self.server, self.organization, input, || async { Ok(()) })
             .await
             .unwrap()
     }
@@ -172,6 +186,9 @@ fn refresh(input: &SyncInput, members: Vec<Uuid>) -> SyncInput {
     value.binding.revision += 1;
     value.members = members;
     value.action = SyncAction::Refresh;
+    value.origin = membership::ProjectionOrigin::Automatic {
+        issuer: ISSUER.into(),
+    };
     value.after = None;
     value
 }

@@ -27,3 +27,33 @@ impl Mutation for WithoutMembershipSources {
         Ok(MutationResult::Success(()))
     }
 }
+
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+pub(crate) struct InvitationDeadline {
+    pub actor: uuid::Uuid,
+    pub recipient: uuid::Uuid,
+    pub expires_at_ms: u64,
+}
+
+pub(crate) struct SetInvitationDeadline;
+impl Mutation for SetInvitationDeadline {
+    const CLASS: &'static str = <Bootstrap as Mutation>::CLASS;
+    const ID: u32 = 65_490;
+    type Input = InvitationDeadline;
+    type Output = ();
+    fn execute(context: &mut Transaction<'_>, input: Self::Input) -> Result<MutationResult<()>> {
+        context.query(
+            "UPDATE organization_invitations SET created_at_ms = min(created_at_ms, ? - 1), expires_at_ms = ? WHERE recipient = ?",
+            &[
+                crate::cells::application::SqlValue::Integer(
+                    i64::try_from(input.expires_at_ms).unwrap(),
+                ),
+                crate::cells::application::SqlValue::Integer(
+                    i64::try_from(input.expires_at_ms).unwrap(),
+                ),
+                crate::cells::application::SqlValue::Blob(input.recipient.as_bytes().to_vec()),
+            ],
+        )?;
+        Ok(MutationResult::Success(()))
+    }
+}

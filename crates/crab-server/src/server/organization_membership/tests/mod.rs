@@ -367,6 +367,7 @@ async fn native_ready_is_not_admission_until_exact_old_rejoin_and_catalog_finish
         f.catalog
             .prepare_rejoin(
                 f.organization,
+                f.catalog.load().await.unwrap().0.version,
                 Rejoin {
                     recipient: f.person,
                     invitation_version: offer.version,
@@ -499,3 +500,5 @@ async fn native_ready_is_not_admission_until_exact_old_rejoin_and_catalog_finish
 }
 
 mod projection;
+
+mod native_authority;

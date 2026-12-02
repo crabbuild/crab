@@ -117,6 +117,19 @@ Hidden bodies require Show comment before copying Markdown or editing. Editors r
 dismiss menus with Escape and return from moderation dialogs to the menu or
 the hidden-comment disclosure.
 
+Team identity-group settings require an explicit choice between syncing existing
+organization members and managed enrollment. Unsubmitted consent drafts use the
+same account-, organization-, and team-bound draft owner, independently of team
+name edits. A submitted change freezes its request ID, version, consent or unlink
+generation and exact wire bytes. Reloads and access changes retain manual retry
+and export; no automatic replay or cancellation is offered. Only the exact
+permanent `applied` or `no_effect` response settles an identity submission.
+
+The People menu exposes native membership sources. Owners can explicitly retain
+a member manually through the existing versioned member update; provider group
+removal then leaves that independent manual source intact. Source pages report
+pending/errors rather than infer success from provider configuration.
+
 ## Design system
 
 `src/styles/globals.css` owns the theme for both product CSS and Tailwind/shadcn

@@ -1,13 +1,13 @@
 use super::*;
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Request {
     pub actor: Uuid,
     pub request_id: Uuid,
     pub command: Command,
 }
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 #[cfg_attr(test, derive(ts_rs::TS))]
 #[cfg_attr(test, ts(rename = "TeamCommand"))]
@@ -89,6 +89,8 @@ pub(crate) enum Outcome {
     NotMember,
     Missing,
     SubmissionConflict,
+    BoundGroup,
+    VersionLimit,
 }
 fn invalid_fields(name: &str, description: &str) -> Option<Outcome> {
     if name.is_empty()
@@ -156,6 +158,12 @@ impl Mutation for Change {
             } else {
                 MutationResult::Rejected(old)
             });
+        }
+        if !input.valid() {
+            return Err(Error::Invalid("team request is invalid"));
+        }
+        if record(context)?.is_some_and(|record| record.version >= super::super::MAX_VERSION) {
+            return remember(context, &input, Outcome::VersionLimit);
         }
         // Known receipts and cancellation grant no authority. New team effects
         // wait for source backfill so a delayed private transport cannot race it.
@@ -336,6 +344,9 @@ pub(super) fn reparent(
     if old.version != version {
         return Ok(Outcome::Conflict);
     }
+    if old.parent != parent && version >= super::super::MAX_VERSION {
+        return Ok(Outcome::VersionLimit);
+    }
     if old.parent != parent {
         if !hierarchy::valid_parent(context, id, old.visibility, parent)? {
             return Ok(Outcome::InvalidParent);
@@ -372,9 +383,11 @@ fn delete(
         return Ok(Outcome::Conflict);
     }
     if super::super::membership::has_bound_subtree(context, id)? {
-        return Err(Error::Invalid(
-            "Unlink identity provider groups before deleting this team subtree",
-        ));
+        return Ok(Outcome::BoundGroup);
+    }
+    let exhausted = context.query("WITH RECURSIVE tree(id) AS (SELECT ?1 UNION ALL SELECT t.id FROM organization_teams t JOIN tree ON t.parent=tree.id WHERE t.deleted_at_ms IS NULL) SELECT 1 FROM organization_teams t JOIN tree ON tree.id=t.id WHERE version>=9007199254740991 LIMIT 1", &[blob(id)])?;
+    if !exhausted.rows.is_empty() {
+        return Ok(Outcome::VersionLimit);
     }
     // Tombstones preserve references and original submissions. A new team with
     // the same name has a different UUID and cannot inherit these memberships.
@@ -500,5 +513,70 @@ impl Mutation for Cancel {
         // transaction. Whichever commits first determines the permanent result;
         // a late original request cannot run after an acknowledged cancellation.
         remember(context, &input, Outcome::Cancelled { id })
+    }
+}
+
+impl Request {
+    pub(crate) fn valid(&self) -> bool {
+        if self.actor.is_nil()
+            || self.request_id.is_nil()
+            || !serde_json::to_vec(self)
+                .is_ok_and(|bytes| bytes.len() <= crate::cells::application::MAX_DOCUMENT_BYTES)
+        {
+            return false;
+        }
+        let version = |value: u64| value < super::super::MAX_VERSION;
+        match &self.command {
+            Command::Create { parent, .. } => parent.is_none_or(|id| !id.is_nil()),
+            Command::Edit {
+                team,
+                version: value,
+                ..
+            }
+            | Command::ReviewRouting {
+                team,
+                version: value,
+                ..
+            } => !team.is_nil() && version(*value),
+            Command::Delete {
+                team,
+                version: value,
+                hierarchy_version,
+            } => !team.is_nil() && version(*value) && hierarchy_version.is_none_or(version),
+            Command::Reparent {
+                team,
+                version: value,
+                parent,
+            } => !team.is_nil() && version(*value) && parent.is_none_or(|id| !id.is_nil()),
+            Command::ProposeHierarchy {
+                team,
+                parent,
+                version: value,
+                ..
+            } => !team.is_nil() && !parent.is_nil() && version(*value),
+            Command::DecideHierarchy { team, request, .. } => !team.is_nil() && !request.is_nil(),
+            Command::Member {
+                team,
+                member,
+                version: value,
+                ..
+            } => !team.is_nil() && !member.is_nil() && version(*value),
+            Command::Policy { version: value, .. } => version(*value),
+        }
+    }
+}
+pub(crate) struct CheckChange;
+impl Read for CheckChange {
+    const CLASS: &'static str = super::super::CLASS;
+    const ID: u32 = 119;
+    type Input = Request;
+    type Output = ();
+    fn execute(context: &mut Transaction<'_>, input: Request) -> Result<()> {
+        ensure_ready(context)?;
+        super::super::membership::ensure_ready(context)?;
+        if !input.valid() {
+            return Err(Error::Invalid("team request is invalid"));
+        }
+        super::access::authorize(context, Change::ID, true, &serde_json::to_value(input)?)
     }
 }

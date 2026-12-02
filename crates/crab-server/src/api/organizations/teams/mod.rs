@@ -280,17 +280,25 @@ async fn repositories(
     Ok(page)
 }
 #[derive(Serialize)]
-struct IdentityGroup {
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, ts(rename = "TeamIdentityGroup"))]
+pub(in crate::api) struct IdentityGroup {
     id: Uuid,
     name: String,
+    generation: Uuid,
+    enrollment: crate::cells::organization::membership::Enrollment,
 }
 
 #[derive(Serialize)]
-struct IdentityGroupStatus {
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, ts(rename = "TeamIdentityGroupStatus"))]
+pub(in crate::api) struct IdentityGroupStatus {
     group: Option<IdentityGroup>,
     version: u64,
     enabled: bool,
     can_link: bool,
+    applied_revision: Option<u64>,
+    pending: bool,
 }
 
 async fn group_status(
@@ -317,22 +325,35 @@ async fn identity_group(
     Path((id, team)): Path<(Uuid, Uuid)>,
 ) -> Result<Json<IdentityGroupStatus>> {
     let (_, state) = group_status(&server, &principal, id, team).await?;
+    let native_pending = state
+        .binding
+        .as_ref()
+        .is_some_and(|binding| state.applied_revision != Some(binding.revision));
+    let pending =
+        crate::auth::scim::groups::pending_team(&server, id, team).await? || native_pending;
     Ok(Json(IdentityGroupStatus {
         group: state.binding.map(|binding| IdentityGroup {
             id: binding.group,
             name: binding.name,
+            generation: binding.generation,
+            enrollment: binding.enrollment,
         }),
         version: state.version,
         enabled: crate::auth::scim::groups::enabled(&server),
         can_link: state.can_link,
+        applied_revision: state.applied_revision,
+        pending,
     }))
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct LinkIdentityGroup {
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, ts(rename = "TeamIdentityGroupRequest"))]
+pub(in crate::api) struct LinkIdentityGroup {
+    request_id: Uuid,
     version: u64,
-    group: Option<Uuid>,
+    change: crate::cells::organization::membership::OwnerChange,
 }
 
 async fn link_identity_group(
@@ -340,14 +361,20 @@ async fn link_identity_group(
     Extension(principal): Extension<Principal>,
     Path((id, team)): Path<(Uuid, Uuid)>,
     Json(input): Json<LinkIdentityGroup>,
-) -> Result<Json<serde_json::Value>> {
-    let (actor, state) = group_status(&server, &principal, id, team).await?;
-    if !state.can_link {
-        return Err(Error::NotFound);
-    }
-    crate::auth::scim::groups::configure_team(&server, id, team, actor, input.version, input.group)
-        .await?;
-    Ok(Json(serde_json::json!({"applied": true})))
+) -> Result<Json<crate::auth::scim::groups::ConfigureOutcome>> {
+    // Historical acknowledgement precedes current team/Owner presentation gates.
+    // It grants no authority and never returns another actor's receipt details.
+    let actor = actor(&server, &principal).await?;
+    let request = crate::cells::organization::membership::OwnerRequest {
+        actor,
+        team,
+        request_id: input.request_id,
+        version: input.version,
+        change: input.change,
+    };
+    Ok(Json(
+        crate::auth::scim::groups::configure_team(&server, id, request, &principal).await?,
+    ))
 }
 
 async fn policy(
@@ -547,16 +574,23 @@ async fn save(
     let address = target(id)?;
     let outcome = match submission {
         Submission::Apply => {
-            let principal = principal.clone();
-            super::with_policy(server, id, move |_| async move {
-                app::account(&principal)?;
-                app::command_output(
-                    cells
-                        .command::<native::Change>(address, app::mutation_identity()?, request)
-                        .await,
-                )
-            })
-            .await?
+            if !request.valid() {
+                return Ok(write::rejected(Error::Invalid(
+                    "Team request identity or version is invalid",
+                )));
+            }
+            let outcome = crate::server::organization_membership::edit_authority(
+                server,
+                principal.clone(),
+                id,
+                crate::catalog::membership_changes::NativeAuthorityCommand::Team(Box::new(request)),
+            )
+            .await?;
+            let crate::server::organization_membership::NativeOutcome::Team(outcome) = outcome
+            else {
+                return Err(Error::CellContract("Team edit returned a member result"));
+            };
+            outcome
         }
         Submission::Cancel => app::command_output(
             cells
@@ -580,6 +614,12 @@ async fn save(
             return Ok(Json(Acknowledgement::Cancelled { id }).into_response());
         }
         native::Outcome::Conflict => Error::Conflict,
+        native::Outcome::BoundGroup => {
+            Error::Invalid("Unlink identity provider groups before deleting this team subtree")
+        }
+        native::Outcome::VersionLimit => {
+            Error::Invalid("This organization or team reached its revision limit")
+        }
         native::Outcome::InvalidName => Error::Invalid(
             "Team name must contain 1–100 characters, without control characters or surrounding whitespace",
         ),

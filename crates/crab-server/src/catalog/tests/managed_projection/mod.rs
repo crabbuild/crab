@@ -88,6 +88,9 @@ async fn seed(catalog: &CatalogStore) -> Fixture {
         },
         members: vec![],
         action: SyncAction::Refresh,
+        origin: crate::cells::organization::membership::ProjectionOrigin::Automatic {
+            issuer: actor().issuer,
+        },
         after: None,
     };
     let initiator = ProvisioningInitiator {

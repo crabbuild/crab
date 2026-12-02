@@ -165,6 +165,7 @@ async fn current_membership_fences_privileged_commands_reads_and_recorded_replay
     join(client, id, alice, charlie, Role::Member, 0).await;
     let key = identity();
     let input = MemberChange {
+        request_id: uuid::Uuid::now_v7(),
         actor: bob,
         member: charlie,
         version: 1,
@@ -178,6 +179,7 @@ async fn current_membership_fences_privileged_commands_reads_and_recorded_replay
         client,
         id,
         MemberChange {
+            request_id: uuid::Uuid::now_v7(),
             actor: alice,
             member: bob,
             version: 1,
@@ -221,6 +223,7 @@ async fn current_membership_fences_privileged_commands_reads_and_recorded_replay
         client,
         id,
         MemberChange {
+            request_id: uuid::Uuid::now_v7(),
             actor: alice,
             member: bob,
             version: 2,
@@ -239,6 +242,7 @@ async fn current_membership_fences_privileged_commands_reads_and_recorded_replay
         client,
         id,
         MemberChange {
+            request_id: uuid::Uuid::now_v7(),
             actor: alice,
             member: bob,
             version: 3,
@@ -276,6 +280,7 @@ async fn concurrent_owner_demotion_cannot_remove_the_last_owner() {
             client,
             id,
             MemberChange {
+                request_id: uuid::Uuid::now_v7(),
                 actor: alice,
                 member: alice,
                 version: 1,
@@ -286,6 +291,7 @@ async fn concurrent_owner_demotion_cannot_remove_the_last_owner() {
             client,
             id,
             MemberChange {
+                request_id: uuid::Uuid::now_v7(),
                 actor: bob,
                 member: bob,
                 version: 1,
@@ -323,6 +329,7 @@ async fn removed_membership_versions_cannot_overwrite_a_later_grant() {
         client,
         id,
         MemberChange {
+            request_id: uuid::Uuid::now_v7(),
             actor: owner,
             member: person,
             version: 1,
@@ -336,6 +343,7 @@ async fn removed_membership_versions_cannot_overwrite_a_later_grant() {
             client,
             id,
             MemberChange {
+                request_id: uuid::Uuid::now_v7(),
                 actor: owner,
                 member: person,
                 version: 1,
@@ -438,6 +446,7 @@ async fn native_organization_grants_and_command_receipts_survive_restart() {
     join(&started.client, id, owner, person, Role::Member, 0).await;
     let key = identity();
     let input = MemberChange {
+        request_id: uuid::Uuid::now_v7(),
         actor: owner,
         member: person,
         version: 1,

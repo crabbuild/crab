@@ -563,6 +563,7 @@ async fn different_members_can_edit_distinct_items_from_the_same_collection() {
         client,
         organization,
         MemberChange {
+            request_id: uuid::Uuid::now_v7(),
             actor: owner,
             member: colleague,
             version: 1,
@@ -726,6 +727,7 @@ async fn rejoining_does_not_restore_project_management_but_original_decisions_re
         client,
         organization,
         MemberChange {
+            request_id: uuid::Uuid::now_v7(),
             actor: owner,
             member: creator,
             version: 1,

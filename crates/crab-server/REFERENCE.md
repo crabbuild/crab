@@ -2782,24 +2782,31 @@ patch accepts roster replacement, additions, and removal by
 within 8 MiB, 1,000 users per group, and 32 teams linked to a group. Direct
 user members are supported. [SCIM Group schema](https://www.rfc-editor.org/rfc/rfc7643.html#section-4.2)
 
-In **Organization → Teams → Settings → Identity provider group**, an
-organization owner can enter the SCIM Group ID and link it. Linking replaces
-the team's direct roster with the group's users who already belong to the
-organization. Synced users receive the team Member role and the team's
-existing repository grants. Manual roster edits are disabled while a group
-owns the team. Use **Clear roster and unlink** to remove the synced grants
-and resume manual management.
+In **Organization → Teams → Settings → Identity provider group**, a current
+organization owner chooses a SCIM Group ID and an explicit enrollment policy.
+`existing_members` replaces the team's direct roster using current organization
+members only. `enroll_members` also admits eligible provider-managed users as
+organization Members; it never grants Owner. Manual membership and removal holds
+remain independent. Organizations and native teams are still created manually.
+Manual roster edits are disabled while the group owns the team.
 
-A successful group update or deletion commits the roster changes on each
-linked team before returning. The next repository access check uses the new
-roster, including for previously issued user Git tokens. If an update is
-interrupted, the next group request resumes the saved projection. Deleting a
-group empties its synced rosters and retains the link until the organization
-owner unlinks it. An organization invitation is still required for a new
-member. After accepting an invitation, resync the group to grant team access.
-Unlink managed teams before moving the deployment to a different OIDC issuer.
-Live provider qualification and automatic organization invitations remain
-open. [GitHub team sync](https://docs.github.com/en/enterprise-cloud@latest/admin/managing-iam/provisioning-user-accounts-with-scim/managing-team-memberships-with-identity-provider-groups)
+Link/unlink requests carry an immutable `request_id`, original team `version`,
+and `change`. An unlink captures the exact current `generation`. The permanent
+native request receipt binds the organization, actor and body; retries reuse the
+original request even after current permissions or refs change. A fresh consent
+captures the owner's verified session account revision and native incarnation.
+Generic errors retain uncertain input. Only an exact `applied` or `no_effect`
+outcome completes that intent.
+
+SCIM success acknowledges completion of the captured work, not merely a desired
+Group ETag. Large or interrupted changes return pending/error until bounded
+native frames and catalog Finish complete. A fair persisted worker resumes work
+without another IdP request and continues even when the SCIM endpoint is disabled.
+Deleting a group retires its exact linked generations; recreating a provider group
+does not revive earlier consent. Unlink managed teams before changing OIDC issuer.
+Global user deactivation immediately fences credentials; managed-source retirement
+can preserve membership supplied manually or by another source. Native Finalize
+is the authority commit for membership removal.
 
 ### Membership source foundation (development)
 
@@ -2811,11 +2818,13 @@ manual members, owners and members with another source survive source retirement
 Human removal holds block automatic re-enrollment. Eligible managed re-enrollment
 never restores archived prior-incarnation access.
 
-This does not enable SCIM organization enrollment: the public team-link path still
-selects existing members. Explicit owner consent with captured incarnation/account
-fences, legacy issuer-intent preparation, fair restart continuation without an IdP
-retry, and enrollment/status/draft UI remain unfinished. Native/catalog/HTTP fixture
-checks passed; this foundation has not completed RustFS/Kubernetes/IdP qualification.
+Explicit owner enrollment, issuer preparation and durable continuation are
+implemented in the current development path. The 72 affected native/HTTP checks
+and isolated RustFS Auth/Catalog/issuer component check passed. UI typecheck,
+8 unit tests, 9 focused browser tests and production build also passed.
+Production-process, Kubernetes and IdP-outage qualification remain open. Startup
+still awaits OIDC discovery; component reopen tests do not prove offline-IdP
+process restart availability.
 
 Private source preparation is available through:
 
@@ -2829,8 +2838,14 @@ crab-server --config server.toml cells prepare-organization-membership \
 Prepare teams first and coordinate peers with all old writers stopped. The returned
 `native` state describes backfill; `admitted` is true only after native Ready and
 exact pending catalog recovery both finish. Existing frozen human departures and
-accepted rejoin operations survive preparation. These commands do not prepare the
-issuer's legacy pending group intents or complete the managed-enrollment rollout.
+accepted rejoin operations survive preparation. Prepare the issuer separately with `crab-server --config server.toml provisioning
+prepare`; `provisioning status` reports readiness and unresolved legacy review.
+The private mTLS `/internal/provisioning` owner backs up exact old directory/group
+bytes before conversion. Old peers must remain stopped throughout preparation.
+Uncommitted legacy owner intents without an original incarnation remain explicit
+review items; `provisioning seal` binds the exact group, organization, team,
+generation and digest and records no execution. It never fabricates consent or
+restores old grants. These commands alone do not qualify a release.
 See [the native preparation contract](CELLAR.md#membership-source-preparation).
 
 ## Git HTTP reads
@@ -7121,8 +7136,7 @@ Owner consent events identify the human who links or completes unlinking.
 Automatic projection events have no human actor and `operator:false`; their
 JSON/export details identify group, generation, revision and actual changes.
 Catalog access-retirement events separately report direct grants and personal
-forks with provisioning attribution. The browser's automatic-source label remains
-unfinished. Replaying an already committed frame does not append another event.
+forks with provisioning attribution. Replaying an already committed frame does not append another event.
 Upgrade all serving replicas before recording the new event type.
 
 `GET /api/organizations/{id}/audit-log` accepts an exact `action` (for

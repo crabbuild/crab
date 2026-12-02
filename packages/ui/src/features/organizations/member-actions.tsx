@@ -149,7 +149,9 @@ export function MemberChangeDialog({
           <DialogDescription className="wrap-anywhere">
             {removing
               ? `${single ? "This member" : "Selected members"} will lose organization and team access and direct repository grants. Their personal private forks of organization repositories will be retired, and pending invitations they sent will be cancelled.`
-              : `${single ? "This member" : "Selected members"} will leave the organization and its teams. Crab keeps their direct and team-derived repository roles as direct grants. Organization ownership and baseline access will end, and pending invitations they sent will be cancelled.`}
+              : `${single ? "This member" : "Selected members"} will leave the organization and its teams. Crab keeps their direct and team-derived repository roles as direct grants. Organization ownership and baseline access will end, and pending invitations they sent will be cancelled.`}{" "}
+            Provisioning will not automatically re-enroll explicitly removed
+            members. An owner must explicitly reinstate them.
           </DialogDescription>
         </DialogHeader>
         <ul className="max-h-48 divide-y overflow-y-auto rounded-md border">

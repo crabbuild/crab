@@ -252,3 +252,27 @@ export type TeamMember = { actor: string, role: TeamRole | null, version: number
 
 // prettier-ignore
 export type TeamRoster = { can_manage: boolean, items: Array<TeamMember>, next: string | null, revision: number, };
+
+// prettier-ignore
+export type OrganizationEnrollment = "existing_members" | "enroll_members";
+
+// prettier-ignore
+export type TeamIdentityGroupChange = { "kind": "link", group: string, enrollment: OrganizationEnrollment, } | { "kind": "unlink", generation: string, };
+
+// prettier-ignore
+export type OrganizationMembershipSource = { generation: string, team: string, group: string, enrollment: OrganizationEnrollment, effective: boolean, };
+
+// prettier-ignore
+export type OrganizationMemberSources = { manual: boolean, removed_version: number | null, sources: Array<OrganizationMembershipSource>, revision: number, next: string | null, };
+
+// prettier-ignore
+export type TeamIdentityGroup = { id: string, name: string, generation: string, enrollment: OrganizationEnrollment, };
+
+// prettier-ignore
+export type TeamIdentityGroupStatus = { group: TeamIdentityGroup | null, version: number, enabled: boolean, can_link: boolean, applied_revision: number | null, pending: boolean, };
+
+// prettier-ignore
+export type TeamIdentityGroupRequest = { request_id: string, version: number, change: TeamIdentityGroupChange, };
+
+// prettier-ignore
+export type TeamIdentityGroupOutcome = { "state": "applied" } | { "state": "no_effect" };

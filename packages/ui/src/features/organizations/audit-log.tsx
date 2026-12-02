@@ -261,12 +261,12 @@ function AuditRow({
               ? `@${event.actor_profile.handle}`
               : event.actor}
           </Link>
+        ) : event.action === "team_group_sync" ? (
+          "SCIM"
         ) : event.operator ? (
-          event.action === "team_group_sync" ? (
-            "SCIM"
-          ) : (
-            "Operator"
-          )
+          "Operator"
+        ) : event.action === "organization_invitation" ? (
+          "System"
         ) : (
           "Account unavailable"
         )}

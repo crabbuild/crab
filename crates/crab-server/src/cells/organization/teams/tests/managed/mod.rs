@@ -26,6 +26,7 @@ async fn consented_group_enrolls_an_outsider_as_member() {
                 actor: f.owner,
                 version: 1,
             },
+            origin: owner_origin(f.owner),
             after: None,
         },
     )
@@ -89,7 +90,28 @@ fn link(f: &Fixture, team: Uuid, enrollment: Enrollment, members: Vec<Uuid>) -> 
             actor: f.owner,
             version: 1,
         },
+        origin: owner_origin(f.owner),
         after: None,
+    }
+}
+fn owner_origin(actor: Uuid) -> crate::cells::organization::membership::ProjectionOrigin {
+    use crate::cells::{
+        directory::IdentityKey,
+        organization::membership::{OwnerConsent, ProjectionOrigin},
+    };
+    ProjectionOrigin::Owner {
+        issuer: "https://provider.example".into(),
+        consent: Box::new(OwnerConsent {
+            request_id: Uuid::now_v7(),
+            actor,
+            identity: IdentityKey {
+                issuer: "https://identity.example".into(),
+                subject: "owner".into(),
+            },
+            member_version: 1,
+            membership_epoch: 1,
+            account_revision: 0,
+        }),
     }
 }
 fn refresh(input: &sync::SyncInput, revision: u64, members: Vec<Uuid>) -> sync::SyncInput {
@@ -97,6 +119,9 @@ fn refresh(input: &sync::SyncInput, revision: u64, members: Vec<Uuid>) -> sync::
     input.binding.revision = revision;
     input.members = members;
     input.action = sync::SyncAction::Refresh;
+    input.origin = crate::cells::organization::membership::ProjectionOrigin::Automatic {
+        issuer: input.origin.issuer().into(),
+    };
     input.after = None;
     input
 }
@@ -162,6 +187,7 @@ async fn manual_retention_and_human_removal_hold_survive_managed_refresh() {
         &f.server.cells().unwrap(),
         f.organization,
         MemberChange {
+            request_id: uuid::Uuid::now_v7(),
             actor: f.owner,
             member: person,
             version: 1,
@@ -291,6 +317,7 @@ async fn unlink_keeps_enrollment_authority_until_each_bounded_retirement_frame_c
         actor: f.owner,
         version,
     };
+    unlink.origin = owner_origin(f.owner);
     let first =
         write::<sync::SyncGroup>(&f.server.cells().unwrap(), f.organization, unlink.clone()).await;
     let still_bound = read::<sync::GetSync>(
@@ -350,6 +377,7 @@ async fn unlink_keeps_enrollment_authority_until_each_bounded_retirement_frame_c
 }
 
 mod authority;
+mod consent;
 mod preparation;
 pub(in crate::cells::organization) use authority::MaximumTeamVersion;
 pub(in crate::cells::organization) use preparation::{FailedSourceStep, WithoutSources};

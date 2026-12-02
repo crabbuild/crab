@@ -22,6 +22,36 @@ impl GroupEvidence {
 }
 
 impl Authentication {
+    pub(crate) async fn verified_owner_account(
+        &self,
+        principal: &super::Principal,
+    ) -> Option<(crate::cells::directory::IdentityKey, u64)> {
+        let session = principal.user_session()?;
+        let revision = self.verified_account_revision(session).await?;
+        Some((
+            crate::cells::directory::IdentityKey {
+                issuer: session.identity.issuer.clone(),
+                subject: session.identity.subject.clone(),
+            },
+            revision,
+        ))
+    }
+
+    pub(crate) async fn verified_account_revision(&self, session: &Session) -> Option<u64> {
+        if !session.active() {
+            return None;
+        }
+        let checked = self
+            .state
+            .session_check(session.session_key, None)
+            .await
+            .await?;
+        if checked.identity != session.identity || checked.expires_at <= now_epoch().ok()? {
+            return None;
+        }
+        Some(checked.account_revision)
+    }
+
     pub(crate) async fn mention_group(
         &self,
         subject: &str,
@@ -443,6 +473,7 @@ impl AuthState {
         }
         Some(Arc::new(VerifiedSession {
             identity: record.identity,
+            account_revision: record.account_revision,
             groups: super::oidc::groups(record.groups).ok()?,
             csrf: record.csrf,
             expires_at: record.expires_at,

@@ -2014,6 +2014,7 @@ async fn native_browser_invitation_consent_and_removed_member_privacy() {
             Address::Organization(id),
             app::mutation_identity().unwrap(),
             MemberChange {
+                request_id: uuid::Uuid::now_v7(),
                 actor: alice,
                 member: bob,
                 version: member.version,

@@ -162,6 +162,7 @@ async fn sync_only_consent_upgrade_has_a_new_generation_and_old_receipts_cannot_
         actor: f.owner,
         version,
     };
+    broad.origin = owner_origin(f.owner);
     sync_all(&f, broad.clone()).await;
     let old_replay = write::<sync::SyncGroup>(&client, f.organization, narrow.clone()).await;
     let mut forged = narrow;
@@ -203,6 +204,7 @@ async fn owner_promotion_adds_manual_provenance_and_managed_retirement_cannot_re
         &f.server.cells().unwrap(),
         f.organization,
         MemberChange {
+            request_id: uuid::Uuid::now_v7(),
             actor: f.owner,
             member: person,
             version: 1,
@@ -296,7 +298,8 @@ async fn bound_subtree_deletion_is_atomic_and_only_succeeds_after_unlink() {
             deletion,
         )
         .await
-        .is_err();
+        .unwrap()
+        .output;
     let unchanged =
         read::<GetOrganization>(&client, f.organization, Caller { actor: f.owner }).await;
     let child_version = read::<Get>(
@@ -316,6 +319,7 @@ async fn bound_subtree_deletion_is_atomic_and_only_succeeds_after_unlink() {
         actor: f.owner,
         version: child_version,
     };
+    unlink.origin = owner_origin(f.owner);
     sync_all(&f, unlink).await;
     let current = read::<GetOrganization>(&client, f.organization, Caller { actor: f.owner })
         .await
@@ -334,7 +338,7 @@ async fn bound_subtree_deletion_is_atomic_and_only_succeeds_after_unlink() {
     )
     .await;
     fixtures::close(&f.server).await;
-    assert!(denied);
+    assert_eq!(denied, Outcome::BoundGroup);
     assert_eq!(unchanged, Some(before));
     assert_eq!(result, Outcome::Applied { id: parent });
 }

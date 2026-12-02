@@ -171,6 +171,9 @@ impl From<organization::Event> for RawEvent {
                 ..
             } => {
                 use organization::InvitationState;
+                // Automatic expiry is a native system decision, not an offline
+                // operator. Human invitation actions keep their recorded UUID.
+                event.operator = false;
                 event.account = Some(recipient);
                 let state = match state {
                     InvitationState::Pending => "Pending",
@@ -214,6 +217,7 @@ impl From<organization::Event> for RawEvent {
                 AuditAction::TeamEdited
             }
             Action::TeamGroupConsent {
+                request_id,
                 team,
                 group,
                 generation,
@@ -222,7 +226,7 @@ impl From<organization::Event> for RawEvent {
             } => {
                 event.team = Some(team);
                 event.detail = Some(format!(
-                    "{} group {group} / {generation}, consent {enrollment:?}",
+                    "{} group {group} / {generation}, consent {enrollment:?}, request {request_id}",
                     if linked { "Linked" } else { "Unlinked" }
                 ));
                 AuditAction::TeamGroupSync
@@ -418,6 +422,29 @@ impl From<audit::Entry> for RawEvent {
 mod tests {
     use super::*;
     use crate::catalog::{MembershipActor, membership_changes::ProvisioningInitiator};
+
+    #[test]
+    fn system_invitation_expiry_is_not_an_offline_operator() {
+        let recipient = Uuid::now_v7();
+        for actor in [None, Some(Uuid::now_v7())] {
+            let raw = RawEvent::from(organization::Event {
+                revision: 8,
+                actor,
+                created_at_ms: 42,
+                action: organization::Action::Invitation {
+                    recipient,
+                    role: organization::Role::Member,
+                    version: 2,
+                    state: organization::InvitationState::Expired,
+                    reinstates: false,
+                },
+            });
+            assert_eq!(raw.event.actor, actor);
+            assert!(!raw.event.operator && raw.identity.is_none());
+            assert_eq!(raw.event.action, AuditAction::OrganizationInvitation);
+            assert_eq!(raw.event.account, Some(recipient));
+        }
+    }
 
     #[test]
     fn provisioning_fork_only_audit_has_source_facts_without_human_or_operator_identity() {

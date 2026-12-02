@@ -195,6 +195,7 @@ struct AuthState {
 // can revoke a cached session while an earlier batch still has waiting callers.
 struct VerifiedSession {
     identity: Identity,
+    account_revision: u64,
     groups: Vec<String>,
     csrf: String,
     expires_at: u64,

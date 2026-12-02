@@ -77,6 +77,7 @@ async fn cancellation_fences_late_writes_and_preserves_actor_ownership_after_rem
         client,
         f.organization,
         MemberChange {
+            request_id: uuid::Uuid::now_v7(),
             actor: f.owner,
             member: f.bob,
             version: 1,
@@ -196,6 +197,7 @@ async fn terminal_rejections_fence_delayed_transports_after_mutable_precondition
         client,
         f.organization,
         MemberChange {
+            request_id: uuid::Uuid::now_v7(),
             actor: f.owner,
             member: f.bob,
             version: 1,

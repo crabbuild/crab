@@ -13,6 +13,7 @@ import { navigate } from "@/lib/api";
 import type { TeamView } from "@/lib/contracts";
 import { teamHref, type Draft } from "./model";
 import type { Commands } from "./commands";
+import { isIdentityGroupIntent } from "./journal";
 import { TeamFields } from "./form";
 import { TeamMembers } from "./members";
 import { IdentityGroupSettings } from "./identity-group";
@@ -65,7 +66,8 @@ export function TeamDetail({
     parentId ? `/api/organizations/${organization}/teams/${parentId}` : null,
     commands.generation,
   );
-  const resolution = commands.resolved;
+  const resolution =
+    commands.resolved?.kind === "native" ? commands.resolved : undefined;
   const command =
     resolution?.intent.actor === actor &&
     resolution.intent.organization === organization &&
@@ -84,7 +86,10 @@ export function TeamDetail({
   const requests = tab === "requests";
   const members =
     !settings && !repositories && !projects && !children && !requests;
-  const failure = commands.failure?.body.command;
+  const failure =
+    commands.failure && !isIdentityGroupIntent(commands.failure)
+      ? commands.failure.body.command
+      : undefined;
   const conflict =
     (commands.conflict && failure?.kind === "edit" && failure.team === team) ||
     (recovery.value !== null && draft?.version !== current?.team.version);
@@ -397,8 +402,10 @@ export function TeamDetail({
                   <>
                     <Separator />
                     <IdentityGroupSettings
-                      path={`/api/organizations/${organization}/teams/${team}/identity-group`}
-                      csrf={csrf}
+                      organization={organization}
+                      actor={actor}
+                      team={team}
+                      commands={commands}
                       onChanged={state.retry}
                     />
                   </>

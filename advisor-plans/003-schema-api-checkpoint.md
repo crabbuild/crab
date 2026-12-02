@@ -116,7 +116,12 @@ quick-checks populated STRICT tables after ADD COLUMN.
 The existing identity-group PUT accepts
 `{request_id,version,change:link{group,enrollment}|unlink{generation}}`. Link
 generation may equal its request UUID. The native projection input requires
-`Automatic{issuer}` or `Owner{issuer,consent}`; Automatic permits Refresh only.
+`Automatic{issuer}` or `Owner{issuer,consent}`. December2 refinement:
+Automatic permits Refresh or Retire of an exact existing generation, never Link.
+Retire handles provider Group deletion through the same Check/Finalize/Catalog
+journal, marks the generation retired only after its final frame, and records
+provisioning attribution without fabricating an Owner action. Terminal retirement
+still requires matching Catalog Finish or a fenced no-effect decision before ACK.
 Consent pins the original request UUID, actor, qualified identity, member version,
 actual membership epoch and verified session account revision. Preserve that
 stamp through every frame. Extend private `VerifiedSession` with the revision it
@@ -202,6 +207,16 @@ successor's barrier and acknowledge stale authority. No extra epoch registry,
 source journal or latest-account check in frozen Finalize. Test both pause
 locations, provider commit versus response loss, both CAS orderings, restart
 and absence of late journal/grant after terminal ACK.
+
+Native human edits that invalidate captured consent use a typed NativeAuthority
+entry in this same Catalog journal before the native request. Member/Team
+commands recover permanent exact nonce outcomes; no-archive invitation accepts
+recover the exact versioned invitation. Existing archived Rejoin keeps its
+restoration contract and now prepares against the captured Catalog revision.
+Finish advances the same revision. A bare pre-native barrier is insufficient:
+a lease-lost native request could otherwise commit after a newer source check.
+No second journal or lease-epoch registry. Verify these races with focused
+owner tests and normal CI; no additional per-file evidence manifests.
 
 Every writer checks a conservative encoded future-state bound before effects:
 8MiB per User/Group section including work/reservations,16MiB for the complete

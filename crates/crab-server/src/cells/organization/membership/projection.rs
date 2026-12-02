@@ -41,6 +41,7 @@ impl Decision {
             || input.binding.group.is_nil()
             || input.binding.generation.is_nil()
             || !(1..=MAX_VERSION).contains(&input.binding.revision)
+            || !input.origin.valid(input.action)
             || input.after == Some(Uuid::nil())
             || self
                 .previous_generation
@@ -49,7 +50,8 @@ impl Decision {
             || desired.len() != input.members.len()
             || desired.len() > teams::sync::MAX_GROUP_MEMBERS
             || desired.contains(&Uuid::nil())
-            || matches!(input.action, SyncAction::Unlink { .. }) && !desired.is_empty()
+            || matches!(input.action, SyncAction::Unlink { .. } | SyncAction::Retire)
+                && !desired.is_empty()
             || encode(self).is_err()
             || !encode(input)
                 .is_ok_and(|bytes| blake3::hash(&bytes).to_hex().as_str() == self.digest)
@@ -257,7 +259,7 @@ fn receipt(
         decision_digest.clone(),
     )))
 }
-fn core_digest(input: &SyncInput) -> Result<blake3::Hash> {
+pub(crate) fn core_digest(input: &SyncInput) -> Result<blake3::Hash> {
     let mut value = input.clone();
     value.after = None;
     Ok(blake3::hash(&encode(&value)?))
@@ -276,12 +278,17 @@ pub(super) fn check(context: &Transaction<'_>, input: SyncInput) -> Result<Check
     {
         return Err(Error::Invalid("membership projection input is invalid"));
     }
-    if matches!(input.action, SyncAction::Unlink { .. }) && !input.members.is_empty() {
+    if matches!(input.action, SyncAction::Unlink { .. } | SyncAction::Retire)
+        && !input.members.is_empty()
+    {
         return Err(Error::Invalid("unlink projection must clear its roster"));
     }
     let digest = blake3::hash(&encode(&input)?);
     if let Some((progress, _)) = receipt(context, &input, &digest)? {
         return Ok(CheckOutcome::Applied(progress));
+    }
+    if !super::consent::check(context, &input)? {
+        return Ok(CheckOutcome::Stale);
     }
     let Some(team) = teams::team(context, input.team)? else {
         return Ok(CheckOutcome::Missing);
@@ -327,7 +334,7 @@ pub(super) fn check(context: &Transaction<'_>, input: SyncInput) -> Result<Check
                 }
                 current.as_ref().map(|row| row.binding.generation)
             }
-            SyncAction::Refresh | SyncAction::Unlink { .. } => {
+            SyncAction::Refresh | SyncAction::Retire | SyncAction::Unlink { .. } => {
                 if !matching {
                     return Ok(CheckOutcome::Missing);
                 }
@@ -382,8 +389,8 @@ pub(super) fn check(context: &Transaction<'_>, input: SyncInput) -> Result<Check
     };
     let mut decisions = Vec::new();
     for person in selected.into_iter().take(MAX_DEPARTURE_MEMBERS) {
-        let desired =
-            people.contains(&person) && !matches!(input.action, SyncAction::Unlink { .. });
+        let desired = people.contains(&person)
+            && !matches!(input.action, SyncAction::Unlink { .. } | SyncAction::Retire);
         let before = member(context, person)?;
         let mut after = before.clone();
         let enrolling = desired && input.binding.enrollment == Enrollment::EnrollMembers;
@@ -481,6 +488,10 @@ pub(super) fn finalize(context: &mut Transaction<'_>, decision: Decision) -> Res
         }
     }
     let input = &decision.input;
+    let consent_request = match &input.origin {
+        super::ProjectionOrigin::Owner { consent, .. } => Some(consent.request_id),
+        super::ProjectionOrigin::Automatic { .. } => None,
+    };
     let current = current(context, input.team)?;
     let same_generation = current
         .as_ref()
@@ -500,6 +511,8 @@ pub(super) fn finalize(context: &mut Transaction<'_>, decision: Decision) -> Res
             context,
             Some(actor),
             Action::TeamGroupConsent {
+                request_id: consent_request
+                    .ok_or(Error::Invalid("Owner consent request is missing"))?,
                 team: input.team,
                 group: input.binding.group,
                 generation: input.binding.generation,
@@ -556,7 +569,7 @@ pub(super) fn finalize(context: &mut Transaction<'_>, decision: Decision) -> Res
         None
     };
     let binding = input.binding.clone();
-    context.query("UPDATE organization_membership_bindings SET active=?,binding=?,applied_revision=?,pending_revision=?,pending_digest=?,cursor=?,previous_generation=? WHERE generation=?", &[SqlValue::Integer(i64::from(!(complete && matches!(input.action, SyncAction::Unlink { .. })))), SqlValue::Blob(encode(&binding)?), applied_revision.map_or(Ok(SqlValue::Null), integer)?, if complete { SqlValue::Null } else { integer(input.binding.revision)? }, if complete { SqlValue::Null } else { SqlValue::Blob(core.as_bytes().to_vec()) }, decision.next.map_or(SqlValue::Null, blob), if complete { SqlValue::Null } else { decision.previous_generation.map_or(SqlValue::Null, blob) }, blob(input.binding.generation)])?;
+    context.query("UPDATE organization_membership_bindings SET active=?,binding=?,applied_revision=?,pending_revision=?,pending_digest=?,cursor=?,previous_generation=? WHERE generation=?", &[SqlValue::Integer(i64::from(!(complete && matches!(input.action, SyncAction::Unlink { .. } | SyncAction::Retire)))), SqlValue::Blob(encode(&binding)?), applied_revision.map_or(Ok(SqlValue::Null), integer)?, if complete { SqlValue::Null } else { integer(input.binding.revision)? }, if complete { SqlValue::Null } else { SqlValue::Blob(core.as_bytes().to_vec()) }, decision.next.map_or(SqlValue::Null, blob), if complete { SqlValue::Null } else { decision.previous_generation.map_or(SqlValue::Null, blob) }, blob(input.binding.generation)])?;
     if complete || !same_generation || updated + removed > 0 {
         let updated = context.query("UPDATE organization_teams SET version=version+1,updated_at_ms=MAX(updated_at_ms,?) WHERE id=? AND version<9007199254740991", &[SqlValue::Integer(context.now_ms()), blob(input.team)])?;
         if updated.rows_affected != 1 {
@@ -568,6 +581,8 @@ pub(super) fn finalize(context: &mut Transaction<'_>, decision: Decision) -> Res
             context,
             Some(actor),
             Action::TeamGroupConsent {
+                request_id: consent_request
+                    .ok_or(Error::Invalid("Owner consent request is missing"))?,
                 team: input.team,
                 group: input.binding.group,
                 generation: input.binding.generation,
@@ -601,5 +616,79 @@ pub(super) fn finalize(context: &mut Transaction<'_>, decision: Decision) -> Res
     // Permanent receipts keep only the digest and cursor outcome, never another
     // full provider roster. Exact replay cannot rebase onto current authority.
     context.query("INSERT INTO organization_membership_projection_receipts(generation,revision,cursor,digest,decision_digest,outcome) VALUES (?,?,?,?,?,?)", &[blob(input.binding.generation), integer(input.binding.revision)?, blob(input.after.unwrap_or(Uuid::nil())), SqlValue::Blob(input_digest.as_bytes().to_vec()), SqlValue::Blob(decision_digest.as_bytes().to_vec()), SqlValue::Blob(encode(&progress)?)])?;
+    super::consent::remember(context, input, &progress)?;
     Ok(progress)
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ProjectionKey {
+    pub team: Uuid,
+    pub generation: Uuid,
+}
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ProjectionState {
+    pub known: bool,
+    pub requested_binding: Option<Binding>,
+    pub active: bool,
+    pub current: Option<Binding>,
+    pub applied_revision: Option<u64>,
+    pub pending_revision: Option<u64>,
+    pub pending_core: Option<String>,
+}
+pub(crate) struct InspectProjection;
+impl Read for InspectProjection {
+    const CLASS: &'static str = super::super::CLASS;
+    const ID: u32 = 117;
+    type Input = ProjectionKey;
+    type Output = ProjectionState;
+    fn execute(context: &mut Transaction<'_>, input: ProjectionKey) -> Result<Self::Output> {
+        ensure_ready(context)?;
+        actor(input.team)?;
+        actor(input.generation)?;
+        let rows = context.query(
+            "SELECT team,active,binding FROM organization_membership_bindings WHERE generation=?",
+            &[blob(input.generation)],
+        )?;
+        let (known, active, requested_binding) = match rows.rows.first().map(Vec::as_slice) {
+            Some([team, active, SqlValue::Blob(binding)]) if uuid(team)? == input.team => (
+                true,
+                uint(active)? == 1,
+                Some(serde_json::from_slice(binding)?),
+            ),
+            Some(_) => {
+                return Err(Error::Invalid(
+                    "projection generation belongs to another team",
+                ));
+            }
+            None => (false, false, None),
+        };
+        let current = current(context, input.team)?;
+        let matching = current
+            .as_ref()
+            .filter(|row| row.binding.generation == input.generation);
+        Ok(ProjectionState {
+            known,
+            active,
+            requested_binding,
+            applied_revision: matching.and_then(|row| row.applied_revision),
+            pending_revision: matching.and_then(|row| row.revision),
+            pending_core: matching
+                .and_then(|row| row.digest.as_deref())
+                .map(|bytes| {
+                    Ok::<String, Error>(
+                        blake3::Hash::from_bytes(
+                            bytes
+                                .try_into()
+                                .map_err(|_| Error::Invalid("projection digest is invalid"))?,
+                        )
+                        .to_hex()
+                        .to_string(),
+                    )
+                })
+                .transpose()?,
+            current: current.map(|row| row.binding),
+        })
+    }
 }

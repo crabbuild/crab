@@ -29,8 +29,10 @@ use std::{future::Future, sync::Arc};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
+mod native_authority;
 mod projection;
-pub(crate) use projection::project;
+pub(crate) use native_authority::{NativeOutcome, edit_authority};
+pub(crate) use projection::{project, retire_unadmitted};
 
 pub(crate) async fn actor(server: &Server, principal: &Principal) -> Result<Uuid> {
     let identity = app::account(principal)?;
@@ -354,17 +356,27 @@ pub(crate) async fn decide_locked(
     if decision.accept {
         let catalog = server.catalog().ok_or(Error::NotFound)?;
         let (document, _) = catalog.load().await.map_err(app::repository_access_error)?;
-        if let Some(former) = document.former_grants(organization, decision.actor)
-            && let Some(offer) = invitation(&cells, address, decision.actor).await?
-            && offer.state == InvitationState::Pending
-            && offer.version == decision.version
-            && former.matches(offer.member_version)
+        let offer = invitation(&cells, address, decision.actor)
+            .await?
+            .ok_or(Error::NotFound)?;
+        if offer.state == InvitationState::Accepted
+            && offer.version == decision.version.checked_add(1).ok_or(Error::Conflict)?
+        {
+            return Ok(offer);
+        }
+        if offer.state != InvitationState::Pending || offer.version != decision.version {
+            return Err(Error::Conflict);
+        }
+        let reinstates = offer.reinstates == Some(true);
+        if document
+            .former_grants(organization, decision.actor)
+            .is_some_and(|former| former.matches(offer.member_version))
         {
             let rejoin = Rejoin {
                 recipient: decision.actor,
                 invitation_version: decision.version,
                 member_version: offer.member_version,
-                reinstates: offer.reinstates == Some(true),
+                reinstates,
                 identity: MembershipActor {
                     issuer: account.issuer,
                     subject: account.subject,
@@ -372,7 +384,7 @@ pub(crate) async fn decide_locked(
             };
             app::account(principal)?;
             catalog
-                .prepare_rejoin(organization, rejoin.clone(), cancel)
+                .prepare_rejoin(organization, document.version, rejoin.clone(), cancel)
                 .await
                 .map_err(app::repository_access_error)?;
             if cancel.is_cancelled() {
@@ -382,9 +394,93 @@ pub(crate) async fn decide_locked(
                 .await?
                 .ok_or(Error::Conflict);
         }
+        let edit = crate::catalog::membership_changes::NativeAuthorityEdit {
+            organization,
+            command: crate::catalog::membership_changes::NativeAuthorityCommand::Invitation {
+                decision,
+                member_version: offer.member_version,
+                reinstates,
+            },
+        };
+        app::account(principal)?;
+        let NativeOutcome::Invitation(accepted) =
+            native_authority::admit_locked(server, document.version, edit, cancel).await?
+        else {
+            return Err(Error::CellContract(
+                "Invitation edit returned another command result",
+            ));
+        };
+        return accepted.ok_or(Error::Conflict);
     }
     app::account(principal)?;
     applied(native_decision(&cells, address, decision).await?)
+}
+
+async fn resolve_invitation(
+    server: &Server,
+    organization: Uuid,
+    decision: &Decision,
+    member_version: u64,
+    reinstates: bool,
+) -> Result<Option<Invitation>> {
+    let cells = server.cells().ok_or(Error::CellUnavailable)?;
+    let address = target(organization)?;
+    for attempt in 0..2 {
+        let offer = invitation(&cells, address, decision.actor)
+            .await?
+            .ok_or(Error::CellContract("Captured invitation is missing"))?;
+        if offer.version < decision.version {
+            return Err(Error::Conflict);
+        }
+        if offer.member_version != member_version || (offer.reinstates == Some(true)) != reinstates
+        {
+            return Ok(None);
+        }
+        if offer.state == InvitationState::Accepted
+            && offer.version == decision.version.checked_add(1).ok_or(Error::Conflict)?
+        {
+            return Ok(Some(offer));
+        }
+        if !matches!(
+            offer.state,
+            InvitationState::Pending | InvitationState::Expired
+        ) || offer.version != decision.version
+        {
+            return Ok(None);
+        }
+        if attempt == 1 {
+            let current = app::query_output(
+                cells
+                    .query::<crate::cells::organization::GetMember>(
+                        address,
+                        None,
+                        MemberKey {
+                            actor: decision.actor,
+                            member: decision.actor,
+                        },
+                    )
+                    .await,
+            )?;
+            return if current.is_some_and(|member| member.version > member_version) {
+                Ok(None)
+            } else {
+                Err(Error::Conflict)
+            };
+        }
+        match native_decision(&cells, address, decision.clone()).await? {
+            ChangeOutcome::Applied(offer) => return Ok(Some(offer)),
+            // Another identical RPC may have committed after the Pending read.
+            // Re-read its exact versioned offer before classifying the outcome.
+            ChangeOutcome::Conflict => {}
+            ChangeOutcome::NotFound => return Err(Error::Conflict),
+            ChangeOutcome::LastOwner => {
+                return Err(Error::CellContract(
+                    "Invitation acceptance returned a last-owner error",
+                ));
+            }
+        }
+    }
+    Err(Error::Conflict)
 }
 
 async fn finish_rejoin(
@@ -392,49 +488,18 @@ async fn finish_rejoin(
     organization: Uuid,
     rejoin: &Rejoin,
 ) -> Result<Option<Invitation>> {
-    let cells = server.cells().ok_or(Error::CellUnavailable)?;
-    let address = target(organization)?;
-    let current = invitation(&cells, address, rejoin.recipient)
-        .await?
-        .filter(|offer| {
-            offer.member_version == rejoin.member_version
-                && offer.reinstates.unwrap_or(false) == rejoin.reinstates
-        });
-    // If the response or catalog write was lost, the exact accepted offer
-    // proves consent. A changed, expired or cancelled offer grants nothing.
-    let accepted = match current {
-        Some(offer)
-            if offer.state == InvitationState::Accepted
-                && offer.version == rejoin.invitation_version + 1 =>
-        {
-            Some(offer)
-        }
-        Some(offer)
-            if offer.state == InvitationState::Pending
-                && offer.version == rejoin.invitation_version =>
-        {
-            match native_decision(
-                &cells,
-                address,
-                Decision {
-                    actor: rejoin.recipient,
-                    version: rejoin.invitation_version,
-                    accept: true,
-                },
-            )
-            .await?
-            {
-                ChangeOutcome::Applied(offer) => Some(offer),
-                ChangeOutcome::Conflict | ChangeOutcome::NotFound => None,
-                ChangeOutcome::LastOwner => {
-                    return Err(Error::CellContract(
-                        "Invitation acceptance returned a last-owner error",
-                    ));
-                }
-            }
-        }
-        _ => None,
-    };
+    let accepted = resolve_invitation(
+        server,
+        organization,
+        &Decision {
+            actor: rejoin.recipient,
+            version: rejoin.invitation_version,
+            accept: true,
+        },
+        rejoin.member_version,
+        rejoin.reinstates,
+    )
+    .await?;
     let catalog = server.catalog().ok_or(Error::NotFound)?;
     let forks_restored = catalog
         .finish_membership_change(
@@ -466,6 +531,9 @@ pub(crate) async fn recover_locked(server: &Server, organization: Uuid) -> Resul
         }
         Some(Pending::ManagedProjection(managed)) => {
             projection::finish(server, organization, managed).await?;
+        }
+        Some(Pending::NativeAuthority(edit)) => {
+            native_authority::finish(server, edit).await?;
         }
         None => {}
     }

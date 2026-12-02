@@ -20,8 +20,8 @@ use crate::{
         Address, CellClient,
         directory::ActorSummary,
         organization::{
-            self, Bootstrap, BootstrapInput, Caller, ChangeMember, Collection, Edit, EditInput,
-            FindMembers, GetOrganization, MemberChange, Role,
+            self, Bootstrap, BootstrapInput, Caller, Collection, Edit, EditInput, FindMembers,
+            GetOrganization, MemberChange, Role,
         },
     },
     server::Server,
@@ -475,25 +475,19 @@ async fn change_member(
     role: Option<Role>,
 ) -> Result<Json<Value>> {
     let actor = actor(server, &principal).await?;
-    let cells = server.cells().ok_or(Error::CellUnavailable)?;
-    let address = target(id)?;
-    let value = with_policy(server, id, move |_| async move {
-        app::account(&principal)?;
-        app::command_output(
-            cells
-                .command::<ChangeMember>(
-                    address,
-                    app::mutation_identity()?,
-                    MemberChange {
-                        actor,
-                        member,
-                        version,
-                        role,
-                    },
-                )
-                .await,
-        )
-    })
-    .await?;
+    let command =
+        crate::catalog::membership_changes::NativeAuthorityCommand::Member(MemberChange {
+            request_id: Uuid::now_v7(),
+            actor,
+            member,
+            version,
+            role,
+        });
+    let value =
+        crate::server::organization_membership::edit_authority(server, principal, id, command)
+            .await?;
+    let crate::server::organization_membership::NativeOutcome::Member(value) = value else {
+        return Err(Error::CellContract("Member edit returned a team result"));
+    };
     Ok(Json(serde_json::to_value(applied(value)?)?))
 }

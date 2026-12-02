@@ -306,6 +306,7 @@ async fn organization_rejoining_does_not_restore_team_grants_and_own_acknowledge
         client,
         f.organization,
         MemberChange {
+            request_id: uuid::Uuid::now_v7(),
             actor: f.owner,
             member: f.bob,
             version: 1,
@@ -380,6 +381,7 @@ async fn organization_rejoining_does_not_restore_team_grants_and_own_acknowledge
         client,
         f.organization,
         MemberChange {
+            request_id: uuid::Uuid::now_v7(),
             actor: f.owner,
             member: f.bob,
             version: 3,
@@ -392,6 +394,7 @@ async fn organization_rejoining_does_not_restore_team_grants_and_own_acknowledge
         client,
         f.organization,
         MemberChange {
+            request_id: uuid::Uuid::now_v7(),
             actor: f.owner,
             member: f.bob,
             version: 4,

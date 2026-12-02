@@ -95,14 +95,21 @@ Authenticated repository administrators manage the complete member list in
 **Settings → Members** or through the conditional CLI replacement command.
 Both paths commit the same catalog revision and durable membership audit event.
 
-The development membership-source foundation separates manual membership from
-managed generations and removal holds. Native projection frames and the catalog
-journal recover exact admitted changes, including fork and direct-grant retirement.
-The public SCIM team-link flow still synchronizes existing members only. Owner
-consent/enrollment UI, explicit issuer preparation, fair durable roster continuation,
-and provider-backed qualification remain unfinished; this is not a completed
-managed-enrollment release. See [source preparation](CELLAR.md#membership-source-preparation)
+Managed team links distinguish **Sync existing members** from explicit
+**Enroll organization members** consent by a current owner. Manual membership,
+managed generations and human removal holds remain separate. Bounded projection
+frames and the catalog journal recover exact admitted changes, including fork
+and direct-grant retirement; source retirement preserves manual or other-source
+membership. A durable issuer worker continues pending work without another IdP
+request. Existing issuer state requires explicit private preparation with old
+writers stopped. See [source preparation](CELLAR.md#membership-source-preparation)
 and [current limits](REFERENCE.md#membership-source-foundation-development).
+
+Validation passed: 72 affected native/HTTP server checks, one isolated RustFS
+Auth/Catalog/issuer component check, and UI typecheck, 8 unit tests, 9 focused
+browser tests and production build. Production-process and Kubernetes
+qualification remain open. Startup still requires OIDC discovery; worker
+independence does not prove restart availability while the IdP is down.
 
 OIDC providers can also revoke an identity's Crab browser sessions and derived
 Git tokens through the documented back-channel logout endpoint. GitHub OAuth
@@ -655,9 +662,9 @@ its optional ID-token claim. Configure the provider to actually include the clai
 
 Missing groups grant no group access. Malformed or oversized membership lists
 fail sign-in; distributed or overage claims grant no group access, and Crab never follows their
-supplied URLs. No automatic member, organization or native-team provisioning is
-performed. Assignee/reviewer candidate lists still use the explicit individual
-repository roster. The deployment currently has one configured identity issuer.
+supplied URLs. Login group claims do not create organizations or teams. SCIM
+organization enrollment requires separate explicit owner consent described below.
+Assignee/reviewer candidate lists still use the explicit individual repository roster. The deployment currently has one configured identity issuer.
 
 ACL edits apply at the next authorization check, including existing Git tokens.
 IdP membership in an established session is a signed snapshot: sessions carrying

@@ -52,6 +52,7 @@ impl ManagedProjectionDecision {
         self.decision.organization == organization
             && self.decision.valid()
             && self.initiator.valid()
+            && self.initiator.issuer == self.decision.input.origin.issuer()
             && self.initiator.group == binding.group
             && self.initiator.generation == binding.generation
             && self.initiator.projection_revision == binding.revision
@@ -68,6 +69,31 @@ impl ManagedProjectionDecision {
 }
 
 impl CatalogStore {
+    pub(crate) async fn membership_barrier(
+        &self,
+        organization: Uuid,
+        revision: u64,
+        cancel: &CancellationToken,
+    ) -> Result<(), CatalogError> {
+        let (mut document, etag) = self.load_for_mutation().await?;
+        if document.version != revision
+            || document
+                .pending_membership_changes
+                .contains_key(&organization)
+        {
+            return Err(CatalogError::Conflict);
+        }
+        document.version = document
+            .version
+            .checked_add(1)
+            .ok_or(CatalogError::Conflict)?;
+        document.validate(&self.root)?;
+        if cancel.is_cancelled() || !self.write_document(&document, etag).await? {
+            return Err(CatalogError::Conflict);
+        }
+        Ok(())
+    }
+
     /// Prepare the exact native projection alongside any final-departure access edits.
     pub(crate) async fn prepare_managed_projection(
         &self,

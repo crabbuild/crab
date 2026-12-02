@@ -418,9 +418,12 @@ impl Harness {
     }
 
     pub(crate) async fn scim() -> Self {
+        Self::scim_with_store(Store::new(Arc::new(object_store::memory::InMemory::new()))).await
+    }
+
+    pub(crate) async fn scim_with_store(store: Store) -> Self {
         let file = tempfile::NamedTempFile::new().unwrap();
         std::fs::write(file.path(), format!("{TEST_SCIM_TOKEN}\n")).unwrap();
-        let store = Store::new(Arc::new(object_store::memory::InMemory::new()));
         let harness = Self::configured(
             false,
             false,

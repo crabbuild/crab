@@ -4,6 +4,7 @@ import {
   selectDarkTheme,
 } from "./accessibility";
 import type {
+  AuditEvent,
   Invitation,
   MemberRepositoryAccess,
   OrganizationMembership,
@@ -616,6 +617,76 @@ test("audit filters submit the selected action with a repository name", async ({
   await expect(page).toHaveURL(
     /action=repository_access_changed.*repository=library/,
   );
+});
+
+test("audit invitation expiry identifies the system without relabeling missing actors", async ({
+  page,
+}) => {
+  await fixture(page);
+  const base: AuditEvent = {
+    id: "expiry",
+    occurred_at_ms: 1700000000000,
+    action: "organization_invitation",
+    actor: null,
+    actor_profile: null,
+    operator: false,
+    account: bob,
+    team: null,
+    project: null,
+    repository: null,
+    detail: "Automatic expiry",
+  };
+  await page.route(`**/api/organizations/${id}/audit-log*`, (route) =>
+    route.fulfill({
+      json: {
+        items: [
+          base,
+          {
+            ...base,
+            id: "unknown",
+            action: "organization_membership",
+            detail: "Missing actor",
+          },
+          {
+            ...base,
+            id: "operator",
+            operator: true,
+            detail: "Operator invitation",
+          },
+          {
+            ...base,
+            id: "sync",
+            action: "team_group_sync",
+            detail: "Managed projection",
+          },
+          {
+            ...base,
+            id: "human",
+            actor: alice,
+            actor_profile: { id: alice, name: "Alice", handle: "alice" },
+            detail: "Human invitation",
+          },
+        ],
+        next: null,
+      },
+    }),
+  );
+  await page.goto(`${root}?tab=audit`);
+  const table = page.getByRole("table", { name: "Audit events" });
+  for (const [detail, actor] of [
+    ["Automatic expiry", "System"],
+    ["Missing actor", "Account unavailable"],
+    ["Operator invitation", "Operator"],
+    ["Managed projection", "SCIM"],
+    ["Human invitation", "@alice"],
+  ])
+    await expect(
+      table
+        .getByRole("row")
+        .filter({ hasText: detail })
+        .getByRole("cell")
+        .nth(1),
+    ).toHaveText(actor);
 });
 
 test("owners see identity-provider management and blocked access in People", async ({
@@ -1509,4 +1580,84 @@ test("a 401 from deleted repositories or automation does not trigger an infinite
   await expect(
     page.getByRole("heading", { name: "Sign in to Crab" }),
   ).toBeVisible();
+});
+
+test("an owner inspects provider sources and explicitly retains a member manually", async ({
+  page,
+}) => {
+  const state = await fixture(page);
+  state.members.push({
+    actor: bob,
+    role: "member",
+    version: 3,
+    profile: { id: bob, name: "Bob", handle: "bob" },
+  });
+  const sources = {
+    manual: false,
+    removed_version: null,
+    revision: 1,
+    next: null,
+    sources: [
+      {
+        team: "01900000-0000-7000-8000-000000000020",
+        group: "01900000-0000-7000-8000-000000000021",
+        generation: "01900000-0000-7000-8000-000000000022",
+        enrollment: "enroll_members",
+        effective: true,
+      },
+    ],
+  };
+  await page.route(
+    (url) => url.pathname === `/api/organizations/${id}/members/${bob}/sources`,
+    (route) => route.fulfill({ json: sources }),
+  );
+  let retained = 0;
+  await page.route(
+    (url) => url.pathname === `/api/organizations/${id}/members/${bob}`,
+    (route) => {
+      expect(route.request().method()).toBe("PUT");
+      expect(route.request().postDataJSON()).toEqual({
+        version: 3,
+        role: "member",
+      });
+      sources.manual = true;
+      sources.revision += 1;
+      state.members[1].version += 1;
+      retained += 1;
+      return route.fulfill({ json: { member: state.members[1] } });
+    },
+  );
+  await page.goto(`${root}?tab=people`);
+  await page
+    .getByRole("button", { name: "Actions for Bob", exact: true })
+    .click();
+  await page.getByRole("menuitem", { name: "View membership sources" }).click();
+  const summary = page.getByRole("dialog", { name: "Membership sources" });
+  await expect(summary).toContainText("no manual membership grant");
+  await expect(summary).toContainText("Managed enrollment · Effective source");
+  await summary
+    .getByRole("button", { name: "Keep membership manually" })
+    .click();
+  const confirm = page.getByRole("dialog", {
+    name: "Keep Bob as a manual member?",
+  });
+  await expect(confirm).toContainText(
+    "independently of provider group enrollment",
+  );
+  await confirm
+    .getByRole("button", { name: "Keep membership manually" })
+    .click();
+  await expect(confirm).toHaveCount(0);
+  expect(retained).toBe(1);
+  await page
+    .getByRole("button", { name: "Actions for Bob", exact: true })
+    .click();
+  await page.getByRole("menuitem", { name: "View membership sources" }).click();
+  await expect(summary).toContainText(
+    "Manual membership retains this member independently",
+  );
+  await expect(
+    summary.getByRole("button", { name: "Keep membership manually" }),
+  ).toHaveCount(0);
+  expect(sources.sources).toHaveLength(1);
 });

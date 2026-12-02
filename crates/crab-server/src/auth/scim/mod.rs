@@ -15,14 +15,14 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use crate::{auth::Authentication, server::Server};
+use crate::{app, auth::Authentication, server::Server};
 
 mod discovery;
 pub(crate) mod groups;
+mod issuer;
 mod profile;
-mod store;
+use issuer::{Issuer, User};
 use profile::{Patch, Profile, UserInput, valid_subject};
-use store::{Directory, User};
 
 const ROOT: &str = "/scim/v2";
 const USER: &str = "urn:ietf:params:scim:schemas:core:2.0:User";
@@ -281,7 +281,7 @@ async fn list(
     let filter = params.filter.as_deref().map(Filter::parse).transpose()?;
     let start = params.start_index.unwrap_or(1).max(1) as usize;
     let count = params.count.unwrap_or(100).clamp(0, 100) as usize;
-    let directory = Directory::new(&server)?;
+    let directory = Issuer::new(&server)?;
     let users = directory.users().await?;
     let eligible: Vec<_> = users
         .values()
@@ -299,7 +299,7 @@ async fn list(
 
 async fn get_user(State(server): State<Arc<Server>>, Path(id): Path<String>) -> Result<Response> {
     let id = Uuid::parse_str(&id).map_err(|_| Error::not_found())?;
-    let directory = Directory::new(&server)?;
+    let directory = Issuer::new(&server)?;
     let users = directory.users().await?;
     let user = users
         .get(&id)
@@ -354,9 +354,9 @@ async fn create(
             )
         })?;
     let profile = input.profile(true)?;
-    let directory = Directory::new(&server)?;
+    let directory = Issuer::new(&server)?;
     let user = directory
-        .change(|users| {
+        .change_user(|users| {
             let previous = users.values().find(|user| user.external_id == external_id);
             if previous.is_some_and(|user| !user.deleted) {
                 return Err(Error::conflict("externalId is already assigned"));
@@ -391,14 +391,14 @@ fn next_version(user: &User) -> Result<u64> {
 }
 
 async fn update(
-    directory: &Directory<'_>,
+    directory: &Issuer<'_>,
     id: &str,
     headers: &HeaderMap,
     edit: impl Fn(&User) -> Result<Option<Profile>>,
 ) -> Result<User> {
     let id = Uuid::parse_str(id).map_err(|_| Error::not_found())?;
     directory
-        .change(|users| {
+        .change_user(|users| {
             let user = users
                 .get(&id)
                 .filter(|user| !user.deleted)
@@ -437,7 +437,7 @@ async fn replace(
     input: std::result::Result<Json<UserInput>, JsonRejection>,
 ) -> Result<Response> {
     let input = body(input)?;
-    let directory = Directory::new(&server)?;
+    let directory = Issuer::new(&server)?;
     let user = update(&directory, &id, &headers, |user| {
         if input
             .external_id
@@ -459,7 +459,7 @@ async fn patch(
     input: std::result::Result<Json<Patch>, JsonRejection>,
 ) -> Result<Response> {
     let input = body(input)?;
-    let directory = Directory::new(&server)?;
+    let directory = Issuer::new(&server)?;
     let user = update(&directory, &id, &headers, |user| {
         input.apply(user).map(Some)
     })
@@ -472,7 +472,7 @@ async fn delete(
     Path(id): Path<String>,
     headers: HeaderMap,
 ) -> Result<Response> {
-    update(&Directory::new(&server)?, &id, &headers, |_| Ok(None)).await?;
+    update(&Issuer::new(&server)?, &id, &headers, |_| Ok(None)).await?;
     Ok((
         StatusCode::NO_CONTENT,
         [(header::CACHE_CONTROL, "no-store")],
@@ -482,3 +482,37 @@ async fn delete(
 
 #[cfg(test)]
 mod tests;
+
+pub(crate) async fn reconcile_pending(server: &Arc<Server>) {
+    if server.auth.is_none() {
+        return;
+    }
+    if let Ok(issuer) = Issuer::new(server)
+        && let Err(error) = issuer.sweep().await
+    {
+        tracing::warn!(status = %error.0, "SCIM issuer continuation will retry");
+    }
+}
+
+pub(crate) use issuer::preparation::{Prepare as PrepareIssuer, Status as IssuerPreparationStatus};
+
+pub(crate) async fn issuer_preparation_status(
+    server: &Arc<Server>,
+) -> app::Result<IssuerPreparationStatus> {
+    Issuer::new(server)
+        .map_err(|_| app::Error::CellUnavailable)?
+        .preparation_status()
+        .await
+        .map_err(|_| app::Error::CellUnavailable)
+}
+
+pub(crate) async fn prepare_issuer(
+    server: &Arc<Server>,
+    input: PrepareIssuer,
+) -> app::Result<IssuerPreparationStatus> {
+    Issuer::new(server)
+        .map_err(|_| app::Error::CellUnavailable)?
+        .prepare(input)
+        .await
+        .map_err(|_| app::Error::CellUnavailable)
+}

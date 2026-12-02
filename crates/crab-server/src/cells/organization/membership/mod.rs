@@ -3,6 +3,13 @@
 use super::*;
 use std::collections::BTreeSet;
 
+mod consent;
+#[cfg(test)]
+pub(crate) use consent::NoConsentAuthority;
+pub(crate) use consent::{
+    CaptureOwnerConsent, FinishOwnerNoEffect, NoEffect, NoEffectReason, OwnerChange, OwnerConsent,
+    OwnerOutcome, OwnerRequest, OwnerRequestState, OwnerRequestStatus, ProjectionOrigin,
+};
 mod preparation;
 mod projection;
 pub use preparation::OrganizationMembershipState;
@@ -11,11 +18,15 @@ pub(crate) use preparation::Step;
 pub(crate) use preparation::{GetPreparation, Prepare, PrepareInput, RequireReady};
 pub(super) use preparation::{ensure_ready, initialize};
 pub(super) use projection::BindingRow;
-pub(crate) use projection::{Check, CheckOutcome, Decision, Finalize, Progress};
+pub(crate) use projection::{
+    Check, CheckOutcome, Decision, Finalize, InspectProjection, Progress, ProjectionKey,
+    core_digest,
+};
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 #[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, ts(rename = "OrganizationEnrollment"))]
 pub(crate) enum Enrollment {
     ExistingMembers,
     EnrollMembers,
@@ -59,6 +70,7 @@ pub(super) fn human_change(context: &Transaction<'_>, value: &Member) -> Result<
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 #[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, ts(rename = "OrganizationMembershipSource"))]
 pub(crate) struct Source {
     pub generation: Uuid,
     pub team: Uuid,

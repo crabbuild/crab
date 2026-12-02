@@ -89,6 +89,7 @@ impl Read for GetSync {
 pub(crate) enum SyncAction {
     Link { actor: Uuid, version: u64 },
     Refresh,
+    Retire,
     Unlink { actor: Uuid, version: u64 },
 }
 
@@ -107,6 +108,7 @@ pub(crate) struct SyncInput {
     pub binding: Binding,
     pub members: Vec<Uuid>,
     pub action: SyncAction,
+    pub origin: super::super::membership::ProjectionOrigin,
     pub after: Option<Uuid>,
 }
 

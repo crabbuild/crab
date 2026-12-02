@@ -60,6 +60,7 @@ import {
 } from "./member-actions";
 import { OutsideCollaborators } from "./outside-collaborators";
 import { MemberAccess } from "./repository-access";
+import { MembershipSources } from "./membership-sources";
 
 export type PeopleView = "people" | "outside-collaborators" | "invitations";
 
@@ -475,7 +476,7 @@ function MemberRow({
 }) {
   const menu = useRef<HTMLButtonElement>(null);
   const [dialog, setDialog] = useState<
-    "role" | "access" | "leave" | MemberChange
+    "role" | "retain" | "sources" | "access" | "leave" | MemberChange
   >();
   const self = member.actor === viewer;
   const name = member.profile?.name || "Member without a public profile";
@@ -532,6 +533,9 @@ function MemberRow({
                 if (dialog) event.preventDefault();
               }}
             >
+              <DropdownMenuItem onSelect={() => setDialog("sources")}>
+                View membership sources
+              </DropdownMenuItem>
               {canManage && (
                 <>
                   <DropdownMenuItem onSelect={() => setDialog("role")}>
@@ -574,7 +578,8 @@ function MemberRow({
             name={name}
             endpoint={endpoint}
             csrf={csrf}
-            open={dialog === "role"}
+            open={dialog === "role" || dialog === "retain"}
+            retain={dialog === "retain"}
             returnFocus={menu}
             onClose={close}
             onChanged={onRoleChanged}
@@ -605,6 +610,23 @@ function MemberRow({
           />
         </>
       )}
+      {(canManage || self) && (
+        <MembershipSources
+          organization={organization.id}
+          member={member.actor}
+          name={name}
+          open={dialog === "sources"}
+          onOpenChange={(open) => {
+            if (!open) close();
+          }}
+          returnFocus={menu}
+          onRetain={
+            canManage && member.role === "member"
+              ? () => setDialog("retain")
+              : undefined
+          }
+        />
+      )}
     </li>
   );
 }
@@ -615,6 +637,7 @@ function ChangeRole({
   endpoint,
   csrf,
   open,
+  retain,
   returnFocus,
   onClose,
   onChanged,
@@ -624,6 +647,7 @@ function ChangeRole({
   endpoint: string;
   csrf: string;
   open: boolean;
+  retain: boolean;
   returnFocus: RefObject<HTMLButtonElement | null>;
   onClose: () => void;
   onChanged: () => void;
@@ -635,7 +659,7 @@ function ChangeRole({
     const value = await mutation.run(
       `${endpoint}/members/${member.actor}`,
       "PUT",
-      { version: member.version, role },
+      { version: member.version, role: retain ? "member" : role },
     );
     if (value) {
       onClose();
@@ -662,39 +686,45 @@ function ChangeRole({
       >
         <DialogHeader>
           <DialogTitle className="wrap-anywhere">
-            Change the role of {name}?
+            {retain
+              ? `Keep ${name} as a manual member?`
+              : `Change the role of ${name}?`}
           </DialogTitle>
           <DialogDescription>
-            Choose this member’s role in the organization.
+            {retain
+              ? "This member will keep organization membership independently of provider group enrollment. Removing a group source will not remove this manual grant."
+              : "Choose this member’s role in the organization."}
           </DialogDescription>
         </DialogHeader>
-        <RadioGroup
-          aria-label="Organization role"
-          value={role}
-          disabled={mutation.pending}
-          onValueChange={(value) => setRole(value as OrganizationRole)}
-        >
-          {(Object.keys(roles) as OrganizationRole[]).map((value) => {
-            const [label, description] = roles[value];
-            return (
-              <Field key={value} orientation="horizontal">
-                <RadioGroupItem
-                  id={`${prefix}-${value}`}
-                  value={value}
-                  aria-describedby={`${prefix}-${value}-help`}
-                />
-                <FieldContent>
-                  <FieldLabel htmlFor={`${prefix}-${value}`}>
-                    {label}
-                  </FieldLabel>
-                  <FieldDescription id={`${prefix}-${value}-help`}>
-                    {description}
-                  </FieldDescription>
-                </FieldContent>
-              </Field>
-            );
-          })}
-        </RadioGroup>
+        {!retain && (
+          <RadioGroup
+            aria-label="Organization role"
+            value={role}
+            disabled={mutation.pending}
+            onValueChange={(value) => setRole(value as OrganizationRole)}
+          >
+            {(Object.keys(roles) as OrganizationRole[]).map((value) => {
+              const [label, description] = roles[value];
+              return (
+                <Field key={value} orientation="horizontal">
+                  <RadioGroupItem
+                    id={`${prefix}-${value}`}
+                    value={value}
+                    aria-describedby={`${prefix}-${value}-help`}
+                  />
+                  <FieldContent>
+                    <FieldLabel htmlFor={`${prefix}-${value}`}>
+                      {label}
+                    </FieldLabel>
+                    <FieldDescription id={`${prefix}-${value}-help`}>
+                      {description}
+                    </FieldDescription>
+                  </FieldContent>
+                </Field>
+              );
+            })}
+          </RadioGroup>
+        )}
         <MutationError error={mutation.error} />
         <DialogFooter>
           <DialogClose asChild>
@@ -703,10 +733,14 @@ function ChangeRole({
             </Button>
           </DialogClose>
           <Button
-            disabled={mutation.pending || role === member.role}
+            disabled={mutation.pending || (!retain && role === member.role)}
             onClick={() => void save()}
           >
-            {mutation.pending ? "Changing role…" : "Change role"}
+            {mutation.pending
+              ? "Saving…"
+              : retain
+                ? "Keep membership manually"
+                : "Change role"}
           </Button>
         </DialogFooter>
       </DialogContent>

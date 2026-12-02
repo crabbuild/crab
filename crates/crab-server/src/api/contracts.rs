@@ -99,6 +99,14 @@ fn typescript() -> String {
         organizations::teams::TeamListing::decl(&config),
         organizations::teams::TeamMember::decl(&config),
         organizations::teams::TeamRoster::decl(&config),
+        organization::membership::Enrollment::decl(&config),
+        organization::membership::OwnerChange::decl(&config),
+        organization::membership::Source::decl(&config),
+        organizations::membership_changes::Sources::decl(&config),
+        organizations::teams::IdentityGroup::decl(&config),
+        organizations::teams::IdentityGroupStatus::decl(&config),
+        organizations::teams::LinkIdentityGroup::decl(&config),
+        crate::auth::scim::groups::ConfigureOutcome::decl(&config),
     ];
     let mut source = String::from(
         "// Generated from server HTTP types; do not edit by hand.\n\

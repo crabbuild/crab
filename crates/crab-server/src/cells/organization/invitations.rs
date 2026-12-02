@@ -285,7 +285,7 @@ impl Mutation for CancelInvitation {
         Ok(MutationResult::Success(ChangeOutcome::Applied(value)))
     }
 }
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Decision {
     pub actor: Uuid,
@@ -306,8 +306,20 @@ impl Mutation for DecideInvitation {
         let Some(mut value) = invitation(context, input.actor)? else {
             return Ok(MutationResult::Rejected(ChangeOutcome::NotFound));
         };
-        if value.version != input.version || !value.pending_at(context.now_ms()) {
+        if value.version != input.version || value.state != InvitationState::Pending {
             return Ok(MutationResult::Rejected(ChangeOutcome::Conflict));
+        }
+        if !value.pending_at(context.now_ms()) {
+            // Presentation-only expiry cannot fence a delayed acceptance. Store
+            // the existing closed state/version; history records system expiry.
+            value.version = next_version(value.version)?;
+            context.query(
+                "UPDATE organization_invitations SET state = 'cancelled', version = ? WHERE recipient = ?",
+                &[integer(value.version)?, blob(value.recipient)],
+            )?;
+            value.state = InvitationState::Expired;
+            append_event(context, None, value.action())?;
+            return Ok(MutationResult::Success(ChangeOutcome::Conflict));
         }
         if input.accept {
             teams::ensure_ready(context)?;

@@ -4,14 +4,32 @@ import { useMutation } from "@/components/discussion/mutations";
 import { Link } from "@/components/navigation/link";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
-import type { TeamAcknowledgement, TeamCommand } from "@/lib/contracts";
+import type {
+  TeamAcknowledgement,
+  TeamCommand,
+  TeamIdentityGroupChange,
+  TeamIdentityGroupOutcome,
+} from "@/lib/contracts";
 import { teamHref } from "./model";
-import { teamJournal, type TeamIntent } from "./journal";
+import {
+  teamJournal,
+  isIdentityGroupIntent,
+  type TeamIntent,
+  type NativeTeamIntent,
+  type IdentityGroupIntent,
+} from "./journal";
 import { clearTeamDraft, type TeamDraftCheckpoint } from "./draft";
-interface Resolution {
-  intent: TeamIntent;
-  acknowledgement: TeamAcknowledgement;
-}
+type Resolution =
+  | {
+      kind: "native";
+      intent: NativeTeamIntent;
+      acknowledgement: TeamAcknowledgement;
+    }
+  | {
+      kind: "identity_group";
+      intent: IdentityGroupIntent;
+      acknowledgement: TeamIdentityGroupOutcome;
+    };
 export function useTeamCommands(csrf: string, account: string | null) {
   const mutation = useMutation(csrf, null);
   const current = useRef<TeamIntent | null>(null);
@@ -50,10 +68,13 @@ export function useTeamCommands(csrf: string, account: string | null) {
   // Only a canonical rejection proves that the command made no change. An
   // access denial, conflict of submission IDs, or missing response retains it.
   useEffect(() => {
+    // Cross-store provisioning settles only through its exact permanent result.
+    // A generic rejection marker cannot discard an admitted identity request.
     if (
       !mutation.pending &&
       mutation.rejected &&
       current.current &&
+      !isIdentityGroupIntent(current.current) &&
       current.current.account === account
     ) {
       try {
@@ -79,41 +100,81 @@ export function useTeamCommands(csrf: string, account: string | null) {
     return () => window.removeEventListener("beforeunload", preserve);
   }, [intent]);
   async function send(captured: TeamIntent, cancel: boolean) {
-    if (busy.current || captured.account !== activeAccount.current) return;
+    if (
+      busy.current ||
+      captured.account !== activeAccount.current ||
+      (cancel && isIdentityGroupIntent(captured))
+    )
+      return;
     busy.current = true;
     setInvalid(false);
     try {
       teamJournal.save(captured);
       setStorageError(undefined);
-      const value = await mutation.run<TeamAcknowledgement>(
-        `/api/organizations/${captured.organization}/teams/${cancel ? "cancel" : "commands"}`,
-        "POST",
-        captured.body,
-      );
-      if (!value || captured.account !== activeAccount.current) return;
-      const { command, request_id } = captured.body;
-      const target =
-        command.kind === "create"
-          ? request_id
-          : command.kind === "policy"
-            ? captured.organization
-            : command.team;
-      if (
-        value.id !== target ||
-        !["applied", "cancelled"].includes(value.outcome)
-      ) {
-        setInvalid(true);
-        return;
+      let resolution: Resolution;
+      if (isIdentityGroupIntent(captured)) {
+        const value = await mutation.run<TeamIdentityGroupOutcome>(
+          `/api/organizations/${captured.organization}/teams/${captured.team}/identity-group`,
+          "PUT",
+          captured.body,
+          null,
+          {
+            prepared: captured.prepared,
+            save: () => teamJournal.save(captured),
+            current: () => captured.account === activeAccount.current,
+          },
+        );
+        if (!value || captured.account !== activeAccount.current) return;
+        if (!["applied", "no_effect"].includes(value.state)) {
+          setInvalid(true);
+          return;
+        }
+        resolution = {
+          kind: "identity_group",
+          intent: captured,
+          acknowledgement: value,
+        };
+      } else {
+        const value = await mutation.run<TeamAcknowledgement>(
+          `/api/organizations/${captured.organization}/teams/${cancel ? "cancel" : "commands"}`,
+          "POST",
+          captured.body,
+        );
+        if (!value || captured.account !== activeAccount.current) return;
+        const { command, request_id } = captured.body;
+        const target =
+          command.kind === "create"
+            ? request_id
+            : command.kind === "policy"
+              ? captured.organization
+              : command.team;
+        if (
+          value.id !== target ||
+          !["applied", "cancelled"].includes(value.outcome)
+        ) {
+          setInvalid(true);
+          return;
+        }
+        resolution = {
+          kind: "native",
+          intent: captured,
+          acknowledgement: value,
+        };
       }
-      if (value.outcome === "applied" && captured.draft)
+      if (
+        captured.draft &&
+        (resolution.kind === "native"
+          ? resolution.acknowledgement.outcome === "applied"
+          : resolution.acknowledgement.state === "applied")
+      )
         clearTeamDraft(captured.draft);
       teamJournal.remove(captured);
       current.current = null;
       setIntent(null);
       setFailure(undefined);
-      setResolved({ intent: captured, acknowledgement: value });
+      setResolved(resolution);
       setGeneration((previous) => previous + 1);
-      return value;
+      return resolution;
     } catch (error) {
       setStorageError(
         error instanceof Error
@@ -124,6 +185,16 @@ export function useTeamCommands(csrf: string, account: string | null) {
       busy.current = false;
     }
   }
+  async function start(captured: TeamIntent) {
+    if (!account || current.current || busy.current || storageError) return;
+    // Keep inputs exportable if checkpoint storage fails; send still saves
+    // the immutable record before any HTTP can begin.
+    current.current = captured;
+    setIntent(captured);
+    setResolved(undefined);
+    setFailure(undefined);
+    return send(captured, false);
+  }
   function submit(
     organization: string,
     actor: string,
@@ -133,7 +204,7 @@ export function useTeamCommands(csrf: string, account: string | null) {
   ) {
     if (!account || current.current || busy.current || storageError)
       return Promise.resolve(undefined);
-    const captured: TeamIntent = {
+    const captured: NativeTeamIntent = {
       account,
       organization,
       actor,
@@ -141,24 +212,41 @@ export function useTeamCommands(csrf: string, account: string | null) {
       label,
       ...(draft ? { draft } : {}),
     };
-    try {
-      teamJournal.save(captured);
-    } catch (error) {
-      setStorageError(
-        error instanceof Error
-          ? error.message
-          : "Team recovery storage is unavailable. No changes were sent.",
-      );
-      return Promise.resolve(undefined);
-    }
-    current.current = captured;
-    setIntent(captured);
-    setResolved(undefined);
-    setFailure(undefined);
-    return send(captured, false);
+    return start(captured).then((result) =>
+      result?.kind === "native" ? result.acknowledgement : undefined,
+    );
+  }
+  function submitIdentityGroup(
+    organization: string,
+    actor: string,
+    team: string,
+    version: number,
+    change: TeamIdentityGroupChange,
+    label: string,
+    draft?: TeamDraftCheckpoint,
+  ) {
+    if (!account) return Promise.resolve(undefined);
+    const body = {
+      request_id: crypto.randomUUID(),
+      version,
+      change: { ...change },
+    };
+    return start({
+      account,
+      organization,
+      actor,
+      team,
+      body,
+      prepared: JSON.stringify(body),
+      label,
+      ...(draft ? { draft } : {}),
+    }).then((result) =>
+      result?.kind === "identity_group" ? result.acknowledgement : undefined,
+    );
   }
   return {
     submit,
+    submitIdentityGroup,
     dismiss: () => {
       setFailure(undefined);
       setResolved(undefined);
@@ -180,6 +268,14 @@ export function useTeamCommands(csrf: string, account: string | null) {
       current.current
         ? send(current.current, cancel)
         : Promise.resolve(undefined),
+    raw: () => {
+      if (!account) return;
+      try {
+        return teamJournal.raw(account) ?? undefined;
+      } catch {
+        return;
+      }
+    },
   };
 }
 export type Commands = ReturnType<typeof useTeamCommands>;
@@ -204,6 +300,17 @@ export function TeamFeedback({ commands }: { commands: Commands }) {
         <AlertTitle>Team recovery is blocked</AlertTitle>
         <AlertDescription>
           <p>{commands.storageError}</p>
+          {intent && <OriginalIntent intent={intent} />}
+          {commands.raw() && (
+            <Button asChild variant="outline">
+              <a
+                download="crab-team-submission.json"
+                href={`data:application/json;charset=utf-8,${encodeURIComponent(commands.raw() ?? "")}`}
+              >
+                Export saved submission
+              </a>
+            </Button>
+          )}
           <Button
             variant="outline"
             disabled={commands.pending}
@@ -231,9 +338,15 @@ export function TeamFeedback({ commands }: { commands: Commands }) {
                   : commands.error}
               </p>
               <p>
-                Retry the original submission, or cancel it. Cancellation
-                confirms a completed change or prevents an unapplied change from
-                running later.
+                {isIdentityGroupIntent(intent) ? (
+                  "Retry the original identity group submission. Its group, consent, version and request ID stay unchanged; it cannot be cancelled here."
+                ) : (
+                  <>
+                    Retry the original submission, or cancel it. Cancellation
+                    confirms a completed change or prevents an unapplied change
+                    from running later.
+                  </>
+                )}
               </p>
               <OriginalIntent intent={intent} />
               <div className="flex flex-wrap gap-2">
@@ -243,12 +356,14 @@ export function TeamFeedback({ commands }: { commands: Commands }) {
                 >
                   Retry original submission
                 </Button>
-                <Button
-                  variant="outline"
-                  onClick={() => void commands.recover(true)}
-                >
-                  Cancel or recover submission
-                </Button>
+                {!isIdentityGroupIntent(intent) && (
+                  <Button
+                    variant="outline"
+                    onClick={() => void commands.recover(true)}
+                  >
+                    Cancel or recover submission
+                  </Button>
+                )}
               </div>
             </>
           )}
@@ -273,6 +388,19 @@ export function TeamFeedback({ commands }: { commands: Commands }) {
       </Alert>
     );
   if (!resolved) return null;
+  if (resolved.kind === "identity_group")
+    return (
+      <Alert className="mb-5" role="status" aria-label="Team submission result">
+        <AlertDescription>
+          {resolved.acknowledgement.state === "no_effect"
+            ? "The original identity group request completed without changes."
+            : `${resolved.intent.label} completed.`}
+          <Button variant="ghost" onClick={commands.dismiss}>
+            Dismiss team notification
+          </Button>
+        </AlertDescription>
+      </Alert>
+    );
   const cancelled = resolved.acknowledgement.outcome === "cancelled";
   const command = resolved.intent.body.command;
   const decisionMessages = {
@@ -336,6 +464,14 @@ function OriginalIntent({ intent }: { intent: TeamIntent }) {
       <pre className="max-h-56 overflow-auto whitespace-pre-wrap break-all text-xs">
         {JSON.stringify(intent.body, null, 2)}
       </pre>
+      <Button asChild variant="outline" size="sm">
+        <a
+          download="crab-team-submission.json"
+          href={`data:application/json;charset=utf-8,${encodeURIComponent(JSON.stringify({ format: 1, intent }))}`}
+        >
+          Export original submission
+        </a>
+      </Button>
     </Disclosure>
   );
 }

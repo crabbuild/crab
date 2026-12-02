@@ -112,6 +112,16 @@ pub(super) async fn refresh_catalog(server: Arc<Server>) {
     }
 }
 
+pub(super) async fn sweep_provisioning(server: Arc<Server>) -> Result<()> {
+    loop {
+        tokio::select! {
+            () = server.cancellation.cancelled() => return Ok(()),
+            () = tokio::time::sleep(Duration::from_secs(1)) => {}
+        }
+        crate::auth::scim::reconcile_pending(&server).await;
+    }
+}
+
 struct ProjectionSweepState {
     source_token: String,
     next_attempt: Instant,

@@ -286,6 +286,7 @@ async fn recovery_only_restores_grants_for_the_exact_accepted_invitation() {
         catalog
             .prepare_rejoin(
                 f.organization,
+                catalog.load().await.unwrap().0.version,
                 Rejoin {
                     recipient: f.member,
                     invitation_version: 3,

@@ -8,7 +8,7 @@ Planned November 30, 2026, against ea56146fd17864f0303d2829d71c2fc6fbd2b0ea. Exi
 | 002 | Persist issue/PR drafts and exact uncertain submissions | none | DONE at70fce87; native RustFS reload/access-loss/restart accepted |
 | 007 | Global Team/Project draft recovery and durable fork commands | 002 | DONE at c9601d0; native RustFS access-loss/export, lost-reply/restart and fresh-nonce accepted |
 | 009 | Pinned import snapshots and unpublished stale-import recovery | 001 | DONE at28da092; fresh single-run RustFS cached/missing-pack recovery, public Crab import, offline retirement/replay and real UI accepted; original failed import inspected read-only; native8843 restored. Original reservation retirement awaits user approval. |
-| 003 | Managed organization enrollment and membership provenance | 001, 002, 007, 009 | PARTIAL; native source authority and canonical human/managed journal slicesA/B implemented,51 focused tests pass/4 browser cases ignored. SCIM continuation, owner UI and updated-source RustFS/Kubernetes acceptance remain open. |
+| 003 | Managed organization enrollment and membership provenance | 001, 002, 007, 009 | PARTIAL; native source authority, durable SCIM continuation and owner recovery UI implemented.72 affected server checks,8 UI units,9 focused browser checks and fresh RustFS provider component pass. Native process/Kubernetes acceptance and offline-IdP startup remain open. |
 | 004 | Provisioning diagnostics and credential/security audit | 003 | SPECIFIED; implementation waits on003 |
 | 008 | Remaining editor/release/administrative UI recovery | 003, 004, 007 | SPECIFIED; receipt/binary contracts require reconciliation |
 | 005 | Exact-candidate Kubernetes failure, restore, upgrade and capacity qualification | 001–004, 007, 008 | SPECIFIED; dependencies open |
@@ -16,16 +16,21 @@ Planned November 30, 2026, against ea56146fd17864f0303d2829d71c2fc6fbd2b0ea. Exi
 
 Implementation and focused verification precede local RustFS/Kubernetes acceptance. An existing test or prior runtime receipt does not qualify a different source tree.
 
-December2: rebased onto `fb2e4d546f8`, including the new header issue modal.
-Its draft and uncertain-write recovery uses the canonical discussion owner;
-20 focused browser cases,202 UI unit cases and typecheck pass. Clean44870
-CLI/SDK tools passed fresh RustFS publication/clone and64MiB byte-identical
-hydration.003C implementation is in progress separately, not yet delivered.
-Use focused tests, normal CI and concise PR notes going forward, as requested.
-The old provider endpoints and Kind API survive missing Colima controls;
-verified object preservation does not establish a qualified restore. See the
-new checkpoint at the top of HANDOFF.md; older runtime statements below are
-historical.
+December2: rebased onto `fb2e4d546f8`, including the header issue modal.
+Strict server and SDK Clippy, architecture rules, packaging, and focused UI
+checks pass. Shallow literal push/clone/refusal also passed fresh RustFS.
+Managed enrollment now uses one durable issuer snapshot, permanent scoped
+consent outcomes, fair bounded continuation and the existing Catalog journal.
+Native human edits share that journal so late source writes cannot bypass them.
+The owner UI retains consent drafts and exact uncertain requests.
+
+Use focused tests, normal CI and concise PR notes; no new per-file evidence
+framework. GitHub checks remain queued, so remote green is not established.
+Current source/component proof is not production process/Kubernetes acceptance.
+Next:004A diagnostics/exact-target retry,004B source-coupled security audit,
+008 remaining UI writes,005 operations and006 versioned image/chart. OIDC
+startup still eagerly discovers the issuer; an IdP outage can prevent restart.
+The old provider/IdP/Kind controls and preservation limits remain in HANDOFF.md.
 
 Implementation resumed December 1 after PR800 developed merge conflicts. The
 checkout rebased onto `origin/crab-v2` at `c79c740a2680192fadf1a77b7f7577235e09de91`;

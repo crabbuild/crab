@@ -389,11 +389,31 @@ membership-derived access even if Finish stalls. Exact completed replay returns 
 editing newer grants or producing another audit. Provisioning access events and
 fork tombstones retain a typed source, never a fabricated human or operator.
 
-This foundation has native/catalog/HTTP integration regression proof. Fair issuer
-continuation independent of IdP retries, captured first-consent account/owner
-fences, legacy issuer-intent preparation, UI enrollment/status/recovery, and full
-RustFS/Kubernetes/IdP qualification remain open. The SCIM sender currently selects
-`existing_members`; the internal `enroll_members` contract is not a public rollout.
+The canonical issuer state is `auth/scim/issuer/`: one strict snapshot contains
+users, groups, immutable captured work, negative demands and fair scheduler
+cursors. Group desired ETags remain distinct from applied projection revisions.
+Account deactivation fences credentials before slow target reconciliation; user
+completion waits for every captured target's native/catalog terminal proof.
+The worker uses stored evidence without provider reads, but process startup still
+awaits OIDC discovery. Offline-IdP restart availability remains an operations gap.
+
+Stop old peers before `crab-server --config server.toml provisioning prepare`.
+The private mTLS `/internal/provisioning` path alone decodes old issuer documents,
+retains immutable original-byte references, and advances bounded preparation.
+Unprovable old consent remains manual review; explicit exact-digest sealing records
+no execution. Serving never fills missing original owner stamps from current state.
+
+Member-role, Team and invitation-acceptance edits use the same catalog journal
+before native authority changes and Finish afterward. Permanent native request
+receipts (or the exact versioned invitation) recover lost responses; a transport
+receipt's expiry is not recovery authority. Deciding an expired pending invitation
+closes its stored version as cancelled and records one system expiry event before
+Finish; a clock rollback cannot reopen the original acceptance. Captured catalog versions prevent an
+older source Prepare from committing across these authority edits.
+
+The 72 affected native/HTTP checks and isolated RustFS Auth/Catalog/issuer
+component check passed. Production-process, Kubernetes and IdP-outage
+qualification remain open; startup still depends on OIDC discovery.
 
 ## Repository collaboration
 

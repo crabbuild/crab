@@ -1,7 +1,9 @@
 mod grants;
 mod managed;
+mod native_authority;
 use grants::SelectedGrants;
 pub(crate) use managed::{ManagedProjectionDecision, MembershipInitiator, ProvisioningInitiator};
+pub(crate) use native_authority::{NativeAuthorityCommand, NativeAuthorityEdit};
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -37,6 +39,7 @@ const ARCHIVE_SECONDS: u64 = 98 * 24 * 60 * 60;
 )]
 pub(crate) enum Pending {
     ManagedProjection(Box<ManagedProjectionDecision>),
+    NativeAuthority(Box<NativeAuthorityEdit>),
     Departure(Departure),
     Rejoin(Rejoin),
 }
@@ -45,6 +48,7 @@ impl Pending {
     pub(super) fn valid(&self, organization: Uuid) -> bool {
         match self {
             Self::ManagedProjection(value) => value.valid(organization),
+            Self::NativeAuthority(value) => value.valid(organization),
             Self::Departure(value) => value.valid(),
             Self::Rejoin(value) => {
                 !value.recipient.is_nil()
@@ -274,6 +278,7 @@ impl CatalogStore {
     pub(crate) async fn prepare_rejoin(
         &self,
         organization: Uuid,
+        revision: u64,
         decision: Rejoin,
         cancel: &CancellationToken,
     ) -> Result<(), CatalogError> {
@@ -281,7 +286,8 @@ impl CatalogStore {
         let member_version = decision.member_version;
         let expected = Pending::Rejoin(decision);
         let (mut document, etag) = self.load_for_mutation().await?;
-        if !expected.valid(organization)
+        if document.version != revision
+            || !expected.valid(organization)
             || document
                 .former_grants(organization, recipient)
                 .is_none_or(|former| !former.matches(member_version))
@@ -294,6 +300,12 @@ impl CatalogStore {
         document
             .pending_membership_changes
             .insert(organization, expected);
+        // Re-enrollment changes native consent authority too. Advance before
+        // Finalize so an old source Prepare cannot land after this journal clears.
+        document.version = document
+            .version
+            .checked_add(1)
+            .ok_or(CatalogError::Conflict)?;
         document.validate(&self.root)?;
         if cancel.is_cancelled() || !self.write_document(&document, etag).await? {
             return Err(CatalogError::Conflict);
@@ -341,6 +353,7 @@ impl CatalogStore {
                     forks_restored = apply_rejoin(&mut document, organization, decision)?;
                 }
                 Pending::Rejoin(_) => {}
+                Pending::NativeAuthority(_) => {}
             }
             document.pending_membership_changes.remove(&organization);
             if document.version == revision {

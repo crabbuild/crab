@@ -1,36 +1,14 @@
 use super::*;
+use crate::auth::scim::{
+    ROOT,
+    groups::{GROUP, PATCH},
+    reconcile_pending,
+};
+use axum::http::{StatusCode, header};
+use serde_json::{Value, json};
 
 use crate::tests::http::{Harness, TEST_SCIM_TOKEN, browser::Browser, organizations};
 use reqwest::Method;
-
-async fn scim(h: &Harness, method: Method, path: &str, value: Value) -> reqwest::Response {
-    h.http
-        .request(method, format!("{}{ROOT}{path}", h.origin))
-        .bearer_auth(TEST_SCIM_TOKEN)
-        .header(header::CONTENT_TYPE, "application/scim+json")
-        .json(&value)
-        .send()
-        .await
-        .unwrap()
-}
-
-async fn user(h: &Harness, subject: &str) -> Uuid {
-    let response: Value = scim(
-        h,
-        Method::POST,
-        "/Users",
-        json!({
-            "schemas":[USER],"externalId":subject,"userName":format!("{subject}@example.test"),
-        }),
-    )
-    .await
-    .error_for_status()
-    .unwrap()
-    .json()
-    .await
-    .unwrap();
-    Uuid::parse_str(response["id"].as_str().unwrap()).unwrap()
-}
 
 #[tokio::test(flavor = "multi_thread")]
 async fn synced_roster_revokes_existing_git_credentials_and_recovers_interrupted_projection() {
@@ -111,17 +89,14 @@ async fn exercise_group_sync() -> (Harness, Uuid) {
     let binding = format!("{base}/teams/{team}/identity-group");
     let status = h.json(&binding, &alice).await;
     assert_eq!(status["enabled"], true);
-    assert_eq!(
-        h.write(
-            Method::PUT,
-            &binding,
-            &bob,
-            json!({"group":group,"version":status["version"]})
-        )
-        .await
-        .status(),
-        StatusCode::NOT_FOUND
-    );
+    let denied: Value = h.write(
+        Method::PUT,
+        &binding,
+        &bob,
+        json!({"request_id":Uuid::now_v7(),"change":{"kind":"link","group":group,"enrollment":"existing_members"},"version":status["version"]}),
+    ).await.error_for_status().unwrap().json().await.unwrap();
+    assert_eq!(denied, json!({"state":"no_effect"}));
+    assert!(h.json(&binding, &alice).await["group"].is_null());
     for target in [team, auxiliary] {
         let path = format!("{base}/teams/{target}/identity-group");
         let members = format!("{base}/teams/{target}/members");
@@ -132,7 +107,7 @@ async fn exercise_group_sync() -> (Harness, Uuid) {
             Method::PUT,
             &path,
             &alice,
-            json!({"group":group,"version":selected["version"]}),
+            json!({"request_id":Uuid::now_v7(),"change":{"kind":"link","group":group,"enrollment":"existing_members"},"version":selected["version"]}),
         )
         .await
         .error_for_status()
@@ -142,12 +117,12 @@ async fn exercise_group_sync() -> (Harness, Uuid) {
         assert_eq!(roster["items"].as_array().unwrap().len(), 1);
         assert_eq!(roster["items"][0]["actor"], json!(bob_actor));
     }
-    let directory = Groups::new(&h.server).unwrap();
+    let directory = Issuer::new(&h.server).unwrap();
     let linked = directory.load().await.unwrap().0;
     let generations: BTreeMap<_, _> = linked.groups[&group]
         .links
         .iter()
-        .map(|link| (link.target.team, link.generation))
+        .map(|link| (link.team, link.current.as_ref().unwrap().generation))
         .collect();
     assert_eq!(
         h.write(Method::POST, &commands, &alice, json!({
@@ -239,18 +214,50 @@ async fn exercise_group_sync() -> (Harness, Uuid) {
     assert_eq!(git_access().await, StatusCode::OK);
     let (mut pending, cas) = directory.load().await.unwrap();
     let entry = pending.groups.get_mut(&group).unwrap();
-    entry.members.remove(&bob_id);
-    entry.members.insert(alice_id);
-    entry.revision += 1;
-    pending.pending = Some(Pending { group, edit: None });
-    assert!(directory.save(&pending, cas).await.unwrap());
-    assert_eq!(git_access().await, StatusCode::OK);
-    scim(&h, Method::GET, &resource, Value::Null)
-        .await
-        .error_for_status()
+    entry.resource.members.remove(&bob_id);
+    entry.resource.members.insert(alice_id);
+    entry.resource.revision += 1;
+    entry.request().unwrap();
+    assert!(directory.save(&mut pending, cas).await.unwrap());
+    directory.capture_group(group).await.unwrap();
+    let frozen = directory.load().await.unwrap().0.groups[&group]
+        .work
+        .clone()
         .unwrap();
-    assert!(directory.load().await.unwrap().0.pending.is_none());
+    assert_eq!(git_access().await, StatusCode::OK);
+    // Ignore the real native acknowledgement before checkpointing the source.
+    // Restart continuation must replay the exact frozen inputs, with no IdP read.
+    for target in &frozen.targets {
+        let input = frozen.input(target).unwrap();
+        let server = h.server.clone();
+        let captured = input.clone();
+        let selected = target.target;
+        crate::server::organization_membership::project(
+            &h.server,
+            selected.organization,
+            input,
+            move || async move {
+                Issuer::new(&server)
+                    .map_err(|_| crate::app::Error::CellUnavailable)?
+                    .admit(group, frozen.through, selected, &captured)
+                    .await
+            },
+        )
+        .await
+        .unwrap();
+    }
+    assert!(
+        directory.load().await.unwrap().0.groups[&group]
+            .work
+            .is_some()
+    );
     assert!(!git_access().await.is_success());
+    reconcile_pending(&h.server).await;
+    assert!(
+        directory.load().await.unwrap().0.groups[&group]
+            .work
+            .is_none()
+    );
     for target in [team, auxiliary] {
         let roster = h
             .json(&format!("{base}/teams/{target}/members"), &alice)
@@ -258,15 +265,6 @@ async fn exercise_group_sync() -> (Harness, Uuid) {
         assert_eq!(roster["items"].as_array().unwrap().len(), 1);
         assert_ne!(roster["items"][0]["actor"], json!(bob_actor));
     }
-    // Recover the same intent after the team writes have already committed.
-    let (mut settled, cas) = directory.load().await.unwrap();
-    settled.pending = pending.pending;
-    assert!(directory.save(&settled, cas).await.unwrap());
-    scim(&h, Method::GET, &resource, Value::Null)
-        .await
-        .error_for_status()
-        .unwrap();
-    assert!(directory.load().await.unwrap().0.pending.is_none());
     scim(&h, Method::DELETE, &resource, Value::Null)
         .await
         .error_for_status()
@@ -275,16 +273,6 @@ async fn exercise_group_sync() -> (Harness, Uuid) {
         .json(&format!("{base}/teams/{team}/members"), &alice)
         .await;
     assert_eq!(empty["items"], json!([]));
-    let status = h.json(&binding, &alice).await;
-    h.write(
-        Method::PUT,
-        &binding,
-        &alice,
-        json!({"group":null,"version":status["version"]}),
-    )
-    .await
-    .error_for_status()
-    .unwrap();
     assert_eq!(h.json(&binding, &alice).await["group"], Value::Null);
 
     let audit = format!("{base}/audit-log?action=team_group_sync");
@@ -299,8 +287,8 @@ async fn exercise_group_sync() -> (Harness, Uuid) {
     );
     let history = h.json(&audit, &alice).await;
     let events = history["items"].as_array().unwrap();
-    assert_eq!(events.len(), 14);
-    for (target, projections, consents) in [(team, 6, 2), (auxiliary, 5, 1)] {
+    assert_eq!(events.len(), 12);
+    for (target, projections, consents) in [(team, 5, 1), (auxiliary, 5, 1)] {
         let generation = generations[&target];
         let selected: Vec<_> = events
             .iter()
@@ -319,12 +307,11 @@ async fn exercise_group_sync() -> (Harness, Uuid) {
         assert_eq!(automatic.len(), projections);
         assert_eq!(consent.len(), consents);
         let expected = [
-            (1, 1, 1, 2),
-            (2, 0, 1, 1),
-            (3, 1, 0, 1),
-            (4, 1, 1, 2),
-            (5, 0, 1, 2),
-            (6, 0, 0, 0),
+            (if target == team { 2 } else { 3 }, 1, 1, 2),
+            (4, 0, 1, 1),
+            (5, 1, 0, 1),
+            (6, 1, 1, 2),
+            (7, 0, 1, 2),
         ];
         for (event, (revision, updated, removed, sources)) in automatic.into_iter().zip(expected) {
             assert_eq!(event["operator"], false);
@@ -336,12 +323,14 @@ async fn exercise_group_sync() -> (Harness, Uuid) {
                 )
             );
         }
-        for (event, action) in consent.into_iter().zip(["Linked", "Unlinked"]) {
+        for (event, action) in consent.into_iter().zip(["Linked"]) {
             assert_eq!(event["actor"], json!(alice_actor));
             assert_eq!(event["operator"], false);
             assert_eq!(
                 event["detail"],
-                format!("{action} group {group} / {generation}, consent ExistingMembers")
+                format!(
+                    "{action} group {group} / {generation}, consent ExistingMembers, request {generation}"
+                )
             );
         }
     }

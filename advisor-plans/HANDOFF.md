@@ -1,13 +1,33 @@
 # Enterprise server continuation
 
-December2 update: PR800 rebased onto `origin/crab-v2` at
-`fb2e4d546f80a0a320dac1ec2d3f554d9eb9e13d`. The new header issue modal now
-uses the same account/repository-bound draft and exact-submission recovery as
-the full form. Focused modal/header/discussion browser checks passed20 cases;
-UI unit tests passed202 cases and typecheck passed. Source-only003C work is
-in progress separately and must not be described as compiled or delivered.
-Follow the user's lighter verification direction: focused regression tests,
-normal CI and concise PR notes; no new per-file evidence machinery.
+December2 implementation update: PR800 rebased onto `origin/crab-v2` at
+`fb2e4d546f80a0a320dac1ec2d3f554d9eb9e13d`. Managed SCIM continuation and
+owner consent/recovery UI are implemented. One issuer snapshot owns captured
+work, account fences, fair target cursors and bounded preparation. Permanent
+nonce outcomes and the existing Catalog journal fence late source writes and
+human edits; no second authority journal. Explicit enrollment, generation-bound
+unlink, saved drafts, uncertain-write recovery and source inspection share the
+existing UI owners.
+
+Verification:72 affected server checks; strict all-targets server Clippy;
+8 focused UI units,9 browser checks, generated types/typecheck and production
+UI build; fresh RustFS auth/catalog/issuer component1/1. The latter uses native
+TestRuntime, so it does not qualify production process restart or Kubernetes.
+Normal CI remains queued; no remote-green claim. Follow the user's lighter
+verification direction: focused regressions, normal CI and concise PR notes;
+no new per-file evidence machinery. Logs use the existing checkout target.
+
+Next:004A desired/applied diagnostics and exact-target retry,004B source-coupled
+security audit/export,008 remaining UI writes,005 failure/restore/upgrade/capacity
+qualification,006 versioned server/UI image and chart. OIDC discovery still runs
+at startup: an unavailable IdP blocks process restart despite durable worker
+continuation. Full process/Kubernetes/OIDC qualification remains open. Preserve
+the original failed import reservation; no retirement was authorized.
+
+The header issue modal shares the canonical discussion recovery owner;20
+focused browser and202 UI unit cases passed at that earlier delivery. Current
+shallow-push tools also passed fresh RustFS full clone/fsck, literal byte checks
+and rejection with unchanged refs. Earlier runtime details below are historical.
 
 Rebuilt CLI/SDK tools from clean `44870adc933` passed a fresh, isolated RustFS
 publish/clone/readback:10034 paths share the authenticated native blob OID,
