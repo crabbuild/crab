@@ -98,7 +98,7 @@ settings written by `kache init`. When migrating an existing host, clear old
 # ~/.cargo/config.toml
 [build]
 rustc-wrapper = "kache"
-build-dir = "/Volumes/Workspace/crabbuild-target/workspaces{workspace-root}/cargo-build"
+build-dir = "/Volumes/Workspace/CrabBuild{workspace-root}/out"
 jobs = 4
 ```
 
@@ -114,7 +114,7 @@ auto_clean_unused_units_days = 0
 ```
 
 Cargo expands `{workspace-root}` to the checkout's absolute path. The
-`cargo-build` leaf keeps nested worktrees outside the parent checkout's build
+`out` leaf keeps nested worktrees outside the parent checkout's build
 directory. Kache 2.4 resolves this template for preseeding and skips the
 `{workspace-path-hash}` template. After edits, restart the daemon when builds
 are idle with `kache daemon restart`. Run `kache doctor --probe` from a
