@@ -242,13 +242,17 @@ impl Prepared {
         .await
         .map_err(|error| Error::Dependency(Box::new(error)))?;
 
-        let (mut pointer_delta, origins) = match &self.content {
+        let (pointer_delta, origins) = match &self.content {
             Some(content) => {
                 upload_capsule_content(&self.layout, &lookup, base_catalog, content, cancel).await?
             }
             None => (shared_catalog, HashMap::new()),
         };
-        pointer_delta.apply(&self.literal_intent)?;
+        // Reused shard/xorb dependencies belong to the captured base, not this
+        // publication delta. Merge literal evidence without requiring them twice.
+        let mut delta = crab_metadata::capsule_protocol::PointerCatalogAssembly::new(pointer_delta);
+        delta.apply(&self.literal_intent)?;
+        let pointer_delta = delta.finish_delta()?;
         let mut packs = Vec::new();
         if let Some(pack) = &self.pack {
             if cancel.is_cancelled() {
