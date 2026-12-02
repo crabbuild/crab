@@ -1,3 +1,5 @@
+#[cfg(test)]
+use std::{future::Future, pin::Pin};
 use std::{net::SocketAddr, sync::Arc};
 
 use cellar::{
@@ -573,9 +575,13 @@ pub(crate) fn metrics(services: &cellar::sdk::HostServices) -> String {
 // Fixtures retain native drain without exposing the SDK node graph to every
 // handler thread-safety proof. The runtime remains the shutdown owner.
 #[cfg(test)]
-#[async_trait::async_trait]
 pub(crate) trait TestShutdown: Send + Sync {
-    async fn shutdown(&self) -> crate::Result<()>;
+    fn shutdown<'life0, 'async_trait>(
+        &'life0 self,
+    ) -> Pin<Box<dyn Future<Output = crate::Result<()>> + Send + 'async_trait>>
+    where
+        'life0: 'async_trait,
+        Self: 'async_trait;
 }
 
 #[cfg(test)]
