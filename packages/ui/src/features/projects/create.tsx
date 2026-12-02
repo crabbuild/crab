@@ -467,8 +467,23 @@ function TemplateMetadataBadges({ definition }: { definition: Definition }) {
     </div>
   );
 }
-export function CreateProject({ repo }: { repo: Repository }) {
-  const [open, setOpen] = useState(false);
+export function CreateProject({
+  repo,
+  open: controlledOpen,
+  onOpenChange,
+  trigger = true,
+}: {
+  repo: Repository;
+  open?: boolean;
+  onOpenChange?: (open: boolean) => void;
+  trigger?: boolean;
+}) {
+  const [uncontrolledOpen, setUncontrolledOpen] = useState(false);
+  const open = controlledOpen ?? uncontrolledOpen;
+  function setOpen(next: boolean) {
+    if (controlledOpen === undefined) setUncontrolledOpen(next);
+    onOpenChange?.(next);
+  }
   const mounted = useRef(true);
   useEffect(() => {
     mounted.current = true;
@@ -533,22 +548,26 @@ export function CreateProject({ repo }: { repo: Repository }) {
   }
   return (
     <>
-      <DraftRecovery
-        scope={{ target: { repo }, project: null }}
-        onResume={() => setOpen(true)}
-      />
+      {trigger && (
+        <DraftRecovery
+          scope={{ target: { repo }, project: null }}
+          onResume={() => setOpen(true)}
+        />
+      )}
       <Dialog
         open={open}
         onOpenChange={(value) => {
           if (!commands.locked) setOpen(value);
         }}
       >
-        <DialogTrigger asChild>
-          <Button>
-            <PlusIcon data-icon="inline-start" />
-            New project
-          </Button>
-        </DialogTrigger>
+        {trigger && (
+          <DialogTrigger asChild>
+            <Button>
+              <PlusIcon data-icon="inline-start" />
+              New project
+            </Button>
+          </DialogTrigger>
+        )}
         <DialogContent
           className="project-template-dialog flex flex-col overflow-hidden"
           onEscapeKeyDown={(e) => {
@@ -561,7 +580,9 @@ export function CreateProject({ repo }: { repo: Repository }) {
           <DialogHeader>
             <DialogTitle>Create a project</DialogTitle>
             <DialogDescription>
-              Bring issues, sub-issues, and pull requests into one plan.
+              {trigger
+                ? "Bring issues, sub-issues, and pull requests into one plan."
+                : `Bring issues, sub-issues, and pull requests in ${repo.owner}/${repo.name} into one plan.`}
             </DialogDescription>
           </DialogHeader>
           <form
