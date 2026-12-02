@@ -42,16 +42,19 @@ async fn serve(h: &Harness) -> Listener {
 }
 
 async fn create_key(h: &Harness, cookie: &str, scope: &str) -> Key {
+    let session = h.json("/api/session", cookie).await;
     let response = h
         .write(
             Method::POST,
             "/api/s3-access-keys",
             cookie,
-            json!({"name": "S3 client", "scope": scope, "expires_in_days": 7}),
+            json!({"name": "S3 client", "scope": scope, "expires_in_days": 7, "request_id":uuid::Uuid::now_v7(), "expected_sign_in_id":session["sign_in_id"]}),
         )
         .await;
     assert_eq!(response.status(), StatusCode::CREATED);
-    let created: Value = response.json().await.unwrap();
+    let result: Value = response.json().await.unwrap();
+    assert_eq!(result["state"], "issued");
+    let created = &result["credential"];
     Key {
         id: created["access_key_id"].as_str().unwrap().to_owned(),
         secret: created["secret_access_key"].as_str().unwrap().to_owned(),

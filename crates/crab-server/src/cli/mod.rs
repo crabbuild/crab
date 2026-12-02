@@ -124,6 +124,10 @@ enum ProvisioningCommand {
 
 #[derive(Subcommand)]
 enum AccountCommand {
+    /// Inspect durable PAT/S3 source preparation and state-key binding.
+    CredentialStatus,
+    /// Convert PAT/S3 sources after stopping old writers and backing up root and keys.
+    PrepareCredentials,
     /// Inspect explicit account security-event preparation.
     SecurityAuditStatus,
     /// Convert legacy account records after stopping old writers.
@@ -696,6 +700,20 @@ async fn team_preflight(config: &crab_server::Config) -> crab_server::Result<()>
             "Authentication audit sources are not prepared. Stop old writers; run cells prepare-security-audit then accounts prepare-security-audit before public ingress",
         ));
     }
+    if config
+        .auth
+        .as_ref()
+        .is_some_and(|auth| auth.state_key_file.is_some())
+    {
+        let credentials: serde_json::Value = serde_json::from_slice(
+            &management_body(config, "/internal/accounts/credentials").await?,
+        )?;
+        if credentials["state"] != "ready" {
+            return Err(crab_server::Error::TeamPreflight(
+                "Durable PAT/S3 credential sources are not prepared. Stop old writers, back up the root and state key, then run accounts prepare-credentials",
+            ));
+        }
+    }
     let sink: serde_json::Value =
         serde_json::from_slice(&management_body(config, "/internal/security-audit").await?)?;
     if sink["state"] != "ready" {
@@ -714,6 +732,18 @@ async fn accounts(
     command: AccountCommand,
 ) -> crab_server::Result<()> {
     let (path, input) = match command {
+        AccountCommand::CredentialStatus => {
+            println!(
+                "{}",
+                String::from_utf8_lossy(
+                    &management_body(config, "/internal/accounts/credentials").await?
+                )
+            );
+            return Ok(());
+        }
+        AccountCommand::PrepareCredentials => {
+            return security_audit::prepare_credentials(config).await;
+        }
         AccountCommand::SecurityAuditStatus => {
             println!(
                 "{}",

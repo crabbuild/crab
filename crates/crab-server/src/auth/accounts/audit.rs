@@ -25,6 +25,8 @@ pub(crate) struct AccountAuditScan {
     accounts_complete: bool,
     sessions_complete: bool,
     sessions: super::super::session_state::audit::Scan,
+    credentials: [super::super::account_credentials::discovery::Scan; 2],
+    credentials_complete: [bool; 2],
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -215,9 +217,9 @@ impl Authentication {
             .try_lock()
             .map_err(|_| AuthError::Busy)?;
         let mut progress = ReconcileProgress::default();
-        // Both sources keep bounded service on every frame. Earlier EOF is
+        // All four sources keep bounded service on every frame. Earlier EOF is
         // progress, not permission to starve arrivals behind the longer stream.
-        {
+        let account_result = async {
             let objects = scan.objects.get_or_insert_with(|| {
                 self.state
                     .store
@@ -225,7 +227,7 @@ impl Authentication {
             });
             // Keep the provider stream between frames, not a guessed lexicographic
             // key cursor. Failed objects cannot monopolize the next frame.
-            for _ in 0..8 {
+            for _ in 0..4 {
                 let Some(meta) = objects.next().await else {
                     scan.objects = None;
                     scan.accounts_complete = true;
@@ -281,15 +283,53 @@ impl Authentication {
                     }
                 }
             }
+            Ok::<_, AuthError>(())
+        }.await;
+        if let Err(error) = account_result {
+            progress.failed += 1;
+            tracing::warn!(error = %error, "account source discovery will retry");
         }
-        let sessions = self
-            .reconcile_session_audit(cells, &mut scan.sessions)
-            .await?;
-        progress.attempted += sessions.attempted;
-        progress.acknowledged += sessions.acknowledged;
-        progress.failed += sessions.failed;
-        scan.sessions_complete |= sessions.sweep_complete;
-        progress.sweep_complete = scan.accounts_complete && scan.sessions_complete;
+        match self
+            .reconcile_session_audit(cells, &mut scan.sessions, 4)
+            .await
+        {
+            Ok(sessions) => {
+                progress.attempted += sessions.attempted;
+                progress.acknowledged += sessions.acknowledged;
+                progress.failed += sessions.failed;
+                scan.sessions_complete |= sessions.sweep_complete;
+            }
+            Err(error) => {
+                progress.failed += 1;
+                tracing::warn!(error = %error, "session source discovery will retry");
+            }
+        }
+        for (position, family) in [
+            super::super::account_credentials::Family::PersonalToken,
+            super::super::account_credentials::Family::S3Key,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            match self
+                .reconcile_credentials(cells, family, &mut scan.credentials[position], 4)
+                .await
+            {
+                Ok(result) => {
+                    progress.attempted += result.attempted;
+                    progress.acknowledged += result.acknowledged;
+                    progress.failed += result.failed;
+                    scan.credentials_complete[position] |= result.sweep_complete;
+                }
+                Err(error) => {
+                    progress.failed += 1;
+                    tracing::warn!(error = %error, "credential source discovery will retry");
+                }
+            }
+        }
+        progress.sweep_complete = scan.accounts_complete
+            && scan.sessions_complete
+            && scan.credentials_complete.iter().all(|complete| *complete);
         if progress.sweep_complete {
             // Reset every cursor together so a subsequent idle sweep cannot
             // count a previous partial tail as complete source coverage.

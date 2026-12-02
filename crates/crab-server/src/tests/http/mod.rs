@@ -399,6 +399,24 @@ impl Harness {
         )
         .await;
         harness.initialize_directory().await;
+        for frame in 0..100 {
+            if harness
+                .server
+                .auth
+                .as_ref()
+                .unwrap()
+                .prepare_credentials()
+                .await
+                .unwrap()
+                == crate::auth::accounts::audit::Preparation::Ready
+            {
+                break;
+            }
+            assert!(
+                frame < 99,
+                "credential source fixture preparation did not finish"
+            );
+        }
         harness
     }
 

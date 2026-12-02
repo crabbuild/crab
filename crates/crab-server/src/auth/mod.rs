@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-mod account_credentials;
+pub(crate) mod account_credentials;
 mod accounts;
 pub(crate) mod automation;
 mod backchannel_logout;
@@ -64,6 +64,20 @@ pub(crate) enum AuthError {
     AuditPending,
     #[error("legacy provider logout outcome is uncertain")]
     LegacyLogoutUncertain,
+    #[error("credential request conflicts with its captured input")]
+    CredentialConflict,
+    #[error("credential inventory is at capacity")]
+    CredentialCapacity,
+    #[error("credential authority or inventory is inconsistent")]
+    CredentialIntegrity,
+    #[error("credential state encoding is invalid")]
+    CredentialEncoding(#[source] serde_json::Error),
+    #[error("credential preparation and a matching persistent state key are required")]
+    CredentialPreparation,
+    #[error("credential preparation requires operator review")]
+    CredentialPreparationIssue(#[source] Box<account_credentials::preparation::Problem>),
+    #[error("credential mutation outcome is uncertain")]
+    CredentialUncertain(#[source] Box<AuthError>),
     #[error("feature not enabled")]
     Disabled,
     #[error("repository authorization unavailable")]
@@ -124,6 +138,31 @@ impl IntoResponse for AuthError {
                 StatusCode::CONFLICT,
                 "logout_outcome_uncertain",
                 "This historical logout requires operator review; it cannot be resumed.",
+            ),
+            Self::CredentialConflict => (
+                StatusCode::CONFLICT,
+                "credential_request_conflict",
+                "This credential request differs from its original input or sign-in.",
+            ),
+            Self::CredentialCapacity => (
+                StatusCode::TOO_MANY_REQUESTS,
+                "credential_capacity",
+                "Resolve pending requests or wait for acknowledged revocation cleanup before issuing another.",
+            ),
+            Self::CredentialIntegrity | Self::CredentialEncoding(_) => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "credential_inventory_unavailable",
+                "Credential inventory requires operator review.",
+            ),
+            Self::CredentialPreparation | Self::CredentialPreparationIssue(_) => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "credential_preparation_required",
+                "Credential issuance requires operator preparation.",
+            ),
+            Self::CredentialUncertain(_) => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "credential_outcome_uncertain",
+                "Inspect or cancel this exact credential request before creating a new one.",
             ),
             Self::Disabled => (
                 StatusCode::NOT_FOUND,
@@ -215,6 +254,7 @@ struct AuthState {
     session_preparation_scan: Arc<Mutex<session_state::preparation::Scan>>,
     account_audit_scan: Arc<Mutex<accounts::AccountAuditScan>>,
     account_audit_preparation_scan: Arc<Mutex<accounts::AccountAuditScan>>,
+    credential_preparation_scan: Arc<Mutex<account_credentials::preparation::Scan>>,
     pending_checks: Arc<Mutex<HashMap<Key, futures_util::future::WeakShared<SessionCheck>>>>,
 }
 
@@ -289,6 +329,7 @@ pub(crate) struct Authentication {
     webhook_key: Option<[u8; 32]>,
     mirror_key: Option<[u8; 32]>,
     s3_key: Option<[u8; 32]>,
+    credential_key: Option<[u8; 32]>,
     scim_key: Option<blake3::Hash>,
     scim_admission: Semaphore,
     admission: Semaphore,
@@ -326,6 +367,7 @@ impl Authentication {
             account_audit_scan: Arc::default(),
             account_audit_preparation_scan: Arc::default(),
             pending_checks: Arc::default(),
+            credential_preparation_scan: Arc::default(),
         };
         let secret = config
             .client_secret_file
@@ -342,27 +384,32 @@ impl Authentication {
                 Ok(ClientSecret::new(text.to_owned()))
             })
             .transpose()?;
-        let (cursor_key, webhook_key, mirror_key, s3_key) = match &config.state_key_file {
-            Some(path) => {
-                let secret = std::fs::read(path).map_err(AuthError::provider)?;
-                if secret.len() < 32 {
-                    return Err(AuthError::Invalid);
+        let (cursor_key, webhook_key, mirror_key, s3_key, credential_key) =
+            match &config.state_key_file {
+                Some(path) => {
+                    let secret = std::fs::read(path).map_err(AuthError::provider)?;
+                    if secret.len() < 32 {
+                        return Err(AuthError::Invalid);
+                    }
+                    (
+                        blake3::derive_key("crab http server state key v1", &secret),
+                        Some(blake3::derive_key(
+                            "crab github actions webhook key v1",
+                            &secret,
+                        )),
+                        Some(blake3::derive_key(
+                            "crab git mirror credential key v1",
+                            &secret,
+                        )),
+                        Some(blake3::derive_key("crab s3 access key secret v1", &secret)),
+                        Some(blake3::derive_key(
+                            "crab account credential identifiers v2",
+                            &secret,
+                        )),
+                    )
                 }
-                (
-                    blake3::derive_key("crab http server state key v1", &secret),
-                    Some(blake3::derive_key(
-                        "crab github actions webhook key v1",
-                        &secret,
-                    )),
-                    Some(blake3::derive_key(
-                        "crab git mirror credential key v1",
-                        &secret,
-                    )),
-                    Some(blake3::derive_key("crab s3 access key secret v1", &secret)),
-                )
-            }
-            None => (rand::random(), None, None, None),
-        };
+                None => (rand::random(), None, None, None, None),
+            };
         let http = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(10))
@@ -380,6 +427,7 @@ impl Authentication {
             webhook_key,
             mirror_key,
             s3_key,
+            credential_key,
             scim_key,
             scim_admission: Semaphore::new(4),
             admission: Semaphore::new(8),

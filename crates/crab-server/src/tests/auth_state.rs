@@ -16,6 +16,8 @@ pub(crate) struct PausedGet {
 pub(crate) struct DelayedAuth {
     inner: object_store::memory::InMemory,
     pub(crate) next: std::sync::Mutex<Option<PausedPut>>,
+    pub(crate) next_create: std::sync::Mutex<Option<PausedPut>>,
+    pub(crate) fail_create_reply: std::sync::Mutex<Option<object_store::path::Path>>,
     pub(crate) next_get: std::sync::Mutex<Option<PausedGet>>,
 }
 
@@ -43,12 +45,38 @@ impl object_store::ObjectStore for DelayedAuth {
                 None
             }
         };
+        let paused = paused.or_else(|| {
+            let mut next = self.next_create.lock().unwrap();
+            if matches!(&options.mode, object_store::PutMode::Create)
+                && next.as_ref().is_some_and(|gate| gate.path == *path)
+            {
+                next.take()
+            } else {
+                None
+            }
+        });
         if let Some(paused) = paused {
             paused.entered.send(()).unwrap();
             paused.release.await.unwrap();
         }
+        let fail_reply = matches!(&options.mode, object_store::PutMode::Create) && {
+            let mut next = self.fail_create_reply.lock().unwrap();
+            if next.as_ref().is_some_and(|selected| selected == path) {
+                next.take();
+                true
+            } else {
+                false
+            }
+        };
         // The gate precedes the provider's conditional update, not its reply.
-        self.inner.put_opts(path, body, options).await
+        let result = self.inner.put_opts(path, body, options).await;
+        if result.is_ok() && fail_reply {
+            return Err(object_store::Error::Generic {
+                store: "auth fixture",
+                source: Box::new(std::io::Error::other("committed PUT reply was lost")),
+            });
+        }
+        result
     }
     async fn put_multipart_opts(
         &self,

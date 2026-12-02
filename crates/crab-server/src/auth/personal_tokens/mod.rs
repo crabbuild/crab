@@ -13,23 +13,26 @@ use axum::{
     Extension, Json, Router,
     extract::{DefaultBodyLimit, Path, State},
     http::StatusCode,
-    routing::{delete, get},
+    routing::{delete, get, post},
 };
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use super::{
     AuthError, Authentication, Identity, Principal,
-    account_credentials::{Credential, Issuance, Issued, expired, manager},
+    account_credentials::{
+        self as credentials, AccountCredentialRequestStatus, Family, Input, SecretMaterial, manager,
+    },
     key, now_epoch,
 };
 use crate::{RepositoryAccess, server::Server};
 
 const PREFIX: &str = "crab_pat_";
-const RECORD_FORMAT: u8 = 1;
 
 /// A GitHub classic OAuth scope that Crab enforces or explicitly accepts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize, Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, ts(rename = "PersonalTokenScope"))]
 pub(crate) enum Scope {
     /// Repository access bounded by the account's own current role. Without
     /// it a token reads public repositories only.
@@ -111,201 +114,213 @@ impl PersonalToken {
     }
 }
 
-#[derive(Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-struct StoredToken {
-    format: u8,
-    id: Uuid,
-    digest: String,
-    issuer: String,
-    subject: String,
-    // The issuing session's display name, recorded as attribution fallback
-    // like other credentials; Directory profiles still supply public names.
-    account_name: String,
-    name: String,
-    scopes: BTreeSet<Scope>,
-    created_at: u64,
-    expires_at: u64,
-    account_revision: u64,
-}
-
-/// What an account sees about one of its tokens; the secret is never stored.
-#[derive(Serialize)]
-pub(crate) struct TokenSummary {
+/// A non-secret issued personal-token summary.
+#[derive(Clone, Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub(crate) struct PersonalTokenSummary {
     id: Uuid,
     name: String,
-    scopes: Vec<&'static str>,
+    scopes: Vec<Scope>,
     created_at: u64,
     expires_at: u64,
     expired: bool,
 }
-
-impl From<&StoredToken> for TokenSummary {
-    fn from(token: &StoredToken) -> Self {
-        Self {
-            id: token.id,
-            name: token.name.clone(),
-            scopes: token.scopes.iter().map(|scope| scope.as_str()).collect(),
-            created_at: token.created_at,
-            expires_at: token.expires_at,
-            expired: expired(token.expires_at),
-        }
+impl TryFrom<credentials::Summary> for PersonalTokenSummary {
+    type Error = AuthError;
+    fn try_from(value: credentials::Summary) -> Result<Self, Self::Error> {
+        let credentials::Scope::PersonalToken(scopes) = value.scope else {
+            return Err(AuthError::CredentialIntegrity);
+        };
+        Ok(Self {
+            id: value.id,
+            name: value.name,
+            scopes: scopes.into_iter().collect(),
+            created_at: value.created_at,
+            expires_at: value.expires_at,
+            expired: now_epoch().is_ok_and(|now| now >= value.expires_at),
+        })
     }
 }
-
-impl Credential for StoredToken {
-    const RECORDS: &'static str = "personal-tokens";
-    const INDEX: &'static str = "identity-personal-tokens";
-    const INDEX_CONTEXT: &'static str = "crab identity personal tokens v1";
-
-    fn issued(&self) -> Issued<'_> {
-        Issued {
-            current: self.format == RECORD_FORMAT,
-            id: self.id,
-            issuer: &self.issuer,
-            subject: &self.subject,
-            created_at: self.created_at,
-            expires_at: self.expires_at,
-            account_revision: self.account_revision,
-        }
+/// An exact browser issuance intent bound to its original sign-in.
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub(crate) struct PersonalTokenCreateRequest {
+    pub(crate) name: String,
+    pub(crate) scopes: Vec<String>,
+    pub(crate) expires_in_days: Option<u64>,
+    pub(crate) request_id: Uuid,
+    pub(crate) expected_sign_in_id: Uuid,
+}
+impl PersonalTokenCreateRequest {
+    fn input(&self) -> Result<Input, AuthError> {
+        let scopes = self
+            .scopes
+            .iter()
+            .map(|scope| Scope::parse(scope).ok_or(AuthError::Invalid))
+            .collect::<Result<_, _>>()?;
+        Input::new(
+            self.request_id,
+            self.expected_sign_in_id,
+            &self.name,
+            self.expires_in_days,
+            credentials::Scope::PersonalToken(scopes),
+        )
     }
+}
+/// The original invocation's one-time personal-token result.
+#[derive(Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub(crate) struct CreatedPersonalToken {
+    token: String,
+    #[serde(flatten)]
+    summary: PersonalTokenSummary,
+}
+/// A one-time issue result or non-secret historical request status.
+#[derive(Serialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub(crate) enum PersonalTokenCreation {
+    Issued {
+        credential: CreatedPersonalToken,
+    },
+    Existing {
+        request: AccountCredentialRequestStatus,
+    },
+}
+/// A complete bounded inventory or explicit missing index.
+#[derive(Serialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub(crate) enum PersonalTokenInventory {
+    Missing,
+    Ready { items: Vec<PersonalTokenSummary> },
 }
 
 pub(super) fn recognizes(secret: &str) -> bool {
     secret.starts_with(PREFIX)
 }
-
 fn parse(token: &str) -> Option<Uuid> {
     let (id, secret) = token.strip_prefix(PREFIX)?.split_once('.')?;
     blake3::Hash::from_hex(secret).ok()?;
     Uuid::parse_str(id).ok().filter(|id| !id.is_nil())
 }
-
 impl Authentication {
-    /// Verifies a presented token against its record and the account's
-    /// current lifecycle revision.
     pub(super) async fn verify_personal_token(&self, token: &str) -> Option<Principal> {
-        let record: StoredToken = self
+        self.require_credential_preparation().await.ok()?;
+        let record = self
             .state
-            .live_credential(self.issuer(), parse(token)?)
+            .live_credential(self.issuer(), Family::PersonalToken, parse(token)?)
             .await
             .ok()??;
-        // `blake3::Hash` equality is constant time.
-        if blake3::Hash::from_hex(&record.digest).ok()? != blake3::Hash::from_bytes(key(token)) {
+        let SecretMaterial::PersonalToken { digest } = record.material else {
+            return None;
+        };
+        if blake3::Hash::from_bytes(digest) != blake3::Hash::from_bytes(key(token)) {
             return None;
         }
-        let token = PersonalToken {
-            identity: Identity {
-                issuer: record.issuer,
-                subject: record.subject,
-                name: record.account_name,
-            },
-            scopes: record.scopes,
-            expires_at: record.expires_at,
+        let credentials::Scope::PersonalToken(scopes) = record.scope else {
+            return None;
         };
-        Some(Principal::token(Arc::new(token)))
-    }
-
-    async fn create_personal_token(
-        &self,
-        identity: &Identity,
-        request: CreateRequest,
-    ) -> Result<Created, AuthError> {
-        let scopes: BTreeSet<Scope> = request
-            .scopes
-            .iter()
-            .map(|scope| Scope::parse(scope).ok_or(AuthError::Invalid))
-            .collect::<Result<_, _>>()?;
-        let Issuance {
-            id,
-            issuer,
-            subject,
-            account_name,
-            name,
-            created_at,
-            expires_at,
-            account_revision,
-        } = self
-            .state
-            .issue::<StoredToken>(identity, &request.name, request.expires_in_days)
-            .await?;
-        let secret = blake3::Hash::from_bytes(rand::random());
-        let token = format!("{PREFIX}{}.{secret}", id.simple());
-        let record = StoredToken {
-            format: RECORD_FORMAT,
-            id,
-            digest: blake3::Hash::from_bytes(key(&token)).to_hex().to_string(),
-            issuer,
-            subject,
-            account_name,
-            name,
+        Some(Principal::token(Arc::new(PersonalToken {
+            identity: record.identity,
             scopes,
-            created_at,
-            expires_at,
-            account_revision,
-        };
-        self.state.store_credential(&record).await?;
-        Ok(Created {
-            token,
-            summary: TokenSummary::from(&record),
-        })
+            expires_at: record.expires_at,
+        })))
     }
 }
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct CreateRequest {
-    name: String,
-    scopes: Vec<String>,
-    expires_in_days: Option<u64>,
-}
-
-#[derive(Serialize)]
-struct Created {
-    token: String,
-    #[serde(flatten)]
-    summary: TokenSummary,
-}
-
 pub(super) fn routes() -> Router<Arc<Server>> {
     Router::new()
-        .route(
-            "/api/personal-access-tokens",
-            get(list).post(create).layer(DefaultBodyLimit::max(2048)),
-        )
+        .route("/api/personal-access-tokens", get(list).post(create))
         .route("/api/personal-access-tokens/{id}", delete(revoke))
+        .route("/api/personal-access-tokens/requests/status", post(status))
+        .route("/api/personal-access-tokens/requests/cancel", post(cancel))
+        .layer(DefaultBodyLimit::max(2048))
 }
-
 async fn list(
     State(server): State<Arc<Server>>,
     Extension(principal): Extension<Principal>,
-) -> Result<Json<Vec<TokenSummary>>, AuthError> {
-    let (auth, identity) = manager(&server, &principal)?;
-    let tokens = auth
-        .state
-        .list_credentials::<StoredToken>(&identity)
-        .await?;
-    Ok(Json(tokens.iter().map(TokenSummary::from).collect()))
+) -> Result<Json<PersonalTokenInventory>, AuthError> {
+    let (auth, identity, _) = manager(&server, &principal).await?;
+    let inventory = match auth
+        .credential_inventory(&identity, Family::PersonalToken)
+        .await?
+    {
+        None => PersonalTokenInventory::Missing,
+        Some(items) => PersonalTokenInventory::Ready {
+            items: items
+                .into_iter()
+                .map(PersonalTokenSummary::try_from)
+                .collect::<Result<_, _>>()?,
+        },
+    };
+    Ok(Json(inventory))
 }
-
 async fn create(
     State(server): State<Arc<Server>>,
     Extension(principal): Extension<Principal>,
-    Json(request): Json<CreateRequest>,
-) -> Result<(StatusCode, Json<Created>), AuthError> {
-    let (auth, identity) = manager(&server, &principal)?;
-    let created = auth.create_personal_token(&identity, request).await?;
-    Ok((StatusCode::CREATED, Json(created)))
+    Json(request): Json<PersonalTokenCreateRequest>,
+) -> Result<(StatusCode, Json<PersonalTokenCreation>), AuthError> {
+    let (auth, identity, session) = manager(&server, &principal).await?;
+    match auth
+        .issue_credential(&identity, session, request.input()?, |id| {
+            let token = format!(
+                "{PREFIX}{}.{}",
+                id.simple(),
+                blake3::Hash::from_bytes(rand::random())
+            );
+            (
+                SecretMaterial::PersonalToken {
+                    digest: key(&token),
+                },
+                token,
+            )
+        })
+        .await?
+    {
+        credentials::authority::Creation::Issued(value) => Ok((
+            StatusCode::CREATED,
+            Json(PersonalTokenCreation::Issued {
+                credential: CreatedPersonalToken {
+                    token: value.secret,
+                    summary: value.summary.try_into()?,
+                },
+            }),
+        )),
+        credentials::authority::Creation::Existing(request) => Ok((
+            StatusCode::OK,
+            Json(PersonalTokenCreation::Existing { request }),
+        )),
+    }
 }
-
+async fn status(
+    State(server): State<Arc<Server>>,
+    Extension(principal): Extension<Principal>,
+    Json(request): Json<PersonalTokenCreateRequest>,
+) -> Result<Json<AccountCredentialRequestStatus>, AuthError> {
+    let (auth, identity, _) = manager(&server, &principal).await?;
+    Ok(Json(
+        auth.credential_status(&identity, &request.input()?).await?,
+    ))
+}
+async fn cancel(
+    State(server): State<Arc<Server>>,
+    Extension(principal): Extension<Principal>,
+    Json(request): Json<PersonalTokenCreateRequest>,
+) -> Result<Json<AccountCredentialRequestStatus>, AuthError> {
+    let (auth, identity, session) = manager(&server, &principal).await?;
+    Ok(Json(
+        auth.cancel_credential(&identity, session, &request.input()?)
+            .await?,
+    ))
+}
 async fn revoke(
     State(server): State<Arc<Server>>,
     Extension(principal): Extension<Principal>,
     Path(id): Path<Uuid>,
 ) -> Result<StatusCode, AuthError> {
-    let (auth, identity) = manager(&server, &principal)?;
-    auth.state
-        .revoke_credential::<StoredToken>(&identity, id)
+    let (auth, identity, session) = manager(&server, &principal).await?;
+    auth.delete_credential(&identity, session, Family::PersonalToken, id)
         .await?;
     Ok(StatusCode::NO_CONTENT)
 }

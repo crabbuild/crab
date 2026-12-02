@@ -11,16 +11,19 @@ use crate::tests::{git, http::Harness};
 mod gh;
 
 async fn token(h: &Harness, cookie: &str, scopes: &[&str]) -> String {
+    let session = h.json("/api/session", cookie).await;
     let response = h
         .write(
             Method::POST,
             "/api/personal-access-tokens",
             cookie,
-            json!({"name": "GitHub CLI", "scopes": scopes, "expires_in_days": 7}),
+            json!({"name": "GitHub CLI", "scopes": scopes, "expires_in_days": 7, "request_id":uuid::Uuid::now_v7(), "expected_sign_in_id":session["sign_in_id"]}),
         )
         .await;
     assert_eq!(response.status(), StatusCode::CREATED);
-    let created: Value = response.json().await.unwrap();
+    let result: Value = response.json().await.unwrap();
+    assert_eq!(result["state"], "issued");
+    let created = &result["credential"];
     assert!(created["expires_at"].as_u64().unwrap() > created["created_at"].as_u64().unwrap());
     created["token"].as_str().unwrap().to_owned()
 }
@@ -64,11 +67,7 @@ async fn rest(
 /// A harness under a nonempty storage root, which production requires and
 /// browser-created repositories need for their coordination keys.
 async fn rooted() -> Harness {
-    let store =
-        crab_storage::Store::new(std::sync::Arc::new(object_store::memory::InMemory::new()));
-    let h = Harness::new_with_store_and_prefix(false, false, store, "github").await;
-    h.initialize_directory().await;
-    h
+    Harness::with_ci_key("github").await
 }
 
 async fn alice(h: &Harness) -> (String, String) {
@@ -81,7 +80,7 @@ async fn alice(h: &Harness) -> (String, String) {
 
 #[tokio::test]
 async fn personal_tokens_authenticate_github_clients_and_nothing_else() {
-    let h = Harness::new(false).await;
+    let h = Harness::with_ci_key("github").await;
     let (cookie, token) = alice(&h).await;
 
     // gh's login check: the REST root must answer and report the scopes.
@@ -145,7 +144,9 @@ async fn personal_tokens_authenticate_github_clients_and_nothing_else() {
         assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "{path}");
     }
 
-    let listed = h.json("/api/personal-access-tokens", &cookie).await;
+    let inventory = h.json("/api/personal-access-tokens", &cookie).await;
+    assert_eq!(inventory["state"], "ready");
+    let listed = &inventory["items"];
     assert_eq!(listed.as_array().unwrap().len(), 1);
     assert_eq!(listed[0]["scopes"], json!(["repo", "read:org", "gist"]));
     assert!(listed[0].get("token").is_none());
@@ -166,13 +167,15 @@ async fn personal_tokens_authenticate_github_clients_and_nothing_else() {
 
 #[tokio::test]
 async fn token_creation_rejects_unknown_scopes_and_excess_lifetimes() {
-    let h = Harness::new(false).await;
+    let h = Harness::with_ci_key("github").await;
     let cookie = h.login().await;
-    for body in [
+    for mut body in [
         json!({"name": "bad scope", "scopes": ["admin:enterprise"], "expires_in_days": 7}),
         json!({"name": "too long", "scopes": ["repo"], "expires_in_days": 367}),
         json!({"name": "", "scopes": ["repo"]}),
     ] {
+        body["request_id"] = json!(uuid::Uuid::now_v7());
+        body["expected_sign_in_id"] = h.json("/api/session", &cookie).await["sign_in_id"].clone();
         let response = h
             .write(
                 Method::POST,
@@ -188,7 +191,7 @@ async fn token_creation_rejects_unknown_scopes_and_excess_lifetimes() {
 
 #[tokio::test]
 async fn feature_detection_matches_what_crab_implements() {
-    let h = Harness::new(false).await;
+    let h = Harness::with_ci_key("github").await;
     let (_, token) = alice(&h).await;
     let fields = |data: &Value, name: &str| -> Vec<String> {
         data[name]["fields"]
@@ -292,7 +295,7 @@ query IssueByNumber($owner: String!, $repo: String!, $number: Int!) {
 
 #[tokio::test]
 async fn gh_issue_documents_drive_the_native_issue_lifecycle() {
-    let h = Harness::new(false).await;
+    let h = Harness::with_ci_key("github").await;
     let (_, token) = alice(&h).await;
     let repository = data(
         &h,
@@ -697,7 +700,7 @@ async fn repository_attributes_reach_graphql_and_rest() {
 
 #[tokio::test]
 async fn scopes_roles_and_account_state_bound_every_token() {
-    let h = Harness::new(false).await;
+    let h = Harness::with_ci_key("github").await;
     let (cookie, full) = alice(&h).await;
     let public_only = token(&h, &cookie, &["read:org"]).await;
     // Without `repo`, a token reads public data only.

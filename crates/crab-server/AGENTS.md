@@ -51,8 +51,11 @@ and migration limitations.
    GitHub API requests and as the Basic password on Git transport.
    `auth/s3_keys/` owns account-bound S3 access keys with the same lifecycle;
    their secrets derive from the state key and a per-key salt, and only the S3
-   listener resolves them. `auth/account_credentials.rs` owns the record,
-   account index, issuance, and revocation both families share.
+   listener resolves them. `auth/account_credentials/` owns sole per-CID lifecycle authority, bounded
+   generation-bound CAS indexes, immutable material, exact non-secret request
+   recovery and explicit preparation shared by both families. Its discovery
+   joins the existing total16-visit audit coordinator; terminal authority is
+   permanent and material/index cleanup requires exact source acknowledgement.
    `auth/deploy_tokens/` owns administrator issue and revoke plus Git-only
    authentication of read-only repository credentials. The repository Cell
    stores versioned digests and expiry. Authentication verifies each transport

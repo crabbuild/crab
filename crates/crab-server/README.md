@@ -612,9 +612,40 @@ makes them outdated. New-side suggestions use the existing exact-head
 `/contents` mutation, so applying one creates the normal Git commit and keeps
 branch/blob conflicts authoritative.
 
+### Durable personal-token and S3-key preparation
+
+After the account/session preparation below, stop old authentication writers,
+back up the whole object root and external state key, then run
+`accounts prepare-credentials` through private mTLS management. Inspect with
+`accounts credential-status`. The existing `auth.state_key_file` must be durable
+and identical on every replica; preparation pins its derivation key. Key mismatch
+blocks request-based credential operations rather than creating a new namespace.
+Loopback browser sign-in without a state key remains available; durable PAT/S3
+issuance requires the key and completed preparation.
+
+Preparation preserves format1 credential IDs, PAT digests, S3 salts, scope,
+expiry and account revision without historical issue events. Already expired or
+account-fenced records retain an explicit denied baseline, with no invented
+revoker/time/event. Ambiguous unindexed material or more than50 currently valid
+legacy credentials stops with a private family/credential-ID diagnosis. Review or
+revoke those exact legacy records explicitly; preparation never repairs a grant
+from a missing index. Restart resumes admitted conversion. Rollback restores the
+whole previous root, state key and binary together; serving has no legacy reader.
+
+PAT/S3 issuance now requires a request UUID and original `expected_sign_in_id`.
+Only the acknowledged first invocation can receive its in-memory secret.
+Duplicates and exact status/cancel return non-secret state; a lost secret requires
+explicit cancellation/revocation followed by a new request UUID. The account's
+complete inventory has at most50 reserved credentials per family, enforced by one
+CAS index. A missing index is reported as `missing`, not an empty complete list.
+Permanent terminal request records fence delayed writes; they have no TTL.
+Retain credential authorities/material/indexes until their exact audit ACK and
+canonical cleanup permit release. Ordinary browser logout leaves already-issued
+PAT/S3 credentials valid; account revision changes and explicit revoke deny them.
+
 ### Account security audit preparation
 
-Stop all old authentication writers before this persistent-format upgrade. Remove
+Update all peers together and stop old authentication writers before this persistent-format upgrade. Remove
 TTL rules for sessions, identity markers and Git children first; retain them until
 exact audit acknowledgement and cleanup. Initialize/migrate
 Directory, then run `cells prepare-security-audit` and
@@ -642,8 +673,9 @@ The export captures a recorded-sequence bound, so later outbox deliveries belong
 to a subsequent export. The scope covers account changes, session activation/revocation, Git issuance and
 batch fences, and identity-session fences from verified provider logout.
 Git issuance records the exact repository UUID/access/close-issue scope, using
-opaque credential/sign-in IDs. PAT/S3 issuance, rejected sign-in outcomes and
-deploy-token events remain separate work. Provider/process qualification of the
+opaque credential/sign-in IDs. PAT/S3 issue and revoke events use their own
+credential authority revisions. Rejected sign-in and deploy-token events remain
+separate work. Provider/process qualification of the
 new credential formats is still required. For authenticated native/team/container
 installs, run both commands before public ingress and run `team-preflight` to
 verify sink/source readiness. Container entrypoint does not migrate authentication

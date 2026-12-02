@@ -23,6 +23,10 @@ pub(super) fn routes() -> Router<Arc<Server>> {
             "/internal/accounts/security-audit/reconcile",
             post(reconcile),
         )
+        .route(
+            "/internal/accounts/credentials",
+            get(credentials_status).post(credentials_prepare),
+        )
         .layer(DefaultBodyLimit::max(64 * 1024))
 }
 async fn status(State(server): State<Arc<Server>>) -> app::Result<Json<Value>> {
@@ -90,6 +94,42 @@ async fn accounts_prepare(State(server): State<Arc<Server>>) -> app::Result<Json
             .await
             .map_err(|error| app::Error::IdentityAuthority(Box::new(error)))?,
     )?))
+}
+async fn credentials_status(State(server): State<Arc<Server>>) -> app::Result<Json<Value>> {
+    let auth = server
+        .auth
+        .as_ref()
+        .ok_or(app::Error::Invalid("Sign-in is not configured"))?;
+    Ok(Json(serde_json::to_value(
+        auth.credential_preparation()
+            .await
+            .map_err(|error| app::Error::IdentityAuthority(Box::new(error)))?,
+    )?))
+}
+async fn credentials_prepare(State(server): State<Arc<Server>>) -> app::Result<Json<Value>> {
+    let _permit = super::admit(&server)?;
+    let cells = server.cells().ok_or(app::Error::CellUnavailable)?;
+    if !matches!(
+        cells
+            .query::<audit::GetStatus>(Address::Directory, None, ())
+            .await
+            .map_err(app::Error::Cell)?
+            .output,
+        audit::Status::Ready { .. }
+    ) {
+        return Err(app::Error::Invalid("Prepare the security audit sink first"));
+    }
+    let auth = server
+        .auth
+        .as_ref()
+        .ok_or(app::Error::Invalid("Sign-in is not configured"))?;
+    match auth.prepare_credentials().await {
+        Ok(state) => Ok(Json(serde_json::to_value(state)?)),
+        Err(crate::auth::AuthError::CredentialPreparationIssue(problem)) => Ok(Json(
+            json!({"state":"blocked", "reason":problem.reason, "family":problem.family, "credential_id":problem.id}),
+        )),
+        Err(error) => Err(app::Error::IdentityAuthority(Box::new(error))),
+    }
 }
 async fn reconcile(State(server): State<Arc<Server>>) -> app::Result<Json<Value>> {
     let _permit = super::admit(&server)?;

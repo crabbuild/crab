@@ -549,11 +549,14 @@ browser, and the APIs are unaffected. The setting is on by default.
 ### Create an S3 access key
 
 Open **Settings → S3 access keys**, or send `POST /api/s3-access-keys` from a
-browser session with `{"name": "laptop", "scope": "read", "expires_in_days": 30}`.
-The response shows `access_key_id` (`CRAB` and 32 hexadecimal digits) and
+browser session with `{"name":"laptop","scope":"read","expires_in_days":30,
+"request_id":"UUID","expected_sign_in_id":"CURRENT_SESSION_SIGN_IN_UUID"}`.
+Only a first, proved issuance returns `{state:"issued",credential:{...}}`; the credential shows `access_key_id` (`CRAB` and 32 hexadecimal digits) and
 `secret_access_key` (40 hexadecimal digits) once. `GET /api/s3-access-keys`
-lists keys with the endpoint and region, and
-`DELETE /api/s3-access-keys/{access_key_id}` revokes one.
+returns `{state:"missing"}` or the complete bounded
+`{state:"ready",endpoint,region,keys}` inventory.
+`DELETE /api/s3-access-keys/{access_key_id}` permanently fences one, including
+a known Pending primary without material.
 
 - **Issuance:** only an interactive browser session can create, list, or
   revoke keys. A key cannot mint keys.
@@ -567,7 +570,8 @@ lists keys with the endpoint and region, and
   group claims.
 - **Secrets:** storage holds no secret. Each secret derives from the state key
   and a random per-key salt, so rotating `auth.state_key_file` invalidates
-  every key.
+  every key. Durable request recovery additionally pins the derivation key;
+  changing it requires a separately reviewed migration, never a new namespace.
 
 Configure a client with the key, for example the AWS CLI:
 
@@ -2754,6 +2758,38 @@ principals receive a null sign-in ID. Draft ownership remains account-bound. Ano
 `POST /internal/security-audit` explicitly prepares the version1 Directory sink;
 `GET` reports missing/ready and the highest recorded sequence. It does not change
 the base Directory format or reconstruct earlier events.
+### Exact PAT/S3 request recovery
+
+`PersonalTokenCreateRequest` retains `name`, `scopes`, `expires_in_days` and adds
+required `request_id` and `expected_sign_in_id`. `S3KeyCreateRequest` uses `scope`
+(`read`/`write`) instead of `scopes`. Name trimming, default30-day lifetime and
+normalized sorted PAT scopes bind the request digest. Altered canonical input
+conflicts at the same opaque credential UUID. Existing PAT/S3 credential spelling
+is unchanged; credential IDs and client request IDs are separate values.
+
+Each family exposes `POST /api/FAMILY/requests/status` and `/requests/cancel`
+with the exact original CreateRequest. They return
+`{request_id,credential_id,state}` where state is `absent`, `pending`, `active`,
+`revoked` or `cancelled`. Current browser/CSRF proof authenticates the caller; a
+later sign-in of the same account may inspect/cancel the old body. It cannot
+become its original issuer or retrieve a secret. Only an absent first issuance
+requires the frozen expected sign-in to equal the currently verified sign-in.
+Creation returns `issued` with the ephemeral credential or `existing` with
+non-secret request status. No route resumes Pending or reconstructs a lost secret.
+A missing/mismatched Active index membership is an integrity failure, not usable
+Active status. Missing inventory is distinct from a complete `ready` inventory.
+
+`GET/POST /internal/accounts/credentials` and private
+`accounts credential-status` / `accounts prepare-credentials` own explicit
+format2 conversion and readiness. The CID primary is sole lifecycle authority;
+its immutable material is bounded8KiB, primary128KiB and index32KiB/50 IDs.
+Issued and reserved future revoke deltas commit with source CASes, never after
+the effect. Only exact event-ID/digest/nonzero-sequence ACK permits removal.
+Terminal primary/tombstones are permanent. Index generation and monotonic
+revision fence recreation and empty-index ABA. Fresh requests check primary,
+material binding, current index membership/generation and account revision.
+These fences do not cancel already-admitted work atomically.
+
 `GET/POST /internal/accounts/security-audit` inspects/prepares AccountV3 plus
 MarkerV2/static session2/Git token3 and provider ReplayV2.
 Preparation is private, bounded and resumable after draining old writers. Only
@@ -2770,16 +2806,19 @@ audit metadata does not participate in equality or credential verification.
 Operator attribution uses only the verified management client-certificate SHA256;
 provisioning attribution refers to the event target's authenticated issuer.
 
-The envelope's typed `source` is `account`, `identity_sessions`, or `session`.
+The envelope's typed `source` is `account`, `identity_sessions`, `session`,
+`personal_token`, or `s3_key`.
 Delta revisions belong respectively to account lifecycle, identity-session
-generation, or the opaque sign-in marker authority; each is independent of the
-sink's recorded sequence.
+generation, sign-in marker authority, or individual credential authority; each
+is independent of the sink's recorded sequence.
 JSON and CSV exports include this source. The sink permanently binds opaque event
 UUID + canonical typed-body digest to a recorded sequence. Source removal requires exact UUID/digest acknowledgement in
 an ETag CAS. Reply loss reuses the original sink sequence. Background account
-scans retain a streaming iterator between eight-object frames, advance past
-failed objects and start a new exhaustive sweep after restart, without assuming
-provider listing order. `POST /internal/accounts/security-audit/reconcile` attempts
+scans retain unordered streams with at most16 total source visits per frame
+(four each for account, session/Git, PAT and S3). Earlier EOF is progress, not
+permission to stop a short source; failed/short sources do not starve other
+families. All cursors reset at the global boundary. Restart re-enumerates; a
+complete pass is not a concurrent snapshot or delivery deadline. `POST /internal/accounts/security-audit/reconcile` attempts
 one independent bounded frame; it does not claim that the whole namespace drained.
 
 `POST /internal/security-audit/export` accepts `{filter:{target:null|{issuer,subject}},

@@ -14,8 +14,14 @@ pub(super) async fn post(config: &Config, path: &str) -> Result<Vec<u8>> {
     )
 }
 pub(super) async fn prepare_accounts(config: &Config) -> Result<()> {
+    prepare_source(config, "/internal/accounts/security-audit").await
+}
+pub(super) async fn prepare_credentials(config: &Config) -> Result<()> {
+    prepare_source(config, "/internal/accounts/credentials").await
+}
+async fn prepare_source(config: &Config, path: &str) -> Result<()> {
     loop {
-        let bytes = post(config, "/internal/accounts/security-audit").await?;
+        let bytes = post(config, path).await?;
         let value: Value = serde_json::from_slice(&bytes)?;
         match value["state"].as_str() {
             Some("ready") => {
@@ -23,9 +29,15 @@ pub(super) async fn prepare_accounts(config: &Config) -> Result<()> {
                 return Ok(());
             }
             Some("preparing") => (),
+            Some("blocked") => {
+                println!("{}", serde_json::to_string(&value)?);
+                return Err(Error::Config(
+                    "Credential preparation requires explicit operator review or revocation; no serving migration is available",
+                ));
+            }
             _ => {
                 return Err(Error::Config(
-                    "Account security audit preparation returned an invalid state",
+                    "Authentication source preparation returned an invalid state",
                 ));
             }
         }

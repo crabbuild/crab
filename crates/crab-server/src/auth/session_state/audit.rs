@@ -15,6 +15,7 @@ impl Authentication {
         &self,
         cells: &crate::cells::CellClient,
         scan: &mut Scan,
+        maximum: usize,
     ) -> Result<accounts::audit::ReconcileProgress, AuthError> {
         let children = scan.children;
         let stream = scan.objects.get_or_insert_with(|| {
@@ -29,7 +30,7 @@ impl Authentication {
             )))
         });
         let mut progress = accounts::audit::ReconcileProgress::default();
-        for _ in 0..8 {
+        for _ in 0..maximum {
             let Some(item) = stream.next().await else {
                 scan.objects = None;
                 scan.children = !children;

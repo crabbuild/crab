@@ -24,11 +24,23 @@ pub(crate) enum Initiator {
     Browser { sign_in_id: Uuid },
     ProviderLogout { delivery_id: Uuid },
     SessionMaintenance,
+    CredentialMaintenance,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum Change {
+    CredentialIssued {
+        credential_id: Uuid,
+        account_revision: u64,
+        scope: crate::auth::account_credentials::Scope,
+        expires_at: u64,
+    },
+    CredentialRevoked {
+        credential_id: Uuid,
+        account_revision: u64,
+        reason: CredentialRevocation,
+    },
     SessionFence,
     SessionIssued {
         sign_in_id: Uuid,
@@ -61,6 +73,14 @@ pub(crate) enum Change {
     },
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum CredentialRevocation {
+    Explicit,
+    AccountChanged,
+    Expired,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Delta {
@@ -80,6 +100,8 @@ pub(crate) enum Source {
     Account,
     IdentitySessions,
     Session,
+    PersonalToken,
+    S3Key,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -95,6 +117,51 @@ impl Event {
         self.target.validate()?;
         let d = &self.delta;
         let valid_change = match (self.source, &d.initiator, &d.change) {
+            (
+                source @ (Source::PersonalToken | Source::S3Key),
+                Initiator::Browser { sign_in_id },
+                Change::CredentialIssued {
+                    credential_id,
+                    scope,
+                    expires_at,
+                    ..
+                },
+            ) => {
+                !sign_in_id.is_nil()
+                    && !credential_id.is_nil()
+                    && *expires_at > 0
+                    && matches!(
+                        (source, scope.family()),
+                        (
+                            Source::PersonalToken,
+                            crate::auth::account_credentials::Family::PersonalToken
+                        ) | (
+                            Source::S3Key,
+                            crate::auth::account_credentials::Family::S3Key
+                        )
+                    )
+            }
+            (
+                Source::PersonalToken | Source::S3Key,
+                initiator,
+                Change::CredentialRevoked {
+                    credential_id,
+                    reason,
+                    ..
+                },
+            ) => {
+                !credential_id.is_nil()
+                    && match (initiator, reason) {
+                        (Initiator::Browser { sign_in_id }, CredentialRevocation::Explicit) => {
+                            !sign_in_id.is_nil()
+                        }
+                        (
+                            Initiator::CredentialMaintenance,
+                            CredentialRevocation::AccountChanged | CredentialRevocation::Expired,
+                        ) => true,
+                        _ => false,
+                    }
+            }
             (
                 Source::Account,
                 Initiator::Operator { .. },

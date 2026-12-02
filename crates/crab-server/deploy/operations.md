@@ -171,6 +171,16 @@ explicitly uncertain and cannot resume against later sign-ins. New deliveries
 freeze their session-generation fence before mutation; completed or covered
 replays never select a newer session generation. Provider logout leaves PAT/S3
 account-revision policy unchanged.
+For durable PAT/S3 features, run `accounts prepare-credentials` only after
+account/session preparation, stopped old writers and full-root/external-key
+backup. `accounts credential-status` reports readiness. Unknown/unindexed legacy
+material and valid inventory overflow require explicit operator review; do not
+clear evidence to force readiness. Credential authorities, material and account
+indexes must also be excluded from expiry rules. Terminal primaries are permanent;
+material/index cleanup follows exact source ACK. A key mismatch fails closed for
+request-based operations; it never initializes a replacement request namespace.
+Known credential-ID DELETE can still fence an existing format2 primary.
+
 Keep the state key stable across replicas and process replacement. Rotate peer
 certificates with valid overlap under the configured CA and verify mTLS before
 withdrawing the previous certificate.
