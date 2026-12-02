@@ -36,7 +36,7 @@ export function DiscussionResults({
 }) {
   const [density, setDensity] = useBrowserPreference(
     "crab-discussion-density",
-    ["comfortable", "compact"] as const,
+    ["default", "comfortable", "compact"] as const,
   );
   const filters = discussionFilters(url);
   const before = url.searchParams.get("before") ?? undefined;

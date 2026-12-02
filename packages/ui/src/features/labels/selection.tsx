@@ -208,7 +208,7 @@ export function LabelPicker({
                                 )
                               }
                             />
-                            <span className="flex min-w-0 flex-col gap-1 overflow-hidden">
+                            <span className="flex min-w-0 flex-col items-start gap-1 overflow-hidden">
                               <LabelBadge label={label} />
                               {label.description && (
                                 <span className="line-clamp-2 text-muted-foreground">

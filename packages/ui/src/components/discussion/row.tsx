@@ -81,7 +81,7 @@ export function DiscussionRow({
       </span>
       <div className="discussion-row-content">
         <div className="discussion-row-title">
-          <Link className="issue-link" href={href}>
+          <Link className="issue-link" href={href} title={item.title}>
             {item.title}
           </Link>
           {item.kind === "issue" && item.blocked && (
@@ -96,7 +96,7 @@ export function DiscussionRow({
           )}
           <LabelBadges labels={item.labels} />
         </div>
-        <p className="muted">
+        <p className="discussion-row-meta muted">
           {item.state === "open" ? (
             <>
               #{item.number} opened <RelativeTime value={item.created_at} /> by{" "}
