@@ -2,6 +2,48 @@
 // Run npm run contracts:generate to update.
 
 // prettier-ignore
+export type CredentialRequestState = "absent" | "pending" | "active" | "revoked" | "cancelled";
+
+// prettier-ignore
+export type AccountCredentialRequestStatus = { request_id: string, credential_id: string, state: CredentialRequestState, };
+
+// prettier-ignore
+export type PersonalTokenScope = "repo" | "read:org" | "delete_repo" | "workflow" | "gist";
+
+// prettier-ignore
+export type PersonalTokenCreateRequest = { name: string, scopes: Array<string>, expires_in_days: number | null, request_id: string, expected_sign_in_id: string, };
+
+// prettier-ignore
+export type PersonalTokenSummary = { id: string, name: string, scopes: Array<PersonalTokenScope>, created_at: number, expires_at: number, expired: boolean, };
+
+// prettier-ignore
+export type CreatedPersonalToken = { token: string, id: string, name: string, scopes: Array<PersonalTokenScope>, created_at: number, expires_at: number, expired: boolean, };
+
+// prettier-ignore
+export type PersonalTokenCreation = { "state": "issued", credential: CreatedPersonalToken, } | { "state": "existing", request: AccountCredentialRequestStatus, };
+
+// prettier-ignore
+export type PersonalTokenInventory = { "state": "missing" } | { "state": "ready", items: Array<PersonalTokenSummary>, };
+
+// prettier-ignore
+export type S3KeyScope = "read" | "write";
+
+// prettier-ignore
+export type S3KeyCreateRequest = { name: string, scope: S3KeyScope, expires_in_days: number | null, request_id: string, expected_sign_in_id: string, };
+
+// prettier-ignore
+export type S3KeySummary = { access_key_id: string, name: string, scope: S3KeyScope, created_at: number, expires_at: number, expired: boolean, };
+
+// prettier-ignore
+export type CreatedS3Key = { secret_access_key: string, access_key_id: string, name: string, scope: S3KeyScope, created_at: number, expires_at: number, expired: boolean, };
+
+// prettier-ignore
+export type S3KeyCreation = { "state": "issued", credential: CreatedS3Key, } | { "state": "existing", request: AccountCredentialRequestStatus, };
+
+// prettier-ignore
+export type S3KeyInventory = { "state": "missing" } | { "state": "ready", endpoint: string | null, region: string, keys: Array<S3KeySummary>, };
+
+// prettier-ignore
 export type SessionIdentity = { issuer: string, subject: string, name: string, };
 
 // prettier-ignore
