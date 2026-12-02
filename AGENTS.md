@@ -76,8 +76,9 @@ composes native v2 SDK reads and the bundled CLI. There is no Python package.
 ## Rust builds across worktrees
 
 Share one local Kache store. Keep Cargo's intermediates and final artifacts
-private to each checkout on `/Volumes/Workspace`. If the volume is unmounted,
-stop and report. Building on the main disk can exhaust it.
+private to each checkout under `$HOME/Workspace`, which links to
+`/Volumes/Workspace` on this host. If the volume is unmounted, stop and
+report. Building on the main disk can exhaust it.
 
 ### One-time host setup
 
@@ -88,8 +89,9 @@ Run `kache init --check --no-service` to preview, then `kache init --no-service`
 to enable the Cargo wrapper and shell shims. Open a new terminal so the Kache
 Cargo shim is on `PATH`.
 
-Merge these settings into the user config files. Keep the other settings
-written by `kache init`. When migrating an existing host, clear old
+Merge these settings into the user config files. Use absolute paths in the
+TOML settings and `$HOME/Workspace` in shell commands. Keep the other
+settings written by `kache init`. When migrating an existing host, clear old
 `RUSTC_WRAPPER` overrides and the old global `incremental = false` setting.
 
 ```toml
@@ -121,8 +123,8 @@ checkout with its target directory set.
 ### Per-worktree commands
 
 - Set `CARGO_TARGET_DIR` for every Cargo or Make invocation. Use
-  `/Volumes/Workspace/crabbuild-target/crab-main` for the primary checkout and
-  `/Volumes/Workspace/crabbuild-target/crab-<worktree-name>` for each worktree.
+  `$HOME/Workspace/crabbuild-target/crab-main` for the primary checkout and
+  `$HOME/Workspace/crabbuild-target/crab-<worktree-name>` for each worktree.
   Pick a unique name once and reuse it for that checkout. Cargo puts binaries,
   libraries and docs in this target directory. Tests and scripts also use it
   as scratch space.
@@ -130,7 +132,7 @@ checkout with its target directory set.
   own directories on the mounted volume.
 
   ```bash
-  export CARGO_TARGET_DIR=/Volumes/Workspace/crabbuild-target/crab-review
+  export CARGO_TARGET_DIR="$HOME/Workspace/crabbuild-target/crab-review"
   cargo metadata --locked --no-deps --format-version 1 |
     jq '{build_directory, target_directory}'
   cargo check -p crab-types --locked
@@ -184,11 +186,11 @@ worktree's own `CARGO_TARGET_DIR` when running them in a worktree.
 
 ```bash
 cd crab
-CARGO_TARGET_DIR=/Volumes/Workspace/crabbuild-target/crab-main make install  # release binaries + install + git-remote-crab symlink
-CARGO_TARGET_DIR=/Volumes/Workspace/crabbuild-target/crab-main make test     # full cargo test + error_codes test
-CARGO_TARGET_DIR=/Volumes/Workspace/crabbuild-target/crab-main make clippy   # lint
-CARGO_TARGET_DIR=/Volumes/Workspace/crabbuild-target/crab-main make fmt      # format
-CARGO_TARGET_DIR=/Volumes/Workspace/crabbuild-target/crab-main make check    # fast compile check
+CARGO_TARGET_DIR="$HOME/Workspace/crabbuild-target/crab-main" make install  # release binaries + install + git-remote-crab symlink
+CARGO_TARGET_DIR="$HOME/Workspace/crabbuild-target/crab-main" make test     # full cargo test + error_codes test
+CARGO_TARGET_DIR="$HOME/Workspace/crabbuild-target/crab-main" make clippy   # lint
+CARGO_TARGET_DIR="$HOME/Workspace/crabbuild-target/crab-main" make fmt      # format
+CARGO_TARGET_DIR="$HOME/Workspace/crabbuild-target/crab-main" make check    # fast compile check
 ```
 
 Always install Crab binaries with `make install`.
