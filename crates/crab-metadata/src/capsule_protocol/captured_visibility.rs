@@ -1,10 +1,12 @@
 //! Captured visibility closure layers; physical presence never grants membership.
+use super::pointer::paged::MAX_CATALOG_BYTES;
 use crate::capsule_protocol::{
     CapsuleControl, CapsuleTransaction, CapsuleVisibilityDelta, CapsuleVisibilityReader,
     LayeredVisibilityReader, VisibilityChange, VisibilityEditHeader,
 };
 use crate::error::{MetadataError, Result};
-use crate::git_visibility::{GitVisibilityIndex, decode_oid};
+use crate::git_visibility::{GitVisibilityIndex, decode_oid, encode_oid};
+use crate::pages::PageWork;
 use crab_storage::Store;
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -16,6 +18,25 @@ pub enum VisibilityReconciliation {
 }
 
 impl VisibilityReconciliation {
+    /// Check batched object membership in any current captured ref, in requested order.
+    ///
+    /// Retained dictionary entries alone do not grant membership. Query output
+    /// and each paged lookup retain the metadata byte bounds; missing proof errors.
+    pub async fn contains_any(&self, oids: &[[u8; 20]]) -> Result<Vec<bool>> {
+        let bytes = u64::try_from(oids.len())
+            .ok()
+            .and_then(|n| n.checked_mul(64))
+            .ok_or_else(|| corrupt_path("captured visibility", "query size overflows"))?;
+        PageWork::new(MAX_CATALOG_BYTES, 0).admit_materialized(bytes)?;
+        match self {
+            Self::Complete(index) => Ok(oids
+                .iter()
+                .map(|oid| index.contains_hex_in_any_ref(&encode_oid(oid)))
+                .collect()),
+            Self::Paged(index) => index.contains_any(oids).await,
+        }
+    }
+
     /// Check expected ref values and captured prior-closure availability.
     pub async fn ready(
         &self,
@@ -190,6 +211,30 @@ impl CapturedVisibility {
                 break;
             }
             next = layer.parent;
+        }
+        Ok(result)
+    }
+
+    async fn contains_any(&self, oids: &[[u8; 20]]) -> Result<Vec<bool>> {
+        let mut result = vec![false; oids.len()];
+        let mut pending = (0..oids.len()).collect::<Vec<_>>();
+        for layer in self.refs.values() {
+            if pending.is_empty() {
+                break;
+            }
+            let keys = pending
+                .iter()
+                .map(|position| oids[*position])
+                .collect::<Vec<_>>();
+            let present = self.contains(Some(*layer), &keys).await?;
+            let mut unresolved = Vec::new();
+            for (position, present) in pending.into_iter().zip(present) {
+                result[position] = present;
+                if !present {
+                    unresolved.push(position);
+                }
+            }
+            pending = unresolved;
         }
         Ok(result)
     }

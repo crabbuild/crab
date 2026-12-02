@@ -206,6 +206,13 @@ identities across checkpoint publication. New pages and the descriptor are
 verified before checkpoint/history writes and root CAS. Ref-only publication
 and physical repacking reuse the existing commitment without catalog object I/O.
 
+`load_pointer_catalog_and_visibility_from_root` returns literal/dependency
+lookup and reconciled Git visibility from one immutable control capture.
+`VisibilityReconciliation::contains_any` batches exact OID queries over current
+ref closures; deleted refs and physical dictionary entries grant no membership.
+The caller retains captured sources against GC and owns cancellation. Output
+admission and individual paged queries preserve metadata byte bounds.
+
 A catalog delta resolves its selected dependency closure and rewrites affected
 paths, preserving ordered file bindings and immutable descriptor conflicts.
 

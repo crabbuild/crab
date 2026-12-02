@@ -757,13 +757,21 @@ async fn local_history_replacements_cannot_forge_fast_forward() {
 #[path = "capsule_push_data_tests.rs"]
 mod data;
 
-#[tokio::test]
-async fn retained_literals_survive_ref_deletion_but_reused_blobs_cannot_gain_native_intent() {
+fn remove_fixture_loose_object(target: &Path) {
+    #[cfg(windows)]
+    {
+        let mut permissions = std::fs::metadata(target).unwrap().permissions();
+        permissions.set_readonly(false);
+        std::fs::set_permissions(target, permissions).unwrap();
+    }
+    std::fs::remove_file(target).unwrap();
+}
+
+async fn seed_literal_history(fixture: &PolicyFixture) -> (Vec<u8>, gix_hash::ObjectId, String) {
     use crab_metadata::capsule_protocol::{
         Capsule, CapsuleRefEdit, CapsuleSection, CapsuleSectionKind, CapsuleTransaction,
         PointerCatalog,
     };
-    let fixture = PolicyFixture::new("refs/heads/main").await;
     let bytes = crab_types::pointer::Pointer {
         file_hash: [7; 32],
         size: 4096,
@@ -804,7 +812,7 @@ async fn retained_literals_survive_ref_deletion_but_reused_blobs_cannot_gain_nat
     let edits = vec![CapsuleRefEdit::new(
         "refs/heads/main",
         None,
-        Some(first),
+        Some(first.clone()),
         None,
     )];
     let transaction = CapsuleTransaction::new(base.record().digest(), edits.clone()).unwrap();
@@ -851,6 +859,14 @@ async fn retained_literals_survive_ref_deletion_but_reused_blobs_cannot_gain_nat
         .unwrap(),
         CapsulePublishAttempt::Committed(_)
     ));
+    (bytes, oid, first)
+}
+
+#[tokio::test]
+async fn retained_literals_survive_ref_deletion_but_reused_blobs_cannot_gain_native_intent() {
+    let fixture = PolicyFixture::new("refs/heads/main").await;
+    let (bytes, oid, _) = seed_literal_history(&fixture).await;
+    let git_dir = fixture.repository.path().join(".git");
     assert!(
         fixture
             .push(&[policy_spec("", "refs/heads/main")], PushConfig::default())
@@ -959,13 +975,7 @@ async fn retained_literals_survive_ref_deletion_but_reused_blobs_cannot_gain_nat
     // Git creates read-only loose objects. Replace only this owned fixture's
     // file so fault injection reaches the verifier on every supported platform.
     let replace = |target: &std::path::Path, bytes: &[u8]| {
-        #[cfg(windows)]
-        {
-            let mut permissions = std::fs::metadata(target).unwrap().permissions();
-            permissions.set_readonly(false);
-            std::fs::set_permissions(target, permissions).unwrap();
-        }
-        std::fs::remove_file(target).unwrap();
+        remove_fixture_loose_object(target);
         std::fs::write(target, bytes).unwrap();
     };
     for (target, replacement) in [(oid.to_string(), bogus_blob), (tree_oid, empty_tree)] {

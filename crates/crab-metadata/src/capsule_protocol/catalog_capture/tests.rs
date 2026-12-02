@@ -621,3 +621,36 @@ async fn current_catalog_opening_reads_follow_compacted_runs() {
         "provider reads should follow compacted proof blocks rather than logical edits: {observations:?}"
     );
 }
+
+#[tokio::test]
+async fn paired_catalog_and_visibility_remain_bound_to_the_same_capture() {
+    let (publication, _) = publication_catalog_fixture("refs/heads/main").await;
+    let (lookup, visibility) =
+        load_pointer_catalog_and_visibility_from_root(&publication.layout, &publication.root)
+            .await
+            .unwrap();
+    let replacement =
+        RootRecord::encode(RepositoryRoot::initial(&"9".repeat(64), "refs/heads/main").unwrap())
+            .unwrap();
+    publication
+        .layout
+        .store()
+        .put_overwrite(
+            &publication.layout.capsule_root_path(),
+            replacement.bytes().clone(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        visibility
+            .contains_any(&[[0x11; 20], [0x99; 20]])
+            .await
+            .unwrap(),
+        [true, false]
+    );
+    let selected = lookup
+        .files(publication.layout.store(), &["2".repeat(64)])
+        .await
+        .unwrap();
+    assert!(selected.files().contains_key(&"2".repeat(64)));
+}

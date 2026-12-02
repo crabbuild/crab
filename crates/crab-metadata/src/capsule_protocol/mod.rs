@@ -56,7 +56,7 @@ pub use captured_visibility::{
 pub use catalog_capture::{
     PublicationCatalogLookup, inspect_pointer_catalog_from_root,
     load_current_pointer_catalog_lookup, load_current_publication_catalog,
-    load_pointer_catalog_lookup_from_root,
+    load_pointer_catalog_and_visibility_from_root, load_pointer_catalog_lookup_from_root,
 };
 pub use history::{
     HistorySegment, HistorySegmentPointer, HistorySegmentState, MAX_HISTORY_CHAIN_BYTES,
