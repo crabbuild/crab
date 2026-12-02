@@ -25,12 +25,13 @@ test("Personal access tokens show their secret once and revoke from the list", a
           authenticated: true,
           mode: "oidc",
           csrf: "test-csrf",
+          sign_in_id: "01900000-0000-7000-8000-000000000090",
           user: { issuer: "test", subject: "alice", name: "Alice" },
         },
       });
     if (request.method() === "GET") {
       expect(path).toBe("/api/personal-access-tokens");
-      return route.fulfill({ json: tokens });
+      return route.fulfill({ json: { state: "ready", items: tokens } });
     }
     expect(request.headers()["x-csrf-token"]).toBe("test-csrf");
     if (request.method() === "POST") {
@@ -47,7 +48,10 @@ test("Personal access tokens show their secret once and revoke from the list", a
       tokens.push(summary);
       return route.fulfill({
         status: 201,
-        json: { ...summary, token: "crab_pat_fixture" },
+        json: {
+          state: "issued",
+          credential: { ...summary, token: "crab_pat_fixture" },
+        },
       });
     }
     expect(request.method()).toBe("DELETE");
@@ -80,6 +84,8 @@ test("Personal access tokens show their secret once and revoke from the list", a
     name: "GitHub CLI",
     scopes: ["repo", "read:org", "gist"],
     expires_in_days: 90,
+    request_id: expect.any(String),
+    expected_sign_in_id: "01900000-0000-7000-8000-000000000090",
   });
   const host = new URL(page.url()).host;
   await expect(
@@ -125,7 +131,7 @@ for (const boundary of ["sign-in", "view"] as const)
         return route.fulfill({ json: { profile: null } });
       if (path === "/api/personal-access-tokens") {
         if (route.request().method() === "GET")
-          return route.fulfill({ json: tokens });
+          return route.fulfill({ json: { state: "ready", items: tokens } });
         issues += 1;
         const summary = {
           id: "01900000-0000-7000-8000-000000000092",
@@ -138,7 +144,10 @@ for (const boundary of ["sign-in", "view"] as const)
         tokens.push(summary);
         return route.fulfill({
           status: 201,
-          json: { ...summary, token: "crab_pat_old_signin" },
+          json: {
+            state: "issued",
+            credential: { ...summary, token: "crab_pat_old_signin" },
+          },
         });
       }
       return route.fulfill({ json: {} });
@@ -203,7 +212,7 @@ for (const boundary of ["sign-in", "view"] as const)
       );
       await expect(
         page.getByRole("button", { name: "Generate token", exact: true }),
-      ).toBeEnabled();
+      ).toBeDisabled();
       await page.evaluate(() =>
         (
           window as Window & { releaseTokenBody?: () => void }
@@ -213,7 +222,7 @@ for (const boundary of ["sign-in", "view"] as const)
       await expect(page).toHaveURL(/#new-view$/);
       await expect(
         page.getByRole("button", { name: "Generate token", exact: true }),
-      ).toBeEnabled();
+      ).toBeDisabled();
     }
     await page.evaluate(
       () =>

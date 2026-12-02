@@ -4,34 +4,22 @@ import {
   type RequestLifetime,
 } from "@/lib/request-lifetime";
 import { KeyIcon } from "@primer/octicons-react";
-import { useState } from "react";
+import { useContext, useEffect, useState } from "react";
+import { RequestIdentity } from "@/lib/request-lifetime";
+import { useCredentialRecovery } from "./credential-recovery";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { FieldSelect } from "@/components/ui/field-select";
 import { Input } from "@/components/ui/input";
 import { useRequest } from "@/lib/api";
-import type { Session } from "@/lib/contracts";
-
-type Scope = "read" | "write";
-
-interface KeySummary {
-  access_key_id: string;
-  name: string;
-  scope: Scope;
-  created_at: number;
-  expires_at: number;
-  expired: boolean;
-}
-
-interface KeyList {
-  endpoint: string | null;
-  region: string;
-  keys: KeySummary[];
-}
-
-interface CreatedKey extends KeySummary {
-  secret_access_key: string;
-}
+import type {
+  Session,
+  S3KeySummary,
+  CreatedS3Key,
+  S3KeyCreateRequest,
+  S3KeyInventory,
+  S3KeyScope,
+} from "@/lib/contracts";
 
 const SCOPES = [
   { value: "read", label: "Read only" },
@@ -54,21 +42,39 @@ function day(seconds: number) {
   });
 }
 
-function scopeLabel(scope: Scope) {
+function scopeLabel(scope: S3KeyScope) {
   return scope === "write" ? "Read and write" : "Read only";
 }
 
 export function S3AccessKeysSettingsPanel({ session }: { session: Session }) {
-  const list = useRequest<KeyList>(session.user ? "/api/s3-access-keys" : null);
+  const list = useRequest<S3KeyInventory>(
+    session.user ? "/api/s3-access-keys" : null,
+  );
   const [name, setName] = useState("S3 client");
-  const [scope, setScope] = useState<Scope>("read");
+  const [scope, setScope] = useState<S3KeyScope>("read");
   const [lifetimeDays, setLifetimeDays] = useState("30");
-  const [created, setCreated] = useState<CreatedKey>();
+  const [created, setCreated] = useState<CreatedS3Key>();
   const [revealed, setRevealed] = useState(false);
   const [pending, setPending] = useState(false);
   const [message, setMessage] = useState<string>();
-  const endpoint = list.data?.endpoint ?? "https://S3_ENDPOINT";
-  const region = list.data?.region ?? "us-east-1";
+  const account = useContext(RequestIdentity);
+  const recovery = useCredentialRecovery("s3-access-keys");
+  const [createdCheckpoint, setCreatedCheckpoint] = useState<string>();
+  const inventory = list.data?.state === "ready" ? list.data : undefined;
+  const endpoint = inventory?.endpoint ?? "https://S3_ENDPOINT";
+  const region = inventory?.region ?? "us-east-1";
+
+  useEffect(() => {
+    if (
+      createdCheckpoint !== recovery.raw ||
+      !recovery.status ||
+      !["cancelled", "revoked"].includes(recovery.status.state)
+    )
+      return;
+    setCreated(undefined);
+    setCreatedCheckpoint(undefined);
+    setRevealed(false);
+  }, [createdCheckpoint, recovery.raw, recovery.status]);
 
   const capture = useRequestLifetime({
     route: true,
@@ -77,49 +83,55 @@ export function S3AccessKeysSettingsPanel({ session }: { session: Session }) {
       setMessage(undefined);
       setCreated(undefined);
       setRevealed(false);
+      setCreatedCheckpoint(undefined);
     },
   });
 
-  async function send(
-    lifetime: RequestLifetime,
-    method: "POST" | "DELETE",
-    path: string,
-    body?: object,
-  ) {
+  async function send(lifetime: RequestLifetime, path: string) {
     const response = await lifetime.fetch(path, {
-      method,
+      method: "DELETE",
       headers: {
         "X-CSRF-Token": session.csrf ?? "",
         "Content-Type": "application/json",
       },
-      body: body ? JSON.stringify(body) : undefined,
     });
     if (!response.ok) {
-      throw new Error(
-        method === "POST"
-          ? "Could not create the key. Check the note, then try again."
-          : "Could not revoke the key. Reload and try again.",
-      );
+      throw new Error("Could not revoke the key. Reload and try again.");
     }
     return response;
   }
 
   async function create() {
+    if (!account || !session.sign_in_id || recovery.locked) return;
     const lifetime = capture();
+    const body: S3KeyCreateRequest = {
+      name: name.trim(),
+      scope,
+      expires_in_days: Number(lifetimeDays),
+      request_id: crypto.randomUUID(),
+      expected_sign_in_id: session.sign_in_id,
+    };
+    const intent = {
+      account,
+      family: "s3-access-keys" as const,
+      body,
+      prepared: JSON.stringify(body),
+    };
     setPending(true);
     setMessage(undefined);
     setCreated(undefined);
     setRevealed(false);
     try {
-      const response = await send(lifetime, "POST", "/api/s3-access-keys", {
-        name: name.trim(),
-        scope,
-        expires_in_days: Number(lifetimeDays),
-      });
-      const issued = (await lifetime.read(() => response.json())) as CreatedKey;
+      const result = await recovery.issue(intent);
       lifetime.check();
-      setCreated(issued);
-      list.retry();
+      if (
+        result?.state === "issued" &&
+        "secret_access_key" in result.credential
+      ) {
+        setCreated(result.credential);
+        setCreatedCheckpoint(JSON.stringify({ format: 1, intent }));
+        list.retry();
+      }
     } catch (error) {
       if (isStaleRequest(error) || !lifetime.current()) return;
       setMessage(error instanceof Error ? error.message : String(error));
@@ -128,16 +140,12 @@ export function S3AccessKeysSettingsPanel({ session }: { session: Session }) {
     }
   }
 
-  async function revoke(key: KeySummary) {
+  async function revoke(key: S3KeySummary) {
     const lifetime = capture();
     setPending(true);
     setMessage(undefined);
     try {
-      await send(
-        lifetime,
-        "DELETE",
-        `/api/s3-access-keys/${key.access_key_id}`,
-      );
+      await send(lifetime, `/api/s3-access-keys/${key.access_key_id}`);
       lifetime.check();
       if (created?.access_key_id === key.access_key_id) setCreated(undefined);
       setMessage(`Revoked “${key.name}”.`);
@@ -202,7 +210,7 @@ export function S3AccessKeysSettingsPanel({ session }: { session: Session }) {
                   id="s3-key-scope"
                   label="Access"
                   value={scope}
-                  onValueChange={(value) => setScope(value as Scope)}
+                  onValueChange={(value) => setScope(value as S3KeyScope)}
                   options={SCOPES}
                 />
               </div>
@@ -222,11 +230,25 @@ export function S3AccessKeysSettingsPanel({ session }: { session: Session }) {
               commits under your name and follow each branch&apos;s rules.
             </p>
             <div>
-              <Button type="submit" disabled={pending || !name.trim()}>
+              <Button
+                type="submit"
+                disabled={
+                  pending ||
+                  recovery.locked ||
+                  !session.sign_in_id ||
+                  !name.trim()
+                }
+              >
                 Generate key
               </Button>
             </div>
           </form>
+
+          {!session.sign_in_id && (
+            <p role="alert">
+              A current browser sign-in is required to issue credentials.
+            </p>
+          )}
 
           {created && (
             <div className="grid gap-3 rounded-lg border border-border bg-muted/40 p-4">
@@ -284,6 +306,21 @@ export function S3AccessKeysSettingsPanel({ session }: { session: Session }) {
             </div>
           )}
 
+          {created && createdCheckpoint && (
+            <Button
+              variant="outline"
+              onClick={() => {
+                if (recovery.discard(createdCheckpoint)) {
+                  setCreated(undefined);
+                  setCreatedCheckpoint(undefined);
+                  setRevealed(false);
+                }
+              }}
+            >
+              Done saving key
+            </Button>
+          )}
+
           <div className="grid gap-2">
             <h2 className="m-0 text-base font-semibold">Your keys</h2>
             {list.loading ? (
@@ -292,13 +329,20 @@ export function S3AccessKeysSettingsPanel({ session }: { session: Session }) {
               <p className="m-0 text-sm text-destructive">
                 Keys could not be loaded.
               </p>
-            ) : !list.data?.keys.length ? (
+            ) : list.data?.state === "missing" ? (
+              <p className="m-0 text-sm text-muted-foreground">
+                The key inventory is not initialized. This is not a confirmed
+                empty inventory.
+              </p>
+            ) : !inventory ? (
+              <p role="alert">Key inventory is unavailable.</p>
+            ) : !inventory.keys.length ? (
               <p className="m-0 text-sm text-muted-foreground">
                 You have no S3 access keys.
               </p>
             ) : (
               <ul className="m-0 grid list-none divide-y divide-border rounded-lg border border-border p-0">
-                {list.data.keys.map((key) => (
+                {inventory.keys.map((key) => (
                   <li
                     key={key.access_key_id}
                     className="flex flex-wrap items-center justify-between gap-3 p-3"

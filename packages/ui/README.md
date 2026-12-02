@@ -151,6 +151,20 @@ matching draft and submission, preserving newer local edits. Closing the tab
 ends local recovery; server receipts do not rediscover a discarded local UUID.
 Release edits and asset uploads retain their separate recovery limitations.
 
+Personal-token and S3-key issuance share an account-bound recovery owner, with one unresolved slot per family in
+this tab. Each new request saves its exact public input, request UUID and original
+browser sign-in before HTTP; storage failure prevents issuance. The root
+**Saved credential request** controls remain available outside profile settings,
+including unreadable-record export and explicit local discard. Recovery never
+replays issuance or retrieves a secret. A new sign-in of the same account can
+inspect or cancel/revoke the original request with its saved body. An absent
+status does not fence a delayed POST; cancellation does. Lost replies and even
+successful secret decoding retain the checkpoint until explicit Done/discard,
+so navigation or sign-in changes cannot silently lose the credential identity.
+Secrets remain only in the current form's memory and disappear on view/sign-in
+changes. Missing inventory is reported as uninitialized, never as a verified
+empty credential list. Local discard does not revoke a credential.
+
 Request lifetimes track the current browser sign-in separately from saved draft
 ownership. A response from an earlier account, sign-in, target or disposed editor
 cannot refresh the new session, navigate the current page or display a credential.

@@ -4,27 +4,22 @@ import {
   type RequestLifetime,
 } from "@/lib/request-lifetime";
 import { KeyIcon } from "@primer/octicons-react";
-import { useState } from "react";
+import { useContext, useEffect, useState } from "react";
+import { RequestIdentity } from "@/lib/request-lifetime";
+import { useCredentialRecovery } from "./credential-recovery";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import { FieldSelect } from "@/components/ui/field-select";
 import { Input } from "@/components/ui/input";
 import { useRequest } from "@/lib/api";
-import type { Session } from "@/lib/contracts";
-
-interface TokenSummary {
-  id: string;
-  name: string;
-  scopes: string[];
-  created_at: number;
-  expires_at: number;
-  expired: boolean;
-}
-
-interface CreatedToken extends TokenSummary {
-  token: string;
-}
+import type {
+  Session,
+  PersonalTokenSummary,
+  CreatedPersonalToken,
+  PersonalTokenCreateRequest,
+  PersonalTokenInventory,
+} from "@/lib/contracts";
 
 // GitHub CLI asks for repo, read:org, and gist; Crab grants nothing for gist
 // or workflow but accepts them so gh's scope check passes.
@@ -78,17 +73,32 @@ export function PersonalAccessTokensSettingsPanel({
 }: {
   session: Session;
 }) {
-  const tokens = useRequest<TokenSummary[]>(
+  const tokens = useRequest<PersonalTokenInventory>(
     session.user ? "/api/personal-access-tokens" : null,
   );
   const [name, setName] = useState("GitHub CLI");
   const [lifetimeDays, setLifetimeDays] = useState("30");
   const [scopes, setScopes] = useState<string[]>(["repo", "read:org", "gist"]);
-  const [created, setCreated] = useState<CreatedToken>();
+  const [created, setCreated] = useState<CreatedPersonalToken>();
   const [revealed, setRevealed] = useState(false);
   const [pending, setPending] = useState(false);
   const [message, setMessage] = useState<string>();
   const host = window.location.host;
+  const account = useContext(RequestIdentity);
+  const recovery = useCredentialRecovery("personal-access-tokens");
+  const [createdCheckpoint, setCreatedCheckpoint] = useState<string>();
+
+  useEffect(() => {
+    if (
+      createdCheckpoint !== recovery.raw ||
+      !recovery.status ||
+      !["cancelled", "revoked"].includes(recovery.status.state)
+    )
+      return;
+    setCreated(undefined);
+    setCreatedCheckpoint(undefined);
+    setRevealed(false);
+  }, [createdCheckpoint, recovery.raw, recovery.status]);
 
   const capture = useRequestLifetime({
     route: true,
@@ -97,56 +107,52 @@ export function PersonalAccessTokensSettingsPanel({
       setMessage(undefined);
       setCreated(undefined);
       setRevealed(false);
+      setCreatedCheckpoint(undefined);
     },
   });
 
-  async function send(
-    lifetime: RequestLifetime,
-    method: "POST" | "DELETE",
-    path: string,
-    body?: object,
-  ) {
+  async function send(lifetime: RequestLifetime, path: string) {
     const response = await lifetime.fetch(path, {
-      method,
+      method: "DELETE",
       headers: {
         "X-CSRF-Token": session.csrf ?? "",
         "Content-Type": "application/json",
       },
-      body: body ? JSON.stringify(body) : undefined,
     });
     if (!response.ok) {
-      throw new Error(
-        method === "POST"
-          ? "Could not create the token. Check the name and scopes, then try again."
-          : "Could not revoke the token. Reload and try again.",
-      );
+      throw new Error("Could not revoke the token. Reload and try again.");
     }
     return response;
   }
 
   async function create() {
+    if (!account || !session.sign_in_id || recovery.locked) return;
     const lifetime = capture();
+    const body: PersonalTokenCreateRequest = {
+      name: name.trim(),
+      scopes,
+      expires_in_days: Number(lifetimeDays),
+      request_id: crypto.randomUUID(),
+      expected_sign_in_id: session.sign_in_id,
+    };
+    const intent = {
+      account,
+      family: "personal-access-tokens" as const,
+      body,
+      prepared: JSON.stringify(body),
+    };
     setPending(true);
     setMessage(undefined);
     setCreated(undefined);
     setRevealed(false);
     try {
-      const response = await send(
-        lifetime,
-        "POST",
-        "/api/personal-access-tokens",
-        {
-          name: name.trim(),
-          scopes,
-          expires_in_days: Number(lifetimeDays),
-        },
-      );
-      const issued = (await lifetime.read(() =>
-        response.json(),
-      )) as CreatedToken;
+      const result = await recovery.issue(intent);
       lifetime.check();
-      setCreated(issued);
-      tokens.retry();
+      if (result?.state === "issued" && "token" in result.credential) {
+        setCreated(result.credential);
+        setCreatedCheckpoint(JSON.stringify({ format: 1, intent }));
+        tokens.retry();
+      }
     } catch (error) {
       if (isStaleRequest(error) || !lifetime.current()) return;
       setMessage(error instanceof Error ? error.message : String(error));
@@ -155,12 +161,12 @@ export function PersonalAccessTokensSettingsPanel({
     }
   }
 
-  async function revoke(token: TokenSummary) {
+  async function revoke(token: PersonalTokenSummary) {
     const lifetime = capture();
     setPending(true);
     setMessage(undefined);
     try {
-      await send(lifetime, "DELETE", `/api/personal-access-tokens/${token.id}`);
+      await send(lifetime, `/api/personal-access-tokens/${token.id}`);
       lifetime.check();
       if (created?.id === token.id) setCreated(undefined);
       setMessage(`Revoked “${token.name}”.`);
@@ -253,11 +259,25 @@ export function PersonalAccessTokensSettingsPanel({
               ))}
             </fieldset>
             <div>
-              <Button type="submit" disabled={pending || !name.trim()}>
+              <Button
+                type="submit"
+                disabled={
+                  pending ||
+                  recovery.locked ||
+                  !session.sign_in_id ||
+                  !name.trim()
+                }
+              >
                 Generate token
               </Button>
             </div>
           </form>
+
+          {!session.sign_in_id && (
+            <p role="alert">
+              A current browser sign-in is required to issue credentials.
+            </p>
+          )}
 
           {created && (
             <div className="grid gap-3 rounded-lg border border-border bg-muted/40 p-4">
@@ -301,6 +321,21 @@ export function PersonalAccessTokensSettingsPanel({
             </div>
           )}
 
+          {created && createdCheckpoint && (
+            <Button
+              variant="outline"
+              onClick={() => {
+                if (recovery.discard(createdCheckpoint)) {
+                  setCreated(undefined);
+                  setCreatedCheckpoint(undefined);
+                  setRevealed(false);
+                }
+              }}
+            >
+              Done saving token
+            </Button>
+          )}
+
           <div className="grid gap-2">
             <h2 className="m-0 text-base font-semibold">Your tokens</h2>
             {tokens.loading ? (
@@ -309,13 +344,20 @@ export function PersonalAccessTokensSettingsPanel({
               <p className="m-0 text-sm text-destructive">
                 Tokens could not be loaded.
               </p>
-            ) : !tokens.data?.length ? (
+            ) : tokens.data?.state === "missing" ? (
+              <p className="m-0 text-sm text-muted-foreground">
+                The token inventory is not initialized. This is not a confirmed
+                empty inventory.
+              </p>
+            ) : tokens.data?.state !== "ready" ? (
+              <p role="alert">Token inventory is unavailable.</p>
+            ) : !tokens.data.items.length ? (
               <p className="m-0 text-sm text-muted-foreground">
                 You have no personal access tokens.
               </p>
             ) : (
               <ul className="m-0 grid list-none divide-y divide-border rounded-lg border border-border p-0">
-                {tokens.data.map((token) => (
+                {tokens.data.items.map((token) => (
                   <li
                     key={token.id}
                     className="flex flex-wrap items-center justify-between gap-3 p-3"

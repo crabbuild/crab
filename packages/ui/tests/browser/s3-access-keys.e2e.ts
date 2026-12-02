@@ -21,6 +21,7 @@ async function routeApi(page: Page, keys: (route: Route) => Promise<void>) {
           authenticated: true,
           mode: "oidc",
           csrf: "test-csrf",
+          sign_in_id: "01900000-0000-7000-8000-000000000090",
           user: { issuer: "test", subject: "alice", name: "Alice" },
         },
       });
@@ -41,6 +42,7 @@ test("S3 access keys show their secret once and revoke from the list", async ({
       expect(path).toBe("/api/s3-access-keys");
       return route.fulfill({
         json: {
+          state: "ready",
           endpoint: "https://s3.crab.example.com",
           region: "us-east-1",
           keys,
@@ -62,7 +64,10 @@ test("S3 access keys show their secret once and revoke from the list", async ({
       keys.push(summary);
       return route.fulfill({
         status: 201,
-        json: { ...summary, secret_access_key: "f".repeat(40) },
+        json: {
+          state: "issued",
+          credential: { ...summary, secret_access_key: "f".repeat(40) },
+        },
       });
     }
     expect(request.method()).toBe("DELETE");
@@ -101,6 +106,8 @@ test("S3 access keys show their secret once and revoke from the list", async ({
     name: "Notebook",
     scope: "write",
     expires_in_days: 60,
+    request_id: expect.any(String),
+    expected_sign_in_id: "01900000-0000-7000-8000-000000000090",
   });
   await expect(
     page.getByText("endpoint_url = https://s3.crab.example.com", {
