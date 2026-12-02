@@ -1,4 +1,5 @@
 import { useId, useRef, useState, type ReactNode } from "react";
+import { MilestoneIcon, PeopleIcon, TagIcon } from "@primer/octicons-react";
 import { SettingsIcon, XIcon } from "lucide-react";
 import type { RepositoryAssignee } from "@/lib/contracts";
 import {
@@ -55,6 +56,9 @@ export function MetadataMultiPicker<T extends { id: string | number }>({
   kind,
   title,
   label,
+  icon,
+  trigger,
+  align = "end",
   chosen,
   onChange,
   disabled,
@@ -68,6 +72,9 @@ export function MetadataMultiPicker<T extends { id: string | number }>({
   kind: "labels" | "assignees" | "projects";
   title: string;
   label: string;
+  icon?: ReactNode;
+  trigger?: ReactNode;
+  align?: "start" | "center" | "end";
   chosen: T[];
   onChange: (values: T[]) => void;
   disabled: boolean;
@@ -97,20 +104,25 @@ export function MetadataMultiPicker<T extends { id: string | number }>({
       }}
     >
       <PopoverTrigger asChild>
-        <Button
-          size="lg"
-          variant="ghost"
-          className="w-full justify-between"
-          aria-label={`Choose ${kind}`}
-          disabled={disabled}
-        >
-          {label}
-          <SettingsIcon data-icon="inline-end" />
-        </Button>
+        {trigger ?? (
+          <Button
+            size="lg"
+            variant="ghost"
+            className="w-full justify-between"
+            aria-label={`Choose ${kind}`}
+            disabled={disabled}
+          >
+            <span className="inline-flex items-center gap-2">
+              {icon}
+              {label}
+            </span>
+            <SettingsIcon data-icon="inline-end" />
+          </Button>
+        )}
       </PopoverTrigger>
       {open && (
         <PopoverContent
-          align="end"
+          align={align}
           className="block max-h-[var(--radix-popover-content-available-height)] w-80 max-w-[calc(100vw-2rem)] overflow-y-auto p-0"
           aria-label={title}
           onOpenAutoFocus={(event) => {
@@ -249,36 +261,47 @@ export function MetadataMultiPicker<T extends { id: string | number }>({
   );
 }
 
-function MilestoneDraftPicker({
+export function MilestoneDraftPicker({
   repo,
   chosen,
   onChange,
   disabled,
+  icon,
+  trigger,
+  align = "end",
 }: {
   repo: Repository;
   chosen: MilestoneChoice | null;
   onChange: (value: MilestoneChoice | null) => void;
   disabled: boolean;
+  icon?: ReactNode;
+  trigger?: ReactNode;
+  align?: "start" | "center" | "end";
 }) {
   const [open, setOpen] = useState(false);
   const input = useRef<HTMLInputElement>(null);
   return (
     <Popover open={open} onOpenChange={setOpen}>
       <PopoverTrigger asChild>
-        <Button
-          size="lg"
-          variant="ghost"
-          className="w-full justify-between"
-          aria-label="Choose milestone"
-          disabled={disabled}
-        >
-          Milestone
-          <SettingsIcon data-icon="inline-end" />
-        </Button>
+        {trigger ?? (
+          <Button
+            size="lg"
+            variant="ghost"
+            className="w-full justify-between"
+            aria-label="Choose milestone"
+            disabled={disabled}
+          >
+            <span className="inline-flex items-center gap-2">
+              {icon}
+              Milestone
+            </span>
+            <SettingsIcon data-icon="inline-end" />
+          </Button>
+        )}
       </PopoverTrigger>
       {open && (
         <PopoverContent
-          align="end"
+          align={align}
           className="block max-h-[var(--radix-popover-content-available-height)] w-80 max-w-[calc(100vw-2rem)] overflow-y-auto p-0"
           aria-label="Choose milestone"
           onOpenAutoFocus={(event) => {
@@ -343,13 +366,28 @@ export function CreationMetadata({
           <>
             <section>
               <header>
-                {!can_manage && <strong>Assignees</strong>}
+                {!can_manage && (
+                  <strong className="inline-flex items-center gap-2">
+                    <PeopleIcon
+                      size={16}
+                      className="shrink-0 text-muted-foreground"
+                      aria-hidden="true"
+                    />
+                    Assignees
+                  </strong>
+                )}
                 {can_manage && (
                   <MetadataMultiPicker<RepositoryAssignee>
                     repo={repo}
                     kind="assignees"
                     title="Assign people"
                     label="Assignees"
+                    icon={
+                      <PeopleIcon
+                        className="text-muted-foreground"
+                        aria-hidden="true"
+                      />
+                    }
                     choiceName={(person) =>
                       person.profile?.handle ?? person.name
                     }
@@ -391,13 +429,28 @@ export function CreationMetadata({
             </section>
             <section>
               <header>
-                {!can_manage && <strong>Labels</strong>}
+                {!can_manage && (
+                  <strong className="inline-flex items-center gap-2">
+                    <TagIcon
+                      size={16}
+                      className="shrink-0 text-muted-foreground"
+                      aria-hidden="true"
+                    />
+                    Labels
+                  </strong>
+                )}
                 {can_manage && (
                   <MetadataMultiPicker<RepositoryLabel>
                     repo={repo}
                     kind="labels"
                     title="Apply labels"
                     label="Labels"
+                    icon={
+                      <TagIcon
+                        className="text-muted-foreground"
+                        aria-hidden="true"
+                      />
+                    }
                     choiceName={(label) => label.name}
                     chosen={value.labels}
                     disabled={disabled}
@@ -427,13 +480,28 @@ export function CreationMetadata({
             </section>
             <section>
               <header>
-                {!can_manage && <strong>Milestone</strong>}
+                {!can_manage && (
+                  <strong className="inline-flex items-center gap-2">
+                    <MilestoneIcon
+                      size={16}
+                      className="shrink-0 text-muted-foreground"
+                      aria-hidden="true"
+                    />
+                    Milestone
+                  </strong>
+                )}
                 {can_manage && (
                   <MilestoneDraftPicker
                     repo={repo}
                     chosen={value.milestone}
                     onChange={(milestone) => onChange({ ...value, milestone })}
                     disabled={disabled}
+                    icon={
+                      <MilestoneIcon
+                        className="text-muted-foreground"
+                        aria-hidden="true"
+                      />
+                    }
                   />
                 )}
               </header>

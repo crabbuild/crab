@@ -474,6 +474,10 @@ export function App() {
               repo={repo}
               repositoryOrganization={repositoryOrganization}
               viewedOrganization={viewedOrganization}
+              discussionCodeTheme={{
+                theme: resolved,
+                codeThemes: codeThemeChoices[codeTheme].themes,
+              }}
               contextLabel={
                 viewedOrganization
                   ? viewedOrganization.name

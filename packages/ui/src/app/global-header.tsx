@@ -65,6 +65,7 @@ import { NewIssueDialog, NewProjectDialog } from "@/app/create-new-dialogs";
 import { signInHref } from "@/features/auth/sign-in";
 import { NotificationLink } from "@/features/notifications";
 import { navigate, useRequest, type Repository } from "@/lib/api";
+import type { CodeThemes } from "@/lib/code-theme";
 import type { AvatarConfig, Organization, Session } from "@/lib/contracts";
 import { organizationHref } from "@/lib/organization-route";
 import { repoHref } from "@/lib/repository-route";
@@ -85,6 +86,7 @@ export function GlobalHeader({
   repo,
   repositoryOrganization,
   viewedOrganization,
+  discussionCodeTheme,
   contextLabel,
   contextHref,
   notificationsActive,
@@ -100,6 +102,7 @@ export function GlobalHeader({
   repo?: Repository;
   repositoryOrganization?: Organization;
   viewedOrganization?: Organization;
+  discussionCodeTheme: { theme: "light" | "dark"; codeThemes: CodeThemes };
   contextLabel: string;
   contextHref: string;
   notificationsActive: boolean;
@@ -992,7 +995,10 @@ export function GlobalHeader({
       <NewIssueDialog
         open={createDialog === "issue"}
         onOpenChange={(next) => setCreateDialog(next ? "issue" : null)}
+        csrf={session.csrf ?? ""}
+        codeTheme={discussionCodeTheme}
         currentRepo={repo}
+        currentOrganization={viewedOrganization ?? repositoryOrganization}
         catalogRepositories={quickRepos}
       />
 

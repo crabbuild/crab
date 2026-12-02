@@ -1,4 +1,5 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
+import { IssueOpenedIcon, TableIcon } from "@primer/octicons-react";
 import { SettingsIcon, XIcon } from "lucide-react";
 import { endpoint, navigate, useRequest, type Repository } from "@/lib/api";
 import { repoHref } from "@/lib/repository-route";
@@ -29,7 +30,7 @@ import { useProjectCommands } from "@/features/projects/commands";
 import { blankItem, type Project } from "@/features/projects/model";
 import type { Issue } from "./model";
 
-interface IssueTypeChoice {
+export interface IssueTypeChoice {
   id: string;
   title: string;
   description: string;
@@ -37,6 +38,150 @@ interface IssueTypeChoice {
 export interface IssueSettings {
   type: IssueTypeChoice | null;
   projects: Project[];
+}
+
+export function IssueTypePicker({
+  repo,
+  value,
+  onChange,
+  disabled,
+  icon,
+  trigger,
+  align = "end",
+}: {
+  repo: Repository;
+  value: IssueTypeChoice | null;
+  onChange: (type: IssueTypeChoice | null) => void;
+  disabled: boolean;
+  icon?: ReactNode;
+  trigger?: ReactNode;
+  align?: "start" | "center" | "end";
+}) {
+  const [open, setOpen] = useState(false);
+  const [query, setQuery] = useState("");
+  const input = useRef<HTMLInputElement>(null);
+  const types = useRequest<{ items: IssueTypeChoice[] }>(
+    open ? endpoint(repo, "discussion-search/issue-types") : null,
+  );
+  return (
+    <Popover
+      open={open}
+      onOpenChange={(next) => {
+        setOpen(next);
+        if (next) setQuery("");
+      }}
+    >
+      <PopoverTrigger asChild>
+        {trigger ?? (
+          <Button
+            variant="ghost"
+            size="lg"
+            className="w-full justify-between"
+            aria-label="Choose issue type"
+            disabled={disabled}
+          >
+            <span className="inline-flex items-center gap-2">
+              {icon}
+              Issue type
+            </span>
+            <SettingsIcon data-icon="inline-end" />
+          </Button>
+        )}
+      </PopoverTrigger>
+      {open && (
+        <PopoverContent
+          align={align}
+          className="block max-h-[var(--radix-popover-content-available-height)] w-80 max-w-[calc(100vw-2rem)] overflow-y-auto p-0"
+          aria-label="Choose issue type"
+          onOpenAutoFocus={(event) => {
+            event.preventDefault();
+            input.current?.focus();
+          }}
+        >
+          <PopoverHeader className="flex-row items-center justify-between p-3">
+            <PopoverTitle>Choose issue type</PopoverTitle>
+            <Button
+              size="icon-sm"
+              variant="ghost"
+              aria-label="Close issue type picker"
+              onClick={() => setOpen(false)}
+            >
+              <XIcon />
+            </Button>
+          </PopoverHeader>
+          <Separator />
+          <Field className="p-3">
+            <FieldLabel htmlFor="creation-type-filter" className="sr-only">
+              Filter issue types
+            </FieldLabel>
+            <Input
+              id="creation-type-filter"
+              ref={input}
+              value={query}
+              onChange={(e) => setQuery(e.target.value)}
+              placeholder="Filter issue types"
+            />
+          </Field>
+          <Result state={types} timingLabel="Issue types">
+            {(data) => (
+              <FieldSet className="gap-0 px-3 pb-3" disabled={disabled}>
+                <FieldLegend className="sr-only">Issue type</FieldLegend>
+                <RadioGroup
+                  aria-label="Issue type selection"
+                  value={value?.id ?? "none"}
+                  onValueChange={(id) =>
+                    onChange(data.items.find((item) => item.id === id) ?? null)
+                  }
+                >
+                  <FieldLabel className="cursor-pointer rounded-md p-2 hover:bg-accent">
+                    <RadioGroupItem value="none" />
+                    No type
+                  </FieldLabel>
+                  {data.items
+                    .filter((item) =>
+                      `${item.title} ${item.description}`
+                        .toLocaleLowerCase()
+                        .includes(query.toLocaleLowerCase()),
+                    )
+                    .map((item) => (
+                      <FieldLabel
+                        key={item.id}
+                        className="cursor-pointer rounded-md p-2 hover:bg-accent"
+                      >
+                        <RadioGroupItem
+                          value={item.id}
+                          aria-label={item.title}
+                        />
+                        <span className="min-w-0 break-words">
+                          {item.title}
+                          {item.description && (
+                            <span className="block text-muted-foreground">
+                              {item.description}
+                            </span>
+                          )}
+                        </span>
+                      </FieldLabel>
+                    ))}
+                </RadioGroup>
+                {!data.items.length && (
+                  <p className="p-2 text-muted-foreground">
+                    No enabled issue types. Issue types are managed in
+                    organization settings.
+                  </p>
+                )}
+              </FieldSet>
+            )}
+          </Result>
+          <Separator />
+          <div className="flex justify-end p-3">
+            <Button size="sm" variant="outline" onClick={() => setOpen(false)}>
+              Done
+            </Button>
+          </div>
+        </PopoverContent>
+      )}
+    </Popover>
+  );
 }
 
 export function IssueCreationSettings({
@@ -50,12 +195,6 @@ export function IssueCreationSettings({
   onChange: (value: IssueSettings) => void;
   disabled: boolean;
 }) {
-  const [open, setOpen] = useState(false);
-  const [query, setQuery] = useState("");
-  const input = useRef<HTMLInputElement>(null);
-  const types = useRequest<{ items: IssueTypeChoice[] }>(
-    open ? endpoint(repo, "discussion-search/issue-types") : null,
-  );
   const commands = useProjectCommands();
   return (
     <>
@@ -66,6 +205,9 @@ export function IssueCreationSettings({
             kind="projects"
             title="Add to projects"
             label="Projects"
+            icon={
+              <TableIcon className="text-muted-foreground" aria-hidden="true" />
+            }
             chosen={value.projects}
             limit={20}
             disabled={
@@ -105,129 +247,18 @@ export function IssueCreationSettings({
       </section>
       <section>
         <header>
-          <Popover
-            open={open}
-            onOpenChange={(next) => {
-              setOpen(next);
-              if (next) setQuery("");
-            }}
-          >
-            <PopoverTrigger asChild>
-              <Button
-                variant="ghost"
-                size="lg"
-                className="w-full justify-between"
-                aria-label="Choose issue type"
-                disabled={disabled}
-              >
-                Issue type
-                <SettingsIcon data-icon="inline-end" />
-              </Button>
-            </PopoverTrigger>
-            {open && (
-              <PopoverContent
-                align="end"
-                className="block max-h-[var(--radix-popover-content-available-height)] w-80 max-w-[calc(100vw-2rem)] overflow-y-auto p-0"
-                aria-label="Choose issue type"
-                onOpenAutoFocus={(event) => {
-                  event.preventDefault();
-                  input.current?.focus();
-                }}
-              >
-                <PopoverHeader className="flex-row items-center justify-between p-3">
-                  <PopoverTitle>Choose issue type</PopoverTitle>
-                  <Button
-                    size="icon-sm"
-                    variant="ghost"
-                    aria-label="Close issue type picker"
-                    onClick={() => setOpen(false)}
-                  >
-                    <XIcon />
-                  </Button>
-                </PopoverHeader>
-                <Separator />
-                <Field className="p-3">
-                  <FieldLabel
-                    htmlFor="creation-type-filter"
-                    className="sr-only"
-                  >
-                    Filter issue types
-                  </FieldLabel>
-                  <Input
-                    id="creation-type-filter"
-                    ref={input}
-                    value={query}
-                    onChange={(e) => setQuery(e.target.value)}
-                    placeholder="Filter issue types"
-                  />
-                </Field>
-                <Result state={types} timingLabel="Issue types">
-                  {(data) => (
-                    <FieldSet className="gap-0 px-3 pb-3" disabled={disabled}>
-                      <FieldLegend className="sr-only">Issue type</FieldLegend>
-                      <RadioGroup
-                        aria-label="Issue type selection"
-                        value={value.type?.id ?? "none"}
-                        onValueChange={(id) =>
-                          onChange({
-                            ...value,
-                            type:
-                              data.items.find((item) => item.id === id) ?? null,
-                          })
-                        }
-                      >
-                        <FieldLabel className="cursor-pointer rounded-md p-2 hover:bg-accent">
-                          <RadioGroupItem value="none" />
-                          No type
-                        </FieldLabel>
-                        {data.items
-                          .filter((item) =>
-                            `${item.title} ${item.description}`
-                              .toLocaleLowerCase()
-                              .includes(query.toLocaleLowerCase()),
-                          )
-                          .map((item) => (
-                            <FieldLabel
-                              key={item.id}
-                              className="cursor-pointer rounded-md p-2 hover:bg-accent"
-                            >
-                              <RadioGroupItem
-                                value={item.id}
-                                aria-label={item.title}
-                              />
-                              <span className="min-w-0 break-words">
-                                {item.title}
-                                {item.description && (
-                                  <span className="block text-muted-foreground">
-                                    {item.description}
-                                  </span>
-                                )}
-                              </span>
-                            </FieldLabel>
-                          ))}
-                      </RadioGroup>
-                      {!data.items.length && (
-                        <p className="p-2 text-muted-foreground">
-                          No enabled issue types. Issue types are managed in
-                          organization settings.
-                        </p>
-                      )}
-                    </FieldSet>
-                  )}
-                </Result>
-                <Separator />
-                <div className="flex justify-end p-3">
-                  <Button
-                    size="sm"
-                    variant="outline"
-                    onClick={() => setOpen(false)}
-                  >
-                    Done
-                  </Button>
-                </div>
-              </PopoverContent>
-            )}
-          </Popover>
+          <IssueTypePicker
+            repo={repo}
+            value={value.type}
+            onChange={(type) => onChange({ ...value, type })}
+            disabled={disabled}
+            icon={
+              <IssueOpenedIcon
+                className="text-muted-foreground"
+                aria-hidden="true"
+              />
+            }
+          />
         </header>
         <p className={value.type ? undefined : "muted"}>
           {value.type?.title ?? "No type"}
@@ -242,11 +273,13 @@ export function FinishIssueCreation({
   csrf,
   issue,
   settings,
+  onDone,
 }: {
   repo: Repository;
   csrf: string;
   issue: Issue;
   settings: IssueSettings;
+  onDone?: () => void;
 }) {
   const mutation = useMutation(csrf, repo);
   const commands = useProjectCommands();
@@ -310,7 +343,10 @@ export function FinishIssueCreation({
         }
         projectsSaved.current.add(project.id);
       }
-      if (active.current) navigate(href);
+      if (active.current) {
+        if (onDone) onDone();
+        else navigate(href);
+      }
     } finally {
       busy.current = false;
       if (active.current) setPending(false);
