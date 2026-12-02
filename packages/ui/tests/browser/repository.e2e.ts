@@ -3954,40 +3954,90 @@ test("mobile Code menu stays within the viewport and theme selection persists", 
   await page.setViewportSize({ width: 360, height: 800 });
   await page.goto("/team/project");
   await expect(page.getByRole("table")).toBeVisible();
+  const codeButton = page.getByRole("button", { name: "Code", exact: true });
+  const dialog = page.getByRole("dialog", { name: "Clone with HTTP" });
   for (const [width, theme] of [
     [360, "dark"],
     [390, "light"],
   ] as const) {
     await page.setViewportSize({ width, height: 800 });
     await selectTheme(page, theme);
-    await page.locator(".clone-menu [data-slot=collapsible-trigger]").click();
+    await codeButton.click();
+    await expect(dialog).toBeVisible();
     await expect(
-      page.getByLabel("Repository URL", { exact: true }),
+      dialog.getByLabel("Repository URL", { exact: true }),
     ).toHaveValue(`${new URL(page.url()).origin}/git/team/project.git`);
     await expect(
-      page.getByRole("button", { name: "Copy URL", exact: true }),
+      dialog.getByRole("button", { name: "Copy URL", exact: true }),
     ).toBeVisible();
     await expect(
-      page.getByRole("link", { name: "Download ZIP" }),
+      dialog.getByRole("link", { name: "Download ZIP" }),
     ).toHaveAttribute("href", `/api/repos/team/project/archive?rev=${oid}`);
-    const geometry = await page
-      .locator(".clone-menu .git-popover")
-      .evaluate((menu) => {
-        const bounds = menu.getBoundingClientRect();
-        return {
-          viewport: innerWidth,
-          body: document.documentElement.scrollWidth,
-          left: bounds.left,
-          right: bounds.right,
-        };
-      });
+    const geometry = await dialog.evaluate((menu) => {
+      const bounds = menu.getBoundingClientRect();
+      return {
+        viewport: innerWidth,
+        body: document.documentElement.scrollWidth,
+        left: bounds.left,
+        right: bounds.right,
+      };
+    });
     expect(geometry.body).toBeLessThanOrEqual(geometry.viewport);
     expect(geometry.left).toBeGreaterThanOrEqual(0);
     expect(geometry.right).toBeLessThanOrEqual(geometry.viewport);
-    await page.locator(".clone-menu [data-slot=collapsible-trigger]").click();
+    await codeButton.click();
+    await expect(dialog).toHaveCount(0);
   }
   await page.reload();
   await expect(page.locator("html")).toHaveCSS("color-scheme", "light");
+});
+
+test("Code menu popover dismisses on outside click and Escape", async ({
+  context,
+  page,
+}) => {
+  await context.grantPermissions(["clipboard-read", "clipboard-write"]);
+  await page.goto("/team/project");
+  await expect(page.getByRole("table")).toBeVisible();
+
+  const codeButton = page.getByRole("button", { name: "Code", exact: true });
+  const dialog = page.getByRole("dialog", { name: "Clone with HTTP" });
+
+  await codeButton.click();
+  await expect(dialog).toBeVisible();
+  await expect(codeButton).toHaveAttribute("aria-expanded", "true");
+
+  await dialog.getByLabel("Repository URL", { exact: true }).focus();
+  await dialog.getByRole("button", { name: "Copy URL", exact: true }).click();
+  await expect(
+    dialog.getByRole("button", { name: "Copied", exact: true }),
+  ).toBeVisible();
+  await expect(dialog).toBeVisible();
+
+  await page.getByRole("table").click({ position: { x: 24, y: 24 } });
+  await expect(dialog).toHaveCount(0);
+  await expect(codeButton).toHaveAttribute("aria-expanded", "false");
+
+  await codeButton.click();
+  await expect(
+    dialog.getByRole("button", { name: "Copy URL", exact: true }),
+  ).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(dialog).toHaveCount(0);
+  await expect(codeButton).toBeFocused();
+
+  await page.goto("/team/project/blob/main/README.md");
+  await page
+    .getByRole("button", { name: "Close file tree", exact: true })
+    .click();
+  const compactButton = page.getByRole("button", {
+    name: "Repository actions",
+    exact: true,
+  });
+  await compactButton.click();
+  await expect(dialog).toBeVisible();
+  await page.locator(".file-panel").click({ position: { x: 24, y: 24 } });
+  await expect(dialog).toHaveCount(0);
 });
 
 test("issues follow the GitHub list hierarchy in both themes and on mobile", async ({
