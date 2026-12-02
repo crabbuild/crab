@@ -71,8 +71,11 @@ and migration limitations.
    `cells/organization/membership/` owns prepared manual/managed sources, holds,
    bounded Check/Finalize frames and permanent input/decision-digest receipts.
    `server/organization_membership/` serializes product projection and recovery
-   through the same catalog journal. The current SCIM sender remains sync-only;
-   explicit issuer preparation, consent fences, fair continuation and UI are open.
+   through the same catalog journal. `auth/scim/issuer/` owns the prepared single
+   issuer snapshot, captured consent and fair per-target continuation. The team
+   identity-group view separates native applied status from Owner-only desired
+   diagnostics and retries only the exact saved generation/revision. Broader
+   production, failure and coordinated-fleet qualification remains open.
 5. `crates/crab-server/src/git/receive/mod.rs` — `receive / publish_objects`: bounded native receive and publication orchestration.
 
 Trace one path: `crates/crab-server/src/main.rs` → `src/cli/mod.rs` → `serve` in
@@ -356,7 +359,8 @@ Human immutable audit wire stays exact. Managed access events and retired forks
 use the strict provisioning initiator; API mapping performs no human Directory
 lookup and does not mark automation as an offline operator. Native owner consent
 and automatic projection events remain distinct. Browser source labeling and
-full managed SCIM qualification are unfinished.
+managed-enrollment recovery use these canonical records. Full managed SCIM
+production and coordinated-fleet qualification remains unfinished.
 `api/catalog.rs` composes personal and organization repository creation using
 the durable catalog reservation and shared Git and Cell initializer.
 `cells/organization/repositories.rs` records owner-authorized submissions.

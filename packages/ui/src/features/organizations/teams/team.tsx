@@ -13,7 +13,7 @@ import { navigate } from "@/lib/api";
 import type { TeamView } from "@/lib/contracts";
 import { teamHref, type Draft } from "./model";
 import type { Commands } from "./commands";
-import { isIdentityGroupIntent } from "./journal";
+import { isNativeTeamIntent } from "./journal";
 import { TeamFields } from "./form";
 import { TeamMembers } from "./members";
 import { IdentityGroupSettings } from "./identity-group";
@@ -87,7 +87,7 @@ export function TeamDetail({
   const members =
     !settings && !repositories && !projects && !children && !requests;
   const failure =
-    commands.failure && !isIdentityGroupIntent(commands.failure)
+    commands.failure && isNativeTeamIntent(commands.failure)
       ? commands.failure.body.command
       : undefined;
   const conflict =

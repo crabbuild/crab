@@ -9,20 +9,22 @@ use crate::{
     tests::http::organizations,
 };
 
-struct Fixture {
-    h: Harness,
-    organization: Uuid,
-    owner: Uuid,
-    owner_user: Uuid,
-    outsider: Uuid,
-    outsider_user: Uuid,
-    cookie: String,
-    group: Uuid,
-    team: Uuid,
+pub(super) struct Fixture {
+    pub(super) h: Harness,
+    pub(super) organization: Uuid,
+    pub(super) owner: Uuid,
+    pub(super) owner_user: Uuid,
+    pub(super) outsider: Uuid,
+    pub(super) outsider_user: Uuid,
+    pub(super) cookie: String,
+    pub(super) group: Uuid,
+    pub(super) team: Uuid,
 }
 impl Fixture {
-    async fn new() -> Self {
-        let h = Harness::scim().await;
+    pub(super) async fn new() -> Self {
+        Self::with_harness(Harness::scim().await).await
+    }
+    pub(super) async fn with_harness(h: Harness) -> Self {
         let owner_user = user(&h, "alice-id").await;
         let outsider_user = user(&h, "outsider-id").await;
         let (organization, owner, _) = organizations::bootstrap(&h).await;
@@ -60,7 +62,7 @@ impl Fixture {
         }
     }
 
-    async fn capture(&self) -> OwnerRequest {
+    pub(super) async fn capture(&self) -> OwnerRequest {
         let request = OwnerRequest {
             actor: self.owner,
             team: self.team,
@@ -106,7 +108,7 @@ impl Fixture {
         request
     }
 
-    async fn active(&self) -> bool {
+    pub(super) async fn active(&self) -> bool {
         self.h
             .server
             .cells()

@@ -2,6 +2,8 @@
 
 use super::*;
 use std::collections::BTreeSet;
+mod applied;
+pub(in crate::cells::organization) use applied::at as applied_at;
 
 mod consent;
 #[cfg(test)]

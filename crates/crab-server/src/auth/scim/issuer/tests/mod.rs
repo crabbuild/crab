@@ -1,6 +1,7 @@
 use super::*;
 mod group_sync;
 mod provider;
+mod status;
 
 use crate::auth::scim::{ROOT, USER};
 use crate::tests::http::{Harness, TEST_SCIM_TOKEN};
@@ -120,6 +121,6 @@ fn linked_rosters_reserve_their_future_negative_work_before_admission() {
     assert!(serde_json::to_vec(&snapshot.users).unwrap().len() < SECTION_BYTES);
     assert!(serde_json::to_vec(&snapshot.groups).unwrap().len() < SECTION_BYTES);
     assert!(
-        matches!(snapshot.reserve(), Err(Error(status, _, _)) if status == axum::http::StatusCode::INSUFFICIENT_STORAGE)
+        matches!(snapshot.reserve(), Err(Error(status, _, _, _)) if status == axum::http::StatusCode::INSUFFICIENT_STORAGE)
     );
 }

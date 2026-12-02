@@ -50,11 +50,12 @@ pub(in crate::cells::organization) fn clear_legacy_binding(
     Ok(())
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Status {
     pub binding: Option<Binding>,
     pub applied_revision: Option<u64>,
+    pub applied_at_ms: Option<u64>,
     pub version: u64,
     pub can_link: bool,
     pub can_manage: bool,
@@ -73,9 +74,22 @@ impl Read for GetSync {
         };
         let binding = super::super::membership::binding(context, view.team.id)?;
         let applied_revision = binding.as_ref().and_then(|row| row.applied_revision);
+        let applied_at_ms = binding
+            .as_ref()
+            .map(|row| {
+                super::super::membership::applied_at(
+                    context,
+                    input.team,
+                    row.binding.generation,
+                    applied_revision,
+                )
+            })
+            .transpose()?
+            .flatten();
         Ok(Some(Status {
             binding: binding.map(|row| row.binding),
             applied_revision,
+            applied_at_ms,
             version: view.team.version,
             can_manage: view.can_manage,
             can_link: member(context, input.actor)?

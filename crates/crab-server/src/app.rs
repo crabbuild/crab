@@ -38,6 +38,8 @@ pub(crate) enum Error {
     Membership(#[source] Box<crate::catalog::CatalogError>),
     #[error("Account authority is temporarily unavailable")]
     IdentityAuthority(#[source] Box<crate::auth::AuthError>),
+    #[error("Provisioning is temporarily unavailable")]
+    Provisioning(#[source] Box<crate::auth::scim::Error>),
     #[error("Repository transfer publication is unavailable")]
     TransferPublication(#[source] crab_remote::publication::Error),
     #[error("The organization’s transfer policy does not allow this repository to be transferred")]
@@ -897,6 +899,11 @@ impl IntoResponse for Error {
                 StatusCode::SERVICE_UNAVAILABLE,
                 "outcome_unknown",
                 "The write may have completed; retry the same submission to resolve it",
+            ),
+            Self::Provisioning(_) => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "provisioning_unavailable",
+                "Provisioning is temporarily unavailable; retry the saved target after checking its status",
             ),
             Self::CellUnavailable | Self::Cell(crate::cells::Error::Unavailable) => (
                 StatusCode::SERVICE_UNAVAILABLE,

@@ -32,7 +32,9 @@ use uuid::Uuid;
 mod native_authority;
 mod projection;
 pub(crate) use native_authority::{NativeOutcome, edit_authority};
-pub(crate) use projection::{project, retire_unadmitted};
+#[cfg(test)]
+pub(crate) use projection::project;
+pub(crate) use projection::{project_locked, retire_unadmitted, retire_unadmitted_locked};
 
 pub(crate) async fn actor(server: &Server, principal: &Principal) -> Result<Uuid> {
     let identity = app::account(principal)?;

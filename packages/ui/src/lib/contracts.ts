@@ -269,7 +269,22 @@ export type OrganizationMemberSources = { manual: boolean, removed_version: numb
 export type TeamIdentityGroup = { id: string, name: string, generation: string, enrollment: OrganizationEnrollment, };
 
 // prettier-ignore
-export type TeamIdentityGroupStatus = { group: TeamIdentityGroup | null, version: number, enabled: boolean, can_link: boolean, applied_revision: number | null, pending: boolean, };
+export type TeamIdentityGroupStatus = { group: TeamIdentityGroup | null, version: number, enabled: boolean, can_link: boolean, applied_revision: number | null, applied_at_ms: number | null, diagnostics: TeamProvisioningDiagnostics, };
+
+// prettier-ignore
+export type TeamProvisioningFailureCode = "authority_unavailable" | "source_changed" | "preparation_required";
+
+// prettier-ignore
+export type TeamProvisioningFailure = { code: TeamProvisioningFailureCode, at: number, };
+
+// prettier-ignore
+export type TeamProvisioningTarget = { group: string, generation: string, projection_revision: number, };
+
+// prettier-ignore
+export type TeamProvisioningDiagnostics = { "state": "available", desired_group_revision: number | null, desired_projection_revision: number | null, target: TeamProvisioningTarget | null, pending: boolean, failure: TeamProvisioningFailure | null, } | { "state": "unavailable" } | { "state": "preparation_required" } | { "state": "not_authorized" };
+
+// prettier-ignore
+export type TeamProvisioningRetryOutcome = { "state": "applied", target: TeamProvisioningTarget, } | { "state": "pending", target: TeamProvisioningTarget, } | { "state": "superseded", target: TeamProvisioningTarget, };
 
 // prettier-ignore
 export type TeamIdentityGroupRequest = { request_id: string, version: number, change: TeamIdentityGroupChange, };

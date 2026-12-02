@@ -13,6 +13,7 @@ import { RadioGroup, RadioGroupItem } from "@/components/ui/radio-group";
 import type {
   TeamIdentityGroupChange,
   TeamIdentityGroupStatus,
+  TeamProvisioningFailureCode,
 } from "@/lib/contracts";
 import type { Commands } from "./commands";
 import { useTeamRead } from "./read";
@@ -80,24 +81,60 @@ export function IdentityGroupSettings({
       </h3>
       {recovery.feedback}
       <Result state={state} timingLabel="Identity provider group">
-        {({ group, version, enabled, can_link, pending, applied_revision }) => {
-          const locked = commands.locked || pending || !!recovery.error;
+        {({
+          group,
+          version,
+          enabled,
+          can_link,
+          applied_revision,
+          applied_at_ms,
+          diagnostics,
+        }) => {
+          const locked =
+            commands.locked ||
+            diagnostics.state !== "available" ||
+            diagnostics.pending ||
+            !!recovery.error;
           const draftChanged =
             !!recovery.value && recovery.value.version !== version;
           return (
             <div className="space-y-3">
-              {pending && (
-                <Alert>
-                  <AlertDescription>
-                    A saved provisioning change is still being applied. Refresh
-                    its status, or manually retry your original saved submission
-                    above.
-                  </AlertDescription>
-                </Alert>
-              )}
               <Button variant="outline" onClick={state.retry}>
                 Refresh group status
               </Button>
+              <div
+                className="space-y-1 text-sm"
+                aria-label="Native applied state"
+              >
+                <p>
+                  {applied_revision === null
+                    ? "No completed native projection yet"
+                    : `Native applied revision ${applied_revision}`}
+                </p>
+                <p className="text-muted-foreground">
+                  {applied_at_ms === null
+                    ? "Applied time unavailable."
+                    : `Applied at ${new Date(applied_at_ms).toLocaleString(undefined, { timeZone: "UTC" })} UTC`}
+                </p>
+              </div>
+              <ProvisioningStatus
+                diagnostics={diagnostics}
+                canRetry={can_link && !commands.locked}
+                onRetry={async () => {
+                  if (diagnostics.state !== "available" || !diagnostics.target)
+                    return;
+                  const result = await commands.retryProvisioning(
+                    organization,
+                    actor,
+                    team,
+                    diagnostics.target,
+                  );
+                  if (result) {
+                    state.retry();
+                    onChanged();
+                  }
+                }}
+              />
               {group && (
                 <>
                   <p className="break-words">
@@ -109,10 +146,7 @@ export function IdentityGroupSettings({
                       : "Only group members who already belong to the organization are synced. This link cannot enroll outsiders."}
                   </p>
                   <p className="break-all text-xs text-muted-foreground">
-                    Generation: {group.generation} ·{" "}
-                    {applied_revision === null
-                      ? "No completed projection yet"
-                      : `Completed projection ${applied_revision}`}
+                    Generation: {group.generation}
                   </p>
                 </>
               )}
@@ -317,5 +351,99 @@ export function IdentityGroupSettings({
         }}
       </Result>
     </section>
+  );
+}
+
+const failureMessages: Record<TeamProvisioningFailureCode, string> = {
+  authority_unavailable: "Membership authority was unavailable.",
+  source_changed: "The captured provisioning source changed.",
+  preparation_required: "Provisioning preparation is required.",
+};
+
+function ProvisioningStatus({
+  diagnostics,
+  canRetry,
+  onRetry,
+}: {
+  diagnostics: TeamIdentityGroupStatus["diagnostics"];
+  canRetry: boolean;
+  onRetry: () => Promise<void>;
+}) {
+  if (diagnostics.state !== "available") {
+    const message =
+      diagnostics.state === "not_authorized"
+        ? "Only an organization owner can inspect desired provisioning state. Pending status is unknown."
+        : diagnostics.state === "preparation_required"
+          ? "Provisioning diagnostics require operator preparation. Pending status is unknown."
+          : "Provisioning diagnostics are unavailable. Pending status is unknown; the native applied state above is still visible.";
+    return (
+      <Alert>
+        <AlertDescription>{message}</AlertDescription>
+      </Alert>
+    );
+  }
+  const {
+    desired_group_revision,
+    desired_projection_revision,
+    target,
+    pending,
+    failure,
+  } = diagnostics;
+  return (
+    <div
+      className="space-y-3 rounded-md border p-3"
+      aria-label="Provisioning diagnostics"
+    >
+      <dl className="grid gap-1 text-sm">
+        <div>
+          <dt className="inline font-medium">Desired group revision: </dt>
+          <dd className="inline">
+            {desired_group_revision ?? "No approved source binding"}
+          </dd>
+        </div>
+        <div>
+          <dt className="inline font-medium">Desired projection revision: </dt>
+          <dd className="inline">
+            {desired_projection_revision ?? "No approved source binding"}
+          </dd>
+        </div>
+      </dl>
+      <p className="text-sm">
+        {pending
+          ? "Saved provisioning work is pending. No completion has been confirmed."
+          : "No saved provisioning work is pending for this target."}
+      </p>
+      {failure && (
+        <Alert variant="destructive">
+          <AlertDescription>
+            <p>Last recorded failure: {failureMessages[failure.code]}</p>
+            <p className="text-sm">
+              Recorded at{" "}
+              {new Date(failure.at * 1000).toLocaleString(undefined, {
+                timeZone: "UTC",
+              })}{" "}
+              UTC. A retry request alone does not clear this failure.
+            </p>
+          </AlertDescription>
+        </Alert>
+      )}
+      {target && (
+        <>
+          <p className="break-all text-xs text-muted-foreground">
+            Saved target: group {target.group} · generation {target.generation}{" "}
+            · projection {target.projection_revision}
+          </p>
+          {pending && (
+            <Button
+              variant="outline"
+              disabled={!canRetry}
+              onClick={() => void onRetry()}
+            >
+              Retry saved projection
+            </Button>
+          )}
+        </>
+      )}
+    </div>
   );
 }

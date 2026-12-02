@@ -13,11 +13,21 @@ Verification:72 affected server checks; strict all-targets server Clippy;
 8 focused UI units,9 browser checks, generated types/typecheck and production
 UI build; fresh RustFS auth/catalog/issuer component1/1. The latter uses native
 TestRuntime, so it does not qualify production process restart or Kubernetes.
+Release9d0dc2e then passed actual two-process SCIM revocation/restart (17.52s)
+and protected review/check/merge with peer recovery (28.86s), all against fresh
+RustFS. Stock Git LFS64MiB push, exact range resume/If-Range and restart
+clone/fsck passed. Native preview runs on8843 with a separate fresh bucket;
+human OIDC login remains manual. Kubernetes/restore/capacity stay open.
 Normal CI remains queued; no remote-green claim. Follow the user's lighter
 verification direction: focused regressions, normal CI and concise PR notes;
 no new per-file evidence machinery. Logs use the existing checkout target.
 
-Next:004A desired/applied diagnostics and exact-target retry,004B source-coupled
+004A now implements native applied state/time independent of desired source
+availability, owner-scoped diagnostics and exact-target server/UI retry.5 new
+HTTP cases,16 affected projection/journal cases, fresh RustFS component1/1,
+strict server Clippy, contracts,10 UI units,8 browser cases, typecheck/build pass.
+Native status also remains readable in local-trust mode; denied retry is inert.
+Next:004B source-coupled
 security audit/export,008 remaining UI writes,005 failure/restore/upgrade/capacity
 qualification,006 versioned server/UI image and chart. OIDC discovery still runs
 at startup: an unavailable IdP blocks process restart despite durable worker
@@ -42,7 +52,8 @@ disks are open but unlinked: do not stop it. A private preservation copy holds
 inventories, returned conditional HEAD properties and eight external controls;
 zero remote writes. This is not an atomic snapshot or qualified restore;
 tags, ACLs, version history and bucket configuration were not captured.
-Port8843 remains down. Preserve the original failed import reservation.
+The old preview was down; the current9d0 preview above replaces it on a fresh
+bucket. Preserve the original failed import reservation.
 
 December1 resume: PR800 rebased onto `origin/crab-v2`
 `c79c740a2680192fadf1a77b7f7577235e09de91`; introduced verification regressions

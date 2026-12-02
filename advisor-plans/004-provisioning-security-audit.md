@@ -59,3 +59,28 @@ Real RustFS + three-replica Kubernetes OIDC/SCIM acceptance: every credential fa
 ## STOP
 
 Unreviewed source format/preparation or retention; cleanup outruns publication; audit outage blocks revocation; retry broadens authority; diagnostics leak private identities/errors; unbounded discovery/queues; unordered-list cursor; second independent journal; or verification fails twice. Parent reviews whether this is the best fix: source-coupled outboxes plus existing private authority, rather than handler-only logging or expanded owner privileges. No runtime-readiness verdict yet.
+
+## December2 reviewed execution boundary
+
+StageA implementation and focused checks pass:5 new HTTP regressions,16
+affected projection/journal cases, fresh RustFS component1/1, strict all-targets
+Clippy, actual Rust contract export/freshness,10 UI units,8 browser cases,
+typecheck and production build. Exact-candidate Kubernetes qualification is open. Keep native applied state independent of
+unavailable desired diagnostics; retry only the captured group/generation/revision.
+
+StageB decisions: MarkerV2 alone owns Pending→Active→Revoked and Git inventory;
+static session parents cannot remain a competing revocation owner. Revoking a
+pending login fences activation without inventing an active-session logout.
+Explicit preparation preserves opaque legacy account holds/revisions with no
+pending event; a future qualified mutation verifies its key and binds its target
+in the same CAS. No serving legacy decoder or fabricated Directory actor.
+Keep desired SCIM resource deletion distinct from actual account deactivation;
+record each at its actual source CAS without changing plan003 ManagedProof.
+Durable sign-in rejection covers admitted Flow attempts only; unknown invalid
+state uses bounded metrics, and interrupted flows cannot become invented failures.
+Reserve negative capacity before grants. Cleanup/lifecycle must preserve source
+outboxes until exact sink ID+digest acknowledgement. Include deleted repository
+UUIDs in deploy-token discovery; restoration expiry is not physical purge proof.
+Use verified private TLS identity, exhaustive unordered-source scans and bounded
+round-robin source kinds. No new per-file evidence framework. StageB source edits
+wait for StageA acceptance and the coordinated Cargo/UI freeze to end.

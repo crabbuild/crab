@@ -22,6 +22,8 @@ mod admission;
 mod capacity;
 mod changes;
 pub(super) mod preparation;
+pub(in crate::auth::scim) mod status;
+mod target;
 mod worker;
 
 const SECTION_BYTES: usize = 8 * 1024 * 1024;
@@ -185,19 +187,23 @@ enum TargetOutcome {
     Retired,
 }
 
-#[derive(Clone, Copy, Deserialize, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
-enum Failure {
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, ts(rename = "TeamProvisioningFailureCode"))]
+pub(crate) enum Failure {
     AuthorityUnavailable,
     SourceChanged,
     PreparationRequired,
 }
 
-#[derive(Clone, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct Diagnostic {
-    code: Failure,
-    at: u64,
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, ts(rename = "TeamProvisioningFailure"))]
+pub(crate) struct Diagnostic {
+    pub code: Failure,
+    pub at: u64,
 }
 
 #[derive(Clone, Default, Deserialize, Serialize)]

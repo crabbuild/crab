@@ -8,8 +8,8 @@ Planned November 30, 2026, against ea56146fd17864f0303d2829d71c2fc6fbd2b0ea. Exi
 | 002 | Persist issue/PR drafts and exact uncertain submissions | none | DONE at70fce87; native RustFS reload/access-loss/restart accepted |
 | 007 | Global Team/Project draft recovery and durable fork commands | 002 | DONE at c9601d0; native RustFS access-loss/export, lost-reply/restart and fresh-nonce accepted |
 | 009 | Pinned import snapshots and unpublished stale-import recovery | 001 | DONE at28da092; fresh single-run RustFS cached/missing-pack recovery, public Crab import, offline retirement/replay and real UI accepted; original failed import inspected read-only; native8843 restored. Original reservation retirement awaits user approval. |
-| 003 | Managed organization enrollment and membership provenance | 001, 002, 007, 009 | PARTIAL; native source authority, durable SCIM continuation and owner recovery UI implemented.72 affected server checks,8 UI units,9 focused browser checks and fresh RustFS provider component pass. Native process/Kubernetes acceptance and offline-IdP startup remain open. |
-| 004 | Provisioning diagnostics and credential/security audit | 003 | SPECIFIED; implementation waits on003 |
+| 003 | Managed organization enrollment and membership provenance | 001, 002, 007, 009 | PARTIAL; native source authority, durable SCIM continuation and owner recovery UI implemented.72 affected server checks,8 UI units,9 focused browser checks and fresh RustFS provider component pass. Two-process SCIM/restart and protected merge pass on9d0dc2e; Kubernetes acceptance and offline-IdP startup remain open. |
+| 004 | Provisioning diagnostics and credential/security audit | 003 | PARTIAL;004A native/desired diagnostics and exact-target server/UI retry implemented and focused checks pass;004B source-coupled audit remains open |
 | 008 | Remaining editor/release/administrative UI recovery | 003, 004, 007 | SPECIFIED; receipt/binary contracts require reconciliation |
 | 005 | Exact-candidate Kubernetes failure, restore, upgrade and capacity qualification | 001–004, 007, 008 | SPECIFIED; dependencies open |
 | 006 | Versioned server/UI image and chart, bound qualification receipts | 005 | SPECIFIED; dependencies open |
@@ -26,8 +26,16 @@ The owner UI retains consent drafts and exact uncertain requests.
 
 Use focused tests, normal CI and concise PR notes; no new per-file evidence
 framework. GitHub checks remain queued, so remote green is not established.
-Current source/component proof is not production process/Kubernetes acceptance.
-Next:004A diagnostics/exact-target retry,004B source-coupled security audit,
+Release9d0dc2e passed actual two-process SCIM revocation/restart and protected
+review/check/merge against fresh RustFS. Stock Git LFS64MiB push, HTTP range
+resume, UI content If-Range and restart clone/fsck also passed. These focused
+process checks do not qualify Kubernetes, capacity or full-root restore.
+The native Mac preview is running on8843 against a separate fresh bucket; human
+OIDC login remains manual.
+004A passes5 new HTTP cases,16 affected projection/journal cases, a fresh RustFS
+component, strict all-targets Clippy, generated contracts,10 UI units,8 browser
+cases, typecheck and production UI build. No broad-suite repetition.
+Next:004B source-coupled security audit,
 008 remaining UI writes,005 operations and006 versioned image/chart. OIDC
 startup still eagerly discovers the issuer; an IdP outage can prevent restart.
 The old provider/IdP/Kind controls and preservation limits remain in HANDOFF.md.

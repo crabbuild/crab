@@ -76,6 +76,7 @@ async fn authenticate(State(server): State<Arc<Server>>, request: Request, next:
                 StatusCode::UNAUTHORIZED,
                 None,
                 "Valid SCIM credentials are required",
+                None,
             ),
         )
             .into_response();
@@ -86,20 +87,26 @@ async fn authenticate(State(server): State<Arc<Server>>, request: Request, next:
     next.run(request).await
 }
 
-#[derive(Debug)]
-struct Error(StatusCode, Option<&'static str>, &'static str);
+#[derive(Debug, thiserror::Error)]
+#[error("{2}")]
+pub(crate) struct Error(
+    StatusCode,
+    Option<&'static str>,
+    &'static str,
+    #[source] Option<Box<dyn std::error::Error + Send + Sync>>,
+);
 
 impl Error {
     fn not_found() -> Self {
-        Self(StatusCode::NOT_FOUND, None, "SCIM resource not found")
+        Self(StatusCode::NOT_FOUND, None, "SCIM resource not found", None)
     }
 
     fn invalid(kind: &'static str, detail: &'static str) -> Self {
-        Self(StatusCode::BAD_REQUEST, Some(kind), detail)
+        Self(StatusCode::BAD_REQUEST, Some(kind), detail, None)
     }
 
     fn conflict(detail: &'static str) -> Self {
-        Self(StatusCode::CONFLICT, Some("uniqueness"), detail)
+        Self(StatusCode::CONFLICT, Some("uniqueness"), detail, None)
     }
 
     fn busy() -> Self {
@@ -107,12 +114,14 @@ impl Error {
             StatusCode::SERVICE_UNAVAILABLE,
             None,
             "SCIM directory unavailable. Retry this request.",
+            None,
         )
     }
 
-    fn unavailable(error: impl std::fmt::Display) -> Self {
-        tracing::warn!(%error, "SCIM persistence operation failed");
-        Self::busy()
+    fn unavailable(error: impl std::error::Error + Send + Sync + 'static) -> Self {
+        let mut failure = Self::busy();
+        failure.3 = Some(Box::new(error));
+        failure
     }
 
     fn capacity() -> Self {
@@ -120,13 +129,19 @@ impl Error {
             StatusCode::INSUFFICIENT_STORAGE,
             None,
             "SCIM directory capacity reached",
+            None,
         )
     }
 }
 
 impl IntoResponse for Error {
     fn into_response(self) -> Response {
-        let Self(status, kind, detail) = self;
+        // Keep the original typed cause at the boundary; public SCIM responses
+        // contain only the fixed status/category/detail, never source messages.
+        if self.3.is_some() {
+            tracing::warn!(status = %self.0, "SCIM persistence operation failed");
+        }
+        let Self(status, kind, detail, _) = self;
         let mut value = json!({"schemas": [ERROR], "status": status.as_str(), "detail": detail});
         if let Some(kind) = kind {
             value["scimType"] = json!(kind);
@@ -314,7 +329,12 @@ fn body<T>(input: std::result::Result<Json<T>, JsonRejection>) -> Result<T> {
             StatusCode::PAYLOAD_TOO_LARGE | StatusCode::UNSUPPORTED_MEDIA_TYPE => error.status(),
             _ => StatusCode::BAD_REQUEST,
         };
-        Error(status, Some("invalidSyntax"), "Invalid SCIM request body")
+        Error(
+            status,
+            Some("invalidSyntax"),
+            "Invalid SCIM request body",
+            None,
+        )
     })
 }
 
@@ -411,6 +431,7 @@ async fn update(
                     StatusCode::PRECONDITION_FAILED,
                     None,
                     "SCIM resource version changed",
+                    None,
                 ));
             }
             let profile = edit(user)?;

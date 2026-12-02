@@ -102,7 +102,7 @@ async fn rustfs_enrollment_disable_and_exact_consent_replay_preserve_revocation(
     let linked = h.json(&binding, &alice).await;
     assert_eq!(linked["group"]["id"], json!(group));
     assert_eq!(linked["group"]["enrollment"], "enroll_members");
-    assert_eq!(linked["pending"], false);
+    assert_eq!(linked["diagnostics"]["pending"], false);
 
     let directory = Issuer::new(&h.server).unwrap();
     let snapshot_path = directory.path("directory");
@@ -194,7 +194,7 @@ async fn rustfs_enrollment_disable_and_exact_consent_replay_preserve_revocation(
     );
     assert_eq!(h.json(&roster_path, &alice).await["items"], json!([]));
     let status = h.json(&binding, &alice).await;
-    assert_eq!(status["pending"], false);
+    assert_eq!(status["diagnostics"]["pending"], false);
     assert_eq!(status["group"]["generation"], linked["group"]["generation"]);
     let persisted_user: Value = scim(&h, Method::GET, &user_path, Value::Null)
         .await

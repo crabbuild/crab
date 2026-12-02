@@ -154,7 +154,7 @@ fn link_error(error: Error) -> app::Error {
         StatusCode::INSUFFICIENT_STORAGE => {
             app::Error::Invalid("The SCIM directory has reached its group binding limit")
         }
-        _ => app::Error::CellUnavailable,
+        _ => app::Error::Provisioning(Box::new(error)),
     }
 }
 
@@ -419,6 +419,7 @@ async fn update_group(
                     StatusCode::PRECONDITION_FAILED,
                     None,
                     "SCIM resource version changed",
+                    None,
                 ));
             }
             change(&mut group)?;
@@ -594,17 +595,37 @@ async fn patch(
     Ok(group_response(StatusCode::OK, groups.auth, &group))
 }
 
-pub(crate) async fn pending_team(
+pub(crate) use super::issuer::status::{
+    ProvisioningDiagnostics, ProvisioningRetryOutcome, ProvisioningTarget,
+};
+#[cfg(test)]
+pub(crate) use super::issuer::{Diagnostic, Failure};
+
+pub(crate) async fn provisioning_status(
     server: &Arc<Server>,
     organization: Uuid,
     team: Uuid,
-) -> app::Result<bool> {
-    if server.auth.is_none() {
-        return Ok(false);
+    generation: Option<Uuid>,
+) -> ProvisioningDiagnostics {
+    let result = match Issuer::new(server) {
+        Ok(issuer) => issuer.diagnostics(organization, team, generation).await,
+        Err(error) => Err(error),
+    };
+    match result {
+        Ok(value) => value,
+        Err(error) => {
+            tracing::warn!(status = %error.0, "Provisioning diagnostics are unavailable");
+            ProvisioningDiagnostics::Unavailable
+        }
     }
-    Issuer::new(server)
-        .map_err(link_error)?
-        .pending_team(organization, team)
-        .await
-        .map_err(link_error)
+}
+
+pub(crate) async fn retry_provisioning(
+    server: &Arc<Server>,
+    principal: crate::auth::Principal,
+    organization: Uuid,
+    team: Uuid,
+    expected: ProvisioningTarget,
+) -> app::Result<ProvisioningRetryOutcome> {
+    super::issuer::status::retry(server, principal, organization, team, expected).await
 }

@@ -1,4 +1,3 @@
-use super::admission::owner_request;
 use super::*;
 use crate::{
     app,
@@ -9,12 +8,6 @@ use crate::{
         organization::membership,
     },
 };
-use std::sync::Arc;
-
-enum Step {
-    Native(membership::Progress),
-    Terminal(TargetOutcome),
-}
 
 impl Issuer<'_> {
     pub(super) async fn advance_user(&self, id: Uuid) -> Result<()> {
@@ -249,331 +242,6 @@ impl Issuer<'_> {
         Err(Error::busy())
     }
 
-    async fn fill_people(&self, group_id: Uuid) -> Result<bool> {
-        let (state, _) = self.load().await?;
-        let work = state
-            .groups
-            .get(&group_id)
-            .and_then(|group| group.work.as_ref())
-            .ok_or_else(Error::busy)?;
-        let missing: Vec<_> = work
-            .people
-            .iter()
-            .filter(|person| person.actor.is_none())
-            .take(100)
-            .cloned()
-            .collect();
-        if missing.is_empty() {
-            return Ok(false);
-        }
-        let keys = missing
-            .iter()
-            .map(|person| IdentityKey {
-                issuer: state.issuer.clone(),
-                subject: person.subject.clone(),
-            })
-            .collect();
-        let cells = self.server.cells().ok_or_else(Error::busy)?;
-        let registered = app::command_output(
-            cells
-                .command::<RegisterAccounts>(
-                    Address::Directory,
-                    app::mutation_identity().map_err(Error::unavailable)?,
-                    keys,
-                )
-                .await,
-        )
-        .map_err(Error::unavailable)?;
-        if registered.len() != missing.len() {
-            return Err(Error::busy());
-        }
-        let through = work.through;
-        for _ in 0..ATTEMPTS {
-            let (mut state, etag) = self.load().await?;
-            let work = state
-                .groups
-                .get_mut(&group_id)
-                .and_then(|group| group.work.as_mut())
-                .filter(|work| work.through == through)
-                .ok_or_else(Error::busy)?;
-            for (original, actor) in missing.iter().zip(&registered) {
-                let person = work
-                    .people
-                    .iter_mut()
-                    .find(|person| {
-                        person.id == original.id
-                            && person.version == original.version
-                            && person.subject == original.subject
-                    })
-                    .ok_or_else(Error::busy)?;
-                if person.actor.is_some_and(|old| old != *actor) {
-                    return Err(Error::busy());
-                }
-                person.actor = Some(*actor);
-            }
-            if self.save(&mut state, etag).await? {
-                return Ok(true);
-            }
-        }
-        Err(Error::busy())
-    }
-
-    async fn checkpoint(
-        &self,
-        id: Uuid,
-        through: u64,
-        target: Target,
-        after: Option<Uuid>,
-        step: Step,
-    ) -> Result<()> {
-        for _ in 0..ATTEMPTS {
-            let (mut state, etag) = self.load().await?;
-            let group = state.groups.get_mut(&id).ok_or_else(Error::busy)?;
-            let work = group
-                .work
-                .as_mut()
-                .filter(|work| work.through == through)
-                .ok_or_else(Error::busy)?;
-            let selected = work
-                .targets
-                .iter_mut()
-                .find(|row| row.target == target && row.after == after)
-                .ok_or_else(Error::busy)?;
-            match &step {
-                Step::Native(progress) => {
-                    selected.after = progress.next;
-                    if progress.next.is_none() {
-                        selected.outcome = Some(TargetOutcome::Applied);
-                    }
-                }
-                Step::Terminal(outcome) => selected.outcome = Some(outcome.clone()),
-            }
-            selected.error = None;
-            if work.targets.iter().all(|target| target.outcome.is_some()) {
-                for link in &mut group.links {
-                    let targets: Vec<_> = work
-                        .targets
-                        .iter()
-                        .filter(|target| {
-                            target.target.organization == link.organization
-                                && target.target.team == link.team
-                        })
-                        .collect();
-                    let owner_transition = targets.iter().find(|target| {
-                        matches!(&target.origin, ProjectionOrigin::Owner { .. })
-                            && (matches!(target.outcome, Some(TargetOutcome::Applied))
-                                || matches!(target.action, SyncAction::Unlink { .. })
-                                    && matches!(target.outcome, Some(TargetOutcome::Retired)))
-                    });
-                    if let Some(target) = owner_transition {
-                        link.current = if matches!(target.action, SyncAction::Unlink { .. }) {
-                            None
-                        } else {
-                            Some(target.binding.clone())
-                        };
-                    } else if let Some(current) = &link.current
-                        && let Some(target) = targets
-                            .iter()
-                            .find(|target| target.target.generation == current.generation)
-                    {
-                        if matches!(target.action, SyncAction::Retire)
-                            && matches!(
-                                target.outcome,
-                                Some(TargetOutcome::Applied | TargetOutcome::Retired)
-                            )
-                        {
-                            link.current = None;
-                        } else if matches!(target.outcome, Some(TargetOutcome::Applied)) {
-                            link.current = Some(target.binding.clone());
-                        }
-                    }
-                    if (group.demand.is_none() || owner_transition.is_some()) && targets.iter().any(|target| matches!(&target.origin, ProjectionOrigin::Owner { consent, .. } if link.intent.as_ref().is_some_and(|intent| intent.request.request_id == consent.request_id))) {
-                        link.intent = None;
-                    }
-                }
-                group.applied = work.through;
-                group.work = None;
-                group.links.retain(|link| {
-                    link.current.is_some()
-                        || link.intent.is_some()
-                        || group.demand.as_ref().is_some_and(|demand| {
-                            demand.targets.iter().any(|target| {
-                                target.organization == link.organization && target.team == link.team
-                            })
-                        })
-                });
-            }
-            if self.save(&mut state, etag).await? {
-                return Ok(());
-            }
-        }
-        Err(Error::busy())
-    }
-
-    async fn advance_target(&self, id: Uuid, target: Target) -> Result<()> {
-        if self.fill_people(id).await? {
-            return Ok(());
-        }
-        let (state, _) = self.load().await?;
-        let work = state
-            .groups
-            .get(&id)
-            .and_then(|group| group.work.as_ref())
-            .ok_or_else(Error::busy)?;
-        let row = work
-            .targets
-            .iter()
-            .find(|row| row.target == target && row.outcome.is_none())
-            .ok_or_else(Error::busy)?;
-        let through = work.through;
-        let input = work.input(row)?;
-        let after = row.after;
-        let cells = self.server.cells().ok_or_else(Error::busy)?;
-        let inspection = app::query_output(
-            cells
-                .query::<membership::InspectProjection>(
-                    Address::Organization(target.organization),
-                    None,
-                    membership::ProjectionKey {
-                        team: target.team,
-                        generation: target.generation,
-                    },
-                )
-                .await,
-        )
-        .map_err(Error::unavailable)?;
-        let mut retired = inspection.known && !inspection.active;
-        if let ProjectionOrigin::Owner { consent, .. } = &input.origin {
-            let request = owner_request(&input, consent)?;
-            let receipt = app::query_output(
-                cells
-                    .query::<membership::OwnerRequestStatus>(
-                        Address::Organization(target.organization),
-                        None,
-                        request,
-                    )
-                    .await,
-            )
-            .map_err(Error::unavailable)?;
-            retired |= matches!(receipt, membership::OwnerRequestState::Saved(value) if matches!(value.as_ref(), membership::OwnerOutcome::NoEffect { .. } | membership::OwnerOutcome::NoConsent { .. }));
-        }
-        if retired {
-            let server = Arc::clone(self.server);
-            let captured = input.clone();
-            let catalog_revision = crate::server::organization_membership::retire_unadmitted(
-                self.server,
-                target.organization,
-                move || async move {
-                    Issuer::new(&server)
-                        .map_err(|_| app::Error::CellUnavailable)?
-                        .prove_retired(id, through, target, &captured)
-                        .await?;
-                    Ok(None)
-                },
-            )
-            .await
-            .map_err(Error::unavailable)?;
-            return self
-                .checkpoint(
-                    id,
-                    through,
-                    target,
-                    after,
-                    Step::Terminal(if inspection.known && !inspection.active {
-                        TargetOutcome::Retired
-                    } else {
-                        TargetOutcome::NoEffect { catalog_revision }
-                    }),
-                )
-                .await;
-        }
-        let server = Arc::clone(self.server);
-        let captured = input.clone();
-        let progress = crate::server::organization_membership::project(
-            self.server,
-            target.organization,
-            input.clone(),
-            move || async move {
-                Issuer::new(&server)
-                    .map_err(|_| app::Error::CellUnavailable)?
-                    .admit(id, through, target, &captured)
-                    .await
-            },
-        )
-        .await;
-        match progress {
-            Ok(progress)
-                if progress.outcome
-                    == crate::cells::organization::teams::sync::SyncOutcome::Applied =>
-            {
-                self.checkpoint(id, through, target, after, Step::Native(progress))
-                    .await
-            }
-            _ => {
-                let server = Arc::clone(self.server);
-                let captured = input.clone();
-                let terminal = crate::server::organization_membership::retire_unadmitted(
-                    self.server,
-                    target.organization,
-                    move || async move {
-                        Issuer::new(&server)
-                            .map_err(|_| app::Error::CellUnavailable)?
-                            .prove_superseded(id, through, target, &captured)
-                            .await
-                    },
-                )
-                .await;
-                match terminal {
-                    Ok(catalog_revision) => {
-                        self.checkpoint(
-                            id,
-                            through,
-                            target,
-                            after,
-                            Step::Terminal(TargetOutcome::NoEffect { catalog_revision }),
-                        )
-                        .await
-                    }
-                    Err(_) => {
-                        self.record_failure(id, through, target, after).await?;
-                        Err(Error::busy())
-                    }
-                }
-            }
-        }
-    }
-
-    async fn record_failure(
-        &self,
-        id: Uuid,
-        through: u64,
-        target: Target,
-        after: Option<Uuid>,
-    ) -> Result<()> {
-        for _ in 0..ATTEMPTS {
-            let (mut state, etag) = self.load().await?;
-            let selected = state
-                .groups
-                .get_mut(&id)
-                .and_then(|group| group.work.as_mut())
-                .filter(|work| work.through == through)
-                .and_then(|work| {
-                    work.targets.iter_mut().find(|row| {
-                        row.target == target && row.after == after && row.outcome.is_none()
-                    })
-                })
-                .ok_or_else(Error::busy)?;
-            selected.error = Some(Diagnostic {
-                code: Failure::AuthorityUnavailable,
-                at: crate::auth::now_epoch().map_err(Error::unavailable)?,
-            });
-            if self.save(&mut state, etag).await? {
-                return Ok(());
-            }
-        }
-        Err(Error::busy())
-    }
-
     pub(in crate::auth::scim) async fn sweep(&self) -> Result<()> {
         for _ in 0..8 {
             let (mut state, etag) = self.load().await?;
@@ -638,7 +306,7 @@ impl Issuer<'_> {
                         .filter(|row| row.outcome.is_none())
                         .map(|row| row.target)
                         .collect();
-                    target = targets
+                    let selected = targets
                         .iter()
                         .copied()
                         .find(|target| {
@@ -648,7 +316,8 @@ impl Issuer<'_> {
                                 .is_none_or(|after| *target > after)
                         })
                         .or_else(|| targets.first().copied());
-                    state.scheduler.target_after = target;
+                    state.scheduler.target_after = selected;
+                    target = selected.map(|target| (target, work.through));
                 }
             } else if let Some(id) = user {
                 state.scheduler.user_after = Some(id);
@@ -663,7 +332,7 @@ impl Issuer<'_> {
             let result = if group_lane {
                 let id = group.ok_or_else(Error::busy)?;
                 match target {
-                    Some(target) => self.advance_target(id, target).await,
+                    Some((target, through)) => self.advance_target(id, through, target).await,
                     None => self.capture_group(id).await,
                 }
             } else {

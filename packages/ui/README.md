@@ -125,6 +125,15 @@ generation and exact wire bytes. Reloads and access changes retain manual retry
 and export; no automatic replay or cancellation is offered. Only the exact
 permanent `applied` or `no_effect` response settles an identity submission.
 
+Group settings keep the native applied binding, revision and time visible when
+issuer diagnostics are unavailable. Desired revisions, pending work and bounded
+failure details are owner-scoped; unavailable diagnostics never imply that work
+is complete. **Retry saved projection** checkpoints only the original group,
+generation and projection revision in the same Team recovery owner. Pending or
+lost replies retain that exact target for manual recovery after reload or access
+loss. A superseded result settles only this reconciliation attempt, without
+adopting a newer target or changing consent.
+
 The People menu exposes native membership sources. Owners can explicitly retain
 a member manually through the existing versioned member update; provider group
 removal then leaves that independent manual source intact. Source pages report

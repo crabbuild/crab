@@ -22,6 +22,9 @@ use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::sync::Arc;
 use uuid::Uuid;
+mod provisioning;
+#[cfg(test)]
+pub(in crate::api) use provisioning::{IdentityGroup, IdentityGroupStatus, LinkIdentityGroup};
 
 #[derive(Serialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
@@ -83,7 +86,11 @@ pub(super) fn routes() -> Router<Arc<Server>> {
         )
         .route(
             "/api/organizations/{id}/teams/{team}/identity-group",
-            get(identity_group).put(link_identity_group),
+            get(provisioning::identity_group).put(provisioning::link_identity_group),
+        )
+        .route(
+            "/api/organizations/{id}/teams/{team}/identity-group/retry",
+            axum::routing::post(provisioning::retry_provisioning),
         )
         .route("/api/organizations/{id}/teams/{team}/members", get(members))
         .route(
@@ -279,104 +286,6 @@ async fn repositories(
     }
     Ok(page)
 }
-#[derive(Serialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
-#[cfg_attr(test, ts(rename = "TeamIdentityGroup"))]
-pub(in crate::api) struct IdentityGroup {
-    id: Uuid,
-    name: String,
-    generation: Uuid,
-    enrollment: crate::cells::organization::membership::Enrollment,
-}
-
-#[derive(Serialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
-#[cfg_attr(test, ts(rename = "TeamIdentityGroupStatus"))]
-pub(in crate::api) struct IdentityGroupStatus {
-    group: Option<IdentityGroup>,
-    version: u64,
-    enabled: bool,
-    can_link: bool,
-    applied_revision: Option<u64>,
-    pending: bool,
-}
-
-async fn group_status(
-    server: &Server,
-    principal: &Principal,
-    id: Uuid,
-    team: Uuid,
-) -> Result<(Uuid, native::sync::Status)> {
-    let actor = actor(server, principal).await?;
-    let cells = server.cells().ok_or(Error::CellUnavailable)?;
-    let value = cells
-        .query::<native::sync::GetSync>(target(id)?, None, native::Key { actor, team })
-        .await
-        .map_err(read_error)?
-        .output
-        .ok_or(Error::NotFound)?;
-    app::account(principal)?;
-    Ok((actor, value))
-}
-
-async fn identity_group(
-    State(server): State<Arc<Server>>,
-    Extension(principal): Extension<Principal>,
-    Path((id, team)): Path<(Uuid, Uuid)>,
-) -> Result<Json<IdentityGroupStatus>> {
-    let (_, state) = group_status(&server, &principal, id, team).await?;
-    let native_pending = state
-        .binding
-        .as_ref()
-        .is_some_and(|binding| state.applied_revision != Some(binding.revision));
-    let pending =
-        crate::auth::scim::groups::pending_team(&server, id, team).await? || native_pending;
-    Ok(Json(IdentityGroupStatus {
-        group: state.binding.map(|binding| IdentityGroup {
-            id: binding.group,
-            name: binding.name,
-            generation: binding.generation,
-            enrollment: binding.enrollment,
-        }),
-        version: state.version,
-        enabled: crate::auth::scim::groups::enabled(&server),
-        can_link: state.can_link,
-        applied_revision: state.applied_revision,
-        pending,
-    }))
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-#[cfg_attr(test, derive(ts_rs::TS))]
-#[cfg_attr(test, ts(rename = "TeamIdentityGroupRequest"))]
-pub(in crate::api) struct LinkIdentityGroup {
-    request_id: Uuid,
-    version: u64,
-    change: crate::cells::organization::membership::OwnerChange,
-}
-
-async fn link_identity_group(
-    State(server): State<Arc<Server>>,
-    Extension(principal): Extension<Principal>,
-    Path((id, team)): Path<(Uuid, Uuid)>,
-    Json(input): Json<LinkIdentityGroup>,
-) -> Result<Json<crate::auth::scim::groups::ConfigureOutcome>> {
-    // Historical acknowledgement precedes current team/Owner presentation gates.
-    // It grants no authority and never returns another actor's receipt details.
-    let actor = actor(&server, &principal).await?;
-    let request = crate::cells::organization::membership::OwnerRequest {
-        actor,
-        team,
-        request_id: input.request_id,
-        version: input.version,
-        change: input.change,
-    };
-    Ok(Json(
-        crate::auth::scim::groups::configure_team(&server, id, request, &principal).await?,
-    ))
-}
-
 async fn policy(
     State(server): State<Arc<Server>>,
     Extension(principal): Extension<Principal>,

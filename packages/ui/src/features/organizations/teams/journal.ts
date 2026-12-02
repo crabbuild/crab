@@ -1,4 +1,8 @@
-import type { TeamIdentityGroupRequest, TeamSubmission } from "@/lib/contracts";
+import type {
+  TeamIdentityGroupRequest,
+  TeamSubmission,
+  TeamProvisioningTarget,
+} from "@/lib/contracts";
 import { submissionJournal } from "@/lib/submission-journal";
 import { teamDraftPrefix, type TeamDraftCheckpoint } from "./draft";
 
@@ -18,7 +22,27 @@ export interface IdentityGroupIntent extends TeamContext {
   prepared: string;
   draft?: TeamDraftCheckpoint;
 }
-export type TeamIntent = NativeTeamIntent | IdentityGroupIntent;
+export interface ProvisioningRetryIntent extends TeamContext {
+  team: string;
+  body: TeamProvisioningTarget;
+  prepared: string;
+  draft?: never;
+}
+export type TeamIntent =
+  | NativeTeamIntent
+  | IdentityGroupIntent
+  | ProvisioningRetryIntent;
+
+export function isNativeTeamIntent(
+  intent: TeamIntent,
+): intent is NativeTeamIntent {
+  return "command" in intent.body;
+}
+export function isProvisioningRetryIntent(
+  intent: TeamIntent,
+): intent is ProvisioningRetryIntent {
+  return "projection_revision" in intent.body;
+}
 
 export function isIdentityGroupIntent(
   intent: TeamIntent,
@@ -47,11 +71,35 @@ function parse(intent: Record<string, unknown>, account: string): TeamIntent {
         typeof intent.draft.key !== "string" ||
         !intent.draft.key.startsWith(teamDraftPrefix(account)) ||
         typeof intent.draft.content !== "string")) ||
-    !object(intent.body) ||
-    !uuid(intent.body.request_id)
+    !object(intent.body)
   )
     throw new Error(
       "The saved team submission does not match this account or team format. Its recovery record has been retained.",
+    );
+  if ("projection_revision" in intent.body) {
+    const { group, generation, projection_revision } = intent.body;
+    if (
+      !uuid(intent.team) ||
+      !uuid(group) ||
+      !uuid(generation) ||
+      !Number.isSafeInteger(projection_revision) ||
+      typeof projection_revision !== "number" ||
+      projection_revision < 1 ||
+      Object.keys(intent.body).some(
+        (key) => !["group", "generation", "projection_revision"].includes(key),
+      ) ||
+      intent.draft !== undefined ||
+      typeof intent.prepared !== "string" ||
+      intent.prepared !== JSON.stringify(intent.body)
+    )
+      throw new Error(
+        "The saved provisioning retry is invalid. Its recovery record has been retained.",
+      );
+    return intent as unknown as ProvisioningRetryIntent;
+  }
+  if (!uuid(intent.body.request_id))
+    throw new Error(
+      "The saved team submission is invalid. Its recovery record has been retained.",
     );
   if ("change" in intent.body) {
     const { change, version } = intent.body;

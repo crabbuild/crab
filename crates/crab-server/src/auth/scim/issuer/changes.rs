@@ -485,30 +485,3 @@ impl Issuer<'_> {
         Ok(None)
     }
 }
-
-impl Issuer<'_> {
-    pub(in crate::auth::scim) async fn pending_team(
-        &self,
-        organization: Uuid,
-        team: Uuid,
-    ) -> Result<bool> {
-        let (state, _) = self.load().await?;
-        state.ready()?;
-        Ok(state.groups.values().any(|group| {
-            group.links.iter().any(|link| {
-                link.organization == organization && link.team == team && link.intent.is_some()
-            }) || group.work.as_ref().is_some_and(|work| {
-                work.targets.iter().any(|row| {
-                    row.target.organization == organization
-                        && row.target.team == team
-                        && row.outcome.is_none()
-                })
-            }) || group.demand.as_ref().is_some_and(|demand| {
-                demand
-                    .targets
-                    .iter()
-                    .any(|target| target.organization == organization && target.team == team)
-            })
-        }))
-    }
-}

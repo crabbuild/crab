@@ -561,6 +561,14 @@ pub(super) fn finalize(context: &mut Transaction<'_>, decision: Decision) -> Res
     }
     let core = core_digest(input)?;
     let complete = decision.next.is_none();
+    if complete {
+        super::applied::remember(
+            context,
+            input.team,
+            input.binding.generation,
+            input.binding.revision,
+        )?;
+    }
     let applied_revision = if complete {
         Some(input.binding.revision)
     } else if same_generation {
@@ -634,6 +642,7 @@ pub(crate) struct ProjectionState {
     pub active: bool,
     pub current: Option<Binding>,
     pub applied_revision: Option<u64>,
+    pub applied_at_ms: Option<u64>,
     pub pending_revision: Option<u64>,
     pub pending_core: Option<String>,
 }
@@ -673,6 +682,12 @@ impl Read for InspectProjection {
             active,
             requested_binding,
             applied_revision: matching.and_then(|row| row.applied_revision),
+            applied_at_ms: super::applied_at(
+                context,
+                input.team,
+                input.generation,
+                matching.and_then(|row| row.applied_revision),
+            )?,
             pending_revision: matching.and_then(|row| row.revision),
             pending_core: matching
                 .and_then(|row| row.digest.as_deref())

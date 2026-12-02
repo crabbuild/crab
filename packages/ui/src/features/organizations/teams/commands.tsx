@@ -9,14 +9,19 @@ import type {
   TeamCommand,
   TeamIdentityGroupChange,
   TeamIdentityGroupOutcome,
+  TeamProvisioningTarget,
+  TeamProvisioningRetryOutcome,
 } from "@/lib/contracts";
 import { teamHref } from "./model";
 import {
   teamJournal,
   isIdentityGroupIntent,
+  isNativeTeamIntent,
+  isProvisioningRetryIntent,
   type TeamIntent,
   type NativeTeamIntent,
   type IdentityGroupIntent,
+  type ProvisioningRetryIntent,
 } from "./journal";
 import { clearTeamDraft, type TeamDraftCheckpoint } from "./draft";
 type Resolution =
@@ -29,6 +34,11 @@ type Resolution =
       kind: "identity_group";
       intent: IdentityGroupIntent;
       acknowledgement: TeamIdentityGroupOutcome;
+    }
+  | {
+      kind: "provisioning_retry";
+      intent: ProvisioningRetryIntent;
+      acknowledgement: TeamProvisioningRetryOutcome;
     };
 export function useTeamCommands(csrf: string, account: string | null) {
   const mutation = useMutation(csrf, null);
@@ -38,6 +48,7 @@ export function useTeamCommands(csrf: string, account: string | null) {
   const [resolved, setResolved] = useState<Resolution>();
   const [failure, setFailure] = useState<TeamIntent>();
   const [invalid, setInvalid] = useState(false);
+  const [reconciling, setReconciling] = useState(false);
   const [generation, setGeneration] = useState(0);
   const [storageError, setStorageError] = useState<string>();
   const activeAccount = useRef(account);
@@ -74,7 +85,7 @@ export function useTeamCommands(csrf: string, account: string | null) {
       !mutation.pending &&
       mutation.rejected &&
       current.current &&
-      !isIdentityGroupIntent(current.current) &&
+      isNativeTeamIntent(current.current) &&
       current.current.account === account
     ) {
       try {
@@ -103,16 +114,49 @@ export function useTeamCommands(csrf: string, account: string | null) {
     if (
       busy.current ||
       captured.account !== activeAccount.current ||
-      (cancel && isIdentityGroupIntent(captured))
+      (cancel && !isNativeTeamIntent(captured))
     )
       return;
     busy.current = true;
     setInvalid(false);
+    setReconciling(false);
     try {
       teamJournal.save(captured);
       setStorageError(undefined);
       let resolution: Resolution;
-      if (isIdentityGroupIntent(captured)) {
+      if (isProvisioningRetryIntent(captured)) {
+        const value = await mutation.run<TeamProvisioningRetryOutcome>(
+          `/api/organizations/${captured.organization}/teams/${captured.team}/identity-group/retry`,
+          "POST",
+          captured.body,
+          null,
+          {
+            prepared: captured.prepared,
+            save: () => teamJournal.save(captured),
+            current: () => captured.account === activeAccount.current,
+          },
+        );
+        if (!value || captured.account !== activeAccount.current) return;
+        if (
+          !["applied", "pending", "superseded"].includes(value.state) ||
+          value.target?.group !== captured.body.group ||
+          value.target?.generation !== captured.body.generation ||
+          value.target?.projection_revision !==
+            captured.body.projection_revision
+        ) {
+          setInvalid(true);
+          return;
+        }
+        if (value.state === "pending") {
+          setReconciling(true);
+          return;
+        }
+        resolution = {
+          kind: "provisioning_retry",
+          intent: captured,
+          acknowledgement: value,
+        };
+      } else if (isIdentityGroupIntent(captured)) {
         const value = await mutation.run<TeamIdentityGroupOutcome>(
           `/api/organizations/${captured.organization}/teams/${captured.team}/identity-group`,
           "PUT",
@@ -165,7 +209,8 @@ export function useTeamCommands(csrf: string, account: string | null) {
         captured.draft &&
         (resolution.kind === "native"
           ? resolution.acknowledgement.outcome === "applied"
-          : resolution.acknowledgement.state === "applied")
+          : resolution.kind === "identity_group" &&
+            resolution.acknowledgement.state === "applied")
       )
         clearTeamDraft(captured.draft);
       teamJournal.remove(captured);
@@ -244,9 +289,33 @@ export function useTeamCommands(csrf: string, account: string | null) {
       result?.kind === "identity_group" ? result.acknowledgement : undefined,
     );
   }
+  function retryProvisioning(
+    organization: string,
+    actor: string,
+    team: string,
+    target: TeamProvisioningTarget,
+  ) {
+    if (!account) return Promise.resolve(undefined);
+    const body = { ...target };
+    return start({
+      account,
+      organization,
+      actor,
+      team,
+      body,
+      prepared: JSON.stringify(body),
+      label: "Retry saved projection",
+    }).then((result) =>
+      result?.kind === "provisioning_retry"
+        ? result.acknowledgement
+        : undefined,
+    );
+  }
   return {
     submit,
     submitIdentityGroup,
+    retryProvisioning,
+    reconciling,
     dismiss: () => {
       setFailure(undefined);
       setResolved(undefined);
@@ -335,11 +404,15 @@ export function TeamFeedback({ commands }: { commands: Commands }) {
               <p>
                 {commands.invalid
                   ? "The server returned an invalid acknowledgement."
-                  : commands.error}
+                  : commands.reconciling
+                    ? "The saved projection is still pending. No completion has been confirmed."
+                    : commands.error}
               </p>
               <p>
                 {isIdentityGroupIntent(intent) ? (
                   "Retry the original identity group submission. Its group, consent, version and request ID stay unchanged; it cannot be cancelled here."
+                ) : isProvisioningRetryIntent(intent) ? (
+                  "Retry only this saved provisioning target. Its group, generation and revision stay unchanged; this does not change consent or retry a newer target."
                 ) : (
                   <>
                     Retry the original submission, or cancel it. Cancellation
@@ -356,7 +429,7 @@ export function TeamFeedback({ commands }: { commands: Commands }) {
                 >
                   Retry original submission
                 </Button>
-                {!isIdentityGroupIntent(intent) && (
+                {isNativeTeamIntent(intent) && (
                   <Button
                     variant="outline"
                     onClick={() => void commands.recover(true)}
@@ -395,6 +468,19 @@ export function TeamFeedback({ commands }: { commands: Commands }) {
           {resolved.acknowledgement.state === "no_effect"
             ? "The original identity group request completed without changes."
             : `${resolved.intent.label} completed.`}
+          <Button variant="ghost" onClick={commands.dismiss}>
+            Dismiss team notification
+          </Button>
+        </AlertDescription>
+      </Alert>
+    );
+  if (resolved.kind === "provisioning_retry")
+    return (
+      <Alert className="mb-5" role="status" aria-label="Team submission result">
+        <AlertDescription>
+          {resolved.acknowledgement.state === "applied"
+            ? "The saved projection target is applied."
+            : "The saved projection target is no longer pending. This retry did not adopt a newer target or settle an original consent change."}
           <Button variant="ghost" onClick={commands.dismiss}>
             Dismiss team notification
           </Button>

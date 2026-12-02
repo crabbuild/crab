@@ -7210,3 +7210,23 @@ audit outbox. The Members settings page edits both sources. Group-backed session
 have a fifteen-minute ceiling; IdP synchronization and native organization/team
 authority remain separate. See `README.md` for provider setup and `CELLAR.md` for
 fleet deployment, proof and limits.
+
+
+### Provisioning recovery status
+
+The team identity-group view reads native applied binding, revision, and completion
+time independently of desired SCIM diagnostics. Completion time is informational:
+only a matching native generation/revision supplies it, and older history may
+have no recorded time. Owner-only diagnostics distinguish available desired work,
+unavailable storage, and required preparation. Unavailable diagnostics do not
+prove that provisioning is idle. Ordinary team viewers receive no desired-source
+diagnostics.
+
+An Owner may retry only the displayed saved group/generation/projection revision.
+The retry resumes its frozen roster, original consent, and cursor under the same
+organization policy and catalog journal as background continuation. It cannot
+create a new link or replace provider membership. A pending result retains the
+same retry target. Applied requires native completion plus catalog Finish and the
+source checkpoint. Superseded ends only that captured reconciliation attempt; it
+does not prove the original business change applied or had no effect. Inspect
+current state before explicitly choosing a different target.

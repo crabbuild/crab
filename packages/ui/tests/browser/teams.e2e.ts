@@ -13,6 +13,8 @@ import type {
   TeamView,
   TeamIdentityGroupRequest,
   TeamIdentityGroupStatus,
+  TeamProvisioningDiagnostics,
+  TeamProvisioningTarget,
 } from "@/lib/contracts";
 const id = "01900000-0000-7000-8000-000000000010";
 const alice = "01900000-0000-7000-8000-000000000011";
@@ -193,6 +195,15 @@ async function fixture(page: Page, local = false) {
       path: string;
     }[];
     lostGroup: boolean;
+    provisioning: TeamProvisioningDiagnostics | null;
+    appliedRevision?: number;
+    provisioningReplies: ("pending" | "lost" | "mismatch")[];
+    provisioningWrites: {
+      body: TeamProvisioningTarget;
+      wire: string;
+      path: string;
+    }[];
+    projectionEffects: Set<string>;
     members: Map<string, TeamMember[]>;
     writes: { body: TeamSubmission; cancel: boolean; path: string }[];
     policy: TeamPolicy;
@@ -211,6 +222,10 @@ async function fixture(page: Page, local = false) {
     groups: new Map(),
     groupWrites: [],
     lostGroup: false,
+    provisioning: null,
+    provisioningReplies: [],
+    provisioningWrites: [],
+    projectionEffects: new Set(),
     members: new Map(),
     writes: [],
     policy: { version: 1, member_creation: true },
@@ -478,7 +493,8 @@ async function fixture(page: Page, local = false) {
     if (
       state.revoked &&
       path.startsWith(`${base}/teams`) &&
-      !(request.method() === "PUT" && path.endsWith("/identity-group"))
+      !(request.method() === "PUT" && path.endsWith("/identity-group")) &&
+      !(request.method() === "POST" && path.endsWith("/identity-group/retry"))
     )
       return route.fulfill({
         status: 404,
@@ -542,7 +558,7 @@ async function fixture(page: Page, local = false) {
         },
       });
     const match = new RegExp(
-      `^${base}/teams/([^/]+)(?:/(members|candidates|identity-group|repositories))?$`,
+      `^${base}/teams/([^/]+)(?:/(members|candidates|identity-group(?:/retry)?|repositories))?$`,
     ).exec(path);
     if (match) {
       const team = match[1],
@@ -572,6 +588,51 @@ async function fixture(page: Page, local = false) {
             next: null,
           },
         });
+      }
+      if (match[2] === "identity-group/retry") {
+        expect(request.method()).toBe("POST");
+        expect(request.headers()["x-csrf-token"]).toBe("csrf");
+        const target = request.postDataJSON() as TeamProvisioningTarget;
+        state.provisioningWrites.push({
+          body: target,
+          wire: request.postData()!,
+          path,
+        });
+        if (state.revoked || !state.canLink)
+          return route.fulfill({
+            status: 403,
+            headers: { "X-Crab-Write-Outcome": "rejected" },
+            json: { error: { message: "Owner access changed" } },
+          });
+        const current =
+          state.provisioning?.state === "available"
+            ? state.provisioning.target
+            : null;
+        if (JSON.stringify(current) !== JSON.stringify(target))
+          return route.fulfill({ json: { state: "superseded", target } });
+        const reply = state.provisioningReplies.shift();
+        if (reply === "pending")
+          return route.fulfill({ json: { state: "pending", target } });
+        if (reply === "mismatch")
+          return route.fulfill({
+            json: {
+              state: "applied",
+              target: {
+                ...target,
+                projection_revision: target.projection_revision + 1,
+              },
+            },
+          });
+        state.projectionEffects.add(JSON.stringify(target));
+        state.appliedRevision = target.projection_revision;
+        if (state.provisioning?.state === "available")
+          state.provisioning = {
+            ...state.provisioning,
+            pending: false,
+            failure: null,
+          };
+        if (reply === "lost") return route.abort("failed");
+        return route.fulfill({ json: { state: "applied", target } });
       }
       if (match[2] === "identity-group") {
         if (request.method() === "PUT") {
@@ -622,8 +683,18 @@ async function fixture(page: Page, local = false) {
             version: view.team.version,
             can_link: state.canLink,
             enabled: state.syncEnabled,
-            applied_revision: state.groups.has(team) ? 1 : null,
-            pending: false,
+            applied_revision: state.groups.has(team)
+              ? (state.appliedRevision ?? 1)
+              : null,
+            applied_at_ms: state.groups.has(team) ? 1700000000000 : null,
+            diagnostics: state.provisioning ?? {
+              state: "available",
+              desired_group_revision: state.groups.has(team) ? 1 : null,
+              desired_projection_revision: state.groups.has(team) ? 1 : null,
+              target: null,
+              pending: false,
+              failure: null,
+            },
           },
         });
       }
@@ -735,6 +806,215 @@ test("organization owners link and unlink a provisioned group from team settings
     generation: state.groupWrites[1].body.request_id,
   });
   await expectNoAccessibilityViolations(page);
+});
+
+async function pendingProjection(page: Page) {
+  const state = await fixture(page);
+  state.syncEnabled = true;
+  await page.goto(`${root}?tab=teams`);
+  await create(page);
+  await page.getByRole("link", { name: "Platform", exact: true }).click();
+  await page
+    .getByRole("navigation", { name: "Team", exact: true })
+    .getByRole("link", { name: "Settings" })
+    .click();
+  const group = page.getByRole("region", { name: "Identity provider group" });
+  await group
+    .getByLabel("SCIM group ID")
+    .fill("01900000-0000-7000-8000-000000000018");
+  await group
+    .getByRole("radio", { name: "Enroll group members", exact: true })
+    .check();
+  await group
+    .getByRole("button", { name: "Link group and replace roster" })
+    .click();
+  await expect(
+    group.getByText("Release engineers", { exact: true }),
+  ).toBeVisible();
+  const binding = state.groups.get(state.teams[0].team.id)!;
+  const target: TeamProvisioningTarget = {
+    group: binding.id,
+    generation: binding.generation,
+    projection_revision: 7,
+  };
+  state.provisioning = {
+    state: "available",
+    desired_group_revision: 4,
+    desired_projection_revision: 7,
+    target,
+    pending: true,
+    failure: { code: "authority_unavailable", at: 1700000000 },
+  };
+  await group.getByRole("button", { name: "Refresh group status" }).click();
+  await expect(group.getByLabel("Provisioning diagnostics")).toContainText(
+    "Desired group revision: 4",
+  );
+  return { state, group, target };
+}
+
+test("native applied state survives unavailable or unprepared issuer diagnostics", async ({
+  page,
+}) => {
+  const { state, group } = await pendingProjection(page);
+  for (const diagnostic of [
+    "unavailable",
+    "preparation_required",
+    "not_authorized",
+  ] as const) {
+    state.provisioning = { state: diagnostic };
+    await group.getByRole("button", { name: "Refresh group status" }).click();
+    await expect(group).toContainText("Pending status is unknown");
+    await expect(
+      group.getByText("Release engineers", { exact: true }),
+    ).toBeVisible();
+    await expect(group.getByLabel("Native applied state")).toContainText(
+      "Native applied revision 1",
+    );
+    await expect(group.getByLabel("Native applied state")).toContainText(
+      "Applied at",
+    );
+    await expect(
+      group.getByRole("button", { name: "Retry saved projection" }),
+    ).toHaveCount(0);
+    await expect(
+      group.getByRole("button", { name: "Unlink group", exact: true }),
+    ).toBeDisabled();
+  }
+  expect(state.provisioningWrites).toHaveLength(0);
+});
+
+for (const reply of ["pending", "lost", "mismatch"] as const)
+  test(`projection ${reply} reply retains the exact target across account and access changes`, async ({
+    page,
+  }) => {
+    const { state, group, target } = await pendingProjection(page);
+    state.provisioningReplies = [reply];
+    await group.getByRole("button", { name: "Retry saved projection" }).click();
+    await expect(
+      page.getByText("Team submission needs confirmation", { exact: true }),
+    ).toBeVisible();
+    if (reply === "pending") {
+      await expect(
+        page.getByText("The saved projection is still pending.", {
+          exact: false,
+        }),
+      ).toBeVisible();
+      await group.getByRole("button", { name: "Refresh group status" }).click();
+      await expect(group).toContainText(
+        "Last recorded failure: Membership authority was unavailable.",
+      );
+    }
+    if (reply === "mismatch")
+      await expect(
+        page.getByText("The server returned an invalid acknowledgement.", {
+          exact: true,
+        }),
+      ).toBeVisible();
+    const original = structuredClone(state.provisioningWrites[0]);
+    expect(original.body).toEqual(target);
+    expect(Object.keys(original.body).sort()).toEqual([
+      "generation",
+      "group",
+      "projection_revision",
+    ]);
+    await expect(
+      page.getByRole("button", {
+        name: "Cancel or recover submission",
+        exact: true,
+      }),
+    ).toHaveCount(0);
+    state.account = "bob";
+    await page.reload();
+    await expect(
+      page.getByText("Original submission", { exact: true }),
+    ).toHaveCount(0);
+    expect(state.provisioningWrites).toHaveLength(1);
+    state.account = "alice";
+    state.revoked = true;
+    await page.reload();
+    await expect(
+      page.getByText("Organization not found", { exact: true }),
+    ).toBeVisible();
+    await page.getByText("Original submission", { exact: true }).click();
+    const href = await page
+      .getByRole("link", { name: "Export original submission", exact: true })
+      .getAttribute("href");
+    const saved = JSON.parse(decodeURIComponent(href!.split(",")[1])).intent;
+    expect(saved).toMatchObject({
+      account: JSON.stringify(["https://identity.example", "alice"]),
+      organization: id,
+      actor: alice,
+      team: state.teams[0].team.id,
+      body: target,
+      prepared: original.wire,
+    });
+    expect(state.provisioningWrites).toHaveLength(1);
+    await page
+      .getByRole("button", { name: "Retry original submission", exact: true })
+      .click();
+    await expect(
+      page.getByText("Owner access changed", { exact: true }),
+    ).toBeVisible();
+    expect(state.provisioningWrites[1]).toEqual(original);
+    state.revoked = false;
+    await page
+      .getByRole("button", { name: "Retry original submission", exact: true })
+      .click();
+    await expect(
+      page.getByRole("status", { name: "Team submission result" }),
+    ).toContainText("The saved projection target is applied.");
+    expect(state.provisioningWrites.slice(1)).toEqual([original, original]);
+    expect(state.projectionEffects.size).toBe(1);
+    expect(state.groupWrites).toHaveLength(1);
+    expect(state.teams[0].team.version).toBe(2);
+  });
+
+test("superseded projection recovery never adopts a newer generation or reports consent failure", async ({
+  page,
+}) => {
+  const { state, group, target } = await pendingProjection(page);
+  state.canLink = false;
+  await group.getByRole("button", { name: "Refresh group status" }).click();
+  await expect(
+    group.getByRole("button", { name: "Retry saved projection" }),
+  ).toBeDisabled();
+  state.canLink = true;
+  await group.getByRole("button", { name: "Refresh group status" }).click();
+  state.provisioningReplies = ["pending"];
+  await group.getByRole("button", { name: "Retry saved projection" }).click();
+  await expect(
+    page.getByText("Team submission needs confirmation", { exact: true }),
+  ).toBeVisible();
+  const newer = {
+    ...target,
+    generation: "01900000-0000-7000-8000-000000000099",
+    projection_revision: 8,
+  };
+  state.provisioning = {
+    state: "available",
+    desired_group_revision: 5,
+    desired_projection_revision: 8,
+    target: newer,
+    pending: true,
+    failure: null,
+  };
+  await page.reload();
+  expect(state.provisioningWrites).toHaveLength(1);
+  await page
+    .getByRole("button", { name: "Retry original submission", exact: true })
+    .click();
+  await expect(
+    page.getByRole("status", { name: "Team submission result" }),
+  ).toContainText(
+    "This retry did not adopt a newer target or settle an original consent change.",
+  );
+  expect(state.provisioningWrites.map(({ body }) => body)).toEqual([
+    target,
+    target,
+  ]);
+  expect(state.projectionEffects.size).toBe(0);
+  expect(state.provisioning).toMatchObject({ target: newer, pending: true });
+  expect(state.groupWrites).toHaveLength(1);
 });
 
 for (const failure of ["lost", "denied"] as const)

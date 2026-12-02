@@ -105,6 +105,11 @@ fn typescript() -> String {
         organizations::membership_changes::Sources::decl(&config),
         organizations::teams::IdentityGroup::decl(&config),
         organizations::teams::IdentityGroupStatus::decl(&config),
+        crate::auth::scim::groups::Failure::decl(&config),
+        crate::auth::scim::groups::Diagnostic::decl(&config),
+        crate::auth::scim::groups::ProvisioningTarget::decl(&config),
+        crate::auth::scim::groups::ProvisioningDiagnostics::decl(&config),
+        crate::auth::scim::groups::ProvisioningRetryOutcome::decl(&config),
         organizations::teams::LinkIdentityGroup::decl(&config),
         crate::auth::scim::groups::ConfigureOutcome::decl(&config),
     ];

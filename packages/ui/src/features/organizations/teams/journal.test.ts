@@ -3,6 +3,7 @@ import {
   teamJournal,
   type TeamIntent,
   type IdentityGroupIntent,
+  type ProvisioningRetryIntent,
 } from "./journal";
 
 const intent: TeamIntent = {
@@ -131,4 +132,52 @@ it("keeps the captured unlink generation rather than adopting a replacement bind
   changed.prepared = JSON.stringify(changed.body);
   expect(() => teamJournal.save(changed)).toThrow("needs recovery");
   expect(teamJournal.read(original.account)).toEqual(original);
+});
+
+function projectionIntent(): ProvisioningRetryIntent {
+  const body = {
+    group: "01900000-0000-7000-8000-000000000021",
+    generation: "01900000-0000-7000-8000-000000000030",
+    projection_revision: 7,
+  };
+  return {
+    account: intent.account,
+    organization: intent.organization,
+    actor: intent.actor,
+    team: "01900000-0000-7000-8000-000000000022",
+    label: "Retry saved projection",
+    body,
+    prepared: JSON.stringify(body),
+  };
+}
+
+it("recovers one exact projection target without allocating a consent request", () => {
+  const original = projectionIntent();
+  teamJournal.save(original);
+  expect(teamJournal.read(original.account)).toEqual(original);
+  expect(() => teamJournal.save(identityIntent())).toThrow("needs recovery");
+  const changed = {
+    ...original,
+    body: { ...original.body, projection_revision: 8 },
+  };
+  changed.prepared = JSON.stringify(changed.body);
+  expect(() => teamJournal.save(changed)).toThrow("needs recovery");
+  expect(teamJournal.read(original.account)).toEqual(original);
+});
+
+it("retains malformed projection checkpoints instead of broadening their target", () => {
+  const original = projectionIntent();
+  for (const body of [
+    { ...original.body, request_id: "01900000-0000-7000-8000-000000000040" },
+    { ...original.body, projection_revision: 0 },
+    { ...original.body, generation: "" },
+  ]) {
+    const raw = JSON.stringify({
+      format: 1,
+      intent: { ...original, body, prepared: JSON.stringify(body) },
+    });
+    records.set(key, raw);
+    expect(() => teamJournal.read(original.account)).toThrow("retained");
+    expect(records.get(key)).toBe(raw);
+  }
 });
