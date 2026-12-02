@@ -5,6 +5,7 @@ use uuid::Uuid;
 
 mod automation;
 mod credential_recovery;
+mod pending_credentials;
 mod process;
 mod protected_pull;
 mod release_recovery;

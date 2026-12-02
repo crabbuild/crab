@@ -28,6 +28,7 @@ pub(super) struct Replica {
 
 pub(super) struct ProcessFixture {
     binary: PathBuf,
+    storage_endpoint: String,
     pub(super) local: tempfile::TempDir,
     pub(super) provider: Arc<Provider>,
     pub(super) client: Client,
@@ -39,11 +40,15 @@ pub(super) struct ProcessFixture {
 
 impl ProcessFixture {
     pub(super) async fn new(scenario: &str) -> Self {
+        Self::with_endpoint(scenario, &std::env::var("AWS_ENDPOINT_URL_S3").unwrap()).await
+    }
+
+    pub(super) async fn with_endpoint(scenario: &str, storage_endpoint: &str) -> Self {
         let required = |name| std::env::var(name).unwrap_or_else(|_| panic!("missing {name}"));
         let binary = std::path::PathBuf::from(required("CRAB_HTTP_CELL_TEST_BINARY"));
         let bucket = required("CRAB_HTTP_CELL_TEST_BUCKET");
         let prefix = required("CRAB_HTTP_CELL_TEST_PREFIX");
-        let endpoint = url::Url::parse(&required("AWS_ENDPOINT_URL_S3")).unwrap();
+        let endpoint = url::Url::parse(storage_endpoint).unwrap();
         assert!(endpoint.host_str() == Some("127.0.0.1") && endpoint.scheme() == "http");
         assert!(!prefix.trim_matches('/').is_empty());
         let storage = format!("s3://{bucket}/{prefix}/{scenario}-{}", Uuid::now_v7());
@@ -123,6 +128,7 @@ scim_token_file = {scim_key:?}
         drop(listeners);
 
         run(server_command(&binary, &first.config)
+            .env("AWS_ENDPOINT_URL_S3", storage_endpoint)
             .args([
                 "repository",
                 "create",
@@ -144,6 +150,7 @@ scim_token_file = {scim_key:?}
             .unwrap();
         Self {
             binary,
+            storage_endpoint: storage_endpoint.to_owned(),
             local,
             provider,
             client,
@@ -155,11 +162,20 @@ scim_token_file = {scim_key:?}
     }
 
     pub(super) fn command(&self, replica: &Replica) -> Command {
-        server_command(&self.binary, &replica.config)
+        let mut command = server_command(&self.binary, &replica.config);
+        command.env("AWS_ENDPOINT_URL_S3", &self.storage_endpoint);
+        command
     }
 
     pub(super) async fn start(&self, replica: &Replica) -> Child {
-        start(&self.binary, &replica.config, &self.client, &replica.origin).await
+        start(
+            &self.binary,
+            &replica.config,
+            &self.client,
+            &replica.origin,
+            &self.storage_endpoint,
+        )
+        .await
     }
 
     pub(super) async fn prepare_account_audit(&self, replica: &Replica) {
@@ -228,10 +244,17 @@ pub(super) async fn run(command: &mut Command) -> String {
         .to_owned()
 }
 
-async fn start(binary: &Path, config: &Path, client: &Client, origin: &str) -> Child {
+async fn start(
+    binary: &Path,
+    config: &Path,
+    client: &Client,
+    origin: &str,
+    storage_endpoint: &str,
+) -> Child {
     let log_path = config.with_extension("log");
     let log = std::fs::File::create(&log_path).unwrap();
     let mut process = server_command(binary, config)
+        .env("AWS_ENDPOINT_URL_S3", storage_endpoint)
         .arg("serve")
         .stdout(Stdio::from(log.try_clone().unwrap()))
         .stderr(Stdio::from(log))
