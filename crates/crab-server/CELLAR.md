@@ -31,6 +31,22 @@ is conditionally cleared. Negative account fences do not require a live Director
 This currently covers account operator/managed state changes, not other credential
 producers. Fresh provider/process/restore qualification remains open for this slice.
 
+## Native domain liveness
+
+Private `/healthz` uses captured Cellar `HostServices::is_closed`, shared with the
+native metrics owner. It performs no storage/readiness probes. Admission closure
+can be temporary and does not establish domain failure. An unexpected closed
+domain or generic error cancellation is unhealthy; accepted Preserve/Handoff
+requests remain live only while the actual domain stays open. Signal-registration
+errors propagate instead of claiming a graceful stop.
+
+`healthcheck --liveness` and the chart's exec liveness probe observe this state.
+Startup/readiness and termination grace remain unchanged. Public SDK-domain tests
+can demonstrate health failure while entered blocking work delays join; this does
+not establish exact-candidate held-work, partition/fencing, or a120s recovery bound.
+Cellar driver cleanup before domain closure and process runtime drop with entered
+blocking work remain outside that domain-only observation.
+
 ## Execution and persistence
 
 Production startup opens separate native storage transports for ordinary work
@@ -196,10 +212,15 @@ adds no organization, team, project or repository grant authority.
 Current repository grants still belong to the catalog. HTTP admission resolves
 those grants before repository access, checks the configured issuer and stable
 repository UUID, and never derives authority from the routing snapshot. Git
-publication and LFS upload refresh grants at their late authorization checkpoints.
-This is not a native membership migration or atomic authority fencing. Git-token
-format 2 adds the stable UUID; previous tokens require revocation/reissue and
-coordinated replica deployment. Sessions and canonical Cell schemas are unchanged.
+publication and LFS upload refresh catalog grants at their late authorization
+checkpoints while reusing the admitted credential. Fresh requests check the active
+Git child and identity marker; acknowledged local Git revocation invalidates
+retained principals. This does not guarantee atomic cross-replica fencing,
+cancellation of already-admitted work, or completion of an uncertain/cancelled
+revocation. Static session format 2, identity marker format 2 and Git-token format 3
+require coordinated writer shutdown and explicit source preparation; serving does
+not read retired formats. Follow [account security audit preparation](README.md#account-security-audit-preparation).
+Catalog repository grants retain their existing authority boundary.
 
 `cells register-accounts --identities-file` creates stable IDs for explicit
 qualified private accounts without requiring or inventing a public profile.

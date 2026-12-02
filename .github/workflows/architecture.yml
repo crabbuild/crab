@@ -303,7 +303,8 @@ jobs:
           for test in \
             scim::rustfs_scim_revocation_reaches_both_serving_processes_and_survives_restart \
             automation::rustfs_automation_revocation_blocks_admitted_push_and_survives_restart \
-            protected_pull::rustfs_protected_pull_enforces_exact_review_and_app_check_then_recovers_on_peer
+            protected_pull::rustfs_protected_pull_enforces_exact_review_and_app_check_then_recovers_on_peer \
+            release_recovery::rustfs_release_creation_recovers_exact_draft_and_publish_after_reply_loss_and_restart
           do
             run_test env \
               AWS_ENDPOINT_URL_S3="$CRAB_HTTP_CELL_TEST_ENDPOINT" \

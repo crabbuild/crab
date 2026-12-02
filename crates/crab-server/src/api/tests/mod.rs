@@ -278,7 +278,6 @@ async fn history_http_continuations_cross_shared_key_replicas_and_restart_but_no
             },
             &root,
         )
-        .await
         .unwrap();
         // Pinned readers belong to a process runtime. Materialization creates
         // independent handles in production; sharing them would reuse a stopped

@@ -426,7 +426,8 @@ mod tests {
         }
         let management = crate::server::management::router(Arc::clone(&server), Router::new());
         for (path, expected) in [
-            ("/healthz", StatusCode::OK),
+            // This transport-only fixture has no native execution domain.
+            ("/healthz", StatusCode::SERVICE_UNAVAILABLE),
             ("/readyz", StatusCode::SERVICE_UNAVAILABLE),
             ("/integrityz", StatusCode::OK),
         ] {

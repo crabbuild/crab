@@ -1,8 +1,8 @@
 use axum::{
     Json, Router,
     extract::State,
-    http::header,
-    response::Redirect,
+    http::{StatusCode, header},
+    response::{IntoResponse, Redirect, Response},
     routing::{get, post},
 };
 use openidconnect::{
@@ -32,21 +32,32 @@ use std::{
     collections::HashMap,
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::{SystemTime, UNIX_EPOCH},
 };
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Semaphore};
 use url::Url;
 
 // Public deterministic keys used only by the local test identity provider.
 pub(crate) const KEY_ONE: &str = "-----BEGIN PRIVATE KEY-----\nMC4CAQAwBQYDK2VwBCIEIBERERERERERERERERERERERERERERERERERERERERER\n-----END PRIVATE KEY-----";
 pub(crate) const KEY_TWO: &str = "-----BEGIN PRIVATE KEY-----\nMC4CAQAwBQYDK2VwBCIEICIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIi\n-----END PRIVATE KEY-----";
 
+pub(crate) struct MetadataGate {
+    pub(crate) entered: Semaphore,
+    pub(crate) release: Semaphore,
+}
+
 pub(crate) struct Provider {
     pub(crate) issuer: String,
     pub(crate) rotated: AtomicBool,
     pub(crate) confidential: AtomicBool,
+    pub(crate) metadata_unavailable: AtomicBool,
+    pub(crate) keys_unavailable: AtomicBool,
+    pub(crate) registration: AtomicBool,
+    pub(crate) metadata_requests: AtomicUsize,
+    pub(crate) keys_requests: AtomicUsize,
+    pub(crate) metadata_gate: Mutex<Option<Arc<MetadataGate>>>,
     pub(crate) mode: Mutex<String>,
     pub(crate) claims: Mutex<serde_json::Map<String, Value>>,
     codes: Mutex<HashMap<String, HashMap<String, String>>>,
@@ -65,24 +76,37 @@ impl Provider {
     }
 }
 
-async fn metadata(State(provider): State<Arc<Provider>>) -> Json<Value> {
-    Json(
-        json!({"issuer":provider.issuer,"authorization_endpoint":format!("{}/authorize",provider.issuer),"token_endpoint":format!("{}/token",provider.issuer),"jwks_uri":format!("{}/jwks",provider.issuer),"response_types_supported":["code"],"subject_types_supported":["public"],"id_token_signing_alg_values_supported":["EdDSA"]}),
-    )
+async fn metadata(State(provider): State<Arc<Provider>>) -> Response {
+    provider.metadata_requests.fetch_add(1, Ordering::SeqCst);
+    if provider.metadata_unavailable.load(Ordering::SeqCst) {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    }
+    let gate = provider.metadata_gate.lock().await.clone();
+    if let Some(gate) = gate {
+        gate.entered.add_permits(1);
+        gate.release.acquire().await.unwrap().forget();
+    }
+    let mut value = json!({"issuer":provider.issuer,"authorization_endpoint":format!("{}/authorize",provider.issuer),"token_endpoint":format!("{}/token",provider.issuer),"jwks_uri":format!("{}/jwks",provider.issuer),"response_types_supported":["code"],"subject_types_supported":["public"],"id_token_signing_alg_values_supported":["EdDSA"]});
+    if provider.registration.load(Ordering::SeqCst) {
+        value["prompt_values_supported"] = json!(["create"]);
+    }
+    Json(value).into_response()
 }
 
-async fn keys(State(provider): State<Arc<Provider>>) -> Json<Value> {
+async fn keys(State(provider): State<Arc<Provider>>) -> Response {
+    provider.keys_requests.fetch_add(1, Ordering::SeqCst);
+    if provider.keys_unavailable.load(Ordering::SeqCst) {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    }
     if provider.mode.lock().await.as_str() == "wrong-logout-key-operation" {
         let mut key = serde_json::to_value(provider.signing_key().as_verification_key()).unwrap();
         key["key_ops"] = json!(["encrypt"]);
-        return Json(json!({"keys":[key]}));
+        return Json(json!({"keys":[key]})).into_response();
     }
     if provider.mode.lock().await.as_str() == "ambiguous-logout-key" {
-        return Json(
-            json!({"keys":[provider.signing_key().as_verification_key(),provider.signing_key().as_verification_key()]}),
-        );
+        return Json(json!({"keys":[provider.signing_key().as_verification_key(),provider.signing_key().as_verification_key()]})).into_response();
     }
-    Json(json!({"keys":[provider.signing_key().as_verification_key()]}))
+    Json(json!({"keys":[provider.signing_key().as_verification_key()]})).into_response()
 }
 
 async fn authorize(
@@ -230,6 +254,12 @@ pub(crate) async fn start_provider(port: u16) -> (Arc<Provider>, tokio::task::Jo
         issuer: format!("http://{}", listener.local_addr().unwrap()),
         rotated: AtomicBool::new(false),
         confidential: AtomicBool::new(false),
+        metadata_unavailable: AtomicBool::new(false),
+        keys_unavailable: AtomicBool::new(false),
+        registration: AtomicBool::new(false),
+        metadata_requests: AtomicUsize::new(0),
+        keys_requests: AtomicUsize::new(0),
+        metadata_gate: Mutex::new(None),
         mode: Mutex::new(String::new()),
         claims: Mutex::new(serde_json::Map::new()),
         codes: Mutex::new(HashMap::new()),

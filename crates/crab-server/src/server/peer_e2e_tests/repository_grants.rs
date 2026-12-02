@@ -36,7 +36,6 @@ async fn replica(h: &Harness, host: &Host) -> (Arc<Server>, String, tokio::task:
         },
         &root,
     )
-    .await
     .unwrap();
     let repo = h.server.repositories.values()[0].clone();
     let mut server = Server::for_test(

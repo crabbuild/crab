@@ -34,8 +34,8 @@ use crab_storage::{StorageError, Store};
 use openidconnect::{ClientSecret, Nonce, PkceCodeVerifier};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use tokio::sync::{Mutex, Semaphore};
-use transport::{DiscoveredOidc, discover};
+use tokio::sync::{Mutex, OnceCell, Semaphore};
+use transport::DiscoveredOidc;
 
 mod oidc;
 use oidc::Client;
@@ -271,13 +271,19 @@ struct StoredGitToken {
     expires_at: u64,
 }
 
+#[derive(Default)]
+struct GitTokenCache {
+    entries: HashMap<Key, Arc<GitToken>>,
+    capture: Arc<()>,
+}
+
 pub(crate) struct Authentication {
     config: OidcConfig,
     secret: Option<ClientSecret>,
     http: reqwest::Client,
-    oidc: Option<DiscoveredOidc>,
+    oidc: OnceCell<DiscoveredOidc>,
     sessions: Mutex<HashMap<Key, Arc<Session>>>,
-    git_tokens: Mutex<HashMap<Key, Arc<GitToken>>>,
+    git_tokens: Mutex<GitTokenCache>,
     state: AuthState,
     cursor_key: [u8; 32],
     webhook_key: Option<[u8; 32]>,
@@ -290,7 +296,7 @@ pub(crate) struct Authentication {
 }
 
 impl Authentication {
-    pub(crate) async fn new(
+    pub(crate) fn new(
         config: OidcConfig,
         root: &crate::storage_root::StorageRoot,
     ) -> Result<Self, AuthError> {
@@ -362,17 +368,13 @@ impl Authentication {
             .timeout(Duration::from_secs(10))
             .build()
             .map_err(AuthError::provider)?;
-        let oidc = match config.provider {
-            AuthProvider::Oidc => Some(discover(&config, secret.clone(), &http).await?),
-            AuthProvider::GitHub => None,
-        };
         Ok(Self {
             config,
             secret,
             http,
-            oidc,
+            oidc: OnceCell::new(),
             sessions: Mutex::new(HashMap::new()),
-            git_tokens: Mutex::new(HashMap::new()),
+            git_tokens: Mutex::default(),
             state,
             cursor_key,
             webhook_key,
@@ -386,7 +388,7 @@ impl Authentication {
     }
 
     fn can_sign_up(&self) -> bool {
-        self.oidc.as_ref().is_some_and(|oidc| oidc.can_sign_up)
+        self.oidc.get().is_some_and(|oidc| oidc.can_sign_up)
     }
 
     pub(crate) fn is_oidc(&self) -> bool {

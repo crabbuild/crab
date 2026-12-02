@@ -1,4 +1,4 @@
-use super::{AuthError, Client};
+use super::{AuthError, Authentication, Client};
 use crate::{OidcConfig, config::validate_identity_url};
 use axum::http;
 use openidconnect::{
@@ -39,6 +39,20 @@ pub(super) struct DiscoveredOidc {
     pub client: Client,
     pub groups_scope: bool,
     pub can_sign_up: bool,
+}
+
+impl Authentication {
+    pub(super) async fn login_metadata(&self) -> Result<&DiscoveredOidc, AuthError> {
+        // This cell serves authorization redirects/capabilities only. Callback
+        // and logout verification still fetch fresh metadata and signing keys.
+        tokio::time::timeout(
+            std::time::Duration::from_secs(20),
+            self.oidc
+                .get_or_try_init(|| discover(&self.config, self.secret.clone(), &self.http)),
+        )
+        .await
+        .map_err(AuthError::provider)?
+    }
 }
 
 pub(super) async fn discover(

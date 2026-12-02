@@ -460,3 +460,119 @@ fn assert_frozen_issue_metadata(marker: &IdentitySessionMarker) {
         assert!(matches!(changed.validate(), Err(AuthError::Invalid)));
     }
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn git_loader_cannot_register_an_old_marker_after_local_batch_revocation() {
+    use crate::tests::auth_state::PausedGet;
+    let provider = Arc::new(DelayedAuth::default());
+    let auth = shared_auth(Store::new(provider.clone())).await;
+    let session = active_session(key("late-git-loader"));
+    auth.store_session(session.clone()).await.unwrap();
+    drain_account_audit(&auth).await;
+    let token_key = key("late-git-child");
+    auth.store_git_token(token_key, child(session.clone()))
+        .await
+        .unwrap();
+    let marker_path = auth.state.identity_session_path(
+        &session.identity.issuer,
+        &session.identity.subject,
+        &session.session_key,
+    );
+    let (entered, captured) = tokio::sync::oneshot::channel();
+    let (release, blocked) = tokio::sync::oneshot::channel();
+    *provider.next_get.lock().unwrap() = Some(PausedGet {
+        path: marker_path,
+        entered,
+        release: blocked,
+    });
+    let load = auth.load_git_token(token_key);
+    let revoke = async {
+        captured.await.unwrap();
+        auth.remove_git_tokens(&session).await.unwrap();
+        release.send(()).unwrap();
+    };
+    let (result, ()) = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(load, revoke)
+    })
+    .await
+    .unwrap();
+    assert!(result.is_none());
+    assert!(auth.git_tokens.lock().await.entries.is_empty());
+    assert!(auth.load_session(session.session_key).await.is_some());
+    assert!(auth.load_git_token(token_key).await.is_none());
+}
+
+#[tokio::test]
+async fn full_git_cache_never_returns_an_untracked_grant_and_reclaims_unused_entries() {
+    let auth = shared_auth(Store::new(Arc::new(object_store::memory::InMemory::new()))).await;
+    let session = active_session(key("bounded-git-cache"));
+    auth.store_session(session.clone()).await.unwrap();
+    drain_account_audit(&auth).await;
+    let token_key = key("bounded-git-child");
+    auth.store_git_token(token_key, child(session.clone()))
+        .await
+        .unwrap();
+    let retained: Vec<_> = (0..4096).map(|_| child(session.clone())).collect();
+    {
+        let mut cache = auth.git_tokens.lock().await;
+        for (index, token) in retained.iter().enumerate() {
+            cache
+                .entries
+                .insert(key(&format!("pinned-cache-{index}")), token.clone());
+        }
+    }
+    assert!(auth.load_git_token(token_key).await.is_none());
+    assert!(
+        !auth
+            .git_tokens
+            .lock()
+            .await
+            .entries
+            .contains_key(&token_key)
+    );
+    drop(retained);
+    let tracked = auth.load_git_token(token_key).await.unwrap();
+    assert!(Arc::ptr_eq(
+        auth.git_tokens
+            .lock()
+            .await
+            .entries
+            .get(&token_key)
+            .unwrap(),
+        &tracked
+    ));
+    auth.remove_git_tokens(&session).await.unwrap();
+    assert!(!tracked.active());
+    assert!(session.active());
+}
+
+#[tokio::test]
+async fn delayed_local_fence_finish_preserves_a_new_post_delivery_git_grant() {
+    let auth = shared_auth(Store::new(Arc::new(object_store::memory::InMemory::new()))).await;
+    let session = active_session(key("newer-git-grant"));
+    auth.store_session(session.clone()).await.unwrap();
+    drain_account_audit(&auth).await;
+    let old_key = key("old-git-child");
+    auth.store_git_token(old_key, child(session.clone()))
+        .await
+        .unwrap();
+    let old = auth.load_git_token(old_key).await.unwrap();
+    let captured = auth.begin_git_fence(&session).await;
+    auth.remove_git_tokens(&session).await.unwrap();
+    drain_account_audit(&auth).await;
+    let new_key = key("new-git-child");
+    auth.store_git_token(new_key, child(session.clone()))
+        .await
+        .unwrap();
+    let new = auth.load_git_token(new_key).await.unwrap();
+    // Model the old successful CAS's local completion arriving after delivery
+    // admits a new credential. Its immutable key and Arc selection stay fixed.
+    auth.finish_git_fence(&session, &captured, &[old_key]).await;
+    assert!(!old.active());
+    assert!(new.active());
+    assert!(Arc::ptr_eq(
+        &auth.load_git_token(new_key).await.unwrap(),
+        &new
+    ));
+    assert!(session.active());
+}

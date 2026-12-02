@@ -46,14 +46,16 @@ pub(crate) async fn login(
     let auth = server.auth.as_ref().ok_or(AuthError::Invalid)?;
     let return_to = query.return_to.unwrap_or_else(|| "/".into());
     validate_return_to(auth, &return_to)?;
-    if query.sign_up && !auth.can_sign_up() {
-        return Err(AuthError::Invalid);
-    }
     match auth.config.provider {
         AuthProvider::Oidc => {
             login_oidc(auth, return_to, server.email.is_some(), query.sign_up).await
         }
-        AuthProvider::GitHub => login_github(auth, return_to, server.email.is_some()).await,
+        AuthProvider::GitHub => {
+            if query.sign_up {
+                return Err(AuthError::Invalid);
+            }
+            login_github(auth, return_to, server.email.is_some()).await
+        }
     }
 }
 
@@ -84,7 +86,11 @@ async fn login_oidc(
     notification_email: bool,
     sign_up: bool,
 ) -> Result<Response, AuthError> {
-    let oidc = auth.oidc.as_ref().ok_or(AuthError::Invalid)?;
+    let _permit = auth.admission.try_acquire().map_err(|_| AuthError::Busy)?;
+    let oidc = auth.login_metadata().await?;
+    if sign_up && !oidc.can_sign_up {
+        return Err(AuthError::Invalid);
+    }
     let (challenge, verifier) = PkceCodeChallenge::new_random_sha256();
     let request = oidc
         .client

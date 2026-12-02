@@ -24,7 +24,7 @@ use url::Url;
 use uuid::Uuid;
 
 mod provider;
-pub(crate) use provider::{KEY_ONE, KEY_TWO, Provider, start_provider};
+pub(crate) use provider::{KEY_ONE, KEY_TWO, MetadataGate, Provider, start_provider};
 
 pub(crate) const TEST_SCIM_TOKEN: &str = "crab-fixture-user-provisioning-token-only";
 
@@ -534,7 +534,7 @@ impl Harness {
                     github: None,
                 }
             };
-            Some(Authentication::new(auth_config, &root).await.unwrap())
+            Some(Authentication::new(auth_config, &root).unwrap())
         } else {
             None
         };

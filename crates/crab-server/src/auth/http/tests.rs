@@ -377,3 +377,163 @@ async fn sign_in_identity_is_self_only_and_git_issue_waits_for_exact_audit_deliv
     );
     h.close().await;
 }
+
+#[tokio::test]
+async fn cold_registration_uses_verified_metadata_without_blocking_session_reads() {
+    let h = Harness::new(false).await;
+    h.provider.registration.store(true, Ordering::SeqCst);
+    assert_eq!(h.provider.metadata_requests.load(Ordering::SeqCst), 0);
+    assert_eq!(h.json("/api/session", "").await["can_sign_up"], false);
+    assert_eq!(h.provider.metadata_requests.load(Ordering::SeqCst), 0);
+    let response = h
+        .http
+        .get(format!("{}/auth/login?sign_up=true", h.origin))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::SEE_OTHER);
+    let url = url::Url::parse(response.headers()[header::LOCATION].to_str().unwrap()).unwrap();
+    assert!(
+        url.query_pairs()
+            .any(|(key, value)| key == "prompt" && value == "create")
+    );
+    assert_eq!(h.provider.metadata_requests.load(Ordering::SeqCst), 1);
+    assert_eq!(h.provider.keys_requests.load(Ordering::SeqCst), 1);
+    assert_eq!(h.json("/api/session", "").await["can_sign_up"], true);
+    assert_eq!(h.provider.metadata_requests.load(Ordering::SeqCst), 1);
+    h.close().await;
+}
+
+#[tokio::test]
+async fn cold_discovery_failure_is_not_cached_and_recovery_needs_no_restart() {
+    for keys_only in [false, true] {
+        let h = Harness::new(false).await;
+        let unavailable = if keys_only {
+            &h.provider.keys_unavailable
+        } else {
+            &h.provider.metadata_unavailable
+        };
+        unavailable.store(true, Ordering::SeqCst);
+        let response = h
+            .http
+            .get(format!("{}/auth/login", h.origin))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+        assert!(!response.headers().contains_key(header::SET_COOKIE));
+        let auth = h.server.auth.as_ref().unwrap();
+        assert!(auth.oidc.get().is_none());
+        assert_eq!(auth.admission.available_permits(), 8);
+        unavailable.store(false, Ordering::SeqCst);
+        let cookie = h.login().await;
+        assert_eq!(h.json("/api/session", &cookie).await["authenticated"], true);
+        assert!(auth.oidc.get().is_some());
+        h.close().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn concurrent_cold_logins_share_discovery_and_cancelled_initialization_can_retry() {
+    use std::{sync::Arc, time::Duration};
+    use tokio::sync::Semaphore;
+    for cancel_first in [false, true] {
+        let h = Harness::new(false).await;
+        let gate = Arc::new(crate::tests::http::MetadataGate {
+            entered: Semaphore::new(0),
+            release: Semaphore::new(0),
+        });
+        *h.provider.metadata_gate.lock().await = Some(gate.clone());
+        let result = tokio::time::timeout(Duration::from_secs(10), async {
+            let server = h.server.clone();
+            let first = tokio::spawn(async move {
+                super::login_oidc(server.auth.as_ref().unwrap(), "/".into(), false, false)
+                    .await
+                    .map(|response| response.status())
+            });
+            gate.entered.acquire().await.unwrap().forget();
+            let auth = h.server.auth.as_ref().unwrap();
+            let mut waiting = Box::pin(super::login_oidc(auth, "/".into(), false, false));
+            assert!(futures_util::poll!(waiting.as_mut()).is_pending());
+            assert_eq!(auth.admission.available_permits(), 6);
+            assert_eq!(h.provider.metadata_requests.load(Ordering::SeqCst), 1);
+            if cancel_first {
+                first.abort();
+                assert!(first.await.unwrap_err().is_cancelled());
+                assert!(auth.oidc.get().is_none());
+                let release = async {
+                    gate.entered.acquire().await.unwrap().forget();
+                    gate.release.add_permits(2);
+                };
+                let (response, ()) = tokio::join!(waiting, release);
+                assert_eq!(response.unwrap().status(), StatusCode::SEE_OTHER);
+            } else {
+                gate.release.add_permits(1);
+                assert_eq!(first.await.unwrap().unwrap(), StatusCode::SEE_OTHER);
+                assert_eq!(waiting.await.unwrap().status(), StatusCode::SEE_OTHER);
+            }
+            assert_eq!(
+                h.provider.metadata_requests.load(Ordering::SeqCst),
+                if cancel_first { 2 } else { 1 }
+            );
+            assert_eq!(h.provider.keys_requests.load(Ordering::SeqCst), 1);
+            assert_eq!(auth.admission.available_permits(), 8);
+        })
+        .await;
+        h.close().await;
+        result.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn callback_requires_fresh_discovery_and_keys_even_with_warm_login_metadata() {
+    use futures_util::TryStreamExt;
+    for keys_only in [false, true] {
+        let h = Harness::new(false).await;
+        let existing = h.login().await;
+        let (callback, login_cookie) = h.start_login().await;
+        let auth = h.server.auth.as_ref().unwrap();
+        assert!(auth.oidc.get().is_some());
+        let sessions = object_store::path::Path::from(format!("{}/sessions", auth.state.prefix));
+        let before = auth
+            .state
+            .store
+            .list_stream(&sessions)
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        let unavailable = if keys_only {
+            &h.provider.keys_unavailable
+        } else {
+            &h.provider.metadata_unavailable
+        };
+        unavailable.store(true, Ordering::SeqCst);
+        let rejected = h
+            .http
+            .get(callback)
+            .header(header::COOKIE, login_cookie)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            rejected.headers()[header::LOCATION],
+            "/?auth_error=sign_in_failed"
+        );
+        assert!(!rejected.headers().contains_key(header::SET_COOKIE));
+        assert_eq!(
+            auth.state
+                .store
+                .list_stream(&sessions)
+                .try_collect::<Vec<_>>()
+                .await
+                .unwrap(),
+            before
+        );
+        assert_eq!(
+            h.json("/api/session", &existing).await["authenticated"],
+            true
+        );
+        unavailable.store(false, Ordering::SeqCst);
+        h.close().await;
+    }
+}

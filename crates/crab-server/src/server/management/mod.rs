@@ -22,6 +22,7 @@ mod accounts;
 mod assignments;
 mod directory;
 mod lifecycle;
+mod liveness;
 mod organizations;
 mod provisioning;
 mod search;
@@ -49,7 +50,7 @@ pub(crate) fn router(server: Arc<Server>, peers: Router) -> Router {
         .merge(lifecycle::routes())
         .merge(organizations::routes())
         .merge(provisioning::routes())
-        .route("/healthz", get(|| async { Json(json!({"status": "ok"})) }))
+        .route("/healthz", get(liveness::status))
         .route("/readyz", get(readiness))
         .route("/capacity", get(render_capacity))
         .route("/integrityz", get(integrity_status))
@@ -64,11 +65,14 @@ pub(crate) fn router(server: Arc<Server>, peers: Router) -> Router {
 }
 
 async fn perform_scale_down(State(server): State<Arc<Server>>) -> Response {
-    server
-        .shutdown_mode
-        .send_replace(cellar::sdk::ShutdownMode::Handoff);
-    server.cancellation.cancel();
-    (StatusCode::ACCEPTED, Json(json!({"status": "draining"}))).into_response()
+    match server.request_graceful_shutdown(cellar::sdk::ShutdownMode::Handoff) {
+        Ok(()) => (StatusCode::ACCEPTED, Json(json!({"status": "draining"}))).into_response(),
+        Err(_) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({"status": "unavailable"})),
+        )
+            .into_response(),
+    }
 }
 
 async fn cell_status(
@@ -163,8 +167,8 @@ async fn render_metrics(State(server): State<Arc<Server>>) -> Response {
             BULK_READ_CAPACITY,
         ],
     });
-    if let Some(metrics) = &server.cell_metrics {
-        body.push_str(&metrics());
+    if let Some(services) = &server.native_services {
+        body.push_str(&services.metrics());
     }
     (
         [

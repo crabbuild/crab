@@ -77,6 +77,20 @@ async fn git_token(h: &Harness, cookie: &str) -> String {
         .into()
 }
 
+async fn lfs_status(h: &Harness, token: &str) -> StatusCode {
+    h.http
+        .post(format!(
+            "{}/git/team/private.git/info/lfs/objects/batch",
+            h.origin
+        ))
+        .basic_auth("crab", Some(token))
+        .json(&json!({"operation":"download","objects":[]}))
+        .send()
+        .await
+        .unwrap()
+        .status()
+}
+
 async fn git_status(h: &Harness, token: &str) -> StatusCode {
     h.http
         .get(format!(
@@ -106,16 +120,30 @@ async fn only_managed_active_subjects_can_sign_in_and_deactivation_retires_crede
     std::fs::write(token_file.path(), TEST_SCIM_TOKEN).unwrap();
     let mut config = h.server.auth.as_ref().unwrap().config.clone();
     config.scim_token_file = Some(token_file.path().to_owned());
+    h.provider
+        .metadata_unavailable
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let requests_before_restart = h
+        .provider
+        .metadata_requests
+        .load(std::sync::atomic::Ordering::SeqCst);
     let replica =
         crate::auth::Authentication::new(config, h.server.catalog.as_ref().unwrap().root())
-            .await
             .unwrap();
+    assert_eq!(
+        h.provider
+            .metadata_requests
+            .load(std::sync::atomic::Ordering::SeqCst),
+        requests_before_restart
+    );
+    assert!(replica.oidc.get().is_none());
     let session_headers =
         axum::http::HeaderMap::from_iter([(header::COOKIE, cookie.parse().unwrap())]);
     let key = crate::auth::key(&token);
     assert!(replica.principal(&session_headers).await.authenticated());
     assert!(replica.load_git_token(key).await.is_some());
     assert_eq!(git_status(&h, &token).await, StatusCode::OK);
+    assert_eq!(lfs_status(&h, &token).await, StatusCode::OK);
 
     let edited = patch(
         &h,
@@ -141,6 +169,17 @@ async fn only_managed_active_subjects_can_sign_in_and_deactivation_retires_crede
     assert_eq!(git_status(&h, &token).await, StatusCode::UNAUTHORIZED);
     assert!(!replica.principal(&session_headers).await.authenticated());
     assert!(replica.load_git_token(key).await.is_none());
+    assert_eq!(lfs_status(&h, &token).await, StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        h.provider
+            .metadata_requests
+            .load(std::sync::atomic::Ordering::SeqCst),
+        requests_before_restart
+    );
+    h.provider
+        .metadata_unavailable
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    assert!(replica.login_metadata().await.is_ok());
     assert_sign_in_blocked(&h).await;
 
     h.drain_account_audit().await;

@@ -1,6 +1,7 @@
 use axum::http::{StatusCode, header};
 use reqwest::{Client, Method};
 use serde_json::{Value, json};
+use std::sync::atomic::Ordering;
 
 use super::process::{
     ProcessFixture, get_session, git, git_authenticated, issue_git_token, login, provision, run,
@@ -161,10 +162,42 @@ async fn rustfs_scim_revocation_reaches_both_serving_processes_and_survives_rest
         check_access(client, origin, &alice, Some(&head)).await;
     }
     stop(second_process).await;
+    fixture
+        .provider
+        .metadata_unavailable
+        .store(true, Ordering::SeqCst);
+    let metadata_requests = fixture.provider.metadata_requests.load(Ordering::SeqCst);
+    let keys_requests = fixture.provider.keys_requests.load(Ordering::SeqCst);
     let second_process = fixture.start(&fixture.second).await;
     check_access(client, origin_b, &bob, None).await;
+    check_access(client, origin_b, &alice, Some(&head)).await;
 
-    set_active(client, origin_a, &bob_id, true).await;
+    // Durable credential checks and SCIM continue on the restarted process
+    // while provider discovery is unavailable; old credentials stay retired.
+    set_active(client, origin_b, &bob_id, true).await;
+    for origin in replicas {
+        check_access(client, origin, &bob, None).await;
+        check_access(client, origin, &alice, Some(&head)).await;
+    }
+    assert_eq!(
+        fixture.provider.metadata_requests.load(Ordering::SeqCst),
+        metadata_requests
+    );
+    assert_eq!(
+        fixture.provider.keys_requests.load(Ordering::SeqCst),
+        keys_requests
+    );
+    let denied_login = client
+        .get(format!("{origin_b}/auth/login"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(denied_login.status(), StatusCode::BAD_GATEWAY);
+    assert!(!denied_login.headers().contains_key(header::SET_COOKIE));
+    fixture
+        .provider
+        .metadata_unavailable
+        .store(false, Ordering::SeqCst);
     let fresh = sign_in(client, origin_b, "read").await;
     for origin in replicas {
         check_access(client, origin, &bob, None).await;

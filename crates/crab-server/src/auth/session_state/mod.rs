@@ -441,7 +441,9 @@ impl Authentication {
         if let Some(session) = self.sessions.lock().await.remove(&key) {
             session.revoked.store(true, Ordering::Release);
         }
-        self.git_tokens.lock().await.retain(|_, token| {
+        let mut tokens = self.git_tokens.lock().await;
+        tokens.capture = Arc::new(());
+        tokens.entries.retain(|_, token| {
             if token.session.session_key == key {
                 token.revoked.store(true, Ordering::Release);
                 false
@@ -518,6 +520,7 @@ impl Authentication {
         Ok(())
     }
     pub(super) async fn remove_git_tokens(&self, session: &Arc<Session>) -> Result<(), AuthError> {
+        let cached = self.begin_git_fence(session).await;
         let path = self.state.identity_session_path(
             &session.identity.issuer,
             &session.identity.subject,
@@ -533,6 +536,13 @@ impl Authentication {
             {
                 // The final session-negative slot stays reserved. Counter
                 // exhaustion already rejects all new attachment admission.
+                let fenced: Vec<_> = marker
+                    .children
+                    .iter()
+                    .filter(|child| !child.active)
+                    .map(|child| child.key)
+                    .collect();
+                self.finish_git_fence(session, &cached, &fenced).await;
                 return Ok(());
             }
             if marker.phase == Phase::Revoked
@@ -541,6 +551,13 @@ impl Authentication {
                     .iter()
                     .any(|v| matches!(v.delta.change, Change::GitBatchFenced { .. }))
             {
+                let fenced: Vec<_> = marker
+                    .children
+                    .iter()
+                    .filter(|child| !child.active)
+                    .map(|child| child.key)
+                    .collect();
+                self.finish_git_fence(session, &cached, &fenced).await;
                 return Ok(());
             }
             let ids = marker
@@ -563,7 +580,12 @@ impl Authentication {
             )?;
             match self.state.store.update(&path, marker.bytes()?, etag).await {
                 Err(StorageError::StateConflict { .. }) => continue,
-                result => return result.map(drop).map_err(Into::into),
+                Ok(_) => {
+                    let fenced: Vec<_> = marker.children.iter().map(|child| child.key).collect();
+                    self.finish_git_fence(session, &cached, &fenced).await;
+                    return Ok(());
+                }
+                Err(error) => return Err(error.into()),
             }
         }
         Err(AuthError::Busy)

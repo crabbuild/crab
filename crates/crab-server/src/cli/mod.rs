@@ -62,8 +62,11 @@ impl Arguments {
 enum Command {
     /// Run the public application and private management listeners.
     Serve,
-    /// Check the management listener's readiness endpoint.
-    Healthcheck,
+    /// Check private readiness, or native domain liveness when selected.
+    Healthcheck {
+        #[arg(long)]
+        liveness: bool,
+    },
     /// Validate required storage reads, lists, writes, coordination, and deletes.
     StorageProbe,
     /// Check a configured team deployment after bootstrapping its first organization.
@@ -471,7 +474,7 @@ pub(super) async fn run() -> crab_server::Result<()> {
             }
             crab_server::serve(config).await
         }
-        Command::Healthcheck => healthcheck(&config).await,
+        Command::Healthcheck { liveness } => healthcheck(&config, liveness).await,
         Command::StorageProbe => crab_server::probe_storage(&config).await,
         Command::TeamPreflight => team_preflight(&config).await,
         Command::Accounts { command } => accounts(&config, command).await,
@@ -648,8 +651,9 @@ async fn cells(config: &crab_server::Config, command: CellsCommand) -> crab_serv
     Ok(())
 }
 
-async fn healthcheck(config: &crab_server::Config) -> crab_server::Result<()> {
-    management_request(config, reqwest::Method::GET, "/readyz", None).await?;
+async fn healthcheck(config: &crab_server::Config, liveness: bool) -> crab_server::Result<()> {
+    let path = if liveness { "/healthz" } else { "/readyz" };
+    management_request(config, reqwest::Method::GET, path, None).await?;
     // The hosted gateway reports liveness, as its standalone container does;
     // repository readiness stays on its own management listener.
     if let Some(gateway) = config.s3_gateway()? {
@@ -699,7 +703,7 @@ async fn team_preflight(config: &crab_server::Config) -> crab_server::Result<()>
             "Security audit sink is not prepared. Run cells prepare-security-audit",
         ));
     }
-    healthcheck(config).await?;
+    healthcheck(config, false).await?;
     crab_server::probe_storage(config).await?;
     println!("Directory, private readiness, and workload storage access passed.");
     Ok(())

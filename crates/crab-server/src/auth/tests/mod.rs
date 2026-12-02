@@ -93,13 +93,13 @@ pub(in crate::auth) fn unprepared_auth(store: Store) -> Authentication {
         config,
         secret: None,
         http: reqwest::Client::new(),
-        oidc: Some(DiscoveredOidc {
+        oidc: OnceCell::new_with(Some(DiscoveredOidc {
             client: Client::from_provider_metadata(metadata, ClientId::new("crab".into()), None),
             groups_scope: false,
             can_sign_up: false,
-        }),
+        })),
         sessions: Mutex::new(HashMap::new()),
-        git_tokens: Mutex::new(HashMap::new()),
+        git_tokens: Mutex::default(),
         state: AuthState {
             store,
             prefix: "root/.crab/http-server/v1/auth".into(),

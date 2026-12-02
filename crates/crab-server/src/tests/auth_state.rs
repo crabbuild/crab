@@ -5,10 +5,18 @@ pub(crate) struct PausedPut {
     pub(crate) release: tokio::sync::oneshot::Receiver<()>,
 }
 
+#[derive(Debug)]
+pub(crate) struct PausedGet {
+    pub(crate) path: object_store::path::Path,
+    pub(crate) entered: tokio::sync::oneshot::Sender<()>,
+    pub(crate) release: tokio::sync::oneshot::Receiver<()>,
+}
+
 #[derive(Debug, Default)]
 pub(crate) struct DelayedAuth {
     inner: object_store::memory::InMemory,
     pub(crate) next: std::sync::Mutex<Option<PausedPut>>,
+    pub(crate) next_get: std::sync::Mutex<Option<PausedGet>>,
 }
 
 impl std::fmt::Display for DelayedAuth {
@@ -54,7 +62,22 @@ impl object_store::ObjectStore for DelayedAuth {
         path: &object_store::path::Path,
         options: object_store::GetOptions,
     ) -> object_store::Result<object_store::GetResult> {
-        self.inner.get_opts(path, options).await
+        let result = self.inner.get_opts(path, options).await;
+        let paused = {
+            let mut next = self.next_get.lock().unwrap();
+            if next.as_ref().is_some_and(|paused| paused.path == *path) {
+                next.take()
+            } else {
+                None
+            }
+        };
+        if let Some(paused) = paused {
+            // InMemory has already cloned the exact body/metadata. Deliver that
+            // old authority snapshot only after the competing CAS completes.
+            paused.entered.send(()).unwrap();
+            paused.release.await.unwrap();
+        }
+        result
     }
     fn delete_stream(
         &self,

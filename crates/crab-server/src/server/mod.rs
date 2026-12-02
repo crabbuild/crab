@@ -37,11 +37,29 @@ const APP_ADMISSION_CAPACITY: usize = 8;
 const MAINTENANCE_ADMISSION_CAPACITY: usize = 2;
 const SHUTDOWN_DEADLINE: Duration = Duration::from_secs(110);
 
+// Keep the captured SDK graph behind this observation-only boundary so every
+// HTTP future need not recursively prove its concrete host services Send/Sync.
+trait NativeDomain: Send + Sync {
+    fn is_closed(&self) -> bool;
+    fn metrics(&self) -> String;
+}
+
+impl NativeDomain for cellar::sdk::HostServices {
+    fn is_closed(&self) -> bool {
+        cellar::sdk::HostServices::is_closed(self)
+    }
+
+    fn metrics(&self) -> String {
+        crate::cells::runtime::metrics(self)
+    }
+}
+
 pub(crate) struct Server {
     pub(crate) repositories: RepositorySet,
     pub(crate) runtime: Arc<RemoteGitRuntime>,
     pub(crate) cells: Option<Arc<crate::cells::CellClient>>,
-    pub(crate) cell_metrics: Option<Arc<dyn Fn() -> String + Send + Sync>>,
+    native_services: Option<Arc<dyn NativeDomain>>,
+    graceful_shutdown: AtomicBool,
     #[cfg(test)]
     pub(crate) cell_test_runtime: Option<Arc<dyn crate::cells::runtime::TestShutdown>>,
     pub(crate) shutdown_mode: tokio::sync::watch::Sender<cellar::sdk::ShutdownMode>,
@@ -91,7 +109,8 @@ impl Server {
             repositories,
             runtime: Arc::new(runtime),
             cells: None,
-            cell_metrics: None,
+            native_services: None,
+            graceful_shutdown: AtomicBool::new(false),
             cell_test_runtime: None,
             shutdown_mode: tokio::sync::watch::channel(cellar::sdk::ShutdownMode::Preserve).0,
             options: RepositoryOptions::default(),
@@ -196,6 +215,38 @@ impl Server {
         Ok(())
     }
 
+    fn native_is_alive(&self) -> bool {
+        // Domain closure is permanent and always wins over later stop intent.
+        // Admission/maintenance and catalog readiness are deliberately separate.
+        self.native_services
+            .as_ref()
+            .is_some_and(|services| !services.is_closed())
+            && (!self.cancellation.is_cancelled() || self.graceful_shutdown.load(Ordering::Acquire))
+    }
+
+    fn request_graceful_shutdown(&self, mode: cellar::sdk::ShutdownMode) -> Result<()> {
+        if self.cancellation.is_cancelled() {
+            return if self.graceful_shutdown.load(Ordering::Acquire) {
+                Ok(())
+            } else {
+                Err(crate::Error::Config("server is stopping after failure"))
+            };
+        }
+        // Only accepted signal/operator requests set this intent. Generic error
+        // cleanup also cancels serving and must not make a closed domain healthy.
+        // Preserve is the initial mode: a concurrent signal must not downgrade
+        // an explicit handoff. Publish the mode before publishing graceful intent.
+        match mode {
+            cellar::sdk::ShutdownMode::Handoff => {
+                self.shutdown_mode.send_replace(mode);
+            }
+            cellar::sdk::ShutdownMode::Preserve => (),
+        }
+        self.graceful_shutdown.store(true, Ordering::Release);
+        self.cancellation.cancel();
+        Ok(())
+    }
+
     pub(crate) fn accepts_new_cells(&self) -> bool {
         self.node_healthy.load(Ordering::Acquire)
             && !self.cancellation.is_cancelled()
@@ -264,14 +315,15 @@ pub async fn serve(config: Config) -> Result<()> {
     catalog.flush_membership_audit().await?;
     let (document, _) = catalog.load().await?;
     let repositories = crate::repository::catalog::materialize(&catalog, document).await?;
-    let auth = match config.auth.clone() {
-        Some(config) => Some(Authentication::new(config, catalog.root()).await.map_err(
-            |source| crate::Error::Identity {
-                source: Box::new(source),
-            },
-        )?),
-        None => None,
-    };
+    let auth =
+        match config.auth.clone() {
+            Some(config) => Some(Authentication::new(config, catalog.root()).map_err(
+                |source| crate::Error::Identity {
+                    source: Box::new(source),
+                },
+            )?),
+            None => None,
+        };
     let email = config
         .notification_email
         .as_ref()
@@ -409,10 +461,8 @@ pub async fn serve(config: Config) -> Result<()> {
         repositories: repositories.into(),
         runtime: runtime.clone(),
         cells: Some(started.client.clone()),
-        cell_metrics: Some({
-            let services = node.services();
-            Arc::new(move || crate::cells::runtime::metrics(&services))
-        }),
+        native_services: Some(node.services()),
+        graceful_shutdown: AtomicBool::new(false),
         shutdown_mode: tokio::sync::watch::channel(cellar::sdk::ShutdownMode::Preserve).0,
         options,
         #[cfg(test)]
@@ -535,7 +585,13 @@ pub async fn serve(config: Config) -> Result<()> {
                   let integrity = server.clone();
                   background.spawn(async move { crate::integrity::run(integrity).await; Ok(()) });
               },
-              result = &mut public, if verified => { public_ended = true; break result.map_err(Into::into); },
+              result = &mut public, if verified => {
+                  public_ended = true;
+                  break result.map_err(crate::Error::from).and_then(|()| {
+                      if cancellation.is_cancelled() && server.graceful_shutdown.load(Ordering::Acquire) { Ok(()) }
+                      else { Err(crate::Error::Config("public listener stopped unexpectedly")) }
+                  });
+              },
               result = &mut management_task => {
                   management_ended = true;
                   break result.map_err(crate::Error::from).and_then(|result| result.map_err(Into::into))
@@ -544,7 +600,7 @@ pub async fn serve(config: Config) -> Result<()> {
               result = completion(&mut s3), if !s3_ended => {
                   s3_ended = true;
                   break match result {
-                      Ok(Ok(())) if cancellation.is_cancelled() => Ok(()),
+                      Ok(Ok(())) if cancellation.is_cancelled() && server.graceful_shutdown.load(Ordering::Acquire) => Ok(()),
                       Ok(Ok(())) => Err(crate::Error::Config("S3 listener stopped unexpectedly")),
                       Ok(Err(error)) => Err(error.into()),
                       Err(error) => Err(error.into()),
@@ -553,7 +609,7 @@ pub async fn serve(config: Config) -> Result<()> {
               result = completion(&mut s3_gateway), if !s3_gateway_ended => {
                   s3_gateway_ended = true;
                   break match result {
-                      Ok(Ok(())) if cancellation.is_cancelled() => Ok(()),
+                      Ok(Ok(())) if cancellation.is_cancelled() && server.graceful_shutdown.load(Ordering::Acquire) => Ok(()),
                       Ok(Ok(())) => Err(crate::Error::Config("S3 gateway stopped unexpectedly")),
                       Ok(Err(error)) => Err(error.into()),
                       Err(error) => Err(error.into()),
@@ -570,12 +626,18 @@ pub async fn serve(config: Config) -> Result<()> {
                       Some(Err(error)) => Err(error.into()),
                       // Draining cancels these loops before the Cellar handoff.
                       // Their normal completion must preserve a successful stop.
-                      _ if cancellation.is_cancelled() => Ok(()),
+                      _ if cancellation.is_cancelled() && server.graceful_shutdown.load(Ordering::Acquire) => Ok(()),
                       _ => Err(crate::Error::Config("server background task stopped unexpectedly")),
                   };
               },
-              () = &mut shutdown => break Ok(()),
-              () = cancellation.cancelled() => break Ok(()),
+              result = &mut shutdown => {
+                  break result.map_err(crate::Error::from)
+                      .and_then(|()| server.request_graceful_shutdown(cellar::sdk::ShutdownMode::Preserve));
+              },
+              () = cancellation.cancelled() => {
+                  break if server.graceful_shutdown.load(Ordering::Acquire) { Ok(()) }
+                      else { Err(crate::Error::Config("server cancelled without a graceful shutdown request")) };
+              },
             }
         }
     };
@@ -674,32 +736,19 @@ async fn completion<T>(
     }
 }
 
-async fn shutdown_signal() {
+async fn shutdown_signal() -> std::io::Result<()> {
     #[cfg(unix)]
     {
         let mut terminate =
-            match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
-                Ok(signal) => signal,
-                Err(error) => {
-                    eprintln!("Unable to listen for SIGTERM: {error}");
-                    if let Err(error) = tokio::signal::ctrl_c().await {
-                        eprintln!("Unable to listen for Ctrl-C: {error}");
-                    }
-                    return;
-                }
-            };
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
         tokio::select! {
-            result = tokio::signal::ctrl_c() => {
-                if let Err(error) = result {
-                    eprintln!("Unable to listen for Ctrl-C: {error}");
-                }
-            }
-            _ = terminate.recv() => {}
+            result = tokio::signal::ctrl_c() => result,
+            signal = terminate.recv() => signal.ok_or_else(|| std::io::Error::other("SIGTERM signal stream closed")),
         }
     }
     #[cfg(not(unix))]
-    if let Err(error) = tokio::signal::ctrl_c().await {
-        eprintln!("Unable to listen for Ctrl-C: {error}");
+    {
+        tokio::signal::ctrl_c().await
     }
 }
 

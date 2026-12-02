@@ -108,8 +108,12 @@ and [current limits](REFERENCE.md#membership-source-foundation-development).
 Validation passed: 72 affected native/HTTP server checks, one isolated RustFS
 Auth/Catalog/issuer component check, and UI typecheck, 8 unit tests, 9 focused
 browser tests and production build. Production-process and Kubernetes
-qualification remain open. Startup still requires OIDC discovery; worker
-independence does not prove restart availability while the IdP is down.
+qualification remain open. Auth construction performs no provider requests, so
+same-root restart can retain valid durable sessions and continue SCIM/audit work
+while the IdP is unavailable. New sign-in and provider-logout verification still
+require live, verified provider discovery and signing keys; no stale-key fallback
+or offline enrollment is provided. Full process outage qualification remains a
+separate gate.
 
 OIDC providers can also revoke an identity's Crab browser sessions and derived
 Git tokens through the documented back-channel logout endpoint. GitHub OAuth
@@ -665,6 +669,13 @@ IdP configuration belongs to the deployment's server TOML, rather than a
 repository settings page. Restart the server after changing it. For local
 browser login, use the [Keycloak development fixture](deploy/oidc/README.md),
 which imports a public PKCE client, sample users and signed group claims.
+
+Login metadata initializes on request with bounded single-flight discovery;
+failed or cancelled initialization can retry. Session reads never query the IdP.
+Registration is not offered until verified metadata has initialized in this
+process; a direct registration request initializes it before checking support.
+Service/storage readiness does not prove provider availability: verify a normal
+sign-in separately, including on first enrollment.
 
 Keep secrets outside the repository. The existing OIDC flow verifies the signing
 key, issuer, audience/authorized party, expiry, nonce and PKCE exchange. Identity

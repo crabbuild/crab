@@ -51,6 +51,10 @@ Before starting a deployment:
    the intended network policy.
 3. Configure the same storage root, identity provider, public URL, and state key
    on every server. Register the exact sign-in and back-channel logout URLs.
+   Service/storage readiness and `team-preflight` do not probe the external IdP;
+   verify a normal sign-in separately before first enrollment or provider changes.
+   Same-root restart can serve valid durable credentials during an IdP outage;
+   new sign-ins and provider logout tokens still require fresh verification.
 4. Check filesystem quota, staging capacity, descriptors, and memory against the
    deployment's resource limits.
 5. Render the Helm chart and review the image digest, workload identity,
@@ -323,6 +327,37 @@ The receipt also records the complete chart source hash and the observed
 crash/restore intervals through a verified application read. Chart source identity
 does not replace an OCI chart digest or exact previous/candidate upgrade evidence.
 
+The default durability profile remains Fleet. Pass `--durability object` to
+also pause only this fixture's captured RustFS container, while all three native
+pods run against that provider. The phase requires no successful acknowledgement
+of its new immutable issue submission, native lease-expiry fencing in each old
+container's logs, and an ordinary nonzero process exit before the 140-second
+observation deadline. Signal exits (including 137/143), OOM, kubelet termination,
+lost container identity or timeout fail the phase; the harness does not relabel those as native
+supervision. It resumes the captured provider task in `finally`, then measures
+kubelet restart and verifies exact submission replay, the earlier acknowledged
+issue, Git refs, and the unchanged large-file clone/range workload. Failed phase
+data stays in `storage-outage.json`. The deadline is an observation bound, not a
+qualified recovery objective.
+
+This is a whole-provider outage, not an owner-only storage partition or a held
+native blocking-task process test. After all application Pods drain, the restore
+phase captures its actual ConfigMap, state/peer Secrets, CA signing key and
+fixture storage authentication alongside the object-root backup. The external
+backup directory is mode0700 and its files mode0600; keep it private and never
+upload it with public qualification artifacts. The harness deletes the original
+ConfigMap/Secrets, recreates fresh-named resources from that capture, and changes
+only the copied storage-root URL. Restored credential injection reads the backup,
+not the original renderer environment. New resource/Pod identities, empty caches,
+private mTLS readiness, submission replay and unchanged Git/LFS/range checks must
+all pass. The CA signing key is preserved for recovery, not rotated in this drill.
+
+This harness uses local authentication: OIDC registration, client secrets and
+SCIM tokens are absent, so its mounted state key does not prove authenticated
+session recovery. The result explicitly leaves OIDC/SCIM unexercised. Independent
+IdP/registration recovery and a previous-to-candidate version upgrade remain open;
+a baseline version needs its own matching archived chart.
+
 All three local nodes share one machine and the zone labels are synthetic.
 The object-store fixture uses its own namespaced directory in the Kind worker's
 `/crab-objectstore` mount. Back the Docker host's
@@ -332,7 +367,7 @@ updates and correctly fence a native node. The receipt records both filesystem
 IDs so the tested layout is visible; it does not weaken lease fencing.
 This qualifies local Kubernetes wiring and recovery, not independent failure
 domains, production ingress/OIDC, NetworkPolicy enforcement, cloud workload
-identity, provider faults or TB/PB scale. The harness deletes only its own
+identity, other provider faults or TB/PB scale. The harness deletes only its own
 namespace/registry; its caller owns cluster creation and removal.
 
 Run the isolated native process smoke described in

@@ -246,6 +246,13 @@ tasks directly, returns no runtime state, and never substitutes for readiness.
 The private management listener owns `GET /healthz`, `GET /readyz`,
 `GET /integrityz`, and `GET /metrics`. The public listener does not expose management routes. Use
 `healthcheck` to call readiness on the configured management address.
+`healthcheck --liveness` instead checks private `/healthz`, using the same verified
+mTLS identity and stable TLS name. Default readiness and the hosted gateway's
+existing liveness check remain unchanged. Private liveness observes the captured
+Cellar execution domain; catalog/storage readiness and reversible admission gates
+are separate. Explicit graceful drain remains live while its domain is open;
+actual closure always returns unavailable, including after a later stop request.
+Unexpected cancellation cannot be relabeled as a graceful drain.
 
 ## Run the container
 
@@ -2329,7 +2336,10 @@ during the pass. A failed pass retains the prior complete proof for audit.
 
 Team deployments use a provider-neutral authorization-code client with Proof Key
 for Code Exchange (PKCE) and the S256 challenge method. The default `oidc`
-provider discovers metadata and signing keys; the `github` provider uses
+provider discovers metadata and signing keys on login requests; auth construction
+performs no provider network requests. A bounded single-flight initialization
+retains login redirect/capability metadata for the process. Errors and cancelled
+initialization do not poison later attempts. The `github` provider uses
 GitHub's OAuth endpoints and performs the code exchange and user lookup on the
 server. The browser only receives the Crab session cookie. Neither mode stores
 passwords or uses email as the authorization identifier.
@@ -2650,13 +2660,18 @@ After a repository has a branch, native Git cannot create, update, or delete a p
 
 The sign-in callback verifies state, PKCE, nonce, signature, issuer, audience,
 authorized party, expiry, issuance time, and an access-token hash when supplied.
-It reloads provider keys after signature failure to handle rotation. Login flow
+It fetches fresh discovery metadata and signing keys on every callback, even
+when login redirect metadata is initialized, so rotation needs no process restart.
+Back-channel logout independently verifies fresh metadata/JWKS before any replay
+or generation-fence effect. Neither path accepts stale signing keys. Login flow
 consumption uses object-store compare-and-swap, so a callback can land on any
 replica and only one replay can exchange the code.
 
 Identity requests reject redirects, time out after 10 seconds, and cap responses
 at 1 MiB. Login transactions expire after 10 minutes. Each process admits eight
-simultaneous callbacks. Sessions and Git-token records use the shared storage
+simultaneous OIDC login/callback operations. Cold login metadata, including
+waiting for another initializer, has a twenty-second total budget; failed or
+cancelled work releases its admission. Sessions and Git-token records use the shared storage
 root rather than pod memory.
 
 Session cookies use `HttpOnly` and `SameSite=Lax`. HTTPS deployments also use `Secure` and the `__Host-` prefix. OIDC sessions expire at the earlier of ID-token expiry or eight hours; GitHub sessions expire after eight hours. The server does not retain refresh tokens or GitHub access tokens.
@@ -2664,6 +2679,19 @@ Session cookies use `HttpOnly` and `SameSite=Lax`. HTTPS deployments also use `S
 Concurrent session checks may share a batch whose durable reads begin after
 every participant joins. Requests arriving after dispatch start fresh checks.
 The bounded pending registry releases unfinished work when its last caller leaves.
+
+Restarting against the same prepared root/configuration does not depend on the
+IdP being reachable. Durable session/Git checks and SCIM offboarding continue
+without provider requests; unavailable storage or mismatched authority still
+denies credentials. This is not offline new sign-in: new enrollment/callbacks
+and unverified logout tokens require a live provider. Service/storage readiness
+is separate from provider availability; verify a real sign-in before first
+production enrollment or after changing provider configuration.
+
+Registration capability is advertised only after verified login metadata is
+initialized in this process; unknown means it is not currently offered. A direct
+registration request performs initialization before checking the provider's
+advertised create prompt. Session responses never perform provider discovery.
 
 Restarting or replacing a replica preserves sessions and current-format Git
 tokens. Git-token format 2 requires the immutable repository UUID. Older tokens

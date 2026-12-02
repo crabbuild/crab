@@ -130,6 +130,9 @@ impl Authentication {
     }
 
     pub(super) async fn load_git_token(&self, token_key: Key) -> Option<Arc<GitToken>> {
+        // Snapshot enrollment before provider I/O. A local fence invalidates a
+        // loader even if its old authority reply arrives after cache revocation.
+        let capture = Arc::clone(&self.git_tokens.lock().await.capture);
         let state = &self.state;
         let body = state
             .store
@@ -170,8 +173,15 @@ impl Authentication {
             return None;
         }
         let mut tokens = self.git_tokens.lock().await;
-        tokens.retain(|_, token| token.active());
-        if let Some(cached) = tokens.get(&token_key) {
+        if !Arc::ptr_eq(&capture, &tokens.capture) {
+            return None;
+        }
+        // Only the cache owns these Arcs, with no Weak consumers. Reclaiming
+        // unused entries never strands a retained grant outside revocation.
+        tokens
+            .entries
+            .retain(|_, token| token.active() && Arc::strong_count(token) > 1);
+        if let Some(cached) = tokens.entries.get(&token_key) {
             if Arc::ptr_eq(&cached.session, &token.session)
                 && cached.repository_id == token.repository_id
                 && cached.owner == token.owner
@@ -183,10 +193,50 @@ impl Authentication {
             }
             cached.revoked.store(true, Ordering::Release);
         }
-        if tokens.len() < 4096 {
-            tokens.insert(token_key, Arc::clone(&token));
+        if tokens.entries.len() >= 4096 {
+            return None;
         }
+        tokens.entries.insert(token_key, Arc::clone(&token));
         Some(token)
+    }
+
+    pub(super) async fn begin_git_fence(&self, session: &super::Session) -> Vec<Arc<GitToken>> {
+        let mut cache = self.git_tokens.lock().await;
+        // A global local-cache capture conservatively denies concurrent loaders
+        // for other sessions too; a fresh request rechecks their durable grants.
+        cache.capture = Arc::new(());
+        cache
+            .entries
+            .values()
+            .filter(|token| {
+                token.session.session_key == session.session_key
+                    && token.session.sign_in_id == session.sign_in_id
+            })
+            .cloned()
+            .collect()
+    }
+
+    pub(super) async fn finish_git_fence(
+        &self,
+        session: &super::Session,
+        captured: &[Arc<GitToken>],
+        fenced: &[Key],
+    ) {
+        let mut cache = self.git_tokens.lock().await;
+        cache.capture = Arc::new(());
+        for token in captured {
+            token.revoked.store(true, Ordering::Release);
+        }
+        cache.entries.retain(|key, token| {
+            let selected = captured.iter().any(|old| Arc::ptr_eq(old, token))
+                || (token.session.session_key == session.session_key
+                    && token.session.sign_in_id == session.sign_in_id
+                    && fenced.contains(key));
+            if selected {
+                token.revoked.store(true, Ordering::Release);
+            }
+            !selected
+        });
     }
 
     pub(super) async fn store_git_token(

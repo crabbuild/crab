@@ -121,7 +121,6 @@ async fn logout_revokes_all_sessions_and_completed_replay_preserves_new_login() 
         },
         h.server.catalog.as_ref().unwrap().root(),
     )
-    .await
     .unwrap();
     h.provider.rotated.store(true, Ordering::SeqCst);
     let token = signed(&h, &claims(&h));
@@ -287,5 +286,62 @@ async fn invalid_headers_signatures_and_transport_have_no_side_effect() {
         );
     }
     assert_eq!(h.json("/api/session", &cookie).await["authenticated"], true);
+    h.close().await;
+}
+
+#[tokio::test]
+async fn provider_outage_cannot_use_cached_login_keys_to_create_a_logout_fence() {
+    use futures_util::TryStreamExt;
+    let h = Harness::new(false).await;
+    let cookie = h.login().await;
+    let token = signed(&h, &claims(&h));
+    let auth = h.server.auth.as_ref().unwrap();
+    assert!(auth.oidc.get().is_some());
+    let before = auth
+        .state
+        .session_authority(&h.provider.issuer, "alice-id")
+        .await
+        .unwrap()
+        .generation;
+    let replays = h
+        .server
+        .catalog
+        .as_ref()
+        .unwrap()
+        .root()
+        .path(".crab/http-server/v1/logout-replays");
+    for keys_only in [false, true] {
+        let unavailable = if keys_only {
+            &h.provider.keys_unavailable
+        } else {
+            &h.provider.metadata_unavailable
+        };
+        unavailable.store(true, Ordering::SeqCst);
+        assert_eq!(post(&h, &token).await.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            auth.state
+                .session_authority(&h.provider.issuer, "alice-id")
+                .await
+                .unwrap()
+                .generation,
+            before
+        );
+        assert!(
+            auth.state
+                .store
+                .list_stream(&replays)
+                .try_collect::<Vec<_>>()
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(h.json("/api/session", &cookie).await["authenticated"], true);
+        unavailable.store(false, Ordering::SeqCst);
+    }
+    assert_eq!(post(&h, &token).await.status(), StatusCode::OK);
+    assert_eq!(
+        h.json("/api/session", &cookie).await["authenticated"],
+        false
+    );
     h.close().await;
 }

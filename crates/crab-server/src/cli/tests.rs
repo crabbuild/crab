@@ -168,6 +168,18 @@ fn cell_failure_zone_is_a_global_option() {
 }
 
 #[test]
+fn healthcheck_keeps_readiness_default_and_accepts_explicit_liveness() {
+    for (extra, expected) in [(None, false), (Some("--liveness"), true)] {
+        let mut args = vec!["crab-server", "--config", "server.toml", "healthcheck"];
+        args.extend(extra);
+        let arguments = Arguments::try_parse_from(args).unwrap();
+        assert!(
+            matches!(arguments.command, Some(Command::Healthcheck { liveness }) if liveness == expected)
+        );
+    }
+}
+
+#[test]
 fn healthcheck_uses_the_stable_tls_name_against_the_local_listener() {
     let config = crab_server::Config {
         listen: "127.0.0.1:8788".parse().unwrap(),
@@ -202,6 +214,12 @@ fn healthcheck_uses_the_stable_tls_name_against_the_local_listener() {
     let (url, resolution) = management_target(&config, "/readyz").unwrap();
 
     assert_eq!(url.as_str(), "https://crab-server-peer:8789/readyz");
+    assert_eq!(
+        resolution,
+        Some(("crab-server-peer".into(), "127.0.0.1:8789".parse().unwrap()))
+    );
+    let (url, resolution) = management_target(&config, "/healthz").unwrap();
+    assert_eq!(url.as_str(), "https://crab-server-peer:8789/healthz");
     assert_eq!(
         resolution,
         Some(("crab-server-peer".into(), "127.0.0.1:8789".parse().unwrap()))

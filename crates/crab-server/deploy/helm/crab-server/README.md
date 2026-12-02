@@ -147,6 +147,16 @@ docker buildx imagetools inspect \
 Copy the reported manifest digest into `image.digest`. Keep the repository in
 `image.repository`; don’t put a tag in that value.
 
+### Probe behavior
+
+Liveness executes `crab-server --config /etc/crab/http-server/server.toml healthcheck
+--liveness` over private mTLS. It observes permanent native-domain closure rather
+than treating an open TCP port as proof of health. Startup/readiness keep the
+normal `healthcheck`; catalog/readiness failure alone does not make a live native
+domain fail liveness. The630s termination grace, resource limits and probe timing
+remain unchanged. This probe does not itself qualify a120s recovery objective or
+all pre-closure driver stalls; actual candidate failure/restart proof is separate.
+
 ## Configure the provider and team overlays
 
 After applying a checked-in Terraform root, export its non-secret provider
