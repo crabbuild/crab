@@ -533,10 +533,11 @@ url = "https://s3.crab.example.com"  # optional
 ### Turn S3 access off
 
 S3 access is off unless the configuration has an `[s3]` listener. Without one
-the server opens no S3 port, the access key API answers that S3 is disabled,
+the server opens no S3 port, and access-key creation/inventory answer that S3 is disabled,
 and **Settings → S3 access keys** says S3 is not enabled. Removing `[s3]` turns
-S3 off for every account; existing keys stop working and return if it comes
-back.
+S3 off for every account; unrevoked keys resume when it comes back. Exact
+request status/cancel and known-ID revoke remain available to the verified
+account while the listener is disabled; a revoked key never resumes.
 
 An organization can turn S3 off for its own repositories while the server
 keeps serving S3 to others. Organization owners clear **Allow S3 access to

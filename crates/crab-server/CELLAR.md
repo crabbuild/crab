@@ -23,13 +23,25 @@ Private Directory preparation installs the independent security-audit module;
 ordinary reads/appends never install schema. Permanent event IDs and canonical
 body digests deduplicate append independently of expiring transport receipts.
 Sequence allocation and event/receipt persistence share the native transaction.
-The envelope explicitly identifies `source: account`; delta revisions belong to
-that source's authority, independently of recording order.
-Exports bind their filters and captured recorded-sequence bound across pages.
-AccountV2 authority CASes retain bounded deltas until an exact sink acknowledgement
-is conditionally cleared. Negative account fences do not require a live Directory.
-This currently covers account operator/managed state changes, not other credential
-producers. Fresh provider/process/restore qualification remains open for this slice.
+The envelope identifies account, identity-session, session, personal-token or
+S3-key authority; delta revisions belong to that source, independently of
+recording order. Exports bind filters and a captured recorded-sequence bound.
+AccountV3, MarkerV2 and per-credential primary CASes retain bounded deltas until
+exact event-ID/digest/nonzero-sequence acknowledgement is conditionally cleared.
+Reserved negative capacity lets account/session/credential fences commit without
+a live Directory. PAT/S3 primaries own lifecycle; their generation-bound50-entry
+indexes own only reservations/discovery, and terminal primaries remain permanent.
+
+After stopping old writers and backing up the whole root plus external keys,
+run `cells prepare-security-audit`, `accounts prepare-security-audit`, then
+`accounts prepare-credentials` for durable PAT/S3 features. Bounded preparation
+alone decodes legacy records, preserves authority and creates no historical
+events. Credential preparation pins the persistent state key and stops on
+ambiguous unindexed material or valid inventory overflow. Serving has no legacy
+fallback. These owners cover account operator/managed changes, session/Git
+issuance and fences, verified provider logout and PAT/S3 issue/revoke. Fresh
+PAT/S3 provider/process/restore qualification remains open; this is not an
+enterprise or disaster-recovery readiness claim.
 
 ## Native domain liveness
 

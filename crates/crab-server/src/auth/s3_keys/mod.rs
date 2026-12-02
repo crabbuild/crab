@@ -274,12 +274,14 @@ async fn create(
         }
     }
 }
+// Disabling the transport must not strand retained credential intent.
+// Recovery and revocation keep their verified account boundary without it.
 async fn status(
     State(server): State<Arc<Server>>,
     Extension(principal): Extension<Principal>,
     Json(request): Json<S3KeyCreateRequest>,
 ) -> Result<Json<AccountCredentialRequestStatus>, AuthError> {
-    let (auth, identity, _) = key_manager(&server, &principal).await?;
+    let (auth, identity, _) = manager(&server, &principal).await?;
     Ok(Json(
         auth.credential_status(&identity, &request.input()?).await?,
     ))
@@ -289,7 +291,7 @@ async fn cancel(
     Extension(principal): Extension<Principal>,
     Json(request): Json<S3KeyCreateRequest>,
 ) -> Result<Json<AccountCredentialRequestStatus>, AuthError> {
-    let (auth, identity, session) = key_manager(&server, &principal).await?;
+    let (auth, identity, session) = manager(&server, &principal).await?;
     Ok(Json(
         auth.cancel_credential(&identity, session, &request.input()?)
             .await?,
@@ -300,7 +302,7 @@ async fn revoke(
     Extension(principal): Extension<Principal>,
     Path(access_key_id): Path<String>,
 ) -> Result<StatusCode, AuthError> {
-    let (auth, identity, session) = key_manager(&server, &principal).await?;
+    let (auth, identity, session) = manager(&server, &principal).await?;
     let id = parse_access_key_id(&access_key_id).ok_or(AuthError::Invalid)?;
     auth.delete_credential(&identity, session, Family::S3Key, id)
         .await?;
