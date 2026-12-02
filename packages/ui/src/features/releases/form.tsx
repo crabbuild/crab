@@ -1,10 +1,9 @@
 import { useRequestLifetime, isStaleRequest } from "@/lib/request-lifetime";
 import { Checkbox } from "@/components/ui/checkbox";
-import { FieldSelect } from "@/components/ui/field-select";
 import { Input } from "@/components/ui/input";
 import { Button } from "@/components/ui/button";
 import { repoHref } from "@/lib/repository-route";
-import { useMemo, useState, type ReactNode } from "react";
+import { useState, type ReactNode } from "react";
 
 import {
   DownloadIcon,
@@ -22,11 +21,9 @@ import {
 } from "@/lib/api";
 import { Editor } from "@/components/discussion/editor";
 import { Failure } from "@/components/discussion/failure";
-import { useSubmission } from "@/components/discussion/hooks";
 import {
   mutateRelease,
   removeReleaseAsset,
-  refName,
   type Release,
   type ReleaseAsset,
   uploadReleaseAsset,
@@ -35,7 +32,7 @@ import { Result } from "@/components/request/result";
 import { short } from "@/lib/format";
 import { ReleaseNotesGenerator } from "./generate-notes";
 
-function ReleaseNotesFields({
+export function ReleaseNotesFields({
   title,
   body,
   prerelease,
@@ -443,226 +440,6 @@ export function EditRelease({
   );
 }
 
-function appendNotes(current: string, notes: string) {
+export function appendNotes(current: string, notes: string) {
   return current.trim() ? `${current.trimEnd()}\n\n${notes}` : notes;
-}
-
-export function NewRelease({
-  repo,
-  refs,
-  csrf,
-  onPublished,
-}: {
-  repo: Repository;
-  refs: Refs;
-  csrf: string;
-  onPublished: () => void;
-}) {
-  const branches = useMemo(
-    () => refs.refs.filter((ref) => ref.name.startsWith("refs/heads/")),
-    [refs.refs],
-  );
-  const tags = useMemo(
-    () => refs.refs.filter((ref) => ref.name.startsWith("refs/tags/")),
-    [refs.refs],
-  );
-  const [tag, setTag] = useState("");
-  const [branch, setBranch] = useState(
-    refs.head?.name ?? branches[0]?.name ?? "",
-  );
-  const [title, setTitle] = useState("");
-  const [body, setBody] = useState("");
-  const [prerelease, setPrerelease] = useState(false);
-  const [pendingAction, setPendingAction] = useState<"draft" | "publish">();
-  const [error, setError] = useState<string>();
-  const submission = useSubmission();
-  const existingTag = tags.find((ref) => refName(ref) === tag.trim());
-  const selectedBranch = branches.find((ref) => ref.name === branch);
-  const target = existingTag?.peeled ?? existingTag?.oid ?? selectedBranch?.oid;
-  const pending = Boolean(pendingAction);
-  const capture = useRequestLifetime({
-    scope: repo.id,
-    route: true,
-    reset: () => {
-      setPendingAction(undefined);
-      setError(undefined);
-    },
-  });
-
-  const submit = async (draft: boolean) => {
-    const lifetime = capture();
-    if (!target) return;
-    const input = {
-      tag_name: tag.trim(),
-      target_oid: target,
-      title,
-      body,
-      prerelease,
-      draft,
-    };
-    setPendingAction(draft ? "draft" : "publish");
-    setError(undefined);
-    try {
-      const response = await lifetime.fetch(endpoint(repo, "releases"), {
-        method: "POST",
-        headers: {
-          Accept: "application/json",
-          "Content-Type": "application/json",
-          "X-CSRF-Token": csrf,
-          "X-Crab-Repository-Id": repo.id,
-        },
-        body: JSON.stringify({ request_id: submission(input), ...input }),
-      });
-      const result = (await lifetime.read(() => response.json())) as Release & {
-        error?: { message?: string };
-      };
-      lifetime.check();
-      if (!response.ok)
-        throw new Error(
-          result.error?.message ?? `Request failed (${response.status})`,
-        );
-      if (!draft) onPublished();
-      navigate(
-        repoHref(repo, {
-          view: "releases",
-          release: result.tag_name,
-        }),
-      );
-    } catch (failure) {
-      if (isStaleRequest(failure) || !lifetime.current()) return;
-      setError(
-        failure instanceof Error
-          ? failure.message
-          : draft
-            ? "The draft could not be saved"
-            : "The release could not be published",
-      );
-      setPendingAction(undefined);
-    }
-  };
-
-  if (repo.archived || repo.access !== "write")
-    return (
-      <div className="notice error" role="alert">
-        Write access to an active repository is required to publish a release.
-      </div>
-    );
-
-  return (
-    <form
-      className="new-release"
-      onSubmit={async (event) => {
-        event.preventDefault();
-        await submit(false);
-      }}
-    >
-      <div className="new-release-heading">
-        <div>
-          <h2>New release</h2>
-          <p>
-            Publish a Git tag with release notes, source archives, and binaries.
-          </p>
-        </div>
-        <TagIcon size={24} />
-      </div>
-      <fieldset className="release-target-picker">
-        <legend>Choose a tag</legend>
-        <label htmlFor="release-tag">Tag name</label>
-        <Input
-          id="release-tag"
-          value={tag}
-          onChange={(event) => setTag(event.target.value)}
-          placeholder="v1.0.0"
-          maxLength={255}
-          required
-          disabled={pending}
-          autoFocus
-        />
-        <label htmlFor="release-target">Target</label>
-        <FieldSelect
-          id="release-target"
-          value={existingTag ? "existing-tag" : branch}
-          onValueChange={(nextValue) => setBranch(nextValue)}
-          disabled={pending || Boolean(existingTag)}
-          required
-          options={[
-            ...(existingTag
-              ? [
-                  {
-                    value: "existing-tag",
-                    label: (
-                      <>
-                        {refName(existingTag)}({short(target ?? "")})
-                      </>
-                    ),
-                  },
-                ]
-              : []),
-            ...branches.map((ref) => ({
-              value: ref.name,
-              label: (
-                <>
-                  {refName(ref)}({short(ref.oid)})
-                </>
-              ),
-            })),
-          ]}
-        />
-        {existingTag && (
-          <p className="muted release-existing-tag">
-            Existing tag <strong>{refName(existingTag)}</strong> targets{" "}
-            <code>{short(target ?? "")}</code>.
-          </p>
-        )}
-      </fieldset>
-      <ReleaseNotesFields
-        title={title}
-        body={body}
-        prerelease={prerelease}
-        pending={pending}
-        setTitle={setTitle}
-        setBody={setBody}
-        setPrerelease={setPrerelease}
-        generator={
-          target && (
-            <ReleaseNotesGenerator
-              key={`${repo.id}:${target}:${existingTag?.name ?? ""}`}
-              repo={repo}
-              tag={tag.trim()}
-              tags={tags}
-              target={target}
-              pending={pending}
-              append={(notes) =>
-                setBody((current) => appendNotes(current, notes))
-              }
-            />
-          )
-        }
-      />
-      <Failure message={error} />
-      <div className="release-form-actions">
-        <Button
-          variant="outline"
-          type="button"
-          onClick={() => navigate(repoHref(repo, { view: "releases" }))}
-          disabled={pending}
-        >
-          Cancel
-        </Button>
-        <div className="release-form-submit">
-          <Button
-            variant="outline"
-            type="button"
-            disabled={pending || !target}
-            onClick={() => void submit(true)}
-          >
-            {pendingAction === "draft" ? "Saving…" : "Save draft"}
-          </Button>
-          <Button type="submit" variant="default" disabled={pending || !target}>
-            {pendingAction === "publish" ? "Publishing…" : "Publish release"}
-          </Button>
-        </div>
-      </div>
-    </form>
-  );
 }

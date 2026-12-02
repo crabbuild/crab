@@ -1,6 +1,16 @@
 import type { RequestLifetime } from "@/lib/request-lifetime";
 import { endpoint, type Ref, type Repository } from "@/lib/api";
 
+export interface ReleaseCreate {
+  request_id: string;
+  tag_name: string;
+  target_oid: string;
+  title: string;
+  body: string;
+  prerelease: boolean;
+  draft: boolean;
+}
+
 export interface Release {
   number: number;
   tag_name: string;

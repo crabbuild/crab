@@ -139,6 +139,18 @@ a member manually through the existing versioned member update; provider group
 removal then leaves that independent manual source intact. Source pages report
 pending/errors rather than infer success from provider configuration.
 
+Release creation keeps an account- and repository-UUID-bound draft in this tab,
+including the selected ref and captured target commit. A moved ref requires an
+explicit target choice; reloading never silently adopts its new commit. Before
+**Save draft** or **Publish release**, the original request ID and exact wire
+bytes are checkpointed. **Saved release work** remains above repository routes
+for manual retry, export and explicit discard after access loss. A missing reply
+or conflict does not prove rejection; retry retains the original command and
+cannot create a new request automatically. Confirmed replies clear only their
+matching draft and submission, preserving newer local edits. Closing the tab
+ends local recovery; server receipts do not rediscover a discarded local UUID.
+Release edits and asset uploads retain their separate recovery limitations.
+
 Request lifetimes track the current browser sign-in separately from saved draft
 ownership. A response from an earlier account, sign-in, target or disposed editor
 cannot refresh the new session, navigate the current page or display a credential.

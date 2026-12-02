@@ -7,7 +7,7 @@ function object(value: unknown): value is Record<string, unknown> {
 }
 
 export function submissionJournal<T extends Submission>(
-  kind: "project" | "team" | "fork",
+  kind: "project" | "team" | "fork" | "release",
   parse: (value: Record<string, unknown>, account: string) => T,
 ) {
   const key = (account: string) => `crab.${kind}s.submission.v1:${account}`;

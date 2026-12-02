@@ -1,0 +1,175 @@
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import {
+  clearReleaseDraft,
+  listReleaseDrafts,
+  matchesReleaseReceipt,
+  readReleaseDraft,
+  releaseDraftKey,
+  releaseJournal,
+  saveReleaseDraft,
+  type ReleaseDraft,
+  type ReleaseIntent,
+} from "./recovery-storage";
+import type { Release } from "./api";
+const account = JSON.stringify(["https://identity.example", "alice"]);
+const repo = {
+  id: "00000000-0000-4000-8000-000000000010",
+  owner: "team",
+  name: "project",
+};
+const data: ReleaseDraft = {
+  tag: "v1",
+  branch: "refs/heads/main",
+  target_oid: "a".repeat(40),
+  title: "Release",
+  body: "Exact notes\n",
+  prerelease: true,
+  action: "publish",
+};
+let records: Map<string, string>;
+beforeEach(() => {
+  records = new Map();
+  vi.stubGlobal("window", { dispatchEvent: vi.fn() });
+  vi.stubGlobal("sessionStorage", {
+    get length() {
+      return records.size;
+    },
+    key: (index: number) => [...records.keys()][index] ?? null,
+    getItem: (key: string) => records.get(key) ?? null,
+    setItem: (key: string, value: string) => records.set(key, value),
+    removeItem: (key: string) => records.delete(key),
+  });
+});
+afterEach(() => vi.unstubAllGlobals());
+function capture(draft = data): ReleaseIntent {
+  const checkpoint = saveReleaseDraft(account, repo, draft);
+  const body = {
+    request_id: "00000000-0000-4000-8000-000000000012",
+    tag_name: draft.tag.trim(),
+    target_oid: draft.target_oid!,
+    title: draft.title,
+    body: draft.body,
+    prerelease: draft.prerelease,
+    draft: draft.action === "draft",
+  };
+  return {
+    account,
+    repo,
+    body,
+    prepared: JSON.stringify(body),
+    draft: checkpoint,
+  };
+}
+it.each(["publish", "draft"] as const)(
+  "retains exact %s input and refuses replacement before recovery",
+  (action) => {
+    const intent = capture({ ...data, action });
+    releaseJournal.save(intent);
+    expect(releaseJournal.read(account)?.prepared).toBe(intent.prepared);
+    expect(readReleaseDraft(account, repo.id)?.data.target_oid).toBe(
+      data.target_oid,
+    );
+    expect(() =>
+      releaseJournal.save({
+        ...intent,
+        body: { ...intent.body, target_oid: "b".repeat(40) },
+      }),
+    ).toThrow("needs recovery");
+    expect(releaseJournal.read("another-account")).toBeNull();
+    expect(
+      readReleaseDraft(account, "00000000-0000-4000-8000-000000000099"),
+    ).toBeNull();
+  },
+);
+it("clears only the acknowledged draft and exact submission bytes", () => {
+  const intent = capture();
+  releaseJournal.save(intent);
+  saveReleaseDraft(account, repo, { ...data, title: "Newer authored text" });
+  expect(clearReleaseDraft(intent.draft)).toBe(false);
+  releaseJournal.remove(intent);
+  expect(readReleaseDraft(account, repo.id)?.data.title).toBe(
+    "Newer authored text",
+  );
+  releaseJournal.save(intent);
+  const key = `crab.releases.submission.v1:${account}`;
+  records.set(key, `${records.get(key)}\n`);
+  expect(() => releaseJournal.remove(intent)).toThrow("changed");
+  expect(releaseJournal.read(account)?.body.request_id).toBe(
+    intent.body.request_id,
+  );
+});
+it("keeps malformed and future drafts exportable without hiding valid siblings", () => {
+  saveReleaseDraft(account, repo, data);
+  const invalidKey = releaseDraftKey(
+    account,
+    "00000000-0000-4000-8000-000000000099",
+  );
+  const raw = JSON.stringify({ format: 99, private: "retained text" });
+  records.set(invalidKey, raw);
+  expect(
+    listReleaseDrafts(account).map((entry) => entry.record?.data.title),
+  ).toEqual(["Release", undefined]);
+  expect(listReleaseDrafts(account)[1].content).toBe(raw);
+  expect(listReleaseDrafts("another-account")).toEqual([]);
+  expect(() =>
+    saveReleaseDraft(
+      account,
+      { ...repo, id: "00000000-0000-4000-8000-000000000099" },
+      data,
+    ),
+  ).toThrow();
+  expect(records.get(invalidKey)).toBe(raw);
+});
+it.each(["prepared", "body", "draft", "future", "secret"])(
+  "retains an invalid %s submission rather than rebuilding it",
+  (change) => {
+    const intent = capture();
+    const invalid =
+      change === "prepared"
+        ? { ...intent, prepared: `${intent.prepared} ` }
+        : change === "body"
+          ? { ...intent, body: { ...intent.body, target_oid: "b".repeat(40) } }
+          : change === "draft"
+            ? { ...intent, draft: { ...intent.draft, key: "other-account" } }
+            : change === "secret"
+              ? { ...intent, csrf: "must-not-be-replayed" }
+              : intent;
+    const raw = JSON.stringify({
+      format: change === "future" ? 2 : 1,
+      intent: invalid,
+    });
+    const key = `crab.releases.submission.v1:${account}`;
+    records.set(key, raw);
+    expect(() => releaseJournal.read(account)).toThrow();
+    expect(() => releaseJournal.save(intent)).toThrow();
+    expect(releaseJournal.raw(account)).toBe(raw);
+    releaseJournal.discardRaw(account, raw);
+    expect(records.has(key)).toBe(false);
+  },
+);
+it("accepts the immutable creation receipt when current release metadata changed", () => {
+  const intent = capture();
+  const result: Release = {
+    number: 7,
+    tag_name: "v1",
+    target_oid: data.target_oid!,
+    tag_oid: "c".repeat(40),
+    title: "Edited later",
+    body: "New notes",
+    prerelease: false,
+    draft: false,
+    version: 9,
+    author: "Renamed author",
+    created_at: 1,
+    published_at: 2,
+    updated_at: 3,
+    assets: [],
+  };
+  expect(matchesReleaseReceipt(result, intent)).toBe(true);
+  expect(
+    matchesReleaseReceipt({ ...result, target_oid: "b".repeat(40) }, intent),
+  ).toBe(false);
+  expect(matchesReleaseReceipt({ ...result, tag_name: "v2" }, intent)).toBe(
+    false,
+  );
+});

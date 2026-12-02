@@ -27,7 +27,8 @@ import {
   type Repository,
 } from "@/lib/api";
 import { DiscussionMarkdown } from "@/components/discussion/markdown";
-import { EditRelease, NewRelease } from "./form";
+import { EditRelease } from "./form";
+import { NewRelease } from "./create";
 import { mutateRelease, type Release, type ReleasePage } from "./api";
 import { Link } from "@/components/navigation/link";
 import { Result } from "@/components/request/result";
@@ -497,14 +498,7 @@ export function Releases({
   const selected = route?.release;
   const canManage = repo.access === "write" && !repo.archived;
   if (route?.action === "new")
-    return (
-      <NewRelease
-        repo={repo}
-        refs={refs}
-        csrf={csrf}
-        onPublished={onPublished}
-      />
-    );
+    return <NewRelease repo={repo} refs={refs} onPublished={onPublished} />;
   return (
     <section className="releases-page">
       <div className="releases-heading">
