@@ -1,7 +1,9 @@
 //! Exact HTTP reads from an operator-selected CDN.
 
 use std::{
+    future::Future,
     ops::Range,
+    pin::Pin,
     sync::Arc,
     time::{Duration, SystemTime},
 };
@@ -53,13 +55,31 @@ pub const fn qualification_enabled() -> bool {
 
 /// Local storage for small capsule ranges. The reader revalidates cached bytes
 /// against the same authenticated descriptor used for an edge response.
-#[async_trait::async_trait]
+// Preserve async_trait implementors' lifetime bounds without its redundant
+// must-use attribute; the boxed Send future keeps this contract object-safe.
 pub trait CapsuleControlCache: Send + Sync {
     /// Read the exact window, returning a miss when local retention is unavailable.
-    async fn read(&self, key: &blake3::Hash, bytes: u64) -> Option<Bytes>;
+    fn read<'life0, 'life1, 'async_trait>(
+        &'life0 self,
+        key: &'life1 blake3::Hash,
+        bytes: u64,
+    ) -> Pin<Box<dyn Future<Output = Option<Bytes>> + Send + 'async_trait>>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        Self: 'async_trait;
 
     /// Retain a verified response within the caller's local cache budget.
-    async fn retain(&self, key: &blake3::Hash, bytes: &Bytes);
+    fn retain<'life0, 'life1, 'life2, 'async_trait>(
+        &'life0 self,
+        key: &'life1 blake3::Hash,
+        bytes: &'life2 Bytes,
+    ) -> Pin<Box<dyn Future<Output = ()> + Send + 'async_trait>>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        'life2: 'async_trait,
+        Self: 'async_trait;
 }
 
 /// A CDN route for one selected storage target and physical repository view.
@@ -216,16 +236,19 @@ pub enum CdnAccess {
 }
 
 /// Resolve a viewer capability for one physical key.
-#[allow(
-    clippy::double_must_use,
-    reason = "async_trait marks boxed futures must-use"
-)]
-#[async_trait::async_trait]
 pub trait CdnCredentials: Send + Sync {
     /// Return a current credential or refresh a rejected generation.
     /// Return None for a key outside the authorized CDN prefixes. An error
     /// stops the read without granting permission to use the origin.
-    async fn credential(&self, key: &Path, rejected: Option<u64>) -> Result<Option<CdnCredential>>;
+    fn credential<'life0, 'life1, 'async_trait>(
+        &'life0 self,
+        key: &'life1 Path,
+        rejected: Option<u64>,
+    ) -> Pin<Box<dyn Future<Output = Result<Option<CdnCredential>>> + Send + 'async_trait>>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        Self: 'async_trait;
 }
 
 /// A sensitive viewer capability and its process-local generation.

@@ -1,6 +1,10 @@
 //! Renewal and draining ownership for captured reads.
 
-use std::sync::{Arc, Mutex};
+use std::{
+    future::Future,
+    pin::Pin,
+    sync::{Arc, Mutex},
+};
 
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
@@ -10,17 +14,25 @@ use crate::read_retention::{READ_RETENTION_TTL, ReadRetentionLease};
 use crate::{CoordinationError, Result};
 
 /// Owns conditional renewal and release of one acknowledged captured-read claim.
-#[async_trait::async_trait]
 pub trait RetentionOwner: Send + 'static {
     fn path(&self) -> &str;
 
     /// Return the renewal time and the conservative read deadline.
     fn schedule(&self) -> Result<(Instant, Instant)>;
 
-    async fn renew(&mut self) -> Result<()>;
+    fn renew<'life0, 'async_trait>(
+        &'life0 mut self,
+    ) -> Pin<Box<dyn Future<Output = Result<()>> + Send + 'async_trait>>
+    where
+        'life0: 'async_trait,
+        Self: 'async_trait;
 
     /// Release only the last acknowledged claim after all read pins drain.
-    async fn release(self) -> Result<()>;
+    fn release<'async_trait>(
+        self,
+    ) -> Pin<Box<dyn Future<Output = Result<()>> + Send + 'async_trait>>
+    where
+        Self: 'async_trait;
 }
 
 #[async_trait::async_trait]

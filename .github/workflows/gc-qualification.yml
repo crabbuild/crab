@@ -22,14 +22,15 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     env:
-      AWS_ACCESS_KEY_ID: crab
-      AWS_SECRET_ACCESS_KEY: crab
+      AWS_ACCESS_KEY_ID: crab-gc-qualification
+      AWS_SECRET_ACCESS_KEY: crab-gc-qualification-secret
       AWS_REGION: us-east-1
       AWS_DEFAULT_REGION: us-east-1
       AWS_EC2_METADATA_DISABLED: "true"
       AWS_ENDPOINT_URL: http://127.0.0.1:9000
       AWS_ENDPOINT_URL_S3: http://127.0.0.1:9000
       CRAB_GC_QUALIFICATION_BUCKET: crab
+      RUSTFS_IMAGE: rustfs/rustfs:1.0.0-beta.8-glibc@sha256:040304b66e029a5cde4bed140b41513e925909839a9b912a40a98340610d1f66
 
     steps:
       - uses: actions/checkout@v4
@@ -56,9 +57,9 @@ jobs:
         run: |
           docker run -d --name gc-rustfs \
             -p 9000:9000 \
-            -e RUSTFS_ACCESS_KEY=crab \
-            -e RUSTFS_SECRET_KEY=crab \
-            rustfs/rustfs:latest /data
+            -e RUSTFS_ACCESS_KEY="$AWS_ACCESS_KEY_ID" \
+            -e RUSTFS_SECRET_KEY="$AWS_SECRET_ACCESS_KEY" \
+            "$RUSTFS_IMAGE" /data
           for attempt in $(seq 1 60); do
             if aws --endpoint-url "$AWS_ENDPOINT_URL" s3api list-buckets >/dev/null 2>&1; then
               break

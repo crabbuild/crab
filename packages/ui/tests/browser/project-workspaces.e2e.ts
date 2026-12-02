@@ -988,6 +988,7 @@ test.describe("project date selection", () => {
   test("calendar controls preserve civil dates, enforce ranges and clear optional values on mobile", async ({
     page,
   }) => {
+    await page.clock.setFixedTime(new Date("2026-11-01T00:00:00Z"));
     const state = await fixture(page);
     state.addDateField();
     await page.setViewportSize({ width: 390, height: 844 });

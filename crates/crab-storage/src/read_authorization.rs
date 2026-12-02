@@ -1,14 +1,18 @@
-use std::sync::Arc;
+use std::{future::Future, pin::Pin, sync::Arc};
 
 use object_store::path::Path;
 
 use crate::{Result, StorageError, Store};
 
 /// Revalidate a captured online grant before reading data without provider I/O.
-#[async_trait::async_trait]
 pub trait ReadAuthorization: Send + Sync {
     /// Renew expiring authority and reject any change to the captured view.
-    async fn check(&self) -> Result<()>;
+    fn check<'life0, 'async_trait>(
+        &'life0 self,
+    ) -> Pin<Box<dyn Future<Output = Result<()>> + Send + 'async_trait>>
+    where
+        'life0: 'async_trait,
+        Self: 'async_trait;
 }
 
 #[derive(Clone)]
