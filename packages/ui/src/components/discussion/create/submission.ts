@@ -91,6 +91,7 @@ export function useCreateSubmission<
   const mutation = useMutation(csrf, repo);
   const busy = useRef(false);
   const recoveredCompletion = useRef(Boolean(loaded.record?.completed));
+  const confirmed = useRef<string | undefined>(undefined);
   function persist(next: CreationRecord) {
     if (!account || activeAccount.current !== account)
       throw new Error("Sign in with the account that started this draft.");
@@ -202,6 +203,7 @@ export function useCreateSubmission<
           },
         });
       } else clear();
+      confirmed.current = next.request_id;
       onCreated(saved);
     } catch (cause) {
       setStorageError(cause instanceof Error ? cause.message : storageFailure);
@@ -287,9 +289,36 @@ export function useCreateSubmission<
       }
     },
     reset() {
-      setAttempt(undefined);
-      setValidation(undefined);
-      mutation.reset();
+      try {
+        // Completion callbacks run before submit drains; reset follows exact
+        // confirmation and settings finish/discard. One record CAS preserves
+        // concurrent drafts and leaves uncertain/rejected attempts immutable.
+        if (
+          !current.current.attempt ||
+          (!current.current.completed &&
+            confirmed.current !== current.current.attempt.request_id)
+        )
+          throw new Error(
+            "Confirm the original submission before creating another draft.",
+          );
+        persist({
+          format: 1,
+          account: account ?? "",
+          repo: { id: repo.id, owner: repo.owner, name: repo.name },
+          kind,
+          draft: initial,
+        });
+        confirmed.current = undefined;
+        recoveredCompletion.current = false;
+        setValidation(undefined);
+        mutation.reset();
+        return true;
+      } catch (cause) {
+        setStorageError(
+          cause instanceof Error ? cause.message : storageFailure,
+        );
+        return false;
+      }
     },
   };
 }

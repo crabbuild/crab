@@ -1053,6 +1053,7 @@ test("Create new menu supports issues, repositories, organizations, and reposito
   await issueModal.getByRole("button", { name: /^Create/ }).click();
   await expect(issueModal).toHaveCount(0);
   await expect(page).toHaveURL("/crabbuild/crab/issues/2");
+  expect(issueWrites[1].request_id).not.toBe(issueWrites[0].request_id);
 
   // 2. New project (Repository level)
   await page.goto("/");

@@ -1,13 +1,7 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { IssueOpenedIcon, TableIcon } from "@primer/octicons-react";
 import { SettingsIcon, XIcon } from "lucide-react";
-import {
-  endpoint,
-  navigate,
-  request,
-  useRequest,
-  type Repository,
-} from "@/lib/api";
+import { endpoint, request, useRequest, type Repository } from "@/lib/api";
 import { repoHref } from "@/lib/repository-route";
 import { Result } from "@/components/request/result";
 import { Link } from "@/components/navigation/link";
@@ -413,10 +407,9 @@ export function FinishIssueCreation({
         }
         projectsSaved.current.add(project.id);
       }
-      if (active.current) {
-        onDone();
-        navigate(href);
-      }
+      // The caller owns clearing the exact recovery record and navigation;
+      // the modal can start another draft after these settings are confirmed.
+      if (active.current) onDone();
     } catch (cause) {
       if (active.current)
         setError(
@@ -476,7 +469,6 @@ export function FinishIssueCreation({
             onClick={() => {
               try {
                 onDone();
-                navigate(href);
               } catch (cause) {
                 setError(
                   cause instanceof Error

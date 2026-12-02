@@ -20,6 +20,14 @@ their existing settings commands before opening the issue. If a setting fails,
 the page identifies the created issue and retries only the remaining settings;
 Project response recovery uses the saved Project submission.
 
+The header's **Create new → New issue** modal shares the account- and
+repository-bound recovery record with the full form. Drafts, selections and
+uncertain submissions survive reloads in the same tab; export stays available
+when access or storage fails. **Create more** starts a fresh draft only after
+creation is confirmed and remaining type/project selections finish or are
+explicitly discarded. Reopening a confirmed result requires review before
+retrying its remaining settings and never creates another issue automatically.
+
 Issue and pull-request creation drafts are saved in session storage for the
 current account and repository UUID. The saved record includes template answers,
 metadata, issue type/project selections, and the PR's original comparison.

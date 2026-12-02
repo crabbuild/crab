@@ -20,6 +20,7 @@ import {
   type MetadataDraft,
 } from "@/components/discussion/create/metadata";
 import { useCreateSubmission } from "@/components/discussion/create/submission";
+import { CreationRecoveryNotice } from "@/components/discussion/create/recovery-notice";
 import { Link } from "@/components/navigation/link";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
@@ -82,12 +83,7 @@ export function CreateIssueModal({
   const createMoreId = useId();
   const titleRef = useRef<HTMLInputElement>(null);
 
-  const [title, setTitle] = useState("");
-  const [body, setBody] = useState("");
-  const [metadata, setMetadata] = useState<MetadataDraft>(emptyMetadata);
-  const [settings, setSettings] = useState<IssueSettings>(emptySettings);
   const [createMore, setCreateMore] = useState(false);
-  const [created, setCreated] = useState<Issue>();
   const [lastCreated, setLastCreated] = useState<{
     number: number;
     title: string;
@@ -105,17 +101,30 @@ export function CreateIssueModal({
     repo,
     kind: "issues",
     csrf,
+    initial: {
+      title: "",
+      body: "",
+      metadata: emptyMetadata,
+      issue: { template: null, answers: [], settings: emptySettings },
+    },
     onCreated: (issue) => {
-      if (
-        !("transferred" in issue) &&
-        (settings.type || settings.projects.length)
-      ) {
-        setCreated(issue);
-      } else {
-        completeCreated(issue);
-      }
+      if (!settings.type && !settings.projects.length) completeCreated(issue);
     },
   });
+  const { title, body, metadata } = creation.draft;
+  const issueDraft = creation.draft.issue!;
+  const { settings } = issueDraft;
+  const setTitle = (title: string) =>
+    creation.updateDraft((draft) => ({ ...draft, title }));
+  const setBody = (body: string) =>
+    creation.updateDraft((draft) => ({ ...draft, body }));
+  const setMetadata = (metadata: MetadataDraft) =>
+    creation.updateDraft((draft) => ({ ...draft, metadata }));
+  const setSettings = (settings: IssueSettings) =>
+    creation.updateDraft((draft) => ({
+      ...draft,
+      issue: { ...draft.issue!, settings },
+    }));
 
   function completeCreated(issue: { number: number; title?: string }) {
     const href = repoHref(repo, {
@@ -123,26 +132,27 @@ export function CreateIssueModal({
       issue: String(issue.number),
     });
     if (createMore) {
+      if (!creation.reset()) return;
       setLastCreated({
         number: issue.number,
         title: issue.title ?? title.trim(),
         href,
       });
-      setTitle("");
-      setBody("");
-      setMetadata(emptyMetadata);
-      setSettings(emptySettings);
-      setCreated(undefined);
-      creation.reset();
       requestAnimationFrame(() => titleRef.current?.focus());
     } else {
+      creation.clear();
       onClose();
       navigate(href);
     }
   }
 
   const canManage = permissions.data?.can_manage === true;
-  const fullFormHref = repoHref(repo, { view: "issues", issue: "new" });
+  const fullFormHref = repoHref(repo, {
+    view: "issues",
+    issue: "new",
+    repository_id: repo.id,
+    template: issueDraft.template?.file ?? "blank",
+  });
 
   return (
     <DiscussionRepository.Provider value={repo}>
@@ -183,15 +193,37 @@ export function CreateIssueModal({
                 </DialogDescription>
               </DialogHeader>
 
-              {created ? (
+              <div className="shrink-0 border-b px-5">
+                <CreationRecoveryNotice recovery={creation} />
+                {(creation.completed || issueDraft.template) &&
+                  creation.storageError && (
+                    <p role="alert" className="mb-3 text-sm text-destructive">
+                      {creation.storageError}
+                    </p>
+                  )}
+              </div>
+              {creation.completed ? (
                 <div className="overflow-y-auto px-5 py-4">
                   <FinishIssueCreation
                     repo={repo}
                     csrf={csrf}
-                    issue={created}
+                    issue={{ ...creation.completed, title }}
                     settings={settings}
-                    onDone={() => completeCreated(created)}
+                    recovered={creation.recoveredCompletion}
+                    onDone={() => completeCreated(creation.completed!)}
                   />
+                </div>
+              ) : issueDraft.template ? (
+                <div className="overflow-y-auto px-5 py-4">
+                  <p>
+                    This saved issue uses a template. Open the full form to
+                    retain its fields and original submission.
+                  </p>
+                  <Button asChild variant="outline" className="mt-3">
+                    <Link href={fullFormHref} onClick={onClose}>
+                      Open full form
+                    </Link>
+                  </Button>
                 </div>
               ) : (
                 <form

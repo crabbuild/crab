@@ -1,5 +1,29 @@
 # Enterprise server continuation
 
+December2 update: PR800 rebased onto `origin/crab-v2` at
+`fb2e4d546f80a0a320dac1ec2d3f554d9eb9e13d`. The new header issue modal now
+uses the same account/repository-bound draft and exact-submission recovery as
+the full form. Focused modal/header/discussion browser checks passed20 cases;
+UI unit tests passed202 cases and typecheck passed. Source-only003C work is
+in progress separately and must not be described as compiled or delivered.
+Follow the user's lighter verification direction: focused regression tests,
+normal CI and concise PR notes; no new per-file evidence machinery.
+
+Rebuilt CLI/SDK tools from clean `44870adc933` passed a fresh, isolated RustFS
+publish/clone/readback:10034 paths share the authenticated native blob OID,
+and `qualification/xet-duplicate.bin` hydrated to67108864 bytes with the same
+SHA256 as its input. This qualifies that producer/readback path only; it does
+not qualify the updated server, range resume, Kubernetes or enterprise release.
+
+The old RustFS and IdP HTTP endpoints and three archived-UID-matching Kind
+nodes remain alive despite missing Colima control files. The VM's backing
+disks are open but unlinked: do not stop it. A private preservation copy holds
+96799 objects/5822616350 bytes, all body hashes reread, matching before/after
+inventories, returned conditional HEAD properties and eight external controls;
+zero remote writes. This is not an atomic snapshot or qualified restore;
+tags, ACLs, version history and bucket configuration were not captured.
+Port8843 remains down. Preserve the original failed import reservation.
+
 December1 resume: PR800 rebased onto `origin/crab-v2`
 `c79c740a2680192fadf1a77b7f7577235e09de91`; introduced verification regressions
 are being corrected before003C. The original source is retained in backup branch

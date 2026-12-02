@@ -16,6 +16,17 @@ Planned November 30, 2026, against ea56146fd17864f0303d2829d71c2fc6fbd2b0ea. Exi
 
 Implementation and focused verification precede local RustFS/Kubernetes acceptance. An existing test or prior runtime receipt does not qualify a different source tree.
 
+December2: rebased onto `fb2e4d546f8`, including the new header issue modal.
+Its draft and uncertain-write recovery uses the canonical discussion owner;
+20 focused browser cases,202 UI unit cases and typecheck pass. Clean44870
+CLI/SDK tools passed fresh RustFS publication/clone and64MiB byte-identical
+hydration.003C implementation is in progress separately, not yet delivered.
+Use focused tests, normal CI and concise PR notes going forward, as requested.
+The old provider endpoints and Kind API survive missing Colima controls;
+verified object preservation does not establish a qualified restore. See the
+new checkpoint at the top of HANDOFF.md; older runtime statements below are
+historical.
+
 Implementation resumed December 1 after PR800 developed merge conflicts. The
 checkout rebased onto `origin/crab-v2` at `c79c740a2680192fadf1a77b7f7577235e09de91`;
 the UI startup resolution preserves upstream theme/highlighting and account-bound

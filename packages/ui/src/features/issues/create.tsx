@@ -101,7 +101,15 @@ export function NewIssue({
         issue={{ ...creation.completed, title }}
         settings={settings}
         recovered={creation.recoveredCompletion}
-        onDone={creation.clear}
+        onDone={() => {
+          creation.clear();
+          navigate(
+            repoHref(repo, {
+              view: "issues",
+              issue: String(creation.completed!.number),
+            }),
+          );
+        }}
       />
     );
   return (
