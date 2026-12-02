@@ -213,9 +213,7 @@ try {
   await browser?.close();
   // Keep storage available while Rust drains its owned server, even on an
   // assertion failure. Closing controller stdin then releases the proxy.
-  try {
-    await next();
-  } catch {}
+  while (!(await lines.next()).done) {}
   proxy.closeAllConnections();
   await new Promise((resolve) => proxy.close(resolve));
   process.stdin.destroy();
