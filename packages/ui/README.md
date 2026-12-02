@@ -442,12 +442,13 @@ private forks use the source's access and rules. Member removal retires their
 personal private forks, and an accepted restoration invitation can bring back
 eligible forks.
 Owners can change repository visibility from **Settings → General → Danger Zone**.
-The **New repository** dialog shows the visibility choices for its selected
-owner. Under **Settings → Member privileges**, organization owners can limit
-what visibility members can choose when they create repositories.
-**Import from Git** saves destination visibility and repository property
-choices with the job. Another organization owner can view those choices and
-resume from a shared import link.
+The standalone **Create a new repository** page at `/-/repositories/new` (also
+at `/-/new`) shows the visibility choices for its selected owner. Under
+**Settings → Member privileges**, organization owners can limit what visibility
+members can choose when they create repositories. The standalone **Import a
+repository** page at `/-/repositories/import` (also at `/-/import`) saves
+destination visibility and repository property choices with the job. Another
+organization owner can view those choices and resume from a shared import link.
 Signed-out visitors can find public repositories through **Browse public
 repositories** and open their code, issues, and pull requests. Public
 organization repositories also show their effective values in **Properties**.

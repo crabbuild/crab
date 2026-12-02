@@ -946,10 +946,10 @@ test("Create new menu supports issues, repositories, organizations, and reposito
   ]);
   await expect(
     menu.getByRole("menuitem", { name: "New repository", exact: true }),
-  ).toHaveAttribute("href", "/-/new");
+  ).toHaveAttribute("href", "/-/repositories/new");
   await expect(
     menu.getByRole("menuitem", { name: "Import repository", exact: true }),
-  ).toHaveAttribute("href", "/-/repositories");
+  ).toHaveAttribute("href", "/-/repositories/import");
   await expect(
     menu.getByRole("menuitem", { name: "New organization", exact: true }),
   ).toHaveAttribute("href", "/-/organizations/new");

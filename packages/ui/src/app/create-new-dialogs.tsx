@@ -300,7 +300,7 @@ function RepositoryChooser({
                 size="sm"
                 onClick={onCloseDialog}
               >
-                <Link href="/-/new">New repository</Link>
+                <Link href="/-/repositories/new">New repository</Link>
               </Button>
             </EmptyContent>
           </Empty>

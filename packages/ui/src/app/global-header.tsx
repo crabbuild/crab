@@ -383,8 +383,8 @@ export function GlobalHeader({
                     <Link
                       href={
                         viewedOrganization
-                          ? `/-/new?${new URLSearchParams({ organization: viewedOrganization.id })}`
-                          : "/-/new"
+                          ? `/-/repositories/new?${new URLSearchParams({ organization: viewedOrganization.id })}`
+                          : "/-/repositories/new"
                       }
                     >
                       <RepoIcon size={15} aria-hidden="true" />
@@ -395,7 +395,13 @@ export function GlobalHeader({
                     asChild
                     className="h-8.5 gap-2 rounded-md px-2"
                   >
-                    <Link href="/-/repositories">
+                    <Link
+                      href={
+                        viewedOrganization
+                          ? `/-/repositories/import?${new URLSearchParams({ organization: viewedOrganization.id })}`
+                          : "/-/repositories/import"
+                      }
+                    >
                       <RepoCloneIcon size={15} aria-hidden="true" />
                       Import repository
                     </Link>

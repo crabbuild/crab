@@ -12,6 +12,7 @@ import { TooltipProvider } from "@/components/ui/tooltip";
 import { SignIn } from "@/features/auth/sign-in";
 import { HomeDashboard } from "@/features/home";
 import { NewRepository } from "@/features/repository/create";
+import { ImportRepository } from "@/features/repository/import";
 import { RepositoryOwnerActions } from "@/features/repository/owner-actions";
 import { PersonalWork } from "@/features/personal-work";
 import { Notifications } from "@/features/notifications";
@@ -174,7 +175,10 @@ export function App() {
   const publicRepositories = url.pathname === "/-/public";
   const organizations = url.pathname === "/-/organizations";
   const newOrganization = url.pathname === "/-/organizations/new";
-  const newRepository = url.pathname === "/-/new";
+  const newRepository =
+    url.pathname === "/-/repositories/new" || url.pathname === "/-/new";
+  const importRepository =
+    url.pathname === "/-/repositories/import" || url.pathname === "/-/import";
   const homeDashboard =
     url.pathname === "/" &&
     !url.searchParams.has("q") &&
@@ -199,6 +203,7 @@ export function App() {
     !organizations &&
     !newOrganization &&
     !newRepository &&
+    !importRepository &&
     !notifications &&
     !myWork &&
     !workSearch &&
@@ -219,6 +224,7 @@ export function App() {
     organizations ||
     newOrganization ||
     newRepository ||
+    importRepository ||
     notifications ||
     myWork ||
     workSearch ||
@@ -491,7 +497,9 @@ export function App() {
                           ? "Projects"
                           : allRepositories ||
                               personalRepositories ||
-                              publicRepositories
+                              publicRepositories ||
+                              newRepository ||
+                              importRepository
                             ? "Repositories"
                             : "Dashboard"
               }
@@ -508,7 +516,9 @@ export function App() {
                           ? `/-/organizations/${projectWorkspace}/projects`
                           : allRepositories ||
                               personalRepositories ||
-                              publicRepositories
+                              publicRepositories ||
+                              newRepository ||
+                              importRepository
                             ? "/-/repositories"
                             : "/"
               }
@@ -605,6 +615,13 @@ export function App() {
                   avatar={currentAvatar}
                   url={url}
                 />
+              ) : importRepository ? (
+                <ImportRepository
+                  key={teamAccount}
+                  session={session.data}
+                  avatar={currentAvatar}
+                  url={url}
+                />
               ) : organizationRoute || organizationHandle ? (
                 organizationRoute?.[2]?.startsWith("/projects") ? (
                   <OrganizationProjects
@@ -671,7 +688,6 @@ export function App() {
                       <RepositoryOwnerActions
                         key={importAccount}
                         account={importAccount}
-                        csrf={session.data.csrf ?? ""}
                         personal={personalRepositories}
                       />
                     )}
