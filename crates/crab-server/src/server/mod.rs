@@ -574,7 +574,11 @@ pub async fn serve(config: Config) -> Result<()> {
                   background.spawn(async move { self::mentions::sweep(mentions).await; Ok(()) });
                   background.spawn(background::sweep_notification_filing(server.clone()));
                   background.spawn(background::sweep_provisioning(server.clone()));
-                  background.spawn(background::sweep_account_audit(server.clone()));
+                  // An unconfigured audit worker returns immediately; supervising
+                  // that completion would stop a healthy no-auth server.
+                  if server.auth.is_some() {
+                      background.spawn(background::sweep_account_audit(server.clone()));
+                  }
                   background.spawn(crate::git_import::mirror::run(server.clone()));
                   if server.email.is_some() {
                       background.spawn(email::run(server.clone()));
