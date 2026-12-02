@@ -9,7 +9,7 @@ Planned November 30, 2026, against ea56146fd17864f0303d2829d71c2fc6fbd2b0ea. Exi
 | 007 | Global Team/Project draft recovery and durable fork commands | 002 | DONE at c9601d0; native RustFS access-loss/export, lost-reply/restart and fresh-nonce accepted |
 | 009 | Pinned import snapshots and unpublished stale-import recovery | 001 | DONE at28da092; fresh single-run RustFS cached/missing-pack recovery, public Crab import, offline retirement/replay and real UI accepted; original failed import inspected read-only; native8843 restored. Original reservation retirement awaits user approval. |
 | 003 | Managed organization enrollment and membership provenance | 001, 002, 007, 009 | PARTIAL; native source authority, durable SCIM continuation and owner recovery UI implemented.72 affected server checks,8 UI units,9 focused browser checks and fresh RustFS provider component pass. Two-process SCIM/restart and protected merge pass on9d0dc2e; Kubernetes acceptance and offline-IdP startup remain open. |
-| 004 | Provisioning diagnostics and credential/security audit | 003 | PARTIAL;004A native/desired diagnostics and exact-target server/UI retry implemented and focused checks pass;004B source-coupled audit remains open |
+| 004 | Provisioning diagnostics and credential/security audit | 003 | PARTIAL;004A native/desired diagnostics and exact-target server/UI retry implemented and focused checks pass;004B1 account CAS outbox/private native export implemented; session/Git/PAT/S3/provider/deploy producers remain open |
 | 008 | Remaining editor/release/administrative UI recovery | 003, 004, 007 | SPECIFIED; receipt/binary contracts require reconciliation |
 | 005 | Exact-candidate Kubernetes failure, restore, upgrade and capacity qualification | 001–004, 007, 008 | SPECIFIED; dependencies open |
 | 006 | Versioned server/UI image and chart, bound qualification receipts | 005 | SPECIFIED; dependencies open |
@@ -35,8 +35,15 @@ OIDC login remains manual.
 004A passes5 new HTTP cases,16 affected projection/journal cases, a fresh RustFS
 component, strict all-targets Clippy, generated contracts,10 UI units,8 browser
 cases, typecheck and production UI build. No broad-suite repetition.
-Next:004B source-coupled security audit,
-008 remaining UI writes,005 operations and006 versioned image/chart. OIDC
+004B1 adds source-CAS account events, reserved independent negative capacity,
+explicit bounded preparation and private native JSON/CSV export. New native/HTTP
+cases3/3, account/source cases6/6, affected SCIM reactivation2/2, credential
+siblings8/8 and fresh RustFS provider1/1 pass; strict all-targets Clippy and
+format pass. Native mTLS/process acceptance is pending. This is partial audit
+coverage; source bytes and permanent event receipts are product persistence,
+not a new verification framework.
+Next:004B session/Git/provider producers,008 remaining UI writes,005 operations
+and006 versioned image/chart. OIDC
 startup still eagerly discovers the issuer; an IdP outage can prevent restart.
 The old provider/IdP/Kind controls and preservation limits remain in HANDOFF.md.
 

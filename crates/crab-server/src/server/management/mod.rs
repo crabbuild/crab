@@ -25,6 +25,7 @@ mod lifecycle;
 mod organizations;
 mod provisioning;
 mod search;
+mod security_audit;
 
 fn admit(server: &Server) -> crate::app::Result<tokio::sync::SemaphorePermit<'_>> {
     if server.cancellation.is_cancelled() {
@@ -41,6 +42,7 @@ fn admit(server: &Server) -> crate::app::Result<tokio::sync::SemaphorePermit<'_>
 pub(crate) fn router(server: Arc<Server>, peers: Router) -> Router {
     Router::new()
         .merge(accounts::routes())
+        .merge(security_audit::routes())
         .merge(search::routes())
         .merge(assignments::routes())
         .merge(directory::routes())
@@ -295,7 +297,9 @@ mod tests {
         };
         assert_eq!(git_request().await.unwrap().status(), StatusCode::OK);
 
-        let private = router(Arc::clone(&h.server), Router::new());
+        let private = router(Arc::clone(&h.server), Router::new()).layer(axum::Extension(
+            axum::extract::ConnectInfo(crate::peer::tls::PeerTlsIdentity::test_identity()),
+        ));
         let suspend = Request::post("/internal/accounts/state")
             .header("content-type", "application/json")
             .body(Body::from(
@@ -313,6 +317,37 @@ mod tests {
         assert_eq!(
             git_request().await.unwrap().status(),
             StatusCode::UNAUTHORIZED
+        );
+        h.drain_account_audit().await;
+        let export = router(Arc::clone(&h.server), Router::new())
+            .oneshot(
+                Request::post("/internal/security-audit/export")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({"filter":{"target":null},"continuation":null}).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(export.status(), StatusCode::OK);
+        let exported: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(export.into_body(), 512 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(exported["entries"].as_array().unwrap().len(), 1);
+        let event = &exported["entries"][0]["event"];
+        assert_eq!(event["target"]["subject"], subject);
+        assert_eq!(event["source"], "account");
+        assert_eq!(
+            event["delta"]["initiator"],
+            json!({"kind":"operator","certificate_sha256":vec![1;32]})
+        );
+        assert_eq!(
+            event["delta"]["change"],
+            json!({"kind":"operator_hold","before":false,"after":true})
         );
         h.close().await;
     }

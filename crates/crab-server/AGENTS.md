@@ -63,6 +63,15 @@ and migration limitations.
    issuance, token ceilings, revocation, and audit.
    `auth/accounts.rs` owns durable suspension revisions, with mutations exposed
    through private `server/management/accounts.rs` and the `accounts` CLI.
+   AccountV2 commits bounded security-event deltas with operator/managed account
+   authority CASes; `auth/accounts/audit.rs` owns explicit legacy preparation,
+   shared bounded discovery and exact-ID/digest acknowledgement. Negative fences
+   do not wait for delivery. `cells/directory/security_audit/` owns the explicitly
+   prepared permanent sink and filter/upper-sequence-bound export. Private
+   `server/management/security_audit.rs` and `cli/security_audit.rs` expose
+   preparation, status, reconciliation and JSON/CSV export. Events currently use
+   `Source::Account`; session/Git/PAT/S3, provider/sign-in and deploy-token audit
+   producers remain separate work, not implied by this account slice.
    `auth/scim/` owns the bearer-only user directory and its durable pending
    change. Reconciliation applies managed state through the same account
    revision authority while preserving independent operator holds.

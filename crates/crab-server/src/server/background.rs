@@ -122,6 +122,26 @@ pub(super) async fn sweep_provisioning(server: Arc<Server>) -> Result<()> {
     }
 }
 
+pub(super) async fn sweep_account_audit(server: Arc<Server>) -> Result<()> {
+    let (Some(auth), Some(cells)) = (&server.auth, server.cells()) else {
+        return Ok(());
+    };
+    loop {
+        tokio::select! {
+            () = server.cancellation.cancelled() => return Ok(()),
+            () = tokio::time::sleep(Duration::from_secs(1)) => {}
+        }
+        // Audit delivery must progress even while an unrelated provisioning
+        // target is unavailable. Its own provider stream advances after failures.
+        tokio::select! {
+            () = server.cancellation.cancelled() => return Ok(()),
+            result = auth.reconcile_account_audit(cells.as_ref()) => if let Err(error) = result {
+                tracing::warn!(error = ?error, "account security audit sweep will retry");
+            }
+        }
+    }
+}
+
 struct ProjectionSweepState {
     source_token: String,
     next_attempt: Instant,

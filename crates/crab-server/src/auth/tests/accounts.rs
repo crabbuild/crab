@@ -59,6 +59,7 @@ async fn managed_proof_never_acknowledges_a_different_lifecycle_revision() {
         .await,
         Err(AuthError::AccountChanged)
     ));
+    super::drain_account_audit(&auth).await;
     auth.apply_managed(
         "managed",
         Managed {
@@ -92,9 +93,10 @@ async fn exact_managed_application_preserves_an_independent_operator_hold() {
         object_store::memory::InMemory::new(),
     )));
     let held = auth
-        .set_account_suspended("managed", 0, true)
+        .set_account_suspended([1; 32], "managed", 0, true)
         .await
         .unwrap();
+    super::drain_account_audit(&auth).await;
     let proof = auth
         .apply_managed(
             "managed",

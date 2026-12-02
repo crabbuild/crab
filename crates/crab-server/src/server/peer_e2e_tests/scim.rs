@@ -3,24 +3,23 @@ use reqwest::{Client, Method};
 use serde_json::{Value, json};
 
 use super::process::{
-    ProcessFixture, get_session, git, git_authenticated, login, provision, run, stop,
+    ProcessFixture, get_session, git, git_authenticated, login, provision, run, scim_response, stop,
 };
 use crate::tests::http::TEST_SCIM_TOKEN;
 
 const REPO: &str = "/api/repos/team/private/refs";
 
 async fn set_active(client: &Client, origin: &str, user: &str, active: bool) {
-    let response: Value = client
+    let request = client
         .patch(format!("{origin}/scim/v2/Users/{user}"))
         .bearer_auth(TEST_SCIM_TOKEN)
         .header(header::CONTENT_TYPE, "application/scim+json")
         .json(&json!({
             "schemas": ["urn:ietf:params:scim:api:messages:2.0:PatchOp"],
             "Operations": [{"op":"replace", "path":"active", "value":active}],
-        }))
-        .send()
+        }));
+    let response: Value = scim_response(request)
         .await
-        .unwrap()
         .error_for_status()
         .unwrap()
         .json()
@@ -111,6 +110,7 @@ async fn rustfs_scim_revocation_reaches_both_serving_processes_and_survives_rest
         .command(&fixture.first)
         .args(["cells", "initialize-directory"]))
     .await;
+    fixture.prepare_account_audit(&fixture.first).await;
     let second_process = fixture.start(&fixture.second).await;
     provision(client, origin_a, "alice-id").await;
     let bob_id = provision(client, origin_a, "bob-id").await;

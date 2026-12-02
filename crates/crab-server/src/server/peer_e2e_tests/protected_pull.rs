@@ -146,6 +146,7 @@ async fn rustfs_protected_pull_enforces_exact_review_and_app_check_then_recovers
         .command(first)
         .args(["cells", "initialize-directory"]))
     .await;
+    fixture.prepare_account_audit(first).await;
     for subject in ["alice-id", "bob-id"] {
         provision(client, a, subject).await;
     }

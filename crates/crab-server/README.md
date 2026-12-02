@@ -608,6 +608,31 @@ makes them outdated. New-side suggestions use the existing exact-head
 `/contents` mutation, so applying one creates the normal Git commit and keeps
 branch/blob conflicts authoritative.
 
+### Account security audit preparation
+
+Stop old account writers before this persistent-format upgrade. Initialize/migrate
+Directory, then run `cells prepare-security-audit` and
+`accounts prepare-security-audit` through private mTLS management. The latter
+converts legacy account objects in restartable eight-record frames, preserving
+revision and independent operator/managed holds. It creates no historical events
+and cannot recover qualified identities from old hashed keys. Such records remain
+unbound until a future qualified mutation binds the same object. Serving reads
+accept only AccountV2; they do not migrate legacy records.
+
+Operator hold and managed lifecycle changes retain compact security events in the
+same account CAS as the credential fence. Background reconciliation publishes them
+to the explicitly prepared Directory sink. A negative change succeeds even during
+an audit outage; a positive change waits while earlier events remain pending.
+Private mutation replies distinguish committed `state` from `audit_delivery`.
+Run `accounts security-audit-status`, `accounts reconcile-security-audit` (one
+bounded frame), or `cells security-audit-status` to inspect preparation/delivery.
+`cells export-security-audit` streams every page as JSON; `--csv` protects formula
+cells, and paired `--issuer`/`--subject` flags filter an exact qualified target.
+The export captures a recorded-sequence bound, so later outbox deliveries belong
+to a subsequent export. The scope currently covers account-state events only;
+session/Git/PAT/S3 issuance, provider logout, sign-in outcomes and deploy-token
+events remain separate work. New provider/process qualification is still required.
+
 ## SSO and repository access
 
 Browser login supports a generic OpenID Connect provider. Configure a dedicated

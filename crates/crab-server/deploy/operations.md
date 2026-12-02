@@ -136,6 +136,16 @@ present. If a directory was expired, verify a version-selected recovery in an
 isolated root. After restoring an older root, reconcile account state and
 group membership with the IdP and verify revoked credentials fail before
 reopening public ingress.
+Account security events in AccountV2 and preparation state under
+`auth/security-audit/` are persistent: exclude them from auth-prefix TTL rules.
+Retain the Directory security-event rows and permanent receipts in full-root
+backups. Source deltas may be cleared only after the same event ID and digest are
+acknowledged; never purge account objects to clear a delivery backlog. Stop all
+old writers, prepare Directory and AccountV2 explicitly before reopening ingress,
+and verify sink export plus credential denial before resuming ordinary operation.
+The account upgrade preserves revision0 and independent holds without creating
+historical events; already-written AccountV2 is not readable by old binaries.
+
 Logout replay records live separately under `.crab/http-server/v1/logout-replays/`;
 retain them through their signed expiry and collect them with an expiry-aware job.
 Keep the state key stable across replicas and process replacement. Rotate peer

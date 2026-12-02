@@ -56,7 +56,7 @@ async fn expired_sessions_are_rejected_and_https_cookies_cannot_be_shadowed() {
     assert!(cookie_value(&headers, "__Host-crab_session").is_none());
 }
 
-fn shared_auth(store: Store) -> Authentication {
+pub(in crate::auth) fn shared_auth(store: Store) -> Authentication {
     let config = OidcConfig {
         provider: AuthProvider::Oidc,
         issuer: openidconnect::IssuerUrl::new("https://id.example".into()).unwrap(),
@@ -92,6 +92,8 @@ fn shared_auth(store: Store) -> Authentication {
             prefix: "root/.crab/http-server/v1/auth".into(),
             account_prefix: "root/.crab/http-server/v1/accounts".into(),
             require_provisioning: false,
+            account_audit_scan: Arc::default(),
+            account_audit_preparation_scan: Arc::default(),
             pending_checks: Arc::default(),
         },
         cursor_key: [7; 32],
@@ -358,7 +360,7 @@ async fn reactivation_requires_new_sessions_on_every_replica() {
     assert!(replica.load_session(session_key).await.is_some());
 
     let suspended = operator
-        .set_account_suspended("alice", 0, true)
+        .set_account_suspended([1; 32], "alice", 0, true)
         .await
         .unwrap();
     assert!(replica.load_session(session_key).await.is_none());
@@ -369,12 +371,15 @@ async fn reactivation_requires_new_sessions_on_every_replica() {
         Err(AuthError::Suspended)
     ));
     assert!(matches!(
-        replica.set_account_suspended("alice", 0, false).await,
+        replica
+            .set_account_suspended([1; 32], "alice", 0, false)
+            .await,
         Err(AuthError::AccountChanged)
     ));
 
+    drain_account_audit(&replica).await;
     replica
-        .set_account_suspended("alice", suspended.revision, false)
+        .set_account_suspended([1; 32], "alice", suspended.revision, false)
         .await
         .unwrap();
     let restarted = shared_auth(store);
@@ -411,7 +416,7 @@ async fn suspended_accounts_lose_mention_group_evidence() {
     );
 
     operator
-        .set_account_suspended("alice", 0, true)
+        .set_account_suspended([1; 32], "alice", 0, true)
         .await
         .unwrap();
     assert!(
@@ -659,4 +664,46 @@ async fn session_creation_racing_logout_never_leaves_an_unindexed_parent() {
         }
         auth.remove_session(session.session_key).await.unwrap();
     }
+}
+
+pub(in crate::auth) async fn drain_account_audit(auth: &Authentication) {
+    use crate::cells::{Address, directory::security_audit, runtime};
+    let temp = tempfile::tempdir().unwrap();
+    let node = runtime::test_node(temp.path(), "127.0.0.1:8788".parse().unwrap()).await;
+    let result = async {
+        node.client.initialize(Address::Directory).await?;
+        node.client
+            .command::<security_audit::Prepare>(
+                Address::Directory,
+                crate::app::mutation_identity().map_err(crate::cells::Error::sdk)?,
+                (),
+            )
+            .await?;
+        for _ in 0..100 {
+            let progress = auth
+                .reconcile_account_audit(&node.client)
+                .await
+                .map_err(crate::cells::Error::sdk)?;
+            if progress.failed != 0 {
+                return Err(crate::cells::Error::Invalid(
+                    "account audit fixture could not deliver",
+                ));
+            }
+            if progress.sweep_complete && progress.acknowledged == 0 {
+                return Ok(());
+            }
+        }
+        Err(crate::cells::Error::Invalid(
+            "account audit fixture did not drain",
+        ))
+    }
+    .await;
+    runtime::finish_shutdown(
+        node.node
+            .shutdown(cellar::sdk::ShutdownMode::Preserve)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    result.unwrap();
 }

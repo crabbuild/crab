@@ -13,6 +13,7 @@ const MAX_VERSION: u64 = 9_007_199_254_740_991;
 const COLUMNS: &str = "p.id, p.handle, p.name, p.version, p.created_at_ms, p.updated_at_ms";
 
 mod accounts;
+pub(crate) mod security_audit;
 pub(crate) use accounts::RegisterAccounts;
 pub(crate) mod avatar;
 mod migration;
@@ -235,6 +236,8 @@ pub(in crate::cells) fn dispatch_read(
     input: Value,
 ) -> Result<Value> {
     match id {
+        security_audit::GetStatus::ID => invoke_read::<security_audit::GetStatus>(context, input),
+        security_audit::Export::ID => invoke_read::<security_audit::Export>(context, input),
         <AccountsExist as Read>::ID => invoke_read::<AccountsExist>(context, input),
         <LookupAccounts as Read>::ID => invoke_read::<LookupAccounts>(context, input),
         <LookupProfiles as Read>::ID => invoke_read::<LookupProfiles>(context, input),
@@ -299,6 +302,8 @@ pub(in crate::cells) fn dispatch_mutation(
     input: Value,
 ) -> Result<MutationResult<Value>> {
     match id {
+        security_audit::Prepare::ID => invoke_mutation::<security_audit::Prepare>(context, input),
+        security_audit::Append::ID => invoke_mutation::<security_audit::Append>(context, input),
         #[cfg(test)]
         migration::tests::SeedVersionOne::ID => {
             invoke_mutation::<migration::tests::SeedVersionOne>(context, input)

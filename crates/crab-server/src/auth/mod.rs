@@ -188,6 +188,8 @@ struct AuthState {
     prefix: String,
     account_prefix: String,
     require_provisioning: bool,
+    account_audit_scan: Arc<Mutex<accounts::AccountAuditScan>>,
+    account_audit_preparation_scan: Arc<Mutex<accounts::AccountAuditScan>>,
     pending_checks: Arc<Mutex<HashMap<Key, futures_util::future::WeakShared<SessionCheck>>>>,
 }
 
@@ -301,6 +303,8 @@ impl Authentication {
             prefix: root.path(".crab/http-server/v1/auth").to_string(),
             account_prefix: root.path(".crab/http-server/v1/accounts").to_string(),
             require_provisioning: scim_key.is_some(),
+            account_audit_scan: Arc::default(),
+            account_audit_preparation_scan: Arc::default(),
             pending_checks: Arc::default(),
         };
         let secret = config

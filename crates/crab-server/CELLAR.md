@@ -17,6 +17,20 @@ only the database position already uploaded to object storage.
 Update and drain all peers together; mixed Cellar runtime versions and rollback
 against state written by 0.1.2 are not qualified.
 
+## Account security event persistence
+
+Private Directory preparation installs the independent security-audit module;
+ordinary reads/appends never install schema. Permanent event IDs and canonical
+body digests deduplicate append independently of expiring transport receipts.
+Sequence allocation and event/receipt persistence share the native transaction.
+The envelope explicitly identifies `source: account`; delta revisions belong to
+that source's authority, independently of recording order.
+Exports bind their filters and captured recorded-sequence bound across pages.
+AccountV2 authority CASes retain bounded deltas until an exact sink acknowledgement
+is conditionally cleared. Negative account fences do not require a live Directory.
+This currently covers account operator/managed state changes, not other credential
+producers. Fresh provider/process/restore qualification remains open for this slice.
+
 ## Execution and persistence
 
 Production startup opens separate native storage transports for ordinary work

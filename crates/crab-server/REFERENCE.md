@@ -2719,6 +2719,42 @@ revision stay invalid after reactivation. See [the operations runbook](deploy/op
 
 `GET /api/session` returns the current account and CSRF token to the same-origin frontend. Anonymous repository APIs return HTTP 401. No cloud credential reaches the browser.
 
+### Private account security events
+
+`POST /internal/security-audit` explicitly prepares the version1 Directory sink;
+`GET` reports missing/ready and the highest recorded sequence. It does not change
+the base Directory format or reconstruct earlier events.
+`GET/POST /internal/accounts/security-audit` inspects/prepares AccountV2.
+Preparation is private, bounded and resumable after draining old writers. Only
+preparation decodes the legacy shape; opaque legacy identities remain unbound
+without an outbox until a future qualified CAS verifies the key and binds them.
+
+The account CAS stores at most three compact deltas: one pending positive change
+and reserved independent operator-suspension and managed-inactivity changes.
+Same-activity SCIM version advancement preserves the existing managed proof and
+adds no lifecycle event. AccountState remains the credential authority projection;
+audit metadata does not participate in equality or credential verification.
+Operator attribution uses only the verified management client-certificate SHA256;
+provisioning attribution refers to the event target's authenticated issuer.
+
+The envelope's typed `source` is currently `account`; its delta revisions are
+account lifecycle authority revisions, separate from the sink's recorded sequence.
+JSON and CSV exports include this source. The sink permanently binds opaque event
+UUID + canonical typed-body digest to a recorded sequence. Source removal requires exact UUID/digest acknowledgement in
+an ETag CAS. Reply loss reuses the original sink sequence. Background account
+scans retain a streaming iterator between eight-object frames, advance past
+failed objects and start a new exhaustive sweep after restart, without assuming
+provider listing order. `POST /internal/accounts/security-audit/reconcile` attempts
+one independent bounded frame; it does not claim that the whole namespace drained.
+
+`POST /internal/security-audit/export` accepts `{filter:{target:null|{issuer,subject}},
+continuation:null|{filter,through,after}}`. Each continuation binds the exact filter
+and captured upper sequence. A native page scans at most12 rows and512KiB; selective
+filters may yield empty entries with an advancing continuation. CLI
+`cells export-security-audit [--issuer ISSUER --subject SUBJECT] [--csv]` follows all
+pages, streaming JSON or formula-protected CSV. Both routes remain private management;
+organization owners receive no global-account audit access.
+
 ### Provision users with SCIM
 
 Crab can require SCIM provisioning for the configured OIDC issuer. Upgrade

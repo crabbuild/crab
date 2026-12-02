@@ -84,3 +84,14 @@ UUIDs in deploy-token discovery; restoration expiry is not physical purge proof.
 Use verified private TLS identity, exhaustive unordered-source scans and bounded
 round-robin source kinds. No new per-file evidence framework. StageB source edits
 wait for StageA acceptance and the coordinated Cargo/UI freeze to end.
+
+## Account slice implementation
+
+004B1 implements account operator/managed source-CAS outboxes, three bounded
+slots reserving both independent negative authorities, private explicit legacy
+preparation, fair retained discovery, permanent native ID/digest receipts and
+captured-sequence JSON/CSV export. Production management installs verified
+PeerTlsIdentity; no new public global-audit authority. Focused source/native/HTTP
+checks, credential siblings, fresh RustFS provider, strict Clippy and formatting
+pass. Actual mTLS/process acceptance remains pending. Session/Git/provider,
+PAT/S3, Flow and deploy-token producers remain open; do not mark StageB complete.

@@ -224,8 +224,12 @@ async fn a_revoked_shared_result_cannot_delete_newer_session_state() {
 async fn consent_capture_does_not_borrow_a_revision_after_reactivation() {
     let Fixture { auth, session, .. } = fixture(0).await;
     assert_eq!(auth.verified_account_revision(&session).await, Some(0));
-    let disabled = auth.set_account_suspended("alice", 0, true).await.unwrap();
-    auth.set_account_suspended("alice", disabled.revision, false)
+    let disabled = auth
+        .set_account_suspended([1; 32], "alice", 0, true)
+        .await
+        .unwrap();
+    super::drain_account_audit(&auth).await;
+    auth.set_account_suspended([1; 32], "alice", disabled.revision, false)
         .await
         .unwrap();
     assert_eq!(auth.verified_account_revision(&session).await, None);

@@ -192,6 +192,29 @@ impl Harness {
             ));
     }
 
+    pub(crate) async fn drain_account_audit(&self) {
+        use crate::cells::{Address, directory::security_audit};
+        let cells = self.server.cells().unwrap();
+        cells.initialize(Address::Directory).await.unwrap();
+        cells
+            .command::<security_audit::Prepare>(
+                Address::Directory,
+                crate::app::mutation_identity().unwrap(),
+                (),
+            )
+            .await
+            .unwrap();
+        let auth = self.server.auth.as_ref().unwrap();
+        for _ in 0..100 {
+            let progress = auth.reconcile_account_audit(cells.as_ref()).await.unwrap();
+            assert_eq!(progress.failed, 0);
+            if progress.sweep_complete && progress.acknowledged == 0 {
+                return;
+            }
+        }
+        panic!("account security audit fixture did not drain");
+    }
+
     pub(crate) async fn initialize_directory(&self) {
         self.server
             .cells()

@@ -18,6 +18,7 @@ mod import_recovery;
 mod lifecycle;
 mod provisioning;
 mod repository_upgrade;
+mod security_audit;
 mod setup;
 mod teams;
 
@@ -120,6 +121,12 @@ enum ProvisioningCommand {
 
 #[derive(Subcommand)]
 enum AccountCommand {
+    /// Inspect explicit account security-event preparation.
+    SecurityAuditStatus,
+    /// Convert legacy account records after stopping old writers.
+    PrepareSecurityAudit,
+    /// Attempt one bounded account outbox reconciliation frame.
+    ReconcileSecurityAudit,
     /// Inspect suspension state for a subject from the configured identity provider.
     Status {
         #[arg(long)]
@@ -163,6 +170,19 @@ enum CellsCommand {
     InitializeDirectory,
     /// Print the shared Directory schema and migration state.
     DirectoryStatus,
+    /// Inspect the private permanent security-event sink.
+    SecurityAuditStatus,
+    /// Prepare the private security-event sink without historical events.
+    PrepareSecurityAudit,
+    /// Stream a captured security-event export through private management.
+    ExportSecurityAudit {
+        #[arg(long, requires = "subject")]
+        issuer: Option<String>,
+        #[arg(long, requires = "issuer")]
+        subject: Option<String>,
+        #[arg(long)]
+        csv: bool,
+    },
     /// Explicitly migrate the shared Directory in restartable bounded batches.
     MigrateDirectory,
     /// Register stable private account identities without creating public profiles or grants.
@@ -556,6 +576,17 @@ async fn cells(config: &crab_server::Config, command: CellsCommand) -> crab_serv
         CellsCommand::PrepareReviewState { owner, name } => {
             lifecycle::prepare(config, &owner, &name, lifecycle::Scope::Review).await?
         }
+        CellsCommand::ExportSecurityAudit {
+            issuer,
+            subject,
+            csv,
+        } => return security_audit::export(config, issuer, subject, csv).await,
+        CellsCommand::SecurityAuditStatus => {
+            management_body(config, "/internal/security-audit").await?
+        }
+        CellsCommand::PrepareSecurityAudit => {
+            security_audit::post(config, "/internal/security-audit").await?
+        }
         CellsCommand::DirectoryStatus => management_body(config, "/internal/directory").await?,
         CellsCommand::MigrateDirectory => migrate_directory(config).await?,
         CellsCommand::RegisterAccounts { identities_file } => {
@@ -664,6 +695,28 @@ async fn accounts(
     command: AccountCommand,
 ) -> crab_server::Result<()> {
     let (path, input) = match command {
+        AccountCommand::SecurityAuditStatus => {
+            println!(
+                "{}",
+                String::from_utf8_lossy(
+                    &management_body(config, "/internal/accounts/security-audit").await?
+                )
+            );
+            return Ok(());
+        }
+        AccountCommand::PrepareSecurityAudit => {
+            return security_audit::prepare_accounts(config).await;
+        }
+        AccountCommand::ReconcileSecurityAudit => {
+            println!(
+                "{}",
+                String::from_utf8_lossy(
+                    &security_audit::post(config, "/internal/accounts/security-audit/reconcile")
+                        .await?
+                )
+            );
+            return Ok(());
+        }
         AccountCommand::Status { subject } => (
             "/internal/accounts/status",
             serde_json::json!({"subject": subject}),

@@ -293,7 +293,7 @@ async fn stale_target_and_cross_organization_retry_cannot_rebase_onto_current_wo
     // Account fencing invalidates the session before a saved retry can act.
     let auth = f.h.server.auth.as_ref().unwrap();
     let revision = auth.account_state("alice-id").await.unwrap().revision;
-    auth.set_account_suspended("alice-id", revision, true)
+    auth.set_account_suspended([1; 32], "alice-id", revision, true)
         .await
         .unwrap();
     let denied = retry(&f, selected).await;

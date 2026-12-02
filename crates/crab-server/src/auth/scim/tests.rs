@@ -143,6 +143,7 @@ async fn only_managed_active_subjects_can_sign_in_and_deactivation_retires_crede
     assert!(replica.load_git_token(key).await.is_none());
     assert_sign_in_blocked(&h).await;
 
+    h.drain_account_audit().await;
     let enabled = patch(
         &h,
         &path,
@@ -163,10 +164,13 @@ async fn only_managed_active_subjects_can_sign_in_and_deactivation_retires_crede
 
     let auth = h.server.auth.as_ref().unwrap();
     let revision = auth.account_state("alice-id").await.unwrap().revision;
-    auth.set_account_suspended("alice-id", revision, true)
+    auth.set_account_suspended([1; 32], "alice-id", revision, true)
         .await
         .unwrap();
     for active in [false, true] {
+        if active {
+            h.drain_account_audit().await;
+        }
         assert_eq!(
             patch(
                 &h,
@@ -277,6 +281,7 @@ async fn directory_authentication_and_identity_round_trip_bind_exact_subject() {
     assert_eq!(deleted.status(), StatusCode::NO_CONTENT);
     let read = request(&h, Method::GET, &path).send().await.unwrap();
     assert_eq!(read.status(), StatusCode::NOT_FOUND);
+    h.drain_account_audit().await;
     let rejoined = create(&h, "alice-id", "alice2@example.test")
         .await
         .error_for_status()

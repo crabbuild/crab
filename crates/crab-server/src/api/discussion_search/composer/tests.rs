@@ -139,9 +139,13 @@ async fn mentions_include_group_only_profiles_with_live_signed_grants() {
     .await;
     assert_eq!(h.json(&by_handle, &alice).await, expected);
     let auth = h.server.auth.as_ref().unwrap();
-    let suspended = auth.set_account_suspended("bob-id", 0, true).await.unwrap();
+    let suspended = auth
+        .set_account_suspended([1; 32], "bob-id", 0, true)
+        .await
+        .unwrap();
     assert_eq!(h.json(&by_handle, &alice).await, json!({"items":[]}));
-    auth.set_account_suspended("bob-id", suspended.revision, false)
+    h.drain_account_audit().await;
+    auth.set_account_suspended([1; 32], "bob-id", suspended.revision, false)
         .await
         .unwrap();
     assert_eq!(h.json(&by_handle, &alice).await, json!({"items":[]}));

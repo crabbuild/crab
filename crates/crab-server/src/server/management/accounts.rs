@@ -7,13 +7,14 @@ use std::sync::Arc;
 
 use axum::{
     Json, Router,
-    extract::{DefaultBodyLimit, State},
+    extract::{ConnectInfo, DefaultBodyLimit, State},
     response::{IntoResponse, Response},
     routing::post,
 };
 use serde::Deserialize;
 
 use crate::{app::Error, auth::AccountState, server::Server};
+use serde_json::{Value, json};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -53,15 +54,27 @@ async fn status(
 
 async fn change(
     State(server): State<Arc<Server>>,
+    ConnectInfo(peer): ConnectInfo<crate::peer::tls::PeerTlsIdentity>,
     Json(input): Json<Change>,
-) -> Result<Json<AccountState>, Response> {
+) -> Result<Json<Value>, Response> {
     let _permit = super::admit(&server).map_err(IntoResponse::into_response)?;
     let auth = server
         .auth
         .as_ref()
         .ok_or_else(|| Error::Invalid("Sign-in is not configured").into_response())?;
-    auth.set_account_suspended(&input.subject, input.expected_revision, input.suspended)
+    let state = auth
+        .set_account_suspended(
+            peer.certificate(),
+            &input.subject,
+            input.expected_revision,
+            input.suspended,
+        )
         .await
-        .map(Json)
-        .map_err(IntoResponse::into_response)
+        .map_err(IntoResponse::into_response)?;
+    // Delivery failure cannot undo an acknowledged account fence. The source
+    // retains its event until the independent background append is acknowledged.
+    let pending = auth.account_audit_pending(&input.subject).await.ok();
+    Ok(Json(
+        json!({"state":state,"audit_delivery":{"pending":pending}}),
+    ))
 }

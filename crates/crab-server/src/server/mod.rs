@@ -449,9 +449,12 @@ pub async fn serve(config: Config) -> Result<()> {
     let management = management::router(server.clone(), incoming);
     let stopped = management_shutdown.clone();
     let mut management_task = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
-        axum::serve(tls.listener(management_listener), management)
-            .with_graceful_shutdown(stopped.cancelled_owned())
-            .await
+        axum::serve(
+            tls.listener(management_listener),
+            management.into_make_service_with_connect_info::<crate::peer::tls::PeerTlsIdentity>(),
+        )
+        .with_graceful_shutdown(stopped.cancelled_owned())
+        .await
     }));
     // The hosted gateway owns its listeners, limits, and drain. This
     // lifecycle starts it, stops when it fails, and awaits its drain.
@@ -521,6 +524,7 @@ pub async fn serve(config: Config) -> Result<()> {
                   background.spawn(async move { self::mentions::sweep(mentions).await; Ok(()) });
                   background.spawn(background::sweep_notification_filing(server.clone()));
                   background.spawn(background::sweep_provisioning(server.clone()));
+                  background.spawn(background::sweep_account_audit(server.clone()));
                   background.spawn(crate::git_import::mirror::run(server.clone()));
                   if server.email.is_some() {
                       background.spawn(email::run(server.clone()));

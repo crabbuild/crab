@@ -126,7 +126,7 @@ async fn rustfs_enrollment_disable_and_exact_consent_replay_preserve_revocation(
     );
     assert!(persisted.groups[&group].work.is_none());
     let before_account = store
-        .get_with_etag_bounded(&account_path, 1024)
+        .get_with_etag_bounded(&account_path, 64 * 1024)
         .await
         .unwrap();
     let independent_catalog = CatalogStore::new(StorageRoot::memory(store.clone(), ""));
@@ -212,7 +212,7 @@ async fn rustfs_enrollment_disable_and_exact_consent_replay_preserve_revocation(
     assert_ne!(after_snapshot.1, before_snapshot.1);
     assert_ne!(after_snapshot.0, before_snapshot.0);
     let after_account = store
-        .get_with_etag_bounded(&account_path, 1024)
+        .get_with_etag_bounded(&account_path, 64 * 1024)
         .await
         .unwrap();
     assert_ne!(after_account.1, before_account.1);
@@ -245,7 +245,7 @@ async fn rustfs_enrollment_disable_and_exact_consent_replay_preserve_revocation(
     );
     assert_eq!(
         store
-            .get_with_etag_bounded(&account_path, 1024)
+            .get_with_etag_bounded(&account_path, 64 * 1024)
             .await
             .unwrap(),
         after_account

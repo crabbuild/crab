@@ -1,0 +1,178 @@
+use super::management_request;
+use crab_server::{Config, Error, Result};
+use serde_json::{Value, json};
+use std::io::Write;
+
+pub(super) async fn post(config: &Config, path: &str) -> Result<Vec<u8>> {
+    Ok(
+        management_request(config, reqwest::Method::POST, path, None)
+            .await?
+            .bytes()
+            .await
+            .map_err(|source| Error::Healthcheck { source })?
+            .to_vec(),
+    )
+}
+pub(super) async fn prepare_accounts(config: &Config) -> Result<()> {
+    loop {
+        let bytes = post(config, "/internal/accounts/security-audit").await?;
+        let value: Value = serde_json::from_slice(&bytes)?;
+        match value["state"].as_str() {
+            Some("ready") => {
+                println!("{}", serde_json::to_string(&value)?);
+                return Ok(());
+            }
+            Some("preparing") => (),
+            _ => {
+                return Err(Error::Config(
+                    "Account security audit preparation returned an invalid state",
+                ));
+            }
+        }
+    }
+}
+fn csv_cell(value: &str) -> String {
+    // Quoting alone does not stop spreadsheet formula evaluation. This includes
+    // identities beginning with whitespace before a formula sigil.
+    let formula = value.trim_start().starts_with(['=', '+', '-', '@'])
+        || value.starts_with(['\t', '\r', '\n']);
+    let escaped = value.replace('"', "\"\"");
+    format!("\"{}{escaped}\"", if formula { "'" } else { "" })
+}
+pub(super) async fn export(
+    config: &Config,
+    issuer: Option<String>,
+    subject: Option<String>,
+    csv: bool,
+) -> Result<()> {
+    let target = match (issuer, subject) {
+        (None, None) => Value::Null,
+        (Some(issuer), Some(subject)) => json!({"issuer":issuer,"subject":subject}),
+        _ => {
+            return Err(Error::Config(
+                "Security audit filtering requires both issuer and subject",
+            ));
+        }
+    };
+    let filter = json!({"target":target});
+    let mut continuation = Value::Null;
+    let mut through = None;
+    let mut after = 0;
+    let mut output = std::io::stdout().lock();
+    let mut first = true;
+    if csv {
+        writeln!(
+            output,
+            "sequence,recorded_at_ms,event_id,source,issuer,subject,initiator,change,previous_revision,revision"
+        )?;
+    } else {
+        write!(output, "[")?;
+    }
+    loop {
+        let input = json!({"filter":filter,"continuation":continuation});
+        let body = management_request(
+            config,
+            reqwest::Method::POST,
+            "/internal/security-audit/export",
+            Some(&input),
+        )
+        .await?
+        .bytes()
+        .await
+        .map_err(|source| Error::Healthcheck { source })?;
+        let page: Value = serde_json::from_slice(&body)?;
+        let observed = page["through"]
+            .as_u64()
+            .ok_or(Error::Config("Security audit export bound is invalid"))?;
+        if through.is_some_and(|old| old != observed) {
+            return Err(Error::Config("Security audit export bound changed"));
+        }
+        through = Some(observed);
+        let entries = page["entries"]
+            .as_array()
+            .ok_or(Error::Config("Security audit export entries are invalid"))?;
+        for entry in entries {
+            if csv {
+                let event = &entry["event"];
+                let delta = &event["delta"];
+                let cells = [
+                    entry["sequence"].to_string(),
+                    entry["recorded_at_ms"].to_string(),
+                    delta["id"]
+                        .as_str()
+                        .ok_or(Error::Config("Security audit export identity is invalid"))?
+                        .to_owned(),
+                    event["source"]
+                        .as_str()
+                        .ok_or(Error::Config("Security audit export source is invalid"))?
+                        .to_owned(),
+                    event["target"]["issuer"]
+                        .as_str()
+                        .ok_or(Error::Config("Security audit export identity is invalid"))?
+                        .to_owned(),
+                    event["target"]["subject"]
+                        .as_str()
+                        .ok_or(Error::Config("Security audit export identity is invalid"))?
+                        .to_owned(),
+                    serde_json::to_string(&delta["initiator"])?,
+                    serde_json::to_string(&delta["change"])?,
+                    delta["previous_revision"].to_string(),
+                    delta["revision"].to_string(),
+                ];
+                let line = cells
+                    .iter()
+                    .map(|value| csv_cell(value))
+                    .collect::<Vec<_>>()
+                    .join(",");
+                writeln!(output, "{line}")?;
+            } else {
+                if !first {
+                    write!(output, ",")?;
+                }
+                serde_json::to_writer(&mut output, entry)?;
+                first = false;
+            }
+        }
+        let next = page.get("next").ok_or(Error::Config(
+            "Security audit export continuation is missing",
+        ))?;
+        if next.is_null() {
+            break;
+        }
+        let position = next["after"]
+            .as_u64()
+            .ok_or(Error::Config("Security audit export position is invalid"))?;
+        if next["filter"] != filter
+            || next["through"].as_u64() != through
+            || position <= after
+            || position > observed
+        {
+            return Err(Error::Config("Security audit export continuation changed"));
+        }
+        after = position;
+        continuation = next.clone();
+    }
+    if !csv {
+        writeln!(output, "]")?;
+    }
+    output.flush()?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn csv_identities_cannot_be_spreadsheet_formulas() {
+        for value in [
+            "=cmd()", "+1", "-1", "@SUM(A1)", "  =cmd()", "\tvalue", "\rvalue", "\nvalue",
+        ] {
+            assert!(csv_cell(value).starts_with("\"'"), "{value:?}");
+        }
+        assert_eq!(
+            csv_cell("Alice, \"Reviewer\""),
+            "\"Alice, \"\"Reviewer\"\"\""
+        );
+        assert_eq!(csv_cell("😀"), "\"😀\"");
+    }
+}

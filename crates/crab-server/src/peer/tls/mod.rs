@@ -224,12 +224,19 @@ pub(crate) struct PeerTlsIdentity {
     public_key: [u8; 32],
 }
 
-#[cfg(test)]
 impl PeerTlsIdentity {
+    #[cfg(test)]
+    pub(crate) const fn test_identity() -> Self {
+        Self {
+            certificate: [1; 32],
+            public_key: [2; 32],
+        }
+    }
     pub(crate) const fn certificate(&self) -> [u8; 32] {
         self.certificate
     }
 
+    #[cfg(test)]
     pub(crate) const fn public_key(&self) -> [u8; 32] {
         self.public_key
     }

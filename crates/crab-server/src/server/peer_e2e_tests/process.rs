@@ -8,7 +8,7 @@ use std::{
 
 use axum::http::{StatusCode, header};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use reqwest::Client;
+use reqwest::{Client, RequestBuilder, Response};
 use serde_json::{Value, json};
 use tokio::process::{Child, Command};
 use tokio_util::task::AbortOnDropHandle;
@@ -162,6 +162,17 @@ scim_token_file = {scim_key:?}
         start(&self.binary, &replica.config, &self.client, &replica.origin).await
     }
 
+    pub(super) async fn prepare_account_audit(&self, replica: &Replica) {
+        run(self
+            .command(replica)
+            .args(["cells", "prepare-security-audit"]))
+        .await;
+        run(self
+            .command(replica)
+            .args(["accounts", "prepare-security-audit"]))
+        .await;
+    }
+
     pub(super) async fn handoff(&self, replica: &Replica, process: Child) {
         let endpoint = format!("https://{}", replica.management).parse().unwrap();
         let tls = self.tls.config(endpoint);
@@ -267,18 +278,42 @@ async fn wait(mut process: Child) {
     );
 }
 
+pub(super) async fn scim_response(request: RequestBuilder) -> Response {
+    // Positive provisioning can wait for an earlier audit delta to drain. Retry
+    // the same frozen HTTP body only on SCIM's explicit unavailable response.
+    tokio::time::timeout(Duration::from_secs(60), async {
+        for attempt in 0..8 {
+            let response = request.try_clone().unwrap().send().await.unwrap();
+            if response.status() != StatusCode::SERVICE_UNAVAILABLE || attempt == 7 {
+                return response;
+            }
+            let seconds = response
+                .headers()
+                .get(header::RETRY_AFTER)
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .parse::<u64>()
+                .unwrap();
+            tokio::time::sleep(Duration::from_secs(seconds)).await;
+        }
+        unreachable!("bounded SCIM retry returned its final response")
+    })
+    .await
+    .unwrap()
+}
+
 pub(super) async fn provision(client: &Client, origin: &str, subject: &str) -> String {
-    let user: Value = client
+    let request = client
         .post(format!("{origin}/scim/v2/Users"))
         .bearer_auth(TEST_SCIM_TOKEN)
         .header(header::CONTENT_TYPE, "application/scim+json")
         .json(&json!({
             "schemas": ["urn:ietf:params:scim:schemas:core:2.0:User"],
             "externalId": subject, "userName": format!("{subject}@example.test"),
-        }))
-        .send()
+        }));
+    let user: Value = scim_response(request)
         .await
-        .unwrap()
         .error_for_status()
         .unwrap()
         .json()

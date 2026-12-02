@@ -741,7 +741,7 @@ async fn scopes_roles_and_account_state_bound_every_token() {
     // Suspension revokes tokens for good, like the sessions issued before it.
     let auth = h.server.auth.as_ref().unwrap();
     let state = auth.account_state("alice-id").await.unwrap();
-    auth.set_account_suspended("alice-id", state.revision, true)
+    auth.set_account_suspended([1; 32], "alice-id", state.revision, true)
         .await
         .unwrap();
     assert_eq!(
@@ -749,7 +749,8 @@ async fn scopes_roles_and_account_state_bound_every_token() {
         StatusCode::UNAUTHORIZED
     );
     let state = auth.account_state("alice-id").await.unwrap();
-    auth.set_account_suspended("alice-id", state.revision, false)
+    h.drain_account_audit().await;
+    auth.set_account_suspended([1; 32], "alice-id", state.revision, false)
         .await
         .unwrap();
     assert_eq!(
