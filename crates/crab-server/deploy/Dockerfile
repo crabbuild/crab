@@ -54,6 +54,7 @@ RUN apt-get update \
         libpam0g=1.5.2-6+deb12u3 \
         libpcre2-8-0=10.42-1+deb12u2 \
         libzstd1=1.5.4+dfsg2-5+deb12u1 \
+        zlib1g=1:1.2.13.dfsg-1+deb12u1 \
     && rm -rf /var/lib/apt/lists/* \
     && printf 'crab:x:10001:\n' >> /etc/group \
     && printf 'crab:x:10001:10001:Crab server:/var/lib/crab:/bin/false\n' >> /etc/passwd \
