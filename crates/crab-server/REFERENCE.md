@@ -2777,6 +2777,10 @@ become its original issuer or retrieve a secret. Only an absent first issuance
 requires the frozen expected sign-in to equal the currently verified sign-in.
 Creation returns `issued` with the ephemeral credential or `existing` with
 non-secret request status. No route resumes Pending or reconstructs a lost secret.
+Status POST validates material/index bindings and can permanently retire an
+already-expired or account-fenced credential through the existing maintenance
+CAS/outbox. It returns the persisted outcome without waiting for sink delivery;
+that old credential state does not invalidate the caller's current sign-in.
 A missing/mismatched Active index membership is an integrity failure, not usable
 Active status. Missing inventory is distinct from a complete `ready` inventory.
 

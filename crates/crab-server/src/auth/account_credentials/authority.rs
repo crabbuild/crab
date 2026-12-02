@@ -42,29 +42,76 @@ impl Authentication {
         self.require_credential_preparation().await?;
         let target = identity_key(identity);
         let id = self.credential_id(&target, input.scope.family(), input.request_id)?;
-        let state = match self.state.primary(input.scope.family(), id).await? {
-            None => CredentialRequestState::Absent,
-            Some((primary, _)) => {
-                primary.matches(&target, input)?;
-                if primary.phase == CredentialRequestState::Active {
-                    self.state.require_inventory(&primary).await?;
-                    if self
-                        .state
-                        .live_credential(self.issuer(), primary.family, primary.id)
-                        .await?
-                        .is_none()
-                    {
-                        return Err(AuthError::AccountChanged);
-                    }
+        let mut observed = false;
+        for _ in 0..super::super::STATE_CAS_ATTEMPTS {
+            let Some((primary, checkpoint)) = self.state.primary(input.scope.family(), id).await?
+            else {
+                if observed {
+                    return Err(AuthError::CredentialIntegrity);
                 }
-                primary.phase
+                return Ok(AccountCredentialRequestStatus {
+                    request_id: input.request_id,
+                    credential_id: id,
+                    state: CredentialRequestState::Absent,
+                });
+            };
+            observed = true;
+            primary.matches(&target, input)?;
+            if primary.phase != CredentialRequestState::Active {
+                return Ok(AccountCredentialRequestStatus {
+                    request_id: input.request_id,
+                    credential_id: id,
+                    state: primary.phase,
+                });
             }
-        };
-        Ok(AccountCredentialRequestStatus {
-            request_id: input.request_id,
-            credential_id: id,
-            state,
-        })
+            // Status must not turn corrupt inventory/material into an apparently
+            // resolved outcome. Ordinary verification still denies dead grants
+            // without needing their material, and never writes on reads.
+            let bindings = async {
+                self.state.require_inventory(&primary).await?;
+                self.state.bound_material(&primary).await?;
+                Ok::<_, AuthError>(())
+            }
+            .await;
+            if let Err(error) = bindings {
+                let (_, current) = self
+                    .state
+                    .primary(primary.family, id)
+                    .await?
+                    .ok_or(AuthError::CredentialIntegrity)?;
+                // A concurrent negative may legitimately collect its children.
+                // Retry the changed primary; unchanged corruption stays visible.
+                if current != checkpoint {
+                    continue;
+                }
+                return Err(error);
+            }
+            if let Some(reason) = self.state.credential_retirement_reason(&primary).await? {
+                self.state
+                    .revoke_credential(
+                        &target,
+                        primary.family,
+                        id,
+                        Initiator::CredentialMaintenance,
+                        reason,
+                    )
+                    .await?;
+                continue;
+            }
+            let (_, current) = self
+                .state
+                .primary(primary.family, id)
+                .await?
+                .ok_or(AuthError::CredentialIntegrity)?;
+            if current == checkpoint {
+                return Ok(AccountCredentialRequestStatus {
+                    request_id: input.request_id,
+                    credential_id: id,
+                    state: CredentialRequestState::Active,
+                });
+            }
+        }
+        Err(AuthError::Busy)
     }
     pub(in crate::auth) async fn issue_credential(
         &self,
@@ -523,10 +570,10 @@ impl AuthState {
         }
         Ok(())
     }
-    pub(super) async fn live_primary<'a>(
+    pub(super) async fn credential_retirement_reason(
         &self,
-        primary: &'a Primary,
-    ) -> Result<&'a Facts, AuthError> {
+        primary: &Primary,
+    ) -> Result<Option<audit::CredentialRevocation>, AuthError> {
         let facts = primary
             .facts
             .as_ref()
@@ -535,12 +582,33 @@ impl AuthState {
             .account_state(&primary.target.issuer, &primary.target.subject)
             .await?;
         if account.suspended || account.revision != facts.account_revision {
-            return Err(AuthError::AccountChanged);
+            return Ok(Some(audit::CredentialRevocation::AccountChanged));
         }
-        if facts.expires_at <= now_epoch()? {
-            return Err(AuthError::Invalid);
+        Ok((facts.expires_at <= now_epoch()?).then_some(audit::CredentialRevocation::Expired))
+    }
+    pub(super) async fn bound_material(&self, primary: &Primary) -> Result<Material, AuthError> {
+        let body = match self
+            .store
+            .get_with_etag_bounded(
+                &self.material_path(primary.family, primary.id),
+                MAX_MATERIAL as u64,
+            )
+            .await
+        {
+            Ok((body, _)) => body,
+            Err(StorageError::NotFound { .. }) => return Err(AuthError::CredentialIntegrity),
+            Err(error) => return Err(error.into()),
+        };
+        if primary.material_digest != Some(*blake3::hash(&body).as_bytes()) {
+            return Err(AuthError::CredentialIntegrity);
         }
-        Ok(facts)
+        let material: Material =
+            serde_json::from_slice(&body).map_err(AuthError::CredentialEncoding)?;
+        material.bytes()?;
+        if material.id != primary.id || material.family != primary.family {
+            return Err(AuthError::CredentialIntegrity);
+        }
+        Ok(material)
     }
     pub(in crate::auth) async fn live_credential(
         &self,
@@ -555,32 +623,14 @@ impl AuthState {
             return Ok(None);
         }
         self.require_inventory(&primary).await?;
-        let facts = match self.live_primary(&primary).await {
-            Ok(facts) => facts,
-            Err(AuthError::AccountChanged | AuthError::Invalid) => return Ok(None),
-            Err(error) => return Err(error),
-        };
-        let (body, _) = self
-            .store
-            .get_with_etag_bounded(&self.material_path(family, id), MAX_MATERIAL as u64)
-            .await?;
-        if primary.material_digest != Some(*blake3::hash(&body).as_bytes()) {
-            return Err(AuthError::CredentialIntegrity);
+        if self.credential_retirement_reason(&primary).await?.is_some() {
+            return Ok(None);
         }
-        let material: Material =
-            serde_json::from_slice(&body).map_err(AuthError::CredentialEncoding)?;
-        material.bytes()?;
-        if material.format != 2
-            || material.id != id
-            || material.family != family
-            || !matches!(
-                (&material.secret, family),
-                (SecretMaterial::PersonalToken { .. }, Family::PersonalToken)
-                    | (SecretMaterial::S3Key { .. }, Family::S3Key)
-            )
-        {
-            return Err(AuthError::CredentialIntegrity);
-        }
+        let material = self.bound_material(&primary).await?;
+        let facts = primary
+            .facts
+            .as_ref()
+            .ok_or(AuthError::CredentialIntegrity)?;
         let expires_at = facts.expires_at;
         let account_name = facts.account_name.clone();
         Ok(Some(LiveCredential {

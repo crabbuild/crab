@@ -69,22 +69,7 @@ impl Authentication {
                     .await?
                     .ok_or(AuthError::CredentialIntegrity)?;
                 if primary.phase == CredentialRequestState::Active {
-                    let facts = primary
-                        .facts
-                        .as_ref()
-                        .ok_or(AuthError::CredentialIntegrity)?;
-                    let account = self
-                        .state
-                        .account_state(&primary.target.issuer, &primary.target.subject)
-                        .await?;
-                    let reason = if account.suspended || account.revision != facts.account_revision
-                    {
-                        Some(audit::CredentialRevocation::AccountChanged)
-                    } else if facts.expires_at <= now_epoch()? {
-                        Some(audit::CredentialRevocation::Expired)
-                    } else {
-                        None
-                    };
+                    let reason = self.state.credential_retirement_reason(&primary).await?;
                     if let Some(reason) = reason {
                         self.state
                             .revoke_credential(

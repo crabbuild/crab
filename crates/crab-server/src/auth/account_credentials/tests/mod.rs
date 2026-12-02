@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 mod migration;
 mod races;
+mod status;
 
 async fn actor(h: &Harness, cookie: &str) -> Arc<Session> {
     let mut headers = HeaderMap::new();
