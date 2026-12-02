@@ -23,7 +23,7 @@ export type CreatedPersonalToken = { token: string, id: string, name: string, sc
 export type PersonalTokenCreation = { "state": "issued", credential: CreatedPersonalToken, } | { "state": "existing", request: AccountCredentialRequestStatus, };
 
 // prettier-ignore
-export type PersonalTokenInventory = { "state": "missing" } | { "state": "ready", items: Array<PersonalTokenSummary>, };
+export type PersonalTokenInventory = { "state": "missing" } | { "state": "ready", items: Array<PersonalTokenSummary>, pending: Array<PersonalTokenSummary>, };
 
 // prettier-ignore
 export type S3KeyScope = "read" | "write";
@@ -41,7 +41,7 @@ export type CreatedS3Key = { secret_access_key: string, access_key_id: string, n
 export type S3KeyCreation = { "state": "issued", credential: CreatedS3Key, } | { "state": "existing", request: AccountCredentialRequestStatus, };
 
 // prettier-ignore
-export type S3KeyInventory = { "state": "missing" } | { "state": "ready", endpoint: string | null, region: string, keys: Array<S3KeySummary>, };
+export type S3KeyInventory = { "state": "missing", enabled: boolean, } | { "state": "ready", enabled: boolean, endpoint: string | null, region: string, keys: Array<S3KeySummary>, pending: Array<S3KeySummary>, };
 
 // prettier-ignore
 export type SessionIdentity = { issuer: string, subject: string, name: string, };
