@@ -1,8 +1,8 @@
 use super::*;
 use axum::{
     Json, Router,
-    extract::State,
-    http::StatusCode,
+    extract::{Query, State},
+    http::{HeaderMap, StatusCode},
     routing::{get, post},
 };
 use std::{collections::HashSet, fs, path::PathBuf, str::FromStr, sync::Mutex};
@@ -123,6 +123,7 @@ async fn load_runner_counts_success_and_admission_without_false_failure() {
         spec,
         method: LoadMethod::Get,
         body_template: None,
+        repository: None,
     })
     .collect::<Vec<_>>();
     let stats = run_load(
@@ -171,6 +172,7 @@ async fn load_runner_rejects_server_errors_and_oversized_bodies() {
         spec,
         method: LoadMethod::Get,
         body_template: None,
+        repository: None,
     })
     .collect::<Vec<_>>();
     let stats = run_load(
@@ -229,6 +231,7 @@ async fn mutation_load_runner_sends_unique_request_ids() {
         body_template: Some(Arc::from(
             r#"{"request_id":"{{request_id}}","value":"load"}"#,
         )),
+        repository: Some(Uuid::now_v7()),
     };
     let stats = run_load(
         Client::new(),
@@ -289,6 +292,7 @@ async fn aggregate_rate_is_shared_across_workers_and_targets() {
         spec,
         method: LoadMethod::Get,
         body_template: None,
+        repository: None,
     })
     .collect::<Vec<_>>();
 
@@ -311,5 +315,187 @@ async fn aggregate_rate_is_shared_across_workers_and_targets() {
     assert_eq!(minimum_successful_responses(1_000, 60), 57_000);
     assert_eq!(target_rate_qualified(56_999, Some(1_000), 60), Some(false));
     assert_eq!(target_rate_qualified(57_000, Some(1_000), 60), Some(true));
+    server.abort();
+}
+
+async fn repository_fixture(
+    responses: BTreeMap<String, serde_json::Value>,
+) -> (Url, Arc<Mutex<Vec<HeaderMap>>>, tokio::task::JoinHandle<()>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
+    let posts = Arc::new(Mutex::new(Vec::new()));
+    let observed = Arc::clone(&posts);
+    let server = tokio::spawn(async move {
+        axum::serve(
+            listener,
+            Router::new()
+                .route(
+                    "/api/repos",
+                    get(move |Query(query): Query<BTreeMap<String, String>>| {
+                        let response = responses
+                            .get(&query["name"])
+                            .cloned()
+                            .unwrap_or_else(|| serde_json::json!({"repositories":[]}));
+                        async move { Json(response) }
+                    }),
+                )
+                .route(
+                    "/api/repos/{owner}/{name}/issues",
+                    post(move |headers: HeaderMap| {
+                        observed.lock().unwrap().push(headers);
+                        async { StatusCode::CREATED }
+                    }),
+                ),
+        )
+        .await
+        .unwrap();
+    });
+    (origin, posts, server)
+}
+
+#[tokio::test]
+async fn mutation_setup_binds_two_repositories_and_preserves_private_headers() {
+    let first = Uuid::now_v7();
+    let second = Uuid::now_v7();
+    let responses = [("first", first), ("second", second)]
+        .into_iter()
+        .map(|(name, id)| {
+            (
+                name.into(),
+                serde_json::json!({"repositories":[{"id":id,"owner":"team","name":name}]}),
+            )
+        })
+        .collect();
+    let (origin, posts, server) = repository_fixture(responses).await;
+    let mut headers_file = tempfile::NamedTempFile::new().unwrap();
+    writeln!(
+        headers_file,
+        "Authorization: Bearer synthetic\nX-CSRF-Token: synthetic"
+    )
+    .unwrap();
+    let headers = load_headers(Some(headers_file.path())).unwrap();
+    let client = Client::builder()
+        .default_headers(headers.clone())
+        .build()
+        .unwrap();
+    let mut targets = ["first", "second"]
+        .into_iter()
+        .map(|name| {
+            let spec =
+                TargetSpec::from_str(&format!("{name}=1@/api/repos/team/{name}/issues")).unwrap();
+            ResolvedTarget {
+                url: origin.join(&spec.path).unwrap(),
+                spec,
+                method: LoadMethod::Post,
+                body_template: Some(Arc::from(
+                    r#"{"request_id":"{{request_id}}","title":"load"}"#,
+                )),
+                repository: None,
+            }
+        })
+        .collect::<Vec<_>>();
+    resolve_mutations(&client, &mut targets, &headers, 1024)
+        .await
+        .unwrap();
+    assert!(
+        posts.lock().unwrap().is_empty(),
+        "Setup must not publish mutations"
+    );
+    for target in &targets {
+        assert!(matches!(
+            request(&client, target, 1024).await,
+            RequestOutcome::Complete {
+                status: StatusCode::CREATED,
+                ..
+            }
+        ));
+    }
+    let captured = posts.lock().unwrap();
+    assert_eq!(captured.len(), 2);
+    for (headers, expected) in captured.iter().zip([first, second]) {
+        assert_eq!(headers.get_all(REPOSITORY_HEADER).iter().count(), 1);
+        assert_eq!(headers[REPOSITORY_HEADER], expected.to_string());
+        assert_eq!(headers["authorization"], "Bearer synthetic");
+        assert_eq!(headers["x-csrf-token"], "synthetic");
+    }
+    server.abort();
+}
+
+#[tokio::test]
+async fn mutation_setup_refuses_missing_mismatched_and_conflicting_identity_before_writes() {
+    let id = Uuid::now_v7();
+    let record = serde_json::json!({"id":id,"owner":"team","name":"first"});
+    let responses = BTreeMap::from([
+        (
+            "first".into(),
+            serde_json::json!({"repositories":[record.clone()]}),
+        ),
+        (
+            "mismatch".into(),
+            serde_json::json!({"repositories":[record.clone()]}),
+        ),
+        (
+            "nil".into(),
+            serde_json::json!({"repositories":[{"id":Uuid::nil(),"owner":"team","name":"nil"}]}),
+        ),
+        (
+            "duplicate".into(),
+            serde_json::json!({"repositories":[record.clone(), record]}),
+        ),
+    ]);
+    let (origin, posts, server) = repository_fixture(responses).await;
+    let client = Client::new();
+    for name in ["missing", "mismatch", "nil", "duplicate"] {
+        let mut targets = ["first", name]
+            .into_iter()
+            .map(|name| {
+                let spec = TargetSpec::from_str(&format!("{name}=1@/api/repos/team/{name}/issues"))
+                    .unwrap();
+                ResolvedTarget {
+                    url: origin.join(&spec.path).unwrap(),
+                    spec,
+                    method: LoadMethod::Post,
+                    body_template: Some(Arc::from(r#"{"request_id":"{{request_id}}"}"#)),
+                    repository: None,
+                }
+            })
+            .collect::<Vec<_>>();
+        assert!(
+            resolve_mutations(&client, &mut targets, &HeaderMap::new(), 1024)
+                .await
+                .is_err(),
+            "{name}"
+        );
+    }
+    let spec = TargetSpec::from_str("first=1@/api/repos/team/first/issues").unwrap();
+    let target = ResolvedTarget {
+        url: origin.join(&spec.path).unwrap(),
+        spec,
+        method: LoadMethod::Post,
+        body_template: Some(Arc::from(r#"{"request_id":"{{request_id}}"}"#)),
+        repository: None,
+    };
+    let mut wrong = HeaderMap::new();
+    wrong.insert(
+        REPOSITORY_HEADER,
+        Uuid::now_v7().to_string().parse().unwrap(),
+    );
+    assert!(
+        resolve_mutations(&client, &mut [target.clone()], &wrong, 1024)
+            .await
+            .is_err()
+    );
+    wrong.append(REPOSITORY_HEADER, id.to_string().parse().unwrap());
+    assert!(
+        resolve_mutations(&client, &mut [target.clone()], &wrong, 1024)
+            .await
+            .is_err()
+    );
+    assert!(
+        resolve_mutations(&client, &mut [target], &HeaderMap::new(), 1)
+            .await
+            .is_err()
+    );
+    assert!(posts.lock().unwrap().is_empty());
     server.abort();
 }
