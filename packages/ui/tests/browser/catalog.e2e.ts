@@ -584,7 +584,7 @@ for (const operation of ["repository", "import"] as const) {
     } else {
       await page.goto("/-/repositories");
       await page
-        .getByRole("button", { name: "Import from Git", exact: true })
+        .getByRole("link", { name: "Import from Git", exact: true })
         .click();
       await page
         .getByLabel("Git source")
@@ -729,13 +729,13 @@ test("an import with unknown status reloads and retries its non-secret original 
   );
   await page.goto("/-/repositories");
   await page
-    .getByRole("button", { name: "Import from Git", exact: true })
+    .getByRole("link", { name: "Import from Git", exact: true })
     .click();
   await page
     .getByLabel("Git source")
     .fill("https://git.example/team/project.git");
   await page
-    .getByLabel("Source token", { exact: false })
+    .getByLabel("Source token (optional, HTTPS private repos)", { exact: true })
     .fill("first-private-token");
   await page.getByRole("button", { name: "Start import", exact: true }).click();
   await expect(page.getByRole("alert")).toContainText(
@@ -749,14 +749,16 @@ test("an import with unknown status reloads and retries its non-secret original 
     "https://git.example/team/project.git",
   );
   await expect(page.getByLabel("Git source")).toBeDisabled();
-  await expect(page.getByLabel("Source token", { exact: false })).toHaveValue(
-    "",
-  );
+  await expect(
+    page.getByLabel("Source token (optional, HTTPS private repos)", {
+      exact: true,
+    }),
+  ).toHaveValue("");
   expect(
     await page.evaluate(() => Object.values(sessionStorage).join(" ")),
   ).not.toContain("first-private-token");
   await page
-    .getByLabel("Source token", { exact: false })
+    .getByLabel("Source token (optional, HTTPS private repos)", { exact: true })
     .fill("replacement-private-token");
   await page
     .getByRole("button", {
@@ -825,7 +827,7 @@ test("a delayed import reply cannot expire a different active account", async ({
   );
   await page.goto("/-/repositories");
   await page
-    .getByRole("button", { name: "Import from Git", exact: true })
+    .getByRole("link", { name: "Import from Git", exact: true })
     .click();
   await page
     .getByLabel("Git source")
@@ -836,10 +838,7 @@ test("a delayed import reply cannot expire a different active account", async ({
   await page.evaluate(() =>
     window.dispatchEvent(new Event("crab-session-expired")),
   );
-  await page
-    .getByRole("button", { name: "Import from Git", exact: true })
-    .click();
-  await expect(page.getByLabel("Personal namespace")).toHaveValue("bob");
+  await expect(page.locator("#import-repository-owner")).toContainText("bob");
   release();
   await expect.poll(() => settled).toBe(true);
   await page.evaluate(
@@ -880,7 +879,7 @@ test("an unrecognized import checkpoint remains exportable and blocks a replacem
   });
   await page.goto("/-/repositories");
   await page
-    .getByRole("button", { name: "Import from Git", exact: true })
+    .getByRole("link", { name: "Import from Git", exact: true })
     .click();
   await page
     .getByLabel("Git source")
@@ -896,4 +895,115 @@ test("an unrecognized import checkpoint remains exportable and blocks a replacem
     raw,
   );
   expect(writes).toBe(0);
+});
+
+test("standalone import query navigation binds the new organization before any write", async ({
+  page,
+}) => {
+  await session(page);
+  const a = "01900000-0000-7000-8000-000000000091";
+  const b = "01900000-0000-7000-8000-000000000092";
+  const actor = "01900000-0000-7000-8000-000000000093";
+  const submitted: string[] = [];
+  await page.route("**/api/organizations", (route) =>
+    route.fulfill({
+      json: {
+        next: null,
+        items: [a, b].map((id) => ({
+          kind: "member",
+          actor,
+          role: "owner",
+          can_create: true,
+          organization: {
+            id,
+            name: id === a ? "Owner A" : "Owner B",
+            description: "",
+            version: 1,
+          },
+        })),
+      },
+    }),
+  );
+  await page.route("**/api/organizations/*/repositories/creation", (route) =>
+    route.fulfill({ json: { visibilities: ["private"], properties: [] } }),
+  );
+  await page.route(
+    "**/api/organizations/*/repositories/imports/git",
+    (route) => {
+      submitted.push(new URL(route.request().url()).pathname);
+      return route.abort("failed");
+    },
+  );
+  await page.goto(`/-/repositories/import?organization=${a}`);
+  await expect(page.locator("#import-repository-owner")).toContainText(
+    "Owner A",
+  );
+  await page
+    .getByLabel("Git source")
+    .fill("https://github.com/example/from-a.git");
+  await page.evaluate((id) => {
+    history.pushState(null, "", `/-/repositories/import?organization=${id}`);
+    dispatchEvent(new PopStateEvent("popstate"));
+  }, b);
+  await expect(page.locator("#import-repository-owner")).toContainText(
+    "Owner B",
+  );
+  await expect(page.getByLabel("Git source")).toHaveValue("");
+  await page
+    .getByLabel("Git source")
+    .fill("https://github.com/example/from-b.git");
+  await page.getByRole("button", { name: "Start import", exact: true }).click();
+  await expect.poll(() => submitted.length).toBe(1);
+  expect(submitted).toEqual([
+    `/api/organizations/${b}/repositories/imports/git`,
+  ]);
+});
+
+test("standalone personal import status query switches the captured job without issuing", async ({
+  page,
+}) => {
+  await session(page);
+  const a = "01900000-0000-7000-8000-000000000094";
+  const b = "01900000-0000-7000-8000-000000000095";
+  const reads: string[] = [];
+  await page.route("**/api/organizations", (route) =>
+    route.fulfill({ json: { items: [], next: null } }),
+  );
+  await page.route("**/api/repos/creation", (route) =>
+    route.fulfill({
+      json: { owner, default_branch: "main", visibilities: ["private"] },
+    }),
+  );
+  await page.route("**/api/imports/git/*", (route) => {
+    expect(route.request().method()).toBe("GET");
+    const id = new URL(route.request().url()).pathname.split("/").pop()!;
+    reads.push(id);
+    return route.fulfill({
+      json: {
+        id,
+        owner,
+        name: id === a ? "first" : "second",
+        source: `https://github.com/example/${id === a ? "first" : "second"}.git`,
+        visibility: "private",
+        state: "interrupted",
+        resumable: true,
+        message: id === a ? "First retained job" : "Second retained job",
+      },
+    });
+  });
+  await page.goto(`/-/repositories/import?import=${a}`);
+  await expect(
+    page.getByText("First retained job", { exact: true }),
+  ).toBeVisible();
+  await page.evaluate((id) => {
+    history.pushState(null, "", `/-/repositories/import?import=${id}`);
+    dispatchEvent(new PopStateEvent("popstate"));
+  }, b);
+  await expect(
+    page.getByText("Second retained job", { exact: true }),
+  ).toBeVisible();
+  await expect(page.getByLabel("Repository name")).toHaveValue("second");
+  await expect(page.getByLabel("Owner")).toBeDisabled();
+  expect(reads).toContain(a);
+  expect(reads).toContain(b);
 });

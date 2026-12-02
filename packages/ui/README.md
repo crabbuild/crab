@@ -569,6 +569,10 @@ members can choose when they create repositories. The standalone **Import a
 repository** page at `/-/repositories/import` (also at `/-/import`) saves
 destination visibility and repository property choices with the job. Another
 organization owner can view those choices and resume from a shared import link.
+The page uses the same frozen submission checkpoint and manual recovery as the
+other import controls. A lost reply retains the original request UUID; changing
+the organization or job URL never retargets that saved submission. Unverified
+organization ownership blocks new imports instead of choosing a personal owner.
 Signed-out visitors can find public repositories through **Browse public
 repositories** and open their code, issues, and pull requests. Public
 organization repositories also show their effective values in **Properties**.

@@ -29,6 +29,7 @@ import { Spinner } from "@/components/ui/spinner";
 import { SignIn } from "@/features/auth/sign-in";
 import { HomeDashboard } from "@/features/home";
 import { NewRepository } from "@/features/repository/create";
+import { ImportRepository } from "@/features/repository/import";
 import { RepositoryOwnerActions } from "@/features/repository/owner-actions";
 import { PersonalWork } from "@/features/personal-work";
 import { Notifications } from "@/features/notifications";
@@ -191,7 +192,10 @@ export function App() {
   const publicRepositories = url.pathname === "/-/public";
   const organizations = url.pathname === "/-/organizations";
   const newOrganization = url.pathname === "/-/organizations/new";
-  const newRepository = url.pathname === "/-/new";
+  const newRepository =
+    url.pathname === "/-/repositories/new" || url.pathname === "/-/new";
+  const importRepository =
+    url.pathname === "/-/repositories/import" || url.pathname === "/-/import";
   const homeDashboard =
     url.pathname === "/" &&
     !url.searchParams.has("q") &&
@@ -216,6 +220,7 @@ export function App() {
     !organizations &&
     !newOrganization &&
     !newRepository &&
+    !importRepository &&
     !notifications &&
     !myWork &&
     !workSearch &&
@@ -236,6 +241,7 @@ export function App() {
     organizations ||
     newOrganization ||
     newRepository ||
+    importRepository ||
     notifications ||
     myWork ||
     workSearch ||
@@ -403,31 +409,34 @@ export function App() {
               ? "Dashboard · Crab"
               : newRepository
                 ? "New repository · Crab"
-                : profileSettings
-                  ? "Settings · Crab"
-                  : subscriptions
-                    ? "Subscriptions · Crab"
-                    : watched
-                      ? "Watched repositories · Crab"
-                      : inbox
-                        ? "Notifications · Crab"
-                        : transferId
-                          ? "Repository transfer · Crab"
-                          : projectWorkspace
-                            ? "Projects · Crab"
-                            : codeSearch
-                              ? "Search code · Crab"
-                              : myWork
-                                ? "My work · Crab"
-                                : workSearch
-                                  ? "Search issues and pull requests · Crab"
-                                  : "Repositories · Crab";
+                : importRepository
+                  ? "Import a repository · Crab"
+                  : profileSettings
+                    ? "Settings · Crab"
+                    : subscriptions
+                      ? "Subscriptions · Crab"
+                      : watched
+                        ? "Watched repositories · Crab"
+                        : inbox
+                          ? "Notifications · Crab"
+                          : transferId
+                            ? "Repository transfer · Crab"
+                            : projectWorkspace
+                              ? "Projects · Crab"
+                              : codeSearch
+                                ? "Search code · Crab"
+                                : myWork
+                                  ? "My work · Crab"
+                                  : workSearch
+                                    ? "Search issues and pull requests · Crab"
+                                    : "Repositories · Crab";
   }, [
     authenticated,
     publicView,
     repo,
     homeDashboard,
     newRepository,
+    importRepository,
     profileSettings,
     repositoryOrganization,
     watched,
@@ -539,7 +548,9 @@ export function App() {
                                 ? "Projects"
                                 : allRepositories ||
                                     personalRepositories ||
-                                    publicRepositories
+                                    publicRepositories ||
+                                    newRepository ||
+                                    importRepository
                                   ? "Repositories"
                                   : "Dashboard"
                     }
@@ -556,7 +567,9 @@ export function App() {
                                 ? `/-/organizations/${projectWorkspace}/projects`
                                 : allRepositories ||
                                     personalRepositories ||
-                                    publicRepositories
+                                    publicRepositories ||
+                                    newRepository ||
+                                    importRepository
                                   ? "/-/repositories"
                                   : "/"
                     }
@@ -671,7 +684,14 @@ export function App() {
                       </div>
                     ) : newRepository ? (
                       <NewRepository
-                        key={teamAccount}
+                        key={`${teamAccount}:${url.searchParams.get("organization") ?? "personal"}`}
+                        session={session.data}
+                        avatar={currentAvatar}
+                        url={url}
+                      />
+                    ) : importRepository ? (
+                      <ImportRepository
+                        key={`${teamAccount}:${url.searchParams.get("organization") ?? "personal"}:${url.searchParams.get("import") ?? ""}`}
                         session={session.data}
                         avatar={currentAvatar}
                         url={url}
@@ -749,7 +769,6 @@ export function App() {
                             <RepositoryOwnerActions
                               key={importAccount}
                               account={importAccount}
-                              csrf={session.data.csrf ?? ""}
                               personal={personalRepositories}
                             />
                           )}

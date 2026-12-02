@@ -17,7 +17,13 @@ import {
   FieldDescription,
   FieldLabel,
 } from "@/components/ui/field";
-import { useEffect, useRef, useState, type FormEvent } from "react";
+import {
+  useEffect,
+  useRef,
+  useState,
+  type FormEvent,
+  type ReactNode,
+} from "react";
 
 import {
   AlertIcon,
@@ -38,6 +44,7 @@ import {
   type Repository,
   type RepositoryVisibility,
 } from "@/lib/api";
+import { VisibilityFieldSet } from "@/features/repository/destination-fields";
 import { parseGitRepository } from "./source";
 import {
   readImportIntent,
@@ -73,15 +80,20 @@ export function GitImport({
   organization,
   fork,
   onImported,
+  standalone = false,
+  requestedJob,
+  destinationPicker,
 }: {
   account: string;
   csrf: string;
+  standalone?: boolean;
+  requestedJob?: string;
+  destinationPicker?: (locked: boolean) => ReactNode;
   defaultOwner?: string;
   personal?: boolean;
   organization?: {
     id: string;
     name: string;
-    requestedJob?: string;
     canStart?: boolean;
   };
   fork?: Pick<
@@ -134,7 +146,7 @@ export function GitImport({
     loadedIntent.abandoned,
   );
   const [savedJob] = useState(() => {
-    if (organization?.requestedJob) return organization.requestedJob;
+    if (requestedJob) return requestedJob;
     try {
       return (
         sessionStorage.getItem(storageKey) ??
@@ -177,7 +189,7 @@ export function GitImport({
     fork && jobOrganization && jobOrganization !== organizationId
       ? jobOrganization
       : undefined;
-  const [open, setOpen] = useState(!!jobId);
+  const [open, setOpen] = useState(standalone || !!jobId);
   const externalOrganization = useRequest<{ organization: { name: string } }>(
     open &&
       externalDestination &&
@@ -242,6 +254,7 @@ export function GitImport({
   );
   const incomplete = needsExplicitPropertyValues(definitions, properties);
   const [token, setToken] = useState("");
+  const [showToken, setShowToken] = useState(false);
   const [nameEdited, setNameEdited] = useState(false);
   const [job, setJob] = useState<GitImportJob>();
   const forkJob = Boolean(fork || job?.fork_source);
@@ -264,6 +277,7 @@ export function GitImport({
     reset: () => {
       setSubmitting(false);
       setToken("");
+      setShowToken(false);
     },
   });
 
@@ -380,8 +394,15 @@ export function GitImport({
       );
       return;
     }
-    if (organization?.requestedJob && organizationPage)
-      navigate(organizationPage);
+    if (requestedJob) {
+      if (standalone)
+        navigate(
+          organizationId
+            ? `/-/repositories/import?${new URLSearchParams({ organization: organizationId })}`
+            : "/-/repositories/import",
+        );
+      else if (organizationPage) navigate(organizationPage);
+    }
     setFrozen(null);
     setSource(original?.kind === "git" ? original.body.source : "");
     setOwner(
@@ -400,6 +421,7 @@ export function GitImport({
     );
     setProperties(structuredClone(original?.body.properties ?? {}));
     setToken("");
+    setShowToken(false);
     setNameEdited(false);
     setJob(undefined);
     setError(undefined);
@@ -410,6 +432,7 @@ export function GitImport({
     event.preventDefault();
     const requestOwner = captureOwner();
     if (job?.resumable) {
+      if (!canStart) return;
       setSubmitting(true);
       setError(undefined);
       try {
@@ -433,6 +456,7 @@ export function GitImport({
       } finally {
         if (requestOwner.current()) {
           setToken("");
+          setShowToken(false);
           setSubmitting(false);
         }
       }
@@ -473,6 +497,7 @@ export function GitImport({
       } finally {
         if (requestOwner.current()) {
           setToken("");
+          setShowToken(false);
           setSubmitting(false);
         }
       }
@@ -585,6 +610,7 @@ export function GitImport({
     } finally {
       if (requestOwner.current()) {
         setToken("");
+        setShowToken(false);
         setSubmitting(false);
       }
     }
@@ -655,13 +681,14 @@ export function GitImport({
             )}
           </Description>
         </div>
-        {!fork && (
+        {!fork && !standalone && (
           <Button
             variant="outline"
             aria-label="Close Git import"
             onClick={() => {
               setOpen(false);
               setToken("");
+              setShowToken(false);
             }}
           >
             <XIcon data-icon="inline-start" />
@@ -756,36 +783,41 @@ export function GitImport({
               />
             </label>
           )}
-          {!forkJob && (
-            <label>
-              {organization
-                ? "Organization"
-                : personal
-                  ? "Personal namespace"
-                  : "Crab owner"}
-              <Input
-                required
-                value={
-                  organization?.name ??
-                  job?.owner ??
-                  (personal ? (personalDestination.data?.owner ?? "") : owner)
-                }
-                onChange={(event) => setOwner(event.target.value)}
-                placeholder={
-                  personalDestination.loading
-                    ? "Loading namespace…"
+          {standalone && destinationPicker
+            ? destinationPicker(fixedDestination || !!jobId)
+            : !forkJob && (
+                <label>
+                  {organization
+                    ? "Organization"
                     : personal
-                      ? undefined
-                      : "team"
-                }
-                autoComplete="organization"
-                disabled={!!organization || personal || fixedDestination}
-              />
-            </label>
-          )}
+                      ? "Personal namespace"
+                      : "Crab owner"}
+                  <Input
+                    required
+                    value={
+                      organization?.name ??
+                      job?.owner ??
+                      (personal
+                        ? (personalDestination.data?.owner ?? "")
+                        : owner)
+                    }
+                    onChange={(event) => setOwner(event.target.value)}
+                    placeholder={
+                      personalDestination.loading
+                        ? "Loading namespace…"
+                        : personal
+                          ? undefined
+                          : "team"
+                    }
+                    autoComplete="organization"
+                    disabled={!!organization || personal || fixedDestination}
+                  />
+                </label>
+              )}
           <label>
             Repository name
             <Input
+              id={standalone ? "import-repository-name" : undefined}
               required
               value={job?.name ?? name}
               onChange={(event) => {
@@ -798,44 +830,79 @@ export function GitImport({
             />
           </label>
           {!forkJob && (!job || job.resumable) && (
-            <label>
-              Source token <span className="muted">(HTTPS private repos)</span>
-              <Input
-                type="password"
-                value={token}
-                onChange={(event) => setToken(event.target.value)}
-                placeholder="Optional personal access token"
-                autoComplete="new-password"
-                disabled={running || submitting}
-              />
-            </label>
-          )}
-          {!forkJob && (
             <Field>
-              <FieldLabel htmlFor="git-import-visibility">
-                Visibility
+              <FieldLabel htmlFor="git-import-source-token">
+                {standalone ? (
+                  "Source token (optional, HTTPS private repos)"
+                ) : (
+                  <>
+                    Source token{" "}
+                    <span className="muted">(HTTPS private repos)</span>
+                  </>
+                )}
               </FieldLabel>
-              <FieldSelect
-                id="git-import-visibility"
-                label="Visibility"
-                aria-describedby="git-import-visibility-help"
-                value={selectedVisibility}
-                disabled={fixedDestination || !!jobId || !selectedVisibility}
-                options={visibilities.map((value) => ({
-                  value,
-                  label: visibilityLabels[value],
-                }))}
-                onValueChange={(value) => {
-                  setVisibility(value === "public" ? "public" : "private");
-                }}
-              />
-              <FieldDescription id="git-import-visibility-help">
-                {selectedVisibility === "public"
-                  ? "Anyone can view the imported code and commit history once setup finishes."
-                  : "Only people with access can view the imported repository."}
-              </FieldDescription>
+              <div className="flex items-center gap-2">
+                <Input
+                  id="git-import-source-token"
+                  type={showToken ? "text" : "password"}
+                  value={token}
+                  onChange={(event) => setToken(event.target.value)}
+                  placeholder="Optional personal access token"
+                  autoComplete="new-password"
+                  disabled={running || submitting}
+                />
+                {standalone && (
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    aria-label={
+                      showToken ? "Hide source token" : "Show source token"
+                    }
+                    aria-pressed={showToken}
+                    disabled={running || submitting}
+                    onClick={() => setShowToken((value) => !value)}
+                  >
+                    {showToken ? "Hide source token" : "Show source token"}
+                  </Button>
+                )}
+              </div>
             </Field>
           )}
+          {!forkJob &&
+            (standalone ? (
+              <VisibilityFieldSet
+                idPrefix="import-repository"
+                visibilities={visibilities}
+                value={selectedVisibility}
+                disabled={fixedDestination || !!jobId || !selectedVisibility}
+                onChange={setVisibility}
+              />
+            ) : (
+              <Field>
+                <FieldLabel htmlFor="git-import-visibility">
+                  Visibility
+                </FieldLabel>
+                <FieldSelect
+                  id="git-import-visibility"
+                  label="Visibility"
+                  aria-describedby="git-import-visibility-help"
+                  value={selectedVisibility}
+                  disabled={fixedDestination || !!jobId || !selectedVisibility}
+                  options={visibilities.map((value) => ({
+                    value,
+                    label: visibilityLabels[value],
+                  }))}
+                  onValueChange={(value) => {
+                    setVisibility(value === "public" ? "public" : "private");
+                  }}
+                />
+                <FieldDescription id="git-import-visibility-help">
+                  {selectedVisibility === "public"
+                    ? "Anyone can view the imported code and commit history once setup finishes."
+                    : "Only people with access can view the imported repository."}
+                </FieldDescription>
+              </Field>
+            ))}
           {!job && (
             <label className="git-import-description">
               <span>
@@ -1054,7 +1121,11 @@ export function GitImport({
             </code>
             {jobOrganization && organizationPage && !importedHref && (
               <Link
-                href={`${organizationPage}&import=${encodeURIComponent(job.id)}`}
+                href={
+                  standalone
+                    ? `/-/repositories/import?${new URLSearchParams({ organization: jobOrganization!, import: job.id })}`
+                    : `${organizationPage}&import=${encodeURIComponent(job.id)}`
+                }
                 className="git-import-result"
               >
                 {forkJob ? "Fork status link" : "Import status link"}
@@ -1084,7 +1155,7 @@ export function GitImport({
               Check {operation} status
             </Button>
           )}
-          {((!job && canStart) || running || job?.resumable) && (
+          {((!job && canStart) || running || (job?.resumable && canStart)) && (
             <Button
               type="submit"
               disabled={
@@ -1136,12 +1207,15 @@ export function GitImport({
       </form>
     </section>
   );
-  return fork ? (
+  return standalone ? (
+    form
+  ) : fork ? (
     <Dialog
       open={open}
       onOpenChange={(next) => {
         setOpen(next);
         if (!next) setToken("");
+        setShowToken(false);
       }}
     >
       <DialogTrigger asChild>{launcher}</DialogTrigger>

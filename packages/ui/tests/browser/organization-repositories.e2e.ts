@@ -1013,6 +1013,27 @@ test("legacy import keeps its exact evidence through offline retirement and expl
           user: { issuer: "https://id.example", subject: actor, name: "Alice" },
         },
       });
+    if (pathname === "/api/organizations")
+      return route.fulfill({
+        json: {
+          next: null,
+          items: [
+            {
+              kind: "member",
+              actor,
+              role: "owner",
+              can_create: true,
+              organization: {
+                id: organization,
+                handle: owner,
+                name: "Retained Imports",
+                description: "",
+                version: 1,
+              },
+            },
+          ],
+        },
+      });
     if (pathname === orgApi)
       return route.fulfill({
         json: {
@@ -1104,9 +1125,11 @@ test("legacy import keeps its exact evidence through offline retirement and expl
     });
   });
   await page.goto(orgPage);
-  await page.getByRole("button", { name: "Import from Git" }).click();
+  await page.getByRole("link", { name: "Import from Git" }).click();
   await page.getByLabel("Git source").fill(source);
-  await page.getByLabel("Source token").fill("initial-source-secret");
+  await page
+    .getByLabel("Source token (optional, HTTPS private repos)", { exact: true })
+    .fill("initial-source-secret");
   await page.getByRole("button", { name: "Start import", exact: true }).click();
   await expect(
     page.getByText("Legacy snapshot unavailable; original evidence retained"),
@@ -1139,7 +1162,11 @@ test("legacy import keeps its exact evidence through offline retirement and expl
     page.getByRole("button", { name: "Review a new import" }),
   ).toBeVisible();
   await page.getByRole("button", { name: "Review a new import" }).click();
-  await expect(page.getByLabel("Source token")).toHaveValue("");
+  await expect(
+    page.getByLabel("Source token (optional, HTTPS private repos)", {
+      exact: true,
+    }),
+  ).toHaveValue("");
   await expect(
     page.getByRole("link", { name: "Export abandoned submission" }),
   ).toHaveAttribute("href", originalExport!);
@@ -1147,14 +1174,15 @@ test("legacy import keeps its exact evidence through offline retirement and expl
     page.getByRole("link", { name: "Original import status" }),
   ).toHaveAttribute("href", `${orgPage}&import=${originalId}`);
   await page.reload();
-  await page.getByRole("button", { name: "Import from Git" }).click();
   await expect(
     page.getByRole("link", { name: "Export abandoned submission" }),
   ).toHaveAttribute("href", originalExport!);
   expect(submitted).toHaveLength(1);
   await page.getByLabel("Git source").fill(source);
   await page.getByLabel("Repository name").fill("widgets");
-  await page.getByLabel("Source token").fill("fresh-source-secret");
+  await page
+    .getByLabel("Source token (optional, HTTPS private repos)", { exact: true })
+    .fill("fresh-source-secret");
   await page.getByRole("button", { name: "Start import", exact: true }).click();
   await expect(
     page.getByText("Replacement retained", { exact: true }),
@@ -1169,7 +1197,11 @@ test("legacy import keeps its exact evidence through offline retirement and expl
   await expect(
     page.getByRole("link", { name: "Export abandoned submission" }),
   ).toHaveAttribute("href", originalExport!);
-  await expect(page.getByLabel("Source token")).toHaveValue("");
+  await expect(
+    page.getByLabel("Source token (optional, HTTPS private repos)", {
+      exact: true,
+    }),
+  ).toHaveValue("");
   expect(submitted).toHaveLength(2);
   await expectNoAccessibilityViolations(page);
 });

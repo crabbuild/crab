@@ -1,26 +1,14 @@
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { useRef, useState, type ReactNode } from "react";
 import {
   CheckIcon,
-  GlobeIcon,
   InfoIcon,
-  LockIcon,
-  OrganizationIcon,
   SearchIcon,
   TriangleDownIcon,
-  XIcon,
 } from "@primer/octicons-react";
 import { useMutation } from "@/components/discussion/mutations";
 import { Link } from "@/components/navigation/link";
 import { Result } from "@/components/request/result";
 import { Button } from "@/components/ui/button";
-import {
-  DropdownMenu,
-  DropdownMenuContent,
-  DropdownMenuItem,
-  DropdownMenuLabel,
-  DropdownMenuSeparator,
-  DropdownMenuTrigger,
-} from "@/components/ui/dropdown-menu";
 import {
   Popover,
   PopoverContent,
@@ -37,33 +25,29 @@ import {
   FieldSet,
 } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
-import { RadioGroup, RadioGroupItem } from "@/components/ui/radio-group";
-import { UserAvatar } from "@/components/ui/user-avatar";
 import type { OrganizationMembershipEntry } from "@/features/organizations/choices";
 import { useOrganizationDirectory } from "@/features/organizations/directory";
 import {
   RepositoryPropertyFields,
   needsExplicitPropertyValues,
-  type PropertyDefinition,
   type PropertyOverrides,
 } from "@/features/organizations/property-fields";
-import {
-  navigate,
-  useRequest,
-  type Repository,
-  type RepositoryVisibility,
-} from "@/lib/api";
+import { navigate, useRequest, type RepositoryVisibility } from "@/lib/api";
 import type { AvatarConfig, Session } from "@/lib/contracts";
 import { repoHref } from "@/lib/repository-route";
 import { cn } from "@/lib/utils";
+import {
+  Availability,
+  DESCRIPTION_LIMIT,
+  OwnerField,
+  OwnerPicker,
+  VisibilityFieldSet,
+  repositoryName,
+  validName,
+  type Destination,
+} from "./destination-fields";
 import { GITIGNORE_TEMPLATES, LICENSE_TEMPLATES } from "./init-templates";
 
-type Destination = {
-  owner: string;
-  default_branch: string;
-  visibilities: [RepositoryVisibility, ...RepositoryVisibility[]];
-  properties?: PropertyDefinition[];
-};
 type RepositoryAddress = { id: string; owner: string; name: string };
 type Submission = {
   request_id: string;
@@ -77,36 +61,12 @@ type Submission = {
 };
 type Draft = { name: string; description: string };
 
-const DESCRIPTION_LIMIT = 350;
-
-const visibilityOptions = {
-  public: {
-    Icon: GlobeIcon,
-    label: "Public",
-    help: "Anyone can see and clone this repository. You choose who can commit.",
-  },
-  private: {
-    Icon: LockIcon,
-    label: "Private",
-    help: "You choose who can see and commit to this repository.",
-  },
-} as const;
-
 const flavors = ["brave", "bright", "cosmic", "crisp", "fuzzy", "lucky"];
 const places = ["harbor", "kelp", "lagoon", "pebble", "reef", "tide"];
 
 function suggestName() {
   const [flavor, place] = crypto.getRandomValues(new Uint32Array(2));
   return `${flavors[flavor % flavors.length]}-${places[place % places.length]}`;
-}
-
-// Like GitHub, replace characters the server rejects instead of refusing them.
-function repositoryName(value: string) {
-  return value.trim().replace(/[^A-Za-z0-9._-]+/g, "-");
-}
-
-function validName(name: string) {
-  return name.length > 0 && name.length <= 100 && name !== "." && name !== "..";
 }
 
 function recover(key: string): Submission | undefined {
@@ -153,82 +113,6 @@ function savedRepositoryRecord(key: string) {
   } catch {
     return "Browser storage is unavailable.";
   }
-}
-
-function OrganizationAvatar({ size }: { size: number }) {
-  return (
-    <span
-      className="inline-flex shrink-0 items-center justify-center rounded-md border bg-muted text-muted-foreground"
-      style={{ width: size, height: size }}
-      aria-hidden="true"
-    >
-      <OrganizationIcon size={Math.round(size * 0.6)} />
-    </span>
-  );
-}
-
-function OwnerPicker({
-  personal,
-  avatar,
-  organizations,
-  selected,
-  onSelect,
-}: {
-  personal: string;
-  avatar: AvatarConfig | null;
-  organizations: OrganizationMembershipEntry[];
-  selected?: OrganizationMembershipEntry;
-  onSelect: (organization?: string) => void;
-}) {
-  const label = selected?.organization.name ?? personal;
-  return (
-    <DropdownMenu modal={false}>
-      <DropdownMenuTrigger asChild>
-        <Button
-          id="new-repository-owner"
-          type="button"
-          variant="outline"
-          className="h-8 max-w-64 justify-start gap-2 px-2.5"
-        >
-          {selected ? (
-            <OrganizationAvatar size={18} />
-          ) : (
-            <UserAvatar name={personal} avatar={avatar} size={18} />
-          )}
-          <span className="truncate">{label}</span>
-          <TriangleDownIcon aria-hidden="true" />
-        </Button>
-      </DropdownMenuTrigger>
-      <DropdownMenuContent align="start" className="w-64">
-        <DropdownMenuLabel>Choose an owner</DropdownMenuLabel>
-        <DropdownMenuItem onSelect={() => onSelect(undefined)}>
-          <UserAvatar name={personal} avatar={avatar} size={20} />
-          <span className="min-w-0 flex-1 truncate">{personal}</span>
-          {!selected && <CheckIcon aria-label="Selected" />}
-        </DropdownMenuItem>
-        {organizations.length > 0 && (
-          <>
-            <DropdownMenuSeparator />
-            <DropdownMenuLabel>Organizations</DropdownMenuLabel>
-            {organizations.map((entry) => (
-              <DropdownMenuItem
-                key={entry.organization.id}
-                onSelect={() => onSelect(entry.organization.id)}
-              >
-                <OrganizationAvatar size={20} />
-                <span className="min-w-0 flex-1 truncate">
-                  {entry.organization.name}
-                </span>
-                {selected?.organization.id === entry.organization.id && (
-                  <CheckIcon aria-label="Selected" />
-                )}
-              </DropdownMenuItem>
-            ))}
-          </>
-        )}
-      </DropdownMenuContent>
-    </DropdownMenu>
-  );
 }
 
 function TemplatePicker({
@@ -367,67 +251,6 @@ function TemplatePicker({
         </div>
       </PopoverContent>
     </Popover>
-  );
-}
-
-function OwnerField({ children }: { children: ReactNode }) {
-  return (
-    <Field className="w-auto">
-      <FieldLabel htmlFor="new-repository-owner">
-        Owner <span aria-hidden="true">*</span>
-      </FieldLabel>
-      {children}
-    </Field>
-  );
-}
-
-function Availability({
-  owner,
-  label,
-  name,
-}: {
-  owner: string;
-  label: string;
-  name: string;
-}) {
-  const [checked, setChecked] = useState(name);
-  useEffect(() => {
-    const timer = setTimeout(() => setChecked(name), 300);
-    return () => clearTimeout(timer);
-  }, [name]);
-  const lookup = useRequest<{ repositories: Repository[] }>(
-    validName(checked)
-      ? `/api/repos?${new URLSearchParams({ owner, name: checked })}`
-      : null,
-  );
-  if (checked !== name || !lookup.data) return null;
-  const taken = lookup.data.repositories.length > 0;
-  return (
-    <p
-      role="status"
-      className={cn(
-        "flex items-center gap-1.5 text-sm",
-        taken ? "text-destructive" : "text-(--success)",
-      )}
-    >
-      {taken ? <XIcon aria-hidden="true" /> : <CheckIcon aria-hidden="true" />}
-      {taken ? (
-        <span>
-          The repository{" "}
-          <strong>
-            {label}/{name}
-          </strong>{" "}
-          already exists on this account.
-        </span>
-      ) : (
-        <span>
-          <strong>
-            {label}/{name}
-          </strong>{" "}
-          is available.
-        </span>
-      )}
-    </p>
   );
 }
 
@@ -671,67 +494,18 @@ function RepositoryForm({
           </FieldDescription>
         </Field>
         <FieldSeparator />
-        <FieldSet>
-          <FieldLegend id="new-repository-visibility" variant="label">
-            Visibility <span aria-hidden="true">*</span>
-          </FieldLegend>
-          <RadioGroup
-            aria-labelledby="new-repository-visibility"
-            value={visibility}
-            disabled={mutation.pending || Boolean(attempt)}
-            className="gap-0 divide-y overflow-hidden rounded-md border"
-            onValueChange={(value) => {
-              setVisibility(value === "public" ? "public" : "private");
-            }}
-          >
-            {destination.visibilities.map((value) => {
-              const id = `new-repository-${value}`;
-              const { Icon, label, help } = visibilityOptions[value];
-              return (
-                <label
-                  key={value}
-                  htmlFor={id}
-                  className={cn(
-                    "flex cursor-pointer items-start gap-3 px-3 py-3 transition-colors",
-                    visibility === value
-                      ? "bg-accent/50"
-                      : "hover:bg-accent/30",
-                  )}
-                >
-                  <RadioGroupItem
-                    id={id}
-                    value={value}
-                    className="mt-1"
-                    aria-labelledby={`${id}-label`}
-                    aria-describedby={`${id}-help`}
-                  />
-                  <Icon
-                    size={24}
-                    className="shrink-0 text-muted-foreground"
-                    aria-hidden="true"
-                  />
-                  <span className="grid gap-0.5">
-                    <span id={`${id}-label`} className="text-sm font-semibold">
-                      {label}
-                    </span>
-                    <span
-                      id={`${id}-help`}
-                      className="text-sm text-muted-foreground"
-                    >
-                      {help}
-                    </span>
-                  </span>
-                </label>
-              );
-            })}
-          </RadioGroup>
-          {!available && (
-            <FieldError>
-              Your saved visibility is no longer available. Choose an allowed
-              visibility to continue.
-            </FieldError>
-          )}
-        </FieldSet>
+        <VisibilityFieldSet
+          idPrefix="new-repository"
+          visibilities={destination.visibilities}
+          value={visibility}
+          disabled={mutation.pending || Boolean(attempt)}
+          onChange={setVisibility}
+          unavailableError={
+            !available
+              ? "Your saved visibility is no longer available. Choose an allowed visibility to continue."
+              : undefined
+          }
+        />
         <FieldSet>
           <FieldLegend variant="label">
             Initialize this repository with
@@ -1001,8 +775,9 @@ export function NewRepository({
       ? JSON.stringify([session.user.issuer, session.user.subject])
       : "local");
   const picker = (
-    <OwnerField>
+    <OwnerField htmlFor="new-repository-owner">
       <OwnerPicker
+        id="new-repository-owner"
         personal={personalName}
         avatar={avatar}
         organizations={organizations}
