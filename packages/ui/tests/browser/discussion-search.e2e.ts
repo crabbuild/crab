@@ -103,6 +103,37 @@ test("search completes native suggestions with Unicode caret ranges and preserve
   await expect(
     page.getByRole("listbox", { name: "Search suggestions" }),
   ).toBeVisible();
+  const labelOption = page.getByRole("option", {
+    name: "label: Filter by repository label",
+  });
+  await expect(labelOption).toBeVisible();
+  const labelStyle = await labelOption.evaluate((option) => {
+    const name = option.querySelector('[data-slot="filter-name"]');
+    const description = option.querySelector(
+      '[data-slot="filter-description"]',
+    );
+    const svgs = option.querySelectorAll("svg");
+    const icon = svgs[0];
+    const chevron = svgs[svgs.length - 1];
+    if (!name || !description || svgs.length < 2) return null;
+    const center = (element: Element) => {
+      const rect = element.getBoundingClientRect();
+      return rect.top + rect.height / 2;
+    };
+    const centers = [
+      center(icon),
+      center(name),
+      center(description),
+      center(chevron),
+    ];
+    return {
+      fontWeight: Number(getComputedStyle(name).fontWeight),
+      maxSpread: Math.max(...centers) - Math.min(...centers),
+    };
+  });
+  expect(labelStyle).not.toBeNull();
+  expect(labelStyle!.fontWeight).toBeGreaterThanOrEqual(700);
+  expect(labelStyle!.maxSpread).toBeLessThanOrEqual(2);
   await expectNoAccessibilityViolations(page);
   await input.fill("label:");
   await expect(search.getByRole("status")).toContainText("needs a value");
