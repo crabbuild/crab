@@ -637,11 +637,23 @@ Only the acknowledged first invocation can receive its in-memory secret.
 Duplicates and exact status/cancel return non-secret state; a lost secret requires
 explicit cancellation/revocation followed by a new request UUID. The account's
 complete inventory has at most50 reserved credentials per family, enforced by one
-CAS index. A missing index is reported as `missing`, not an empty complete list.
+CAS index. Its read-only inventory separates issued credentials from indexed
+Pending admissions, including their real request time, scope and expiry. A later
+sign-in of the same account can cancel or revoke a listed credential by ID without
+its lost request checkpoint. Activation can win that race, so this fences the
+credential rather than promising it was never issued. S3 inventory and negative
+recovery remain available with its listener off; new S3 issuance remains disabled.
+A missing index is reported as `missing`, not an empty complete list.
 Permanent terminal request records fence delayed writes; they have no TTL.
 Retain credential authorities/material/indexes until their exact audit ACK and
 canonical cleanup permit release. Ordinary browser logout leaves already-issued
 PAT/S3 credentials valid; account revision changes and explicit revoke deny them.
+Status and discovery cancel Pending admissions only after actual credential expiry
+or an irreversible account fence, without fabricated issue/revoke events or browser
+attribution. Such never-issued terminals may release reservations immediately;
+Active revocations retain material/reservations until exact audit acknowledgement.
+A Pending request not yet indexed consumes no inventory slot and cannot grant;
+listing cannot cancel an unobserved delayed POST whose original request was lost.
 
 ### Account security audit preparation
 

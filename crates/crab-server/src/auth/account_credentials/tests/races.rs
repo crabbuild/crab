@@ -24,7 +24,9 @@ async fn entered(observed: oneshot::Receiver<()>) {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn activation_and_cancellation_use_the_original_cas_in_both_winner_orders() {
-    for activation_wins in [false, true] {
+    for (activation_wins, maintenance) in
+        [(false, false), (true, false), (false, true), (true, true)]
+    {
         let store = Arc::new(DelayedAuth::default());
         let h = Harness::with_ci_key_store(
             "credential-cas",
@@ -57,18 +59,38 @@ async fn activation_and_cancellation_use_the_original_cas_in_both_winner_orders(
                 .await
         });
         entered(observed).await;
+        if maintenance {
+            let revision = auth
+                .account_state(&session.identity.subject)
+                .await
+                .unwrap()
+                .revision;
+            auth.set_account_suspended([1; 32], &session.identity.subject, revision, true)
+                .await
+                .unwrap();
+        }
         if activation_wins {
             let (observed_cancel, release_cancel) = gate(&store.next, path);
             let server = h.server.clone();
             let current = session.clone();
             let captured = request.clone();
             let cancellation = tokio::spawn(async move {
-                server
-                    .auth
-                    .as_ref()
-                    .unwrap()
-                    .cancel_credential(&current.identity, &current, &captured)
-                    .await
+                let auth = server.auth.as_ref().unwrap();
+                if maintenance {
+                    auth.state
+                        .revoke_credential(
+                            &authority::identity_key(&current.identity),
+                            Family::PersonalToken,
+                            id,
+                            Initiator::CredentialMaintenance,
+                            audit::CredentialRevocation::AccountChanged,
+                        )
+                        .await?;
+                    auth.credential_status(&current.identity, &captured).await
+                } else {
+                    auth.cancel_credential(&current.identity, &current, &captured)
+                        .await
+                }
             });
             entered(observed_cancel).await;
             release.send(()).unwrap();
@@ -82,13 +104,26 @@ async fn activation_and_cancellation_use_the_original_cas_in_both_winner_orders(
                 CredentialRequestState::Revoked
             );
         } else {
-            assert_eq!(
-                auth.cancel_credential(&session.identity, &session, &request)
+            if maintenance {
+                auth.state
+                    .revoke_credential(
+                        &authority::identity_key(&session.identity),
+                        Family::PersonalToken,
+                        id,
+                        Initiator::CredentialMaintenance,
+                        audit::CredentialRevocation::AccountChanged,
+                    )
                     .await
-                    .unwrap()
-                    .state,
-                CredentialRequestState::Cancelled
-            );
+                    .unwrap();
+            } else {
+                assert_eq!(
+                    auth.cancel_credential(&session.identity, &session, &request)
+                        .await
+                        .unwrap()
+                        .state,
+                    CredentialRequestState::Cancelled
+                );
+            }
             release.send(()).unwrap();
             assert!(matches!(
                 issuance.await.unwrap(),
@@ -102,6 +137,11 @@ async fn activation_and_cancellation_use_the_original_cas_in_both_winner_orders(
             .unwrap()
             .unwrap();
         assert_eq!(primary.outbox.len(), if activation_wins { 2 } else { 0 });
+        if maintenance && !activation_wins {
+            assert!(
+                matches!(primary.cancellation, Some(Cancellation::Ineligible(ref cause)) if cause.reason == audit::CredentialRevocation::AccountChanged)
+            );
+        }
         assert!(
             auth.state
                 .live_credential(auth.issuer(), Family::PersonalToken, id)
@@ -115,7 +155,8 @@ async fn activation_and_cancellation_use_the_original_cas_in_both_winner_orders(
 
 #[tokio::test(flavor = "multi_thread")]
 async fn late_unknown_index_and_material_puts_cannot_cross_a_cancelled_primary() {
-    for material_put in [false, true] {
+    for (material_put, maintenance) in [(false, false), (true, false), (false, true), (true, true)]
+    {
         let store = Arc::new(DelayedAuth::default());
         let h = Harness::with_ci_key_store(
             "credential-late-put",
@@ -150,9 +191,30 @@ async fn late_unknown_index_and_material_puts_cannot_cross_a_cancelled_primary()
                 .await
         });
         entered(observed).await;
-        auth.cancel_credential(&session.identity, &session, &request)
-            .await
-            .unwrap();
+        if maintenance {
+            let revision = auth
+                .account_state(&session.identity.subject)
+                .await
+                .unwrap()
+                .revision;
+            auth.set_account_suspended([1; 32], &session.identity.subject, revision, true)
+                .await
+                .unwrap();
+            auth.state
+                .revoke_credential(
+                    &target,
+                    Family::PersonalToken,
+                    id,
+                    Initiator::CredentialMaintenance,
+                    audit::CredentialRevocation::AccountChanged,
+                )
+                .await
+                .unwrap();
+        } else {
+            auth.cancel_credential(&session.identity, &session, &request)
+                .await
+                .unwrap();
+        }
         auth.state
             .cleanup_credential(Family::PersonalToken, id)
             .await
@@ -365,6 +427,22 @@ async fn s3_recovery_and_revocation_remain_available_without_the_listener() {
     let router = crate::auth::s3_keys::routes()
         .layer(Extension(principal.clone()))
         .with_state(server.clone());
+    let listing = router
+        .clone()
+        .oneshot(
+            Request::get("/api/s3-access-keys")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(listing.status(), StatusCode::OK);
+    let inventory: Value =
+        serde_json::from_slice(&to_bytes(listing.into_body(), 16384).await.unwrap()).unwrap();
+    assert_eq!(inventory["enabled"], false);
+    assert_eq!(inventory["keys"][0]["access_key_id"], access_id);
+    assert_eq!(inventory["pending"].as_array().unwrap().len(), 1);
+    assert_eq!(inventory["pending"][0]["name"], "pending");
     for (body, phase) in [(&active_body, "active"), (&pending_body, "pending")] {
         let response = router
             .clone()
@@ -414,7 +492,12 @@ async fn s3_recovery_and_revocation_remain_available_without_the_listener() {
         )
         .await
         .unwrap();
-    assert_eq!(listing.status(), StatusCode::NOT_FOUND);
+    assert_eq!(listing.status(), StatusCode::OK);
+    let inventory: Value =
+        serde_json::from_slice(&to_bytes(listing.into_body(), 16384).await.unwrap()).unwrap();
+    assert_eq!(inventory["enabled"], false);
+    assert!(inventory["keys"].as_array().unwrap().is_empty());
+    assert!(inventory["pending"].as_array().unwrap().is_empty());
     let creation = router
         .clone()
         .oneshot(

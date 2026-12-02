@@ -73,8 +73,9 @@ and migration limitations.
    prepared permanent sink and filter/upper-sequence-bound export. Private
    `server/management/security_audit.rs` and `cli/security_audit.rs` expose
    preparation, status, reconciliation and JSON/CSV export. Events currently use
-   `Source::Account`, `IdentitySessions` and `Session`; MarkerV2 owns browser/Git
-   inventory and ReplayV2 pins provider generation fences. PAT/S3, rejected
+   `Source::Account`, `IdentitySessions`, `Session`, `PersonalToken` and `S3Key`;
+   MarkerV2 owns browser/Git inventory and ReplayV2 pins provider generation
+   fences. Credential primaries own PAT/S3 issue/revoke outboxes; rejected
    sign-in and deploy-token audit producers remain separate work.
    `auth/scim/` owns the bearer-only user directory and its durable pending
    change. Reconciliation applies managed state through the same account

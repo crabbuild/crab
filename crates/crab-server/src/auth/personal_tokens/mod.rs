@@ -114,7 +114,7 @@ impl PersonalToken {
     }
 }
 
-/// A non-secret issued personal-token summary.
+/// A non-secret personal-token admission or issue summary.
 #[derive(Clone, Serialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
 pub(crate) struct PersonalTokenSummary {
@@ -194,7 +194,10 @@ pub(crate) enum PersonalTokenCreation {
 #[cfg_attr(test, derive(ts_rs::TS))]
 pub(crate) enum PersonalTokenInventory {
     Missing,
-    Ready { items: Vec<PersonalTokenSummary> },
+    Ready {
+        items: Vec<PersonalTokenSummary>,
+        pending: Vec<PersonalTokenSummary>,
+    },
 }
 
 pub(super) fn recognizes(secret: &str) -> bool {
@@ -247,8 +250,14 @@ async fn list(
         .await?
     {
         None => PersonalTokenInventory::Missing,
-        Some(items) => PersonalTokenInventory::Ready {
-            items: items
+        Some(inventory) => PersonalTokenInventory::Ready {
+            items: inventory
+                .issued
+                .into_iter()
+                .map(PersonalTokenSummary::try_from)
+                .collect::<Result<_, _>>()?,
+            pending: inventory
+                .pending
                 .into_iter()
                 .map(PersonalTokenSummary::try_from)
                 .collect::<Result<_, _>>()?,

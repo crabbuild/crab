@@ -57,6 +57,20 @@ impl Authentication {
             };
             observed = true;
             primary.matches(&target, input)?;
+            if primary.phase == CredentialRequestState::Pending
+                && let Some(reason) = self.state.credential_retirement_reason(&primary).await?
+            {
+                self.state
+                    .revoke_credential(
+                        &target,
+                        primary.family,
+                        id,
+                        Initiator::CredentialMaintenance,
+                        reason,
+                    )
+                    .await?;
+                continue;
+            }
             if primary.phase != CredentialRequestState::Active {
                 return Ok(AccountCredentialRequestStatus {
                     request_id: input.request_id,
@@ -289,7 +303,7 @@ impl Authentication {
                     phase: CredentialRequestState::Cancelled,
                     material_digest: None,
                     index_generation: None,
-                    cancellation: Some(Cancellation::new(session.sign_in_id)?),
+                    cancellation: Some(Cancellation::browser(session.sign_in_id)?),
                     revision: 1,
                     outbox: Vec::new(),
                 };
@@ -368,13 +382,16 @@ impl Authentication {
         &self,
         identity: &Identity,
         family: Family,
-    ) -> Result<Option<Vec<Summary>>, AuthError> {
+    ) -> Result<Option<Inventory>, AuthError> {
         self.require_credential_preparation().await?;
         let target = identity_key(identity);
         let Some((index, _)) = self.state.index(&target, family).await? else {
             return Ok(None);
         };
-        let mut items = Vec::new();
+        let mut inventory = Inventory {
+            issued: Vec::new(),
+            pending: Vec::new(),
+        };
         for id in &index.ids {
             let (primary, _) = self
                 .state
@@ -384,15 +401,24 @@ impl Authentication {
             if primary.target != target {
                 return Err(AuthError::CredentialIntegrity);
             }
-            if primary.phase == CredentialRequestState::Active {
-                if primary.index_generation != Some(index.generation) {
-                    return Err(AuthError::CredentialIntegrity);
+            match primary.phase {
+                CredentialRequestState::Active => {
+                    if primary.index_generation != Some(index.generation) {
+                        return Err(AuthError::CredentialIntegrity);
+                    }
+                    inventory.issued.push(primary.summary()?);
                 }
-                items.push(primary.summary()?);
+                CredentialRequestState::Pending => inventory.pending.push(primary.summary()?),
+                _ => (),
             }
         }
-        items.sort_by_key(|item| std::cmp::Reverse(item.created_at));
-        Ok(Some(items))
+        inventory
+            .issued
+            .sort_by_key(|item| std::cmp::Reverse(item.created_at));
+        inventory
+            .pending
+            .sort_by_key(|item| std::cmp::Reverse(item.created_at));
+        Ok(Some(inventory))
     }
 }
 impl Primary {
@@ -643,62 +669,5 @@ impl AuthState {
             expires_at,
             material: material.secret,
         }))
-    }
-    pub(super) async fn revoke_credential(
-        &self,
-        target: &IdentityKey,
-        family: Family,
-        id: Uuid,
-        actor: Initiator,
-        reason: audit::CredentialRevocation,
-    ) -> Result<(), AuthError> {
-        for _ in 0..super::super::STATE_CAS_ATTEMPTS {
-            let Some((mut primary, checkpoint)) = self.primary(family, id).await? else {
-                return Ok(());
-            };
-            if primary.target != *target {
-                return Ok(());
-            }
-            match primary.phase {
-                CredentialRequestState::Pending => {
-                    let Initiator::Browser { sign_in_id } = &actor else {
-                        return Err(AuthError::CredentialIntegrity);
-                    };
-                    primary.phase = CredentialRequestState::Cancelled;
-                    primary.cancellation = Some(Cancellation::new(*sign_in_id)?);
-                    primary.revision = primary
-                        .revision
-                        .checked_add(1)
-                        .ok_or(AuthError::CredentialIntegrity)?;
-                }
-                CredentialRequestState::Active => {
-                    primary.phase = CredentialRequestState::Revoked;
-                    let account_revision = primary
-                        .facts
-                        .as_ref()
-                        .ok_or(AuthError::CredentialIntegrity)?
-                        .account_revision;
-                    primary.push(
-                        actor.clone(),
-                        audit::Change::CredentialRevoked {
-                            credential_id: id,
-                            account_revision,
-                            reason,
-                        },
-                    )?;
-                }
-                _ => return Ok(()),
-            }
-            match self
-                .store
-                .update(&self.primary_path(family, id), primary.bytes()?, checkpoint)
-                .await
-            {
-                Ok(_) => return Ok(()),
-                Err(StorageError::StateConflict { .. }) => continue,
-                Err(error) => return Err(AuthError::CredentialUncertain(Box::new(error.into()))),
-            }
-        }
-        Err(AuthError::CredentialConflict)
     }
 }

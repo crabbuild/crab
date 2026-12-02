@@ -68,7 +68,7 @@ impl S3Key {
     }
 }
 
-/// A non-secret issued S3 access-key summary.
+/// A non-secret S3-key admission or issue summary.
 #[derive(Clone, Serialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
 pub(crate) struct S3KeySummary {
@@ -142,11 +142,15 @@ pub(crate) enum S3KeyCreation {
 #[serde(tag = "state", rename_all = "snake_case")]
 #[cfg_attr(test, derive(ts_rs::TS))]
 pub(crate) enum S3KeyInventory {
-    Missing,
+    Missing {
+        enabled: bool,
+    },
     Ready {
+        enabled: bool,
         endpoint: Option<String>,
         region: String,
         keys: Vec<S3KeySummary>,
+        pending: Vec<S3KeySummary>,
     },
 }
 fn access_key_id(id: Uuid) -> String {
@@ -222,17 +226,25 @@ async fn list(
     State(server): State<Arc<Server>>,
     Extension(principal): Extension<Principal>,
 ) -> Result<Json<S3KeyInventory>, AuthError> {
-    let (auth, identity, _) = key_manager(&server, &principal).await?;
+    let (auth, identity, _) = manager(&server, &principal).await?;
+    let enabled = server.s3.is_some();
     let inventory = match auth.credential_inventory(&identity, Family::S3Key).await? {
-        None => S3KeyInventory::Missing,
-        Some(items) => S3KeyInventory::Ready {
+        None => S3KeyInventory::Missing { enabled },
+        Some(inventory) => S3KeyInventory::Ready {
+            enabled,
             endpoint: server
                 .s3
                 .as_ref()
                 .and_then(|s3| s3.url.as_ref())
                 .map(|url| url.as_str().trim_end_matches('/').to_owned()),
             region: crate::s3::REGION.into(),
-            keys: items
+            keys: inventory
+                .issued
+                .into_iter()
+                .map(S3KeySummary::try_from)
+                .collect::<Result<_, _>>()?,
+            pending: inventory
+                .pending
                 .into_iter()
                 .map(S3KeySummary::try_from)
                 .collect::<Result<_, _>>()?,

@@ -4,8 +4,88 @@ use reqwest::Method;
 use serde_json::{Value, json};
 use tokio::sync::oneshot;
 
+// Seed a complete historical authority, not a newly issued credential under an
+// obsolete account revision. Its immutable material and issued event stay exact.
+async fn historical_active(
+    auth: &Authentication,
+    identity: &Identity,
+    input: Input,
+    facts: Facts,
+) -> (Primary, Bytes) {
+    let target = authority::identity_key(identity);
+    let family = input.scope.family();
+    let cid = auth
+        .credential_id(&target, family, input.request_id)
+        .unwrap();
+    let generation = auth
+        .state
+        .reserve_index(&target, family, cid)
+        .await
+        .unwrap();
+    let secret = match family {
+        Family::PersonalToken => material(cid).0,
+        Family::S3Key => SecretMaterial::S3Key {
+            salt: "cd".repeat(32),
+        },
+    };
+    let body = Material {
+        format: 2,
+        id: cid,
+        family,
+        secret,
+    }
+    .bytes()
+    .unwrap();
+    auth.state
+        .store
+        .create_strict(&auth.state.material_path(family, cid), body.clone())
+        .await
+        .unwrap();
+    let mut primary = Primary {
+        format: 2,
+        id: cid,
+        target: target.clone(),
+        family,
+        origin: Origin::Request {
+            digest: request_digest(&target, &input).unwrap(),
+            input: input.clone(),
+        },
+        name: input.name,
+        scope: input.scope,
+        facts: Some(facts.clone()),
+        phase: CredentialRequestState::Active,
+        material_digest: Some(*blake3::hash(&body).as_bytes()),
+        index_generation: Some(generation),
+        cancellation: None,
+        revision: 1,
+        outbox: Vec::new(),
+    };
+    let delta = Delta {
+        id: Uuid::new_v4(),
+        occurred_at_ms: facts.created_at * 1000,
+        previous_revision: 0,
+        revision: 1,
+        initiator: Initiator::Browser {
+            sign_in_id: facts.sign_in_id.unwrap(),
+        },
+        change: primary.issued_change().unwrap(),
+    };
+    let digest = primary.event(delta.clone()).digest().unwrap();
+    primary.outbox.push(PendingEvent { delta, digest });
+    primary.reserve_revoke().unwrap();
+    auth.state
+        .store
+        .create_strict(
+            &auth.state.primary_path(family, cid),
+            primary.bytes().unwrap(),
+        )
+        .await
+        .unwrap();
+    (primary, body)
+}
+
 #[tokio::test(flavor = "multi_thread")]
-async fn old_revision_status_retires_the_credential_without_invalidating_a_new_sign_in() {
+async fn account_fence_cancels_pending_and_status_settles_historical_active_for_a_new_sign_in() {
     for family in [Family::PersonalToken, Family::S3Key] {
         let store = Arc::new(DelayedAuth::default());
         let h = Harness::with_ci_key_store(
@@ -72,15 +152,15 @@ async fn old_revision_status_retires_the_credential_without_invalidating_a_new_s
         let current = h.json("/api/session", &current_cookie).await;
         assert!(current["user"].is_object());
         assert_ne!(current["sign_in_id"], json!(old.sign_in_id));
-        // The already-admitted writer can finish pinned to its old revision.
-        // Its response boundary need not acknowledge that now-dead credential.
+        // Maintenance wins the original Pending CAS while the HTTP invocation
+        // is paused. Releasing its stale activation cannot manufacture issuance.
         release.send(()).unwrap();
         let _response = issuance.await.unwrap().unwrap();
-        let admitted = auth.state.primary(family, cid).await.unwrap().unwrap().0;
-        assert_eq!(admitted.phase, CredentialRequestState::Active);
-        assert_eq!(
-            admitted.facts.as_ref().unwrap().account_revision,
-            captured.facts.as_ref().unwrap().account_revision
+        let cancelled = auth.state.primary(family, cid).await.unwrap().unwrap().0;
+        assert_eq!(cancelled.phase, CredentialRequestState::Cancelled);
+        assert!(cancelled.outbox.is_empty());
+        assert!(
+            matches!(cancelled.cancellation, Some(Cancellation::Ineligible(ref cause)) if cause.reason == audit::CredentialRevocation::AccountChanged)
         );
         assert!(
             auth.state
@@ -94,10 +174,45 @@ async fn old_revision_status_retires_the_credential_without_invalidating_a_new_s
             .write(Method::POST, &status_path, &current_cookie, body.clone())
             .await;
         assert_eq!(response.status(), reqwest::StatusCode::OK);
+        assert_eq!(
+            response.json::<Value>().await.unwrap()["state"],
+            "cancelled"
+        );
+        assert!(auth.state.primary(family, cid).await.unwrap().unwrap().0 == cancelled);
+
+        // Separately preserve the historical Active case. No worker runs after
+        // seeding, so exact status must settle it without sink acknowledgement.
+        let request_id = Uuid::now_v7();
+        body["request_id"] = json!(request_id);
+        let request = Input::new(
+            request_id,
+            old.sign_in_id,
+            "old revision",
+            Some(1),
+            captured.scope.clone(),
+        )
+        .unwrap();
+        let (admitted, original_material) =
+            historical_active(auth, &old.identity, request, captured.facts.unwrap()).await;
+        let cid = admitted.id;
+        let status_path = format!("/api/{family_path}/requests/status");
+        let response = h
+            .write(Method::POST, &status_path, &current_cookie, body.clone())
+            .await;
+        assert_eq!(response.status(), reqwest::StatusCode::OK);
         let resolved: Value = response.json().await.unwrap();
         assert_eq!(resolved["state"], "revoked");
         let terminal = auth.state.primary(family, cid).await.unwrap().unwrap().0;
         assert_eq!(terminal.outbox.len(), 2);
+        assert_eq!(
+            auth.state
+                .store
+                .get_with_etag_bounded(&auth.state.material_path(family, cid), MAX_MATERIAL as u64)
+                .await
+                .unwrap()
+                .0,
+            original_material
+        );
         assert!(matches!(
             terminal.outbox[1].delta.initiator,
             Initiator::CredentialMaintenance
@@ -149,90 +264,26 @@ async fn expired_status_preserves_binding_failures_and_uses_one_reserved_mainten
                 scope.clone(),
             )
             .unwrap();
-            let cid = auth
-                .credential_id(&target, family, captured.request_id)
-                .unwrap();
-            let generation = auth
-                .state
-                .reserve_index(&target, family, cid)
-                .await
-                .unwrap();
-            let secret = match family {
-                Family::PersonalToken => material(cid).0,
-                Family::S3Key => SecretMaterial::S3Key {
-                    salt: "cd".repeat(32),
-                },
-            };
-            let material_body = Material {
-                format: 2,
-                id: cid,
-                family,
-                secret,
-            }
-            .bytes()
-            .unwrap();
-            auth.state
-                .store
-                .create_strict(
-                    &auth.state.material_path(family, cid),
-                    material_body.clone(),
-                )
-                .await
-                .unwrap();
-            // A complete historical authority fixture, including its original
-            // issued event, leaves immutable material byte-identical throughout.
             let created_at = now_epoch().unwrap() - 2 * DAY;
             let revision = auth
                 .account_state(&current.identity.subject)
                 .await
                 .unwrap()
                 .revision;
-            let mut primary = Primary {
-                format: 2,
-                id: cid,
-                target: target.clone(),
-                family,
-                origin: Origin::Request {
-                    input: captured.clone(),
-                    digest: request_digest(&target, &captured).unwrap(),
-                },
-                name: captured.name.clone(),
-                scope,
-                facts: Some(Facts {
+            let (primary, material_body) = historical_active(
+                auth,
+                &current.identity,
+                captured.clone(),
+                Facts {
                     account_revision: revision,
                     account_name: current.identity.name.clone(),
                     created_at,
                     expires_at: created_at + DAY,
                     sign_in_id: Some(historical_sign_in),
-                }),
-                phase: CredentialRequestState::Active,
-                material_digest: Some(*blake3::hash(&material_body).as_bytes()),
-                index_generation: Some(generation),
-                cancellation: None,
-                revision: 1,
-                outbox: Vec::new(),
-            };
-            let delta = Delta {
-                id: Uuid::new_v4(),
-                occurred_at_ms: created_at * 1000,
-                previous_revision: 0,
-                revision: 1,
-                initiator: Initiator::Browser {
-                    sign_in_id: historical_sign_in,
                 },
-                change: primary.issued_change().unwrap(),
-            };
-            let digest = primary.event(delta.clone()).digest().unwrap();
-            primary.outbox.push(PendingEvent { delta, digest });
-            primary.reserve_revoke().unwrap();
-            auth.state
-                .store
-                .create_strict(
-                    &auth.state.primary_path(family, cid),
-                    primary.bytes().unwrap(),
-                )
-                .await
-                .unwrap();
+            )
+            .await;
+            let cid = primary.id;
             match corrupt {
                 Some("index") => {
                     let (mut index, checkpoint) =

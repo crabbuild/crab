@@ -68,7 +68,10 @@ impl Authentication {
                     .primary(family, id)
                     .await?
                     .ok_or(AuthError::CredentialIntegrity)?;
-                if primary.phase == CredentialRequestState::Active {
+                if matches!(
+                    primary.phase,
+                    CredentialRequestState::Active | CredentialRequestState::Pending
+                ) {
                     let reason = self.state.credential_retirement_reason(&primary).await?;
                     if let Some(reason) = reason {
                         self.state
@@ -204,6 +207,84 @@ impl AuthState {
                 Ok(_) => return Ok(()),
                 Err(StorageError::StateConflict { .. }) => (),
                 Err(error) => return Err(error.into()),
+            }
+        }
+        Err(AuthError::CredentialConflict)
+    }
+    pub(super) async fn revoke_credential(
+        &self,
+        target: &IdentityKey,
+        family: Family,
+        id: Uuid,
+        actor: Initiator,
+        reason: audit::CredentialRevocation,
+    ) -> Result<(), AuthError> {
+        for _ in 0..super::super::STATE_CAS_ATTEMPTS {
+            let Some((mut primary, checkpoint)) = self.primary(family, id).await? else {
+                return Ok(());
+            };
+            if primary.target != *target {
+                return Ok(());
+            }
+            match primary.phase {
+                CredentialRequestState::Pending => {
+                    primary.cancellation = Some(match (&actor, reason) {
+                        (
+                            Initiator::Browser { sign_in_id },
+                            audit::CredentialRevocation::Explicit,
+                        ) => Cancellation::browser(*sign_in_id)?,
+                        (
+                            Initiator::CredentialMaintenance,
+                            audit::CredentialRevocation::AccountChanged
+                            | audit::CredentialRevocation::Expired,
+                        ) => {
+                            if self.credential_retirement_reason(&primary).await? != Some(reason) {
+                                return Err(AuthError::CredentialConflict);
+                            }
+                            Cancellation::ineligible(reason)?
+                        }
+                        _ => return Err(AuthError::CredentialIntegrity),
+                    });
+                    primary.phase = CredentialRequestState::Cancelled;
+                    primary.revision = primary
+                        .revision
+                        .checked_add(1)
+                        .ok_or(AuthError::CredentialIntegrity)?;
+                }
+                CredentialRequestState::Active => {
+                    primary.phase = CredentialRequestState::Revoked;
+                    let account_revision = primary
+                        .facts
+                        .as_ref()
+                        .ok_or(AuthError::CredentialIntegrity)?
+                        .account_revision;
+                    primary.push(
+                        actor.clone(),
+                        audit::Change::CredentialRevoked {
+                            credential_id: id,
+                            account_revision,
+                            reason,
+                        },
+                    )?;
+                }
+                CredentialRequestState::Cancelled => {
+                    return self.cleanup_credential(family, id).await;
+                }
+                _ => return Ok(()),
+            }
+            match self
+                .store
+                .update(&self.primary_path(family, id), primary.bytes()?, checkpoint)
+                .await
+            {
+                Ok(_) => {
+                    if primary.phase == CredentialRequestState::Cancelled {
+                        self.cleanup_credential(family, id).await?;
+                    }
+                    return Ok(());
+                }
+                Err(StorageError::StateConflict { .. }) => continue,
+                Err(error) => return Err(AuthError::CredentialUncertain(Box::new(error.into()))),
             }
         }
         Err(AuthError::CredentialConflict)

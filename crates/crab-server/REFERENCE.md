@@ -533,7 +533,8 @@ url = "https://s3.crab.example.com"  # optional
 ### Turn S3 access off
 
 S3 access is off unless the configuration has an `[s3]` listener. Without one
-the server opens no S3 port, and access-key creation/inventory answer that S3 is disabled,
+the server opens no S3 port, and access-key creation answers that S3 is disabled.
+Inventory remains readable with `enabled:false`, including Pending reservations,
 and **Settings → S3 access keys** says S3 is not enabled. Removing `[s3]` turns
 S3 off for every account; unrevoked keys resume when it comes back. Exact
 request status/cancel and known-ID revoke remain available to the verified
@@ -554,8 +555,12 @@ browser session with `{"name":"laptop","scope":"read","expires_in_days":30,
 "request_id":"UUID","expected_sign_in_id":"CURRENT_SESSION_SIGN_IN_UUID"}`.
 Only a first, proved issuance returns `{state:"issued",credential:{...}}`; the credential shows `access_key_id` (`CRAB` and 32 hexadecimal digits) and
 `secret_access_key` (40 hexadecimal digits) once. `GET /api/s3-access-keys`
-returns `{state:"missing"}` or the complete bounded
-`{state:"ready",endpoint,region,keys}` inventory.
+returns `{state:"missing",enabled}` or the complete bounded
+`{state:"ready",enabled,endpoint,region,keys,pending}` inventory. `pending` uses the
+same non-secret summary fields; its `created_at` is admission time, not proof of
+issuance. The index reserves at most50 IDs across both arrays and terminal
+reservations still waiting for exact audit acknowledgement; terminals are omitted
+from these arrays.
 `DELETE /api/s3-access-keys/{access_key_id}` permanently fences one, including
 a known Pending primary without material.
 
@@ -2783,6 +2788,20 @@ CAS/outbox. It returns the persisted outcome without waiting for sink delivery;
 that old credential state does not invalidate the caller's current sign-in.
 A missing/mismatched Active index membership is an integrity failure, not usable
 Active status. Missing inventory is distinct from a complete `ready` inventory.
+Read-only PAT inventory returns `{state:"ready",items,pending}`; S3 inventory
+returns `{state:"ready",enabled,endpoint,region,keys,pending}` and remains readable
+with the listener off. Pending summaries expose only the indexed credential ID,
+name, scope, real admission time and expiry. Exact-ID DELETE lets a later sign-in
+of the same account cancel or revoke a reservation after its request journal was
+lost. It never retrieves a secret or guarantees activation did not win first.
+Status POST and bounded discovery also cancel irreversibly account-fenced or
+expired Pending admissions. These never-issued terminals record the real denial
+cause without inventing a browser actor or audit event; browser logout alone does
+not retire them. Permanent browser cancellation tombstones retain their exact
+existing wire shape. Index/material cleanup may immediately release never-issued
+terminals, while Active revocations still require exact event acknowledgements.
+Listing itself makes no writes and cannot find a delayed request before index
+admission; that request consumes no slot and cannot grant before reservation.
 
 `GET/POST /internal/accounts/credentials` and private
 `accounts credential-status` / `accounts prepare-credentials` own explicit
@@ -6837,12 +6856,15 @@ accepts only an interactive browser session (a token cannot mint tokens):
 
 ```http
 POST /api/personal-access-tokens
-{"name": "GitHub CLI", "scopes": ["repo", "read:org", "gist"], "expires_in_days": 30}
+{"name": "GitHub CLI", "scopes": ["repo", "read:org", "gist"], "expires_in_days": 30, "request_id": "UUID", "expected_sign_in_id": "CURRENT_SESSION_SIGN_IN_UUID"}
 ```
 
-The response contains `token` once; Crab stores only its digest. `GET` lists
-your tokens and `DELETE /api/personal-access-tokens/{id}` revokes one. Tokens
-expire after 1 to 366 days, and at most 50 exist per account.
+Only the original proved issuance returns `{state:"issued",credential:{token,...}}`;
+Crab stores only its digest. `GET` returns `missing` or a bounded `ready` inventory
+with issued `items` and `pending` admissions.
+`DELETE /api/personal-access-tokens/{id}` cancels or revokes one, including a listed Pending
+reservation whose request journal is lost. Tokens expire after 1 to 366 days, and
+at most50 reservations exist per account.
 
 | Scope | Effect |
 | --- | --- |

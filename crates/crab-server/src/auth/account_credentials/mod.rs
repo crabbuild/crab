@@ -184,21 +184,44 @@ struct Primary {
     outbox: Vec<PendingEvent>,
 }
 
+// Permanent browser tombstones retain their existing exact wire shape. The
+// disjoint strict cause records add maintenance without inventing a browser.
+#[derive(Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(untagged)]
+enum Cancellation {
+    Browser(BrowserCancellation),
+    Ineligible(PendingDenial),
+}
 #[derive(Clone, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
-struct Cancellation {
+struct BrowserCancellation {
     sign_in_id: Uuid,
     at_ms: u64,
 }
+#[derive(Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct PendingDenial {
+    reason: audit::CredentialRevocation,
+    at_ms: u64,
+}
 impl Cancellation {
-    fn new(sign_in_id: Uuid) -> Result<Self, AuthError> {
+    fn browser(sign_in_id: Uuid) -> Result<Self, AuthError> {
         if sign_in_id.is_nil() {
             return Err(AuthError::Invalid);
         }
-        Ok(Self {
+        Ok(Self::Browser(BrowserCancellation {
             sign_in_id,
             at_ms: now_epoch()?.checked_mul(1000).ok_or(AuthError::Invalid)?,
-        })
+        }))
+    }
+    fn ineligible(reason: audit::CredentialRevocation) -> Result<Self, AuthError> {
+        if reason == audit::CredentialRevocation::Explicit {
+            return Err(AuthError::CredentialIntegrity);
+        }
+        Ok(Self::Ineligible(PendingDenial {
+            reason,
+            at_ms: now_epoch()?.checked_mul(1000).ok_or(AuthError::Invalid)?,
+        }))
     }
 }
 
@@ -278,6 +301,11 @@ pub(super) struct Summary {
     pub(super) created_at: u64,
     pub(super) expires_at: u64,
 }
+pub(super) struct Inventory {
+    pub(super) issued: Vec<Summary>,
+    pub(super) pending: Vec<Summary>,
+}
+
 impl Primary {
     fn summary(&self) -> Result<Summary, AuthError> {
         let f = self.facts.as_ref().ok_or(AuthError::CredentialIntegrity)?;
@@ -341,13 +369,26 @@ impl Primary {
                 }
             }
         }
-        if (self.phase == CredentialRequestState::Cancelled) != self.cancellation.is_some()
-            || self
-                .cancellation
-                .as_ref()
-                .is_some_and(|c| c.sign_in_id.is_nil() || c.at_ms > i64::MAX as u64)
-        {
+        if (self.phase == CredentialRequestState::Cancelled) != self.cancellation.is_some() {
             return Err(AuthError::CredentialIntegrity);
+        }
+        match &self.cancellation {
+            Some(Cancellation::Browser(cause))
+                if cause.sign_in_id.is_nil() || cause.at_ms > i64::MAX as u64 =>
+            {
+                return Err(AuthError::CredentialIntegrity);
+            }
+            Some(Cancellation::Ineligible(cause)) => {
+                let facts = self.facts.as_ref().ok_or(AuthError::CredentialIntegrity)?;
+                if cause.at_ms > i64::MAX as u64
+                    || cause.reason == audit::CredentialRevocation::Explicit
+                    || cause.reason == audit::CredentialRevocation::Expired
+                        && facts.expires_at > cause.at_ms / 1000
+                {
+                    return Err(AuthError::CredentialIntegrity);
+                }
+            }
+            _ => (),
         }
         let bound =
             self.material_digest.is_some() && self.index_generation.is_some_and(|id| !id.is_nil());

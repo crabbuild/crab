@@ -4,6 +4,7 @@ use axum::http::{HeaderMap, header};
 use std::sync::Arc;
 
 mod migration;
+mod pending;
 mod races;
 mod status;
 
@@ -160,7 +161,9 @@ async fn prearrival_cancel_and_new_sign_in_cannot_become_the_original_issuer() {
         .unwrap()
         .unwrap();
     assert!(primary.facts.is_none() && primary.outbox.is_empty());
-    assert_eq!(primary.cancellation.unwrap().sign_in_id, next.sign_in_id);
+    assert!(
+        matches!(primary.cancellation, Some(Cancellation::Browser(cause)) if cause.sign_in_id == next.sign_in_id)
+    );
     assert!(
         auth.state
             .store
@@ -222,6 +225,7 @@ async fn all_fifty_reservations_are_visible_and_concurrent_overflow_cannot_grant
         .unwrap();
     assert_eq!(
         items
+            .issued
             .into_iter()
             .map(|item| item.id)
             .collect::<std::collections::BTreeSet<_>>(),
@@ -276,20 +280,14 @@ async fn browser_logout_preserves_both_families_but_account_revision_does_not() 
     assert!(auth.verify_personal_token(&pat.secret).await.is_none());
     assert!(auth.s3_credential(&access_key).await.unwrap().is_none());
     h.drain_account_audit().await;
-    assert!(
-        auth.credential_inventory(&session.identity, Family::PersonalToken)
+    for family in [Family::PersonalToken, Family::S3Key] {
+        let inventory = auth
+            .credential_inventory(&session.identity, family)
             .await
             .unwrap()
-            .unwrap()
-            .is_empty()
-    );
-    assert!(
-        auth.credential_inventory(&session.identity, Family::S3Key)
-            .await
-            .unwrap()
-            .unwrap()
-            .is_empty()
-    );
+            .unwrap();
+        assert!(inventory.issued.is_empty() && inventory.pending.is_empty());
+    }
     h.close().await;
 }
 
