@@ -281,17 +281,17 @@ export function CatalogSearchInput({
                 className="size-4 shrink-0 text-muted-foreground"
                 aria-hidden="true"
               />
-              <span className="flex min-w-0 flex-1 flex-wrap items-center gap-x-3 gap-y-0.5">
+              <span className="flex min-w-0 flex-1 flex-wrap items-baseline gap-x-1.5 gap-y-0.5">
                 <code
                   data-slot="filter-name"
-                  className="font-mono text-sm leading-5 font-bold text-foreground wrap-anywhere"
+                  className="font-mono text-[13px] leading-5 font-bold text-foreground wrap-anywhere"
                 >
                   {item.value}
                 </code>
                 {item.description && (
                   <span
                     data-slot="filter-description"
-                    className="min-w-0 text-xs leading-5 text-muted-foreground wrap-anywhere"
+                    className="min-w-0 text-[13px] leading-5 text-muted-foreground wrap-anywhere"
                   >
                     {item.description}
                   </span>

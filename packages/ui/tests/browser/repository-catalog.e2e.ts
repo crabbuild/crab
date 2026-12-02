@@ -281,7 +281,7 @@ test("repository search pages on the server and restores a stale continuation", 
   });
   expect(propertyStyle).not.toBeNull();
   expect(propertyStyle!.fontWeight).toBeGreaterThanOrEqual(700);
-  expect(propertyStyle!.maxSpread).toBeLessThanOrEqual(2);
+  expect(propertyStyle!.maxSpread).toBeLessThanOrEqual(1);
   await organizationSearch.press("Escape");
   await expect(page.getByRole("listbox")).toHaveCount(0);
   await expect(organizationSearch).toHaveValue("project prop");
