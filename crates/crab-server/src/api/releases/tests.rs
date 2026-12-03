@@ -1087,3 +1087,108 @@ async fn native_browser_watches_releases_and_opens_the_published_version() {
     drop(browser);
     h.close().await;
 }
+
+#[tokio::test]
+async fn writer_workspace_refreshes_catalog_grant_before_disclosing_pending_requests() {
+    use crate::cells::repository::releases::{self, asset_state::Selector};
+    let h = Harness::new(false).await;
+    let cookie = h.login().await;
+    let repo = h
+        .server
+        .repositories
+        .get(&("team".into(), "private".into()))
+        .unwrap();
+    let auth = h.server.auth.as_ref().unwrap();
+    let mut headers = axum::http::HeaderMap::new();
+    headers.insert(header::COOKIE, cookie.parse().unwrap());
+    let raw = auth.principal(&headers).await;
+    let identity = raw.identity().unwrap();
+    let admitted = raw.with_membership(repo.id, &repo.config, auth.issuer(), None);
+    assert!(admitted.can_write(repo.id));
+    let cell = crate::app::repository_cell(&h.server, &repo).unwrap();
+    let create = releases::CreateReleaseInput {
+        submission_id: *uuid::Uuid::now_v7().as_bytes(),
+        author: (&identity).into(),
+        tag_name: "v-workspace".into(),
+        target_oid: "a".repeat(40),
+        title: "Workspace".into(),
+        body: String::new(),
+        prerelease: false,
+        draft: false,
+    };
+    cell.client
+        .command::<releases::CreateRelease>(
+            &cell.target,
+            crate::app::mutation_identity().unwrap(),
+            create,
+        )
+        .await
+        .unwrap();
+    cell.client
+        .command::<releases::CompleteReleasePublication>(
+            &cell.target,
+            crate::app::mutation_identity().unwrap(),
+            releases::CompleteReleasePublicationInput {
+                number: 1,
+                expected_version: 0,
+                tag_oid: "a".repeat(40),
+                publisher: (&identity).into(),
+            },
+        )
+        .await
+        .unwrap();
+    cell.client
+        .command::<releases::ReserveReleaseAsset>(
+            &cell.target,
+            crate::app::mutation_identity().unwrap(),
+            releases::ReserveReleaseAssetInput {
+                reservation: releases::ReleaseAssetReservation {
+                    release: 1,
+                    request_id: *uuid::Uuid::now_v7().as_bytes(),
+                    expected_version: 1,
+                    name: "private-pending.bin".into(),
+                    content_type: "application/octet-stream".into(),
+                    uploader: (&identity).into(),
+                    size: 0,
+                    sha256: [7; 32],
+                },
+            },
+        )
+        .await
+        .unwrap();
+    let catalog = h.server.catalog().unwrap();
+    let mut members = repo.config.members.clone();
+    for member in &mut members {
+        if member.subject == identity.subject {
+            member.access = crate::RepositoryAccess::Read;
+        }
+    }
+    catalog
+        .set_members("team", "private", members.clone(), true)
+        .await
+        .unwrap();
+    // This admitted object deliberately retains its old write snapshot. The
+    // private owner must resolve the changed durable authority itself.
+    assert!(admitted.can_write(repo.id));
+    let value = super::detail_view(&h.server, &repo, &admitted, Selector::Number(1))
+        .await
+        .unwrap();
+    assert!(value.get("pending_assets").is_none());
+    assert_eq!(value["number"], 1);
+    members.retain(|member| member.subject != identity.subject);
+    catalog
+        .set_members("team", "private", members, true)
+        .await
+        .unwrap();
+    assert!(matches!(
+        super::detail_view(
+            &h.server,
+            &repo,
+            &admitted,
+            Selector::Tag("v-workspace".into())
+        )
+        .await,
+        Err(crate::app::Error::NotFound)
+    ));
+    h.close().await;
+}

@@ -336,7 +336,7 @@ async fn preparation_backfills_attached_identity_and_seals_unbound_pending_in_fr
         reserve(&cell, &pending).await;
         legacy.push(pending);
     }
-    write::<asset_state::Historical>(&cell, legacy.clone()).await;
+    write::<asset_state::Historical>(&cell, (legacy.clone(), false)).await;
     assert!(workspace(&cell).await.pending.is_none());
     assert_eq!(
         read::<asset_state::GetState>(&cell, ()).await,
@@ -373,5 +373,61 @@ async fn preparation_backfills_attached_identity_and_seals_unbound_pending_in_fr
         reserve(&cell, &reservation(2, "pending-0.bin")).await,
         ReserveReleaseAssetOutcome::Reserved(_)
     ));
+    fixtures::close(&server).await;
+}
+
+#[tokio::test]
+async fn concurrent_exact_assets_attach_once_and_reject_changed_bytes() {
+    let server = fixtures::fixture().await;
+    let repo = server.repositories.values()[0].clone();
+    let cell = crate::app::repository_cell(&server, &repo).unwrap();
+    create(&cell, true).await;
+    let input = reservation(1, "concurrent.bin");
+    let (first, second) = tokio::join!(reserve(&cell, &input), reserve(&cell, &input));
+    assert!(matches!(first, ReserveReleaseAssetOutcome::Reserved(_)));
+    assert!(matches!(second, ReserveReleaseAssetOutcome::Reserved(_)));
+    let (first, second) = tokio::join!(attach(&cell, &input), attach(&cell, &input));
+    assert!(matches!(first, AttachReleaseAssetOutcome::Attached(_)));
+    assert!(matches!(second, AttachReleaseAssetOutcome::Attached(_)));
+    let release = read::<GetRelease>(&cell, 1).await.unwrap();
+    assert_eq!(release.version, 2);
+    assert_eq!(release.assets.len(), 1);
+    let mut changed = input.clone();
+    changed.sha256 = [8; 32];
+    assert!(matches!(
+        reserve(&cell, &changed).await,
+        ReserveReleaseAssetOutcome::RequestConflict
+    ));
+    fixtures::close(&server).await;
+}
+
+#[tokio::test]
+async fn invalid_legacy_asset_join_cannot_mark_preparation_ready() {
+    use crate::cells::repository::collaboration::lifecycle::{
+        LifecycleStatus, PrepareLifecycleInput,
+    };
+    let server = fixtures::fixture().await;
+    let repo = server.repositories.values()[0].clone();
+    let cell = crate::app::repository_cell(&server, &repo).unwrap();
+    create(&cell, true).await;
+    let input = reservation(1, "retained.bin");
+    reserve(&cell, &input).await;
+    attach(&cell, &input).await;
+    let before = read::<GetRelease>(&cell, 1).await.unwrap();
+    write::<asset_state::Historical>(&cell, (vec![input], true)).await;
+    let result = cell
+        .client
+        .command::<asset_state::Prepare>(
+            &cell.target,
+            crate::app::mutation_identity().unwrap(),
+            PrepareLifecycleInput { version: 0 },
+        )
+        .await;
+    assert!(result.is_err());
+    assert_eq!(
+        read::<asset_state::GetState>(&cell, ()).await,
+        LifecycleStatus::Outdated
+    );
+    assert_eq!(read::<GetRelease>(&cell, 1).await.unwrap(), before);
     fixtures::close(&server).await;
 }

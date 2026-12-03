@@ -339,14 +339,21 @@ pub(in crate::cells::repository) struct Historical;
 impl Mutation for Historical {
     const CLASS: &'static str = super::super::CLASS;
     const ID: u32 = 994;
-    type Input = Vec<ReleaseAssetReservation>;
+    type Input = (Vec<ReleaseAssetReservation>, bool);
     type Output = ();
     fn execute(
         context: &mut Transaction<'_>,
         input: Self::Input,
     ) -> crate::cells::Result<MutationResult<()>> {
-        for reservation in input {
+        let (reservations, remove_submission) = input;
+        let first = reservations
+            .first()
+            .map(|value| (value.release, value.request_id));
+        for reservation in reservations {
             context.query("UPDATE repository_release_asset_submissions SET payload_digest = ? WHERE release_number = ? AND request_id = ?", &[SqlValue::Blob(validation::legacy_asset_reservation_digest(&reservation).as_bytes().to_vec()), integer(reservation.release)?, SqlValue::Blob(reservation.request_id.to_vec())])?;
+        }
+        if let Some((release, id)) = first.filter(|_| remove_submission) {
+            context.query("DELETE FROM repository_release_asset_submissions WHERE release_number = ? AND request_id = ?", &[integer(release)?, SqlValue::Blob(id.to_vec())])?;
         }
         context.delete_document(KEY)?;
         Ok(MutationResult::Success(()))

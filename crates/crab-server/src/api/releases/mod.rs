@@ -785,7 +785,10 @@ async fn detail_view(
         let workspace = storage::workspace(server, repo, selector)
             .await?
             .ok_or(Error::ReleaseNotFound)?;
-        let can_write = principal.can_write(repo.id);
+        // The admitted principal carries a grant snapshot. Refresh the actual
+        // catalog/team authority before disclosing writer-only pending IDs.
+        let current = app::membership(server, principal, repo).await?;
+        let can_write = current.principal.can_write(repo.id);
         let release = visible_release_record(Some(workspace.release), can_write)?;
         let mut value = view(&release);
         if !can_write {

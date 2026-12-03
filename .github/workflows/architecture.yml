@@ -302,6 +302,7 @@ jobs:
           cargo build -p crab-server --locked --bin crab-server
           run_test cargo test -p crab-server --locked --example qualify_http_load
           for test in \
+            release_recovery::rustfs_release_asset_recovers_exact_bytes_and_cancels_discovered_pending_after_restart \
             scim::rustfs_scim_revocation_reaches_both_serving_processes_and_survives_restart \
             automation::rustfs_automation_revocation_blocks_admitted_push_and_survives_restart \
             protected_pull::rustfs_protected_pull_enforces_exact_review_and_app_check_then_recovers_on_peer \
