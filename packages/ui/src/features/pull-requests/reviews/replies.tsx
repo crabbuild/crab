@@ -1,5 +1,5 @@
 import { useState, type ReactNode } from "react";
-import { Author } from "@/components/discussion/author";
+import { Author, sameAuthor } from "@/components/discussion/author";
 import { CommentActions } from "@/components/discussion/conversation/comment-actions";
 import { CommentVisibility } from "@/components/discussion/conversation/comment-visibility";
 import { EditHistory } from "@/components/discussion/conversation/edit-history";
@@ -146,52 +146,47 @@ export function ReviewReplies({
         <div className="review-thread-footer">
           {showComposer ? (
             <form className="review-reply-form" onSubmit={submit}>
-              <div
-                className={`review-reply-composer-row${showReplyControls ? " expanded" : ""}`}
-              >
-                <div className="review-reply-input-wrap">
-                  <Editor
-                    id={`reply-${thread.number}`}
-                    label="Reply"
-                    placeholder="Write a reply"
-                    compact
-                    collapsed={!showReplyControls}
-                    rows={showReplyControls ? 4 : 1}
-                    onExpand={() => setReplyOpen(true)}
-                    value={body}
-                    onChange={setBody}
-                    disabled={mutation.pending}
-                    required
-                  />
-                </div>
-                {!showReplyControls && footerActions}
-              </div>
+              <Editor
+                id={`reply-${thread.number}`}
+                label="Reply"
+                placeholder="Write a reply"
+                compact
+                collapsed={!showReplyControls}
+                rows={showReplyControls ? 4 : 1}
+                onExpand={() => setReplyOpen(true)}
+                value={body}
+                onChange={setBody}
+                disabled={mutation.pending}
+                required
+              />
               <Failure message={mutation.error} />
-              {showReplyControls && (
+              {(showReplyControls || footerActions) && (
                 <div className="review-reply-actions">
                   {footerActions}
-                  <div className="review-reply-submit-group">
-                    <Button
-                      variant="outline"
-                      size="sm"
-                      type="button"
-                      disabled={mutation.pending}
-                      onClick={() => {
-                        setBody("");
-                        setReplyOpen(false);
-                      }}
-                    >
-                      Cancel
-                    </Button>
-                    <Button
-                      size="sm"
-                      type="submit"
-                      className="pull-review-cta"
-                      disabled={!canPost || mutation.pending || !body.trim()}
-                    >
-                      {mutation.pending ? "Replying…" : "Reply"}
-                    </Button>
-                  </div>
+                  {showReplyControls && (
+                    <div className="review-reply-submit-group">
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        type="button"
+                        disabled={mutation.pending}
+                        onClick={() => {
+                          setBody("");
+                          setReplyOpen(false);
+                        }}
+                      >
+                        Cancel
+                      </Button>
+                      <Button
+                        size="sm"
+                        type="submit"
+                        className="pull-review-cta"
+                        disabled={!canPost || mutation.pending || !body.trim()}
+                      >
+                        {mutation.pending ? "Replying…" : "Reply"}
+                      </Button>
+                    </div>
+                  )}
                 </div>
               )}
             </form>
@@ -270,29 +265,34 @@ function ReviewReplyItem({
                 />
               )}
             </div>
-            <CommentActions
-              href={repoHref(repo, {
-                view: "pulls",
-                pull: String(pull.number),
-                pull_tab: "files",
-                thread: String(thread.number),
-                reply: String(reply.number),
-              })}
-              body={visible ? reply.body : undefined}
-              label={`Reply #${reply.number} actions`}
-              triggerRef={editTrigger}
-              disabled={mutation.pending}
-              moderation={moderation}
-              edit={
-                visible &&
-                reply.can_edit &&
-                canPost &&
-                !repo.archived &&
-                !editing
-                  ? { label: "Edit reply", run: () => setEditing(true) }
-                  : undefined
-              }
-            />
+            <div className="ml-auto flex shrink-0 items-center gap-1.5">
+              {sameAuthor(reply.author, pull.author) && (
+                <span className="review-author-badge">Author</span>
+              )}
+              <CommentActions
+                href={repoHref(repo, {
+                  view: "pulls",
+                  pull: String(pull.number),
+                  pull_tab: "files",
+                  thread: String(thread.number),
+                  reply: String(reply.number),
+                })}
+                body={visible ? reply.body : undefined}
+                label={`Reply #${reply.number} actions`}
+                triggerRef={editTrigger}
+                disabled={mutation.pending}
+                moderation={moderation}
+                edit={
+                  visible &&
+                  reply.can_edit &&
+                  canPost &&
+                  !repo.archived &&
+                  !editing
+                    ? { label: "Edit reply", run: () => setEditing(true) }
+                    : undefined
+                }
+              />
+            </div>
           </div>
         )}
       >
