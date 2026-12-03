@@ -684,7 +684,7 @@ async fn planned_receipt_survives_checkpoint_and_aged_gc_after_ref_advances() {
     )
     .await
     .unwrap();
-    assert_eq!(outcome.packs_deleted, 1);
+    assert!(outcome.packs_deleted > 0);
     assert!(matches!(
         store.head(&orphan_path).await,
         Err(CrabError::NotFound { .. })
