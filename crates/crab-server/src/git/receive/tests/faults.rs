@@ -646,6 +646,7 @@ async fn commit_issue_closure_recovers_from_a_committed_default_ref_receipt() {
             &format!("{ROOT}/contents"),
             &alice,
             json!({
+                "request_id": uuid::Uuid::new_v4(),
                 "branch":"refs/heads/main", "expected_head":tip, "path_hex":"726561646d652e6d64",
                 "content":"Changed in the browser.\n", "message":"Resolves: #2"
             }),

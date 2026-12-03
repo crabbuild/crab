@@ -113,6 +113,10 @@ The Cell repository facade in `src/cells/repository/mod.rs` exposes typed
 operations. `models.rs` owns common records/inputs; `issues/` owns issue and
 comment operations, `reads.rs` owns snapshot presentation reads and `lifecycle/`
 owns canonical close reasons/times and explicit bounded preparation.
+`cells/repository/file_commands/` owns compact UUID-bound browser file reservations
+and frozen author/time/ref metadata. `api/contents/` hashes bytes and builds Git;
+`git/receive/` publishes with canonical capsule plan proof. No native file bytes or
+second Applied ledger; private stopped-writer preparation gates existing Cells.
 `api/issues/templates/` owns the default-branch template chooser, bounded Git
 file reads and signed defaults for issue submission. Inheritance uses a
 readable `.github` repository in the same namespace and binds the proof to
@@ -634,7 +638,7 @@ URLs from.
 | Task | Start here | Also inspect |
 | --- | --- | --- |
 | HTTP receive | `crates/crab-server/src/git/receive/mod.rs` | `crates/crab-write/src/journal.rs` |
-| Content reads | `crates/crab-server/src/api/contents.rs` | `crates/crab-remote-git/src/snapshot/mod.rs` |
+| Content reads | `crates/crab-server/src/api/contents/mod.rs` | `crates/crab-remote-git/src/snapshot/mod.rs` |
 | Auth or routing | `crates/crab-server/src/server/http/mod.rs` | `crates/crab-server/src/server/http/boundary.rs`, `src/auth/mod.rs` |
 | Read readiness | `crates/crab-server/src/repository/mod.rs` | `src/server/background.rs`, `src/repository/maintenance.rs`, `crates/crab-write/src/generation.rs` |
 | Management and capacity | `crates/crab-server/src/server/management/mod.rs` | `src/server/capacity.rs`, `src/metrics/mod.rs` |

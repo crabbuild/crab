@@ -139,6 +139,7 @@ async fn non_members_cannot_trigger_repository_publication() {
         (
             reqwest::Method::POST,
             json!({
+                "request_id": uuid::Uuid::new_v4(),
                 "branch": "refs/heads/main",
                 "expected_head": "1111111111111111111111111111111111111111",
                 "path_hex": "524541444d452e6d64",
@@ -149,6 +150,7 @@ async fn non_members_cannot_trigger_repository_publication() {
         (
             reqwest::Method::PATCH,
             json!({
+                "request_id": uuid::Uuid::new_v4(),
                 "branch": "refs/heads/main",
                 "expected_head": "1111111111111111111111111111111111111111",
                 "expected_blob": "2222222222222222222222222222222222222222",
@@ -160,6 +162,7 @@ async fn non_members_cannot_trigger_repository_publication() {
         (
             reqwest::Method::DELETE,
             json!({
+                "request_id": uuid::Uuid::new_v4(),
                 "branch": "refs/heads/main",
                 "expected_head": "1111111111111111111111111111111111111111",
                 "expected_blob": "2222222222222222222222222222222222222222",

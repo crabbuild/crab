@@ -74,6 +74,7 @@ fn native_plan_id(
 
 pub(super) enum Publication {
     NativePush,
+    FileCommand(Box<super::FilePublication>),
     IssueBranch(super::IssueBranchPublication),
     PullBranch(super::PullBranchPublication),
     ReviewSuggestions(super::SuggestionPublication),
@@ -89,6 +90,7 @@ impl Publication {
     fn plan_id(&self) -> Option<String> {
         match self {
             Self::NativePush => None,
+            Self::FileCommand(file) => Some(file.intended.plan_id.clone()),
             Self::IssueBranch(branch) => Some(branch.request.plan(branch.source.id)),
             Self::PullBranch(edit) => Some(edit.plan_id.clone()),
             Self::ReviewSuggestions(batch) => Some(batch.plan_id.clone()),
@@ -104,6 +106,7 @@ impl Publication {
     ) -> &'a CancellationToken {
         match self {
             Self::NativePush
+            | Self::FileCommand(_)
             | Self::IssueBranch(_)
             | Self::PullBranch(_)
             | Self::ReviewSuggestions(_)
@@ -472,6 +475,11 @@ async fn run_request(
     {
         return Err(ReceiveError::NotFound);
     }
+    if let Publication::FileCommand(file) = &input.publication {
+        if file_command_committed(server, principal, &entry, &file.binding, &file.intended).await? {
+            return Ok(vec![]);
+        }
+    }
     let current = crate::app::membership(server, principal, &entry).await?;
     if !current.principal.can_write(entry.id) {
         return Err(ReceiveError::Forbidden);
@@ -558,6 +566,7 @@ async fn run_request(
         )
         .chain(match &input.publication {
             Publication::NativePush
+            | Publication::FileCommand(_)
             | Publication::IssueBranch(_)
             | Publication::PullBranch(_)
             | Publication::ReviewSuggestions(_)
@@ -1254,6 +1263,12 @@ async fn publish_attempt(
         }
         Err(error) => return Err(error),
     };
+    let prepared = match &input.publication {
+        Publication::FileCommand(file) => prepared
+            .attach_literal_blobs(&file.literal_blobs)
+            .map_err(validate::map_error)?,
+        _ => prepared,
+    };
     // Prepared Crab content uploads with this capsule, before the pointers
     // that depend on it become visible.
     let prepared = match input.content {
@@ -1487,6 +1502,84 @@ async fn require_fresh_native_attempt(
     })))
 }
 
+fn matches_file_update(
+    update: &crab_git::receive_plan::RefUpdate,
+    intended: &crate::cells::repository::file_commands::Intended,
+) -> bool {
+    update.name == intended.reference
+        && update.old.map(|oid| oid.to_string()) == intended.old
+        && update.new.map(|oid| oid.to_string()).as_deref() == Some(intended.new.as_str())
+}
+
+async fn authorize_file_command(
+    server: &Server,
+    principal: &Principal,
+    entry: &Repository,
+    binding: &crate::cells::repository::file_commands::Binding,
+) -> Result<()> {
+    let fresh = server
+        .repositories
+        .by_id(binding.repository)
+        .ok_or(ReceiveError::NotFound)?;
+    let actor = principal.identity().ok_or(ReceiveError::Forbidden)?;
+    let catalog = server.catalog().ok_or(ReceiveError::NotFound)?;
+    let (document, _) = catalog
+        .load_snapshot()
+        .await
+        .map_err(crate::app::repository_access_error)?;
+    let placement = document
+        .repository_by_id(binding.repository)
+        .ok_or(ReceiveError::NotFound)?;
+    if entry.id != binding.repository
+        || fresh.ownership_epoch != binding.target.ownership_epoch
+        || fresh.identity.placement_generation() != binding.target.placement_generation
+        || placement.prefix != binding.target.prefix
+        || placement.ownership_epoch != binding.target.ownership_epoch
+        || placement.placement_generation != binding.target.placement_generation
+        || entry.config.prefix != fresh.config.prefix
+        || actor.issuer != binding.actor.issuer
+        || actor.subject != binding.actor.subject
+    {
+        return Err(ReceiveError::NotFound);
+    }
+    if !crate::app::membership(server, principal, &fresh)
+        .await?
+        .principal
+        .can_write(fresh.id)
+    {
+        return Err(ReceiveError::Forbidden);
+    }
+    if settings::load_lifecycle(server, &fresh).await?.archived {
+        return Err(ReceiveError::Archived);
+    }
+    Ok(())
+}
+
+pub(crate) async fn file_command_committed(
+    server: &Server,
+    principal: &Principal,
+    entry: &Repository,
+    binding: &crate::cells::repository::file_commands::Binding,
+    intended: &crate::cells::repository::file_commands::Intended,
+) -> Result<bool> {
+    authorize_file_command(server, principal, entry, binding).await?;
+    if binding.plan().map_err(crate::app::Error::Cell)? != intended.plan_id {
+        return Err(ReceiveError::Request(
+            "File-command plan differs from its original binding",
+        ));
+    }
+    let parse = |s: &str| {
+        gix_hash::ObjectId::from_hex(s.as_bytes())
+            .map_err(|_| ReceiveError::Request("Invalid frozen file-command OID"))
+    };
+    let update = crab_git::receive_plan::RefUpdate {
+        name: intended.reference.clone(),
+        old: intended.old.as_deref().map(parse).transpose()?,
+        new: Some(parse(&intended.new)?),
+    };
+    committed_plan(entry, &[update], &intended.plan_id).await
+}
+
 pub(super) async fn committed_plan(
     entry: &Repository,
     updates: &[crab_git::receive_plan::RefUpdate],
@@ -1610,6 +1703,16 @@ async fn commit_authorized(
     cancel: &CancellationToken,
 ) -> Result<crab_remote::prepare::CapsuleCommitOutcome> {
     check_cancelled(cancel)?;
+    if let Publication::FileCommand(file) = mutation.publication {
+        authorize_file_command(server, principal, entry, &file.binding).await?;
+        if mutation.updates.len() != 1 || !matches_file_update(&mutation.updates[0], &file.intended)
+        {
+            return Err(ReceiveError::Request(
+                "File-command publication differs from its frozen update",
+            ));
+        }
+    }
+
     // Pack preparation can outlive a grant. Revalidate while the ref lease is
     // held so a permission downgrade cannot use an earlier request snapshot.
     let current = crate::app::membership(server, principal, entry).await?;
@@ -1797,7 +1900,10 @@ async fn commit_authorized(
         }
     }
     if let Some(plan) = plan_id
-        && matches!(mutation.publication, Publication::NativePush)
+        && matches!(
+            mutation.publication,
+            Publication::NativePush | Publication::FileCommand(_)
+        )
         && principal.import_grant().is_none()
         && principal.automation_credential().is_none()
     {

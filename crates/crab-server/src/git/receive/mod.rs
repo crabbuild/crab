@@ -28,6 +28,7 @@ mod publish;
 mod push_attribution;
 mod recent_pushes;
 pub(crate) use fork_sync::{merge_fork_head, synchronize_fork};
+pub(crate) use publish::file_command_committed;
 pub(crate) use publish::repository_options;
 mod validate;
 
@@ -231,6 +232,34 @@ pub(crate) async fn publish_objects(
         visibility_base,
         publish::Publication::NativePush,
         content,
+    )
+    .await
+}
+
+pub(crate) struct FilePublication {
+    pub binding: crate::cells::repository::file_commands::Binding,
+    pub intended: crate::cells::repository::file_commands::Intended,
+    pub literal_blobs: std::collections::BTreeMap<String, u64>,
+}
+
+pub(crate) async fn publish_file_command(
+    server: Arc<Server>,
+    principal: Principal,
+    key: (String, String),
+    update: crab_git::receive_plan::RefUpdate,
+    objects: Vec<(gix_object::Kind, Vec<u8>)>,
+    visibility_base: Option<(String, gix_hash::ObjectId)>,
+    file: FilePublication,
+) -> Result<()> {
+    publish_generated_objects(
+        server,
+        principal,
+        key,
+        update,
+        objects,
+        visibility_base,
+        publish::Publication::FileCommand(Box::new(file)),
+        None,
     )
     .await
 }

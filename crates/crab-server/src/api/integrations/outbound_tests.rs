@@ -566,7 +566,7 @@ async fn browser_writes_emit_exact_public_refs_even_when_a_branch_address_is_reu
     enable_push(&h, &alice).await;
     let root = "/api/repos/team/private";
     let branches = format!("{root}/branches");
-    let file = json!({"branch":"refs/heads/feature","expected_head":head,"path_hex":"63692e747874","content":"Run browser CI\n","message":"Trigger browser CI"});
+    let file = json!({"request_id":Uuid::new_v4(),"branch":"refs/heads/feature","expected_head":head,"path_hex":"63692e747874","content":"Run browser CI\n","message":"Trigger browser CI"});
     let edited: Value = h
         .write(
             Method::POST,
@@ -585,7 +585,7 @@ async fn browser_writes_emit_exact_public_refs_even_when_a_branch_address_is_reu
         h.write(Method::POST, &format!("{root}/contents"), &alice, file)
             .await
             .status(),
-        StatusCode::CONFLICT
+        StatusCode::CREATED
     );
     let create = json!({"name":"browser-ci","source_oid":commit});
     h.write(Method::POST, &branches, &alice, create.clone())

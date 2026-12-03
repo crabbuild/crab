@@ -29,7 +29,10 @@ pub(in crate::cells) fn dispatch_mutation(
         || id == collaboration::submissions::preparation::Prepare::ID
         // Audit delivery/preparation touches its own ledger, never projections.
         || id == deploy_tokens::PrepareAudit::ID
-        || id == deploy_tokens::Acknowledge::ID;
+        || id == deploy_tokens::Acknowledge::ID
+        || id == file_commands::Prepare::ID
+        || id == file_commands::Reserve::ID
+        || id == file_commands::Freeze::ID;
     // Check reports and Git push attribution have independent storage. They
     // can commit while the discussion index is being prepared.
     let maintenance = maintenance
@@ -59,7 +62,8 @@ pub(in crate::cells) fn dispatch_mutation(
     #[cfg(test)]
     let maintenance = maintenance
         || id == projection::tests::Historical::ID
-        || id == search::index::tests::IndexFixture::ID;
+        || id == search::index::tests::IndexFixture::ID
+        || id == file_commands::tests::Unprepare::ID;
     if !maintenance {
         search::index::ensure_ready(context)?;
     }
@@ -298,6 +302,13 @@ pub(in crate::cells) fn dispatch_mutation(
         viewed::SetViewedFile::ID => invoke_mutation::<viewed::SetViewedFile>(context, input),
         pending_reviews::Change::ID => invoke_mutation::<pending_reviews::Change>(context, input),
         pending_reviews::Submit::ID => invoke_mutation::<pending_reviews::Submit>(context, input),
+        #[cfg(test)]
+        file_commands::tests::Unprepare::ID => {
+            invoke_mutation::<file_commands::tests::Unprepare>(context, input)
+        }
+        file_commands::Prepare::ID => invoke_mutation::<file_commands::Prepare>(context, input),
+        file_commands::Reserve::ID => invoke_mutation::<file_commands::Reserve>(context, input),
+        file_commands::Freeze::ID => invoke_mutation::<file_commands::Freeze>(context, input),
         deploy_tokens::PrepareAudit::ID => {
             invoke_mutation::<deploy_tokens::PrepareAudit>(context, input)
         }
@@ -622,6 +633,8 @@ pub(in crate::cells) fn dispatch_read(
         }
         viewed::GetViewedFiles::ID => invoke_read::<viewed::GetViewedFiles>(context, input),
         pending_reviews::Get::ID => invoke_read::<pending_reviews::Get>(context, input),
+        file_commands::GetState::ID => invoke_read::<file_commands::GetState>(context, input),
+        file_commands::Get::ID => invoke_read::<file_commands::Get>(context, input),
         deploy_tokens::GetAuditStatus::ID => {
             invoke_read::<deploy_tokens::GetAuditStatus>(context, input)
         }

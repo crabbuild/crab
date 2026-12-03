@@ -1869,6 +1869,7 @@ Use `POST`, `PATCH`, or `DELETE` on `/api/repos/{owner}/{name}/contents`. Every 
 
 ```json
 {
+  "request_id": "9ad41e44-4586-43b0-9d6c-b056fb0120bd",
   "branch": "refs/heads/main",
   "expected_head": "0123456789012345678901234567890123456789",
   "new_branch": "docs/update-reference",
@@ -1878,9 +1879,19 @@ Use `POST`, `PATCH`, or `DELETE` on `/api/repos/{owner}/{name}/contents`. Every 
 }
 ```
 
+Every file operation requires a nonnil `request_id`; uploads use that same
+UUID-bearing command contract. A retry with changed input or qualified actor
+conflicts. Exact committed replay returns its original `request_id`,
+`repository_id`, branch, commit and result paths after current authorization,
+archive and captured ownership/placement checks, even when the branch has moved
+or the path has disappeared. First Git author/time stay frozen. Unproven attempted
+plans remain uncertain and must retain the original UUID/input. Private explicit
+`cells prepare-file-commands` is required on existing repositories after old writers
+stop and full-root/external-key backups; no historical tagged receipts are invented.
+
 Create and edit requests include UTF-8 `content`. Edit and delete requests also include `expected_blob`. The optional `new_branch` publishes directly to a new proposal branch and leaves the source branch unchanged.
 
-The server rejects:
+For an uncommitted command, the server rejects:
 
 - Stale branch or blob state
 - Existing or namespace-conflicting proposal branches

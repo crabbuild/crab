@@ -479,6 +479,21 @@ The 72 affected native/HTTP checks and isolated RustFS Auth/Catalog/issuer
 component check passed. Production-process, Kubernetes and IdP-outage
 qualification remain open; startup still depends on OIDC discovery.
 
+## Browser file command persistence
+
+`cells/repository/file_commands/` retains compact permanent reservations in the
+existing native KV owner. Operations487–489 provide explicit readiness/preparation,
+reserve/read and one-way intended-ref freezing; discussion-index preparation is
+independent. Canonical input digests bind qualified actors and catalog-relative
+placement, with first sanitized Git author/time. Metadata stays below128KiB;
+content bytes never enter Cell envelopes. No application Applied flag exists:
+`v2/plans` intent/terminal records and committed transaction markers remain the
+only publication proof, retained through the existing repository-GC boundary.
+An attempted plan with absent/unreadable commitment stays uncertain, not rejected.
+New Cells initialize ready; existing Cells require stopped-writer private
+`cells prepare-file-commands`, full-root/external backups and coordinated UI refresh.
+Source tests are authored; runtime/GC/browser qualification remains open.
+
 ## Repository collaboration
 
 Discussion writes store newly added mentions, review requests, and assignments

@@ -249,6 +249,13 @@ enum CellsCommand {
         #[arg(long)]
         actor: uuid::Uuid,
     },
+    /// Admit UUID-bound file commands with old writers stopped and backups retained.
+    PrepareFileCommands {
+        #[arg(long)]
+        owner: String,
+        #[arg(long)]
+        name: String,
+    },
     /// Prepare canonical issue closure metadata in restartable bounded frames.
     PrepareIssueState {
         #[arg(long)]
@@ -591,6 +598,9 @@ async fn cells(config: &crab_server::Config, command: CellsCommand) -> crab_serv
                 &format!("/internal/organizations/{organization}/projects?actor={actor}"),
             )
             .await?
+        }
+        CellsCommand::PrepareFileCommands { owner, name } => {
+            lifecycle::prepare(config, &owner, &name, lifecycle::Scope::File).await?
         }
         CellsCommand::PrepareIssueState { owner, name } => {
             lifecycle::prepare(config, &owner, &name, lifecycle::Scope::Issue).await?

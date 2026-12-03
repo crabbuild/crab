@@ -121,6 +121,25 @@ uses the same server-side browser session contract but does not provide signed
 OIDC logout tokens. The exact API, catalog, and identity contracts are in
 [Team sign-in](REFERENCE.md#team-sign-in).
 
+## Browser file command recovery
+
+File create/update/delete and multi-file upload require one nonnil `request_id`.
+The Repository Cell freezes qualified actor, canonical input digest, catalog-relative
+placement, first Git author/time and one intended ref edit. Content stays in the
+HTTP/Git owners; no file bytes enter native command envelopes or documents.
+Only the canonical capsule plan receipt proves commitment. A matching retry checks
+current authorization, archive and captured placement before returning the original
+commit, ahead of mutable HEAD/path checks. An attempted plan without proven
+commitment remains uncertain; never replace its UUID or infer rejection from a
+missing response. Exact recovery does not repeat publication hooks.
+
+Stop old writers and back up the full root/external keys before running private
+`cells prepare-file-commands --owner OWNER --name NAME` on existing repositories.
+New Cells initialize the metadata directly. Preparation creates no historical file
+receipts; tagged clients without request UUIDs must refresh after coordinated UI
+upgrade. The native/server tests are authored but unrun; UI journal integration,
+real process/browser recovery and repository-GC qualification remain open.
+
 ## Browser navigation
 
 `GET /api/repos/{owner}/{name}/file-preview` is the first-party inspection route.
