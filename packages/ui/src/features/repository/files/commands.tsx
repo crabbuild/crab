@@ -1,3 +1,4 @@
+import { clearFileDraft, type FileDraftCheckpoint } from "./draft";
 import {
   createContext,
   useContext,
@@ -101,6 +102,7 @@ interface Commands {
     method: FileMethod,
     body: Omit<FileRequest, "request_id">,
     current: () => boolean,
+    draft?: FileDraftCheckpoint,
   ) => Promise<FileResult | undefined>;
   upload: (
     repo: Repository,
@@ -168,6 +170,7 @@ export function FileCommandsProvider({
         "The reply does not identify the original file command. Retain the recovery record and retry it.",
       );
     setConfirmed(result);
+    if (intent.kind === "text" && intent.draft) clearFileDraft(intent.draft);
     fileJournal.remove(intent);
     original.current = null;
     setSaved({ intent: null, raw: null, error: undefined });
@@ -268,7 +271,7 @@ export function FileCommandsProvider({
             if (prepared && current()) return send(intent, prepared, current);
           });
         },
-        text: (repo, method, body, ownerCurrent) => {
+        text: (repo, method, body, ownerCurrent, draft) => {
           if (!available() || !account || !ownerCurrent())
             return Promise.resolve(undefined);
           const request = { ...body, request_id: crypto.randomUUID() };
@@ -279,6 +282,7 @@ export function FileCommandsProvider({
             method,
             body: request,
             prepared: JSON.stringify(request),
+            ...(draft ? { draft } : {}),
           };
           remember(intent);
           return run(async (_signal, current) => {

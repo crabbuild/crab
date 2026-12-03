@@ -5787,3 +5787,254 @@ test("file upload recovery verifies original bytes before exact resend", async (
   await expect(recovery.getByRole("status")).toContainText("8".repeat(40));
   expect(requests).toEqual([requests[0], requests[0]]);
 });
+
+test("pre-Commit create draft restores text, name, message and proposed branch", async ({
+  page,
+}) => {
+  let subject = "alice";
+  await page.route("**/api/session", (route) =>
+    route.fulfill({
+      json: {
+        authenticated: true,
+        mode: "oidc",
+        csrf: "account-csrf",
+        user: { issuer: "https://identity.example", subject, name: subject },
+      },
+    }),
+  );
+  await page.goto("/team/project/new/main/src");
+  expect(
+    await page.evaluate(() =>
+      Object.keys(sessionStorage).filter((k) =>
+        k.startsWith("crab.files.draft"),
+      ),
+    ),
+  ).toHaveLength(0);
+  await page.getByLabel("File name", { exact: true }).fill("kept.md");
+  await page
+    .getByLabel("File content", { exact: true })
+    .fill("Before Commit survives\n");
+  await page
+    .getByRole("button", { name: "Commit changes…", exact: true })
+    .click();
+  await page.getByLabel("Commit message").fill("My retained message");
+  await page
+    .getByRole("radio", { name: /Create a new branch for this commit/ })
+    .check();
+  await page.getByLabel("New branch name").fill("retained/topic");
+  await page.reload();
+  await expect(page.getByLabel("File name", { exact: true })).toHaveValue(
+    "kept.md",
+  );
+  await expect(page.getByLabel("File content", { exact: true })).toContainText(
+    "Before Commit survives",
+  );
+  await page
+    .getByRole("button", { name: "Commit changes…", exact: true })
+    .click();
+  await expect(page.getByLabel("Commit message")).toHaveValue(
+    "My retained message",
+  );
+  await expect(
+    page.getByRole("radio", { name: /Create a new branch for this commit/ }),
+  ).toBeChecked();
+  await expect(page.getByLabel("New branch name")).toHaveValue(
+    "retained/topic",
+  );
+  subject = "bob";
+  await page.reload();
+  await expect(page.getByLabel("File name", { exact: true })).toHaveValue("");
+  await expect(
+    page.getByRole("region", { name: "Saved file drafts" }),
+  ).toHaveCount(0);
+  subject = "alice";
+  await page.reload();
+  await expect(page.getByLabel("File name", { exact: true })).toHaveValue(
+    "kept.md",
+  );
+  await expect(page.getByLabel("File content", { exact: true })).toContainText(
+    "Before Commit survives",
+  );
+});
+
+test("pre-Commit edit draft restores exact source but never retargets to a newer head", async ({
+  page,
+}) => {
+  await page.goto("/team/project/edit/main/README.md");
+  await page
+    .getByLabel("File content", { exact: true })
+    .fill("Retained old-head edit\n");
+  await page.getByLabel("Commit message").fill("Keep original source");
+  await page.reload();
+  await expect(page.getByLabel("File content", { exact: true })).toContainText(
+    "Retained old-head edit",
+  );
+  await expect(page.getByLabel("Commit message")).toHaveValue(
+    "Keep original source",
+  );
+  await page.route(
+    (url) => url.pathname.endsWith("/refs"),
+    async (route) =>
+      route.fulfill({
+        json: {
+          head: { name: "refs/heads/main", oid: "9".repeat(40) },
+          refs: [{ name: "refs/heads/main", oid: "9".repeat(40) }],
+        },
+      }),
+  );
+  await page.reload();
+  await expect(page.getByLabel("File content", { exact: true })).toContainText(
+    "Team project",
+  );
+  await expect(
+    page.getByLabel("File content", { exact: true }),
+  ).not.toContainText("Retained old-head edit");
+  const saved = page.getByRole("region", { name: "Saved file drafts" });
+  await expect(saved).toContainText(oid);
+  const href = await saved
+    .getByRole("link", { name: "Export file draft" })
+    .getAttribute("href");
+  expect(decodeURIComponent(href!)).toContain("Retained old-head edit");
+  await saved
+    .getByRole("button", { name: "Discard file draft", exact: true })
+    .click();
+  await saved
+    .getByRole("button", { name: "Confirm discard file draft", exact: true })
+    .click();
+  await expect(saved).toHaveCount(0);
+});
+
+test("failed draft write blocks Commit and root export survives leaving the form", async ({
+  page,
+}) => {
+  let writes = 0;
+  await page.addInitScript(() => {
+    const original = Storage.prototype.setItem;
+    Storage.prototype.setItem = function (key, value) {
+      if (key.startsWith("crab.files.draft"))
+        throw new DOMException("full", "QuotaExceededError");
+      return original.call(this, key, value);
+    };
+  });
+  await page.route(
+    (url) => url.pathname.endsWith("/contents"),
+    async (route) => {
+      if (route.request().method() === "POST") writes++;
+      await route.abort();
+    },
+  );
+  await page.goto("/team/project/new/main");
+  await page.getByLabel("File name", { exact: true }).fill("unsaved.txt");
+  await page
+    .getByLabel("File content", { exact: true })
+    .fill("Cannot lose this draft");
+  await page
+    .getByRole("button", { name: "Commit changes…", exact: true })
+    .click();
+  await page
+    .getByRole("dialog")
+    .getByRole("button", { name: "Commit changes", exact: true })
+    .click();
+  expect(writes).toBe(0);
+  await page
+    .getByRole("dialog")
+    .getByRole("button", { name: "Cancel changes", exact: true })
+    .click();
+  await page
+    .locator(".inline-file-header")
+    .getByRole("button", { name: "Cancel changes", exact: true })
+    .click();
+  await expect(page.getByLabel("File content", { exact: true })).toHaveCount(0);
+  const saved = page.getByRole("region", { name: "Saved file drafts" });
+  await expect(saved).toContainText("Unsaved");
+  const links = saved.getByRole("link", { name: "Export file draft" });
+  const hrefs = await links.evaluateAll((nodes) =>
+    nodes.map((node) => (node as HTMLAnchorElement).href),
+  );
+  expect(
+    hrefs.some((href) =>
+      decodeURIComponent(href).includes("Cannot lose this draft"),
+    ),
+  ).toBe(true);
+  expect(writes).toBe(0);
+});
+
+for (const unsaved of [false, true])
+  test(`global file acknowledgement preserves a newer ${unsaved ? "unsaved" : "durable"} draft`, async ({
+    page,
+  }) => {
+    const requests: string[] = [];
+    await page.route(
+      (url) => url.pathname.endsWith("/contents"),
+      async (route) => {
+        if (route.request().method() !== "POST") return route.fallback();
+        requests.push(route.request().postData()!);
+        if (requests.length === 1) return route.abort("failed");
+        const body = route.request().postDataJSON();
+        await route.fulfill({
+          status: 201,
+          json: {
+            request_id: body.request_id,
+            repository_id: "00000000-0000-4000-8000-000000000099",
+            branch: body.branch,
+            commit: "7".repeat(40),
+            path_hex: body.path_hex,
+          },
+        });
+      },
+    );
+    await page.goto("/team/project/new/main");
+    await page.getByLabel("File name", { exact: true }).fill("original.txt");
+    await page
+      .getByLabel("File content", { exact: true })
+      .fill("Original input");
+    await page
+      .getByRole("button", { name: "Commit changes…", exact: true })
+      .click();
+    await page
+      .getByRole("dialog")
+      .getByRole("button", { name: "Commit changes", exact: true })
+      .click();
+    const command = page.getByRole("region", {
+      name: "Saved file command",
+      exact: true,
+    });
+    await expect(
+      command.getByRole("button", { name: "Retry original file command" }),
+    ).toBeEnabled();
+    await page
+      .getByRole("dialog")
+      .getByRole("button", { name: "Cancel changes", exact: true })
+      .click();
+    if (unsaved)
+      await page.evaluate(() => {
+        const original = Storage.prototype.setItem;
+        Storage.prototype.setItem = function (key, value) {
+          if (key.startsWith("crab.files.draft"))
+            throw new DOMException("full", "QuotaExceededError");
+          return original.call(this, key, value);
+        };
+      });
+    await page
+      .getByLabel("File content", { exact: true })
+      .fill("Newer authored draft");
+    if (!unsaved)
+      await page
+        .locator(".inline-file-header")
+        .getByRole("button", { name: "Cancel changes", exact: true })
+        .click();
+    await command
+      .getByRole("button", { name: "Retry original file command" })
+      .click();
+    await expect(command.getByRole("status")).toContainText("7".repeat(40));
+    const saved = page.getByRole("region", { name: "Saved file drafts" });
+    const href = await saved
+      .getByRole("link", { name: "Export file draft" })
+      .getAttribute("href");
+    expect(decodeURIComponent(href!)).toContain("Newer authored draft");
+    expect(requests).toEqual([requests[0], requests[0]]);
+    if (unsaved)
+      await expect(
+        page.getByLabel("File content", { exact: true }),
+      ).toContainText("Newer authored draft");
+  });

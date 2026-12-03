@@ -18,6 +18,7 @@ import { File } from "@pierre/diffs/react";
 import { repoHref } from "@/lib/repository-route";
 import { useState } from "react";
 import { useFileCommands } from "./commands";
+import { useFileDraft } from "./use-file-draft";
 
 import {
   FileAddedIcon,
@@ -106,13 +107,16 @@ export function CreateFile({
   onOpenTree,
 }: TextEditorProps & { directoryHex: string; onOpenTree?: () => void }) {
   const [commitOpen, setCommitOpen] = useState(false);
-  const [name, setName] = useState("");
-  const [content, setContent] = useState("");
-  const [message, setMessage] = useState("");
+  const draft = useFileDraft(
+    repo,
+    { kind: "create", branch, head: expectedHead, path_hex: directoryHex },
+    "",
+  );
+  const { name, content, message } = draft.data;
+  const { setName, setContent, setMessage, target } = draft;
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string>();
   const commands = useFileCommands();
-  const target = useCommitTarget(repo, branch);
   const capture = useRequestLifetime({
     scope: `${repo.id}:${branch}`,
     route: true,
@@ -130,6 +134,11 @@ export function CreateFile({
     setSaving(true);
     setError(undefined);
     try {
+      const checkpoint = draft.checkpoint();
+      if (!checkpoint) {
+        setSaving(false);
+        return;
+      }
       const result = await commands.text(
         repo,
         "POST",
@@ -142,6 +151,7 @@ export function CreateFile({
           message: message.trim(),
         },
         lifetime.current,
+        checkpoint,
       );
       if (!result) {
         if (lifetime.current()) setSaving(false);
@@ -184,7 +194,7 @@ export function CreateFile({
       placeholder="Create a new file"
       saving={saving}
       locked={commands.locked}
-      error={error ?? commands.error}
+      error={error ?? draft.error ?? commands.error}
       branch={branch}
       target={target}
     >
@@ -196,6 +206,7 @@ export function CreateFile({
         }}
       >
         <h2 className="sr-only">Create new file</h2>
+        <DraftStorage draft={draft} />
         <div className="inline-file-header">
           <div className="inline-file-name">
             {onOpenTree && (
@@ -502,12 +513,22 @@ function EditFileForm({
   expectedBlob: string;
   initialContent: string;
 }) {
-  const [content, setContent] = useState(initialContent);
-  const [message, setMessage] = useState("");
+  const draft = useFileDraft(
+    repo,
+    {
+      kind: "edit",
+      branch,
+      head: expectedHead,
+      path_hex: pathHex,
+      blob: expectedBlob,
+    },
+    initialContent,
+  );
+  const { content, message } = draft.data;
+  const { setContent, setMessage, target } = draft;
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string>();
   const commands = useFileCommands();
-  const target = useCommitTarget(repo, branch);
   const capture = useRequestLifetime({
     scope: `${repo.id}:${branch}`,
     route: true,
@@ -524,6 +545,11 @@ function EditFileForm({
     setSaving(true);
     setError(undefined);
     try {
+      const checkpoint = draft.checkpoint();
+      if (!checkpoint) {
+        setSaving(false);
+        return;
+      }
       const result = await commands.text(
         repo,
         "PATCH",
@@ -537,6 +563,7 @@ function EditFileForm({
           message: message.trim(),
         },
         lifetime.current,
+        checkpoint,
       );
       if (!result) {
         if (lifetime.current()) setSaving(false);
@@ -568,6 +595,7 @@ function EditFileForm({
         title={`Editing ${path}`}
         branch={branch}
       />
+      <DraftStorage draft={draft} />
       <div className="create-file-path readonly-path">
         <span className="muted">{repo.name}/</span>
         <strong>{path}</strong>
@@ -597,7 +625,7 @@ function EditFileForm({
         placeholder={`Update ${path.split("/").at(-1) ?? "file"}`}
         saving={saving}
         locked={commands.locked}
-        error={error ?? commands.error}
+        error={error ?? draft.error ?? commands.error}
         branch={branch}
         target={target}
         cancel={() =>
@@ -790,5 +818,25 @@ function DraftPreview({
         onPostRender: enableCodeKeyboardScroll,
       }}
     />
+  );
+}
+
+function DraftStorage({ draft }: { draft: ReturnType<typeof useFileDraft> }) {
+  if (!draft.error) return null;
+  return (
+    <div role="alert" className="notice error">
+      <p>{draft.error}</p>
+      <Button variant="outline" onClick={() => draft.retry()}>
+        Retry saving file draft
+      </Button>
+      {draft.volatile && (
+        <a
+          download="crab-file-draft.json"
+          href={`data:application/json;charset=utf-8,${encodeURIComponent(draft.volatile)}`}
+        >
+          Export unsaved file draft
+        </a>
+      )}
+    </div>
   );
 }

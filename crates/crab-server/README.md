@@ -139,12 +139,20 @@ New Cells initialize the metadata directly. Preparation creates no historical fi
 receipts; tagged clients without request UUIDs must refresh after coordinated UI
 upgrade.
 
+Before submission, create/edit text drafts retain their name, text, message and
+commit target in this account’s tab storage. Automatic restoration requires the
+same repository UUID, operation, branch, head, path and blob; stale-source drafts
+stay available from root recovery for review/export/discard. Unsaved text remains
+exportable in memory when storage fails, and no command is sent until both draft
+and submission checkpoints are durable. Exact acknowledgement clears only the
+captured draft copy, including after the editor has unmounted.
+
 The account-bound tab journal retains exact text commands and compact upload
 manifests; binary bytes stay in memory. Upload recovery requires reselecting the
 original files and verifying their names, sizes, SHA256 and reconstructed wire
 identity before HTTP. Reload never retries automatically. Storage failure blocks
 HTTP and keeps an exportable volatile copy; access failures retain the original.
-The UI typecheck, five journal units, seven focused mock browser checks and normal
+The UI typecheck, nine draft/journal units, thirteen focused file browser checks and normal
 production build passed. Native/server and real-process Chromium regressions are
 authored but unrun; actual RustFS/process and repository-GC qualification remain open.
 

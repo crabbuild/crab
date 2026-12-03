@@ -1,3 +1,4 @@
+import { parseFileDraft, type FileDraftCheckpoint } from "./draft";
 import type { Repository } from "@/lib/api";
 import { submissionJournal } from "@/lib/submission-journal";
 
@@ -30,6 +31,7 @@ export interface TextIntent extends OwnedIntent {
   method: FileMethod;
   body: FileRequest;
   prepared: string;
+  draft?: FileDraftCheckpoint;
 }
 export interface UploadIntent extends OwnedIntent {
   kind: "upload";
@@ -113,9 +115,49 @@ export const fileJournal = submissionJournal<FileIntent>(
         !keys(body, [...common, "path_hex", "content", "expected_blob"]) ||
         typeof value.prepared !== "string" ||
         value.prepared !== JSON.stringify(body) ||
-        !keys(value, ["account", "repo", "kind", "method", "body", "prepared"])
+        !keys(value, [
+          "account",
+          "repo",
+          "kind",
+          "method",
+          "body",
+          "prepared",
+          "draft",
+        ])
       )
         throw invalid();
+      if (value.draft !== undefined) {
+        if (
+          !object(value.draft) ||
+          typeof value.draft.key !== "string" ||
+          typeof value.draft.content !== "string" ||
+          !keys(value.draft, ["key", "content"])
+        )
+          throw invalid();
+        const draft = parseFileDraft(
+          value.draft as unknown as FileDraftCheckpoint,
+          account,
+        );
+        if (
+          draft.repo.id !== repo.id ||
+          draft.source.branch !== body.branch ||
+          draft.source.head !== body.expected_head ||
+          (value.method === "POST"
+            ? draft.source.kind !== "create" ||
+              `${draft.source.path_hex}${draft.source.path_hex ? "2f" : ""}${Array.from(new TextEncoder().encode(draft.data.name.trim()), (b) => b.toString(16).padStart(2, "0")).join("")}` !==
+                body.path_hex
+            : value.method !== "PATCH" ||
+              draft.source.kind !== "edit" ||
+              draft.source.path_hex !== body.path_hex ||
+              draft.source.blob !== body.expected_blob) ||
+          draft.data.content !== body.content ||
+          draft.data.message.trim() !== body.message ||
+          (draft.data.mode === "pull"
+            ? draft.data.new_branch.trim()
+            : undefined) !== body.new_branch
+        )
+          throw invalid();
+      }
     } else if (value.kind === "upload") {
       if (
         !keys(body, common) ||
