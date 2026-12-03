@@ -842,6 +842,9 @@ with open(run / "commands.log", "w") as log:
             asset_path = f"{release_path}/assets/{asset_id}"
             asset = release["assets"][0]
             assert asset["id"] == asset_id and asset["digest"] == "sha256:" + asset_sha256
+            # The writer's detail view also reports its pending asset reservations.
+            release_detail = request(release_path)
+            assert release_detail == release | {"pending_assets": []}
             assert request(asset_path, raw=True) == payload
 
         # The same assertions cover graceful and abrupt process replacement.
@@ -916,7 +919,7 @@ with open(run / "commands.log", "w") as log:
             remote = origin + "/git/team/project.git"
             refs = subprocess.check_output(["git", "ls-remote", remote], env=env, text=True)
             assert f"{merged_head}\trefs/tags/{tag}" in refs.splitlines()
-            assert saved[release_path] == release
+            assert saved[release_path] == release_detail
             started = time.monotonic()
             stop()
             assert server is None, "All fixture writers must stop before the root is copied"
