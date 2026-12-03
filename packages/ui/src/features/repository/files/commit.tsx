@@ -62,6 +62,7 @@ type CommitProps = {
   setMessage: (message: string) => void;
   placeholder: string;
   saving: boolean;
+  locked?: boolean;
   error?: string;
   cancel: () => void;
   branch: string;
@@ -74,6 +75,7 @@ function CommitFields({
   setMessage,
   placeholder,
   saving,
+  locked = false,
   error,
   cancel,
   branch,
@@ -171,6 +173,13 @@ function CommitFields({
           {error}
         </p>
       )}
+      {locked && !saving && (
+        <p>
+          Recover the original command in Saved file command before submitting
+          another. You can close this review without discarding its recovery
+          record.
+        </p>
+      )}
       <div className="create-file-actions">
         <Button
           variant={
@@ -178,7 +187,9 @@ function CommitFields({
           }
           type="submit"
           disabled={
-            saving || (target.mode === "pull" && !target.newBranch.trim())
+            saving ||
+            locked ||
+            (target.mode === "pull" && !target.newBranch.trim())
           }
         >
           {saving

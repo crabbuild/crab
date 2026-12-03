@@ -1,8 +1,4 @@
-import {
-  useRequestLifetime,
-  isStaleRequest,
-  type RequestLifetime,
-} from "@/lib/request-lifetime";
+import { useRequestLifetime, isStaleRequest } from "@/lib/request-lifetime";
 import { Input } from "@/components/ui/input";
 import { Button } from "@/components/ui/button";
 import { Alert, AlertTitle, AlertDescription } from "@/components/ui/alert";
@@ -21,6 +17,7 @@ import { enableCodeKeyboardScroll, type CodeThemes } from "@/lib/code-theme";
 import { File } from "@pierre/diffs/react";
 import { repoHref } from "@/lib/repository-route";
 import { useState } from "react";
+import { useFileCommands } from "./commands";
 
 import {
   FileAddedIcon,
@@ -45,7 +42,6 @@ type BaseProps = {
   repo: Repository;
   branch: string;
   expectedHead: string;
-  csrf: string;
 };
 
 type TextEditorProps = BaseProps & {
@@ -95,48 +91,11 @@ function joinPath(directoryHex: string, name: string) {
   return directoryHex ? `${directoryHex}2f${nameHex}` : nameHex;
 }
 
-function encodeBase64(buffer: ArrayBuffer) {
-  const bytes = new Uint8Array(buffer);
-  let binary = "";
-  for (let offset = 0; offset < bytes.length; offset += 0x8000)
-    binary += String.fromCharCode(...bytes.subarray(offset, offset + 0x8000));
-  return btoa(binary);
-}
-
-function fileSize(bytes: number) {
-  if (bytes < 1024) return `${bytes} B`;
-  return `${(bytes / 1024).toFixed(bytes < 10 * 1024 ? 1 : 0)} KB`;
-}
-
-export async function changeContent(
-  repo: Repository,
-  csrf: string,
-  method: "POST" | "PATCH" | "DELETE",
-  body: Record<string, string | undefined>,
-  lifetime: RequestLifetime,
-) {
-  const response = await lifetime.fetch(endpoint(repo, "contents"), {
-    method,
-    headers: {
-      Accept: "application/json",
-      "Content-Type": "application/json",
-      "X-CSRF-Token": csrf,
-      "X-Crab-Repository-Id": repo.id,
-    },
-    body: JSON.stringify(body),
-  });
-  const result = (await lifetime.read(() => response.json())) as ResponseBody;
-  if (!response.ok || !result.commit || !result.path_hex)
-    throw new Error(result.error?.message ?? "The file could not be committed");
-  return result;
-}
-
 export function CreateFile({
   repo,
   branch,
   expectedHead,
   directoryHex,
-  csrf,
   theme,
   codeThemes,
   onOpenTree,
@@ -147,6 +106,7 @@ export function CreateFile({
   const [message, setMessage] = useState("");
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string>();
+  const commands = useFileCommands();
   const target = useCommitTarget(repo, branch);
   const capture = useRequestLifetime({
     scope: `${repo.id}:${branch}`,
@@ -165,9 +125,8 @@ export function CreateFile({
     setSaving(true);
     setError(undefined);
     try {
-      const result = await changeContent(
+      const result = await commands.text(
         repo,
-        csrf,
         "POST",
         {
           branch,
@@ -177,8 +136,12 @@ export function CreateFile({
           content,
           message: message.trim(),
         },
-        lifetime,
+        lifetime.current,
       );
+      if (!result) {
+        if (lifetime.current()) setSaving(false);
+        return;
+      }
       lifetime.check();
       window.location.assign(
         commitDestination(repo, branch, result, message, {
@@ -215,7 +178,8 @@ export function CreateFile({
       setMessage={setMessage}
       placeholder="Create a new file"
       saving={saving}
-      error={error}
+      locked={commands.locked}
+      error={error ?? commands.error}
       branch={branch}
       target={target}
     >
@@ -319,13 +283,13 @@ export function UploadFiles({
   branch,
   expectedHead,
   directoryHex,
-  csrf,
 }: BaseProps & { directoryHex: string }) {
   const [files, setFiles] = useState<File[]>([]);
   const [message, setMessage] = useState("");
   const [saving, setSaving] = useState(false);
   const [dragging, setDragging] = useState(false);
   const [error, setError] = useState<string>();
+  const commands = useFileCommands();
   const target = useCommitTarget(repo, branch);
   const capture = useRequestLifetime({
     scope: `${repo.id}:${branch}`,
@@ -367,34 +331,24 @@ export function UploadFiles({
     setSaving(true);
     setError(undefined);
     try {
-      const response = await lifetime.fetch(endpoint(repo, "uploads"), {
-        method: "POST",
-        headers: {
-          Accept: "application/json",
-          "Content-Type": "application/json",
-          "X-CSRF-Token": csrf,
-          "X-Crab-Repository-Id": repo.id,
-        },
-        body: JSON.stringify({
+      const result = await commands.upload(
+        repo,
+        {
           branch,
           expected_head: expectedHead,
           new_branch: proposedBranch(target),
-          files: await Promise.all(
-            files.map(async (file) => ({
-              path_hex: joinPath(directoryHex, file.name),
-              content_base64: encodeBase64(await file.arrayBuffer()),
-            })),
-          ),
           message: message.trim(),
-        }),
-      });
-      const result = (await lifetime.read(() =>
-        response.json(),
-      )) as ResponseBody;
-      if (!response.ok || !result.commit || !result.paths_hex?.length)
-        throw new Error(
-          result.error?.message ?? "The files could not be committed",
-        );
+        },
+        files.map((file) => ({
+          file,
+          path_hex: joinPath(directoryHex, file.name),
+        })),
+        lifetime.current,
+      );
+      if (!result) {
+        if (lifetime.current()) setSaving(false);
+        return;
+      }
       lifetime.check();
       window.location.assign(
         commitDestination(repo, branch, result, message, {
@@ -473,7 +427,8 @@ export function UploadFiles({
         setMessage={setMessage}
         placeholder="Upload files"
         saving={saving}
-        error={error}
+        locked={commands.locked}
+        error={error ?? commands.error}
         branch={branch}
         target={target}
         cancel={() =>
@@ -495,7 +450,6 @@ export function EditFile({
   branch,
   expectedHead,
   pathHex,
-  csrf,
   theme,
   codeThemes,
 }: TextEditorProps & { pathHex: string }) {
@@ -518,7 +472,6 @@ export function EditFile({
             branch={branch}
             expectedHead={expectedHead}
             pathHex={pathHex}
-            csrf={csrf}
             theme={theme}
             codeThemes={codeThemes}
             expectedBlob={content.oid}
@@ -535,7 +488,6 @@ function EditFileForm({
   branch,
   expectedHead,
   pathHex,
-  csrf,
   expectedBlob,
   initialContent,
   theme,
@@ -549,6 +501,7 @@ function EditFileForm({
   const [message, setMessage] = useState("");
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string>();
+  const commands = useFileCommands();
   const target = useCommitTarget(repo, branch);
   const capture = useRequestLifetime({
     scope: `${repo.id}:${branch}`,
@@ -566,9 +519,8 @@ function EditFileForm({
     setSaving(true);
     setError(undefined);
     try {
-      const result = await changeContent(
+      const result = await commands.text(
         repo,
-        csrf,
         "PATCH",
         {
           branch,
@@ -579,8 +531,12 @@ function EditFileForm({
           content,
           message: message.trim(),
         },
-        lifetime,
+        lifetime.current,
       );
+      if (!result) {
+        if (lifetime.current()) setSaving(false);
+        return;
+      }
       lifetime.check();
       window.location.assign(
         commitDestination(repo, branch, result, message, {
@@ -635,7 +591,8 @@ function EditFileForm({
         setMessage={setMessage}
         placeholder={`Update ${path.split("/").at(-1) ?? "file"}`}
         saving={saving}
-        error={error}
+        locked={commands.locked}
+        error={error ?? commands.error}
         branch={branch}
         target={target}
         cancel={() =>
@@ -651,7 +608,6 @@ export function DeleteFile({
   branch,
   expectedHead,
   pathHex,
-  csrf,
 }: BaseProps & { pathHex: string }) {
   const state = useRequest<FilePreview>(
     endpoint(repo, "file-preview", { rev: expectedHead, path_hex: pathHex }),
@@ -664,7 +620,6 @@ export function DeleteFile({
           branch={branch}
           expectedHead={expectedHead}
           pathHex={pathHex}
-          csrf={csrf}
           expectedBlob={content.oid}
         />
       )}
@@ -677,12 +632,12 @@ function DeleteFileForm({
   branch,
   expectedHead,
   pathHex,
-  csrf,
   expectedBlob,
 }: BaseProps & { pathHex: string; expectedBlob: string }) {
   const [message, setMessage] = useState("");
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string>();
+  const commands = useFileCommands();
   const target = useCommitTarget(repo, branch);
   const capture = useRequestLifetime({
     scope: `${repo.id}:${branch}`,
@@ -700,9 +655,8 @@ function DeleteFileForm({
     setSaving(true);
     setError(undefined);
     try {
-      const result = await changeContent(
+      const result = await commands.text(
         repo,
-        csrf,
         "DELETE",
         {
           branch,
@@ -712,8 +666,12 @@ function DeleteFileForm({
           path_hex: pathHex,
           message: message.trim(),
         },
-        lifetime,
+        lifetime.current,
       );
+      if (!result) {
+        if (lifetime.current()) setSaving(false);
+        return;
+      }
       const parent = parentHex(pathHex);
       lifetime.check();
       window.location.assign(
@@ -757,7 +715,8 @@ function DeleteFileForm({
         setMessage={setMessage}
         placeholder={`Delete ${path.split("/").at(-1) ?? "file"}`}
         saving={saving}
-        error={error}
+        locked={commands.locked}
+        error={error ?? commands.error}
         branch={branch}
         target={target}
         danger
@@ -800,7 +759,7 @@ function DraftPreview({
   content,
   theme,
   codeThemes,
-}: Omit<TextEditorProps, "csrf"> & { pathHex: string; content: string }) {
+}: TextEditorProps & { pathHex: string; content: string }) {
   if (!content) return <p className="muted">Nothing to preview yet.</p>;
   if (/\.(?:md|markdown|mdx)$/i.test(displayHex(pathHex)))
     return (

@@ -963,7 +963,6 @@ export function RepositoryPage({
                           directoryHex={
                             kind === "Tree" ? path : parentHex(path)
                           }
-                          csrf={csrf}
                         />
                       ) : (
                         <div className="notice error" role="alert">
@@ -976,7 +975,6 @@ export function RepositoryPage({
                         branch={branch.name}
                         expectedHead={branch.oid}
                         pathHex={path}
-                        csrf={csrf}
                         theme={theme}
                         codeThemes={codeThemes}
                       />
@@ -986,7 +984,6 @@ export function RepositoryPage({
                         branch={branch.name}
                         expectedHead={branch.oid}
                         pathHex={path}
-                        csrf={csrf}
                       />
                     ) : view === "edit" || view === "delete" ? (
                       <div className="notice error" role="alert">
@@ -1164,7 +1161,6 @@ export function RepositoryPage({
                                   directoryHex={
                                     kind === "Tree" ? path : parentHex(path)
                                   }
-                                  csrf={csrf}
                                   theme={theme}
                                   codeThemes={codeThemes}
                                   onOpenTree={
