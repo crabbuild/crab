@@ -82,7 +82,7 @@ impl Record {
         let digest = self
             .event(delta.clone())
             .digest()
-            .map_err(|_| AuthError::Invalid)?;
+            .map_err(|error| AuthError::Authority(Box::new(app::Error::Cell(error))))?;
         Ok(Pending { digest, delta })
     }
     fn bytes(&self) -> Result<bytes::Bytes, AuthError> {
@@ -104,7 +104,7 @@ impl Record {
                 || self
                     .event(pending.delta.clone())
                     .digest()
-                    .map_err(|_| AuthError::Invalid)?
+                    .map_err(|error| AuthError::Authority(Box::new(app::Error::Cell(error))))?
                     != pending.digest
             {
                 return Err(AuthError::Invalid);

@@ -368,3 +368,66 @@ async fn browser_bound_known_failures_are_audited_but_unbound_and_uncertain_call
     );
     h.close().await;
 }
+
+#[test]
+fn canonical_event_errors_retain_their_source_and_redacted_boundary_display() {
+    use std::error::Error as _;
+    let mut record = Record {
+        format: 2,
+        key: key("event-error"),
+        issuer: "https://private-issuer.example".into(),
+        attempt_id: Uuid::new_v4(),
+        provider: AuthProvider::Oidc,
+        expires_at: 100,
+        phase: Phase::Claimed,
+    };
+    let creation_error = record
+        .rejection(
+            audit::SignInStage::Verification,
+            audit::SignInOutcome::Rejected,
+            u64::MAX,
+        )
+        .err()
+        .unwrap();
+    let mut pending = record
+        .rejection(
+            audit::SignInStage::Verification,
+            audit::SignInOutcome::Rejected,
+            1000,
+        )
+        .unwrap();
+    pending.delta.occurred_at_ms = u64::MAX;
+    record.phase = Phase::Rejected {
+        pending: Some(pending),
+    };
+    let validation_error = record.bytes().err().unwrap();
+    for error in [creation_error, validation_error] {
+        assert_eq!(error.to_string(), "repository authorization unavailable");
+        let application = error.source().unwrap();
+        assert_eq!(
+            application.to_string(),
+            "Collaboration Cell operation failed"
+        );
+        assert!(matches!(
+            application
+                .source()
+                .unwrap()
+                .downcast_ref::<crate::cells::Error>(),
+            Some(crate::cells::Error::Invalid(
+                "account security event is invalid"
+            ))
+        ));
+    }
+    let mut mismatched = record
+        .rejection(
+            audit::SignInStage::Verification,
+            audit::SignInOutcome::Rejected,
+            1000,
+        )
+        .unwrap();
+    mismatched.digest = [0; 32];
+    record.phase = Phase::Rejected {
+        pending: Some(mismatched),
+    };
+    assert!(matches!(record.bytes(), Err(AuthError::Invalid)));
+}
