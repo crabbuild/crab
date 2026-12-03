@@ -47,6 +47,7 @@ async fn authors_use_current_public_profiles_without_exposing_private_keys_or_ch
         );
     }
     h.initialize_directory().await;
+    h.drain_account_audit().await;
     assert_eq!(
         h.json(&format!("{root}/1"), &alice).await["author"],
         json!({"name":"Alice","profile":null})

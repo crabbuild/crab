@@ -57,6 +57,7 @@ pub(crate) fn rustfs_store(fixture: &str) -> Store {
 
 #[derive(Default)]
 struct TestAuthFiles {
+    unprepared_directory: bool,
     state_key: Option<std::path::PathBuf>,
     scim_token: Option<std::path::PathBuf>,
     download_url: Option<Url>,
@@ -293,9 +294,7 @@ impl Harness {
     }
 
     pub(crate) async fn new(confidential: bool) -> Self {
-        let harness = Self::new_unprepared(confidential).await;
-        harness.initialize_directory().await;
-        harness
+        Self::new_with_auth(confidential, false).await
     }
 
     pub(crate) async fn with_downloads(viewer: Url) -> Self {
@@ -326,7 +325,21 @@ impl Harness {
     }
 
     pub(crate) async fn new_unprepared(confidential: bool) -> Self {
-        Self::new_with_auth(confidential, false).await
+        let store = Store::new(Arc::new(object_store::memory::InMemory::new()));
+        Self::configured(
+            confidential,
+            false,
+            store,
+            "",
+            Some(TestAuthFiles {
+                unprepared_directory: true,
+                ..Default::default()
+            }),
+            None,
+            None,
+            None,
+        )
+        .await
     }
 
     pub(crate) async fn new_github() -> Self {
@@ -526,6 +539,9 @@ impl Harness {
         let download_url = auth_files
             .as_ref()
             .and_then(|files| files.download_url.clone());
+        let unprepared_directory = auth_files
+            .as_ref()
+            .is_some_and(|files| files.unprepared_directory);
         let auth = if let Some(auth_files) = auth_files {
             let auth_config = if github {
                 crate::OidcConfig {
@@ -637,16 +653,18 @@ impl Harness {
             .unwrap();
         if let Some(auth) = &auth {
             use crate::cells::{Address, directory::security_audit};
-            cells.client.initialize(Address::Directory).await.unwrap();
-            cells
-                .client
-                .command::<security_audit::Prepare>(
-                    Address::Directory,
-                    crate::app::mutation_identity().unwrap(),
-                    (),
-                )
-                .await
-                .unwrap();
+            if !unprepared_directory {
+                cells.client.initialize(Address::Directory).await.unwrap();
+                cells
+                    .client
+                    .command::<security_audit::Prepare>(
+                        Address::Directory,
+                        crate::app::mutation_identity().unwrap(),
+                        (),
+                    )
+                    .await
+                    .unwrap();
+            }
             for frame in 0..100 {
                 if serde_json::to_value(auth.prepare_account_audit().await.unwrap()).unwrap()["state"]
                     == "ready"
