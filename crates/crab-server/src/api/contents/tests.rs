@@ -284,15 +284,14 @@ async fn ordinary_pointer_text_is_literal_but_managed_attribute_intent_is_refuse
     use serde_json::{Value, json};
     let h = Harness::new(false).await;
     let (cookie, head, _directory) = seed_files(&h).await;
-    let pointer = String::from_utf8(
-        crab_types::pointer::Pointer {
-            file_hash: [7; 32],
-            size: 4096,
-            shard_hint: None,
-        }
-        .serialize(),
-    )
-    .unwrap();
+    let wire = format!(
+        "version https://crab.build/spec/v1\nfile-hash {}\nsize 4096\n",
+        "07".repeat(32)
+    );
+    let crab_git::PointerKind::Crab(pointer) = crab_git::classify(wire.as_bytes()) else {
+        panic!("fixture is not a canonical Crab pointer");
+    };
+    let pointer = String::from_utf8(pointer.serialize()).unwrap();
     let path = "/api/repos/team/private/contents";
     let body = json!({"request_id":uuid::Uuid::new_v4(),"branch":"refs/heads/main","expected_head":head,"path_hex":"7265706f72742e747874","content":pointer,"message":"Store ordinary pointer text"});
     let published: Value = h

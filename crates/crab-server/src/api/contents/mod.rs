@@ -246,6 +246,8 @@ pub(super) enum Error {
     NotDirectory,
     #[error("Repository read failed")]
     Remote(#[from] crab_remote_git::Error),
+    #[error("System clock precedes the Unix epoch")]
+    Clock(#[from] std::time::SystemTimeError),
     #[error("Git object construction failed")]
     Build(#[source] Box<crab_remote::objects::Error>),
     #[error("Repository publication failed")]
@@ -705,7 +707,7 @@ async fn change(
             Some(object_id(Kind::Blob, bytes).map(|oid| (oid.to_string(), bytes.len() as u64)))
         })
         .collect::<Result<BTreeMap<_, _>, _>>()
-        .map_err(|e| Error::Build(Box::new(e)))?;
+        .map_err(|e| Error::Build(Box::new(e.into())))?;
     receive::publish_file_command(
         Arc::clone(&server),
         principal,
