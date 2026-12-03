@@ -820,6 +820,12 @@ impl Harness {
     }
 
     pub(crate) async fn login(&self) -> String {
+        let session = self.login_with_pending_account_audit().await;
+        self.drain_account_audit().await;
+        session
+    }
+
+    pub(crate) async fn login_with_pending_account_audit(&self) -> String {
         let (callback, cookie) = self.start_login().await;
         let response = self
             .http
@@ -838,9 +844,6 @@ impl Harness {
             .to_str()
             .unwrap();
         assert!(full.contains("HttpOnly; SameSite=Lax"));
-        // Most HTTP cases begin after normal event delivery. Backpressure tests
-        // use start_login and the raw callback to retain the actual pending event.
-        self.drain_account_audit().await;
         cookie_pair(&response, "crab_session")
     }
 
