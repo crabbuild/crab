@@ -1,3 +1,4 @@
+import { ProtectionRecovery } from "@/features/settings/protection-recovery";
 import { FileCommandsProvider } from "@/features/repository/files/commands";
 import { FileRecovery } from "@/features/repository/files/recovery";
 import {
@@ -597,6 +598,7 @@ export function App() {
                         catalogRepositories={catalog.data?.repositories ?? []}
                       />
                       <main id="main" tabIndex={-1}>
+                        <ProtectionRecovery key={teamAccount} />
                         <CredentialRecovery />
                         <ForkRecovery />
                         <FileRecovery

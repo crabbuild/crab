@@ -811,6 +811,13 @@ require the original file before manual retry; expired/collected native UUIDs do
 not resurrect. Comment/edit/review drafts still have their existing in-memory
 lifetime; this addition does not claim reload recovery for those editors.
 
+Branch protection edits retain their original repository UUID, rule set and
+version in same-tab storage. A saved proposal can be exported after repository
+access changes. Before sending a replacement, the editor checkpoints the exact
+rules and expected version. An uncertain response keeps that proposal locked.
+Refreshing displays current rules and their version while the original stays
+available for export or explicit local discard.
+
 Both upload owners use a bundled same-origin module worker and native WebCrypto
 SHA256, serially. A worker keeps hashing off the UI thread; digest is not streaming
 and may hold multiple full buffers for a 512 MiB release asset. Owner cancellation

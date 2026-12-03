@@ -4670,6 +4670,121 @@ test("repository settings create, edit, and delete branch protection rules", asy
   await expectNoAccessibilityViolations(page);
 });
 
+test("branch protection retains an edited proposal and never rebases an uncertain replacement", async ({
+  page,
+}) => {
+  let writes = 0;
+  await page.route(
+    (url) => url.pathname.endsWith("/settings/branch-protections"),
+    async (route) => {
+      writes += 1;
+      expect(route.request().postDataJSON()).toEqual({
+        expected_version: 0,
+        rules: [
+          { branch: "main", required_approvals: 0, required_checks: ["build"] },
+        ],
+      });
+      await route.abort("failed");
+    },
+  );
+
+  await page.goto("/team/project/settings/branches");
+  await page
+    .getByRole("button", { name: "Add branch protection rule" })
+    .click();
+  await page.getByLabel("Branch name").fill("main");
+  await page.getByLabel("Required status checks").fill("build");
+  await page.reload();
+  await expect(page.getByLabel("Branch name")).toHaveValue("main");
+  await expect(page.getByLabel("Required status checks")).toHaveValue("build");
+  expect(writes).toBe(0);
+
+  await page.getByRole("button", { name: "Save changes", exact: true }).click();
+  await expect(
+    page.getByText("Branch protection outcome unknown"),
+  ).toBeVisible();
+  await page.reload();
+  await expect(
+    page.getByText("Branch protection outcome unknown"),
+  ).toBeVisible();
+  await expect(page.getByLabel("Branch name")).toHaveValue("main");
+  await expect(
+    page.getByRole("button", { name: "Save changes", exact: true }),
+  ).toBeDisabled();
+  expect(writes).toBe(1);
+
+  await page.route(
+    (url) => url.pathname === "/api/repos",
+    (route) => route.fulfill({ json: { repositories: [] } }),
+  );
+  await page.reload();
+  const recovery = page.getByRole("region", {
+    name: "Saved branch protection proposals",
+  });
+  const exportLink = recovery.getByRole("link", { name: "Export proposal" });
+  const exported = await exportLink.getAttribute("href");
+  expect(
+    JSON.parse(decodeURIComponent(exported!.split(",", 2)[1])).submitted,
+  ).toEqual({
+    expected_version: 0,
+    rules: [
+      { branch: "main", required_approvals: 0, required_checks: ["build"] },
+    ],
+  });
+  expect(writes).toBe(1);
+});
+
+test("branch protection refuses a saved edit after ownership changes at the same version", async ({
+  page,
+}) => {
+  let organization = "00000000-0000-4000-8000-000000000001";
+  let writes = 0;
+  await page.route(
+    (url) => url.pathname === "/api/repos",
+    (route) =>
+      route.fulfill({
+        json: {
+          repositories: [
+            {
+              id: "00000000-0000-4000-8000-000000000099",
+              owner: "team",
+              name: "project",
+              organization_id: organization,
+              can_admin: true,
+              access: "write",
+              protection_version: 0,
+              protected_branches: [
+                { branch: "main", required_approvals: 0, required_checks: [] },
+              ],
+            },
+          ],
+        },
+      }),
+  );
+  page.on("request", (request) => {
+    if (
+      new URL(request.url()).pathname.endsWith("/settings/branch-protections")
+    )
+      writes += 1;
+  });
+
+  await page.goto("/team/project/settings/branches");
+  await page.getByRole("button", { name: "Edit main" }).click();
+  await page.getByLabel("Required status checks").fill("original/team-check");
+  organization = "00000000-0000-4000-8000-000000000002";
+  await page.reload();
+  await expect(
+    page.getByText("Branch protection target changed"),
+  ).toBeVisible();
+  await expect(page.getByLabel("Required status checks")).toHaveValue(
+    "original/team-check",
+  );
+  await expect(
+    page.getByRole("button", { name: "Save changes", exact: true }),
+  ).toBeDisabled();
+  expect(writes).toBe(0);
+});
+
 test("repository settings manage members with a revisioned CSRF-protected replacement", async ({
   page,
 }) => {

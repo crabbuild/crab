@@ -206,6 +206,7 @@ export function Settings({
         <MentionSettings key={repo.id} repo={repo} csrf={csrf} />
       ) : section === "branches" ? (
         <BranchProtectionSettings
+          key={repo.id}
           repo={repo}
           csrf={csrf}
           onRepositoryChanged={onRepositoryChanged}

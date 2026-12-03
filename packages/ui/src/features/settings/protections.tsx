@@ -1,4 +1,8 @@
-import { useRequestLifetime, isStaleRequest } from "@/lib/request-lifetime";
+import {
+  RequestIdentity,
+  useRequestLifetime,
+  isStaleRequest,
+} from "@/lib/request-lifetime";
 import { Textarea } from "@/components/ui/textarea";
 import { Input } from "@/components/ui/input";
 import { FieldSelect } from "@/components/ui/field-select";
@@ -16,12 +20,47 @@ import {
   ShieldLockIcon,
   TrashIcon,
 } from "@primer/octicons-react";
-import { useEffect, useState } from "react";
+import { useContext, useEffect, useRef, useState } from "react";
 import type { Connections } from "./integrations";
 
-type ProtectionRule = Repository["protected_branches"][number];
+import {
+  parseProtectionDraft,
+  protectionDraftEvent,
+  protectionDraftKey,
+  writeProtectionDraft,
+  type ProtectionDraft,
+  type ProtectionFields,
+  type ProtectionProposal,
+  type ProtectionRule,
+  type ProtectionState,
+} from "./protection-draft";
 
-type ProtectionState = { version: number; rules: ProtectionRule[] };
+const emptyFields: ProtectionFields = {
+  branch: "",
+  required_approvals: 0,
+  checks: "",
+};
+
+function restore(key: string | null, account: string | null) {
+  try {
+    const raw = key ? sessionStorage.getItem(key) : null;
+    return {
+      raw,
+      draft:
+        key && raw !== null && account
+          ? parseProtectionDraft(key, raw, account)
+          : undefined,
+    };
+  } catch (cause) {
+    return {
+      raw: undefined,
+      error:
+        cause instanceof Error
+          ? cause.message
+          : "Could not read the saved proposal.",
+    };
+  }
+}
 
 export function BranchProtectionSettings({
   repo,
@@ -36,30 +75,58 @@ export function BranchProtectionSettings({
     version: repo.protection_version,
     rules: repo.protected_branches,
   });
-  const [editing, setEditing] = useState<number | "new">();
-  const [branch, setBranch] = useState("");
-  const [approvals, setApprovals] = useState("0");
-  const [codeOwners, setCodeOwners] = useState(false);
-  const [requireLastPushApproval, setRequireLastPushApproval] = useState(false);
-  const [requireResolution, setRequireResolution] = useState(false);
-  const [requireUpToDate, setRequireUpToDate] = useState(false);
-  const [requireQueue, setRequireQueue] = useState(false);
-  const [requireLinearHistory, setRequireLinearHistory] = useState(false);
-  const [allowDeletions, setAllowDeletions] = useState(false);
-  const [checks, setChecks] = useState("");
-  const [integrations, setIntegrations] = useState<string[]>([]);
-  const [chooseIntegrations, setChooseIntegrations] = useState(false);
+  const account = useContext(RequestIdentity);
+  const key = account ? protectionDraftKey(account, repo.id) : null;
+  const [initial] = useState(() => restore(key, account));
+  const checkpoint = useRef(initial.raw);
+  const [draft, setDraft] = useState(initial.draft);
+  const [storageError, setStorageError] = useState(initial.error);
+  const fields =
+    draft?.proposal.kind === "edit" ? draft.proposal.fields : emptyFields;
+  const editing =
+    draft?.proposal.kind === "edit" ? draft.proposal.index : undefined;
+  const deleting =
+    draft?.proposal.kind === "remove"
+      ? draft.baseline.rules[draft.proposal.index]?.branch
+      : undefined;
+  const branch = fields.branch;
+  const approvals = String(fields.required_approvals);
+  const codeOwners = !!fields.required_code_owner_reviews;
+  const requireLastPushApproval = !!fields.require_last_push_approval;
+  const requireResolution = !!fields.require_conversation_resolution;
+  const requireUpToDate = !!fields.require_up_to_date;
+  const requireQueue = !!fields.require_merge_queue;
+  const requireLinearHistory = !!fields.require_linear_history;
+  const allowDeletions = !!fields.allow_deletions;
+  const checks = fields.checks;
+  const integrations = fields.required_integrations ?? [];
+  const [chooseIntegrations, setChooseIntegrations] = useState(
+    !!integrations.length,
+  );
   const connections = useRequest<Connections>(
     chooseIntegrations ||
       state.rules.some((rule) => rule.required_integrations?.length)
       ? endpoint(repo, "settings/integrations")
       : null,
   );
-  const [deleting, setDeleting] = useState<number>();
   const [saving, setSaving] = useState(false);
+  const busy = useRef(false);
+  const targetChanged =
+    draft !== undefined &&
+    (draft.organization !== (repo.organization_id ?? null) ||
+      draft.repository.owner !== repo.owner ||
+      draft.repository.name !== repo.name);
+  const stale = draft !== undefined && draft.baseline.version !== state.version;
+  const needsReview = targetChanged || stale;
+  const blocked = saving || repo.archived || needsReview || !!draft?.submitted;
   const [error, setError] = useState<string>();
   const capture = useRequestLifetime({
-    scope: repo.id,
+    scope: JSON.stringify([
+      repo.id,
+      repo.owner,
+      repo.name,
+      repo.organization_id,
+    ]),
     route: true,
     reset: () => {
       setSaving(false);
@@ -80,33 +147,106 @@ export function BranchProtectionSettings({
     });
   }, [repo.protection_version, repo.protected_branches]);
 
-  function startEdit(index: number | "new") {
-    const rule = index === "new" ? undefined : state.rules[index];
-    setBranch(rule?.branch ?? "");
-    setApprovals(String(rule?.required_approvals ?? 0));
-    setCodeOwners(Boolean(rule?.required_code_owner_reviews));
-    setRequireLastPushApproval(Boolean(rule?.require_last_push_approval));
-    setRequireResolution(Boolean(rule?.require_conversation_resolution));
-    setRequireUpToDate(Boolean(rule?.require_up_to_date));
-    setRequireQueue(Boolean(rule?.require_merge_queue));
-    setRequireLinearHistory(Boolean(rule?.require_linear_history));
-    setAllowDeletions(Boolean(rule?.allow_deletions));
-    setChecks(rule?.required_checks.join("\n") ?? "");
-    setIntegrations(rule?.required_integrations ?? []);
-    setChooseIntegrations(!!rule?.required_integrations?.length);
-    setEditing(index);
-    setDeleting(undefined);
+  useEffect(() => {
+    if (!key) return;
+    const onCheckpoint = (event: Event) => {
+      if ((event as CustomEvent<string>).detail !== key) return;
+      if (sessionStorage.getItem(key) === null && checkpoint.current !== null) {
+        const previous = checkpoint.current;
+        checkpoint.current = null;
+        // Removing an older durable copy must leave newer unsaved input in the editor.
+        setDraft((current) =>
+          JSON.stringify(current) === previous ? undefined : current,
+        );
+        setError(undefined);
+        setStorageError(undefined);
+      }
+    };
+    window.addEventListener(protectionDraftEvent, onCheckpoint);
+    return () => window.removeEventListener(protectionDraftEvent, onCheckpoint);
+  }, [key]);
+
+  function persist(next: ProtectionDraft | undefined) {
+    if (next) setDraft(next);
+    try {
+      if (!key || checkpoint.current === undefined)
+        throw new Error(
+          "Browser storage must be available before sending branch protection changes.",
+        );
+      const raw = next ? JSON.stringify(next) : null;
+      const previous = checkpoint.current;
+      if (next && raw !== null) parseProtectionDraft(key, raw, next.account);
+      checkpoint.current = raw;
+      try {
+        writeProtectionDraft(key, previous, raw);
+      } catch (cause) {
+        checkpoint.current = previous;
+        throw cause;
+      }
+      if (!next) setDraft(undefined);
+      setStorageError(undefined);
+      return true;
+    } catch (cause) {
+      setStorageError(
+        cause instanceof Error ? cause.message : "Could not save the proposal.",
+      );
+      return false;
+    }
+  }
+
+  function start(proposal: ProtectionProposal) {
+    if (!account || draft || storageError || saving || repo.archived) return;
+    setError(undefined);
+    persist({
+      format: 1,
+      account,
+      repository: { id: repo.id, owner: repo.owner, name: repo.name },
+      organization: repo.organization_id ?? null,
+      baseline: state,
+      proposal,
+    });
+  }
+
+  function startEdit(index: number | null) {
+    const original = index === null ? undefined : state.rules[index];
+    if (!original) {
+      setChooseIntegrations(false);
+      start({ kind: "edit", index, fields: emptyFields });
+      return;
+    }
+    const { required_checks, ...fields } = original;
+    setChooseIntegrations(!!fields.required_integrations?.length);
+    start({
+      kind: "edit",
+      index,
+      fields: { ...fields, checks: required_checks.join("\n") },
+    });
+  }
+
+  function editFields(patch: Partial<ProtectionFields>) {
+    if (!draft || draft.proposal.kind !== "edit" || blocked) return;
+    persist({
+      ...draft,
+      proposal: { ...draft.proposal, fields: { ...fields, ...patch } },
+    });
     setError(undefined);
   }
 
   function cancel() {
-    setEditing(undefined);
-    setDeleting(undefined);
-    setError(undefined);
+    if (!busy.current && persist(undefined)) setError(undefined);
   }
 
   async function replaceRules(rules: ProtectionRule[]) {
+    if (!draft || blocked || busy.current) return;
+    const submitted = { expected_version: draft.baseline.version, rules };
+    if (!persist({ ...draft, submitted })) {
+      // The proposal remains editable when its write-ahead record could not be saved.
+      setDraft(draft);
+      return;
+    }
+    const submittedCheckpoint = checkpoint.current;
     const lifetime = capture();
+    busy.current = true;
     setSaving(true);
     setError(undefined);
     try {
@@ -120,44 +260,57 @@ export function BranchProtectionSettings({
             "X-CSRF-Token": csrf,
             "X-Crab-Repository-Id": repo.id,
           },
-          body: JSON.stringify({
-            expected_version: state.version,
-            rules,
-          }),
+          body: JSON.stringify(submitted),
         },
       );
       const body: unknown = await lifetime.read(() => response.json());
       lifetime.check();
       if (!response.ok) {
-        const failure = body as {
-          error?: { code?: string; message?: string };
-        };
+        const failure = body as { error?: { code?: string; message?: string } };
         if (failure.error?.code === "settings_changed") onRepositoryChanged();
+        if (
+          failure.error?.code === "invalid_request" &&
+          (response.status === 400 || response.status === 422) &&
+          checkpoint.current === submittedCheckpoint
+        ) {
+          // The server rejected the input before applying the replacement.
+          persist(draft);
+        }
         throw new Error(
           failure.error?.message ?? `Request failed (${response.status})`,
         );
       }
-      setState(body as ProtectionState);
-      setEditing(undefined);
-      setDeleting(undefined);
+      const result = body as ProtectionState;
+      if (
+        result.version !== submitted.expected_version + 1 ||
+        !Array.isArray(result.rules)
+      )
+        throw new Error(
+          "The reply did not confirm the expected branch protection version.",
+        );
+      setState(result);
+      // The acknowledgement owns only the exact submitted local proposal.
+      if (checkpoint.current === submittedCheckpoint) persist(undefined);
       onRepositoryChanged();
     } catch (failure) {
       if (isStaleRequest(failure) || !lifetime.current()) return;
       setError(
         failure instanceof Error
           ? failure.message
-          : "Branch protection settings could not be updated",
+          : "Branch protection settings could not be updated.",
       );
     } finally {
+      busy.current = false;
       if (lifetime.current()) setSaving(false);
     }
   }
 
   function saveRule() {
-    if (editing === undefined) return;
+    if (!draft || draft.proposal.kind !== "edit") return;
+    const { checks: _, ...selection } = fields;
     const rule: ProtectionRule = {
       branch: branch.trim(),
-      required_approvals: Number(approvals),
+      required_approvals: selection.required_approvals,
       ...(codeOwners ? { required_code_owner_reviews: true } : {}),
       ...(requireLastPushApproval ? { require_last_push_approval: true } : {}),
       ...(requireResolution ? { require_conversation_resolution: true } : {}),
@@ -168,9 +321,9 @@ export function BranchProtectionSettings({
       required_checks: requiredChecks,
       ...(integrations.length ? { required_integrations: integrations } : {}),
     };
-    const rules = [...state.rules];
-    if (editing === "new") rules.push(rule);
-    else rules[editing] = rule;
+    const rules = [...draft.baseline.rules];
+    if (draft.proposal.index === null) rules.push(rule);
+    else rules[draft.proposal.index] = rule;
     void replaceRules(rules);
   }
 
@@ -181,8 +334,8 @@ export function BranchProtectionSettings({
           <h2 id="branch-settings">Branches</h2>
           <p>Control how changes reach important branches.</p>
         </div>
-        {!repo.archived && editing === undefined && (
-          <Button size="sm" variant="default" onClick={() => startEdit("new")}>
+        {!repo.archived && !draft && !storageError && !saving && (
+          <Button size="sm" variant="default" onClick={() => startEdit(null)}>
             <PlusIcon data-icon="inline-start" />
             Add branch protection rule
           </Button>
@@ -201,6 +354,47 @@ export function BranchProtectionSettings({
             </p>
           </div>
         </header>
+        {storageError && (
+          <div role="alert">
+            <p>{storageError}</p>
+            {draft && (
+              <a
+                download="crab-branch-protection.json"
+                href={`data:application/json;charset=utf-8,${encodeURIComponent(JSON.stringify(draft))}`}
+              >
+                Export current proposal
+              </a>
+            )}
+          </div>
+        )}
+        {draft && (draft.submitted || needsReview) && (
+          <div className="notice" role="status">
+            <strong>
+              {draft.submitted
+                ? "Branch protection outcome unknown"
+                : targetChanged
+                  ? "Branch protection target changed"
+                  : "Branch protection rules changed"}
+            </strong>
+            <p>
+              Original version {draft.baseline.version} · current version{" "}
+              {state.version}.
+              {draft.submitted &&
+                " Current rules cannot confirm which request saved them."}{" "}
+              Export the original proposal or discard it explicitly before
+              editing current rules.
+            </p>
+            {error && <p>{error}</p>}
+            <Button
+              variant="outline"
+              size="sm"
+              disabled={saving}
+              onClick={onRepositoryChanged}
+            >
+              Refresh current rules
+            </Button>
+          </div>
+        )}
         {state.rules.length === 0 ? (
           <div className="settings-empty">
             <ShieldLockIcon size={24} />
@@ -270,6 +464,7 @@ export function BranchProtectionSettings({
                       variant="outline"
                       size="sm"
                       aria-label={`Edit ${rule.branch}`}
+                      disabled={!!draft || !!storageError || saving}
                       onClick={() => startEdit(index)}
                     >
                       <PencilIcon data-icon="inline-start" />
@@ -279,18 +474,15 @@ export function BranchProtectionSettings({
                       size="sm"
                       variant="destructive"
                       aria-label={`Delete ${rule.branch}`}
-                      onClick={() => {
-                        setDeleting(index);
-                        setEditing(undefined);
-                        setError(undefined);
-                      }}
+                      disabled={!!draft || !!storageError || saving}
+                      onClick={() => start({ kind: "remove", index })}
                     >
                       <TrashIcon data-icon="inline-start" />
                       Delete
                     </Button>
                   </div>
                 )}
-                {deleting === index && (
+                {deleting === rule.branch && (
                   <div
                     className="protection-delete-confirm"
                     role="region"
@@ -303,7 +495,7 @@ export function BranchProtectionSettings({
                         Direct updates will be allowed after this rule is
                         removed.
                       </p>
-                      {error && (
+                      {error && !draft?.submitted && !needsReview && (
                         <p className="error" role="alert">
                           {error}
                         </p>
@@ -312,7 +504,7 @@ export function BranchProtectionSettings({
                         <Button
                           variant="outline"
                           size="sm"
-                          disabled={saving}
+                          disabled={saving || !!draft?.submitted}
                           onClick={cancel}
                         >
                           Cancel
@@ -320,14 +512,17 @@ export function BranchProtectionSettings({
                         <Button
                           size="sm"
                           variant="destructive"
-                          disabled={saving}
-                          onClick={() =>
+                          disabled={blocked}
+                          onClick={() => {
+                            if (!draft || draft.proposal.kind !== "remove")
+                              return;
+                            const { index } = draft.proposal;
                             void replaceRules(
-                              state.rules.filter(
+                              draft.baseline.rules.filter(
                                 (_, candidate) => candidate !== index,
                               ),
-                            )
-                          }
+                            );
+                          }}
                         >
                           {saving ? "Removing…" : "Remove rule"}
                         </Button>
@@ -342,9 +537,9 @@ export function BranchProtectionSettings({
         {editing !== undefined && (
           <div className="protection-form">
             <h3>
-              {editing === "new"
+              {editing === null
                 ? "Add branch protection rule"
-                : `Edit ${state.rules[editing].branch}`}
+                : `Edit ${draft?.baseline.rules[editing]?.branch}`}
             </h3>
             <label htmlFor="protection-branch">Branch name</label>
             <Input
@@ -352,7 +547,8 @@ export function BranchProtectionSettings({
               value={branch}
               maxLength={255}
               autoFocus
-              onChange={(event) => setBranch(event.target.value)}
+              disabled={blocked}
+              onChange={(event) => editFields({ branch: event.target.value })}
             />
             <p className="settings-help-inline">
               Use an exact branch name without the <code>refs/heads/</code>
@@ -364,7 +560,10 @@ export function BranchProtectionSettings({
             <FieldSelect
               id="protection-approvals"
               value={approvals}
-              onValueChange={(nextValue) => setApprovals(nextValue)}
+              disabled={blocked}
+              onValueChange={(nextValue) =>
+                editFields({ required_approvals: Number(nextValue) })
+              }
               options={[
                 ...Array.from({ length: 21 }, (_, value) => ({
                   value: String(value),
@@ -375,7 +574,10 @@ export function BranchProtectionSettings({
             <label className="flex items-center gap-2">
               <Checkbox
                 checked={codeOwners}
-                onCheckedChange={(checked) => setCodeOwners(checked === true)}
+                disabled={blocked}
+                onCheckedChange={(checked) =>
+                  editFields({ required_code_owner_reviews: checked === true })
+                }
               />
               Require review from code owners
             </label>
@@ -386,8 +588,9 @@ export function BranchProtectionSettings({
             <label className="flex items-center gap-2">
               <Checkbox
                 checked={requireLastPushApproval}
+                disabled={blocked}
                 onCheckedChange={(checked) =>
-                  setRequireLastPushApproval(checked === true)
+                  editFields({ require_last_push_approval: checked === true })
                 }
               />
               Require approval of the most recent reviewable push
@@ -398,8 +601,11 @@ export function BranchProtectionSettings({
             <label className="flex items-center gap-2">
               <Checkbox
                 checked={requireResolution}
+                disabled={blocked}
                 onCheckedChange={(checked) =>
-                  setRequireResolution(checked === true)
+                  editFields({
+                    require_conversation_resolution: checked === true,
+                  })
                 }
               />
               Require conversation resolution
@@ -410,8 +616,10 @@ export function BranchProtectionSettings({
             <label className="flex items-center gap-2">
               <Checkbox
                 checked={requireQueue}
-                disabled={saving || (!hasRequiredChecks && !requireQueue)}
-                onCheckedChange={(checked) => setRequireQueue(checked === true)}
+                disabled={blocked || (!hasRequiredChecks && !requireQueue)}
+                onCheckedChange={(checked) =>
+                  editFields({ require_merge_queue: checked === true })
+                }
               />
               Require merge queue
             </label>
@@ -422,8 +630,9 @@ export function BranchProtectionSettings({
             <label className="flex items-center gap-2">
               <Checkbox
                 checked={requireLinearHistory}
+                disabled={blocked}
                 onCheckedChange={(checked) =>
-                  setRequireLinearHistory(checked === true)
+                  editFields({ require_linear_history: checked === true })
                 }
               />
               Require linear history
@@ -431,8 +640,9 @@ export function BranchProtectionSettings({
             <label className="flex items-center gap-2">
               <Checkbox
                 checked={allowDeletions}
+                disabled={blocked}
                 onCheckedChange={(checked) =>
-                  setAllowDeletions(checked === true)
+                  editFields({ allow_deletions: checked === true })
                 }
               />
               Allow deletions
@@ -447,7 +657,8 @@ export function BranchProtectionSettings({
               value={checks}
               rows={4}
               placeholder={"ci/test\nsecurity"}
-              onChange={(event) => setChecks(event.target.value)}
+              disabled={blocked}
+              onChange={(event) => editFields({ checks: event.target.value })}
             />
             <p className="settings-help-inline">
               Enter one exact, case-insensitive check name per line.
@@ -455,9 +666,9 @@ export function BranchProtectionSettings({
             <label className="flex items-center gap-2">
               <Checkbox
                 checked={requireUpToDate}
-                disabled={!hasRequiredChecks && !requireUpToDate}
+                disabled={blocked || (!hasRequiredChecks && !requireUpToDate)}
                 onCheckedChange={(checked) =>
-                  setRequireUpToDate(checked === true)
+                  editFields({ require_up_to_date: checked === true })
                 }
               />
               Require branches to be up to date before merging
@@ -488,15 +699,18 @@ export function BranchProtectionSettings({
                           <Checkbox
                             checked={integrations.includes(item.id)}
                             disabled={
-                              saving ||
+                              blocked ||
                               (!available && !integrations.includes(item.id))
                             }
                             onCheckedChange={(checked) =>
-                              setIntegrations((current) =>
-                                checked === true
-                                  ? [...current, item.id]
-                                  : current.filter((id) => id !== item.id),
-                              )
+                              editFields({
+                                required_integrations:
+                                  checked === true
+                                    ? [...integrations, item.id]
+                                    : integrations.filter(
+                                        (id) => id !== item.id,
+                                      ),
+                              })
                             }
                           />
                           {item.name} · workflow {item.workflow}
@@ -511,11 +725,13 @@ export function BranchProtectionSettings({
                           >
                             <Checkbox
                               checked
-                              disabled={saving}
+                              disabled={blocked}
                               onCheckedChange={() =>
-                                setIntegrations((current) =>
-                                  current.filter((item) => item !== id),
-                                )
+                                editFields({
+                                  required_integrations: integrations.filter(
+                                    (item) => item !== id,
+                                  ),
+                                })
                               }
                             />
                             Disconnected workflow{" "}
@@ -549,7 +765,7 @@ export function BranchProtectionSettings({
                 Require a GitHub Actions workflow
               </Button>
             )}
-            {error && (
+            {error && !draft?.submitted && !needsReview && (
               <p className="error" role="alert">
                 {error}
               </p>
@@ -558,7 +774,7 @@ export function BranchProtectionSettings({
               <Button
                 variant="outline"
                 size="sm"
-                disabled={saving}
+                disabled={saving || !!draft?.submitted}
                 onClick={cancel}
               >
                 Cancel
@@ -567,7 +783,7 @@ export function BranchProtectionSettings({
                 size="sm"
                 variant="default"
                 disabled={
-                  saving ||
+                  blocked ||
                   branch.trim().length === 0 ||
                   ((requireUpToDate || requireQueue) && !hasRequiredChecks)
                 }
