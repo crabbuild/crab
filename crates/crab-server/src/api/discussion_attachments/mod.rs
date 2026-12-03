@@ -3,7 +3,7 @@ use std::{sync::Arc, time::Duration};
 use axum::{
     Extension, Json, Router,
     body::Body,
-    extract::{Path, Query, Request, State},
+    extract::{Path, Query, Request, State, rejection::QueryRejection},
     http::{StatusCode, header},
     response::{IntoResponse, Response},
     routing::{get, post},
@@ -109,13 +109,14 @@ async fn upload(
     State(server): State<Arc<Server>>,
     Extension(principal): Extension<Principal>,
     Path(key): Path<(String, String)>,
-    Query(input): Query<Parameters>,
+    query: std::result::Result<Query<Parameters>, QueryRejection>,
     request: Request,
 ) -> Result<Json<View>> {
     let repo = app::repository(&server, &principal, &key)?;
     // Discussion writers can attach files with the same Read grant that lets
     // them comment. The native reservation also checks archive state.
     let owner = (&app::actor(&principal)?).into();
+    let Query(input) = query.map_err(Error::UploadQuery)?;
     let name = input.name.trim().to_owned();
     if input.id.is_nil()
         || name.is_empty()

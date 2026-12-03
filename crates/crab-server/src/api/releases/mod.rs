@@ -3,7 +3,10 @@ use std::{sync::Arc, time::Duration};
 use axum::{
     Extension, Json, Router,
     body::Body,
-    extract::{Path, Query, Request, State, rejection::JsonRejection},
+    extract::{
+        Path, Query, Request, State,
+        rejection::{JsonRejection, QueryRejection},
+    },
     http::{HeaderMap, StatusCode, header},
     middleware,
     response::{IntoResponse, Response},
@@ -488,7 +491,7 @@ async fn upload_asset(
     State(server): State<Arc<Server>>,
     Extension(principal): Extension<Principal>,
     Path((owner, name, number)): Path<(String, String, u64)>,
-    Query(input): Query<AssetUpload>,
+    query: std::result::Result<Query<AssetUpload>, QueryRejection>,
     headers: HeaderMap,
     request: Request,
 ) -> Result<impl IntoResponse> {
@@ -505,6 +508,7 @@ async fn upload_asset(
     {
         return Err(Error::Archived);
     }
+    let Query(input) = query.map_err(Error::UploadQuery)?;
     let number = app::number(number)?;
     let request_id = app::submission(&input.request_id)?;
     let name = asset_name(&input.name)?;

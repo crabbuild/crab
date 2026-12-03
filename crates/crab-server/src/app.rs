@@ -5,7 +5,10 @@ use std::{
 
 use axum::{
     Json,
-    extract::{Request, State, rejection::JsonRejection},
+    extract::{
+        Request, State,
+        rejection::{JsonRejection, QueryRejection},
+    },
     http::StatusCode,
     middleware::Next,
     response::{IntoResponse, Response},
@@ -226,6 +229,8 @@ pub(crate) enum Error {
     ReleaseAssetRetired,
     #[error("Upload bytes differ from the declared identity")]
     UploadIdentityMismatch,
+    #[error("Upload declarations are required")]
+    UploadQuery(#[source] QueryRejection),
     #[error("A release asset with this name already exists")]
     ReleaseAssetConflict,
     #[error("Release asset is too large")]
@@ -747,6 +752,11 @@ impl IntoResponse for Error {
                 "Git writes are busy; retry this release shortly",
             ),
             Self::ReleaseNotFound => (StatusCode::NOT_FOUND, "not_found", "Release not found"),
+            Self::UploadQuery(_) => (
+                StatusCode::BAD_REQUEST,
+                "invalid_upload_declaration",
+                "Refresh this page before uploading: the original upload ID, name, file size and lowercase SHA256 declaration are required",
+            ),
             Self::ReleaseAssetRemoved => (
                 StatusCode::GONE,
                 "asset_removed",

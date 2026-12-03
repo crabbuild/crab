@@ -197,6 +197,33 @@ async fn browser_release_publishes_and_recovers_native_git_tags() {
     );
     assert!(created.1["assets"].as_array().unwrap().is_empty());
 
+    let old_query = h
+        .http
+        .post(format!(
+            "{}{RELEASES}/1/assets?request_id={}&name=old-tab.bin&version=1",
+            h.origin,
+            uuid::Uuid::now_v7()
+        ))
+        .header(header::COOKIE, &alice)
+        .header(header::ORIGIN, &h.origin)
+        .header("x-csrf-token", csrf)
+        .header("x-crab-repository-id", repo.id.to_string())
+        .body("old browser bytes")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(old_query.status(), StatusCode::BAD_REQUEST);
+    assert!(
+        old_query.json::<Value>().await.unwrap()["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("Refresh this page")
+    );
+    assert_eq!(
+        h.json(&format!("{RELEASES}/1"), &alice).await["pending_assets"],
+        json!([])
+    );
+
     // Bind declared bytes before any canonical object upload. A failed body
     // leaves discoverable intent, which the existing DELETE can explicitly fence.
     let mismatch_id = uuid::Uuid::now_v7();
