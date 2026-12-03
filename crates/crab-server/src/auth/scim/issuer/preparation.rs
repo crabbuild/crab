@@ -176,13 +176,21 @@ impl Snapshot {
 
 impl Issuer<'_> {
     pub(in crate::auth::scim) async fn preparation_status(&self) -> Result<Status> {
-        let (bytes, _) = self
+        let bytes = match self
             .auth
             .state
             .store
             .get_with_etag_bounded(&self.auth.scim_path("directory"), SNAPSHOT_BYTES as u64)
             .await
-            .map_err(Error::unavailable)?;
+        {
+            Ok((bytes, _)) => bytes,
+            // Only the canonical reader may recognize a fresh issuer; it also
+            // refuses an orphaned legacy Group authority without writing state.
+            Err(StorageError::NotFound { .. }) => {
+                return Ok(self.auth.scim_snapshot().await?.0.status());
+            }
+            Err(error) => return Err(Error::unavailable(error)),
+        };
         let value: serde_json::Value =
             serde_json::from_slice(&bytes).map_err(Error::unavailable)?;
         if value.get("format").and_then(serde_json::Value::as_u64) == Some(1) {

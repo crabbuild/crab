@@ -519,3 +519,50 @@ async fn bounded_deletion_discovery_services_late_arrivals_and_rotates_failed_ev
     );
     h.close().await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn fresh_preparation_status_is_read_only_and_refuses_legacy_groups() {
+    let h = Harness::scim().await;
+    let auth = h.server.auth.as_ref().unwrap();
+    let prefix = auth.scim_path("");
+    let before = auth.state.store.list_prefix(&prefix).await.unwrap();
+    assert!(before.is_empty());
+    let status = crate::auth::scim::issuer_preparation_status(&h.server)
+        .await
+        .unwrap();
+    assert_eq!(
+        serde_json::to_value(status).unwrap(),
+        json!({
+            "ready":true,"prepared_users":0,"prepared_groups":0,"review":[],
+        })
+    );
+    assert_eq!(auth.state.store.list_prefix(&prefix).await.unwrap(), before);
+    let groups = auth.scim_path("groups");
+    let body = Bytes::from_static(br#"{"groups":{},"pending":null}"#);
+    auth.state.store.create_strict(&groups, body).await.unwrap();
+    let before = auth
+        .state
+        .store
+        .get_with_etag_bounded(&groups, SECTION_BYTES as u64)
+        .await
+        .unwrap();
+    assert!(
+        crate::auth::scim::issuer_preparation_status(&h.server)
+            .await
+            .is_err()
+    );
+    assert!(auth.scim_snapshot().await.is_err());
+    assert_eq!(
+        auth.state
+            .store
+            .get_with_etag_bounded(&groups, SECTION_BYTES as u64)
+            .await
+            .unwrap(),
+        before
+    );
+    assert_eq!(
+        auth.state.store.list_prefix(&prefix).await.unwrap().len(),
+        1
+    );
+    h.close().await;
+}
