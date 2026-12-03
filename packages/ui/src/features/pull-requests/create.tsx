@@ -465,6 +465,7 @@ export function NewPull({
                       : "Open a pull request"}
                 </h3>
                 <CreationForm
+                  attachmentDraft={creation.attachments}
                   repo={repo}
                   title={title}
                   body={body}

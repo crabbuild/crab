@@ -180,3 +180,119 @@ test("an attachment's delayed unauthorized reply cannot expire the session after
     )
     .toBe(0);
 });
+
+test("creation attachment reload requires original bytes and replaces only its saved placeholder", async ({
+  page,
+}) => {
+  await mockPullRequest(page);
+  const requests: string[] = [];
+  let lost = true;
+  await page.route("**/discussion-attachments?*", async (route) => {
+    const url = new URL(route.request().url());
+    requests.push(url.search);
+    expect(url.searchParams.get("size")).toBe("5");
+    expect(url.searchParams.get("sha256")).toBe(
+      "ab5aa97074c454a0632057e704220d9a6678fbf773a0a5806fc09b8173b07309",
+    );
+    if (lost) {
+      lost = false;
+      return route.abort("failed");
+    }
+    return route.fulfill({
+      json: {
+        url: `/api/discussion-attachments/00000000-0000-4000-8000-000000000099/${url.searchParams.get("id")}`,
+        name: "notes.txt",
+        inline: false,
+      },
+    });
+  });
+  await page.goto("/team/project/issues/new");
+  const editor = page.getByRole("textbox", {
+    name: "Description",
+    exact: true,
+  });
+  await editor.fill("Keep this description");
+  const picker = page.waitForEvent("filechooser");
+  await page.getByRole("button", { name: "Attach files", exact: true }).click();
+  await (
+    await picker
+  ).setFiles({
+    name: "notes.txt",
+    mimeType: "text/plain",
+    buffer: Buffer.from("notes"),
+  });
+  await expect.poll(() => requests.length).toBe(1);
+  await expect(editor).toHaveValue(/Uploading notes/);
+  await page.reload();
+  await expect(page.getByLabel("Reselect notes.txt")).toBeVisible();
+  await page.getByLabel("Reselect notes.txt").setInputFiles({
+    name: "notes.txt",
+    mimeType: "text/plain",
+    buffer: Buffer.from("other"),
+  });
+  await expect(
+    page.getByRole("alert").filter({ hasText: "SHA256" }),
+  ).toBeVisible();
+  expect(requests).toHaveLength(1);
+  await page.getByLabel("Reselect notes.txt").setInputFiles({
+    name: "notes.txt",
+    mimeType: "text/plain",
+    buffer: Buffer.from("notes"),
+  });
+  await page.getByRole("button", { name: "Retry", exact: true }).click();
+  await expect(editor).toHaveValue(
+    /Keep this description\n\n\[notes\.txt\]\(\/api\/discussion-attachments/,
+  );
+  expect(requests[1]).toBe(requests[0]);
+  expect(
+    await page.evaluate(() =>
+      Object.entries(sessionStorage)
+        .filter(([key]) => key.startsWith("crab.discussions.creation."))
+        .map(([, raw]) => raw)
+        .join(),
+    ),
+  ).not.toMatch(/base64|blob:|lastModified/);
+});
+
+test("a ready attachment cannot replace edited text that no longer contains its original placeholder", async ({
+  page,
+}) => {
+  await mockPullRequest(page);
+  let finish = () => {};
+  let received = false;
+  await page.route("**/discussion-attachments?*", async (route) => {
+    const url = new URL(route.request().url());
+    received = true;
+    await new Promise<void>((resolve) => {
+      finish = resolve;
+    });
+    await route.fulfill({
+      json: {
+        url: `/api/discussion-attachments/00000000-0000-4000-8000-000000000099/${url.searchParams.get("id")}`,
+        name: "notes.txt",
+        inline: false,
+      },
+    });
+  });
+  await page.goto("/team/project/issues/new");
+  const editor = page.getByRole("textbox", {
+    name: "Description",
+    exact: true,
+  });
+  const picker = page.waitForEvent("filechooser");
+  await page.getByRole("button", { name: "Attach files", exact: true }).click();
+  await (
+    await picker
+  ).setFiles({
+    name: "notes.txt",
+    mimeType: "text/plain",
+    buffer: Buffer.from("notes"),
+  });
+  await expect.poll(() => received).toBe(true);
+  await editor.fill("Newer authored text");
+  finish();
+  await expect(
+    page.getByRole("alert").filter({ hasText: "original placeholder changed" }),
+  ).toBeVisible();
+  await expect(editor).toHaveValue("Newer authored text");
+});

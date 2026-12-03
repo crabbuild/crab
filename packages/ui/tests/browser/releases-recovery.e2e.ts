@@ -94,6 +94,7 @@ async function fixture(page: Page) {
           published_at: input.draft ? null : 1_700_000_000_000,
           updated_at: 1_700_000_000_000,
           assets: [],
+          pending_assets: [],
         };
         state.effects.set(input.request_id, result);
         if (!input.draft) state.tags++;

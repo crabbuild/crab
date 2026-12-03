@@ -295,6 +295,7 @@ export function CreateIssueModal({
                           Add a description
                         </FieldLabel>
                         <Editor
+                          attachmentDraft={creation.attachments}
                           id={bodyId}
                           label="Add a description"
                           value={body}

@@ -121,6 +121,7 @@ export function NewIssue({
       {provenance}
       <CreationRecoveryNotice recovery={creation} />
       <CreationForm
+        attachmentDraft={creation.attachments}
         repo={repo}
         title={title}
         body={body}

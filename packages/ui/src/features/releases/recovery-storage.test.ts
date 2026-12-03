@@ -8,7 +8,7 @@ import {
   releaseJournal,
   saveReleaseDraft,
   type ReleaseDraft,
-  type ReleaseIntent,
+  type ReleaseCreateIntent,
 } from "./recovery-storage";
 import type { Release } from "./api";
 const account = JSON.stringify(["https://identity.example", "alice"]);
@@ -41,7 +41,7 @@ beforeEach(() => {
   });
 });
 afterEach(() => vi.unstubAllGlobals());
-function capture(draft = data): ReleaseIntent {
+function capture(draft = data): ReleaseCreateIntent {
   const checkpoint = saveReleaseDraft(account, repo, draft);
   const body = {
     request_id: "00000000-0000-4000-8000-000000000012",
@@ -65,7 +65,9 @@ it.each(["publish", "draft"] as const)(
   (action) => {
     const intent = capture({ ...data, action });
     releaseJournal.save(intent);
-    expect(releaseJournal.read(account)?.prepared).toBe(intent.prepared);
+    expect(releaseJournal.read(account)).toMatchObject({
+      prepared: intent.prepared,
+    });
     expect(readReleaseDraft(account, repo.id)?.data.target_oid).toBe(
       data.target_oid,
     );
@@ -94,9 +96,9 @@ it("clears only the acknowledged draft and exact submission bytes", () => {
   const key = `crab.releases.submission.v1:${account}`;
   records.set(key, `${records.get(key)}\n`);
   expect(() => releaseJournal.remove(intent)).toThrow("changed");
-  expect(releaseJournal.read(account)?.body.request_id).toBe(
-    intent.body.request_id,
-  );
+  expect(releaseJournal.read(account)).toMatchObject({
+    body: { request_id: intent.body.request_id },
+  });
 });
 it("keeps malformed and future drafts exportable without hiding valid siblings", () => {
   saveReleaseDraft(account, repo, data);
@@ -172,4 +174,39 @@ it("accepts the immutable creation receipt when current release metadata changed
   expect(matchesReleaseReceipt({ ...result, tag_name: "v2" }, intent)).toBe(
     false,
   );
+});
+
+it("retains exact asset UUIDs, byte declarations and versions without binary or mutable receipt state", () => {
+  const intent = {
+    kind: "assets" as const,
+    account,
+    repo,
+    release: 2,
+    files: [
+      {
+        request_id: "00000000-0000-4000-8000-000000000022",
+        version: 4,
+        name: "archive.bin",
+        content_type: "application/octet-stream",
+        size: 5,
+        sha256: "a".repeat(64),
+      },
+    ],
+  };
+  releaseJournal.save(intent);
+  expect(releaseJournal.read(account)).toEqual(intent);
+  expect(() =>
+    releaseJournal.save({
+      ...intent,
+      files: [{ ...intent.files[0], sha256: "b".repeat(64) }],
+    }),
+  ).toThrow("needs recovery");
+  const raw = releaseJournal.raw(account)!;
+  expect(raw).not.toMatch(/csrf|base64|blob:|grant|lastModified/);
+  records.set(
+    `crab.releases.submission.v1:${account}`,
+    raw.replace('"size":5', '"size":5,"secret":"forbidden"'),
+  );
+  expect(() => releaseJournal.read(account)).toThrow("retained for export");
+  expect(releaseJournal.raw(account)).toContain("forbidden");
 });

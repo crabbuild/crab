@@ -1,3 +1,4 @@
+import { validAttachment, type AttachmentIntent } from "../attachment-draft";
 import type { Repository } from "@/lib/api";
 import type { MetadataDraft } from "./metadata";
 import type { IssueTemplate } from "@/features/issues/templates";
@@ -34,6 +35,7 @@ export interface CreationRecord {
   repo: Target;
   kind: Kind;
   draft: Draft;
+  attachments?: AttachmentIntent[];
   attempt?: Input & { request_id: string };
   prepared?: string;
   completed?: {
@@ -287,17 +289,25 @@ function decodeRecord(
   account: string,
 ): CreationRecord {
   const value: unknown = JSON.parse(raw);
+  const repoId =
+    object(value) && object(value.repo) ? value.repo.id : undefined;
   if (
     !object(value) ||
     value.format !== 1 ||
     value.account !== account ||
     !object(value.repo) ||
-    !text(value.repo.id) ||
+    !text(repoId) ||
     !text(value.repo.owner) ||
     !text(value.repo.name) ||
     (value.kind !== "issues" && value.kind !== "pulls") ||
-    key !== recordKey(account, value.repo.id, value.kind) ||
+    key !== recordKey(account, repoId, value.kind) ||
     !draft(value.draft, value.kind) ||
+    (value.attachments !== undefined &&
+      (!Array.isArray(value.attachments) ||
+        value.attachments.length > 20 ||
+        !value.attachments.every((item) => validAttachment(item, repoId)) ||
+        new Set(value.attachments.map((item) => item.id)).size !==
+          value.attachments.length)) ||
     (value.attempt !== undefined && !validInput(value.attempt)) ||
     (value.prepared !== undefined &&
       !preparedMatches(value.prepared, value.attempt)) ||

@@ -17,9 +17,15 @@ import {
 } from "@/components/request/recovery-panel";
 import { Button } from "@/components/ui/button";
 import { endpoint, type Repository } from "@/lib/api";
-import { RequestIdentity, useRequestLifetime } from "@/lib/request-lifetime";
+import {
+  RequestIdentity,
+  RequestSession,
+  useRequestLifetime,
+} from "@/lib/request-lifetime";
 import { repoHref } from "@/lib/repository-route";
-import type { Release } from "./api";
+import { uploadReleaseAsset, removeReleaseAsset, type Release } from "./api";
+import { hashFile } from "@/lib/file-identity";
+import { Input } from "@/components/ui/input";
 import {
   clearReleaseDraft,
   listReleaseDrafts,
@@ -27,6 +33,10 @@ import {
   releaseDraftEvent,
   releaseJournal,
   type ReleaseIntent,
+  type ReleaseCreateIntent,
+  type ReleaseAssetIntent,
+  isAssetIntent,
+  matchesAssetReceipt,
 } from "./recovery-storage";
 
 function load(account: string | null) {
@@ -60,7 +70,13 @@ interface Commands {
   retry: () => Promise<Release | undefined>;
   reload: () => void;
   discard: (raw: string) => void;
-  submit: (intent: ReleaseIntent) => Promise<Release | undefined>;
+  submit: (intent: ReleaseCreateIntent) => Promise<Release | undefined>;
+  submitAssets: (
+    intent: ReleaseAssetIntent,
+    files: File[],
+  ) => Promise<Release | undefined>;
+  retryAssets: (files: File[]) => Promise<Release | undefined>;
+  cancelAssets: () => Promise<void>;
 }
 const Context = createContext<Commands | null>(null);
 export function ReleaseRecoveryProvider({
@@ -76,7 +92,15 @@ export function ReleaseRecoveryProvider({
   const [saved, setSaved] = useState(() => load(account));
   const [confirmed, setConfirmed] = useState<Release | null>(null);
   const current = useRef(saved.intent);
-  const capture = useRequestLifetime();
+  const hashing = useRef<AbortController | null>(null);
+  const capture = useRequestLifetime({
+    reset: () => {
+      hashing.current?.abort();
+      setAssetPending(false);
+    },
+  });
+  const [assetPending, setAssetPending] = useState(false);
+  useEffect(() => () => hashing.current?.abort(), []);
   const busy = useRef<ReturnType<typeof capture> | null>(null);
   function reload() {
     const next = load(account);
@@ -89,7 +113,7 @@ export function ReleaseRecoveryProvider({
     window.addEventListener("beforeunload", preserve);
     return () => window.removeEventListener("beforeunload", preserve);
   }, [saved.intent]);
-  async function send(intent: ReleaseIntent) {
+  async function send(intent: ReleaseCreateIntent) {
     if (intent.account !== account || busy.current?.current()) return;
     const operation = capture();
     busy.current = operation;
@@ -123,10 +147,10 @@ export function ReleaseRecoveryProvider({
         }));
         return;
       }
-      setConfirmed(result);
       // The global receipt may settle after its editor unmounts. Exact raw
       // comparisons protect a newer draft and a replacement command from cleanup.
       clearReleaseDraft(intent.draft);
+      setConfirmed(result);
       releaseJournal.remove(intent);
       current.current = null;
       setSaved({ intent: null, raw: null, error: undefined });
@@ -144,12 +168,185 @@ export function ReleaseRecoveryProvider({
       if (busy.current === operation) busy.current = null;
     }
   }
+  function retain(intent: ReleaseAssetIntent) {
+    releaseJournal.save(intent);
+    current.current = intent;
+    setSaved({
+      intent,
+      raw: releaseJournal.raw(intent.account),
+      error: undefined,
+    });
+  }
+  async function sendAssets(intent: ReleaseAssetIntent, files: File[]) {
+    if (intent.account !== account || busy.current?.current()) return;
+    const operation = capture();
+    busy.current = operation;
+    setAssetPending(true);
+    try {
+      if (
+        files.length !== intent.files.length ||
+        !intent.files.every(
+          (item, index) =>
+            files[index]?.name === item.name &&
+            files[index].size === item.size &&
+            (files[index].type || "application/octet-stream") ===
+              item.content_type,
+        )
+      )
+        throw new Error(
+          "Reselect every original file in the saved order with the same name, type and bytes.",
+        );
+      // The producer/reselection owner has already hashed these immutable Files.
+      // Checkpoint the whole manifest before the first request can escape.
+      retain(intent);
+      let result: Release | undefined;
+      for (let index = 0; index < intent.files.length; index++) {
+        operation.check();
+        result = await uploadReleaseAsset(
+          intent.repo,
+          csrf,
+          intent,
+          intent.files[index],
+          files[index],
+          operation,
+        );
+        operation.check();
+        if (!matchesAssetReceipt(result, intent, intent.files[index]))
+          throw new Error(
+            "The response did not prove the exact saved asset. Keep the original manifest for recovery.",
+          );
+      }
+      if (!result) return;
+      setConfirmed(result);
+      releaseJournal.remove(intent);
+      current.current = null;
+      setSaved({ intent: null, raw: null, error: undefined });
+      return result;
+    } catch (cause) {
+      if (operation.current())
+        setSaved((old) => ({
+          ...old,
+          error:
+            cause instanceof Error
+              ? cause.message
+              : "The asset outcome is unknown. Keep the manifest and retry only the original files.",
+        }));
+    } finally {
+      if (busy.current === operation) {
+        busy.current = null;
+        if (operation.current()) setAssetPending(false);
+      }
+    }
+  }
+  async function reselectAssets(files: File[]) {
+    const intent = current.current;
+    if (!intent || !isAssetIntent(intent) || busy.current?.current()) return;
+    const controller = new AbortController();
+    const operation = capture(() => !controller.signal.aborted);
+    busy.current = operation;
+    hashing.current?.abort();
+    hashing.current = controller;
+    setAssetPending(true);
+    try {
+      if (files.length !== intent.files.length)
+        throw new Error("Reselect every saved file in its original order.");
+      for (let index = 0; index < files.length; index++) {
+        const item = intent.files[index];
+        const file = files[index];
+        if (
+          file.name !== item.name ||
+          file.size !== item.size ||
+          (file.type || "application/octet-stream") !== item.content_type ||
+          (await hashFile(file, controller.signal)) !== item.sha256
+        )
+          throw new Error(
+            "The selected file differs from the saved name, type, size or SHA256. No upload was sent.",
+          );
+        operation.check();
+      }
+      operation.check();
+      if (busy.current === operation) busy.current = null;
+      return await sendAssets(intent, files);
+    } catch (cause) {
+      if (operation.current())
+        setSaved((old) => ({
+          ...old,
+          error:
+            cause instanceof Error
+              ? cause.message
+              : "The original files could not be verified. No upload was sent.",
+        }));
+    } finally {
+      if (busy.current === operation) busy.current = null;
+      if (hashing.current === controller) {
+        hashing.current = null;
+        if (operation.current()) setAssetPending(false);
+      }
+    }
+  }
+  async function cancelAssets() {
+    const intent = current.current;
+    if (!intent || !isAssetIntent(intent) || busy.current?.current()) return;
+    const operation = capture();
+    busy.current = operation;
+    setAssetPending(true);
+    try {
+      // Cancellation is a new reviewed negative, never a rebase of the saved
+      // positive versions. The exact CIDs also fence a not-yet-arrived POST.
+      for (const file of intent.files) {
+        const response = await operation.fetch(
+          endpoint(intent.repo, `releases/${intent.release}`),
+        );
+        const release: Release = await operation.read(() => response.json());
+        operation.check();
+        if (!response.ok || release.number !== intent.release)
+          throw new Error(
+            "Current release access is required to cancel these exact requests.",
+          );
+        if (
+          !window.confirm(
+            `Cancel or remove ${file.name} from release #${intent.release} at version ${release.version}? An upload may already have completed.`,
+          )
+        )
+          return;
+        await removeReleaseAsset(
+          intent.repo,
+          csrf,
+          release,
+          file.request_id,
+          operation,
+        );
+        operation.check();
+      }
+      releaseJournal.remove(intent);
+      current.current = null;
+      setSaved({ intent: null, raw: null, error: undefined });
+    } catch (cause) {
+      if (operation.current())
+        setSaved((old) => ({
+          ...old,
+          error:
+            cause instanceof Error
+              ? cause.message
+              : "Cancellation may have completed. The exact original requests are retained.",
+        }));
+    } finally {
+      if (busy.current === operation) {
+        busy.current = null;
+        if (operation.current()) setAssetPending(false);
+      }
+    }
+  }
   return (
     <Context
       value={{
         locked:
-          !!current.current || !!saved.raw || !!saved.error || mutation.pending,
-        pending: mutation.pending,
+          !!current.current ||
+          !!saved.raw ||
+          !!saved.error ||
+          mutation.pending ||
+          assetPending,
+        pending: mutation.pending || assetPending,
         error: saved.error ?? mutation.error,
         raw:
           saved.raw ??
@@ -161,7 +358,9 @@ export function ReleaseRecoveryProvider({
         unsent: !!saved.intent && saved.raw === null,
         reload,
         retry: () =>
-          current.current ? send(current.current) : Promise.resolve(undefined),
+          current.current && !isAssetIntent(current.current)
+            ? send(current.current)
+            : Promise.resolve(undefined),
         discard: (raw) => {
           if (!account || busy.current?.current()) return;
           try {
@@ -190,6 +389,22 @@ export function ReleaseRecoveryProvider({
             }));
           }
         },
+        submitAssets: (intent, files) => {
+          if (
+            intent.account !== account ||
+            current.current ||
+            saved.raw ||
+            saved.error ||
+            busy.current?.current()
+          )
+            return Promise.resolve(undefined);
+          current.current = intent;
+          setSaved({ intent, raw: null, error: undefined });
+          setConfirmed(null);
+          return sendAssets(intent, files);
+        },
+        retryAssets: reselectAssets,
+        cancelAssets,
         submit: (intent) => {
           if (
             intent.account !== account ||
@@ -222,6 +437,11 @@ export function ReleaseRecovery({
 }) {
   const account = useContext(RequestIdentity);
   const commands = useReleaseCommands();
+  const session = useContext(RequestSession);
+  const selectionOwner = JSON.stringify([account, session?.key]);
+  const selection = useRef({ owner: selectionOwner, files: [] as File[] });
+  if (selection.current.owner !== selectionOwner)
+    selection.current = { owner: selectionOwner, files: [] };
   const [, refresh] = useState(0);
   const [error, setError] = useState<string>();
   const [discard, setDiscard] = useState<string | null>(null);
@@ -302,8 +522,11 @@ export function ReleaseRecovery({
         <div className="grid gap-2 px-4 py-3">
           <div className="flex min-w-0 flex-wrap items-center gap-2">
             <strong className="font-medium wrap-anywhere">
-              {commands.intent?.body.tag_name ??
-                "Unreadable release submission"}
+              {commands.intent
+                ? isAssetIntent(commands.intent)
+                  ? `Release #${commands.intent.release} · ${commands.intent.files.length} asset(s)`
+                  : commands.intent.body.tag_name
+                : "Unreadable release submission"}
             </strong>
             {commands.intent && (
               <span className="text-muted-foreground wrap-anywhere">
@@ -317,17 +540,62 @@ export function ReleaseRecovery({
           <p className="max-w-prose text-muted-foreground">
             {commands.unsent
               ? "Crab couldn’t save the recovery record. Export your input before leaving."
-              : "The release or tag may already exist. Retry the saved submission to recover its outcome."}
+              : commands.intent && isAssetIntent(commands.intent)
+                ? "An upload may already have attached. Reselect the original files and explicitly retry, or cancel or remove the saved request IDs. Access denials retain the manifest."
+                : "The release or tag may already exist. Retry the saved submission to recover its outcome."}
           </p>
           <div className="flex flex-wrap items-center gap-2">
-            {commands.intent && (
-              <Button
-                size="sm"
-                disabled={commands.pending}
-                onClick={() => void commands.retry()}
-              >
-                Retry saved release submission
-              </Button>
+            {commands.intent && isAssetIntent(commands.intent) ? (
+              <div className="grid gap-2">
+                <p>
+                  Reselect every original file in order. Name, type, size and
+                  SHA256 must match before any retry. Current release changes do
+                  not alter saved versions.
+                </p>
+                <Input
+                  type="file"
+                  multiple
+                  aria-label="Reselect original release assets"
+                  disabled={commands.pending}
+                  onChange={(event) => {
+                    const files = Array.from(event.currentTarget.files ?? []);
+                    event.currentTarget.value = "";
+                    selection.current.files = files;
+                    refresh((value) => value + 1);
+                  }}
+                />
+                <div className="flex flex-wrap gap-2">
+                  <Button
+                    size="sm"
+                    disabled={
+                      commands.pending || !selection.current.files.length
+                    }
+                    onClick={() =>
+                      void commands.retryAssets(selection.current.files)
+                    }
+                  >
+                    Retry original asset uploads
+                  </Button>
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    disabled={commands.pending}
+                    onClick={() => void commands.cancelAssets()}
+                  >
+                    Cancel or remove saved asset requests
+                  </Button>
+                </div>
+              </div>
+            ) : (
+              commands.intent && (
+                <Button
+                  size="sm"
+                  disabled={commands.pending}
+                  onClick={() => void commands.retry()}
+                >
+                  Retry saved release submission
+                </Button>
+              )
             )}
             <Button asChild size="sm" variant="ghost">
               <a
@@ -348,7 +616,7 @@ export function ReleaseRecovery({
               </Button>
             )}
           </div>
-          {commands.intent && (
+          {commands.intent && !isAssetIntent(commands.intent) && (
             <RecoveryDetails
               label="Submission details"
               values={[["Target commit", commands.intent.body.target_oid]]}
@@ -357,8 +625,9 @@ export function ReleaseRecovery({
           {discard === commands.raw && (
             <Alert variant="destructive">
               <AlertDescription>
-                Discard removes this tab’s copy only. Check whether the release
-                or tag already exists before submitting again.
+                Discard removes local recovery only. It does not cancel an
+                upload, release or tag. Inspect the server and cancel unfinished
+                requests before creating replacements.
               </AlertDescription>
               <div className="mt-2 flex flex-wrap gap-2">
                 <Button

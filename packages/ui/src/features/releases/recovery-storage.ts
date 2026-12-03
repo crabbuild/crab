@@ -22,12 +22,82 @@ export interface ReleaseDraftCheckpoint {
   key: string;
   content: string;
 }
-export interface ReleaseIntent {
+export interface ReleaseCreateIntent {
   account: string;
   repo: ReleaseRepository;
   body: ReleaseCreate;
   prepared: string;
   draft: ReleaseDraftCheckpoint;
+}
+export interface ReleaseAssetFile {
+  request_id: string;
+  version: number;
+  name: string;
+  content_type: string;
+  size: number;
+  sha256: string;
+}
+export interface ReleaseAssetIntent {
+  kind: "assets";
+  account: string;
+  repo: ReleaseRepository;
+  release: number;
+  files: ReleaseAssetFile[];
+}
+export type ReleaseIntent = ReleaseCreateIntent | ReleaseAssetIntent;
+export function isAssetIntent(
+  intent: ReleaseIntent,
+): intent is ReleaseAssetIntent {
+  return "kind" in intent;
+}
+export function validAssetFile(value: unknown): value is ReleaseAssetFile {
+  return (
+    object(value) &&
+    uuid(value.request_id) &&
+    Number.isSafeInteger(value.version) &&
+    Number(value.version) > 0 &&
+    typeof value.name === "string" &&
+    value.name.length > 0 &&
+    value.name.length <= 255 &&
+    /^[\x20-\x7e]+$/.test(value.name) &&
+    !/[\\/\"]/.test(value.name) &&
+    !value.name.startsWith(".") &&
+    !value.name.endsWith(".") &&
+    typeof value.content_type === "string" &&
+    value.content_type.length > 0 &&
+    value.content_type.length <= 255 &&
+    !/[\x00-\x1f\x7f]/.test(value.content_type) &&
+    Number.isSafeInteger(value.size) &&
+    Number(value.size) >= 0 &&
+    Number(value.size) <= 512 * 1024 * 1024 &&
+    typeof value.sha256 === "string" &&
+    /^[0-9a-f]{64}$/.test(value.sha256) &&
+    keys(value, [
+      "request_id",
+      "version",
+      "name",
+      "content_type",
+      "size",
+      "sha256",
+    ])
+  );
+}
+export function matchesAssetReceipt(
+  result: Release,
+  intent: ReleaseAssetIntent,
+  file: ReleaseAssetFile,
+) {
+  return (
+    result.number === intent.release &&
+    result.assets.some(
+      (asset) =>
+        asset.id === file.request_id &&
+        asset.name === file.name &&
+        asset.content_type === file.content_type &&
+        asset.size === file.size &&
+        asset.digest === `sha256:${file.sha256}`,
+    )
+  );
 }
 export const releaseDraftEvent = "crab-release-drafts-changed";
 const prefix = (account: string) =>
@@ -149,6 +219,29 @@ export function listReleaseDrafts(account: string) {
 export const releaseJournal = submissionJournal<ReleaseIntent>(
   "release",
   (value, account) => {
+    if (value.kind === "assets") {
+      const files = value.files;
+      if (
+        value.account !== account ||
+        !repository(value.repo) ||
+        !Number.isSafeInteger(value.release) ||
+        Number(value.release) < 1 ||
+        !Array.isArray(files) ||
+        files.length < 1 ||
+        files.length > 96 ||
+        !files.every(validAssetFile) ||
+        new Set(files.map((file) => file.request_id)).size !== files.length ||
+        new Set(files.map((file) => file.name)).size !== files.length ||
+        !files.every(
+          (file, index) => file.version === files[0].version + index,
+        ) ||
+        !keys(value, ["kind", "account", "repo", "release", "files"])
+      )
+        throw new Error(
+          "The saved asset manifest could not be read. Its original record has been retained for export.",
+        );
+      return value as unknown as ReleaseAssetIntent;
+    }
     const body = value.body;
     if (
       value.account !== account ||
@@ -197,7 +290,10 @@ export const releaseJournal = submissionJournal<ReleaseIntent>(
     return value as unknown as ReleaseIntent;
   },
 );
-export function matchesReleaseReceipt(result: Release, intent: ReleaseIntent) {
+export function matchesReleaseReceipt(
+  result: Release,
+  intent: ReleaseCreateIntent,
+) {
   // Replay returns the current record: edits/publication/assets may have changed
   // since creation. Only immutable creation target fields identify this result.
   return (

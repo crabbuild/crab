@@ -3,7 +3,11 @@ import { Checkbox } from "@/components/ui/checkbox";
 import { Input } from "@/components/ui/input";
 import { Button } from "@/components/ui/button";
 import { repoHref } from "@/lib/repository-route";
-import { useState, type ReactNode } from "react";
+import { useContext, useEffect, useRef, useState, type ReactNode } from "react";
+import { RequestIdentity } from "@/lib/request-lifetime";
+import { hashFile } from "@/lib/file-identity";
+import { useReleaseCommands } from "./recovery";
+import { validAssetFile, type ReleaseAssetIntent } from "./recovery-storage";
 
 import {
   DownloadIcon,
@@ -26,7 +30,6 @@ import {
   removeReleaseAsset,
   type Release,
   type ReleaseAsset,
-  uploadReleaseAsset,
 } from "./api";
 import { Result } from "@/components/request/result";
 import { short } from "@/lib/format";
@@ -118,18 +121,70 @@ function ReleaseAssetsEditor({
   setVersion: (version: number) => void;
   setError: (message: string | undefined) => void;
 }) {
+  const account = useContext(RequestIdentity);
+  const commands = useReleaseCommands();
   const [uploading, setUploading] = useState(false);
   const [removing, setRemoving] = useState<string>();
-  const current = { ...release, version, assets };
+  const [unfinished, setUnfinished] = useState(release.pending_assets);
+  const hashing = useRef<AbortController | null>(null);
   const capture = useRequestLifetime({
     scope: `${repo.id}:${release.number}`,
     route: true,
     reset: () => {
+      hashing.current?.abort();
       setUploading(false);
       setRemoving(undefined);
       setError(undefined);
     },
   });
+  useEffect(() => () => hashing.current?.abort(), []);
+  const current = { ...release, version, assets };
+  const busy = pending || uploading || Boolean(removing) || commands.pending;
+  async function remove(id: string, name: string, negative: boolean) {
+    const lifetime = capture();
+    setRemoving(id);
+    setError(undefined);
+    try {
+      let reviewed = current;
+      if (negative) {
+        const response = await lifetime.fetch(
+          endpoint(repo, `releases/${release.number}`),
+        );
+        reviewed = await lifetime.read(() => response.json());
+        lifetime.check();
+        if (!response.ok || reviewed.number !== release.number)
+          throw new Error(
+            "Current release access is required to cancel this exact request.",
+          );
+        if (
+          !window.confirm(
+            `Cancel or remove ${name} at release version ${reviewed.version}? The upload may have completed.`,
+          )
+        )
+          return;
+      }
+      const updated = await removeReleaseAsset(
+        repo,
+        csrf,
+        reviewed,
+        id,
+        lifetime,
+      );
+      lifetime.check();
+      setAssets(updated.assets);
+      setVersion(updated.version);
+      setUnfinished((items) => items?.filter((item) => item.id !== id));
+    } catch (failure) {
+      if (isStaleRequest(failure) || !lifetime.current()) return;
+      setError(
+        failure instanceof Error
+          ? failure.message
+          : "Cancellation or removal may have completed. Inspect the exact request before starting another.",
+      );
+    } finally {
+      if (lifetime.current()) setRemoving(undefined);
+    }
+  }
   return (
     <section
       className="release-assets-editor"
@@ -139,8 +194,8 @@ function ReleaseAssetsEditor({
         <div>
           <h3 id="release-assets-heading">Attach binaries</h3>
           <p>
-            Upload files people can download from this release. Draft releases
-            keep attachments private.
+            Upload downloadable files. The original byte manifest is saved in
+            this tab; reload recovery requires the same files.
           </p>
         </div>
         <label className="button-link">
@@ -149,44 +204,116 @@ function ReleaseAssetsEditor({
             type="file"
             multiple
             hidden
-            disabled={pending || uploading}
+            disabled={busy || commands.locked || !Array.isArray(unfinished)}
             onChange={async (event) => {
               const files = Array.from(event.target.files ?? []);
               event.target.value = "";
-              if (!files.length) return;
+              if (!files.length || !account) return;
               const lifetime = capture();
+              const controller = new AbortController();
+              hashing.current?.abort();
+              hashing.current = controller;
               setUploading(true);
               setError(undefined);
               try {
-                for (const file of files) {
-                  const updated = await uploadReleaseAsset(
-                    repo,
-                    csrf,
-                    current,
-                    file,
-                    lifetime,
+                if (
+                  files.length + assets.length + (unfinished?.length ?? 0) >
+                  96
+                )
+                  throw new Error(
+                    "A release supports at most 96 attached or unfinished files. Cancel unfinished requests before adding more.",
                   );
+                const manifest: ReleaseAssetIntent = {
+                  kind: "assets",
+                  account,
+                  repo: { id: repo.id, owner: repo.owner, name: repo.name },
+                  release: release.number,
+                  files: [],
+                };
+                for (let index = 0; index < files.length; index++) {
+                  const file = files[index];
+                  if (file.size > 512 * 1024 * 1024)
+                    throw new Error(
+                      "Release assets must be no larger than 512 MiB.",
+                    );
+                  const entry = {
+                    request_id: crypto.randomUUID(),
+                    version: version + index,
+                    name: file.name,
+                    content_type: file.type || "application/octet-stream",
+                    size: file.size,
+                    sha256: await hashFile(file, controller.signal),
+                  };
                   lifetime.check();
-                  setAssets(updated.assets ?? []);
+                  if (!validAssetFile(entry))
+                    throw new Error(
+                      "Choose a valid asset filename and type before uploading.",
+                    );
+                  manifest.files.push(entry);
+                }
+                if (
+                  new Set(manifest.files.map((file) => file.name)).size !==
+                  files.length
+                )
+                  throw new Error("Choose distinct asset names.");
+                lifetime.check();
+                const updated = await commands.submitAssets(manifest, files);
+                lifetime.check();
+                if (updated) {
+                  setAssets(updated.assets);
                   setVersion(updated.version);
-                  current.version = updated.version;
-                  current.assets = updated.assets ?? [];
                 }
               } catch (failure) {
-                if (isStaleRequest(failure) || !lifetime.current()) return;
-                setError(
-                  failure instanceof Error
-                    ? failure.message
-                    : "The release asset could not be uploaded",
-                );
+                if (lifetime.current())
+                  setError(
+                    failure instanceof Error
+                      ? failure.message
+                      : "The file could not be hashed. No upload was sent.",
+                  );
               } finally {
+                if (hashing.current === controller) hashing.current = null;
                 if (lifetime.current()) setUploading(false);
               }
             }}
           />
         </label>
       </div>
-      {uploading && <p className="muted">Uploading files…</p>}
+      {uploading && (
+        <p role="status">Verifying and uploading original files…</p>
+      )}
+      {!Array.isArray(unfinished) && (
+        <p role="alert">
+          Release asset recovery requires operator preparation. Existing
+          downloads remain available.
+        </p>
+      )}
+      {unfinished && unfinished.length > 0 && (
+        <div>
+          <h4>Unfinished upload requests</h4>
+          <p>
+            These requests may not have attached. Cancel or remove an exact
+            request before choosing a replacement; cancelling also stops a
+            delayed upload.
+          </p>
+          <ul>
+            {unfinished.map((item) => (
+              <li key={item.id}>
+                <span>
+                  {item.name} · requested at version {item.expected_version}
+                </span>
+                <Button
+                  type="button"
+                  variant="outline"
+                  disabled={busy}
+                  onClick={() => void remove(item.id, item.name, true)}
+                >
+                  Cancel or remove {item.name}
+                </Button>
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
       {assets.length ? (
         <ul className="release-asset-list">
           {assets.map((asset) => (
@@ -203,35 +330,8 @@ function ReleaseAssetsEditor({
                 size="sm"
                 variant="ghost"
                 aria-label={`Remove ${asset.name}`}
-                disabled={pending || uploading || Boolean(removing)}
-                onClick={async () => {
-                  const lifetime = capture();
-                  setRemoving(asset.id);
-                  setError(undefined);
-                  try {
-                    const updated = await removeReleaseAsset(
-                      repo,
-                      csrf,
-                      current,
-                      asset.id,
-                      lifetime,
-                    );
-                    lifetime.check();
-                    setAssets(updated.assets ?? []);
-                    setVersion(updated.version);
-                    current.version = updated.version;
-                    current.assets = updated.assets ?? [];
-                  } catch (failure) {
-                    if (isStaleRequest(failure) || !lifetime.current()) return;
-                    setError(
-                      failure instanceof Error
-                        ? failure.message
-                        : "The release asset could not be removed",
-                    );
-                  } finally {
-                    if (lifetime.current()) setRemoving(undefined);
-                  }
-                }}
+                disabled={busy}
+                onClick={() => void remove(asset.id, asset.name, false)}
               >
                 <TrashIcon data-icon="inline-start" />
               </Button>

@@ -1,3 +1,4 @@
+import type { AttachmentDraft } from "./attachment-draft";
 import {
   useContext,
   useImperativeHandle,
@@ -106,6 +107,7 @@ export function Editor({
   autoFocus = false,
   hint,
   attachments = true,
+  attachmentDraft,
   ref,
 }: {
   id: string;
@@ -117,6 +119,7 @@ export function Editor({
   autoFocus?: boolean;
   hint?: ReactNode;
   attachments?: boolean;
+  attachmentDraft?: AttachmentDraft;
   ref?: Ref<HTMLTextAreaElement>;
 }) {
   const [preview, setPreview] = useState(false);
@@ -138,6 +141,7 @@ export function Editor({
     csrf ?? "",
     value,
     onChange,
+    attachmentDraft,
   );
   useImperativeHandle(ref, () => textarea.current as HTMLTextAreaElement);
 

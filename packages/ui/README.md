@@ -773,3 +773,30 @@ owns lists, heading levels, tables, footnotes, and code layout. The renderer san
 keeps the supported collapsible-details and alert forms, preserves scoped issue
 references and repository-relative paths, and displays external images as links.
 The merge queue shares the centered 1136px content limit used by Issues.
+
+Release binary uploads share the existing per-account, per-tab release journal.
+An ordered manifest freezes each UUID, expected version, name, effective type,
+size and SHA256 before HTTP; Files and bytes remain in memory only. Reload never
+replays uploads automatically. Reselect the original files and explicitly retry;
+a mismatch sends nothing and a newer release version never replaces a saved
+positive predicate. Current writer detail exposes complete unfinished ID/name/
+version summaries after native preparation, so losing the tab checkpoint does
+not hide all occupied slots. Explicit cancellation/removal uses those exact IDs
+and freshly reviewed negative versions, including requests whose POST has not
+arrived. Discarding browser storage does not cancel server work.
+
+Issue/PR creation pages and the issue creation modal save attachment manifests
+with their exact pending Markdown placeholders in the existing creation record.
+A Ready response may replace only that still-present placeholder. Restored drafts
+require the original file before manual retry; expired/collected native UUIDs do
+not resurrect. Comment/edit/review drafts still have their existing in-memory
+lifetime; this addition does not claim reload recovery for those editors.
+
+Both upload owners use a bundled same-origin module worker and native WebCrypto
+SHA256, serially. A worker keeps hashing off the UI thread; digest is not streaming
+and may hold multiple full buffers for a 512 MiB release asset. Owner cancellation
+terminates its worker and late results cannot publish a stale owner. No binary,
+CSRF, credentials or grant URLs enter the new manifests or their exports. The
+512 MiB peak-memory/cancellation and production-CSP gates require the actual paired
+candidate; a mocked UI run alone is not that qualification. Closing the tab ends
+local recovery; fresh tabs/browser sessions do not inherit these journals.

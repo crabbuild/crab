@@ -1,3 +1,4 @@
+import type { AttachmentDraft } from "../attachment-draft";
 import type { FormEventHandler, ReactNode } from "react";
 import { Field, FieldGroup, FieldLabel } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
@@ -14,6 +15,7 @@ export function CreationForm({
   body,
   onTitle,
   onBody,
+  attachmentDraft,
   metadata,
   onMetadata,
   disabled,
@@ -33,6 +35,7 @@ export function CreationForm({
   body: string;
   onTitle: (value: string) => void;
   onBody: (value: string) => void;
+  attachmentDraft: AttachmentDraft;
   metadata: MetadataDraft;
   onMetadata: (value: MetadataDraft) => void;
   disabled: boolean;
@@ -86,6 +89,7 @@ export function CreationForm({
                   label="Description"
                   value={body}
                   onChange={onBody}
+                  attachmentDraft={attachmentDraft}
                   disabled={disabled}
                   hint={descriptionHint}
                 />
