@@ -149,14 +149,12 @@ jobs:
           fi
 
           prerelease=false
-          release_branch=main
           if [[ "$version" == *-* ]]; then
             prerelease=true
-            release_branch=crab-v2
           fi
-          git fetch --no-tags origin "$release_branch"
-          if ! git merge-base --is-ancestor HEAD "origin/$release_branch"; then
-            echo "::error::$tag is not reachable from origin/$release_branch."
+          git fetch --no-tags origin main
+          if ! git merge-base --is-ancestor HEAD origin/main; then
+            echo "::error::$tag is not reachable from origin/main."
             exit 1
           fi
 
