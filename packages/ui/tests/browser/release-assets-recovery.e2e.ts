@@ -41,6 +41,8 @@ async function fixture(page: Page, pending = 0) {
     cancelled: [] as string[],
     lose: true,
     denied: false,
+    reused: false,
+    recoveryReads: 0,
   };
   await page.route("**/api/session", (route) =>
     route.fulfill({
@@ -60,6 +62,15 @@ async function fixture(page: Page, pending = 0) {
   await page.route("**/api/repos/team/project/releases**", async (route) => {
     const request = route.request();
     const url = new URL(request.url());
+    if (url.pathname.endsWith("/releases/1") && request.method() === "GET") {
+      state.recoveryReads++;
+      expect(request.headers()["x-crab-repository-id"]).toBe(id);
+      if (state.reused)
+        return route.fulfill({
+          status: 409,
+          json: { error: { message: "Repository identity changed" } },
+        });
+    }
     if (state.denied)
       return route.fulfill({
         status: 403,
@@ -215,4 +226,33 @@ test("writer can discover and cancel a Pending CID after losing the local checkp
     .locator(".release-assets-editor input[type=file]")
     .setInputFiles(selected);
   await expect.poll(() => state.effects).toBe(1);
+});
+
+test("saved asset cancellation refuses a reused route before confirmation or DELETE", async ({
+  page,
+}) => {
+  const state = await fixture(page);
+  await upload(page);
+  await expect.poll(() => state.requests.length).toBe(1);
+  state.reused = true;
+  let confirmations = 0;
+  page.on("dialog", async (dialog) => {
+    confirmations++;
+    await dialog.dismiss();
+  });
+  await page
+    .getByRole("button", {
+      name: "Cancel or remove saved asset requests",
+      exact: true,
+    })
+    .click();
+  await expect(
+    page.getByRole("region", { name: "Saved release work", exact: true }),
+  ).toContainText("Current release access is required");
+  expect(state.recoveryReads).toBe(1);
+  expect(confirmations).toBe(0);
+  expect(state.cancelled).toHaveLength(0);
+  expect(
+    await page.evaluate((key) => sessionStorage.getItem(key), journal),
+  ).not.toBeNull();
 });

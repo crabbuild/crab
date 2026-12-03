@@ -40,6 +40,9 @@ import {
   isEditIntent,
   type ReleaseEditIntent,
   matchesAssetReceipt,
+  type ReleaseEditDraftChange,
+  type ReleaseEditDraftRecord,
+  type ReleaseDraftCheckpoint,
 } from "./recovery-storage";
 
 function load(account: string | null) {
@@ -357,6 +360,7 @@ export function ReleaseRecoveryProvider({
       for (const file of intent.files) {
         const response = await operation.fetch(
           endpoint(intent.repo, `releases/${intent.release}`),
+          { headers: { "X-Crab-Repository-Id": intent.repo.id } },
         );
         const release: Release = await operation.read(() => response.json());
         operation.check();
@@ -519,14 +523,51 @@ export function ReleaseRecovery({
   const selection = useRef({ owner: selectionOwner, files: [] as File[] });
   if (selection.current.owner !== selectionOwner)
     selection.current = { owner: selectionOwner, files: [] };
+  const [volatile, setVolatile] = useState<
+    (ReleaseDraftCheckpoint & {
+      owner: object;
+      record: ReleaseEditDraftRecord;
+    })[]
+  >([]);
   const [, refresh] = useState(0);
   const [error, setError] = useState<string>();
   const [discard, setDiscard] = useState<string | null>(null);
   useEffect(() => {
-    const changed = () => refresh((value) => value + 1);
+    const changed = (event: Event) => {
+      const detail = (event as CustomEvent<ReleaseEditDraftChange>).detail;
+      if (detail)
+        setVolatile((old) => {
+          // Replace failed keystrokes only for their exact ephemeral editor owner;
+          // another editor's retained original remains independently exportable.
+          const rest = old.filter(
+            (row) =>
+              row.key !== detail.key ||
+              (row.content !== detail.content &&
+                (!detail.owner || row.owner !== detail.owner)),
+          );
+          return detail.volatile && detail.owner && detail.record
+            ? [
+                ...rest,
+                {
+                  key: detail.key,
+                  content: detail.content,
+                  owner: detail.owner,
+                  record: detail.record,
+                },
+              ]
+            : rest;
+        });
+      refresh((value) => value + 1);
+    };
     window.addEventListener(releaseDraftEvent, changed);
     return () => window.removeEventListener(releaseDraftEvent, changed);
   }, []);
+  useEffect(() => {
+    if (!volatile.length) return;
+    const preserve = (event: BeforeUnloadEvent) => event.preventDefault();
+    window.addEventListener("beforeunload", preserve);
+    return () => window.removeEventListener("beforeunload", preserve);
+  }, [volatile.length]);
   if (!account) return null;
   let drafts: ReturnType<typeof listReleaseDrafts> = [];
   let storageError: string | undefined;
@@ -536,8 +577,18 @@ export function ReleaseRecovery({
     storageError =
       "Release draft storage is unavailable. Allow browser storage and retry.";
   }
+  const visibleDrafts = [
+    ...drafts.map((row) => ({
+      ...row,
+      volatile: false,
+      owner: undefined as object | undefined,
+    })),
+    ...volatile
+      .filter((row) => row.record.account === account)
+      .map((row) => ({ ...row, volatile: true })),
+  ];
   if (
-    !drafts.length &&
+    !visibleDrafts.length &&
     !commands.raw &&
     !commands.error &&
     !commands.confirmed &&
@@ -742,7 +793,7 @@ export function ReleaseRecovery({
           )}
         </div>
       )}
-      {drafts.map((draft) => {
+      {visibleDrafts.map((draft, index) => {
         const edit =
           draft.record && "kind" in draft.record ? draft.record : null;
         const repo =
@@ -750,7 +801,7 @@ export function ReleaseRecovery({
           repositories.find((repo) => repo.id === draft.record?.repo.id);
         return (
           <div
-            key={draft.key}
+            key={`${draft.key}:${draft.volatile ? "unsaved" : "saved"}:${index}`}
             className="flex flex-wrap items-center justify-between gap-2 border-t px-4 py-3"
           >
             <div className="min-w-0">
@@ -759,6 +810,12 @@ export function ReleaseRecovery({
                   ? draft.record.data.title || "Untitled release"
                   : "Unreadable release draft"}
               </p>
+              {draft.volatile && (
+                <p role="status">
+                  Not saved. This proposal is available in memory only; export
+                  it before reloading or closing this tab.
+                </p>
+              )}
               {edit && (
                 <p>
                   Release edit #{edit.release} · original version{" "}
@@ -822,7 +879,16 @@ export function ReleaseRecovery({
                 disabled={commands.pending}
                 onClick={() => {
                   try {
-                    if (!clearReleaseDraft(draft))
+                    if (draft.volatile) {
+                      setVolatile((old) =>
+                        old.filter(
+                          (row) =>
+                            row.owner !== draft.owner ||
+                            row.key !== draft.key ||
+                            row.content !== draft.content,
+                        ),
+                      );
+                    } else if (!clearReleaseDraft(draft))
                       throw new Error(
                         "The release draft changed. Review its latest copy before discarding.",
                       );

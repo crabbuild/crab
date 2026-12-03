@@ -12,6 +12,10 @@ import {
   readReleaseEditDraft,
   saveReleaseEditDraft,
   releaseDraftEvent,
+  releaseEditDraftKey,
+  releaseEditDraftCheckpoint,
+  type ReleaseEditDraftChange,
+  type ReleaseEditDraftRecord,
   type ReleaseEditBody,
   type ReleaseAssetIntent,
 } from "./recovery-storage";
@@ -151,6 +155,7 @@ function ReleaseAssetsEditor({
       if (negative) {
         const response = await lifetime.fetch(
           endpoint(repo, `releases/${release.number}`),
+          { headers: { "X-Crab-Repository-Id": repo.id } },
         );
         reviewed = await lifetime.read(() => response.json());
         lifetime.check();
@@ -363,14 +368,21 @@ function EditReleaseForm({
   const account = useContext(RequestIdentity);
   const commands = useReleaseCommands();
   const [initial] = useState(() => {
+    let raw: string | null = null;
     try {
+      raw = account
+        ? sessionStorage.getItem(
+            releaseEditDraftKey(account, repo.id, release.number),
+          )
+        : null;
       const saved = account
         ? readReleaseEditDraft(account, repo.id, release.number)
         : null;
-      return { saved, error: undefined as string | undefined };
+      return { saved, raw, error: undefined as string | undefined };
     } catch (cause) {
       return {
         saved: null,
+        raw,
         error:
           cause instanceof Error
             ? cause.message
@@ -393,13 +405,27 @@ function EditReleaseForm({
         draft: release.draft,
       },
   );
+  const expected = useRef(initial.raw);
+  const owner = useRef({});
   const [assets, setAssets] = useState(release.assets ?? []);
   const [version, setVersion] = useState(release.version);
   const [pendingAction, setPendingAction] = useState<"draft" | "publish">();
   const [error, setError] = useState(initial.error);
   const [, refresh] = useState(0);
   useEffect(() => {
-    const changed = () => refresh((value) => value + 1);
+    const changed = (event: Event) => {
+      const detail = (event as CustomEvent<ReleaseEditDraftChange>).detail;
+      if (
+        detail?.removed &&
+        account &&
+        detail.key === releaseEditDraftKey(account, repo.id, release.number) &&
+        detail.content === expected.current
+      )
+        // An ACK/discard can clear the old durable baseline while unsaved text
+        // belongs to this editor. Release its raw claim without erasing that text.
+        expected.current = null;
+      refresh((value) => value + 1);
+    };
     window.addEventListener(releaseDraftEvent, changed);
     return () => window.removeEventListener(releaseDraftEvent, changed);
   }, []);
@@ -432,19 +458,48 @@ function EditReleaseForm({
     view: "releases",
     release: release.tag_name,
   });
+  function save(data: ReleaseEditBody) {
+    if (!account) return;
+    const record: ReleaseEditDraftRecord = {
+      format: 1,
+      kind: "edit",
+      account,
+      repo: { id: repo.id, owner: repo.owner, name: repo.name },
+      release: release.number,
+      tag: release.tag_name,
+      data,
+    };
+    try {
+      const checkpoint = saveReleaseEditDraft(record, expected.current);
+      expected.current = checkpoint.content;
+      window.dispatchEvent(
+        new CustomEvent<ReleaseEditDraftChange>(releaseDraftEvent, {
+          detail: { ...checkpoint, owner: owner.current },
+        }),
+      );
+      return checkpoint;
+    } catch (cause) {
+      // Keep one latest volatile proposal for this mounted owner above route
+      // gates; storage failure must not hide its only export after access loss.
+      window.dispatchEvent(
+        new CustomEvent<ReleaseEditDraftChange>(releaseDraftEvent, {
+          detail: {
+            ...releaseEditDraftCheckpoint(record),
+            record,
+            owner: owner.current,
+            volatile: true,
+          },
+        }),
+      );
+      throw cause;
+    }
+  }
   function change(update: Partial<ReleaseEditBody>) {
     const next = { ...proposal, ...update };
     setProposal(next);
     setError(undefined);
-    if (!account) return;
     try {
-      saveReleaseEditDraft(
-        account,
-        repo,
-        release.number,
-        release.tag_name,
-        next,
-      );
+      save(next);
     } catch (cause) {
       setError(
         cause instanceof Error
@@ -460,13 +515,8 @@ function EditReleaseForm({
     setError(undefined);
     const body = { ...proposal, draft };
     try {
-      const checkpoint = saveReleaseEditDraft(
-        account,
-        repo,
-        release.number,
-        release.tag_name,
-        body,
-      );
+      const checkpoint = save(body);
+      if (!checkpoint) return;
       lifetime.check();
       const result = await commands.submitEdit({
         kind: "edit",

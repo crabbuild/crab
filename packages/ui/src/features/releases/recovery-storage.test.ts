@@ -225,11 +225,23 @@ it("keeps edit drafts separate from creation and refuses implicit version rebasi
     prerelease: false,
     draft: true,
   };
-  const checkpoint = saveReleaseEditDraft(account, repo, 7, "v1", proposal);
+  const record = {
+    format: 1 as const,
+    kind: "edit" as const,
+    account,
+    repo,
+    release: 7,
+    tag: "v1",
+    data: proposal,
+  };
+  const checkpoint = saveReleaseEditDraft(record, null);
   expect(readReleaseDraft(account, repo.id)?.data).toEqual(data);
   expect(readReleaseEditDraft(account, repo.id, 7)?.data).toEqual(proposal);
   expect(() =>
-    saveReleaseEditDraft(account, repo, 7, "v1", { ...proposal, version: 5 }),
+    saveReleaseEditDraft(
+      { ...record, data: { ...proposal, version: 5 } },
+      checkpoint.content,
+    ),
   ).toThrow("original release version");
   const intent = {
     kind: "edit" as const,
@@ -246,10 +258,10 @@ it("keeps edit drafts separate from creation and refuses implicit version rebasi
   expect(isEditIntent(saved)).toBe(true);
   expect(isAssetIntent(saved)).toBe(false);
   expect(saved).toEqual(intent);
-  saveReleaseEditDraft(account, repo, 7, "v1", {
-    ...proposal,
-    title: "Newer local text",
-  });
+  saveReleaseEditDraft(
+    { ...record, data: { ...proposal, title: "Newer local text" } },
+    checkpoint.content,
+  );
   expect(clearReleaseDraft(checkpoint)).toBe(false);
   releaseJournal.remove(intent);
   expect(readReleaseEditDraft(account, repo.id, 7)?.data.title).toBe(
@@ -260,15 +272,56 @@ it("retains unreadable edit drafts exportably and never overwrites them", () => 
   const key = releaseEditDraftKey(account, repo.id, 7);
   records.set(key, '{"format":99,"body":"retained"}');
   expect(() =>
-    saveReleaseEditDraft(account, repo, 7, "v1", {
-      version: 1,
-      title: "new",
-      body: "",
-      prerelease: false,
-      draft: false,
-    }),
+    saveReleaseEditDraft(
+      {
+        format: 1,
+        kind: "edit",
+        account,
+        repo,
+        release: 7,
+        tag: "v1",
+        data: {
+          version: 1,
+          title: "new",
+          body: "",
+          prerelease: false,
+          draft: false,
+        },
+      },
+      records.get(key)!,
+    ),
   ).toThrow();
   expect(listReleaseDrafts(account)).toEqual([
     { key, content: records.get(key), record: undefined },
   ]);
+});
+
+it("rejects a newer same-version raw draft before replacing any bytes", () => {
+  const record = {
+    format: 1 as const,
+    kind: "edit" as const,
+    account,
+    repo,
+    release: 7,
+    tag: "v1",
+    data: {
+      version: 1,
+      title: "Original",
+      body: "",
+      prerelease: false,
+      draft: false,
+    },
+  };
+  const first = saveReleaseEditDraft(record, null);
+  const newer = saveReleaseEditDraft(
+    { ...record, data: { ...record.data, title: "Other editor" } },
+    first.content,
+  );
+  expect(() =>
+    saveReleaseEditDraft(
+      { ...record, data: { ...record.data, title: "Stale editor" } },
+      first.content,
+    ),
+  ).toThrow("another editor");
+  expect(records.get(first.key)).toBe(newer.content);
 });

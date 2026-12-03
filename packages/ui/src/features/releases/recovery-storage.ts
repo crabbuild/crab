@@ -283,30 +283,41 @@ export function readReleaseEditDraft(
   );
   return content === null ? null : parseEditDraft(content, account, id, number);
 }
+export interface ReleaseEditDraftChange extends ReleaseDraftCheckpoint {
+  owner?: object;
+  volatile?: boolean;
+  removed?: boolean;
+  record?: ReleaseEditDraftRecord;
+}
+export function releaseEditDraftCheckpoint(
+  record: ReleaseEditDraftRecord,
+): ReleaseDraftCheckpoint {
+  return {
+    key: releaseEditDraftKey(record.account, record.repo.id, record.release),
+    content: JSON.stringify(record),
+  };
+}
 export function saveReleaseEditDraft(
-  account: string,
-  repo: ReleaseRepository,
-  release: number,
-  tag: string,
-  data: ReleaseEditBody,
+  record: ReleaseEditDraftRecord,
+  expected: string | null,
 ) {
-  const old = readReleaseEditDraft(account, repo.id, release);
-  if (old && (old.data.version !== data.version || old.tag !== tag))
+  const checkpoint = releaseEditDraftCheckpoint(record);
+  if (sessionStorage.getItem(checkpoint.key) !== expected)
+    throw new Error(
+      "The saved release edit changed in another editor. Export both originals before explicitly discarding or reopening the current draft. No changes were sent.",
+    );
+  const old = readReleaseEditDraft(
+    record.account,
+    record.repo.id,
+    record.release,
+  );
+  if (
+    old &&
+    (old.data.version !== record.data.version || old.tag !== record.tag)
+  )
     throw new Error(
       "The original release version has changed. Export or explicitly discard the saved edit before starting another.",
     );
-  const checkpoint = {
-    key: releaseEditDraftKey(account, repo.id, release),
-    content: JSON.stringify({
-      format: 1,
-      kind: "edit",
-      account,
-      repo: { id: repo.id, owner: repo.owner, name: repo.name },
-      release,
-      tag,
-      data,
-    } satisfies ReleaseEditDraftRecord),
-  };
   try {
     sessionStorage.setItem(checkpoint.key, checkpoint.content);
   } catch (cause) {
@@ -323,7 +334,9 @@ export function clearReleaseDraft(checkpoint: ReleaseDraftCheckpoint) {
     return false;
   sessionStorage.removeItem(checkpoint.key);
   window.dispatchEvent(
-    new CustomEvent(releaseDraftEvent, { detail: checkpoint }),
+    new CustomEvent(releaseDraftEvent, {
+      detail: { ...checkpoint, removed: true },
+    }),
   );
   return true;
 }

@@ -157,9 +157,12 @@ matching success clears only its original local records. A missing reply,
 conflict or denial retains the proposal: **Compare current release** performs a
 read, never replays PATCH and never treats matching values as historical proof.
 Export or keep the original before explicitly discarding local recovery and
-reviewing a new edit. Discard cannot cancel a late PATCH. These records last in
-this tab only; asset uploads use their distinct receipt/reselection controls
-below.
+reviewing a new edit. Discard cannot cancel a late PATCH. Autosave claims the
+exact original local bytes; another editor's newer draft is retained. A failed
+save keeps the latest proposal in memory above route gates for export after
+access loss. That unsaved copy is lost on reload or tab close. Durable records
+last in this tab only; asset uploads use their distinct receipt/reselection
+controls below.
 
 Personal-token and S3-key issuance share an account-bound recovery owner, with one unresolved slot per family in
 this tab. Each new request saves its exact public input, request UUID and original
