@@ -19,7 +19,8 @@ pub(in crate::cells) fn dispatch_mutation(
     id: u32,
     input: serde_json::Value,
 ) -> crate::cells::Result<MutationResult<serde_json::Value>> {
-    let maintenance = id == projects::preparation::Prepare::ID
+    let maintenance = id == releases::asset_state::Prepare::ID
+        || id == projects::preparation::Prepare::ID
         || id == projection::preparation::Prepare::ID
         || id == <search::index::RebuildIndex as Mutation>::ID
         || id == <assignments::MigrateAssignments as Mutation>::ID
@@ -46,6 +47,7 @@ pub(in crate::cells) fn dispatch_mutation(
         );
     #[cfg(test)]
     let maintenance = maintenance
+        || id == releases::asset_state::Historical::ID
         || id == projects::tests::Historical::ID
         || id == assignments::migration::tests::SeedSubjects::ID
         || id == reviewers::tests::PreviousIndex::ID
@@ -376,6 +378,13 @@ pub(in crate::cells) fn dispatch_mutation(
             invoke_mutation::<CompleteReleasePublication>(context, input)
         }
         <DeleteRelease as Mutation>::ID => invoke_mutation::<DeleteRelease>(context, input),
+        #[cfg(test)]
+        releases::asset_state::Historical::ID => {
+            invoke_mutation::<releases::asset_state::Historical>(context, input)
+        }
+        releases::asset_state::Prepare::ID => {
+            invoke_mutation::<releases::asset_state::Prepare>(context, input)
+        }
         <ReserveReleaseAsset as Mutation>::ID => {
             invoke_mutation::<ReserveReleaseAsset>(context, input)
         }
@@ -708,6 +717,12 @@ pub(in crate::cells) fn dispatch_read(
         }
         <GetPullMergeSubmission as Read>::ID => {
             invoke_read::<GetPullMergeSubmission>(context, input)
+        }
+        releases::asset_state::GetState::ID => {
+            invoke_read::<releases::asset_state::GetState>(context, input)
+        }
+        releases::asset_state::GetWorkspace::ID => {
+            invoke_read::<releases::asset_state::GetWorkspace>(context, input)
         }
         <GetRelease as Read>::ID => invoke_read::<GetRelease>(context, input),
         <GetReleaseByTag as Read>::ID => invoke_read::<GetReleaseByTag>(context, input),

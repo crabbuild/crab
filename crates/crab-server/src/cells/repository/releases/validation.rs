@@ -41,6 +41,11 @@ pub(super) fn validate_reservation(value: &ReleaseAssetReservation) -> crate::ce
     validate_number(value.release)?;
     validate_number(value.expected_version)?;
     validate_author(&value.uploader)?;
+    if value.size > crate::server::MAX_RELEASE_ASSET_BYTES || value.request_id == [0; 16] {
+        return Err(crate::cells::Error::Invalid(
+            "repository release asset declaration is invalid",
+        ));
+    }
     if value.name.is_empty()
         || value.name.len() > 255
         || !value.name.is_ascii()
@@ -92,7 +97,7 @@ pub(super) fn release_digest(input: &CreateReleaseInput) -> blake3::Hash {
     hasher.finalize()
 }
 
-pub(super) fn asset_reservation_digest(value: &ReleaseAssetReservation) -> blake3::Hash {
+pub(super) fn legacy_asset_reservation_digest(value: &ReleaseAssetReservation) -> blake3::Hash {
     let mut hasher = blake3::Hasher::new();
     hasher.update(b"crab.repository.release-asset-reservation.v1\0");
     hasher.update(&value.release.to_be_bytes());
@@ -102,6 +107,36 @@ pub(super) fn asset_reservation_digest(value: &ReleaseAssetReservation) -> blake
     hash_text(&mut hasher, &value.uploader.issuer);
     hash_text(&mut hasher, &value.uploader.subject);
     hasher.finalize()
+}
+
+pub(super) fn asset_reservation_digest(value: &ReleaseAssetReservation) -> blake3::Hash {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"crab.repository.release-asset-reservation.v2\0");
+    hasher.update(&value.release.to_be_bytes());
+    hasher.update(&value.expected_version.to_be_bytes());
+    hash_text(&mut hasher, &value.name);
+    hash_text(&mut hasher, &value.content_type);
+    hash_text(&mut hasher, &value.uploader.issuer);
+    hash_text(&mut hasher, &value.uploader.subject);
+    hasher.update(&value.size.to_be_bytes());
+    hasher.update(&value.sha256);
+    hasher.finalize()
+}
+
+pub(crate) fn decode_asset_digest(value: &str) -> crate::cells::Result<[u8; 32]> {
+    validate_asset_result(0, value)?;
+    let digit = |byte: u8| {
+        if byte.is_ascii_digit() {
+            byte - b'0'
+        } else {
+            byte - b'a' + 10
+        }
+    };
+    let mut result = [0; 32];
+    for (output, pair) in result.iter_mut().zip(value.as_bytes().chunks_exact(2)) {
+        *output = (digit(pair[0]) << 4) | digit(pair[1]);
+    }
+    Ok(result)
 }
 
 pub(super) fn next_version(value: u64) -> crate::cells::Result<u64> {

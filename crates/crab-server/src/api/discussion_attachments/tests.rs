@@ -2,6 +2,7 @@ use axum::http::{StatusCode, header};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use reqwest::{Method, Response};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::tests::http::Harness;
@@ -21,7 +22,12 @@ async fn upload(
     let session = h.json("/api/session", cookie).await;
     h.http
         .post(format!("{}{ROOT}/discussion-attachments", h.origin))
-        .query(&[("id", id.to_string()), ("name", name.to_owned())])
+        .query(&[
+            ("id", id.to_string()),
+            ("name", name.to_owned()),
+            ("size", bytes.len().to_string()),
+            ("sha256", format!("{:x}", Sha256::digest(bytes))),
+        ])
         .header(header::COOKIE, cookie)
         .header(header::ORIGIN, &h.origin)
         .header("x-csrf-token", session["csrf"].as_str().unwrap())

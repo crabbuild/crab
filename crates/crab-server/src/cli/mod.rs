@@ -284,6 +284,20 @@ enum CellsCommand {
         #[arg(long)]
         name: String,
     },
+    /// Prepare release-asset receipts after stopping old writers and backing up the root.
+    PrepareReleaseAssets {
+        #[arg(long)]
+        owner: String,
+        #[arg(long)]
+        name: String,
+    },
+    /// Inspect release-asset receipt preparation without changing data.
+    ReleaseAssetsStatus {
+        #[arg(long)]
+        owner: String,
+        #[arg(long)]
+        name: String,
+    },
     /// Prepare canonical review dismissal storage before reopening traffic.
     PrepareReviewState {
         #[arg(long)]
@@ -613,6 +627,18 @@ async fn cells(config: &crab_server::Config, command: CellsCommand) -> crab_serv
         }
         CellsCommand::PrepareProjectionState { owner, name } => {
             lifecycle::prepare(config, &owner, &name, lifecycle::Scope::Projection).await?
+        }
+        CellsCommand::PrepareReleaseAssets { owner, name } => {
+            lifecycle::prepare(config, &owner, &name, lifecycle::Scope::ReleaseAsset).await?
+        }
+        CellsCommand::ReleaseAssetsStatus { owner, name } => {
+            let owner = url::form_urlencoded::byte_serialize(owner.as_bytes()).collect::<String>();
+            let name = url::form_urlencoded::byte_serialize(name.as_bytes()).collect::<String>();
+            management_body(
+                config,
+                &format!("/internal/repositories/{owner}/{name}/release-asset-state"),
+            )
+            .await?
         }
         CellsCommand::PrepareReviewState { owner, name } => {
             lifecycle::prepare(config, &owner, &name, lifecycle::Scope::Review).await?

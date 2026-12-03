@@ -14,6 +14,20 @@ impl Mutation for ReserveReleaseAsset {
     ) -> crate::cells::Result<MutationResult<Self::Output>> {
         let reservation = input.reservation;
         validate_reservation(&reservation)?;
+        asset_state::ensure_ready(context)?;
+        let digest = asset_reservation_digest(&reservation);
+        if let Some(terminal) =
+            asset_state::terminal(context, reservation.release, reservation.request_id)?
+        {
+            let outcome = if !terminal.matches(digest.as_bytes()) {
+                ReserveReleaseAssetOutcome::RequestConflict
+            } else if matches!(terminal, asset_state::Terminal::Removed { .. }) {
+                ReserveReleaseAssetOutcome::Removed
+            } else {
+                ReserveReleaseAssetOutcome::Retired
+            };
+            return Ok(MutationResult::Rejected(outcome));
+        }
         let Some(release) = load_release(context, reservation.release)? else {
             return Ok(MutationResult::Rejected(
                 ReserveReleaseAssetOutcome::NotFound,
@@ -24,7 +38,6 @@ impl Mutation for ReserveReleaseAsset {
                 ReserveReleaseAssetOutcome::NotFound,
             ));
         }
-        let digest = asset_reservation_digest(&reservation);
         let existing = context.sql(&SqlBatch { statements: vec![statement("SELECT payload_digest, attached FROM repository_release_asset_submissions WHERE release_number = ? AND request_id = ?", vec![integer(reservation.release)?, SqlValue::Blob(reservation.request_id.to_vec())])] })?;
         if let Some(row) = existing[0].rows.first() {
             if result_blob(row, 0)? != digest.as_bytes() {
@@ -37,8 +50,23 @@ impl Mutation for ReserveReleaseAsset {
                     ReserveReleaseAssetOutcome::Attached(Box::new(release)),
                 ));
             }
+            if release.publication_pending.is_some() {
+                return Ok(MutationResult::Rejected(
+                    ReserveReleaseAssetOutcome::PublicationPending,
+                ));
+            }
+            if release.version != reservation.expected_version {
+                return Ok(MutationResult::Rejected(
+                    ReserveReleaseAssetOutcome::Conflict,
+                ));
+            }
             return Ok(MutationResult::Success(
                 ReserveReleaseAssetOutcome::Reserved(reservation),
+            ));
+        }
+        if release.publication_pending.is_some() {
+            return Ok(MutationResult::Rejected(
+                ReserveReleaseAssetOutcome::PublicationPending,
             ));
         }
         if release.version != reservation.expected_version {
@@ -46,7 +74,11 @@ impl Mutation for ReserveReleaseAsset {
                 ReserveReleaseAssetOutcome::Conflict,
             ));
         }
-        if release.assets.len() >= MAX_RELEASE_ASSETS {
+        let count = context.query(
+            "SELECT COUNT(*) FROM repository_release_asset_submissions WHERE release_number = ?",
+            &[integer(release.number)?],
+        )?;
+        if result_u64_from_row(&count.rows[0], 0)? >= MAX_RELEASE_ASSETS as u64 {
             return Ok(MutationResult::Rejected(
                 ReserveReleaseAssetOutcome::AssetLimit,
             ));
@@ -82,6 +114,29 @@ impl Mutation for AttachReleaseAsset {
     ) -> crate::cells::Result<MutationResult<Self::Output>> {
         validate_reservation(&input.reservation)?;
         validate_asset_result(input.size, &input.digest)?;
+        asset_state::ensure_ready(context)?;
+        let digest = asset_reservation_digest(&input.reservation);
+        if let Some(terminal) = asset_state::terminal(
+            context,
+            input.reservation.release,
+            input.reservation.request_id,
+        )? {
+            let outcome = if !terminal.matches(digest.as_bytes()) {
+                AttachReleaseAssetOutcome::RequestConflict
+            } else if matches!(terminal, asset_state::Terminal::Removed { .. }) {
+                AttachReleaseAssetOutcome::Removed
+            } else {
+                AttachReleaseAssetOutcome::Retired
+            };
+            return Ok(MutationResult::Rejected(outcome));
+        }
+        if input.size != input.reservation.size
+            || decode_asset_digest(&input.digest)? != input.reservation.sha256
+        {
+            return Ok(MutationResult::Rejected(
+                AttachReleaseAssetOutcome::RequestConflict,
+            ));
+        }
         let Some(mut release) = load_release(context, input.reservation.release)? else {
             return Ok(MutationResult::Rejected(
                 AttachReleaseAssetOutcome::NotFound,
@@ -92,7 +147,6 @@ impl Mutation for AttachReleaseAsset {
                 AttachReleaseAssetOutcome::NotFound,
             ));
         }
-        let digest = asset_reservation_digest(&input.reservation);
         let submission = context.sql(&SqlBatch { statements: vec![statement("SELECT payload_digest, attached FROM repository_release_asset_submissions WHERE release_number = ? AND request_id = ?", vec![integer(input.reservation.release)?, SqlValue::Blob(input.reservation.request_id.to_vec())])] })?;
         let Some(row) = submission[0].rows.first() else {
             return Ok(MutationResult::Rejected(
@@ -123,6 +177,11 @@ impl Mutation for AttachReleaseAsset {
                     AttachReleaseAssetOutcome::RequestConflict,
                 ))
             };
+        }
+        if release.publication_pending.is_some() {
+            return Ok(MutationResult::Rejected(
+                AttachReleaseAssetOutcome::PublicationPending,
+            ));
         }
         if release.version != input.reservation.expected_version {
             return Ok(MutationResult::Rejected(
@@ -193,6 +252,12 @@ impl Mutation for DeleteReleaseAsset {
     ) -> crate::cells::Result<MutationResult<Self::Output>> {
         validate_number(input.release)?;
         validate_number(input.version)?;
+        if input.request_id == [0; 16] {
+            return Err(crate::cells::Error::Invalid(
+                "release asset request ID is invalid",
+            ));
+        }
+        asset_state::ensure_ready(context)?;
         let Some(mut release) = load_release(context, input.release)? else {
             return Ok(MutationResult::Rejected(
                 DeleteReleaseAssetOutcome::NotFound,
@@ -203,9 +268,52 @@ impl Mutation for DeleteReleaseAsset {
                 DeleteReleaseAssetOutcome::NotFound,
             ));
         }
+        if asset_state::terminal(context, input.release, input.request_id)?.is_some() {
+            return Ok(MutationResult::Success(DeleteReleaseAssetOutcome::Deleted(
+                Box::new(release),
+            )));
+        }
         if release.version != input.version {
             return Ok(MutationResult::Rejected(
                 DeleteReleaseAssetOutcome::Conflict,
+            ));
+        }
+        let submission = context.query("SELECT payload_digest, attached FROM repository_release_asset_submissions WHERE release_number = ? AND request_id = ?", &[integer(input.release)?, SqlValue::Blob(input.request_id.to_vec())])?;
+        let row = submission.rows.first();
+        if row.is_none_or(|row| matches!(row.get(1), Some(SqlValue::Integer(0)))) {
+            if release
+                .assets
+                .iter()
+                .any(|asset| asset.request_id == input.request_id)
+            {
+                return Err(crate::cells::Error::Invalid(
+                    "release asset has no attached submission",
+                ));
+            }
+            let digest = row
+                .map(|row| {
+                    <[u8; 32]>::try_from(result_blob(row, 0)?).map_err(|_| {
+                        crate::cells::Error::Invalid("release asset digest is invalid")
+                    })
+                })
+                .transpose()?;
+            // This negative owns only the request identity and name claim. It
+            // cannot consume publication's release version or emit an asset event.
+            asset_state::seal(
+                context,
+                input.release,
+                input.request_id,
+                asset_state::Terminal::Cancelled { digest },
+            )?;
+            context.query("DELETE FROM repository_release_asset_submissions WHERE release_number = ? AND request_id = ?", &[integer(input.release)?, SqlValue::Blob(input.request_id.to_vec())])?;
+            advance_revision(context)?;
+            return Ok(MutationResult::Success(DeleteReleaseAssetOutcome::Deleted(
+                Box::new(release),
+            )));
+        }
+        if release.publication_pending.is_some() {
+            return Ok(MutationResult::Rejected(
+                DeleteReleaseAssetOutcome::PublicationPending,
             ));
         }
         let Some(index) = release
@@ -217,6 +325,17 @@ impl Mutation for DeleteReleaseAsset {
                 DeleteReleaseAssetOutcome::NotFound,
             ));
         };
+        let row = row.ok_or(crate::cells::Error::Invalid(
+            "release asset has no submission",
+        ))?;
+        let digest = <[u8; 32]>::try_from(result_blob(row, 0)?)
+            .map_err(|_| crate::cells::Error::Invalid("release asset digest is invalid"))?;
+        asset_state::seal(
+            context,
+            input.release,
+            input.request_id,
+            asset_state::Terminal::Removed { digest },
+        )?;
         let old_version = release.version;
         let asset = release.assets.remove(index);
         release.version = next_version(release.version)?;

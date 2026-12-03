@@ -1056,3 +1056,24 @@ staging a new pack, or copying LFS bytes. An already-ready catalog outcome can
 reconcile read-only. A legacy digest-only unpublished job cannot resume Git
 execution; inspect its unchanged pending root before any format upgrade, as
 described in the offline import recovery procedure above.
+
+Release-asset uploads require the original request UUID, expected release version,
+name, declared byte size and lowercase SHA256. Native reservations bind those
+bytes before canonical storage writes. Existing repositories require explicit
+`cells release-assets-status --owner OWNER --name REPO` and
+`cells prepare-release-assets --owner OWNER --name REPO`: stop every old writer
+and back up the complete root plus external keys first. Preparation converts
+attached receipts in bounded frames and permanently retires old unbound Pending
+IDs; it does not reconstruct requests deleted by an older version or fence an
+old binary. New repositories initialize prepared. Current reads/downloads remain
+authorized independently of preparation.
+
+Writer-only numeric/tag release detail includes `pending_assets` (null while
+preparation is required), containing only ID, name and original expected version.
+The existing asset DELETE can cancel unfinished or not-yet-arrived requests by
+ID using a reviewed current release version. Metadata-only cancellation releases
+the filename and capacity without changing the release version or emitting an
+asset event. Attached removal retains permanent request identity. Old UUIDs never
+recreate removed/cancelled uploads; a deliberate replacement uses a new UUID.
+Active and Pending reservations share the 96-asset bound. Content-addressed bodies
+are not blindly deleted by cancellation/removal because other assets may share them.

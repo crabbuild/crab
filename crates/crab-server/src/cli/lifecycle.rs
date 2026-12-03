@@ -8,6 +8,7 @@ pub(super) enum Scope {
     Review,
     Project,
     Projection,
+    ReleaseAsset,
 }
 
 pub(super) async fn prepare(
@@ -25,6 +26,7 @@ pub(super) async fn prepare(
         Scope::Review => ("review-state", &[]),
         Scope::Project => ("project-state", &[]),
         Scope::Projection => ("projection-state", &[]),
+        Scope::ReleaseAsset => ("release-asset-state", &[]),
     };
     let path = format!("/internal/repositories/{owner}/{name}/{state}");
     let mut body = frames(config, &path, None).await?;

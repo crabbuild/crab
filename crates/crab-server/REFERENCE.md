@@ -2310,7 +2310,7 @@ Release limits include:
 | Title | 256 characters |
 | Asset | 512 MiB |
 
-Release asset uploads stream to immutable digest paths. The record stores asset ID, name, content type, byte size, SHA-256 digest, uploader, and creation time. Duplicate names return HTTP 422. Deleting a release keeps its Git tag and records a durable tombstone.
+Release asset POST requires request_id/name/version/size/sha256 (64 lowercase hex, no prefix). It reserves exact byte identity before streaming to immutable digest paths. The record stores asset ID, name, content type, byte size, SHA-256 digest, uploader, and creation time. Duplicate names return HTTP 422. Deleting a release keeps its Git tag and records a durable tombstone.
 
 ### Understand read caching and readiness
 

@@ -197,8 +197,49 @@ async fn browser_release_publishes_and_recovers_native_git_tags() {
     );
     assert!(created.1["assets"].as_array().unwrap().is_empty());
 
+    // Bind declared bytes before any canonical object upload. A failed body
+    // leaves discoverable intent, which the existing DELETE can explicitly fence.
+    let mismatch_id = uuid::Uuid::now_v7();
+    let mismatched = h.http.post(format!("{}{RELEASES}/1/assets?request_id={mismatch_id}&name=unfinished.bin&version=1&size=18&sha256=b1fb5a929aa04a033823f4d88f3d5d046edb4cf775aaea7abff6970589c99f1a", h.origin))
+        .header(header::COOKIE, &alice).header(header::ORIGIN, &h.origin)
+        .header("x-csrf-token", csrf).header("x-crab-repository-id", h.server.repositories.values()[0].id.to_string())
+        .header(header::CONTENT_TYPE, "application/octet-stream").body("release asset bytes").send().await.unwrap();
+    assert_eq!(mismatched.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    let repo = &h.server.repositories.values()[0];
+    assert!(
+        repo.store
+            .list_prefix(&repo.layout.repo_path("release-assets/v1/sha256"))
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let workspace = h.json(&format!("{RELEASES}/1"), &alice).await;
+    assert_eq!(
+        workspace["pending_assets"],
+        json!([{"id":mismatch_id,"name":"unfinished.bin","expected_version":1}])
+    );
+    let cancelled = h
+        .write(
+            reqwest::Method::DELETE,
+            &format!("{RELEASES}/1/assets/{mismatch_id}"),
+            &alice,
+            json!({"version":1}),
+        )
+        .await;
+    assert_eq!(cancelled.status(), StatusCode::OK);
+    assert_eq!(cancelled.json::<Value>().await.unwrap()["version"], 1);
+    let terminal = h.http.post(format!("{}{RELEASES}/1/assets?request_id={mismatch_id}&name=unfinished.bin&version=1&size=18&sha256=b1fb5a929aa04a033823f4d88f3d5d046edb4cf775aaea7abff6970589c99f1a", h.origin))
+        .header(header::COOKIE, &alice).header(header::ORIGIN, &h.origin)
+        .header("x-csrf-token", csrf).header("x-crab-repository-id", repo.id.to_string())
+        .header(header::CONTENT_TYPE, "application/octet-stream").body("release asset bytes").send().await.unwrap();
+    assert_eq!(terminal.status(), StatusCode::GONE);
+    assert_eq!(
+        terminal.json::<Value>().await.unwrap()["error"]["code"],
+        "asset_request_retired"
+    );
+
     let asset_url = format!(
-        "{}{RELEASES}/1/assets?request_id=99999999-9999-4999-8999-999999999999&name=crab-linux.tar.gz&version=1",
+        "{}{RELEASES}/1/assets?request_id=99999999-9999-4999-8999-999999999999&name=crab-linux.tar.gz&version=1&size=19&sha256=b1fb5a929aa04a033823f4d88f3d5d046edb4cf775aaea7abff6970589c99f1a",
         h.origin
     );
     let asset = h
@@ -245,7 +286,7 @@ async fn browser_release_publishes_and_recovers_native_git_tags() {
     let duplicate = h
         .http
         .post(format!(
-            "{}{RELEASES}/1/assets?request_id=aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa&name=crab-linux.tar.gz&version=2",
+            "{}{RELEASES}/1/assets?request_id=aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa&name=crab-linux.tar.gz&version=2&size=11&sha256=a3ead5eedad5df82318c51685dbc1c147a36d1ff8584fc82de6b08d0bf63a795",
             h.origin
         ))
         .header(header::COOKIE, &alice)

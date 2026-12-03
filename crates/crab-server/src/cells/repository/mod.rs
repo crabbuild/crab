@@ -120,7 +120,7 @@ pub(crate) mod projects;
 mod pulls;
 pub(crate) mod push_attribution;
 pub(crate) mod recent_pushes;
-mod releases;
+pub(crate) mod releases;
 mod schema;
 pub(crate) mod search;
 mod settings;

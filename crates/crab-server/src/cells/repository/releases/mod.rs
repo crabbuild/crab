@@ -129,6 +129,8 @@ pub(crate) struct ReleaseAssetReservation {
     pub name: String,
     pub content_type: String,
     pub uploader: RepositoryAuthor,
+    pub size: u64,
+    pub sha256: [u8; 32],
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -146,6 +148,9 @@ pub(crate) enum ReserveReleaseAssetOutcome {
     NameConflict,
     RequestConflict,
     AssetLimit,
+    Removed,
+    Retired,
+    PublicationPending,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -164,6 +169,9 @@ pub(crate) enum AttachReleaseAssetOutcome {
     NameConflict,
     RequestConflict,
     AssetLimit,
+    Removed,
+    Retired,
+    PublicationPending,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -179,6 +187,7 @@ pub(crate) enum DeleteReleaseAssetOutcome {
     Deleted(Box<ReleaseRecord>),
     NotFound,
     Conflict,
+    PublicationPending,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -209,6 +218,7 @@ pub(crate) use operations::{
     GetReleaseSubmission, ListReleases, UpdateRelease,
 };
 
+pub(crate) mod asset_state;
 mod assets;
 pub(crate) use assets::{AttachReleaseAsset, DeleteReleaseAsset, ReserveReleaseAsset};
 
@@ -227,3 +237,8 @@ use storage::{
 
 #[cfg(test)]
 mod tests;
+
+pub(crate) use validation::decode_asset_digest;
+
+#[cfg(test)]
+mod asset_tests;

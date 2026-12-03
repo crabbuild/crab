@@ -46,6 +46,8 @@ pub(super) fn routes() -> Router<Arc<Server>> {
 struct Parameters {
     id: Uuid,
     name: String,
+    size: u64,
+    sha256: String,
 }
 
 #[derive(Serialize)]
@@ -136,6 +138,8 @@ async fn upload(
             "Attachment uploads require identity content encoding",
         ));
     }
+    let sha256 = asset_transfer::declaration(input.size, &input.sha256, MAX_BYTES)
+        .map_err(Error::AttachmentTransfer)?;
     let staging_bytes = asset_transfer::staging_bytes(request.headers(), MAX_BYTES)
         .map_err(Error::AttachmentTransfer)?;
     let cancel = server.cancellation.child_token();
@@ -151,6 +155,8 @@ async fn upload(
         let work = async {
             let staged = asset_transfer::stage(&worker, request, staging_bytes, &cancel)
                 .await
+                .map_err(Error::AttachmentTransfer)?;
+            asset_transfer::verify(&staged, input.size, &sha256)
                 .map_err(Error::AttachmentTransfer)?;
             let upload = Upload {
                 id: input.id,

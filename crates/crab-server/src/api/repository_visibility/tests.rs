@@ -294,6 +294,11 @@ async fn public_visibility_grants_anonymous_code_and_discussion_reads_until_revo
         .query(&[
             ("id", Uuid::now_v7().to_string()),
             ("name", "notes.txt".into()),
+            ("size", "26".into()),
+            (
+                "sha256",
+                "44ec9fac3a71415034bb7c5cb7057059c99f7720f5a49b1cfd5365cd403711a5".into(),
+            ),
         ])
         .header(reqwest::header::COOKIE, &alice)
         .header(reqwest::header::ORIGIN, &h.origin)

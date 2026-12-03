@@ -21,6 +21,11 @@ pub(super) fn routes() -> Router<Arc<Server>> {
                 .post(prepare::<crate::cells::repository::file_commands::Prepare>),
         )
         .route(
+            "/internal/repositories/{owner}/{name}/release-asset-state",
+            get(status::<crate::cells::repository::releases::asset_state::GetState>)
+                .post(prepare::<crate::cells::repository::releases::asset_state::Prepare>),
+        )
+        .route(
             "/internal/repositories/{owner}/{name}/projection-state",
             get(status::<crate::cells::repository::projection::preparation::GetState>)
                 .post(prepare::<crate::cells::repository::projection::preparation::Prepare>),
