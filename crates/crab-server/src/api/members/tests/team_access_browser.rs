@@ -181,10 +181,10 @@ async fn organization_owner_grants_and_revokes_a_team_members_repository_access_
         .run(&[
             "wait",
             "--fn",
-            "document.querySelector('[aria-label=\"Role for Release engineers\"]')?.value === 'admin'",
+            "document.querySelector('[aria-label=\"Role for Release engineers\"] [data-slot=\"select-value\"]')?.textContent.trim() === 'Admin'",
         ])
         .await;
-    owner.run(&["select", role, "write"]).await;
+    owner.choose_select(role, "write").await;
     click(&owner, "button", "Save team access").await;
     owner.run(&["wait", "--text", "Team access saved."]).await;
     teammate.run(&["open", &repository]).await;

@@ -114,9 +114,17 @@ async fn native_browser_filters_and_downloads_the_organization_audit_log() {
     browser.run(&["open", &url]).await;
     browser.sign_in().await;
     browser
+        .run(&["wait", "nav[aria-label='Organization']"])
+        .await;
+    browser
+        .run(&[
+            "find", "role", "link", "click", "--name", "Settings", "--exact",
+        ])
+        .await;
+    browser
         .run(&[
             "wait",
-            "[aria-label='Organization administration'] a[href$='tab=audit']",
+            "[aria-label='Organization settings'] a[href*='tab=audit']",
         ])
         .await;
     browser
