@@ -8,7 +8,9 @@ const LIMIT: usize = 32;
 const AUDIT_LIMIT: usize = 2 * LIMIT;
 
 mod audit;
-pub(crate) use audit::{Acknowledge, AuditStatus, GetAuditStatus, PendingAudit, PrepareAudit};
+#[cfg(test)]
+pub(crate) use audit::AuditStatus;
+pub(crate) use audit::{Acknowledge, GetAuditStatus, PendingAudit, PrepareAudit};
 #[cfg(test)]
 pub(crate) mod tests;
 const DAY_SECONDS: u64 = 24 * 60 * 60;
