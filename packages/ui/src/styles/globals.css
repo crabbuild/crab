@@ -1345,6 +1345,9 @@ html:has(.change-workspace-full) {
   border-radius: var(--radius);
   background: var(--background);
   box-shadow: var(--shadow-raised);
+  font-family: var(--font-sans);
+  font-size: var(--text-sm);
+  line-height: 1.5;
 }
 .diff-selection-form {
   display: grid;
@@ -1377,6 +1380,7 @@ html:has(.change-workspace-full) {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+  font-family: var(--font-mono);
   font-size: var(--text-xs);
   color: var(--muted-foreground);
 }
@@ -1528,29 +1532,49 @@ html:has(.change-workspace-full) {
   color: var(--foreground);
 }
 .review-comment-row {
-  padding: --spacing(3) --spacing(4);
+  padding: --spacing(2.5) --spacing(3.5);
 }
 .review-comment-header {
   display: flex;
   min-width: 0;
   align-items: center;
-  gap: --spacing(2);
-  margin-bottom: --spacing(1.5);
+  gap: --spacing(1.5);
+  margin-bottom: --spacing(1);
+}
+.review-comment-header .comment-header-meta {
+  gap: --spacing(1) --spacing(2);
+  font-size: var(--text-sm);
+}
+.review-comment-header time {
+  color: var(--muted-foreground);
+  font-size: var(--text-xs);
 }
 .review-comment-avatar {
   display: grid;
   flex: 0 0 auto;
-  width: 24px;
-  height: 24px;
+  width: 20px;
+  height: 20px;
   place-items: center;
   color: var(--primary-foreground);
   background: linear-gradient(135deg, var(--info), var(--done));
   border-radius: 50%;
-  font-size: 11px;
+  font-size: 10px;
   font-weight: 700;
 }
 .review-thread-body {
   padding-left: 0;
+}
+.review-thread-body > .discussion-markdown {
+  padding: 0;
+  line-height: 1.5;
+}
+.review-thread-body > .discussion-markdown > p:last-child,
+.review-reply > .discussion-markdown > p:last-child {
+  margin-bottom: 0;
+}
+.review-comment-row .reaction-bar,
+.review-reply .reaction-bar {
+  margin: --spacing(2) 0 0;
 }
 .review-thread-badge {
   display: inline-flex;
@@ -1628,8 +1652,8 @@ html:has(.change-workspace-full) {
 .review-reply {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
-  gap: --spacing(1.5);
-  padding: --spacing(3) --spacing(4);
+  gap: --spacing(1);
+  padding: --spacing(2) --spacing(3.5);
   background: transparent;
   border: 0;
   border-bottom: 1px solid var(--border);
@@ -1640,16 +1664,17 @@ html:has(.change-workspace-full) {
 }
 .review-reply > .discussion-markdown {
   padding: 0;
+  line-height: 1.5;
 }
 .review-reply p {
   margin: 0;
 }
 .review-replies-more {
-  padding: --spacing(2) --spacing(4);
+  padding: --spacing(2) --spacing(3.5);
   border-top: 1px solid var(--border);
 }
 .review-thread-footer {
-  padding: --spacing(2.5) --spacing(4);
+  padding: --spacing(2) --spacing(3.5);
   border-top: 1px solid var(--border);
   background: color-mix(in srgb, var(--muted) 35%, var(--background));
 }
@@ -1694,6 +1719,9 @@ html:has(.change-workspace-full) {
   width: calc(100% - --spacing(6));
   max-width: 960px;
   box-shadow: var(--shadow-xs);
+  font-family: var(--font-sans);
+  font-size: var(--text-sm);
+  line-height: 1.5;
 }
 .review-code-snippet {
   overflow-x: auto;
@@ -2525,6 +2553,7 @@ html:has(.change-workspace-full) {
   gap: --spacing(1);
   margin-bottom: --spacing(5);
   overflow-x: auto;
+  overflow-y: hidden;
   border-bottom: 1px solid var(--border);
 }
 .pull-tabs a {
@@ -2549,7 +2578,7 @@ html:has(.change-workspace-full) {
   content: "";
   position: absolute;
   right: 6px;
-  bottom: -1px;
+  bottom: 0;
   left: 6px;
   height: 2px;
   border-radius: 2px;
@@ -4207,13 +4236,14 @@ html:has(.change-workspace-full) {
   padding: 0;
 }
 .discussion-editor.editor-collapsed .editor-write textarea {
-  min-height: 36px;
-  height: 36px;
-  padding: --spacing(1.5) --spacing(3);
+  min-height: 32px;
+  height: 32px;
+  padding: 6px --spacing(3);
   border: 0;
   border-radius: var(--radius);
   resize: none;
-  line-height: 1.4;
+  font-size: var(--text-sm);
+  line-height: 20px;
   overflow: hidden;
 }
 .editor-help {
