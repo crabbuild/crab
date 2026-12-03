@@ -33,7 +33,7 @@ export function PullReadinessControl({
       }
     >
       <Button
-        size="sm"
+        size={sidebar ? "lg" : "sm"}
         variant={sidebar ? "ghost" : pull.draft ? "default" : "ghost"}
         className={sidebar ? "pull-sidebar-action" : undefined}
         disabled={mutation.pending}
