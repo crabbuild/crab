@@ -12,7 +12,8 @@ import {
   PopoverTitle,
   PopoverTrigger,
 } from "@/components/ui/popover";
-import { PersonAddIcon, XIcon } from "@primer/octicons-react";
+import { PeopleIcon, TagIcon, XIcon } from "@primer/octicons-react";
+import { SettingsIcon } from "lucide-react";
 import type { RepositoryAssignee } from "@/lib/contracts";
 import {
   endpoint,
@@ -99,16 +100,24 @@ function AssigneePicker({
     setOpen(next);
   }
   return (
-    <div className="assignee-picker">
+    <div className="assignee-picker w-full">
       <Popover open={open} onOpenChange={changeOpen}>
         <PopoverTrigger asChild>
           <Button
             variant="ghost"
-            size="icon-sm"
+            size="lg"
+            className="w-full justify-between"
             aria-label="Edit assignees"
             disabled={mutation.pending}
           >
-            <PersonAddIcon />
+            <span className="inline-flex items-center gap-2">
+              <PeopleIcon
+                className="text-muted-foreground"
+                aria-hidden="true"
+              />
+              Assignees
+            </span>
+            <SettingsIcon data-icon="inline-end" />
           </Button>
         </PopoverTrigger>
         <PopoverContent
@@ -301,8 +310,7 @@ export function DiscussionMetadata({
       {reviewers}
       <section className="metadata-section">
         <header>
-          <strong>Assignees</strong>
-          {canAssign && (
+          {canAssign ? (
             <AssigneePicker
               repo={repo}
               assignees={assignees}
@@ -311,6 +319,15 @@ export function DiscussionMetadata({
               csrf={csrf}
               onSaved={onSaved}
             />
+          ) : (
+            <strong className="inline-flex items-center gap-2">
+              <PeopleIcon
+                size={16}
+                className="shrink-0 text-muted-foreground"
+                aria-hidden="true"
+              />
+              Assignees
+            </strong>
           )}
         </header>
         {assignees.length ? (
@@ -338,8 +355,7 @@ export function DiscussionMetadata({
       </section>
       <section className="metadata-section">
         <header>
-          <strong>Labels</strong>
-          {canLabel && (
+          {canLabel ? (
             <LabelPicker
               repo={repo}
               labels={labels}
@@ -348,6 +364,15 @@ export function DiscussionMetadata({
               csrf={csrf}
               onSaved={onSaved}
             />
+          ) : (
+            <strong className="inline-flex items-center gap-2">
+              <TagIcon
+                size={16}
+                className="shrink-0 text-muted-foreground"
+                aria-hidden="true"
+              />
+              Labels
+            </strong>
           )}
         </header>
         {labels.length ? (
@@ -358,6 +383,14 @@ export function DiscussionMetadata({
       </section>
       {!repo.public_read_only && (
         <>
+          <MilestonePicker
+            version={version}
+            repo={repo}
+            path={path}
+            csrf={csrf}
+            onSaved={onSaved}
+          />
+          <DiscussionProjects repo={repo} path={path} />
           <LinkedWork
             key={`links:${version}`}
             repo={repo}
@@ -365,14 +398,6 @@ export function DiscussionMetadata({
             csrf={csrf}
             onSaved={onSaved}
             allowIssueClosure={allowIssueClosure}
-          />
-          <DiscussionProjects repo={repo} path={path} />
-          <MilestonePicker
-            version={version}
-            repo={repo}
-            path={path}
-            csrf={csrf}
-            onSaved={onSaved}
           />
           {csrf && <DiscussionWatch repo={repo} csrf={csrf} subject={path} />}
         </>
