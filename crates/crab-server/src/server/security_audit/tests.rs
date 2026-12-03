@@ -27,15 +27,23 @@ async fn deleted_repository_delivery_survives_disabled_auth_and_no_auth_worker_s
         .unwrap();
     let repository: Uuid = created["id"].as_str().unwrap().parse().unwrap();
     let owner = created["owner"].as_str().unwrap();
-    h.write(
-        Method::POST,
-        &format!("/api/repos/{owner}/audit-target/settings/deploy-tokens"),
-        &cookie,
-        json!({"expected_version":0,"edit":{"kind":"create","name":"Checkout","days":7}}),
-    )
-    .await
-    .error_for_status()
-    .unwrap();
+    // Harness::write pins the default repository; this request targets the new UUID.
+    let session = h.json("/api/session", &cookie).await;
+    h.http
+        .post(format!(
+            "{}/api/repos/{owner}/audit-target/settings/deploy-tokens",
+            h.origin
+        ))
+        .header("cookie", &cookie)
+        .header("origin", &h.origin)
+        .header("x-csrf-token", session["csrf"].as_str().unwrap())
+        .header("x-crab-repository-id", repository.to_string())
+        .json(&json!({"expected_version":0,"edit":{"kind":"create","name":"Checkout","days":7}}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
     h.write(Method::DELETE, &format!("/api/repositories/{repository}/deletion"), &cookie,
         json!({"request_id":Uuid::new_v4(),"version":0,"confirmation":format!("{owner}/audit-target")})).await.error_for_status().unwrap();
     let catalog = h.server.catalog().unwrap();
