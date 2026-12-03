@@ -147,10 +147,10 @@ export function ReleaseRecoveryProvider({
         }));
         return;
       }
+      setConfirmed(result);
       // The global receipt may settle after its editor unmounts. Exact raw
       // comparisons protect a newer draft and a replacement command from cleanup.
       clearReleaseDraft(intent.draft);
-      setConfirmed(result);
       releaseJournal.remove(intent);
       current.current = null;
       setSaved({ intent: null, raw: null, error: undefined });
