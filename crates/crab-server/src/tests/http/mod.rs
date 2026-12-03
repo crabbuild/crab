@@ -63,7 +63,13 @@ struct TestAuthFiles {
     download_url: Option<Url>,
 }
 
+type TestBuildkite = Box<dyn FnOnce(Uuid) -> crate::api::buildkite::Buildkite + Send>;
 type TestGitHubActions = Box<dyn FnOnce(Uuid) -> crate::api::GitHubActions + Send>;
+
+enum TestIntegration {
+    GitHub(TestGitHubActions),
+    Buildkite(TestBuildkite),
+}
 
 pub(crate) struct Harness {
     pub(crate) origin: String,
@@ -380,6 +386,28 @@ impl Harness {
         .await
     }
 
+    pub(crate) async fn with_buildkite(configure: TestBuildkite) -> Self {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), [42_u8; 32]).unwrap();
+        let store = Store::new(Arc::new(object_store::memory::InMemory::new()));
+        let harness = Self::configured(
+            false,
+            false,
+            store,
+            "buildkite",
+            Some(TestAuthFiles {
+                state_key: Some(file.path().to_owned()),
+                ..Default::default()
+            }),
+            Some(TestIntegration::Buildkite(configure)),
+            None,
+            None,
+        )
+        .await;
+        harness.initialize_directory().await;
+        harness
+    }
+
     pub(crate) async fn with_ci_key(catalog_prefix: &str) -> Self {
         Self::with_ci_dispatch(catalog_prefix, None).await
     }
@@ -412,7 +440,7 @@ impl Harness {
                 state_key: Some(file.path().to_owned()),
                 ..Default::default()
             }),
-            github_actions,
+            github_actions.map(TestIntegration::GitHub),
             None,
             None,
         )
@@ -519,7 +547,7 @@ impl Harness {
         store: Store,
         catalog_prefix: &str,
         auth_files: Option<TestAuthFiles>,
-        github_actions: Option<TestGitHubActions>,
+        integration: Option<TestIntegration>,
         email_endpoint: Option<Url>,
         webhook_endpoints: Option<(Vec<Url>, Option<Uuid>)>,
     ) -> Self {
@@ -701,7 +729,15 @@ impl Harness {
             let webhook_key = auth.as_ref().and_then(|auth| auth.webhook_key().copied());
             server.auth = auth;
             server.s3 = s3;
-            server.github_actions = github_actions.map(|configure| configure(record.id));
+            match integration {
+                Some(TestIntegration::GitHub(configure)) => {
+                    server.github_actions = Some(configure(record.id))
+                }
+                Some(TestIntegration::Buildkite(configure)) => {
+                    server.buildkite = configure(record.id)
+                }
+                None => {}
+            }
             server.webhook_sender = Some({
                 let destinations: Vec<_> = webhook_endpoints
                     .into_iter()

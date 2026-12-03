@@ -571,6 +571,7 @@ async fn requirements(
                 server,
                 repo,
                 rule,
+                pull.number,
                 head_oid,
                 tested_oid,
                 matches!(target, MergeCheckTarget::Queue(_))

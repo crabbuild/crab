@@ -35,10 +35,10 @@ pub use cells::repository::search::index::{
     RebuildSearchInput, SearchIndexPhase, SearchIndexProgress, SearchIndexStatus,
 };
 pub use config::{
-    AuthProvider, BranchProtection, CellDurabilityMode, CellsConfig, Config, DownloadConfig,
-    GitHubActionsBinding, GitHubActionsConfig, GitHubConfig, ImportConfig, NotificationEmailConfig,
-    OidcConfig, RepositoryAccess, RepositoryConfig, RepositoryGroup, RepositoryMember, S3Config,
-    StorageConfig, WebhookDestination,
+    AuthProvider, BranchProtection, BuildkiteBinding, CellDurabilityMode, CellsConfig, Config,
+    DownloadConfig, GitHubActionsBinding, GitHubActionsConfig, GitHubConfig, ImportConfig,
+    NotificationEmailConfig, OidcConfig, RepositoryAccess, RepositoryConfig, RepositoryGroup,
+    RepositoryMember, S3Config, StorageConfig, WebhookDestination,
 };
 pub use server::organization_membership::OrganizationMembershipStatus;
 pub use server::serve;

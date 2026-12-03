@@ -1,4 +1,7 @@
 import { useState } from "react";
+import { Failure } from "@/components/discussion/failure";
+import { useSubmission } from "@/components/discussion/hooks";
+import { useMutation } from "@/components/discussion/mutations";
 import { Link } from "@/components/navigation/link";
 import { Result } from "@/components/request/result";
 import { Button } from "@/components/ui/button";
@@ -24,6 +27,7 @@ type Delivery = {
   conclusion: string | null;
   details_url: string | null;
   updated_check: boolean;
+  can_retry?: boolean;
 };
 
 const receivedAt = new Intl.DateTimeFormat(undefined, {
@@ -34,32 +38,53 @@ const receivedAt = new Intl.DateTimeFormat(undefined, {
 export function IntegrationDeliveries({
   repo,
   connection,
+  csrf,
 }: {
   repo: Repository;
   connection: Connection;
+  csrf: string;
 }) {
   const [open, setOpen] = useState(false);
+  const buildkite = connection.provider === "buildkite";
+  const label = buildkite ? "Recent builds" : "Recent deliveries";
   const path = endpoint(
     repo,
     `settings/integrations/${encodeURIComponent(connection.id)}/deliveries`,
   );
   const request = useRequest<Delivery[]>(open ? path : null, repo.id);
+  const mutation = useMutation(csrf, repo);
+  const receipt = useSubmission();
+
+  async function rerun(item: Delivery) {
+    const path = endpoint(
+      repo,
+      `settings/integrations/${connection.id}/builds/${item.id}/retry`,
+    );
+    const accepted = await mutation.run<{ queued: boolean }>(path, "POST", {
+      request_id: receipt({ id: item.id }),
+    });
+    if (accepted?.queued) request.retry();
+  }
+
   return (
     <Dialog open={open} onOpenChange={setOpen}>
       <DialogTrigger asChild>
         <Button
           size="sm"
           variant="outline"
-          aria-label={`Recent deliveries for ${connection.name}`}
+          aria-label={`${label} for ${connection.name}`}
         >
-          Recent deliveries
+          {label}
         </Button>
       </DialogTrigger>
       <DialogContent className="max-h-[calc(100dvh-2rem)] overflow-y-auto sm:max-w-xl">
         <DialogHeader className="pr-6">
-          <DialogTitle>Recent deliveries</DialogTitle>
+          <DialogTitle>{label}</DialogTitle>
           <DialogDescription>
-            The latest accepted GitHub Actions reports for {connection.name}.
+            {buildkite
+              ? "The latest Buildkite dispatches and results"
+              : "The latest accepted GitHub Actions reports"}{" "}
+            for {connection.name}.
           </DialogDescription>
         </DialogHeader>
         {!request.error && (
@@ -70,10 +95,11 @@ export function IntegrationDeliveries({
             disabled={request.loading}
             onClick={request.retry}
           >
-            Refresh deliveries
+            {buildkite ? "Refresh builds" : "Refresh deliveries"}
           </Button>
         )}
-        <Result state={request} timingLabel="GitHub Actions deliveries">
+        <Failure message={mutation.error} />
+        <Result state={request} timingLabel={label}>
           {(items) =>
             items.length ? (
               <ul className="divide-y rounded-md border">
@@ -81,7 +107,10 @@ export function IntegrationDeliveries({
                   <li key={item.id} className="grid gap-2 p-3">
                     <div className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1">
                       <strong>
-                        Run #{item.run_number} · Attempt {item.attempt}
+                        {item.run_number
+                          ? `Run #${item.run_number}`
+                          : "Dispatch pending"}{" "}
+                        · Attempt {item.attempt}
                       </strong>
                       <time
                         className="text-xs text-muted-foreground"
@@ -114,12 +143,25 @@ export function IntegrationDeliveries({
                           {item.oid}
                         </Link>
                       </dd>
-                      <dt>Delivery ID</dt>
+                      <dt>{buildkite ? "Dispatch ID" : "Delivery ID"}</dt>
                       <dd className="break-all font-mono">{item.id}</dd>
                     </dl>
+                    {item.can_retry && !repo.archived && (
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        className="w-fit"
+                        disabled={mutation.pending}
+                        onClick={() => void rerun(item)}
+                      >
+                        Rerun check
+                      </Button>
+                    )}
                     {item.details_url && (
                       <a href={item.details_url} className="w-fit underline">
-                        Open GitHub Actions run
+                        {buildkite
+                          ? "Open Buildkite run"
+                          : "Open GitHub Actions run"}
                       </a>
                     )}
                   </li>
@@ -127,7 +169,7 @@ export function IntegrationDeliveries({
               </ul>
             ) : (
               <p className="text-muted-foreground">
-                No accepted deliveries yet.
+                {buildkite ? "No builds yet." : "No accepted deliveries yet."}
               </p>
             )
           }

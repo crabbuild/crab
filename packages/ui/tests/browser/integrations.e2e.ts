@@ -316,9 +316,7 @@ test("a workflow can be connected, required by a branch, rotated, and disconnect
     .getByRole("checkbox", { name: "Require conversation resolution" })
     .check();
   await page.getByRole("checkbox", { name: "Require linear history" }).check();
-  await page
-    .getByRole("button", { name: "Require a GitHub Actions workflow" })
-    .click();
+  await page.getByRole("button", { name: "Require a CI connection" }).click();
   await page.getByRole("checkbox", { name: "ci/test · workflow 456" }).check();
   await page.getByRole("button", { name: "Save changes" }).click();
   await expect(
@@ -371,10 +369,146 @@ test("a workflow can be connected, required by a branch, rotated, and disconnect
     page.getByText("Branch rules that require this workflow", { exact: false }),
   ).toBeVisible();
   await page.getByRole("button", { name: "Confirm disconnect" }).click();
-  await expect(page.getByText("No workflows connected.")).toBeVisible();
+  await expect(page.getByText("No CI connections.")).toBeVisible();
   await settings.getByRole("link", { name: "Branches" }).click();
   await page.getByRole("button", { name: "Edit main" }).click();
   await expect(
     page.getByRole("checkbox", { name: /Disconnected workflow/ }),
   ).toBeChecked();
+});
+
+test("a Buildkite pipeline exposes separate checkout and review credentials", async ({
+  page,
+}) => {
+  const { lifecycle } = await mockPullRequest(page);
+  const binding = "01900000-0000-7000-8000-000000000101";
+  let connection: Connection | undefined;
+  let retried = false;
+  const dispatch = "01900000-0000-7000-8000-000000000102";
+  await page.route(
+    (url) => url.pathname.endsWith("/deliveries"),
+    (route) =>
+      route.fulfill({
+        json: [
+          {
+            id: dispatch,
+            received_at_ms: 1770000000000,
+            oid: "a".repeat(40),
+            run_number: 14,
+            attempt: 1,
+            status: "completed",
+            conclusion: "failure",
+            details_url: "https://buildkite.com/example/crab-ci/builds/14",
+            updated_check: true,
+            can_retry: !retried,
+          },
+        ],
+      }),
+  );
+  await page.route(
+    (url) => url.pathname.endsWith(`/builds/${dispatch}/retry`),
+    (route) => {
+      expect(route.request().method()).toBe("POST");
+      expect(route.request().postDataJSON().request_id).toEqual(
+        expect.any(String),
+      );
+      retried = true;
+      return route.fulfill({ json: { queued: true } });
+    },
+  );
+  await page.route("**/api/session", (route) =>
+    route.fulfill({
+      json: {
+        authenticated: true,
+        mode: "local",
+        user: null,
+        csrf: "fixture-csrf",
+      },
+    }),
+  );
+  await page.route(
+    (url) => url.pathname === "/api/repos",
+    (route) =>
+      route.fulfill({
+        json: {
+          repositories: [
+            {
+              id: lifecycle.repositoryId,
+              owner: "team",
+              name: "project",
+              description: "",
+              can_admin: true,
+              access: "write",
+              archived: false,
+              protection_version: 0,
+              protected_branches: [],
+            },
+          ],
+        },
+      }),
+  );
+  await page.route(
+    (url) => url.pathname === "/api/repos/team/project/settings/integrations",
+    (route) => {
+      if (route.request().method() === "GET") {
+        return route.fulfill({
+          json: {
+            available: true,
+            buildkite: [{ id: binding, pipeline: "example/crab-ci" }],
+            items: connection ? [connection] : [],
+          },
+        });
+      }
+      const request = route.request().postDataJSON();
+      expect(request).toMatchObject({
+        kind: "connect_buildkite",
+        name: "Build",
+        installation: { binding, review: true },
+      });
+      connection = {
+        id: request.id,
+        name: request.name,
+        provider: "buildkite",
+        pipeline: "example/crab-ci",
+        buildkite_binding: binding,
+        review: true,
+        credential_version: request.id,
+        app_managed: false,
+        app_bound: false,
+        url: "",
+      };
+      return route.fulfill({
+        json: {
+          connection,
+          fetch_token: "fixture-buildkite-checkout",
+          review_token: "fixture-coderabbit-report",
+        },
+      });
+    },
+  );
+
+  await page.goto("/team/project/settings/integrations");
+  const form = page.getByRole("form", { name: "Connect Buildkite pipeline" });
+  await form.getByLabel("Pipeline").selectOption(binding);
+  await form.getByLabel("Check name").fill("Build");
+  await form.getByLabel("Publish advisory CodeRabbit reviews").check();
+  await form.getByRole("button", { name: "Connect pipeline" }).click();
+  await expect(page.getByLabel("Checkout token", { exact: true })).toHaveValue(
+    "fixture-buildkite-checkout",
+  );
+  await expect(page.getByLabel("CodeRabbit reporting token")).toHaveValue(
+    "fixture-coderabbit-report",
+  );
+  await expect(
+    page.getByText("example/crab-ci · CodeRabbit review"),
+  ).toBeVisible();
+  await page.getByRole("button", { name: "Recent builds for Build" }).click();
+  const history = page.getByRole("dialog", { name: "Recent builds" });
+  await expect(
+    history.getByRole("link", { name: "Open Buildkite run" }),
+  ).toHaveAttribute("href", "https://buildkite.com/example/crab-ci/builds/14");
+  await history.getByRole("button", { name: "Rerun check" }).click();
+  await expect(
+    history.getByRole("button", { name: "Rerun check" }),
+  ).toHaveCount(0);
 });

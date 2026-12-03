@@ -558,6 +558,85 @@ branch was rebased, fetch the current mirror branch before updating it with
 `--force-with-lease`.
 [GitHub push workflow trigger](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#push)
 
+## Connect Buildkite and CodeRabbit
+
+Buildkite runs on ready pull requests, including open PRs when a connection is
+first enabled. It also runs on active merge-queue candidates when the target
+branch requires the connection. Crab dispatches a pinned Buildkite control
+commit, and the trusted job fetches the exact Crab SHA over Git HTTP. A private
+PR does not need a copy on GitHub. Each provider result links to its build on
+the PR **Checks** tab. **Settings → Integrations → Recent builds** shows
+dispatch IDs and results.
+
+Use a private Buildkite pipeline whose control repository and pipeline
+configuration can be edited only by trusted maintainers. Give the server a
+Buildkite API token for the organization with `read_builds` and `write_builds`
+scopes. Store it in a private file mounted on each replica. Add the same
+binding to every serving replica and configure the same shared
+`auth.state_key_file` used for the other integrations:
+
+```toml
+[[buildkite]]
+id = "01900000-0000-7000-8000-000000000010"
+crab_repository = "01900000-0000-7000-8000-000000000001"
+organization = "example"
+pipeline = "crab-ci"
+pipeline_id = "01900000-0000-7000-8000-000000000020"
+branch = "main"
+commit = "013daa72080c3ab4c97781608257c9055ebf78f19"
+token_file = "/run/secrets/crab-buildkite-token"
+```
+
+Replace the IDs and pinned commit with the real binding, pipeline, and control
+repository values. Changing the pipeline identity or control revision requires
+reconnecting it before new results can satisfy policy. When using it as a
+required check, update the branch rule to select the new connection.
+
+In **Settings → Integrations**, select the pipeline, name the check, and
+optionally enable advisory CodeRabbit. Save the displayed checkout token as
+`CRAB_CI_READ_TOKEN` in the trusted Buildkite checkout environment. Configure
+`CRAB_ORIGIN` there as the canonical Crab HTTPS origin. Copy
+[`crab_ci.py`](../examples/buildkite/crab_ci.py) into your trusted control
+repository. The checkout command initializes a new directory and verifies the
+fetched SHA. Use the following in the trusted test step:
+
+```sh
+python3 crab_ci.py checkout crab-source
+unset CRAB_CI_READ_TOKEN
+# Execute your tests against crab-source in the pipeline's isolated test environment.
+# After the tests pass, the trusted wrapper records the SHA:
+buildkite-agent meta-data set crab-tested-sha "$(git -C crab-source rev-parse HEAD)"
+```
+
+Configure failing tests to stop the step before it records the SHA. Keep agent
+credentials and all checkout and review secrets out of the isolated process
+that executes PR code. For projects that require LFS or Crab file hydration,
+provide separate, read-only payload access. The scoped checkout serves Git
+objects.
+
+To enable CodeRabbit, save the displayed reporting token as
+`CRAB_REVIEW_TOKEN` and an Agentic API key as `CODERABBIT_API_KEY` in a separate
+trusted review step. Install a CodeRabbit CLI release with agent mode line
+ranges (0.9.0 or later). Set `CODERABBIT_REGION=eu` for an EU account. Run `python3 crab_ci.py review` in
+the control repository. The helper fetches the comparison, runs the CLI, and
+posts a bounded summary and file annotations. Set the review step to soft fail
+so an unavailable review does not change the required Buildkite result.
+The review runs on PR heads. The candidate build receives an empty review URL.
+Enabling the review sends the selected source changes to CodeRabbit.
+[CodeRabbit headless CLI](https://docs.coderabbit.ai/cli/headless-cli-integration)
+
+To require CI, select the connection under **Required CI connections** in the
+branch rule. A passed Buildkite result needs the expected pipeline, control
+revision, dispatch ID, and `crab-tested-sha`. The CodeRabbit result is advisory.
+Crab waits for active builds through the Buildkite API. If the create reply is
+lost, Crab looks up the dispatch metadata before deciding the outcome. The
+provider's create endpoint has no documented idempotency key. If the build
+cannot be recovered, the check requires attention and links its dispatch ID in
+the check details. Use **Rerun check** from **Recent builds** for a completed
+PR head that still matches its comparison. Rotating the connection credentials revokes older checkout
+and reporting access and starts fresh checks on the current targets.
+[Buildkite Builds API](https://buildkite.com/docs/apis/rest-api/builds)
+
 ## Evaluate required checks
 
 For each named Crab context, the latest commit status and latest Crab check run must
@@ -574,7 +653,7 @@ pending, disconnected, and missing workflow results block merge.
 | Status `pending`, or run `queued` or `in_progress` | Pending and blocks merge |
 | Status `success` | Success |
 | Named Crab check run conclusion `success`, `neutral`, or `skipped` | Success |
-| Required GitHub Actions workflow conclusion `success` | Success |
+| Required provider connection conclusion `success` | Success |
 | Missing, `failure`, `error`, or any other completed run conclusion | Unsuccessful and blocks merge |
 
 Each `merge_requirements.checks` entry retains the required name's summary fields

@@ -90,6 +90,7 @@ pub(crate) struct Server {
     /// The S3 listener's settings, when this server serves S3.
     pub(crate) s3: Option<crate::S3Config>,
     pub(crate) github_actions: Option<crate::api::GitHubActions>,
+    pub(crate) buildkite: crate::api::buildkite::Buildkite,
     pub(crate) webhook_sender: Option<webhooks::Sender>,
     pub(crate) email: Option<email::Sender>,
     pub(crate) git_import: Option<git_import::ImportContext>,
@@ -144,6 +145,7 @@ impl Server {
             auth: None,
             s3: None,
             github_actions: None,
+            buildkite: Default::default(),
             webhook_sender: None,
             email: None,
             git_import: None,
@@ -373,6 +375,7 @@ pub async fn serve(config: Config) -> Result<()> {
         webhook_signing_key,
         allow_private_webhook_http,
     )?);
+    let buildkite = crate::api::buildkite::Buildkite::load(&config.buildkite).await?;
     let github_actions = config
         .github_actions
         .as_ref()
@@ -545,6 +548,7 @@ pub async fn serve(config: Config) -> Result<()> {
         auth,
         s3: config.s3.clone(),
         github_actions,
+        buildkite,
         webhook_sender,
         email,
         git_import: Some(git_import::ImportContext::new(&config, public_address)),
@@ -634,6 +638,9 @@ pub async fn serve(config: Config) -> Result<()> {
                   background.spawn(crate::repository::code_index::run(server.clone()));
                   background.spawn(crate::api::datasets::run(server.clone()));
                   background.spawn(crate::api::auto_merge::run(server.clone()));
+                  if !server.buildkite.is_empty() {
+                      background.spawn(crate::api::buildkite::run(server.clone()));
+                  }
                   let attachments = server.clone();
                   background.spawn(async move { crate::api::discussion_attachments::sweep(attachments).await; Ok(()) });
                   let mentions = server.clone();

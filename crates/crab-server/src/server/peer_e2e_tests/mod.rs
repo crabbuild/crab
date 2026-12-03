@@ -84,6 +84,7 @@ impl Host {
             auth: None,
             downloads: None,
             github_actions: None,
+            buildkite: Default::default(),
             notification_email: None,
             outbound_webhooks: vec![],
             s3_gateway: None,

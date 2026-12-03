@@ -83,7 +83,7 @@ struct CheckAnnotation {
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
-struct CheckOutput {
+pub(super) struct CheckOutput {
     title: String,
     summary: String,
     text: Option<String>,
@@ -200,7 +200,7 @@ fn validate_state(status: CheckStatus, conclusion: Option<CheckConclusion>) -> R
     Ok(())
 }
 
-fn validate_output(output: &CheckOutput) -> Result<()> {
+pub(super) fn validate_output(output: &CheckOutput) -> Result<()> {
     validate_plain(
         &output.title,
         200,
@@ -281,7 +281,12 @@ fn run_view(run: &CheckRun) -> Value {
         "details_url":run.details_url,
         "output_title":run.output_title,
         "author":run.author.name,
-        "provider":if run.integration_id().is_some() { "github_actions" } else { "crab" },
+        "provider": match run.author.issuer.as_str() {
+            crate::cells::repository::integrations::buildkite::ISSUER => "buildkite",
+            crate::cells::repository::integrations::buildkite::REVIEW_ISSUER => "coderabbit",
+            _ if run.integration_id().is_some() => "github_actions",
+            _ => "crab",
+        },
         "integration_id":run.integration_id(),
         "version":run.version,
         "started_at":run.started_at,
@@ -591,7 +596,7 @@ async fn edit(
 
 impl CheckRun {
     pub(crate) fn integration_id(&self) -> Option<Uuid> {
-        crate::cells::repository::integrations::github_connection(
+        crate::cells::repository::integrations::check_connection(
             &self.author.issuer,
             &self.author.subject,
         )
@@ -671,7 +676,7 @@ fn report(
     }
 }
 
-fn output_record(output: CheckOutput) -> CheckOutputRecord {
+pub(super) fn output_record(output: CheckOutput) -> CheckOutputRecord {
     CheckOutputRecord {
         title: output.title,
         summary: output.summary,
