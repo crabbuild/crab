@@ -44,6 +44,19 @@ impl Browser {
         self.run(&["click", &option]).await;
     }
 
+    pub(crate) async fn choose_audit_action(&self, value: &str) {
+        let value = serde_json::to_string(value).unwrap();
+        let option = format!("[role=option][data-value={value}]");
+        self.run(&["wait", "#audit-action"]).await;
+        self.run(&["click", "#audit-action"]).await;
+        self.run(&["wait", &option]).await;
+        // Keyboard selection reaches options below the visible menu viewport.
+        self.run(&["focus", &option]).await;
+        self.run(&["press", "Enter"]).await;
+        let submitted = format!("document.querySelector('select[name=action]')?.value === {value}");
+        self.run(&["wait", "--fn", &submitted]).await;
+    }
+
     pub(crate) async fn run(&self, arguments: &[&str]) -> String {
         let output = tokio::time::timeout(
             Duration::from_secs(45),

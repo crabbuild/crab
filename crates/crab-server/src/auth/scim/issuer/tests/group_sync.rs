@@ -362,10 +362,7 @@ async fn native_browser_filters_and_exports_scim_team_sync_events() {
     let url = format!("{}/-/organizations/{org}?tab=audit", h.origin);
     browser.run(&["open", &url]).await;
     browser.sign_in().await;
-    browser.run(&["wait", "#audit-action"]).await;
-    browser
-        .run(&["select", "#audit-action", "team_group_sync"])
-        .await;
+    browser.choose_audit_action("team_group_sync").await;
     browser
         .run(&[
             "find",
@@ -377,7 +374,7 @@ async fn native_browser_filters_and_exports_scim_team_sync_events() {
             "--exact",
         ])
         .await;
-    browser.run(&["wait", "--fn", "location.search.includes('team_group_sync') && [...document.querySelectorAll('tbody tr')].some(row => row.innerText.includes('Identity provider group sync') && row.innerText.includes('SCIM') && row.innerText.includes('1 added or updated · 1 removed'))"]).await;
+    browser.run(&["wait", "--fn", "new URL(location.href).searchParams.get('action') === 'team_group_sync' && [...document.querySelectorAll('tbody tr')].some(row => row.innerText.includes('Identity provider group sync') && row.innerText.includes('SCIM') && row.innerText.includes('1 roster updates, 1 roster removals, 2 source changes; complete=true'))"]).await;
     browser
         .run(&[
             "find",
