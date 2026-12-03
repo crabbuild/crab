@@ -307,6 +307,18 @@ pub(in crate::cells) fn dispatch_mutation(
         webhooks::BulkRetry::ID => invoke_mutation::<webhooks::BulkRetry>(context, input),
         webhooks::sync::Reserve::ID => invoke_mutation::<webhooks::sync::Reserve>(context, input),
         webhooks::sync::Advance::ID => invoke_mutation::<webhooks::sync::Advance>(context, input),
+        integrations::buildkite::Claim::ID => {
+            invoke_mutation::<integrations::buildkite::Claim>(context, input)
+        }
+        integrations::buildkite::Save::ID => {
+            invoke_mutation::<integrations::buildkite::Save>(context, input)
+        }
+        integrations::buildkite::Retry::ID => {
+            invoke_mutation::<integrations::buildkite::Retry>(context, input)
+        }
+        integrations::buildkite::Review::ID => {
+            invoke_mutation::<integrations::buildkite::Review>(context, input)
+        }
         integrations::Edit::ID => invoke_mutation::<integrations::Edit>(context, input),
         integrations::Record::ID => invoke_mutation::<integrations::Record>(context, input),
         integrations::dispatches::Reserve::ID => {
@@ -622,6 +634,12 @@ pub(in crate::cells) fn dispatch_read(
         descriptions::Pending::ID => invoke_read::<descriptions::Pending>(context, input),
         commit_closures::OpenStateVersion::ID => {
             invoke_read::<commit_closures::OpenStateVersion>(context, input)
+        }
+        integrations::buildkite::Due::ID => {
+            invoke_read::<integrations::buildkite::Due>(context, input)
+        }
+        integrations::buildkite::Get::ID => {
+            invoke_read::<integrations::buildkite::Get>(context, input)
         }
         integrations::List::ID => invoke_read::<integrations::List>(context, input),
         integrations::dispatches::Get::ID => {

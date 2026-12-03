@@ -2,6 +2,7 @@ use super::*;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+pub(crate) mod buildkite;
 pub(crate) mod dispatches;
 
 const ISSUER: &str = "urn:crab:integration:github-actions";
@@ -9,10 +10,13 @@ const ACTIVE: &str = "ci/v1/connections";
 const MAX_CONNECTIONS: usize = 16;
 const DELIVERY_HISTORY_LIMIT: usize = 50;
 
-pub(crate) fn github_connection(issuer: &str, subject: &str) -> Option<Uuid> {
-    (issuer == ISSUER)
-        .then(|| Uuid::parse_str(subject).ok())
-        .flatten()
+pub(crate) fn check_connection(issuer: &str, subject: &str) -> Option<Uuid> {
+    matches!(
+        issuer,
+        ISSUER | buildkite::ISSUER | buildkite::REVIEW_ISSUER
+    )
+    .then(|| Uuid::parse_str(subject).ok())
+    .flatten()
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
@@ -22,6 +26,8 @@ pub(crate) struct Connection {
     pub name: String,
     pub github_repository: u64,
     pub workflow: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub buildkite: Option<buildkite::Installation>,
     pub credential: Uuid,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     app_managed: bool,
@@ -61,6 +67,11 @@ pub(crate) enum Change {
         workflow: u64,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         app_managed: bool,
+    },
+    ConnectBuildkite {
+        id: Uuid,
+        name: String,
+        installation: buildkite::Installation,
     },
     Dispatch {
         id: Uuid,
@@ -119,6 +130,7 @@ impl Mutation for Edit {
                     github_repository,
                     workflow,
                     credential: id,
+                    buildkite: None,
                     app_managed,
                     dispatch: None,
                 };
@@ -141,6 +153,44 @@ impl Mutation for Edit {
                 rows.push(new.clone());
                 Changed::Saved(new)
             }
+            Change::ConnectBuildkite {
+                id,
+                name,
+                installation,
+            } => {
+                checks::validate_name(&name)?;
+                let row = Connection {
+                    id,
+                    name,
+                    github_repository: 0,
+                    workflow: 0,
+                    credential: id,
+                    buildkite: Some(installation),
+                    app_managed: false,
+                    dispatch: None,
+                };
+                if let Some(current) = rows.iter().find(|current| current.id == id) {
+                    return Ok(if *current == row {
+                        Success(Changed::Saved(row))
+                    } else {
+                        Rejected(Changed::Conflict)
+                    });
+                }
+                if id.is_nil()
+                    || context.document::<bool>(&revoked(id))?.is_some()
+                    || rows.iter().any(|current| {
+                        current.buildkite.as_ref().map(|v| v.binding)
+                            == row.buildkite.as_ref().map(|v| v.binding)
+                    })
+                {
+                    return Ok(Rejected(Changed::Conflict));
+                }
+                if rows.len() >= MAX_CONNECTIONS {
+                    return Ok(Rejected(Changed::AtCapacity));
+                }
+                rows.push(row.clone());
+                Changed::Saved(row)
+            }
             Change::Dispatch {
                 id,
                 expected,
@@ -155,6 +205,9 @@ impl Mutation for Edit {
                 let Some(current) = rows.iter_mut().find(|row| row.id == id) else {
                     return Ok(Rejected(Changed::NotFound));
                 };
+                if current.buildkite.is_some() {
+                    return Ok(Rejected(Changed::Conflict));
+                }
                 if current.credential != expected {
                     return Ok(Rejected(Changed::Conflict));
                 }
@@ -298,6 +351,8 @@ pub(crate) struct DeliverySummary {
     pub conclusion: Option<u8>,
     pub details_url: Option<String>,
     pub updated_check: bool,
+    #[serde(default)]
+    pub can_retry: bool,
 }
 
 fn history_key(connection: Uuid) -> String {
@@ -366,15 +421,18 @@ pub(crate) struct RequiredConnection {
     pub id: Uuid,
     pub name: String,
     pub run: Option<checks::required::Run>,
+    #[serde(default)]
+    pub buildkite: bool,
 }
 
 pub(super) fn required_connections(
     context: &mut Transaction<'_>,
     oid: &str,
-    required: &[Uuid],
-    queued_candidate: bool,
+    input: &checks::required::Input,
+    candidate: bool,
     include_evidence: bool,
 ) -> crate::cells::Result<Vec<RequiredConnection>> {
+    let required = &input.connections;
     if required.is_empty() {
         return Ok(Vec::new());
     }
@@ -390,10 +448,33 @@ pub(super) fn required_connections(
         .into_iter()
         .filter(|row| required.contains(&row.id))
         .map(|row| {
+            if let Some(installation) = &row.buildkite {
+                let run = if input
+                    .enabled_buildkite
+                    .contains(&(installation.binding, installation.revision))
+                {
+                    buildkite::required_result(
+                        context,
+                        &row,
+                        input.pull,
+                        oid,
+                        candidate,
+                        include_evidence,
+                    )?
+                } else {
+                    None
+                };
+                return Ok(RequiredConnection {
+                    id: row.id,
+                    name: row.name,
+                    run,
+                    buildkite: true,
+                });
+            }
             let generation = row
                 .dispatch
                 .as_ref()
-                .filter(|_| queued_candidate)
+                .filter(|_| candidate && input.queued_candidate)
                 .map(|config| config.id);
             let run = if let Some(cursor) =
                 context.document::<Cursor>(&run_key(&row, oid, generation))?
@@ -410,7 +491,7 @@ pub(super) fn required_connections(
                     "Required workflow result is missing",
                 ))?;
                 if detail.run.version != cursor.version
-                    || github_connection(&detail.run.author.issuer, &detail.run.author.subject)
+                    || check_connection(&detail.run.author.issuer, &detail.run.author.subject)
                         != Some(row.id)
                 {
                     return Err(crate::cells::Error::Invalid(
@@ -428,6 +509,7 @@ pub(super) fn required_connections(
                 id: row.id,
                 name: row.name,
                 run,
+                buildkite: false,
             })
         })
         .collect()
@@ -458,7 +540,8 @@ impl Mutation for Record {
         let Some(connection) = connections(context)?.into_iter().find(|row| row.id == id) else {
             return Ok(Rejected(Reported::Revoked));
         };
-        if connection.credential != input.credential
+        if connection.buildkite.is_some()
+            || connection.credential != input.credential
             || connection.app_managed() != input.delivery.app_managed
             || connection.github_repository != input.github_repository
             || connection.workflow != input.workflow
@@ -537,6 +620,7 @@ impl Mutation for Record {
             conclusion: input.report.conclusion,
             details_url: input.report.details_url.clone(),
             updated_check: !stale,
+            can_retry: false,
         };
         if !stale {
             let cursor = Cursor {

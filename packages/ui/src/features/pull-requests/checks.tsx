@@ -17,6 +17,14 @@ import { Input } from "@/components/ui/input";
 import { short } from "@/lib/format";
 import { useState } from "react";
 
+function providerLabel(provider: string) {
+  return provider === "buildkite"
+    ? "Buildkite"
+    : provider === "coderabbit"
+      ? "CodeRabbit"
+      : "GitHub Actions";
+}
+
 type CheckStatus = "queued" | "in_progress" | "completed";
 type CheckConclusion =
   | "action_required"
@@ -60,7 +68,7 @@ interface CheckRun {
   details_url: string | null;
   output_title: string;
   author: string;
-  provider?: "crab" | "github_actions";
+  provider?: "crab" | "github_actions" | "buildkite" | "coderabbit";
   version: number;
   started_at: number | null;
   completed_at: number | null;
@@ -247,8 +255,8 @@ export function CheckRuns({
                       <span>
                         <strong>{run.name}</strong>
                         <small>{label(run)}</small>
-                        {run.provider === "github_actions" && (
-                          <small>GitHub Actions</small>
+                        {run.provider && run.provider !== "crab" && (
+                          <small>{providerLabel(run.provider)}</small>
                         )}
                       </span>
                     </Link>
@@ -361,8 +369,10 @@ function CheckRunDetail({
         <OutcomeIcon {...run} />
         <div>
           <h3>{run.name}</h3>
-          {run.provider === "github_actions" && (
-            <p className="text-sm font-medium">Provider · GitHub Actions</p>
+          {run.provider && run.provider !== "crab" && (
+            <p className="text-sm font-medium">
+              Provider · {providerLabel(run.provider)}
+            </p>
           )}
           <p className="muted">
             {label(run)} for <code>{short(run.head_sha)}</code> · reported by{" "}

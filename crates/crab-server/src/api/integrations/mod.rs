@@ -25,6 +25,7 @@ use crate::{
     server::Server,
 };
 
+pub(crate) mod buildkite;
 pub(super) mod dispatch;
 mod github;
 mod outbound;
@@ -34,7 +35,9 @@ mod webhook;
 pub(crate) use dispatch::ci_git_path;
 pub(crate) use github::GitHubActions;
 
-pub(crate) use webhook::webhook_path;
+pub(crate) fn webhook_path(method: &axum::http::Method, path: &str) -> bool {
+    webhook::webhook_path(method, path) || buildkite::machine_path(method, path)
+}
 use webhook::{APP_WEBHOOK, WorkflowRun, one_header};
 
 const FORK_MIRROR_PREFIX: &str = "crab/pulls/";
@@ -50,8 +53,13 @@ pub(super) fn routes(server: Arc<Server>) -> Router<Arc<Server>> {
             "/api/repos/{owner}/{name}/settings/integrations/{connection}/deliveries",
             get(delivery_history),
         )
+        .route(
+            "/api/repos/{owner}/{name}/settings/integrations/{connection}/builds/{run}/retry",
+            axum::routing::post(buildkite::retry).layer(DefaultBodyLimit::max(2048)),
+        )
         .merge(webhook::routes())
         .merge(dispatch::routes())
+        .merge(buildkite::routes())
         .merge(outbound::routes())
         .route_layer(middleware::from_fn_with_state(server, app::admit))
 }
@@ -84,7 +92,7 @@ pub(super) async fn candidate_mirror_ref(
         && !connections(server, repo)
             .await?
             .iter()
-            .any(|row| row.dispatch.is_none())
+            .any(|row| row.dispatch.is_none() && row.buildkite.is_none())
     {
         return Ok(None);
     }
@@ -99,7 +107,12 @@ async fn mirror_ref(
     number: u64,
     prefix: &str,
 ) -> Result<Option<String>> {
-    if shared_key(server).is_none() || connections(server, repo).await?.is_empty() {
+    if shared_key(server).is_none()
+        || connections(server, repo)
+            .await?
+            .iter()
+            .all(|row| row.buildkite.is_some())
+    {
         return Ok(None);
     }
     Ok(Some(format!("refs/heads/{prefix}{}/{number}", repo.id)))
@@ -131,6 +144,14 @@ fn view(server: &Server, repo: &Repository, connection: &stored::Connection) -> 
         .as_ref()
         .map(|auth| auth.origin())
         .unwrap_or_default();
+    if let Some(installation) = &connection.buildkite {
+        let label = server.buildkite.label(repo.id, installation);
+        return json!({
+            "id": connection.id, "name":connection.name, "provider":"buildkite",
+            "pipeline":label, "buildkite_binding":installation.binding, "app_managed":false, "app_bound":false, "url":"",
+            "credential_version": connection.credential, "review":installation.review,
+        });
+    }
     let managed = connection.app_managed();
     let path = if managed {
         APP_WEBHOOK.into()
@@ -138,7 +159,7 @@ fn view(server: &Server, repo: &Repository, connection: &stored::Connection) -> 
         format!("/webhooks/github-actions/{}/{}", repo.id, connection.id)
     };
     json!({
-        "id":connection.id, "name":connection.name, "github_repository":connection.github_repository,
+        "id":connection.id, "name":connection.name, "provider":"github_actions", "github_repository":connection.github_repository,
         "workflow":connection.workflow, "credential_version":connection.credential,
         "dispatch":connection.dispatch,
         "app_managed": managed,
@@ -166,7 +187,7 @@ async fn settings(
         .map(|row| view(&server, &repo, row))
         .collect::<Vec<_>>();
     Ok(Json(
-        json!({"available": shared_key(&server).is_some(), "items": items}),
+        json!({"available": shared_key(&server).is_some(), "items": items, "buildkite":server.buildkite.options(repo.id)}),
     ))
 }
 
@@ -181,6 +202,8 @@ struct DeliveryView {
     conclusion: Option<CheckConclusion>,
     details_url: Option<String>,
     updated_check: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    can_retry: bool,
 }
 
 async fn delivery_history(
@@ -216,6 +239,7 @@ async fn delivery_history(
                 conclusion: row.conclusion.map(check_conclusion).transpose()?,
                 details_url: row.details_url,
                 updated_check: row.updated_check,
+                can_retry: row.can_retry,
             })
         })
         .collect::<Result<_>>()?;
@@ -263,6 +287,14 @@ async fn edit(
     {
         *app_managed = app_bound(&server, repo.id, *github_repository, *workflow);
     }
+    if let stored::Change::ConnectBuildkite { installation, .. } = &mut change {
+        installation.revision = server
+            .buildkite
+            .revision(repo.id, installation.binding)
+            .ok_or(Error::Invalid(
+                "The server operator must authorize this Buildkite pipeline",
+            ))?;
+    }
     let dispatch_edit = matches!(&change, stored::Change::Dispatch { .. });
     if let stored::Change::Dispatch {
         id,
@@ -298,6 +330,13 @@ async fn edit(
     match outcome {
         stored::Changed::Saved(row) => {
             let key = key.ok_or(Error::CellContract("CI credential root is missing"))?;
+            if row.buildkite.is_some() {
+                let (checkout, review) = buildkite::credentials(key, repo.id, &row)?;
+                return Ok(Json(json!({
+                    "connection":view(&server, &repo, &row),
+                    "fetch_token":checkout, "review_token":review,
+                })));
+            }
             let fetch_token = dispatch::fetch_secret(key, repo.id, &row)?;
             let mut result = json!({"connection":view(&server, &repo, &row)});
             if let Some(token) = fetch_token {

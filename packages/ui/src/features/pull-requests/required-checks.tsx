@@ -121,14 +121,18 @@ export function RequiredChecks({
             : [check]
           ).map((report) => {
             const provider =
-              report.provider === "github_actions"
-                ? "Required provider · GitHub Actions"
-                : report.provider === "crab_status_or_check_run" ||
-                    (report.state === null && !report.provider)
-                  ? "Expected source · Crab commit status or check run"
-                  : report.provider === "crab_check_run" || report.run_id
-                    ? "Crab check run"
-                    : "Crab commit status";
+              report.provider === "integration"
+                ? "Required provider"
+                : report.provider === "buildkite"
+                  ? "Expected source · Buildkite pipeline"
+                  : report.provider === "github_actions"
+                    ? "Required provider · GitHub Actions"
+                    : report.provider === "crab_status_or_check_run" ||
+                        (report.state === null && !report.provider)
+                      ? "Expected source · Crab commit status or check run"
+                      : report.provider === "crab_check_run" || report.run_id
+                        ? "Crab check run"
+                        : "Crab commit status";
             const CheckIcon =
               report.state === "success"
                 ? CheckCircleFillIcon

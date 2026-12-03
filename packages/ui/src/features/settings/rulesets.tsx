@@ -811,7 +811,7 @@ function RulesetForm({
               </p>
             )}
             {workflowsError && (
-              <p role="status">GitHub Actions workflows could not be loaded.</p>
+              <p role="status">CI connections could not be loaded.</p>
             )}
             {[
               ...(workflows ?? []),

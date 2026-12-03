@@ -104,6 +104,7 @@ fn healthcheck_uses_the_stable_tls_name_against_the_local_listener() {
         auth: None,
         downloads: None,
         github_actions: None,
+        buildkite: Default::default(),
         notification_email: None,
         outbound_webhooks: vec![],
         s3_gateway: None,

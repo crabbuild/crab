@@ -130,15 +130,17 @@ pub(super) async fn reconcile(
                 Ok(())
             };
         }
+        let required: Vec<_> = checks
+            .iter()
+            .filter_map(|check| check.integration)
+            .collect();
+        crate::api::buildkite::candidate(server, repo, pull.number, &commit, &required).await?;
         crate::api::integrations::dispatch::start_required(
             server,
             repo,
             pull.number,
             &commit,
-            checks
-                .iter()
-                .filter_map(|check| check.integration)
-                .collect(),
+            required,
             &cancel,
         )
         .await?;
