@@ -15,10 +15,14 @@ use crate::cells::{
 #[derive(Deserialize, Serialize)]
 pub(crate) struct Input {
     pub head: String,
+    #[serde(default)]
+    pub pull: u64,
     pub candidate: Option<String>,
     pub contexts: Vec<String>,
     pub connections: Vec<Uuid>,
     pub queued_candidate: bool,
+    #[serde(default)]
+    pub enabled_buildkite: Vec<(Uuid, [u8; 32])>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -111,27 +115,11 @@ impl Read for Get {
         // never passed together, including reports for a tested candidate.
         // The candidate view shows candidate evidence. Keep only decision fields
         // for the head in that read so valid long reports fit the reply limit.
-        let head = reports(
-            context,
-            &input.head,
-            &names,
-            &input.connections,
-            false,
-            input.candidate.is_none(),
-        )?;
+        let head = reports(context, &input, &input.head, &names, false)?;
         let candidate = input
             .candidate
             .as_deref()
-            .map(|oid| {
-                reports(
-                    context,
-                    oid,
-                    &names,
-                    &input.connections,
-                    input.queued_candidate,
-                    true,
-                )
-            })
+            .map(|oid| reports(context, &input, oid, &names, true))
             .transpose()?;
         Ok(Snapshot { head, candidate })
     }
@@ -139,12 +127,12 @@ impl Read for Get {
 
 fn reports(
     context: &mut Transaction<'_>,
+    input: &Input,
     oid: &str,
     names: &HashSet<String>,
-    connections: &[Uuid],
-    queued_candidate: bool,
-    include_evidence: bool,
+    candidate: bool,
 ) -> Result<Reports> {
+    let include_evidence = candidate || input.candidate.is_none();
     validate_commit(oid)?;
     let (statuses, runs) = if names.is_empty() {
         (Vec::new(), Vec::new())
@@ -169,7 +157,7 @@ fn reports(
         .into_iter()
         .filter(|run| {
             let name = run.name.to_lowercase();
-            integrations::github_connection(&run.author.issuer, &run.author.subject).is_none()
+            integrations::check_connection(&run.author.issuer, &run.author.subject).is_none()
                 && names.contains(&name)
                 && seen.insert(name)
         })
@@ -183,8 +171,8 @@ fn reports(
         connections: integrations::required_connections(
             context,
             oid,
-            connections,
-            queued_candidate,
+            input,
+            candidate,
             include_evidence,
         )?,
     })

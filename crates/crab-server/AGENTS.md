@@ -227,6 +227,13 @@ checkout. The operator App webhook authenticates before resolving an exact
 installation/repository/workflow binding. The Repository Cell keeps standalone
 and App results separate so a signing authority change requires a new result. Dispatch reservations and run binding live in
 `cells/repository/integrations/dispatches.rs`.
+The Buildkite integration uses the same native check owner and required
+connection policy. `api/integrations/buildkite/` verifies the configured
+provider pipeline, reconciles durable dispatch reservations and serves
+current-run Git and review scopes. `cells/repository/integrations/buildkite.rs`
+owns the lease, provider result, credentials revision, and advisory check
+receipt. A passing result identifies both the trusted control revision and
+the exact Crab checkout. CodeRabbit cannot supply a required CI result.
 `cells/repository/webhooks.rs` owns destination-bound subscriptions, leased
 deliveries, and bounded completed history. `webhooks/events.rs` owns typed
 event operations, `webhooks/catalog.rs` supplies the UI and validation catalog,

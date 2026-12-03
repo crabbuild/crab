@@ -45,6 +45,8 @@ export interface RequiredCheckReport {
   conclusion?: string | null;
   provider?:
     | "github_actions"
+    | "buildkite"
+    | "integration"
     | "crab_check_run"
     | "crab_status"
     | "crab_status_or_check_run";

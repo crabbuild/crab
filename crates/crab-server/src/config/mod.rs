@@ -23,6 +23,8 @@ pub struct Config {
     pub auth: Option<OidcConfig>,
     pub downloads: Option<DownloadConfig>,
     pub github_actions: Option<GitHubActionsConfig>,
+    #[serde(default)]
+    pub buildkite: Vec<BuildkiteBinding>,
     pub notification_email: Option<NotificationEmailConfig>,
     #[serde(default)]
     pub outbound_webhooks: Vec<WebhookDestination>,
@@ -64,6 +66,20 @@ pub struct WebhookDestination {
 pub struct NotificationEmailConfig {
     pub from: String,
     pub api_key_file: PathBuf,
+}
+
+/// One trusted Buildkite pipeline available to a repository administrator.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BuildkiteBinding {
+    pub id: uuid::Uuid,
+    pub crab_repository: uuid::Uuid,
+    pub organization: String,
+    pub pipeline: String,
+    pub pipeline_id: uuid::Uuid,
+    pub branch: String,
+    pub commit: String,
+    pub token_file: PathBuf,
 }
 
 /// Credentials and route bindings for the operator-managed GitHub App.
@@ -330,6 +346,46 @@ impl Config {
             {
                 return Err(Error::Config(
                     "outbound webhooks require a shared auth state key and up to 20 distinct HTTPS receivers without credentials, query, or fragment per repository",
+                ));
+            }
+        }
+        if !self.buildkite.is_empty() {
+            let mut bindings = HashSet::new();
+            if self
+                .auth
+                .as_ref()
+                .is_none_or(|auth| auth.state_key_file.is_none())
+                || !self.buildkite.iter().all(|binding| {
+                    !binding.id.is_nil()
+                        && bindings.insert(binding.id)
+                        && !binding.crab_repository.is_nil()
+                        && !binding.pipeline_id.is_nil()
+                        && [&binding.organization, &binding.pipeline]
+                            .into_iter()
+                            .all(|name| {
+                                !name.is_empty()
+                                    && name.len() <= 100
+                                    && name
+                                        .bytes()
+                                        .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+                            })
+                        && binding.branch.len() <= 255
+                        && crab_git::validate_push_refname(&format!(
+                            "refs/heads/{}",
+                            binding.branch
+                        ))
+                        .is_ok()
+                        && binding.commit.len() == 40
+                        && binding
+                            .commit
+                            .bytes()
+                            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+                        && binding.commit.bytes().any(|byte| byte != b'0')
+                        && !binding.token_file.as_os_str().is_empty()
+                })
+            {
+                return Err(Error::Config(
+                    "Buildkite requires a shared auth state key and unique, exact pipeline bindings",
                 ));
             }
         }

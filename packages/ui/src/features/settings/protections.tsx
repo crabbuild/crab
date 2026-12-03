@@ -243,14 +243,22 @@ export function BranchProtectionSettings({
                           {check}
                         </Badge>
                       ))}
-                      {rule.required_integrations?.map((id) => (
-                        <Badge variant="outline" key={id}>
-                          GitHub Actions ·{" "}
-                          {connections.data?.items.find(
-                            (item) => item.id === id,
-                          )?.name ?? "Workflow"}
-                        </Badge>
-                      ))}
+                      {rule.required_integrations?.map((id) => {
+                        const connection = connections.data?.items.find(
+                          (item) => item.id === id,
+                        );
+                        const provider =
+                          connection?.provider === "buildkite"
+                            ? "Buildkite"
+                            : "GitHub Actions";
+                        return (
+                          <Badge variant="outline" key={id}>
+                            {connection
+                              ? `${provider} · ${connection.name}`
+                              : "Required CI connection"}
+                          </Badge>
+                        );
+                      })}
                     </div>
                   )}
                 </div>
@@ -460,14 +468,14 @@ export function BranchProtectionSettings({
             {chooseIntegrations ? (
               <fieldset className="grid gap-2 rounded-md border p-3">
                 <legend className="text-sm font-semibold">
-                  Required GitHub Actions workflows
+                  Required CI connections
                 </legend>
                 <Result state={connections} timingLabel="Available workflows">
                   {({ items, available }) => (
                     <>
                       {!available && (
                         <p className="settings-help-inline">
-                          GitHub Actions is unavailable on this server.
+                          CI connections are unavailable on this server.
                         </p>
                       )}
                       {items.map((item) => (
@@ -489,7 +497,10 @@ export function BranchProtectionSettings({
                               )
                             }
                           />
-                          {item.name} · workflow {item.workflow}
+                          {item.name} ·{" "}
+                          {item.provider === "buildkite"
+                            ? "Buildkite"
+                            : `workflow ${item.workflow}`}
                         </label>
                       ))}
                       {integrations
@@ -521,7 +532,7 @@ export function BranchProtectionSettings({
                               section: "integrations",
                             })}
                           >
-                            Connect a GitHub Actions workflow
+                            Connect a CI provider
                           </Link>
                         </p>
                       )}
@@ -536,7 +547,7 @@ export function BranchProtectionSettings({
                 size="sm"
                 onClick={() => setChooseIntegrations(true)}
               >
-                Require a GitHub Actions workflow
+                Require a CI connection
               </Button>
             )}
             {error && (
