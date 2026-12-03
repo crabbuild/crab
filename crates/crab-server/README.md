@@ -733,8 +733,9 @@ SCIM Snapshot format2 commits one deletion delta with the false-to-true desired
 User tombstone, including an already-inactive User. Its qualified private target,
 resource UUID and deleted resource version are attributed to provisioning; this
 adds no account activity transition. Stale If-Match and duplicate404 behavior is
-unchanged. Every undeleted User reserves a future deletion event and version;
-recreating the same resource UUID waits for the previous exact audit ACK.
+unchanged. Every undeleted User reserves a future deletion event and version, retaining
+queued requirements and actor/proof checkpoint space until the admitted work
+finishes; recreating the same resource UUID waits for the previous exact audit ACK.
 
 Stop old provisioning writers and back up the whole root plus external keys,
 then run `provisioning status` and `provisioning prepare` through private mTLS

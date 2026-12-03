@@ -1,5 +1,6 @@
 use super::*;
 mod deletion;
+mod deletion_capacity;
 mod group_sync;
 mod provider;
 mod status;

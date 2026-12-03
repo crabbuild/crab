@@ -160,22 +160,61 @@ impl Snapshot {
         let mut users = encoded(&self.users, SECTION_BYTES)?;
         let mut groups = encoded(&self.groups, SECTION_BYTES)?;
         for (id, row) in &self.users {
-            if !row.resource.deleted {
-                if row.resource.version == u64::MAX {
-                    return Err(Error::capacity());
-                }
+            if !row.resource.deleted || row.work.is_some() || row.negative.is_some() {
                 let mut future = row.clone();
-                future.resource.version = u64::MAX;
-                future.resource.deleted = true;
-                // timestamp() emits UTC Rfc3339: four year digits and at most
-                // nine fractional digits. Reserve that longest successful value.
-                future.resource.updated = "9999-12-31T23:59:59.999999999Z".into();
-                let mut deletion =
-                    audit::PendingDeletion::reserved(&self.issuer, &future.resource)?;
-                // This is only a size reservation: each byte of the actual
-                // canonical digest may require three JSON digits.
-                deletion.digest = [u8::MAX; 32];
-                future.deletion = Some(deletion);
+                if !row.resource.deleted {
+                    if row.resource.version == u64::MAX {
+                        return Err(Error::capacity());
+                    }
+                    future.resource.version = u64::MAX;
+                    future.resource.deleted = true;
+                    // timestamp() emits UTC Rfc3339: four year digits and at most
+                    // nine fractional digits. Reserve its longest successful value.
+                    future.resource.updated = "9999-12-31T23:59:59.999999999Z".into();
+                    let mut deletion =
+                        audit::PendingDeletion::reserved(&self.issuer, &future.resource)?;
+                    // Only a size reservation: every actual digest byte may
+                    // require three JSON digits.
+                    deletion.digest = [u8::MAX; 32];
+                    future.deletion = Some(deletion);
+                    if !row.resource.profile.active {
+                        let work = UserWork {
+                            version: u64::MAX,
+                            active: false,
+                            groups: BTreeMap::new(),
+                        };
+                        if future.work.is_none() {
+                            future.work = Some(work);
+                        } else if future.negative.is_none() {
+                            future.negative = Some(work);
+                        } else {
+                            // The existing negative must settle before DELETE.
+                            // Retain both old requirement maps; their maximum
+                            // widths also cover its later promotion plus DELETE.
+                            if let Some(work) = &mut future.work {
+                                work.version = u64::MAX - 1;
+                                work.active = false;
+                            }
+                            if let Some(work) = &mut future.negative {
+                                work.version = u64::MAX;
+                            }
+                        }
+                    }
+                }
+                if (!row.resource.profile.active || row.resource.deleted)
+                    && (future.work.is_some() || future.negative.is_some())
+                {
+                    // advance_user may still record an actor and either proof.
+                    // Coverage has the largest encoding. Keep the remaining
+                    // headroom after DELETE until that admitted work clears.
+                    future.actor = Some(Uuid::max());
+                    future.fence = Some(ManagedProof::InactiveCoverage {
+                        id: row.resource.id,
+                        requested_version: u64::MAX - 1,
+                        applied_version: u64::MAX,
+                        account_revision: u64::MAX,
+                    });
+                }
                 let growth =
                     encoded(&future, SECTION_BYTES)?.saturating_sub(encoded(row, SECTION_BYTES)?);
                 add(&mut users, growth, SECTION_BYTES)?;
@@ -196,7 +235,8 @@ impl Snapshot {
                     groups: requirements,
                 };
                 // This slot exists before an active lifecycle can be admitted.
-                // Conversion to inactive consumes it rather than competing for space.
+                // Its 256-byte padding covers at most 222 bytes of actor/proof
+                // growth; inactive/deleted work retains its concrete remainder.
                 add(
                     &mut users,
                     encoded(&negative, SECTION_BYTES)? + 256,
