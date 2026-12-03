@@ -47,6 +47,9 @@ export interface DiffReviewState {
   threads: InlineDiffThread[];
   target?: DiffTarget;
   isViewed?: (file: Change) => boolean;
+  viewedVersion?: string;
+  markViewed?: (file: Change, viewed: boolean) => Promise<boolean>;
+  viewedPending?: boolean;
   onLineSelected: (file: Change, range: SelectedLineRange | null) => void;
   onThreadSelected: (thread: InlineDiffThread) => void;
   selections?: DiffSelection[];

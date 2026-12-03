@@ -174,8 +174,8 @@ test("pull conversations share stable profile links across comments, reviews and
     comment.getByRole("link", { name: profile.handle, exact: true }),
   ).toHaveAttribute("href", `/-/users/${id}`);
   await page.getByRole("link", { name: "Files changed", exact: true }).click();
-  await page.getByRole("button", { name: "Open review thread #1" }).click();
-  const thread = page.locator(".review-thread-card");
+  const thread = page.locator(".diff-panel .review-thread-card");
+  await expect(thread).toBeVisible();
   await expect(thread.locator(".review-thread-author-line")).toContainText(
     "Bob left a review comment",
   );
@@ -204,7 +204,7 @@ test("pull conversations share stable profile links across comments, reviews and
   profile.handle = "renamed-alice";
   profile.name = "Renamed Alice";
   await page.reload();
-  await page.getByRole("button", { name: "Open review thread #1" }).click();
+  await expect(thread).toBeVisible();
   await expect(
     thread
       .locator(".review-reply")

@@ -47,6 +47,7 @@ import {
 } from "./editor-suggestions";
 import { DiscussionCsrf, DiscussionRepository } from "./repository-context";
 import { EditorAttachments, useEditorAttachments } from "./editor-attachments";
+import { cn } from "@/lib/utils";
 
 const MARKDOWN_TOOLS = [
   [
@@ -108,6 +109,12 @@ export function Editor({
   hint,
   attachments = true,
   attachmentDraft,
+  rows = 8,
+  placeholder = "Add context, ask a question, or share an update…",
+  compact = false,
+  collapsed = false,
+  onExpand,
+  toolbarStart,
   ref,
 }: {
   id: string;
@@ -120,6 +127,12 @@ export function Editor({
   hint?: ReactNode;
   attachments?: boolean;
   attachmentDraft?: AttachmentDraft;
+  rows?: number;
+  placeholder?: string;
+  compact?: boolean;
+  collapsed?: boolean;
+  onExpand?: () => void;
+  toolbarStart?: ReactNode;
   ref?: Ref<HTMLTextAreaElement>;
 }) {
   const [preview, setPreview] = useState(false);
@@ -316,14 +329,18 @@ export function Editor({
 
   return (
     <Tabs
-      className="discussion-editor gap-0"
-      value={preview ? "preview" : "write"}
+      className={cn(
+        "discussion-editor gap-0",
+        compact && "editor-compact",
+        collapsed && "editor-collapsed",
+      )}
+      value={preview && !collapsed ? "preview" : "write"}
       onValueChange={(value) => {
         closeMenu();
         setPreview(value === "preview");
       }}
     >
-      <div className="editor-header">
+      <div className="editor-header" hidden={collapsed}>
         <TabsList variant="editor" aria-label={`${label} mode`}>
           <TabsTrigger value="write">Write</TabsTrigger>
           <TabsTrigger value="preview">Preview</TabsTrigger>
@@ -335,6 +352,12 @@ export function Editor({
           aria-hidden={preview}
           inert={preview}
         >
+          {toolbarStart && (
+            <span className="editor-tool-group">
+              {toolbarStart}
+              <Separator orientation="vertical" className="mx-1" />
+            </span>
+          )}
           {MARKDOWN_TOOLS.map((group, groupIndex) => (
             <span className="editor-tool-group" key={group[0].format}>
               {groupIndex > 0 && (
@@ -376,14 +399,19 @@ export function Editor({
           ))}
         </div>
       </div>
-      <TabsContent value="preview" className="editor-preview" tabIndex={0}>
+      <TabsContent
+        value="preview"
+        className="editor-preview"
+        tabIndex={0}
+        hidden={collapsed || !preview}
+      >
         <DiscussionMarkdown>{value}</DiscussionMarkdown>
       </TabsContent>
       <TabsContent
         value="write"
         className="editor-write"
         forceMount
-        hidden={preview}
+        hidden={preview && !collapsed}
       >
         <FieldGroup>
           <Field data-disabled={disabled} className="editor-input">
@@ -406,8 +434,15 @@ export function Editor({
                 id={id}
                 value={value}
                 onChange={(event) => {
+                  if (collapsed) onExpand?.();
                   onChange(event.currentTarget.value);
                   updateMenu(event.currentTarget);
+                }}
+                onFocus={() => {
+                  if (collapsed) {
+                    setPreview(false);
+                    onExpand?.();
+                  }
                 }}
                 onSelect={(event) => updateMenu(event.currentTarget)}
                 onBlur={closeMenu}
@@ -461,8 +496,8 @@ export function Editor({
                 disabled={disabled}
                 required={required}
                 maxLength={65_536}
-                rows={8}
-                placeholder="Add context, ask a question, or share an update…"
+                rows={collapsed ? 1 : rows}
+                placeholder={placeholder}
                 onKeyDown={formatShortcut}
               />
               <PopoverAnchor asChild>
@@ -501,13 +536,13 @@ export function Editor({
           </Field>
         </FieldGroup>
       </TabsContent>
-      {canAttach && (
+      {canAttach && !collapsed && (
         <EditorAttachments
           controller={uploads}
           disabled={disabled || preview}
         />
       )}
-      <p id={`${id}-help`} className="editor-help">
+      <p id={`${id}-help`} className="editor-help" hidden={collapsed}>
         <span>
           Markdown supported. External images appear as links.
           {hint && <> {hint}</>}

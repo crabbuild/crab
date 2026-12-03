@@ -75,4 +75,5 @@ export const diffColors = {
   "--diffs-addition-color-override": "var(--success)",
   "--diffs-deletion-color-override": "var(--destructive)",
   "--diffs-modified-color-override": "var(--info)",
+  "--diffs-bg-selection-override": "light-dark(#fde68a, #92400e)",
 } as CSSProperties;

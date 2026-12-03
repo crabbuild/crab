@@ -73,18 +73,36 @@ export function ChangeTree({
   fileSummariesRef.current = fileSummaries;
   const partial = useRef(review?.fileSummaryPartial);
   partial.current = review?.fileSummaryPartial;
+  const isViewedRef = useRef(review?.isViewed);
+  isViewedRef.current = review?.isViewed;
   const syncingSelection = useRef(false);
   const renderRowDecoration = useRef(
     ({ item }: FileTreeRowDecorationContext) => {
       if (item.kind !== "file") return null;
       const change = pathsRef.current.get(item.path);
+      const viewed = Boolean(change && isViewedRef.current?.(change));
       const stats = fileSummariesRef.current.get(change?.path_hex ?? "");
-      if (!stats || stats.total === 0) return null;
-      const count = `${stats.total} ${stats.total === 1 ? "thread" : "threads"}`;
-      const label = partial.current ? `${count} loaded` : count;
+      const threadCount = stats && stats.total > 0 ? String(stats.total) : null;
+      const count =
+        stats && stats.total > 0
+          ? `${stats.total} ${stats.total === 1 ? "thread" : "threads"}`
+          : null;
+      const label = count && partial.current ? `${count} loaded` : count;
+      if (!viewed && !threadCount) return null;
+      const titleParts: string[] = [];
+      if (viewed) titleParts.push("Viewed");
+      if (label && stats) {
+        titleParts.push(
+          `${label}; ${stats.open} open, ${stats.resolved} resolved${stats.outdated ? `, ${stats.outdated} outdated` : ""}`,
+        );
+      }
       return {
-        text: label,
-        title: `${label}; ${stats.open} open, ${stats.resolved} resolved${stats.outdated ? `, ${stats.outdated} outdated` : ""}`,
+        text: viewed
+          ? threadCount
+            ? `✓ · ${threadCount}`
+            : "✓"
+          : threadCount!,
+        title: titleParts.join(" · "),
       };
     },
   ).current;
@@ -100,13 +118,48 @@ export function ChangeTree({
     fileTreeSearchMode: "hide-non-matches",
     searchBlurBehavior: "retain",
     renderRowDecoration,
+    // Mirror RepositoryTree's directory styling so changed files show both the
+    // disclosure chevron and blue folder icon with an active left indicator bar.
     unsafeCSS: `
-      [data-file-tree-search-container] { display: none; }
+      [data-file-tree-search-container] {
+        display: none;
+      }
+      [data-file-tree-virtualized-scroll] {
+        overscroll-behavior: contain;
+      }
+      [data-type="item"][data-item-selected="true"]::after {
+        background: var(--info);
+        border-radius: 2px;
+        content: "";
+        inset-block: 4px;
+        inset-inline-start: calc(-0.5 * var(--trees-padding-inline));
+        position: absolute;
+        width: 4px;
+      }
+      [data-type="item"][data-item-selected="true"] > [data-item-section="icon"] {
+        color: var(--trees-fg-muted);
+      }
+      [data-type="item"][data-item-type="folder"] > [data-item-section="content"] {
+        align-items: center;
+        display: flex;
+        gap: 8px;
+      }
+      [data-type="item"][data-item-type="folder"] > [data-item-section="content"]::before {
+        background: var(--trees-icon-blue);
+        content: "";
+        flex: 0 0 16px;
+        height: 16px;
+        -webkit-mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath d='M1.75 1A1.75 1.75 0 0 0 0 2.75v10.5C0 14.216.784 15 1.75 15h12.5A1.75 1.75 0 0 0 16 13.25v-8.5A1.75 1.75 0 0 0 14.25 3H7.5a.25.25 0 0 1-.2-.1l-.9-1.2C6.07 1.26 5.55 1 5 1H1.75Z'/%3E%3C/svg%3E") center / 16px 16px no-repeat;
+        mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath d='M1.75 1A1.75 1.75 0 0 0 0 2.75v10.5C0 14.216.784 15 1.75 15h12.5A1.75 1.75 0 0 0 16 13.25v-8.5A1.75 1.75 0 0 0 14.25 3H7.5a.25.25 0 0 1-.2-.1l-.9-1.2C6.07 1.26 5.55 1 5 1H1.75Z'/%3E%3C/svg%3E") center / 16px 16px no-repeat;
+        width: 16px;
+      }
       [data-item-section="decoration"] {
         color: var(--trees-fg);
+        flex-shrink: 0;
         font-size: 11px;
         font-variant-numeric: tabular-nums;
         font-weight: 600;
+        white-space: nowrap;
       }
     `,
     renaming: false,
@@ -166,6 +219,9 @@ export function ChangeTree({
     }
     syncingSelection.current = false;
   }, [model, selected, treeInput]);
+  useLayoutEffect(() => {
+    model.setComposition(model.getComposition());
+  }, [model, review?.fileSummaryVersion, review?.viewedVersion]);
   return (
     <div className="change-tree-shell">
       <header className="change-tree-header">

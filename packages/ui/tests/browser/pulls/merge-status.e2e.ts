@@ -31,8 +31,8 @@ test("pull request navigation and merge status are reachable on a small screen",
   const jump = page.getByRole("link", { name: "Merge status", exact: true });
   await jump.focus();
   await page.keyboard.press("Enter");
-  await expect(page).toHaveURL(/#pull-merge-status$/);
-  await expect(page.locator("#pull-merge-status")).toBeFocused();
+  await expect(page).toHaveURL(/#merge-requirements$/);
+  await expect(page.locator("#merge-requirements")).toBeFocused();
   await expect(
     page.getByRole("region", { name: "Merge status" }),
   ).toBeInViewport();

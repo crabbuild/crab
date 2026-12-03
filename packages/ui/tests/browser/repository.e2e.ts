@@ -1209,25 +1209,33 @@ test("commit page keeps a sticky file tree beside independently scrolling diffs"
     markdownPanel.getByRole("heading", { name: "Old docs" }),
   ).toBeVisible();
 
-  await page.getByRole("button", { name: "Theme settings" }).click();
-  const themeMenu = page.getByRole("menu");
+  await page
+    .getByRole("button", { name: "Diff settings", exact: true })
+    .click();
+  const settingsPopover = page.locator('[data-slot="popover-content"]');
   await expect(page.getByRole("group", { name: "Appearance" })).toBeVisible();
   await expect(
-    themeMenu.getByRole("menuitem", { name: "github-light-default" }),
+    settingsPopover.getByRole("button", { name: "github-light-default" }),
   ).toBeVisible();
-  await themeMenu.getByRole("button", { name: "Dark" }).click();
-  await expect(page.locator("html")).toHaveClass(/dark/);
-  await themeMenu
-    .getByRole("menuitem", { name: "github-light-default" })
+  await settingsPopover
+    .getByRole("button", { name: "Dark", exact: true })
     .click();
-  await themeMenu.getByRole("menuitem", { name: "pierre-light" }).click();
+  await expect(page.locator("html")).toHaveClass(/dark/);
+  await settingsPopover
+    .getByRole("button", { name: "github-light-default" })
+    .click();
+  await settingsPopover
+    .getByRole("button", { name: "pierre-light", exact: true })
+    .click();
   await expect
     .poll(() => page.evaluate(() => localStorage.getItem("crab-code-theme")))
     .toBe("pierre");
   await page.keyboard.press("Escape");
-  await page.getByRole("button", { name: "Theme settings" }).click();
-  await themeMenu
-    .getByRole("menuitem", { name: "Reset to default theme" })
+  await page
+    .getByRole("button", { name: "Diff settings", exact: true })
+    .click();
+  await settingsPopover
+    .getByRole("button", { name: "Reset to default theme" })
     .click();
   await page.keyboard.press("Escape");
   await expect

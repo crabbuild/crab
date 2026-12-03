@@ -4,6 +4,7 @@ import { Editor } from "@/components/discussion/editor";
 import { useMutation } from "@/components/discussion/mutations";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
+import { Disclosure } from "@/components/ui/collapsible";
 import {
   Dialog,
   DialogContent,
@@ -24,6 +25,7 @@ import { repoHref } from "@/lib/repository-route";
 import { short } from "@/lib/format";
 import type { PullRequest } from "../model";
 import type { PendingReview } from "./pending";
+import { ReviewThreadSnippet } from "./snippet";
 import type {
   Review,
   ReviewState,
@@ -74,6 +76,7 @@ export function ReviewChanges({
   submission,
   disabled,
   pendingReview,
+  className,
 }: {
   repo: Repository;
   pull: PullRequest;
@@ -84,8 +87,10 @@ export function ReviewChanges({
   submission: (input: object) => string;
   disabled: boolean;
   pendingReview: PendingReview;
+  className?: string;
 }) {
   const [open, setOpen] = useState(false);
+  const [confirmDiscard, setConfirmDiscard] = useState(false);
   const id = useId();
   const mutation = useMutation(csrf, repo);
   const pending = pendingReview.draft;
@@ -118,7 +123,7 @@ export function ReviewChanges({
         (draft.state === "commented" || pull.can_decide) &&
         (!requiresSummary || !!draft.body.trim())));
   return (
-    <div className="shrink-0">
+    <div className={className ?? "pull-review-trigger"}>
       <Dialog
         open={open}
         onOpenChange={(next) => {
@@ -129,11 +134,13 @@ export function ReviewChanges({
               commit_oid: anchoredHead ?? pull.head_oid,
               base_revision: pull.base_revision ?? undefined,
             });
+          if (!next) setConfirmDiscard(false);
           setOpen(next);
         }}
       >
         <DialogTrigger asChild>
           <Button
+            className="pull-review-cta"
             disabled={
               !attempt &&
               (disabled || !pendingReview.ready || pendingReview.pending)
@@ -263,6 +270,50 @@ export function ReviewChanges({
                   Authors can comment, but cannot decide on their own changes.
                 </p>
               )}
+              {pending && pending.comments.length > 0 && (
+                <Disclosure
+                  className="pull-review-pending-disclosure"
+                  expanded
+                  summaryClassName="pull-review-pending-summary"
+                  summary={
+                    <>
+                      <span>Pending comments</span>
+                      <span className="pull-tab-count" aria-hidden="true">
+                        {pending.comments.length}
+                      </span>
+                    </>
+                  }
+                >
+                  <ul
+                    className="pull-pending-preview-list"
+                    aria-label="Pending inline comments"
+                  >
+                    {pending.comments.map((item) => (
+                      <li key={item.id} className="pull-pending-preview-card">
+                        <div className="pull-pending-preview-header">
+                          <code>{item.path}</code>
+                          <span className="text-muted-foreground">
+                            {item.start_line === item.end_line
+                              ? `Line ${item.start_line}`
+                              : `Lines ${item.start_line}–${item.end_line}`}
+                          </span>
+                        </div>
+                        <ReviewThreadSnippet
+                          repo={repo}
+                          baseOid={item.base_oid}
+                          headOid={item.head_oid}
+                          path={item.path}
+                          pathHex={item.path_hex}
+                          side={item.side}
+                          startLine={item.start_line}
+                          endLine={item.end_line}
+                        />
+                        <p className="pull-pending-preview-body">{item.body}</p>
+                      </li>
+                    ))}
+                  </ul>
+                </Disclosure>
+              )}
               {mutation.error && <FieldError>{mutation.error}</FieldError>}
               {stale && !attempt && (
                 <Alert>
@@ -275,47 +326,98 @@ export function ReviewChanges({
                   </AlertDescription>
                 </Alert>
               )}
-              <div className="flex flex-wrap justify-end gap-2">
-                {(mutation.conflict || (attempt && rejected)) && (
-                  <Button
-                    type="button"
-                    variant="outline"
-                    onClick={() => {
-                      mutation.reset();
-                      if (attempt) {
-                        onDraft({ ...draft, attempt: undefined });
-                        pendingReview.reload();
-                      }
-                      setOpen(false);
-                      refresh();
-                    }}
-                  >
-                    Reload comparison
-                  </Button>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                {count > 0 && !attempt && !repo.archived ? (
+                  confirmDiscard ? (
+                    <div className="flex flex-wrap items-center gap-2">
+                      <Button
+                        type="button"
+                        variant="destructive"
+                        size="sm"
+                        disabled={pendingReview.pending || inputsDisabled}
+                        onClick={async () => {
+                          if (
+                            await pendingReview.change(
+                              { action: "discard" },
+                              crypto.randomUUID(),
+                            )
+                          ) {
+                            setConfirmDiscard(false);
+                          }
+                        }}
+                      >
+                        Confirm discard
+                      </Button>
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="sm"
+                        disabled={pendingReview.pending || inputsDisabled}
+                        onClick={() => setConfirmDiscard(false)}
+                      >
+                        Keep draft
+                      </Button>
+                    </div>
+                  ) : (
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      disabled={pendingReview.pending || inputsDisabled}
+                      onClick={() => setConfirmDiscard(true)}
+                    >
+                      Discard review
+                    </Button>
+                  )
+                ) : (
+                  <span />
                 )}
-                {stale && (!count || !staleHead) && !attempt && (
+                <div className="flex flex-wrap justify-end gap-2">
+                  {(mutation.conflict || (attempt && rejected)) && (
+                    <Button
+                      type="button"
+                      variant="outline"
+                      onClick={() => {
+                        mutation.reset();
+                        if (attempt) {
+                          onDraft({ ...draft, attempt: undefined });
+                          pendingReview.reload();
+                        }
+                        setOpen(false);
+                        refresh();
+                      }}
+                    >
+                      Reload comparison
+                    </Button>
+                  )}
+                  {stale && (!count || !staleHead) && !attempt && (
+                    <Button
+                      type="button"
+                      variant="outline"
+                      onClick={() => {
+                        onDraft({
+                          ...draft,
+                          commit_oid: pull.head_oid,
+                          base_revision: pull.base_revision ?? undefined,
+                        });
+                        mutation.reset();
+                      }}
+                    >
+                      Use current comparison
+                    </Button>
+                  )}
                   <Button
-                    type="button"
-                    variant="outline"
-                    onClick={() => {
-                      onDraft({
-                        ...draft,
-                        commit_oid: pull.head_oid,
-                        base_revision: pull.base_revision ?? undefined,
-                      });
-                      mutation.reset();
-                    }}
+                    type="submit"
+                    className="pull-review-cta"
+                    disabled={!canSubmit}
                   >
-                    Use current comparison
+                    {mutation.pending
+                      ? "Submitting…"
+                      : attempt
+                        ? "Retry review submission"
+                        : "Submit review"}
                   </Button>
-                )}
-                <Button type="submit" disabled={!canSubmit}>
-                  {mutation.pending
-                    ? "Submitting…"
-                    : attempt
-                      ? "Retry review submission"
-                      : "Submit review"}
-                </Button>
+                </div>
               </div>
             </form>
           </DialogContent>

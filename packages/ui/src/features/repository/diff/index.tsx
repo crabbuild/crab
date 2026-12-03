@@ -1,3 +1,5 @@
+import type { ReactNode } from "react";
+import { useEffect } from "react";
 import { Result } from "@/components/request/result";
 import { endpoint, useRequest, type Changes, type Repository } from "@/lib/api";
 import { type CodeThemes } from "@/lib/code-theme";
@@ -34,9 +36,13 @@ export function ChangeComparison({
   theme,
   codeThemes,
   sticky = false,
+  fullScreen = false,
+  reviewControls,
   idPrefix,
   review,
   fileAction,
+  sidePanel,
+  onCount,
 }: {
   state: ReturnType<typeof useRequest<Changes>>;
   repo: Pick<Repository, "owner" | "name">;
@@ -45,10 +51,18 @@ export function ChangeComparison({
   theme: "light" | "dark";
   codeThemes: CodeThemes;
   sticky?: boolean;
+  fullScreen?: boolean;
+  reviewControls?: ReactNode;
   idPrefix?: string;
   review?: DiffReviewState;
   fileAction?: string;
+  sidePanel?: ReactNode;
+  onCount?: (count: number) => void;
 }) {
+  const count = state.data?.changes.length;
+  useEffect(() => {
+    if (count !== undefined) onCount?.(count);
+  }, [count, onCount]);
   return (
     <Result state={state}>
       {(value) => (
@@ -61,9 +75,12 @@ export function ChangeComparison({
           theme={theme}
           codeThemes={codeThemes}
           sticky={sticky}
+          fullScreen={fullScreen}
+          reviewControls={reviewControls}
           idPrefix={idPrefix}
           review={review}
           fileAction={fileAction}
+          sidePanel={sidePanel}
         />
       )}
     </Result>

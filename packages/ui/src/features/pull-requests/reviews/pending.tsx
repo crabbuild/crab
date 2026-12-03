@@ -6,6 +6,7 @@ import { Button } from "@/components/ui/button";
 import { Field, FieldGroup, FieldLabel } from "@/components/ui/field";
 import { Textarea } from "@/components/ui/textarea";
 import { endpoint, useRequest, type Repository } from "@/lib/api";
+import { ReviewThreadSnippet } from "./snippet";
 
 interface PendingAnchor {
   path_hex: string;
@@ -88,12 +89,14 @@ export function usePendingReview(
 export type PendingReview = ReturnType<typeof usePendingReview>;
 
 export function PendingComments({
+  repo,
   review,
   canEdit,
   canDiscard,
   busy,
   head,
 }: {
+  repo: Pick<Repository, "id" | "owner" | "name">;
   review: PendingReview;
   canEdit: boolean;
   canDiscard: boolean;
@@ -253,6 +256,16 @@ export function PendingComments({
                   </form>
                 ) : (
                   <>
+                    <ReviewThreadSnippet
+                      repo={repo}
+                      baseOid={comment.base_oid}
+                      headOid={comment.head_oid}
+                      path={comment.path}
+                      pathHex={comment.path_hex}
+                      side={comment.side}
+                      startLine={comment.start_line}
+                      endLine={comment.end_line}
+                    />
                     <p className="whitespace-pre-wrap break-words">
                       {comment.body}
                     </p>

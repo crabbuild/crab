@@ -1,12 +1,14 @@
 import { Button } from "@/components/ui/button";
 import { endpoint, type Repository } from "@/lib/api";
 import { useMutation } from "@/components/discussion/mutations";
+import { GitPullRequestDraftIcon } from "@primer/octicons-react";
 
 export function PullReadinessControl({
   repo,
   pull,
   csrf,
   onSaved,
+  variant = "default",
 }: {
   repo: Repository;
   pull: {
@@ -17,16 +19,23 @@ export function PullReadinessControl({
   };
   csrf: string;
   onSaved: () => void;
+  variant?: "default" | "sidebar";
 }) {
   const mutation = useMutation(csrf, repo);
   if (!pull.can_manage || repo.archived) return null;
+  const sidebar = variant === "sidebar";
   return (
     <div
-      className={`pull-readiness-control${pull.draft ? " merge-footer" : ""}`}
+      className={
+        sidebar
+          ? "grid gap-1.5"
+          : `pull-readiness-control${pull.draft ? " merge-footer" : ""}`
+      }
     >
       <Button
         size="sm"
-        variant={pull.draft ? "default" : "ghost"}
+        variant={sidebar ? "ghost" : pull.draft ? "default" : "ghost"}
+        className={sidebar ? "pull-sidebar-action" : undefined}
         disabled={mutation.pending}
         onClick={async () => {
           const saved = await mutation.run(
@@ -37,6 +46,7 @@ export function PullReadinessControl({
           if (saved) onSaved();
         }}
       >
+        {sidebar && <GitPullRequestDraftIcon aria-hidden="true" />}
         {mutation.pending
           ? "Saving…"
           : pull.draft

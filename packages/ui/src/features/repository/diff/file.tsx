@@ -22,6 +22,8 @@ import {
   type SelectedLineRange,
 } from "@pierre/diffs";
 import { FileDiff } from "@pierre/diffs/react";
+import { CheckIcon, CodeIcon, CopyIcon } from "@primer/octicons-react";
+import { ChevronDownIcon, ChevronRightIcon } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import type {
   DiffReviewState,
@@ -61,6 +63,9 @@ export function DiffView({
   layout,
   fileAction,
   defaultMarkdownView = "preview",
+  collapsed = false,
+  onToggleCollapsed,
+  forceExpanded = false,
 }: {
   id: string;
   repo: Pick<Repository, "owner" | "name">;
@@ -76,9 +81,14 @@ export function DiffView({
   layout: "split" | "unified";
   fileAction?: string;
   defaultMarkdownView?: "preview" | "raw";
+  collapsed?: boolean;
+  onToggleCollapsed?: () => void;
+  forceExpanded?: boolean;
 }) {
   const panel = useRef<HTMLElement>(null);
   const [load, setLoad] = useState(eager);
+  const [copiedPath, setCopiedPath] = useState(false);
+  const isCollapsed = !forceExpanded && collapsed;
   const markdown = isMarkdownPath(change.path);
   const [markdownMode, setMarkdownMode] = useState<"preview" | "raw">(
     defaultMarkdownView,
@@ -92,16 +102,19 @@ export function DiffView({
     if (!node || !target) return;
     setLoad(true);
     const previousFocus = document.activeElement;
-    node.scrollIntoView({ block: "center" });
+    node.scrollIntoView({ block: "nearest" });
     const focusAnnotation = () => {
-      const annotation = node.querySelector<HTMLButtonElement>(
+      const annotation = node.querySelector<HTMLElement>(
         `[data-thread-number="${target.thread}"]`,
       );
-      if (
-        document.activeElement === previousFocus ||
-        document.activeElement === document.body
-      ) {
-        annotation?.focus({ preventScroll: true });
+      if (annotation) {
+        annotation.scrollIntoView({ block: "nearest" });
+        if (
+          document.activeElement === previousFocus ||
+          document.activeElement === document.body
+        ) {
+          annotation.focus({ preventScroll: true });
+        }
       }
       return annotation !== null;
     };
@@ -115,12 +128,16 @@ export function DiffView({
   }, [target]);
   useEffect(() => {
     const node = panel.current;
-    if (load || !node) return;
+    if (load || isCollapsed || !node) return;
     if (!("IntersectionObserver" in window)) {
       setLoad(true);
       return;
     }
-    const root = node.closest(".change-diff-pane");
+    const pane = node.closest<HTMLElement>(".change-diff-pane");
+    const paneScrolls =
+      pane !== null &&
+      ["auto", "scroll"].includes(getComputedStyle(pane).overflowY);
+    const root = paneScrolls ? pane : null;
     const observer = new IntersectionObserver(
       (entries) => {
         if (!entries.some((entry) => entry.isIntersecting)) return;
@@ -131,9 +148,9 @@ export function DiffView({
     );
     observer.observe(node);
     return () => observer.disconnect();
-  }, [load]);
+  }, [isCollapsed, load]);
   const state = useRequest<Diff>(
-    !load
+    !load || isCollapsed
       ? null
       : fileAction
         ? endpoint(repo, fileAction, {
@@ -226,7 +243,7 @@ export function DiffView({
           thread.side === "old"
             ? ("deletions" as const)
             : ("additions" as const),
-        lineNumber: thread.start_line,
+        lineNumber: thread.end_line,
         metadata: { kind: "thread" as const, thread },
       }));
     const selections = (review?.selections ?? [])
@@ -236,7 +253,7 @@ export function DiffView({
           selection.side === "old"
             ? ("deletions" as const)
             : ("additions" as const),
-        lineNumber: selection.start,
+        lineNumber: selection.end,
         metadata: { kind: "selection" as const, selection },
       }));
     return [...threads, ...selections];
@@ -278,14 +295,65 @@ export function DiffView({
     <section
       ref={panel}
       id={id}
-      className="panel diff-panel"
+      className={
+        isCollapsed
+          ? "panel diff-panel diff-panel-collapsed"
+          : "panel diff-panel"
+      }
       data-change-path={change.path}
       data-change-path-hex={change.path_hex}
       aria-labelledby={`${id}-heading`}
     >
       <div className="panel-header">
         <div className="diff-file-heading">
+          {onToggleCollapsed && !forceExpanded && (
+            <Button
+              type="button"
+              variant="ghost"
+              size="icon-sm"
+              className="diff-collapse-toggle"
+              aria-expanded={!isCollapsed}
+              aria-label={
+                isCollapsed
+                  ? `Expand diff for ${change.path}`
+                  : `Collapse diff for ${change.path}`
+              }
+              onClick={() => {
+                if (isCollapsed) setLoad(true);
+                onToggleCollapsed();
+              }}
+            >
+              {isCollapsed ? (
+                <ChevronRightIcon aria-hidden="true" />
+              ) : (
+                <ChevronDownIcon aria-hidden="true" />
+              )}
+            </Button>
+          )}
           <h4 id={`${id}-heading`}>{change.path}</h4>
+          <Button
+            type="button"
+            variant="ghost"
+            size="icon-sm"
+            className="diff-copy-path"
+            aria-label={`Copy path ${change.path}`}
+            title={copiedPath ? "Copied" : "Copy file path"}
+            onClick={async () => {
+              try {
+                await navigator.clipboard?.writeText(change.path);
+                setCopiedPath(true);
+                window.setTimeout(() => setCopiedPath(false), 2000);
+              } catch {
+                // Clipboard may be unavailable outside secure contexts.
+              }
+            }}
+          >
+            {copiedPath ? (
+              <CheckIcon aria-hidden="true" />
+            ) : (
+              <CopyIcon aria-hidden="true" />
+            )}
+          </Button>
           <Badge variant={changeVariant(change.kind)}>{change.kind}</Badge>
           {change.old?.mode !== change.new?.mode && (
             <code>
@@ -294,6 +362,17 @@ export function DiffView({
           )}
         </div>
         <div className="diff-file-actions">
+          <Button
+            asChild
+            variant="ghost"
+            size="icon-sm"
+            aria-label={`View file ${change.path}`}
+            title="View file at this revision"
+          >
+            <Link href={fileHref}>
+              <CodeIcon aria-hidden="true" />
+            </Link>
+          </Button>
           {markdown && markdownSource !== null && !omitted && (
             <ToggleGroup
               role="group"
@@ -329,7 +408,7 @@ export function DiffView({
           {review?.renderFileActions?.(change)}
         </div>
       </div>
-      {load ? (
+      {isCollapsed ? null : load ? (
         <Result state={state}>
           {() =>
             largeText ? (
@@ -387,6 +466,9 @@ export function DiffView({
                         null
                       );
                     const { thread } = metadata;
+                    if (review?.renderAnnotation) {
+                      return review.renderAnnotation(thread);
+                    }
                     return (
                       <Button
                         variant="ghost"
@@ -396,8 +478,7 @@ export function DiffView({
                         aria-label={`Open review thread #${thread.number}`}
                         onClick={() => review?.onThreadSelected(thread)}
                       >
-                        {review?.renderAnnotation?.(thread) ??
-                          `Comment #${thread.number}`}
+                        {`Comment #${thread.number}`}
                       </Button>
                     );
                   }}
