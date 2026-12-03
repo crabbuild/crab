@@ -2,6 +2,8 @@ use super::*;
 use crate::repository::Repository;
 use std::collections::BTreeSet;
 
+const EDIT_REF: &str = "refs/heads/file-recovery";
+
 async fn plan_locations(repo: &Repository) -> BTreeSet<object_store::path::Path> {
     repo.store
         .list_prefix(&repo.layout.repo_path("v2/plans"))
@@ -57,7 +59,7 @@ async fn original_file_commands_recover_after_tips_advance_and_paths_disappear()
         .into_iter()
         .enumerate()
     {
-        let mut body = json!({"request_id":uuid::Uuid::new_v4(), "branch":"refs/heads/main", "expected_head":head, "message":"Original file command"});
+        let mut body = json!({"request_id":uuid::Uuid::new_v4(), "branch":EDIT_REF, "expected_head":head, "message":"Original file command"});
         if index == 3 {
             body["files"] = json!([
                 {"path_hex":"75706c6f61642e747874","content_base64":"YQ=="},
@@ -98,7 +100,7 @@ async fn original_file_commands_recover_after_tips_advance_and_paths_disappear()
             blob = object_id(Kind::Blob, b"new\n").unwrap().to_string();
         }
         let advance: Value = h.write(Method::POST, &format!("{root}/contents"), &cookie, json!({
-            "request_id":uuid::Uuid::new_v4(),"branch":"refs/heads/main","expected_head":original["commit"],
+            "request_id":uuid::Uuid::new_v4(),"branch":EDIT_REF,"expected_head":original["commit"],
             "path_hex": format!("616476616e63652d3{index}2e747874"),"content":"Later command\n","message":"Advance after original",
         })).await.error_for_status().unwrap().json().await.unwrap();
         head = advance["commit"].as_str().unwrap().into();
@@ -117,7 +119,7 @@ async fn original_file_commands_recover_after_tips_advance_and_paths_disappear()
             StatusCode::CONFLICT
         );
     }
-    let proposal = json!({"request_id":uuid::Uuid::new_v4(),"branch":"refs/heads/main","expected_head":head,
+    let proposal = json!({"request_id":uuid::Uuid::new_v4(),"branch":EDIT_REF,"expected_head":head,
         "new_branch":"recover-deleted-proposal","path_hex":"70726f706f73616c2e747874","content":"proposal\n","message":"Original proposal"});
     let path = format!("{root}/contents");
     let original: Value = h
@@ -205,11 +207,12 @@ async fn seed_files(h: &crate::tests::http::Harness) -> (String, String, tempfil
     git::success(directory.path(), &["commit", "-m", "Seed file recovery"]).await;
     let head = git::success(directory.path(), &["rev-parse", "HEAD"]).await;
     let remote = format!("{}/git/team/private.git", h.origin);
+    let edit = format!("HEAD:{EDIT_REF}");
     assert!(
         git::with_http_token(
             directory.path(),
             issued["token"].as_str().unwrap(),
-            &["push", &remote, "HEAD:refs/heads/main"]
+            &["push", &remote, "HEAD:refs/heads/main", &edit]
         )
         .await
     );
@@ -226,13 +229,13 @@ async fn original_receipt_repairs_a_missing_terminal_and_unreadable_proof_never_
     let (cookie, head, _directory) = seed_files(&h).await;
     let repo = &h.server.repositories.values()[0];
     let before = plan_locations(repo).await;
-    let body = json!({"request_id":uuid::Uuid::new_v4(),"branch":"refs/heads/main","expected_head":head,"path_hex":"726563656970742e747874","content":"Committed once\n","message":"Original receipt"});
+    let body = json!({"request_id":uuid::Uuid::new_v4(),"branch":EDIT_REF,"expected_head":head,"path_hex":"726563656970742e747874","content":"Committed once\n","message":"Original receipt"});
     let path = "/api/repos/team/private/contents";
     fail_receipt(true);
     let first = h.write(Method::POST, path, &cookie, body.clone()).await;
     assert!(first.status().is_success() || first.status().is_server_error());
     assert!(!first.headers().contains_key("x-crab-write-outcome"));
-    let published = repo.ref_oid("refs/heads/main").await.unwrap().unwrap();
+    let published = repo.ref_oid(EDIT_REF).await.unwrap().unwrap();
     assert_ne!(published, head);
     let unreadable = h.write(Method::POST, path, &cookie, body.clone()).await;
     assert!(unreadable.status().is_server_error());
@@ -280,7 +283,7 @@ async fn original_receipt_repairs_a_missing_terminal_and_unreadable_proof_never_
         bytes
     );
     assert_eq!(
-        repo.ref_oid("refs/heads/main").await.unwrap().as_deref(),
+        repo.ref_oid(EDIT_REF).await.unwrap().as_deref(),
         original["commit"].as_str()
     );
     h.close().await;
@@ -302,7 +305,7 @@ async fn ordinary_pointer_text_is_literal_but_managed_attribute_intent_is_refuse
     };
     let pointer = String::from_utf8(pointer.serialize()).unwrap();
     let path = "/api/repos/team/private/contents";
-    let body = json!({"request_id":uuid::Uuid::new_v4(),"branch":"refs/heads/main","expected_head":head,"path_hex":"7265706f72742e747874","content":pointer,"message":"Store ordinary pointer text"});
+    let body = json!({"request_id":uuid::Uuid::new_v4(),"branch":EDIT_REF,"expected_head":head,"path_hex":"7265706f72742e747874","content":pointer,"message":"Store ordinary pointer text"});
     let published: Value = h
         .write(Method::POST, path, &cookie, body)
         .await
@@ -321,11 +324,11 @@ async fn ordinary_pointer_text_is_literal_but_managed_attribute_intent_is_refuse
         )
         .await;
     assert_eq!(preview["preview"]["text"], pointer);
-    let refused = h.write(Method::POST,path,&cookie,json!({"request_id":uuid::Uuid::new_v4(),"branch":"refs/heads/main","expected_head":published["commit"],"path_hex":"646174612e6e6174697665","content":pointer,"message":"Cannot claim native authority from ordinary text"})).await;
+    let refused = h.write(Method::POST,path,&cookie,json!({"request_id":uuid::Uuid::new_v4(),"branch":EDIT_REF,"expected_head":published["commit"],"path_hex":"646174612e6e6174697665","content":pointer,"message":"Cannot claim native authority from ordinary text"})).await;
     assert!(!refused.status().is_success());
     let repo = &h.server.repositories.values()[0];
     assert_eq!(
-        repo.ref_oid("refs/heads/main").await.unwrap().as_deref(),
+        repo.ref_oid(EDIT_REF).await.unwrap().as_deref(),
         published["commit"].as_str()
     );
     h.close().await;
@@ -341,7 +344,7 @@ async fn attempted_file_plan_without_commit_stays_uncertain_after_storage_recove
     let (cookie, head, _directory) = seed_files(&h).await;
     let repo = &h.server.repositories.values()[0];
     let before = plan_locations(repo).await;
-    let body = json!({"request_id":uuid::Uuid::new_v4(),"branch":"refs/heads/main","expected_head":head,"path_hex":"756e6365727461696e2e747874","content":"Never ACK\n","message":"Uncertain original"});
+    let body = json!({"request_id":uuid::Uuid::new_v4(),"branch":EDIT_REF,"expected_head":head,"path_hex":"756e6365727461696e2e747874","content":"Never ACK\n","message":"Uncertain original"});
     reject_marker(true);
     let path = "/api/repos/team/private/contents";
     let first = h.write(Method::POST, path, &cookie, body.clone()).await;
@@ -365,7 +368,7 @@ async fn attempted_file_plan_without_commit_stays_uncertain_after_storage_recove
     assert_eq!(retry.status(), StatusCode::SERVICE_UNAVAILABLE);
     assert!(!retry.headers().contains_key("x-crab-write-outcome"));
     assert_eq!(
-        repo.ref_oid("refs/heads/main").await.unwrap().as_deref(),
+        repo.ref_oid(EDIT_REF).await.unwrap().as_deref(),
         Some(head.as_str())
     );
     assert_eq!(plan_locations(repo).await, plans);
