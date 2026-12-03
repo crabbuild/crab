@@ -1,3 +1,4 @@
+import { useSettingsCheckpoint } from "./checkpoint";
 import {
   RequestIdentity,
   useRequestLifetime,
@@ -25,10 +26,7 @@ import type { Connections } from "./integrations";
 
 import {
   parseProtectionDraft,
-  protectionDraftEvent,
   protectionDraftKey,
-  writeProtectionDraft,
-  type ProtectionDraft,
   type ProtectionFields,
   type ProtectionProposal,
   type ProtectionRule,
@@ -40,27 +38,6 @@ const emptyFields: ProtectionFields = {
   required_approvals: 0,
   checks: "",
 };
-
-function restore(key: string | null, account: string | null) {
-  try {
-    const raw = key ? sessionStorage.getItem(key) : null;
-    return {
-      raw,
-      draft:
-        key && raw !== null && account
-          ? parseProtectionDraft(key, raw, account)
-          : undefined,
-    };
-  } catch (cause) {
-    return {
-      raw: undefined,
-      error:
-        cause instanceof Error
-          ? cause.message
-          : "Could not read the saved proposal.",
-    };
-  }
-}
 
 export function BranchProtectionSettings({
   repo,
@@ -77,10 +54,13 @@ export function BranchProtectionSettings({
   });
   const account = useContext(RequestIdentity);
   const key = account ? protectionDraftKey(account, repo.id) : null;
-  const [initial] = useState(() => restore(key, account));
-  const checkpoint = useRef(initial.raw);
-  const [draft, setDraft] = useState(initial.draft);
-  const [storageError, setStorageError] = useState(initial.error);
+  const {
+    checkpoint,
+    record: draft,
+    setRecord: setDraft,
+    storageError,
+    persist,
+  } = useSettingsCheckpoint(account, key, parseProtectionDraft);
   const fields =
     draft?.proposal.kind === "edit" ? draft.proposal.fields : emptyFields;
   const editing =
@@ -146,53 +126,6 @@ export function BranchProtectionSettings({
       rules: repo.protected_branches,
     });
   }, [repo.protection_version, repo.protected_branches]);
-
-  useEffect(() => {
-    if (!key) return;
-    const onCheckpoint = (event: Event) => {
-      if ((event as CustomEvent<string>).detail !== key) return;
-      if (sessionStorage.getItem(key) === null && checkpoint.current !== null) {
-        const previous = checkpoint.current;
-        checkpoint.current = null;
-        // Removing an older durable copy must leave newer unsaved input in the editor.
-        setDraft((current) =>
-          JSON.stringify(current) === previous ? undefined : current,
-        );
-        setError(undefined);
-        setStorageError(undefined);
-      }
-    };
-    window.addEventListener(protectionDraftEvent, onCheckpoint);
-    return () => window.removeEventListener(protectionDraftEvent, onCheckpoint);
-  }, [key]);
-
-  function persist(next: ProtectionDraft | undefined) {
-    if (next) setDraft(next);
-    try {
-      if (!key || checkpoint.current === undefined)
-        throw new Error(
-          "Browser storage must be available before sending branch protection changes.",
-        );
-      const raw = next ? JSON.stringify(next) : null;
-      const previous = checkpoint.current;
-      if (next && raw !== null) parseProtectionDraft(key, raw, next.account);
-      checkpoint.current = raw;
-      try {
-        writeProtectionDraft(key, previous, raw);
-      } catch (cause) {
-        checkpoint.current = previous;
-        throw cause;
-      }
-      if (!next) setDraft(undefined);
-      setStorageError(undefined);
-      return true;
-    } catch (cause) {
-      setStorageError(
-        cause instanceof Error ? cause.message : "Could not save the proposal.",
-      );
-      return false;
-    }
-  }
 
   function start(proposal: ProtectionProposal) {
     if (!account || draft || storageError || saving || repo.archived) return;

@@ -1,28 +1,46 @@
+import { settingsCheckpointEvent, writeSettingsCheckpoint } from "./checkpoint";
 import { useContext, useEffect, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { RequestIdentity } from "@/lib/request-lifetime";
 import {
   parseProtectionDraft,
-  protectionDraftEvent,
   protectionDraftPrefix,
-  writeProtectionDraft,
 } from "./protection-draft";
 
-function readProposals(account: string | null) {
-  if (!account) return [];
+import {
+  parseTeamAccessDraft,
+  teamAccessDraftPrefix,
+} from "./team-access-draft";
+
+const proposalKinds = [
+  {
+    title: "Saved branch protection proposals",
+    filename: "crab-branch-protection.json",
+    prefix: protectionDraftPrefix,
+    parse: parseProtectionDraft,
+  },
+  {
+    title: "Saved team access proposals",
+    filename: "crab-team-access.json",
+    prefix: teamAccessDraftPrefix,
+    parse: parseTeamAccessDraft,
+  },
+];
+
+function readProposals(account: string, kind: (typeof proposalKinds)[number]) {
   try {
     return Object.keys(sessionStorage)
-      .filter((key) => key.startsWith(protectionDraftPrefix(account)))
+      .filter((key) => key.startsWith(kind.prefix(account)))
       .flatMap((key) => {
         const raw = sessionStorage.getItem(key);
         if (raw === null) return [];
         try {
-          const { repository } = parseProtectionDraft(key, raw, account);
+          const { repository } = kind.parse(key, raw, account);
           return [
             { key, raw, label: `${repository.owner}/${repository.name}` },
           ];
         } catch {
-          return [{ key, raw, label: "Unreadable branch protection proposal" }];
+          return [{ key, raw, label: "Unreadable settings proposal" }];
         }
       });
   } catch {
@@ -30,31 +48,47 @@ function readProposals(account: string | null) {
   }
 }
 
-export function ProtectionRecovery() {
+export function SettingsRecovery() {
   const account = useContext(RequestIdentity);
-  const [proposals, setProposals] = useState(() => readProposals(account));
+  return account
+    ? proposalKinds.map((kind) => (
+        <ProposalRecovery key={kind.title} account={account} kind={kind} />
+      ))
+    : null;
+}
+
+function ProposalRecovery({
+  account,
+  kind,
+}: {
+  account: string;
+  kind: (typeof proposalKinds)[number];
+}) {
+  const [proposals, setProposals] = useState(() =>
+    readProposals(account, kind),
+  );
   const [confirming, setConfirming] = useState<{ key: string; raw: string }>();
   const [error, setError] = useState<string>();
   useEffect(() => {
-    const refresh = () => setProposals(readProposals(account));
+    const refresh = () => setProposals(readProposals(account, kind));
     refresh();
-    window.addEventListener(protectionDraftEvent, refresh);
-    return () => window.removeEventListener(protectionDraftEvent, refresh);
-  }, [account]);
-  if (!account || proposals.length === 0) return null;
+    window.addEventListener(settingsCheckpointEvent, refresh);
+    return () => window.removeEventListener(settingsCheckpointEvent, refresh);
+  }, [account, kind]);
+  if (proposals.length === 0) return null;
   return (
     <section
-      aria-label="Saved branch protection proposals"
+      aria-label={kind.title}
       className="notice mx-auto max-w-6xl space-y-2"
     >
-      <h2>Saved branch protection proposals</h2>
+      <h2>{kind.title}</h2>
       {error && <p role="alert">{error}</p>}
       {proposals.map(({ key, raw, label }) => (
         <div key={key} className="flex flex-wrap items-center gap-2">
           <span>{label}</span>
           <Button variant="outline" size="sm" asChild>
             <a
-              download="crab-branch-protection.json"
+              download={kind.filename}
               href={`data:application/json;charset=utf-8,${encodeURIComponent(raw)}`}
             >
               Export proposal
@@ -74,7 +108,7 @@ export function ProtectionRecovery() {
                 variant="destructive"
                 onClick={() => {
                   try {
-                    writeProtectionDraft(key, confirming.raw, null);
+                    writeSettingsCheckpoint(key, confirming.raw, null);
                     setConfirming(undefined);
                     setError(undefined);
                   } catch (cause) {

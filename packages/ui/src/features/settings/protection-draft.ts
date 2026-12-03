@@ -20,7 +20,6 @@ export interface ProtectionDraft {
   submitted?: { expected_version: number; rules: ProtectionRule[] };
 }
 
-export const protectionDraftEvent = "crab-protection-drafts-changed";
 export const protectionDraftPrefix = (account: string) =>
   `crab.protection.draft.v1:${encodeURIComponent(account)}:`;
 export const protectionDraftKey = (account: string, repository: string) =>
@@ -130,18 +129,4 @@ export function parseProtectionDraft(
   )
     throw new Error("The saved branch protection proposal could not be read.");
   return draft as unknown as ProtectionDraft;
-}
-
-export function writeProtectionDraft(
-  key: string,
-  previous: string | null,
-  value: string | null,
-) {
-  if (sessionStorage.getItem(key) !== previous)
-    throw new Error(
-      "The saved branch protection proposal changed. Reload before replacing it.",
-    );
-  if (value === null) sessionStorage.removeItem(key);
-  else sessionStorage.setItem(key, value);
-  window.dispatchEvent(new CustomEvent(protectionDraftEvent, { detail: key }));
 }

@@ -816,7 +816,10 @@ version in same-tab storage. A saved proposal can be exported after repository
 access changes. Before sending a replacement, the editor checkpoints the exact
 rules and expected version. An uncertain response keeps that proposal locked.
 Refreshing displays current rules and their version while the original stays
-available for export or explicit local discard.
+available for export or explicit local discard. Repository team access saves the
+original organization and catalog revision with the proposed grants. Reloading
+current grants leaves a pending proposal intact for comparison. A user must
+explicitly discard it before opening a new edit against the current revision.
 
 Both upload owners use a bundled same-origin module worker and native WebCrypto
 SHA256, serially. A worker keeps hashing off the UI thread; digest is not streaming

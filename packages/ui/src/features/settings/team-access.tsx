@@ -1,7 +1,11 @@
-import { useRequestLifetime, isStaleRequest } from "@/lib/request-lifetime";
+import {
+  RequestIdentity,
+  useRequestLifetime,
+  isStaleRequest,
+} from "@/lib/request-lifetime";
 import { Disclosure } from "@/components/ui/collapsible";
 import { FieldSelect } from "@/components/ui/field-select";
-import { useState } from "react";
+import { useContext, useEffect, useRef, useState } from "react";
 import { UsersIcon } from "lucide-react";
 import { Link } from "@/components/navigation/link";
 import { Result } from "@/components/request/result";
@@ -19,6 +23,19 @@ import {
 } from "@/lib/repository-roles";
 import { teamHref } from "../organizations/teams/model";
 import { TeamPicker } from "./team-picker";
+import { useSettingsCheckpoint } from "./checkpoint";
+import { parseTeamAccessDraft, teamAccessDraftKey } from "./team-access-draft";
+
+function sameGrants(left: TeamGrant[], right: TeamGrant[]) {
+  return (
+    left.length === right.length &&
+    left.every((grant) =>
+      right.some(
+        (item) => item.team === grant.team && item.access === grant.access,
+      ),
+    )
+  );
+}
 
 export function RepositoryTeamSettings({
   repo,
@@ -30,7 +47,7 @@ export function RepositoryTeamSettings({
   csrf: string;
 }) {
   const url = endpoint(repo, "team-access");
-  const state = useRequest<TeamAccessState>(url);
+  const state = useRequest<TeamAccessState>(url, repo.id);
   return (
     <section className="settings-content" aria-labelledby="team-access-title">
       <div className="settings-title">
@@ -45,9 +62,10 @@ export function RepositoryTeamSettings({
         {(data) =>
           data.organization.id === organization ? (
             <GrantEditor
+              key={repo.id}
               initial={data}
               url={url}
-              repositoryId={repo.id}
+              repo={repo}
               csrf={csrf}
               reload={state.retry}
             />
@@ -63,25 +81,36 @@ export function RepositoryTeamSettings({
 function GrantEditor({
   initial,
   url,
-  repositoryId,
+  repo,
   csrf,
   reload,
 }: {
   initial: TeamAccessState;
   url: string;
-  repositoryId: string;
+  repo: Repository;
   csrf: string;
   reload: () => void;
 }) {
-  const [state, setState] = useState(initial);
-  const [draft, setDraft] = useState(state.organization.teams);
-  const [names, setNames] = useState(state.team_names);
+  const account = useContext(RequestIdentity);
+  const key = account ? teamAccessDraftKey(account, repo.id) : null;
+  const { checkpoint, record, setRecord, storageError, persist } =
+    useSettingsCheckpoint(account, key, parseTeamAccessDraft);
+  const [accepted, setAccepted] = useState<TeamAccessState>();
+  const state =
+    accepted?.organization.id === initial.organization.id &&
+    accepted.revision > initial.revision
+      ? accepted
+      : initial;
+  const organization = state.organization.id;
+  const original = state.organization.teams;
+  const draft = record?.grants ?? original;
+  const names = { ...record?.names, ...state.team_names };
   const [saving, setSaving] = useState(false);
+  const busy = useRef(false);
   const [saved, setSaved] = useState(false);
   const [error, setError] = useState<string>();
-  const [reloadNeeded, setReloadNeeded] = useState(false);
   const capture = useRequestLifetime({
-    scope: repositoryId,
+    scope: JSON.stringify([repo.id, repo.owner, repo.name, organization]),
     route: true,
     reset: () => {
       setSaving(false);
@@ -89,36 +118,66 @@ function GrantEditor({
       setError(undefined);
     },
   });
-  const original = state.organization.teams;
   const selected = new Set(draft.map((grant) => grant.team));
-  const changed =
-    draft.length !== original.length ||
-    original.some(
-      (grant) =>
-        !draft.some(
-          (item) => item.team === grant.team && item.access === grant.access,
-        ),
-    );
+  const changed = !sameGrants(draft, original);
   const unavailable = draft.some((grant) => !names[grant.team]);
-  const locked = saving || reloadNeeded;
-  const organization = state.organization.id;
+  const targetChanged =
+    record &&
+    (record.organization !== organization ||
+      record.repository.owner !== repo.owner ||
+      record.repository.name !== repo.name);
+  const stale = record && record.revision !== state.revision;
+  const locked =
+    saving ||
+    repo.archived ||
+    !!record?.submitted ||
+    !!stale ||
+    !!targetChanged ||
+    checkpoint.current === undefined;
 
-  function edit(next: TeamGrant[]) {
-    setDraft(next);
+  useEffect(() => {
+    if (!record) setError(undefined);
+  }, [record]);
+
+  function edit(next: TeamGrant[], labels = names) {
+    if (!account || locked) return;
+    const baseline = record ?? {
+      format: 1 as const,
+      account,
+      repository: { id: repo.id, owner: repo.owner, name: repo.name },
+      organization,
+      revision: state.revision,
+      submitted: false,
+    };
+    persist({
+      ...baseline,
+      grants: next,
+      names: Object.fromEntries(
+        next.flatMap(({ team }) =>
+          labels[team] ? [[team, labels[team]]] : [],
+        ),
+      ),
+    });
     setSaved(false);
     setError(undefined);
   }
 
   async function save() {
+    if (!record || locked || busy.current || !changed || unavailable) return;
+    if (!persist({ ...record, submitted: true })) {
+      setRecord(record);
+      return;
+    }
+    const submitted = checkpoint.current;
     const lifetime = capture();
-    if (locked || !changed || unavailable) return;
+    busy.current = true;
     setSaving(true);
     setSaved(false);
     setError(undefined);
     try {
       const update: TeamAccessUpdate = {
-        expected_revision: state.revision,
-        teams: draft,
+        expected_revision: record.revision,
+        teams: record.grants,
       };
       const response = await lifetime.fetch(url, {
         method: "PUT",
@@ -126,7 +185,7 @@ function GrantEditor({
           Accept: "application/json",
           "Content-Type": "application/json",
           "X-CSRF-Token": csrf,
-          "X-Crab-Repository-Id": repositoryId,
+          "X-Crab-Repository-Id": repo.id,
         },
         body: JSON.stringify(update),
       });
@@ -136,10 +195,9 @@ function GrantEditor({
         response.status === 404 ||
         response.status === 403
       ) {
-        setReloadNeeded(true);
         setError(
           response.status === 409
-            ? "Repository access changed while you were editing. Reload to review the latest grants."
+            ? "Repository access changed while you were editing. Reload to compare the current grants."
             : "Your access to these settings changed. Reload to check your permissions.",
         );
         return;
@@ -151,16 +209,23 @@ function GrantEditor({
         return;
       }
       const current: TeamAccessState = body;
-      setState(current);
-      setDraft(current.organization.teams);
-      setNames(current.team_names);
+      if (
+        current.organization.id !== record.organization ||
+        !sameGrants(current.organization.teams, update.teams)
+      )
+        throw new Error(
+          "The reply did not confirm the original team access proposal.",
+        );
+      setAccepted(current);
+      if (checkpoint.current === submitted) persist(undefined);
       setSaved(true);
     } catch (failure) {
       if (isStaleRequest(failure) || !lifetime.current()) return;
       setError(
-        "Couldn’t confirm that team access was saved. Try again or reload the grants.",
+        "Couldn’t confirm that team access was saved. Reload to compare the current grants.",
       );
     } finally {
+      busy.current = false;
       if (lifetime.current()) setSaving(false);
     }
   }
@@ -177,8 +242,10 @@ function GrantEditor({
           selected={selected}
           disabled={locked || draft.length >= 100}
           onSelect={(team) => {
-            setNames({ ...names, [team.id]: team.name });
-            edit([...draft, { team: team.id, access: "read" }]);
+            edit([...draft, { team: team.id, access: "read" }], {
+              ...names,
+              [team.id]: team.name,
+            });
           }}
         />
       </div>
@@ -275,9 +342,53 @@ function GrantEditor({
           <dd>Manage repository settings and direct collaborator access.</dd>
         </dl>
       </Disclosure>
-      {error && (
+      {storageError && (
         <div className="notice error" role="alert">
-          <p>{error}</p>
+          <p>{storageError}</p>
+          {record && (
+            <a
+              download="crab-team-access.json"
+              href={`data:application/json;charset=utf-8,${encodeURIComponent(JSON.stringify(record))}`}
+            >
+              Export current proposal
+            </a>
+          )}
+        </div>
+      )}
+      {record && (record.submitted || stale || targetChanged) && (
+        <div className="notice" role="status">
+          <p>
+            Original revision {record.revision} · current revision{" "}
+            {state.revision}.
+          </p>
+          {targetChanged && <p>Repository ownership changed.</p>}
+          {record.submitted && (
+            <p>
+              The saved proposal may have changed access. Current grants cannot
+              confirm which request saved them.
+            </p>
+          )}
+          <strong>Current team grants</strong>
+          {original.length === 0 ? (
+            <p>No current team grants.</p>
+          ) : (
+            <ul>
+              {original.map((grant) => (
+                <li key={grant.team}>
+                  {state.team_names[grant.team] ?? grant.team} ·{" "}
+                  {repositoryRoleLabels[grant.access]}
+                </li>
+              ))}
+            </ul>
+          )}
+        </div>
+      )}
+      {(error || record?.submitted || stale || targetChanged) && (
+        <div className="notice error" role="alert">
+          <p>
+            {error ??
+              "Review the original proposal and current grants before making a new change."}
+          </p>
           <Button variant="outline" onClick={reload}>
             Reload grants
           </Button>
@@ -291,11 +402,16 @@ function GrantEditor({
         >
           {saving ? "Saving…" : "Save team access"}
         </Button>
-        {changed && !reloadNeeded && (
+        {record && (
           <Button
             variant="outline"
             disabled={saving}
-            onClick={() => edit(original)}
+            onClick={() => {
+              if (persist(undefined)) {
+                setError(undefined);
+                setSaved(false);
+              }
+            }}
           >
             Discard changes
           </Button>
