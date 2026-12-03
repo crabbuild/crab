@@ -1,4 +1,8 @@
-import { useRequestLifetime, isStaleRequest } from "@/lib/request-lifetime";
+import {
+  RequestIdentity,
+  useRequestLifetime,
+  isStaleRequest,
+} from "@/lib/request-lifetime";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -38,9 +42,11 @@ import {
   TrashIcon,
 } from "@primer/octicons-react";
 import { ChevronDownIcon } from "lucide-react";
-import { useEffect, useRef, useState, type FormEvent } from "react";
+import { useContext, useEffect, useRef, useState, type FormEvent } from "react";
 
 import { GroupAccess } from "./groups";
+import { useSettingsCheckpoint } from "./checkpoint";
+import { memberDraftKey, parseMemberDraft } from "./member-draft";
 import {
   isRepositoryRole,
   repositoryRoleLabels,
@@ -111,28 +117,47 @@ export function MemberSettings({
   csrf: string;
   identity: Session["user"];
 }) {
-  const [state, setState] = useState<MembershipState>();
-  const [draft, setDraft] = useState<DraftMember[]>([]);
-  const [groups, setGroups] = useState<RepositoryGroup[]>([]);
+  const account = useContext(RequestIdentity);
+  const key = account ? memberDraftKey(account, repo.id) : null;
+  const { checkpoint, record, setRecord, storageError, persist } =
+    useSettingsCheckpoint(account, key, parseMemberDraft);
+  const [accepted, setAccepted] = useState<MembershipState>();
   const [error, setError] = useState<string>();
   const [success, setSuccess] = useState<string>();
-  const [conflict, setConflict] = useState(false);
   const membershipRead = useRequest<MembershipState>(
     endpoint(repo, "members"),
     repo.id,
   );
-  const loading = membershipRead.loading;
+  const current = membershipRead.data;
+  const state =
+    current &&
+    (accepted && accepted.revision > current.revision ? accepted : current);
+  const members = record?.update.members ?? state?.members ?? [];
+  const draft = members.map((member, id) => ({ ...member, id }));
+  const groups = record?.update.groups ?? state?.groups ?? [];
+  const baseline = record?.repository;
+  const targetChanged =
+    baseline &&
+    (baseline.owner !== repo.owner ||
+      baseline.name !== repo.name ||
+      baseline.organization_id !== repo.organization_id);
+  const stale =
+    record && state && record.update.expected_revision !== state.revision;
   const [saving, setSaving] = useState(false);
   const [editing, setEditing] = useState<number>();
   const [form, setForm] = useState<RepositoryMember>();
   const [removing, setRemoving] = useState<number>();
   const [redirecting, setRedirecting] = useState(false);
-  const nextId = useRef(0);
+  const busy = useRef(false);
   const subjectInput = useRef<HTMLInputElement>(null);
-
-  function membersToDraft(members: RepositoryMember[]) {
-    return members.map((member) => ({ ...member, id: nextId.current++ }));
-  }
+  const locked =
+    saving ||
+    redirecting ||
+    !state?.can_admin ||
+    !!targetChanged ||
+    !!stale ||
+    !!record?.submitted ||
+    checkpoint.current === undefined;
 
   function newMember() {
     return { subject: "", name: "", access: "read" } as const;
@@ -151,16 +176,38 @@ export function MemberSettings({
     setForm(undefined);
   }
 
-  function normalizedMembers() {
-    return draft.map(({ id: _, subject, name, access }) => ({
-      subject: subject.trim(),
-      name: name.trim(),
-      access,
-    }));
+  function stage(
+    nextMembers: RepositoryMember[],
+    nextGroups: RepositoryGroup[],
+  ) {
+    if (!account || !state || locked) return;
+    persist({
+      format: 1,
+      account,
+      repository: record?.repository ?? {
+        id: repo.id,
+        owner: repo.owner,
+        name: repo.name,
+        organization_id: repo.organization_id,
+      },
+      update: {
+        expected_revision: record?.update.expected_revision ?? state.revision,
+        members: nextMembers,
+        groups: nextGroups,
+      },
+      submitted: false,
+    });
+    setError(undefined);
+    setSuccess(undefined);
   }
 
   const capture = useRequestLifetime({
-    scope: repo.id,
+    scope: JSON.stringify([
+      repo.id,
+      repo.owner,
+      repo.name,
+      repo.organization_id,
+    ]),
     route: true,
     reset: () => {
       setSaving(false);
@@ -169,25 +216,12 @@ export function MemberSettings({
   });
   function load() {
     membershipRead.retry();
+    setAccepted(undefined);
     setError(undefined);
     setSuccess(undefined);
-  }
-  useEffect(() => {
-    if (membershipRead.error) {
-      setError(membershipRead.error);
-      return;
-    }
-    const membership = membershipRead.data;
-    if (!membership) return;
-    setState(membership);
-    setDraft(membersToDraft(membership.members));
-    setGroups(membership.groups);
-    setEditing(undefined);
-    setForm(undefined);
+    closeForm();
     setRemoving(undefined);
-    setConflict(false);
-    setSuccess(undefined);
-  }, [membershipRead.data, membershipRead.error]);
+  }
 
   useEffect(() => {
     if (!redirecting) return;
@@ -199,17 +233,19 @@ export function MemberSettings({
   }, [redirecting, repo, capture]);
 
   async function save() {
+    if (!record || locked || busy.current) return;
+    if (!persist({ ...record, submitted: true })) {
+      setRecord(record);
+      return;
+    }
+    const submitted = checkpoint.current;
     const lifetime = capture();
-    if (!state) return;
+    busy.current = true;
     setError(undefined);
     setSuccess(undefined);
     setSaving(true);
     try {
-      const update: AccessUpdate = {
-        expected_revision: state.revision,
-        members: normalizedMembers(),
-        groups,
-      };
+      const update: AccessUpdate = record.update;
       const response = await lifetime.fetch(endpoint(repo, "members"), {
         method: "PUT",
         headers: {
@@ -224,21 +260,52 @@ export function MemberSettings({
       lifetime.check();
       if (!response.ok) {
         const failure = body as MembershipFailure;
-        if (failure.error?.code === "membership_changed") {
-          setConflict(true);
-          setError(undefined);
-        } else
-          setError(failureMessage(body, "Membership could not be updated"));
+        const code = failure.error?.code;
+        // These validation replies precede the catalog write. Other failures
+        // can occur after commit while resolving the caller's new access.
+        if (
+          response.status === 422 &&
+          checkpoint.current === submitted &&
+          (code === "administrator_required" ||
+            code === "invalid_membership" ||
+            code === "oidc_required")
+        )
+          persist(record);
+        setError(
+          code === "membership_changed"
+            ? "Another administrator changed membership. Reload to compare the current grants."
+            : failureMessage(body, "Membership could not be confirmed"),
+        );
         return;
       }
       const membership = body as MembershipState;
-      setState(membership);
-      setDraft(membersToDraft(membership.members));
-      setGroups(membership.groups);
-      setEditing(undefined);
-      setForm(undefined);
+      if (
+        !(
+          membership.revision === update.expected_revision ||
+          membership.revision === update.expected_revision + 1
+        ) ||
+        membership.members.length !== update.members.length ||
+        !membership.members.every(({ subject, name, access }, index) => {
+          const member = update.members[index];
+          return (
+            member.subject === subject &&
+            member.name === name &&
+            member.access === access
+          );
+        }) ||
+        membership.groups.length !== update.groups.length ||
+        !membership.groups.every(({ group, access }, index) => {
+          const grant = update.groups[index];
+          return grant.group === group && grant.access === access;
+        })
+      )
+        throw new Error(
+          "The reply did not confirm the original membership proposal.",
+        );
+      setAccepted(membership);
+      if (checkpoint.current === submitted) persist(undefined);
+      closeForm();
       setRemoving(undefined);
-      setConflict(false);
       setSuccess("Access updated.");
       if (identity && !membership.can_admin) setRedirecting(true);
     } catch (failure) {
@@ -249,6 +316,7 @@ export function MemberSettings({
           : "Membership could not be updated",
       );
     } finally {
+      busy.current = false;
       if (lifetime.current()) setSaving(false);
     }
   }
@@ -262,14 +330,13 @@ export function MemberSettings({
       access: form.access,
     };
     if (!member.subject || !member.name) return;
-    setDraft((members) =>
+    stage(
       editing === undefined
-        ? [...members, { ...member, id: nextId.current++ }]
-        : members.map((candidate) =>
-            candidate.id === editing
-              ? { ...member, id: candidate.id }
-              : candidate,
+        ? [...members, member]
+        : members.map((candidate, index) =>
+            index === editing ? member : candidate,
           ),
+      groups,
     );
     setEditing(undefined);
     setForm(undefined);
@@ -289,7 +356,7 @@ export function MemberSettings({
   const missingRequiredField = draft.some(
     (member) => !member.subject.trim() || !member.name.trim(),
   );
-  if (loading)
+  if (membershipRead.loading)
     return (
       <section className="settings-content">
         <p role="status">Loading members…</p>
@@ -298,7 +365,9 @@ export function MemberSettings({
   if (!state)
     return (
       <section className="settings-content">
-        <p role="alert">{error ?? "Membership could not be loaded"}</p>
+        <p role="alert">
+          {membershipRead.error ?? "Membership could not be loaded"}
+        </p>
         <Button variant="outline" onClick={() => void load()}>
           Retry
         </Button>
@@ -311,21 +380,58 @@ export function MemberSettings({
           <h2 id="member-settings">Members</h2>
           <p>Manage who can access this repository and what they can do.</p>
         </div>
-        <Button size="sm" variant="default" onClick={startNewMember}>
+        <Button
+          size="sm"
+          variant="default"
+          disabled={locked}
+          onClick={startNewMember}
+        >
           <PlusIcon data-icon="inline-start" />
           Add member
         </Button>
       </div>
-      {conflict && (
-        <div className="notice error" role="alert">
+      {record && (record.submitted || stale || targetChanged) && (
+        <div className="notice">
           <p>
-            Another administrator changed membership. Reload before saving
-            again.
+            Original revision {record.update.expected_revision} · current
+            revision {state.revision}.
+            {targetChanged && " Repository ownership changed."}
           </p>
+          {record.submitted && (
+            <p>The saved proposal may have changed access.</p>
+          )}
+          <details>
+            <summary>Current membership</summary>
+            <ul>
+              {state.members.map(({ subject, name, access }) => (
+                <li key={subject}>
+                  {name} ({subject}) · {repositoryRoleLabels[access]}
+                </li>
+              ))}
+              {state.groups.map(({ group, access }) => (
+                <li key={`group:${group}`}>
+                  {group} · {repositoryRoleLabels[access]}
+                </li>
+              ))}
+            </ul>
+          </details>
           <Button variant="outline" onClick={() => void load()}>
             <SyncIcon data-icon="inline-start" />
             Reload members
           </Button>
+        </div>
+      )}
+      {storageError && (
+        <div className="notice error" role="alert">
+          <p>{storageError}</p>
+          {record && (
+            <a
+              download="crab-membership.json"
+              href={`data:application/json;charset=utf-8,${encodeURIComponent(JSON.stringify(record))}`}
+            >
+              Export current proposal
+            </a>
+          )}
         </div>
       )}
       {error && <p role="alert">{error}</p>}
@@ -367,6 +473,7 @@ export function MemberSettings({
                         variant="ghost"
                         aria-label={`Edit ${label}`}
                         title={`Edit ${label}`}
+                        disabled={locked}
                         onClick={() => startEdit(member)}
                       >
                         <PencilIcon data-icon="inline-start" />
@@ -376,6 +483,7 @@ export function MemberSettings({
                         variant="destructive"
                         aria-label={`Remove ${label}`}
                         title={`Remove ${label}`}
+                        disabled={locked}
                         onClick={() => {
                           setRemoving(member.id);
                           setEditing(undefined);
@@ -392,7 +500,7 @@ export function MemberSettings({
           </div>
         )}
       </div>
-      {form && (
+      {form && !locked && (
         <Dialog
           open
           onOpenChange={(open) => {
@@ -514,7 +622,7 @@ export function MemberSettings({
           </DialogContent>
         </Dialog>
       )}
-      {removing !== undefined && (
+      {removing !== undefined && !locked && (
         <div
           className="member-remove-confirm"
           role="region"
@@ -536,8 +644,9 @@ export function MemberSettings({
                 size="sm"
                 variant="destructive"
                 onClick={() => {
-                  setDraft((members) =>
-                    members.filter((member) => member.id !== removing),
+                  stage(
+                    members.filter((_, index) => index !== removing),
+                    groups,
                   );
                   setRemoving(undefined);
                   setError(undefined);
@@ -559,8 +668,8 @@ export function MemberSettings({
           <Separator className="my-6" />
           <GroupAccess
             value={groups}
-            onChange={setGroups}
-            disabled={saving || loading || redirecting}
+            onChange={(next) => stage(members, next)}
+            disabled={locked}
           />
         </>
       )}
@@ -571,11 +680,27 @@ export function MemberSettings({
         </span>
         <Button
           variant="default"
-          disabled={saving || missingRequiredField || redirecting}
+          disabled={locked || !record || missingRequiredField}
           onClick={() => void save()}
         >
           {saving ? "Saving…" : "Save access"}
         </Button>
+        {record && (
+          <Button
+            variant="outline"
+            disabled={saving}
+            onClick={() => {
+              if (persist(undefined)) {
+                closeForm();
+                setRemoving(undefined);
+                setError(undefined);
+                setSuccess(undefined);
+              }
+            }}
+          >
+            Discard membership proposal
+          </Button>
+        )}
       </div>
     </section>
   );

@@ -4790,6 +4790,7 @@ test("repository settings manage members with a revisioned CSRF-protected replac
 }) => {
   let revision = 42;
   let conflictNext = false;
+  let loseReply = false;
   let members = [
     { subject: "alice-id", name: "Alice", access: "admin" },
     { subject: "bob-id", name: "Bob", access: "read" },
@@ -4863,6 +4864,7 @@ test("repository settings manage members with a revisioned CSRF-protected replac
       expect(update.expected_revision).toBe(revision);
       revision += 1;
       members = update.members;
+      if (loseReply) return route.abort("failed");
       return route.fulfill({
         json: {
           revision,
@@ -4932,6 +4934,8 @@ test("repository settings manage members with a revisioned CSRF-protected replac
   form = page.locator(".member-form");
   await form.getByLabel("Display name").fill("Charles draft");
   await form.getByRole("button", { name: "Save member" }).click();
+  await page.reload();
+  await expect(page.getByText("Charles draft", { exact: true })).toBeVisible();
   conflictNext = true;
   await page.getByRole("button", { name: "Save access" }).click();
   await expect(page.getByRole("alert")).toContainText(
@@ -4940,6 +4944,16 @@ test("repository settings manage members with a revisioned CSRF-protected replac
   await expect(page.getByText("Charles draft", { exact: true })).toBeVisible();
 
   await page.getByRole("button", { name: "Reload members" }).click();
+  await expect(
+    page.getByText("Original revision 44 · current revision 45."),
+  ).toBeVisible();
+  await expect(page.getByText("Charles draft", { exact: true })).toBeVisible();
+  await expect(
+    page.getByRole("button", { name: "Save access" }),
+  ).toBeDisabled();
+  await page
+    .getByRole("button", { name: "Discard membership proposal" })
+    .click();
   await expect(page.getByText("Remote change", { exact: true })).toBeVisible();
   await expect(page.getByText("Charles draft", { exact: true })).toHaveCount(0);
 
@@ -4952,6 +4966,31 @@ test("repository settings manage members with a revisioned CSRF-protected replac
   await expect(page.getByRole("alert")).toContainText(
     "At least one administrator is required.",
   );
+  await page
+    .getByRole("button", { name: "Discard membership proposal" })
+    .click();
+  await page.getByRole("button", { name: "Edit Remote change" }).click();
+  form = page.locator(".member-form");
+  await form.getByLabel("Display name").fill("Committed without reply");
+  await form.getByRole("button", { name: "Save member" }).click();
+  loseReply = true;
+  await page.getByRole("button", { name: "Save access" }).click();
+  await expect(page.getByRole("alert")).toBeVisible();
+  await page.reload();
+  await expect(
+    page.getByText("Original revision 45 · current revision 46."),
+  ).toBeVisible();
+  await expect(
+    page.getByRole("button", { name: "Save access" }),
+  ).toBeDisabled();
+  const href = await page
+    .getByRole("region", { name: "Saved membership proposals" })
+    .getByRole("link", { name: "Export proposal" })
+    .getAttribute("href");
+  const proposal = JSON.parse(decodeURIComponent(href!.split(",")[1]));
+  expect(proposal.update).toEqual(updates[4]);
+  expect(proposal.submitted).toBe(true);
+  expect(updates).toHaveLength(5);
 
   await selectTheme(page, "dark");
   await page.setViewportSize({ width: 390, height: 800 });

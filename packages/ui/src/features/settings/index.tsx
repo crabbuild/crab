@@ -200,7 +200,12 @@ export function Settings({
             )}
           </div>
         ) : (
-          <MemberSettings repo={repo} csrf={csrf} identity={identity} />
+          <MemberSettings
+            key={repo.id}
+            repo={repo}
+            csrf={csrf}
+            identity={identity}
+          />
         )
       ) : section === "mentions" ? (
         <MentionSettings key={repo.id} repo={repo} csrf={csrf} />

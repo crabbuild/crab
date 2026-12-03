@@ -2,6 +2,7 @@ import { settingsCheckpointEvent, writeSettingsCheckpoint } from "./checkpoint";
 import { useContext, useEffect, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { RequestIdentity } from "@/lib/request-lifetime";
+import { memberDraftPrefix, parseMemberDraft } from "./member-draft";
 import {
   parseProtectionDraft,
   protectionDraftPrefix,
@@ -13,6 +14,12 @@ import {
 } from "./team-access-draft";
 
 const proposalKinds = [
+  {
+    title: "Saved membership proposals",
+    filename: "crab-membership.json",
+    prefix: memberDraftPrefix,
+    parse: parseMemberDraft,
+  },
   {
     title: "Saved branch protection proposals",
     filename: "crab-branch-protection.json",

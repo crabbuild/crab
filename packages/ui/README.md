@@ -820,6 +820,10 @@ available for export or explicit local discard. Repository team access saves the
 original organization and catalog revision with the proposed grants. Reloading
 current grants leaves a pending proposal intact for comparison. A user must
 explicitly discard it before opening a new edit against the current revision.
+Direct member and OIDC group grants share an account- and repository-bound
+proposal with the original catalog revision. The editor keeps a saved proposal
+locked after a conflict or missing confirmation and displays current membership
+on request. The same account can export the proposal after losing access.
 
 Both upload owners use a bundled same-origin module worker and native WebCrypto
 SHA256, serially. A worker keeps hashing off the UI thread; digest is not streaming
