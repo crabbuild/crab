@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
     catalog::membership_changes::{NativeAuthorityCommand, NativeAuthorityEdit},
-    cells::organization::{ChangeMember, CheckMemberChange, teams},
+    cells::organization::{ChangeMember, CheckMemberChange, RecoverMemberChange, teams},
 };
 
 pub(crate) enum NativeOutcome {
@@ -56,8 +56,9 @@ pub(super) async fn admit_locked(
             member_version,
             reinstates,
         } => {
-            let offer = invitation(&cells, address, decision.actor)
+            let offer = invitation_view(&cells, address, decision.actor)
                 .await?
+                .and_then(|view| view.invitation)
                 .ok_or(Error::Conflict)?;
             if !decision.accept
                 || offer.state != InvitationState::Pending
@@ -84,14 +85,27 @@ pub(super) async fn admit_locked(
 pub(super) async fn finish(server: &Server, edit: &NativeAuthorityEdit) -> Result<NativeOutcome> {
     let cells = server.cells().ok_or(Error::CellUnavailable)?;
     let address = target(edit.organization)?;
-    // Each native writer checks its permanent, scoped request receipt first.
-    // A late RPC cannot reapply after Finish, even when current authority changed.
     let result = match &edit.command {
-        NativeAuthorityCommand::Member(request) => NativeOutcome::Member(app::command_output(
-            cells
-                .command::<ChangeMember>(address, app::mutation_identity()?, request.clone())
-                .await,
-        )?),
+        NativeAuthorityCommand::Member(request) => {
+            let saved = app::query_output(
+                cells
+                    .query::<RecoverMemberChange>(address, None, request.clone())
+                    .await,
+            )?;
+            let outcome = match saved {
+                Some(outcome) => outcome,
+                None => app::command_output(
+                    cells
+                        .command::<ChangeMember>(
+                            address,
+                            app::mutation_identity()?,
+                            request.clone(),
+                        )
+                        .await,
+                )?,
+            };
+            NativeOutcome::Member(outcome)
+        }
         NativeAuthorityCommand::Invitation {
             decision,
             member_version,

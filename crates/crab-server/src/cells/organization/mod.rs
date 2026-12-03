@@ -37,7 +37,7 @@ pub(crate) mod teams;
 pub(crate) use commands::{
     Bootstrap, BootstrapInput, ChangeMember, ChangeOutcome, CheckDeparture, CheckMemberChange,
     Departure, DepartureMember, DepartureMode, Edit, EditInput, FinalizeDeparture,
-    MAX_DEPARTURE_MEMBERS, MemberChange,
+    MAX_DEPARTURE_MEMBERS, MemberChange, RecoverMemberChange,
 };
 #[cfg(test)]
 pub(crate) use invitations::Reinstatement;
@@ -457,17 +457,10 @@ pub(in crate::cells) fn authorize(
     if !mutation && operation == teams::GetRepositoryTeamAccess::ID {
         return Ok(());
     }
-    if operation == CheckMemberChange::ID && !mutation {
+    if !mutation && matches!(operation, CheckMemberChange::ID | RecoverMemberChange::ID) {
+        // The admission read checks current owner authority. Only trusted
+        // catalog recovery can read a receipt after a prepared edit revokes it.
         return Ok(());
-    }
-    if operation == ChangeMember::ID && mutation {
-        let request: MemberChange = serde_json::from_value(input.clone())?;
-        if !request.valid() {
-            return Err(Error::Invalid("member request is invalid"));
-        }
-        if commands::recover_member_change(context, &request)?.is_some() {
-            return Ok(());
-        }
     }
     if projects::handles(operation, mutation) {
         return projects::authorize(context, operation, mutation, input);
@@ -708,6 +701,7 @@ pub(in crate::cells) fn dispatch_read(
             invoke_read::<projects::GetAttachmentSources>(context, input)
         }
         CheckMemberChange::ID => invoke_read::<CheckMemberChange>(context, input),
+        RecoverMemberChange::ID => invoke_read::<RecoverMemberChange>(context, input),
         membership::RequireReady::ID => invoke_read::<membership::RequireReady>(context, input),
         membership::GetPreparation::ID => invoke_read::<membership::GetPreparation>(context, input),
         membership::InspectSources::ID => invoke_read::<membership::InspectSources>(context, input),

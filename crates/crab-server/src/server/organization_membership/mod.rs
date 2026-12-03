@@ -313,11 +313,11 @@ async fn finish_departure(
     Ok(members)
 }
 
-async fn invitation(
+async fn invitation_view(
     cells: &CellClient,
     address: Address,
     actor: Uuid,
-) -> Result<Option<Invitation>> {
+) -> Result<Option<crate::cells::organization::InvitationView>> {
     Ok(cells
         .query::<GetInvitation>(
             address,
@@ -329,8 +329,7 @@ async fn invitation(
         )
         .await
         .map_err(read_error)?
-        .output
-        .and_then(|view| view.invitation))
+        .output)
 }
 
 async fn native_decision(
@@ -358,13 +357,16 @@ pub(crate) async fn decide_locked(
     if decision.accept {
         let catalog = server.catalog().ok_or(Error::NotFound)?;
         let (document, _) = catalog.load().await.map_err(app::repository_access_error)?;
-        let offer = invitation(&cells, address, decision.actor)
+        let view = invitation_view(&cells, address, decision.actor)
             .await?
             .ok_or(Error::NotFound)?;
+        let offer = view.invitation.ok_or(Error::NotFound)?;
         if offer.state == InvitationState::Accepted
             && offer.version == decision.version.checked_add(1).ok_or(Error::Conflict)?
         {
-            return Ok(offer);
+            // An accepted offer lacks organization metadata once the recipient
+            // loses membership. The recipient can still read its history.
+            return view.organization.map(|_| offer).ok_or(Error::Conflict);
         }
         if offer.state != InvitationState::Pending || offer.version != decision.version {
             return Err(Error::Conflict);
@@ -428,8 +430,9 @@ async fn resolve_invitation(
     let cells = server.cells().ok_or(Error::CellUnavailable)?;
     let address = target(organization)?;
     for attempt in 0..2 {
-        let offer = invitation(&cells, address, decision.actor)
+        let offer = invitation_view(&cells, address, decision.actor)
             .await?
+            .and_then(|view| view.invitation)
             .ok_or(Error::CellContract("Captured invitation is missing"))?;
         if offer.version < decision.version {
             return Err(Error::Conflict);

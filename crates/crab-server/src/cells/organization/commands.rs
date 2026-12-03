@@ -510,7 +510,7 @@ impl MemberChange {
         !self.request_id.is_nil()
             && !self.actor.is_nil()
             && !self.member.is_nil()
-            && (1..MAX_VERSION).contains(&self.version)
+            && self.version < MAX_VERSION
             && serde_json::to_vec(self)
                 .is_ok_and(|bytes| bytes.len() <= crate::cells::application::MAX_DOCUMENT_BYTES)
     }
@@ -522,12 +522,10 @@ fn member_change_digest(context: &Transaction<'_>, request: &MemberChange) -> Re
     digest.update(&serde_json::to_vec(request)?);
     Ok(digest.finalize())
 }
-pub(super) fn recover_member_change(
+fn recover_member_change(
     context: &Transaction<'_>,
     request: &MemberChange,
 ) -> Result<Option<ChangeOutcome<Member>>> {
-    // Authorization also looks up receipts before command dispatch.
-    // Missing receipt tables must return the migration error at either entry.
     teams::ensure_ready(context)?;
     membership::ensure_ready(context)?;
     let rows = context.query(
@@ -563,6 +561,22 @@ impl Read for CheckMemberChange {
             ChangeMember::ID,
             true,
             &serde_json::to_value(input)?,
-        )
+        )?;
+        teams::ensure_ready(context)?;
+        membership::ensure_ready(context)
+    }
+}
+
+pub(crate) struct RecoverMemberChange;
+impl Read for RecoverMemberChange {
+    const CLASS: &'static str = CLASS;
+    const ID: u32 = 120;
+    type Input = MemberChange;
+    type Output = Option<ChangeOutcome<Member>>;
+    fn execute(context: &mut Transaction<'_>, input: Self::Input) -> Result<Self::Output> {
+        if !input.valid() {
+            return Err(Error::Invalid("member request is invalid"));
+        }
+        recover_member_change(context, &input)
     }
 }

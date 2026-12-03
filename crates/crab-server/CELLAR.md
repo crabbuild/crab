@@ -294,6 +294,9 @@ transaction before receipt replay. Team commands separately permit recovery of
 actor-bound terminal decisions after revocation; they return only an
 already-known target UUID or rejection code. Privileged content and
 grants cannot pass that exception.
+A trusted catalog worker can settle a prepared membership edit from its exact
+durable receipt after the edit has revoked the original owner's authority.
+The normal member command still checks current owner authority before replay.
 Member and invitation pages seek indexed UUIDs with limits 1–50 and
 organization/revision-bound cursors. Public profile enrichment is bounded and
 followed by a current organization permission check.
@@ -308,6 +311,7 @@ sending the new offer. Removing or converting a member cancels their pending
 offers and advances their versions in the membership transaction. A role change
 while the sender remains a member leaves their pending offers active.
 Acceptance commits its offer state, membership version and audit event atomically.
+An exact acceptance reply can be recovered while the recipient remains a member.
 Reads do not mutate expired offers. Closed offers cannot regrant access after
 removal or disclose current organization metadata to a former member. Their
 recipient can still inspect the historical invitation status. Immutable activity entries share the command's SQL/KV transaction;

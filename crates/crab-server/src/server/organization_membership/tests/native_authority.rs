@@ -102,6 +102,72 @@ async fn authority_marker_recovers_member_commit_and_permanent_ack_after_restart
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn authority_recovery_can_settle_an_owners_committed_self_demotion() {
+    let mut f = Fixture::new().await;
+    let person = member(&f).await;
+    f.write::<ChangeMember>(MemberChange {
+        request_id: Uuid::now_v7(),
+        actor: f.owner,
+        member: person.actor,
+        version: person.version,
+        role: Some(Role::Owner),
+    })
+    .await;
+    let request = MemberChange {
+        request_id: Uuid::now_v7(),
+        actor: f.owner,
+        member: f.owner,
+        version: 1,
+        role: Some(Role::Member),
+    };
+    let edit = NativeAuthorityEdit {
+        organization: f.organization,
+        command: NativeAuthorityCommand::Member(request.clone()),
+    };
+    let revision = f.catalog.load().await.unwrap().0.version;
+    f.catalog
+        .prepare_native_authority(f.organization, revision, edit, &f.server.cancellation)
+        .await
+        .unwrap();
+    assert!(matches!(
+        f.write::<ChangeMember>(request).await,
+        ChangeOutcome::Applied(Member {
+            role: Role::Member,
+            ..
+        })
+    ));
+    f.restart().await;
+    recover(&f.server, f.organization).await.unwrap();
+    let settled = !f
+        .catalog
+        .load()
+        .await
+        .unwrap()
+        .0
+        .pending_membership_changes
+        .contains_key(&f.organization);
+    let demoted = f
+        .server
+        .cells()
+        .unwrap()
+        .query::<GetMember>(
+            Address::Organization(f.organization),
+            None,
+            MemberKey {
+                actor: person.actor,
+                member: f.owner,
+            },
+        )
+        .await
+        .unwrap()
+        .output
+        .unwrap();
+    f.close().await;
+    assert!(settled);
+    assert_eq!((demoted.role, demoted.version), (Role::Member, 2));
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn invitation_marker_recovers_long_subject_first_join_and_team_only_reinstatement() {
     use crate::cells::organization::teams;
     let mut f = Fixture::new().await;
@@ -166,13 +232,14 @@ async fn invitation_marker_recovers_long_subject_first_join_and_team_only_reinst
         assert!(matches!(applied, ChangeOutcome::Applied(_)));
         f.restart().await;
         recover(&f.server, f.organization).await.unwrap();
-        let accepted = invitation(
+        let accepted = invitation_view(
             &f.server.cells().unwrap(),
             Address::Organization(f.organization),
             person,
         )
         .await
         .unwrap()
+        .and_then(|view| view.invitation)
         .unwrap();
         assert_eq!(accepted.state, InvitationState::Accepted);
         assert_eq!(accepted.version, offer.version + 1);
@@ -303,13 +370,14 @@ async fn expired_admitted_invitation_closes_permanently_before_catalog_finish() 
     })
     .await;
     recover(&f.server, f.organization).await.unwrap();
-    let closed = invitation(
+    let closed = invitation_view(
         &f.server.cells().unwrap(),
         Address::Organization(f.organization),
         person,
     )
     .await
     .unwrap()
+    .and_then(|view| view.invitation)
     .unwrap();
     // Reopen the deadline window to model a rollback after the expiry decision.
     // The persisted closed version, rather than time, must fence the late RPC.
