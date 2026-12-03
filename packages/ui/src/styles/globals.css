@@ -881,21 +881,6 @@ main {
 .diff-markdown-preview > .discussion-markdown {
   padding: --spacing(4);
 }
-.inline-review-header {
-  display: flex;
-  align-items: flex-end;
-  justify-content: space-between;
-  gap: --spacing(6);
-  margin: --spacing(1) 0 --spacing(5);
-}
-.inline-review-header h2 {
-  margin: --spacing(1) 0 0;
-  font-size: var(--text-2xl);
-}
-.inline-review-header p {
-  max-width: 680px;
-  margin: --spacing(1.5) 0 0;
-}
 .inline-review-annotation {
   display: block;
   width: calc(100% - 24px);
@@ -1493,11 +1478,6 @@ main {
   .change-diff-list {
     padding: --spacing(3);
   }
-  .inline-review-header {
-    align-items: flex-start;
-    flex-direction: column;
-    gap: --spacing(3);
-  }
   .review-thread-summary {
     padding-left: --spacing(6);
   }
@@ -1604,7 +1584,7 @@ main {
 }
 .pull-title h2 {
   font-size: var(--text-3xl);
-  font-weight: 400;
+  font-weight: 600;
   overflow-wrap: anywhere;
 }
 .pull-summary {
@@ -1614,55 +1594,42 @@ main {
   flex-wrap: wrap;
   margin-top: --spacing(3);
   color: var(--muted-foreground);
-}
-.pull-state {
-  display: inline-flex;
-  align-items: center;
-  gap: --spacing(1.5);
-  padding: --spacing(1.5) --spacing(3);
-  color: var(--primary-foreground);
-  border-radius: var(--radius-full);
-  font-weight: 600;
-}
-.pull-state.open {
-  background: var(--success);
-}
-.pull-state.closed {
-  background: var(--destructive);
-}
-.pull-state.merged {
-  background: var(--done);
+  overflow-wrap: anywhere;
 }
 .pull-tabs {
   display: flex;
+  flex-wrap: wrap;
   gap: --spacing(1);
-  margin-bottom: --spacing(6);
-  overflow-x: auto;
-  border-bottom: 1px solid var(--border);
+  margin-bottom: --spacing(5);
+  padding: --spacing(1);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  background: var(--muted);
 }
 .pull-tabs a {
-  position: relative;
   display: inline-flex;
+  min-height: 36px;
   align-items: center;
-  gap: 7px;
-  padding: --spacing(3) --spacing(4);
-  color: var(--foreground);
+  gap: --spacing(2);
+  border: 1px solid transparent;
+  border-radius: var(--radius-md);
+  padding: --spacing(1.5) --spacing(3);
+  color: var(--muted-foreground);
+  font-size: var(--text-sm);
 }
-.pull-tabs a:hover {
-  background: var(--muted);
+.pull-tabs a:hover,
+.pull-tabs a.active {
+  background: var(--background);
+  color: var(--foreground);
   text-decoration: none;
 }
 .pull-tabs a.active {
+  border-color: var(--border);
   font-weight: 600;
 }
-.pull-tabs a.active::after {
-  content: "";
-  position: absolute;
-  right: 8px;
-  bottom: -1px;
-  left: 8px;
-  height: 2px;
-  background: var(--foreground);
+.pull-tabs a:focus-visible {
+  outline: 2px solid var(--ring);
+  outline-offset: -1px;
 }
 .pull-commits > .section-heading {
   align-items: flex-end;
@@ -2109,10 +2076,9 @@ main {
     width: 100%;
     max-width: 100%;
   }
-  .pull-tabs a {
-    flex: 0 0 auto;
-    padding: --spacing(2.5) 9px;
-    font-size: var(--text-caption);
+  .pull-tabs {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
   }
   .commit-list li {
     grid-template-columns: 28px minmax(0, 1fr);
@@ -7733,9 +7699,6 @@ main {
   align-items: start;
 }
 
-.pull-state.draft {
-  background: var(--muted-foreground);
-}
 .pull-status-icon.draft {
   color: var(--muted-foreground);
 }

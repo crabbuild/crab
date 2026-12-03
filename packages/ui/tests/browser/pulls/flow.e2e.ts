@@ -457,6 +457,16 @@ test("a rejected stale comparison reloads before submitting a fresh pull request
     .click();
   await expect(title).toHaveValue("Keep this draft");
   await expect(description).toHaveValue("Discuss the current branch.");
+  const reviewedComparison = page.getByRole("button", {
+    name: "Use reviewed comparison",
+    exact: true,
+  });
+  await expect(reviewedComparison).toBeVisible();
+  await expect(submit).toBeDisabled();
+  await expect(
+    page.getByText("The head branch has no commits to propose."),
+  ).toHaveCount(0);
+  await reviewedComparison.click();
   await submit.click();
 
   await expect(page).toHaveURL(/\/pull\/2$/);
@@ -544,6 +554,9 @@ test("viewed files survive reload and clear when the file changes", async ({
   await viewed.click();
   await expect(viewed).toBeChecked();
   await expect(page.getByText("1 of 1 files viewed")).toBeVisible();
+  await expect(
+    page.getByRole("progressbar", { name: "Files viewed" }),
+  ).toHaveAttribute("aria-valuenow", "1");
   const filter = page.getByRole("searchbox", { name: "Filter changed files" });
   const hideViewed = page.getByRole("checkbox", { name: "Hide viewed" });
   await filter.fill("README");
@@ -575,6 +588,9 @@ test("viewed files survive reload and clear when the file changes", async ({
   await page.reload();
   await expect(viewed).not.toBeChecked();
   await expect(page.getByText("0 of 1 files viewed")).toBeVisible();
+  await expect(
+    page.getByRole("progressbar", { name: "Files viewed" }),
+  ).toHaveAttribute("aria-valuenow", "0");
 });
 
 test("pending review comments survive reload and retry the same submission", async ({

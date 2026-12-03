@@ -7,6 +7,37 @@ import {
   selectDarkTheme,
 } from "../accessibility";
 
+test("pull request navigation and merge status are reachable on a small screen", async ({
+  page,
+}) => {
+  await mockPullRequest(page);
+  await page.setViewportSize({ width: 320, height: 800 });
+  await page.goto("/team/project/pull/1");
+  await selectDarkTheme(page);
+  const tabs = page.getByRole("navigation", {
+    name: "Pull request",
+    exact: true,
+  });
+  await expect(
+    tabs.getByRole("link", { name: "Conversation" }),
+  ).toHaveAttribute("aria-current", "page");
+  for (const name of ["Conversation", "Commits", "Checks", "Files changed"]) {
+    await expect(tabs.getByRole("link", { name, exact: true })).toBeInViewport({
+      ratio: 1,
+    });
+  }
+  await expectNoAccessibilityViolations(page);
+
+  const jump = page.getByRole("link", { name: "Merge status", exact: true });
+  await jump.focus();
+  await page.keyboard.press("Enter");
+  await expect(page).toHaveURL(/#pull-merge-status$/);
+  await expect(page.locator("#pull-merge-status")).toBeFocused();
+  await expect(
+    page.getByRole("region", { name: "Merge status" }),
+  ).toBeInViewport();
+});
+
 test("required checks show each same-name report and the commit they must pass on", async ({
   page,
 }) => {

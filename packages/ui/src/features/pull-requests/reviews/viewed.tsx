@@ -4,6 +4,7 @@ import {
 } from "@/lib/request-lifetime";
 import { useMutation } from "@/components/discussion/mutations";
 import { Button } from "@/components/ui/button";
+import { Progress as ProgressBar } from "@/components/ui/progress";
 import { Checkbox } from "@/components/ui/checkbox";
 import {
   endpoint,
@@ -117,6 +118,7 @@ export function useViewedFiles(
       </label>
     );
   }
+  const viewed = tracked.filter(isViewed).length;
   const status =
     request.error || mutation.error ? (
       <div className="discussion-actions">
@@ -134,9 +136,17 @@ export function useViewedFiles(
         </Button>
       </div>
     ) : progress && tracked.length > 0 ? (
-      <p className="muted" role="status">
-        {tracked.filter(isViewed).length} of {tracked.length} files viewed
-      </p>
+      <div className="grid w-44 max-w-full gap-1.5">
+        <p className="text-sm text-muted-foreground" role="status">
+          {viewed} of {tracked.length} files viewed
+        </p>
+        <ProgressBar
+          aria-label="Files viewed"
+          value={viewed}
+          max={tracked.length}
+          className="bg-border motion-reduce:[&_[data-slot=progress-indicator]]:transition-none"
+        />
+      </div>
     ) : request.loading && tracked.length > 0 ? (
       <p className="muted" role="status">
         Loading viewed files…

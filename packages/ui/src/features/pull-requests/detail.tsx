@@ -18,6 +18,7 @@ import { repoHref, repositoryRoute } from "@/lib/repository-route";
 import { Link } from "@/components/navigation/link";
 import { Result, RequestWidget } from "@/components/request/result";
 import { Alert, AlertDescription } from "@/components/ui/alert";
+import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
   ChangeComparison,
@@ -27,7 +28,9 @@ import { short } from "@/lib/format";
 import {
   ChecklistIcon,
   CommentIcon,
+  DiffIcon,
   GitCommitIcon,
+  GitMergeIcon,
 } from "@primer/octicons-react";
 
 import { PullCommits } from "./commits";
@@ -43,14 +46,25 @@ import { PullReviewThreads } from "./reviews/threads";
 import { LinkedReviewThread } from "./reviews/thread-card";
 import { SuggestionCommit, useSuggestionBatch } from "./reviews/suggestion";
 
+const pullBadgeVariants = {
+  open: "success",
+  closed: "destructive",
+  merged: "info",
+  draft: "secondary",
+} as const;
+
 function PullBadge({ pull }: { pull: PullRequest }) {
   const status = pullStatus(pull);
   const Icon = pullIcons[status];
   return (
-    <span className={`pull-state ${status}`} aria-live="polite">
-      <Icon />
+    <Badge
+      variant={pullBadgeVariants[status]}
+      aria-live="polite"
+      className="pull-state h-6 px-2.5"
+    >
+      <Icon aria-hidden="true" />
       {status[0].toUpperCase() + status.slice(1)}
-    </span>
+    </Badge>
   );
 }
 
@@ -208,17 +222,30 @@ export function PullDetail({
               </AlertDescription>
             </Alert>
           )}
-          <div className="pull-title">
+          <header className="pull-title">
             <div className="flex flex-wrap items-start justify-between gap-3">
               <h2>
                 {data.title} <span className="muted">#{data.number}</span>
               </h2>
-              <EditPullRequest
-                repo={repo}
-                pull={data}
-                csrf={csrf}
-                accept={accept}
-              />
+              <div className="flex flex-wrap items-center gap-2">
+                {!publicReader && tab === "conversation" && (
+                  <Button asChild variant="ghost" size="sm">
+                    <a href="#pull-merge-status">
+                      <GitMergeIcon
+                        data-icon="inline-start"
+                        aria-hidden="true"
+                      />
+                      Merge status
+                    </a>
+                  </Button>
+                )}
+                <EditPullRequest
+                  repo={repo}
+                  pull={data}
+                  csrf={csrf}
+                  accept={accept}
+                />
+              </div>
             </div>
             <div className="pull-summary">
               <PullBadge pull={data} />
@@ -241,24 +268,27 @@ export function PullDetail({
                     "from an unavailable source branch"
                   ) : data.head_repository ? (
                     <>
-                      <code>{short(data.head_oid)}</code> from{" "}
                       <Link
                         href={repoHref(data.head_repository, {
                           rev: data.head_ref,
                         })}
                       >
                         <code>
+                          {data.head_repository.owner}/
                           {data.head_repository.name}:{branch(data.head_ref)}
                         </code>
                       </Link>
                     </>
                   ) : (
-                    <>
-                      <code>{short(data.head_oid)}</code> from{" "}
-                      <code>{branch(data.head_ref)}</code>
-                    </>
+                    <code>{branch(data.head_ref)}</code>
                   )}{" "}
                   into <code>{branch(data.base_ref)}</code>
+                  {data.head_ref && (
+                    <span className="ms-2 inline-flex items-center gap-1 text-xs">
+                      <GitCommitIcon aria-hidden="true" />
+                      <code title={data.head_oid}>{short(data.head_oid)}</code>
+                    </span>
+                  )}
                 </span>
               )}
               {data.can_change_base && !repo.archived && (
@@ -272,7 +302,7 @@ export function PullDetail({
                 />
               )}
             </div>
-          </div>
+          </header>
           <ConversationLockControl
             repo={repo}
             target={`pulls/${number}`}
@@ -288,7 +318,7 @@ export function PullDetail({
                 pull: String(number),
               })}
             >
-              <CommentIcon /> Conversation
+              <CommentIcon aria-hidden="true" /> Conversation
             </Link>
             <Link
               className={tab === "commits" ? "active" : ""}
@@ -299,7 +329,7 @@ export function PullDetail({
                 pull_tab: "commits",
               })}
             >
-              <GitCommitIcon /> Commits
+              <GitCommitIcon aria-hidden="true" /> Commits
             </Link>
             {!publicReader && (
               <Link
@@ -311,7 +341,7 @@ export function PullDetail({
                   pull_tab: "checks",
                 })}
               >
-                <ChecklistIcon /> Checks
+                <ChecklistIcon aria-hidden="true" /> Checks
               </Link>
             )}
             <Link
@@ -323,7 +353,7 @@ export function PullDetail({
                 pull_tab: "files",
               })}
             >
-              Files changed
+              <DiffIcon aria-hidden="true" /> Files changed
             </Link>
           </nav>
           {tab !== "checks" && !data.branches_available && (
@@ -382,28 +412,40 @@ export function PullDetail({
             )
           ) : tab === "files" ? (
             <>
+              <header className="mb-3 flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <h3 className="m-0 text-lg font-semibold">Review the diff</h3>
+                  {data.branches_available &&
+                    data.state === "open" &&
+                    !repo.archived && (
+                      <p className="mt-1 text-sm text-muted-foreground">
+                        Select lines in the diff to leave a comment.
+                      </p>
+                    )}
+                </div>
+                {(reviewDraft?.attempt ||
+                  (data.branches_available &&
+                    data.state === "open" &&
+                    !repo.archived)) && (
+                  <ReviewChanges
+                    repo={repo}
+                    pull={data}
+                    csrf={csrf}
+                    refresh={refresh}
+                    disabled={
+                      pull.loading ||
+                      Boolean(pull.error) ||
+                      conversationLock?.lock?.can_post === false
+                    }
+                    draft={reviewDraft}
+                    onDraft={setReviewDraft}
+                    submission={reviewSubmission}
+                    pendingReview={pendingReview}
+                  />
+                )}
+              </header>
               {data.branches_available && (
                 <PullCodeOwners repo={repo} pull={data} />
-              )}
-              {(reviewDraft?.attempt ||
-                (data.branches_available &&
-                  data.state === "open" &&
-                  !repo.archived)) && (
-                <ReviewChanges
-                  repo={repo}
-                  pull={data}
-                  csrf={csrf}
-                  refresh={refresh}
-                  disabled={
-                    pull.loading ||
-                    Boolean(pull.error) ||
-                    conversationLock?.lock?.can_post === false
-                  }
-                  draft={reviewDraft}
-                  onDraft={setReviewDraft}
-                  submission={reviewSubmission}
-                  pendingReview={pendingReview}
-                />
               )}
               <PendingComments
                 review={pendingReview}

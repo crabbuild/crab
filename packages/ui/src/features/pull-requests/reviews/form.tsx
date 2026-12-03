@@ -118,7 +118,7 @@ export function ReviewChanges({
         (draft.state === "commented" || pull.can_decide) &&
         (!requiresSummary || !!draft.body.trim())));
   return (
-    <div className="flex justify-end py-3">
+    <div className="shrink-0">
       <Dialog
         open={open}
         onOpenChange={(next) => {

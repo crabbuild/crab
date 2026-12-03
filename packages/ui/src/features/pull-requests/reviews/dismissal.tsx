@@ -1,5 +1,5 @@
 import { useId, useRef, useState } from "react";
-import { MoreHorizontalIcon } from "lucide-react";
+import { ShieldIcon } from "@primer/octicons-react";
 import type { Repository } from "@/lib/api";
 import { endpoint, useRequest } from "@/lib/api";
 import { Button } from "@/components/ui/button";
@@ -11,13 +11,6 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
-import {
-  DropdownMenu,
-  DropdownMenuContent,
-  DropdownMenuGroup,
-  DropdownMenuItem,
-  DropdownMenuTrigger,
-} from "@/components/ui/dropdown-menu";
 import {
   Field,
   FieldError,
@@ -82,43 +75,31 @@ export function ReviewDismissal({
   // A rejected attempt may be revised. An uncertain reply retains its exact
   // version, UUID and reason, even if write permission disappears afterward.
   const recovering = Boolean(intent && mutation.error && !mutation.rejected);
+  const action = intent
+    ? `Recover dismissal of review #${review.number}`
+    : `Dismiss review #${review.number}`;
   return (
     <>
-      <DropdownMenu>
-        <DropdownMenuTrigger asChild>
-          <Button
-            ref={trigger}
-            variant="ghost"
-            size="icon-sm"
-            aria-label={`Review #${review.number} actions`}
-            disabled={mutation.pending}
-          >
-            <MoreHorizontalIcon />
-          </Button>
-        </DropdownMenuTrigger>
-        <DropdownMenuContent
-          align="end"
-          onCloseAutoFocus={(event) => {
-            if (open) event.preventDefault();
-          }}
-        >
-          <DropdownMenuGroup>
-            <DropdownMenuItem
-              onSelect={() => {
-                if (!intent) {
-                  setSnapshot(review);
-                  mutation.reset();
-                  setInspect(false);
-                }
-                completed.current = false;
-                setOpen(true);
-              }}
-            >
-              {intent ? "Recover review dismissal" : "Dismiss review"}
-            </DropdownMenuItem>
-          </DropdownMenuGroup>
-        </DropdownMenuContent>
-      </DropdownMenu>
+      <Button
+        ref={trigger}
+        variant="ghost"
+        size="icon-sm"
+        aria-haspopup="dialog"
+        aria-label={action}
+        title={action}
+        disabled={mutation.pending}
+        onClick={() => {
+          if (!intent) {
+            setSnapshot(review);
+            mutation.reset();
+            setInspect(false);
+          }
+          completed.current = false;
+          setOpen(true);
+        }}
+      >
+        <ShieldIcon aria-hidden="true" />
+      </Button>
       <Dialog
         open={open}
         onOpenChange={(value) => {

@@ -75,12 +75,18 @@ export function PullConversation({
         {(busy, posted) => (
           <>
             {!repo.public_read_only && (
-              <MergePanel
-                repo={repo}
-                pull={pull}
-                csrf={csrf}
-                refresh={refresh}
-              />
+              <div
+                id="pull-merge-status"
+                tabIndex={-1}
+                className="scroll-mt-28 rounded-lg focus-visible:ring-2 focus-visible:ring-ring"
+              >
+                <MergePanel
+                  repo={repo}
+                  pull={pull}
+                  csrf={csrf}
+                  refresh={refresh}
+                />
+              </div>
             )}
             {pull.can_update_branch && (
               <BranchUpdate

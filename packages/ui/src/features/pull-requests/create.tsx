@@ -607,7 +607,7 @@ export function NewPull({
                   : "Write access to the fork is required to open a pull request."}
             </p>
           )}
-          {preview && !canSubmit && (
+          {preview && preview.base === preview.commit && (
             <p className="notice" role="status">
               The head branch has no commits to propose.
             </p>

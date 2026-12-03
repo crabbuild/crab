@@ -422,57 +422,50 @@ export function PullReviewThreads({
           </Link>
         </div>
       )}
-      <header className="inline-review-header">
-        <div>
-          <h2>Inline review</h2>
-          <p className="muted">
-            Select a line or range in the diff to leave feedback. Your review
-            stays attached to the exact version you inspected.
-          </p>
-        </div>
-      </header>
-      <nav
-        className="mb-4 flex flex-wrap items-center justify-between gap-2"
-        aria-label="Review conversation navigation"
-      >
-        <div role="status" className="text-sm text-muted-foreground">
-          {summary
-            ? `${summary.open} open · ${summary.resolved} resolved · ${summary.outdated} outdated`
-            : navigation.error
-              ? "Conversation counts unavailable."
-              : comparisonChanged
-                ? "The comparison changed. Refresh to continue."
-                : "Loading conversation counts…"}
-        </div>
-        <div className="flex flex-wrap gap-2">
-          {(navigation.error || comparisonChanged) && (
-            <Button variant="outline" size="sm" onClick={refreshThreads}>
-              Refresh conversations
+      <div className="mb-4 grid gap-3 rounded-lg border bg-muted/30 px-3 py-2.5">
+        {viewed.status}
+        <nav
+          className="flex flex-wrap items-center justify-between gap-2"
+          aria-label="Review conversation navigation"
+        >
+          <div role="status" className="text-sm text-muted-foreground">
+            {summary
+              ? `${summary.open} open · ${summary.resolved} resolved · ${summary.outdated} outdated`
+              : navigation.error
+                ? "Conversation counts unavailable."
+                : comparisonChanged
+                  ? "The comparison changed. Refresh to continue."
+                  : "Loading conversation counts…"}
+          </div>
+          <div className="flex flex-wrap gap-2">
+            {(navigation.error || comparisonChanged) && (
+              <Button variant="outline" size="sm" onClick={refreshThreads}>
+                Refresh conversations
+              </Button>
+            )}
+            <Button
+              variant="outline"
+              size="sm"
+              disabled={summary?.previous == null}
+              onClick={() =>
+                summary?.previous != null && navigateToThread(summary.previous)
+              }
+            >
+              Previous unresolved
             </Button>
-          )}
-          <Button
-            variant="outline"
-            size="sm"
-            disabled={summary?.previous == null}
-            onClick={() =>
-              summary?.previous != null && navigateToThread(summary.previous)
-            }
-          >
-            Previous unresolved
-          </Button>
-          <Button
-            variant="outline"
-            size="sm"
-            disabled={summary?.next == null}
-            onClick={() =>
-              summary?.next != null && navigateToThread(summary.next)
-            }
-          >
-            Next unresolved
-          </Button>
-        </div>
-      </nav>
-      {viewed.status}
+            <Button
+              variant="outline"
+              size="sm"
+              disabled={summary?.next == null}
+              onClick={() =>
+                summary?.next != null && navigateToThread(summary.next)
+              }
+            >
+              Next unresolved
+            </Button>
+          </div>
+        </nav>
+      </div>
       <ChangeComparison
         state={comparison}
         repo={comparisonRepo}
