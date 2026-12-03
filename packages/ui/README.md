@@ -789,8 +789,10 @@ Issue/PR creation pages and the issue creation modal save attachment manifests
 with their exact pending Markdown placeholders in the existing creation record.
 A Ready response may replace only that still-present placeholder owned by the
 exact current immutable manifest. Resetting a creation draft retires its old
-in-memory transfers even when text is copied into the same mounted editor. New
-creation commands wait for owned uploads before freezing an attempt; existing
+in-memory transfers even when text is copied into the same mounted editor. An
+ephemeral creation owner also binds initial hashing: typing and upload ACKs keep
+it; only a successful durable reset rotates it. That owner is never serialized.
+New creation commands wait for owned uploads before freezing an attempt; existing
 uncertain commands remain immutable. Restored drafts
 require the original file before manual retry; expired/collected native UUIDs do
 not resurrect. Comment/edit/review drafts still have their existing in-memory

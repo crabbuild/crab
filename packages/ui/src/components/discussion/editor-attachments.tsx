@@ -38,6 +38,7 @@ export function useEditorAttachments(
   const hashController = useRef<AbortController | null>(null);
   const manifest = useRef(recovery?.items ?? []);
   const savedDraft = useRef(recovery);
+  const previousOwner = useRef(recovery?.owner);
   const [error, setError] = useState<string>();
   const draft = useRef({ value, onChange });
   const transfers = useRef(new Map<string, AbortController>());
@@ -67,12 +68,23 @@ export function useEditorAttachments(
   useLayoutEffect(() => {
     draft.current = { value, onChange };
     savedDraft.current = recovery;
-    manifest.current = recovery?.items ?? manifest.current;
+    const ownerChanged = previousOwner.current !== recovery?.owner;
+    previousOwner.current = recovery?.owner;
+    if (ownerChanged) {
+      hashController.current?.abort();
+      hashController.current = null;
+      for (const controller of transfers.current.values()) controller.abort();
+      transfers.current.clear();
+      setHashing(false);
+      setError(undefined);
+    }
+    manifest.current =
+      recovery?.items ?? (ownerChanged ? [] : manifest.current);
     // A reset may retain copied text in the same mounted editor. Only the
     // actual current manifest owns callbacks, never a matching HTML/body string.
     for (const item of uploads)
       if (!owns(item)) transfers.current.get(item.id)?.abort();
-    const retained = uploads.filter(owns);
+    const retained = ownerChanged ? [] : uploads.filter(owns);
     for (const item of restored())
       if (!retained.some((upload) => upload.id === item.id))
         retained.push(item);
@@ -91,6 +103,15 @@ export function useEditorAttachments(
     };
   }, []);
 
+  function captureUpload(controller: AbortController) {
+    const owner = savedDraft.current?.owner;
+    return capture(
+      () =>
+        !controller.signal.aborted &&
+        (!owner || (owner.current() && savedDraft.current?.owner === owner)),
+    );
+  }
+
   function commit(next: string, items: AttachmentIntent[]) {
     if (savedDraft.current) savedDraft.current.save(next, items);
     else draft.current.onChange(next);
@@ -102,7 +123,7 @@ export function useEditorAttachments(
     if (!repo || !upload.file || transfers.current.has(upload.id)) return;
     const file = upload.file;
     const controller = new AbortController();
-    const lifetime = capture(() => !controller.signal.aborted);
+    const lifetime = captureUpload(controller);
     transfers.current.set(upload.id, controller);
     setUploads((items) =>
       items.map((item) =>
@@ -214,7 +235,7 @@ export function useEditorAttachments(
     const controller = new AbortController();
     hashController.current?.abort();
     hashController.current = controller;
-    const lifetime = capture(() => !controller.signal.aborted);
+    const lifetime = captureUpload(controller);
     setHashing(true);
     try {
       const batch: Upload[] = [];
@@ -261,7 +282,7 @@ export function useEditorAttachments(
     const controller = new AbortController();
     hashController.current?.abort();
     hashController.current = controller;
-    const lifetime = capture(() => !controller.signal.aborted);
+    const lifetime = captureUpload(controller);
     setHashing(true);
     setError(undefined);
     try {

@@ -1,6 +1,6 @@
 import type { AttachmentIntent } from "../attachment-draft";
 import { RequestIdentity } from "@/lib/request-lifetime";
-import { useContext, useRef, useState } from "react";
+import { useContext, useMemo, useRef, useState } from "react";
 import { endpoint, type Repository } from "@/lib/api";
 import { useMutation } from "../mutations";
 import type { CreationSelection } from "./metadata";
@@ -86,6 +86,12 @@ export function useCreateSubmission<
       },
   );
   const current = useRef(record);
+  const attachmentOwner = useRef<object>({});
+  const capturedOwner = attachmentOwner.current;
+  const attachmentScope = useMemo(
+    () => ({ current: () => attachmentOwner.current === capturedOwner }),
+    [capturedOwner],
+  );
   const content = useRef(loaded.content);
   const initialError = useRef(loaded.error);
   const [storageError, setStorageError] = useState(loaded.error);
@@ -238,6 +244,7 @@ export function useCreateSubmission<
     draft: record.draft,
     updateDraft,
     attachments: {
+      owner: attachmentScope,
       items: record.attachments ?? [],
       save: (body: string, attachments: AttachmentIntent[]) => {
         if (current.current.attempt || current.current.completed)
@@ -335,6 +342,9 @@ export function useCreateSubmission<
           kind,
           draft: initial,
         });
+        // Rotate only after the new record is durably saved. Ordinary edits
+        // and upload acknowledgements belong to the same ephemeral draft owner.
+        attachmentOwner.current = {};
         confirmed.current = undefined;
         recoveredCompletion.current = false;
         setValidation(undefined);

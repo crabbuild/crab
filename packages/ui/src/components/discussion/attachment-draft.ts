@@ -7,6 +7,7 @@ export interface AttachmentIntent {
   placeholder: string;
 }
 export interface AttachmentDraft {
+  owner: { current: () => boolean };
   items: AttachmentIntent[];
   save: (body: string, items: AttachmentIntent[]) => void;
 }
