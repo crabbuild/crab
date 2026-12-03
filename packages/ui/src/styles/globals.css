@@ -1347,15 +1347,18 @@ html:has(.change-workspace-full) {
   white-space: nowrap;
 }
 .diff-selection-composer {
-  margin: --spacing(2) --spacing(3) --spacing(3);
+  display: block;
+  width: min(calc(100% - --spacing(6)), 600px);
+  margin: --spacing(2.5) --spacing(3) --spacing(3);
   padding: --spacing(3);
   border: 1px solid var(--border);
-  border-radius: var(--radius);
+  border-radius: var(--radius-lg);
   background: var(--background);
   box-shadow: var(--shadow-raised);
   font-family: var(--font-sans);
   font-size: var(--text-sm);
   line-height: 1.5;
+  white-space: normal;
 }
 .diff-selection-form {
   display: grid;
@@ -1553,6 +1556,18 @@ html:has(.change-workspace-full) {
   gap: --spacing(1) --spacing(2);
   font-size: var(--text-sm);
 }
+.review-author-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px --spacing(2);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-full);
+  background: var(--background);
+  color: var(--muted-foreground);
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 18px;
+}
 .review-comment-header time {
   color: var(--muted-foreground);
   font-size: var(--text-xs);
@@ -1682,25 +1697,13 @@ html:has(.change-workspace-full) {
   border-top: 1px solid var(--border);
 }
 .review-thread-footer {
-  padding: --spacing(2) --spacing(3.5);
+  padding: --spacing(2.5) --spacing(3);
   border-top: 1px solid var(--border);
-  background: color-mix(in srgb, var(--muted) 35%, var(--background));
+  background: color-mix(in srgb, var(--muted) 25%, var(--background));
 }
 .review-reply-form {
   display: grid;
-  gap: --spacing(2);
-}
-.review-reply-composer-row {
-  display: flex;
-  align-items: center;
-  gap: --spacing(2);
-}
-.review-reply-composer-row.expanded {
-  display: block;
-}
-.review-reply-input-wrap {
-  flex: 1 1 auto;
-  min-width: 0;
+  gap: --spacing(2.5);
 }
 .review-reply-actions {
   display: flex;
@@ -1722,14 +1725,40 @@ html:has(.change-workspace-full) {
   gap: --spacing(2);
   flex-shrink: 0;
 }
-.review-thread-card.inline {
-  margin: --spacing(2) --spacing(3) --spacing(3);
-  width: calc(100% - --spacing(6));
-  max-width: 960px;
-  box-shadow: var(--shadow-xs);
+.review-thread-card.review-thread-inline {
+  display: block;
+  width: min(calc(100% - --spacing(6)), 600px);
+  margin: --spacing(2.5) --spacing(3) --spacing(3);
+  background: var(--background);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  box-shadow: var(--shadow-raised);
   font-family: var(--font-sans);
   font-size: var(--text-sm);
   line-height: 1.5;
+  white-space: normal;
+}
+.review-thread-card.review-thread-inline .review-thread-summary {
+  min-height: 36px;
+  padding: --spacing(1.5) --spacing(3) --spacing(1.5) --spacing(7.5);
+  background: color-mix(in srgb, var(--muted) 40%, var(--background));
+}
+.review-thread-widget-title {
+  color: var(--muted-foreground);
+  font-size: var(--text-xs);
+}
+.review-thread-widget-title strong {
+  color: var(--foreground);
+  font-weight: 600;
+}
+.review-thread-card.review-thread-inline .review-comment-row,
+.review-thread-card.review-thread-inline .review-reply {
+  padding: --spacing(2.5) --spacing(3);
+}
+.review-thread-card.review-thread-inline
+  .reaction-bar
+  > button[aria-label="Add reaction"] {
+  border-radius: var(--radius-full);
 }
 .review-code-snippet {
   overflow-x: auto;
@@ -2210,10 +2239,6 @@ html:has(.change-workspace-full) {
   }
   .review-thread-statuses {
     margin-left: 0;
-  }
-  .review-reply-composer-row {
-    flex-direction: column;
-    align-items: stretch;
   }
   .tree-sidebar {
     position: static;

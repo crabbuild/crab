@@ -1,6 +1,6 @@
 import { CheckCircleFillIcon, FileDiffIcon } from "@primer/octicons-react";
 import { useState, type ReactNode } from "react";
-import { Author } from "@/components/discussion/author";
+import { Author, sameAuthor } from "@/components/discussion/author";
 import { CommentActions } from "@/components/discussion/conversation/comment-actions";
 import {
   CommentVisibility,
@@ -269,6 +269,8 @@ export function ReviewThreadCard({
   const authorHandle = thread.author.profile?.handle ?? thread.author.name;
   const resolverName =
     thread.resolved_by?.profile?.handle ?? thread.resolved_by?.name;
+  const sidePrefix = thread.side === "old" ? "L" : "R";
+  const authorIsPullAuthor = sameAuthor(thread.author, pull.author);
   const statusBadges = (
     <span className="review-thread-statuses">
       {!minimized && thread.suggested_text !== null && !thread.outdated && (
@@ -322,7 +324,7 @@ export function ReviewThreadCard({
                   {initials(thread.author.profile?.name ?? thread.author.name)}
                 </span>
                 <Author author={thread.author} />
-                {inline && !thread.resolved && (
+                {inline && (
                   <span className="review-thread-author-line sr-only">
                     {authorHandle} left a review comment
                   </span>
@@ -332,35 +334,39 @@ export function ReviewThreadCard({
                   <EditHistory repo={repo} csrf={csrf} target={target} />
                 )}
               </div>
-              {inline && !thread.resolved && statusBadges}
-              <CommentActions
-                href={repoHref(repo, {
-                  view: "pulls",
-                  pull: String(pull.number),
-                  pull_tab: "files",
-                  thread: String(thread.number),
-                })}
-                body={visible ? thread.body : undefined}
-                label={`Review comment #${thread.number} actions`}
-                triggerRef={editTrigger}
-                disabled={mutation.pending}
-                moderation={moderation}
-                edit={
-                  visible &&
-                  thread.can_edit &&
-                  canPost &&
-                  !repo.archived &&
-                  !editing
-                    ? {
-                        label: "Edit review comment",
-                        run: () => {
-                          setEditBody(thread.body);
-                          setEditing(true);
-                        },
-                      }
-                    : undefined
-                }
-              />
+              <div className="ml-auto flex shrink-0 items-center gap-1.5">
+                {authorIsPullAuthor && (
+                  <span className="review-author-badge">Author</span>
+                )}
+                <CommentActions
+                  href={repoHref(repo, {
+                    view: "pulls",
+                    pull: String(pull.number),
+                    pull_tab: "files",
+                    thread: String(thread.number),
+                  })}
+                  body={visible ? thread.body : undefined}
+                  label={`Review comment #${thread.number} actions`}
+                  triggerRef={editTrigger}
+                  disabled={mutation.pending}
+                  moderation={moderation}
+                  edit={
+                    visible &&
+                    thread.can_edit &&
+                    canPost &&
+                    !repo.archived &&
+                    !editing
+                      ? {
+                          label: "Edit review comment",
+                          run: () => {
+                            setEditBody(thread.body);
+                            setEditing(true);
+                          },
+                        }
+                      : undefined
+                  }
+                />
+              </div>
             </div>
           )}
         >
@@ -456,26 +462,13 @@ export function ReviewThreadCard({
     </div>
   );
 
-  if (inline && !thread.resolved) {
-    return (
-      <article
-        id={`review-thread-${thread.number}`}
-        data-thread-number={thread.number}
-        tabIndex={-1}
-        aria-label={`Review thread #${thread.number}`}
-        className={`panel review-thread-card inline${thread.outdated ? " outdated" : ""}`}
-      >
-        {threadContent}
-      </article>
-    );
-  }
-
   return (
     <article
       id={`review-thread-${thread.number}`}
       data-thread-number={thread.number}
       tabIndex={-1}
-      className={`panel review-thread-card${inline ? " inline" : ""}${thread.outdated ? " outdated" : ""}${thread.resolved ? " resolved" : ""}`}
+      aria-label={inline ? `Review thread #${thread.number}` : undefined}
+      className={`panel review-thread-card${inline ? " review-thread-inline" : ""}${thread.outdated ? " outdated" : ""}${thread.resolved ? " resolved" : ""}`}
     >
       <Disclosure
         className="review-thread-details"
@@ -485,13 +478,32 @@ export function ReviewThreadCard({
           <>
             <span className="review-thread-summary-main">
               {inline ? (
-                <span className="review-thread-author-line">
-                  <strong>{authorHandle}</strong>{" "}
-                  <span className="muted">
-                    {resolverName
-                      ? `· resolved by ${resolverName}`
-                      : "left a review comment"}
-                  </span>
+                <span className="review-thread-widget-title">
+                  {thread.start_line === thread.end_line ? (
+                    <>
+                      Comment on line{" "}
+                      <strong>
+                        {sidePrefix}
+                        {thread.start_line}
+                      </strong>
+                    </>
+                  ) : (
+                    <>
+                      Comment on lines{" "}
+                      <strong>
+                        {sidePrefix}
+                        {thread.start_line}
+                      </strong>{" "}
+                      to{" "}
+                      <strong>
+                        {sidePrefix}
+                        {thread.end_line}
+                      </strong>
+                    </>
+                  )}
+                  {thread.resolved && resolverName
+                    ? ` · resolved by ${resolverName}`
+                    : null}
                 </span>
               ) : (
                 <>
