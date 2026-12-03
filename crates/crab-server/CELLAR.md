@@ -24,10 +24,16 @@ ordinary reads/appends never install schema. Permanent event IDs and canonical
 body digests deduplicate append independently of expiring transport receipts.
 Sequence allocation and event/receipt persistence share the native transaction.
 The envelope identifies account, identity-session, session, personal-token or
-S3-key, Flow or repository deploy-token authority; delta revisions belong to that source, independently of
+S3-key, Flow, SCIM User or repository deploy-token authority; delta revisions belong to that source, independently of
 recording order. Exports bind filters and a captured recorded-sequence bound.
 AccountV3, MarkerV2 and per-credential primary CASes retain bounded deltas until
 exact event-ID/digest/nonzero-sequence acknowledgement is conditionally cleared.
+SCIM Snapshot format2 similarly owns one pending desired-deletion delta per User;
+its metadata-only ACK leaves provisioning/resource counters and work unchanged.
+Every undeleted User reserves the future deletion bytes/version, including inactive
+Users. Explicit stopped-writer `provisioning prepare` converts format1 preserving
+all captured consent/work/evidence with empty audit slots; no serving fallback or
+historical event is synthesized. Same-UUID recreation waits for exact prior ACK.
 Reserved negative capacity lets account/session/credential fences commit without
 a live Directory. PAT/S3 primaries own lifecycle; their generation-bound50-entry
 indexes own only reservations/discovery, and terminal primaries remain permanent.

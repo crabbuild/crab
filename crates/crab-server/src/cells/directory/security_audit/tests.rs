@@ -323,3 +323,41 @@ async fn export_continuation_keeps_filter_and_upper_sequence_when_late_events_ar
     assert!(mismatched.is_err());
     assert!(second.next.is_none());
 }
+
+#[test]
+fn scim_deletion_requires_qualified_provisioning_and_exact_resource_version() {
+    let mut value = event("alice");
+    value.source = Source::ScimUser;
+    value.delta.previous_revision = 1;
+    value.delta.revision = 2;
+    value.delta.initiator = Initiator::Provisioning;
+    value.delta.change = Change::ScimUserDeleted {
+        resource_id: Uuid::new_v4(),
+        version: 2,
+    };
+    assert!(value.bytes().is_ok());
+    for invalid in [
+        {
+            let mut v = value.clone();
+            v.target = None;
+            v
+        },
+        {
+            let mut v = value.clone();
+            v.source = Source::Account;
+            v
+        },
+        {
+            let mut v = value.clone();
+            v.delta.initiator = Initiator::SignIn;
+            v
+        },
+        {
+            let mut v = value.clone();
+            v.delta.revision = 3;
+            v
+        },
+    ] {
+        assert!(invalid.bytes().is_err());
+    }
+}

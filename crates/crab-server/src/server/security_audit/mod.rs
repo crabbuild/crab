@@ -23,7 +23,7 @@ pub(crate) async fn reconcile(server: &Server) -> Result<ReconcileProgress> {
         .try_lock()
         .map_err(|_| Error::IdentityAuthority(Box::new(crate::auth::AuthError::Busy)))?;
     let mut progress = ReconcileProgress::default();
-    // Five account-source lanes take at most three visits each; one repository
+    // Six authentication lanes share fifteen bounded visits; one repository
     // visit keeps the total at sixteen. Source failures never block negatives.
     if let Some(auth) = &server.auth {
         match auth.reconcile_account_audit(cells.as_ref()).await {

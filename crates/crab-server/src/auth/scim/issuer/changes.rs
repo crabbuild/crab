@@ -103,7 +103,7 @@ impl GroupState {
 
 impl Issuer<'_> {
     pub(in crate::auth::scim) async fn users(&self) -> Result<BTreeMap<Uuid, User>> {
-        let (snapshot, _) = self.load().await?;
+        let (snapshot, _) = self.auth.scim_snapshot().await?;
         snapshot.ready()?;
         Ok(snapshot
             .users
@@ -113,7 +113,7 @@ impl Issuer<'_> {
     }
 
     pub(in crate::auth::scim) async fn groups(&self) -> Result<BTreeMap<Uuid, Group>> {
-        let (snapshot, _) = self.load().await?;
+        let (snapshot, _) = self.auth.scim_snapshot().await?;
         snapshot.ready()?;
         Ok(snapshot
             .groups
@@ -127,7 +127,7 @@ impl Issuer<'_> {
         change: impl Fn(&mut BTreeMap<Uuid, User>) -> Result<Uuid>,
     ) -> Result<User> {
         for _ in 0..ATTEMPTS {
-            let (mut snapshot, etag) = self.load().await?;
+            let (mut snapshot, etag) = self.auth.scim_snapshot().await?;
             snapshot.ready()?;
             let mut resources = snapshot
                 .users
@@ -147,6 +147,19 @@ impl Issuer<'_> {
                 return Err(Error::busy());
             }
             let previous = snapshot.users.get(&id);
+            // Reusing a tombstoned UUID is positive admission. Preserve its
+            // earlier deletion until exact sink ACK before reserving another.
+            if previous
+                .is_some_and(|row| row.resource.deleted && !user.deleted && row.deletion.is_some())
+            {
+                return Err(Error::busy());
+            }
+            let deletion = previous
+                .filter(|row| !row.resource.deleted && user.deleted)
+                .map(|row| {
+                    audit::PendingDeletion::new(&snapshot.issuer, &user, row.resource.version)
+                })
+                .transpose()?;
             let affects_authority = previous
                 .is_none_or(|row| (row.resource.profile.active && !row.resource.deleted) != active);
             if previous.is_some_and(|row| row.work.is_some() && (active || row.negative.is_some()))
@@ -172,6 +185,7 @@ impl Issuer<'_> {
                         return Err(Error::busy());
                     }
                     row.resource = user.clone();
+                    row.deletion = deletion;
                     if row.work.is_some() {
                         row.negative = Some(work);
                     } else {
@@ -187,11 +201,12 @@ impl Issuer<'_> {
                             fence: None,
                             work: Some(work),
                             negative: None,
+                            deletion: None,
                         },
                     );
                 }
             }
-            if self.save(&mut snapshot, etag).await? {
+            if self.auth.save_scim_snapshot(&mut snapshot, etag).await? {
                 // Fence the reserved negative successor first. Registration and
                 // slow targets cannot delay revoking a known subject's credentials.
                 for _ in 0..3 {
@@ -199,7 +214,7 @@ impl Issuer<'_> {
                 }
                 self.sweep().await?;
                 self.advance_user(id).await?;
-                let (snapshot, _) = self.load().await?;
+                let (snapshot, _) = self.auth.scim_snapshot().await?;
                 if snapshot
                     .users
                     .get(&id)
@@ -218,7 +233,7 @@ impl Issuer<'_> {
         change: impl Fn(&mut BTreeMap<Uuid, Group>) -> Result<Uuid>,
     ) -> Result<Group> {
         for _ in 0..ATTEMPTS {
-            let (mut snapshot, etag) = self.load().await?;
+            let (mut snapshot, etag) = self.auth.scim_snapshot().await?;
             snapshot.ready()?;
             let mut resources = snapshot
                 .groups
@@ -259,10 +274,10 @@ impl Issuer<'_> {
                     snapshot.groups.insert(id, group);
                 }
             }
-            if self.save(&mut snapshot, etag).await? {
+            if self.auth.save_scim_snapshot(&mut snapshot, etag).await? {
                 self.capture_group(id).await?;
                 self.sweep().await?;
-                let (snapshot, _) = self.load().await?;
+                let (snapshot, _) = self.auth.scim_snapshot().await?;
                 if snapshot
                     .groups
                     .get(&id)
@@ -297,7 +312,7 @@ impl Issuer<'_> {
     ) -> Result<()> {
         use crate::cells::organization::membership::OwnerChange;
         for _ in 0..ATTEMPTS {
-            let (mut state, etag) = self.load().await?;
+            let (mut state, etag) = self.auth.scim_snapshot().await?;
             state.ready()?;
             let pending = state
                 .groups
@@ -455,7 +470,7 @@ impl Issuer<'_> {
                 }],
             });
             group.demand = None;
-            if self.save(&mut state, etag).await? {
+            if self.auth.save_scim_snapshot(&mut state, etag).await? {
                 return Ok(());
             }
         }
@@ -469,7 +484,7 @@ impl Issuer<'_> {
         organization: Uuid,
         request: &OwnerRequest,
     ) -> Result<Option<OwnerConsent>> {
-        let (state, _) = self.load().await?;
+        let (state, _) = self.auth.scim_snapshot().await?;
         state.ready()?;
         for link in state.groups.values().flat_map(|group| &group.links) {
             if link.organization == organization

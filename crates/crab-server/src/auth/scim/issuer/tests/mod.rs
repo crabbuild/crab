@@ -1,4 +1,5 @@
 use super::*;
+mod deletion;
 mod group_sync;
 mod provider;
 mod status;
@@ -66,6 +67,7 @@ fn linked_rosters_reserve_their_future_negative_work_before_admission() {
                     }),
                     work: None,
                     negative: None,
+                    deletion: None,
                 },
             )
         })
@@ -108,7 +110,7 @@ fn linked_rosters_reserve_their_future_negative_work_before_admission() {
         })
         .collect();
     let snapshot = Snapshot {
-        format: 1,
+        format: 2,
         issuer: issuer.into(),
         revision: 1,
         phase: Phase::Ready,

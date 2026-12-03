@@ -7430,9 +7430,28 @@ revocation attribution, including replacement sign-in, is unchanged.
 Private unfiltered JSON/CSV exports include anonymous Flow events. Exact identity
 filters exclude them while advancing every scanned sequence; CSV leaves identity
 columns blank. Existing identity event bytes/digests and the BLOB sink schema are
-unchanged. Five source families receive three visits each per fair delivery frame
-(at most15). Explicit stopped-writer preparation retires legacy login attempts
+unchanged. Six authentication source families share at most15 visits per fair
+delivery frame: Account/Session/SCIM three each, PAT/S3/Flow two each. One native
+repository visit keeps the combined bound at16. Explicit stopped-writer preparation retires legacy login attempts
 without inventing historical failures and requires fresh sign-in; actual existing
 sessions remain intact. Remove lifecycle expiry from `flows/`; source/outbox state
 cannot be collected before exact acknowledgement. Provider delivery-attempt audit
-and deploy-token producers remain separate work.
+remains separate from the actual provider generation fence.
+
+SCIM User deletion commits its own provisioning-attributed event in Snapshot
+format2, even if the User was already inactive. The event identifies the qualified
+issuer/externalId, resource UUID and deleted resource version; account managed
+activation/deactivation events retain their existing meaning. DELETE keeps its
+optional If-Match and repeated404 semantics. An undeleted User reserves one future
+delete event/version before admission; positive recreation retains its UUID and
+waits until the earlier deletion event is acknowledged.
+
+Explicit `provisioning prepare`, with old writers stopped and whole-root/external
+key backups retained, converts format1 without losing pending work, consent or
+evidence and without historical audit. Unreservable bytes/versions stop preparation.
+Serving requires format2. Deletion delivery does not wait for group projection;
+exact sink acknowledgement clears only the captured slot with a conditional
+Snapshot write, changing no resource, projection or scheduler revision. Even at
+the Snapshot counter maximum ACK can finish; ordinary provisioning saves retain
+their existing finite-counter limit. No global revision quota is imposed on
+already-admitted worker continuation.

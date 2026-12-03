@@ -72,7 +72,7 @@ impl Issuer<'_> {
         team: Uuid,
         native_generation: Option<Uuid>,
     ) -> Result<ProvisioningDiagnostics> {
-        let (state, _) = self.load().await?;
+        let (state, _) = self.auth.scim_snapshot().await?;
         if !matches!(state.phase, Phase::Ready) {
             return Ok(ProvisioningDiagnostics::PreparationRequired);
         }
@@ -161,7 +161,11 @@ impl Issuer<'_> {
             team,
             generation: expected.generation,
         };
-        let (state, _) = self.load().await.map_err(provisioning_error)?;
+        let (state, _) = self
+            .auth
+            .scim_snapshot()
+            .await
+            .map_err(provisioning_error)?;
         state.ready().map_err(provisioning_error)?;
         let selected = state
             .groups
@@ -183,7 +187,11 @@ impl Issuer<'_> {
             tracing::warn!(status = %error.0, "Exact provisioning target remains pending");
         }
         guard().await?;
-        let (state, _) = self.load().await.map_err(provisioning_error)?;
+        let (state, _) = self
+            .auth
+            .scim_snapshot()
+            .await
+            .map_err(provisioning_error)?;
         let group = state.groups.get(&expected.group);
         let row = group
             .and_then(|group| group.work.as_ref())

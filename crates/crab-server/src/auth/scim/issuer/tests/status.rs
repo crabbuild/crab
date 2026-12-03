@@ -97,7 +97,7 @@ async fn applied_status_survives_unavailable_desired_source_without_claiming_hea
     let before = f.h.json(&binding(&f), &f.cookie).await;
     assert!(before["applied_at_ms"].as_u64().is_some());
     let issuer = Issuer::new(&f.h.server).unwrap();
-    let path = issuer.path("directory");
+    let path = issuer.auth.scim_path("directory");
     counted.block_body_reads_for(&path);
     let unavailable = f.h.json(&binding(&f), &f.cookie).await;
     assert_eq!(unavailable["diagnostics"], json!({"state":"unavailable"}));
@@ -106,12 +106,18 @@ async fn applied_status_survives_unavailable_desired_source_without_claiming_hea
         assert_eq!(unavailable[key], before[key]);
     }
     counted.unblock_body_reads_for(&path);
-    let (mut snapshot, etag) = issuer.load().await.unwrap();
+    let (mut snapshot, etag) = issuer.auth.scim_snapshot().await.unwrap();
     snapshot.phase = Phase::Preparing {
         users_after: None,
         groups_after: None,
     };
-    assert!(issuer.save(&mut snapshot, etag).await.unwrap());
+    assert!(
+        issuer
+            .auth
+            .save_scim_snapshot(&mut snapshot, etag)
+            .await
+            .unwrap()
+    );
     let preparing = f.h.json(&binding(&f), &f.cookie).await;
     assert_eq!(
         preparing["diagnostics"],
@@ -126,7 +132,7 @@ async fn exact_target_retry_checkpoints_once_and_leaves_other_targets_pending() 
     let f = Fixture::new().await;
     let request = f.capture().await;
     let issuer = Issuer::new(&f.h.server).unwrap();
-    let (mut state, etag) = issuer.load().await.unwrap();
+    let (mut state, etag) = issuer.auth.scim_snapshot().await.unwrap();
     let work = state
         .groups
         .get_mut(&f.group)
@@ -142,7 +148,13 @@ async fn exact_target_retry_checkpoints_once_and_leaves_other_targets_pending() 
     for person in &mut work.people {
         person.actor = None;
     }
-    assert!(issuer.save(&mut state, etag).await.unwrap());
+    assert!(
+        issuer
+            .auth
+            .save_scim_snapshot(&mut state, etag)
+            .await
+            .unwrap()
+    );
     let selected = target(&f).await;
     let pending: Value = retry(&f, selected)
         .await
@@ -164,7 +176,7 @@ async fn exact_target_retry_checkpoints_once_and_leaves_other_targets_pending() 
     assert!(f.active().await);
     let applied_status = f.h.json(&binding(&f), &f.cookie).await;
     assert!(applied_status["applied_at_ms"].as_u64().is_some());
-    let (_, etag_before) = issuer.load().await.unwrap();
+    let (_, etag_before) = issuer.auth.scim_snapshot().await.unwrap();
     let catalog_before = f.h.server.catalog().unwrap().load().await.unwrap();
     let audit_path = format!(
         "/api/organizations/{}/audit-log?action=team_group_sync",
@@ -182,7 +194,7 @@ async fn exact_target_retry_checkpoints_once_and_leaves_other_targets_pending() 
         .await
         .unwrap();
     assert_eq!(repeated, first);
-    let (after, etag_after) = reopened.load().await.unwrap();
+    let (after, etag_after) = reopened.auth.scim_snapshot().await.unwrap();
     assert_eq!(etag_before, etag_after);
     assert_eq!(
         f.h.server.catalog().unwrap().load().await.unwrap(),
@@ -254,7 +266,7 @@ async fn stale_target_and_cross_organization_retry_cannot_rebase_onto_current_wo
     f.capture().await;
     let selected = target(&f).await;
     let issuer = Issuer::new(&f.h.server).unwrap();
-    let before = issuer.load().await.unwrap().1;
+    let before = issuer.auth.scim_snapshot().await.unwrap().1;
     for stale in [
         ProvisioningTarget {
             generation: Uuid::now_v7(),
@@ -273,7 +285,7 @@ async fn stale_target_and_cross_organization_retry_cannot_rebase_onto_current_wo
             .await
             .unwrap();
         assert_eq!(response, json!({"state":"superseded","target":stale}));
-        assert_eq!(issuer.load().await.unwrap().1, before);
+        assert_eq!(issuer.auth.scim_snapshot().await.unwrap().1, before);
     }
     assert!(!f.active().await);
     let (other, _) = organizations::bootstrap_local(&f.h, "another-org").await;
@@ -289,7 +301,7 @@ async fn stale_target_and_cross_organization_retry_cannot_rebase_onto_current_wo
         )
         .await;
     assert_eq!(denied.status(), StatusCode::NOT_FOUND);
-    assert_eq!(issuer.load().await.unwrap().1, before);
+    assert_eq!(issuer.auth.scim_snapshot().await.unwrap().1, before);
     // Account fencing invalidates the session before a saved retry can act.
     let auth = f.h.server.auth.as_ref().unwrap();
     let revision = auth.account_state("alice-id").await.unwrap().revision;
@@ -298,7 +310,7 @@ async fn stale_target_and_cross_organization_retry_cannot_rebase_onto_current_wo
         .unwrap();
     let denied = retry(&f, selected).await;
     assert!(!denied.status().is_success());
-    assert_eq!(issuer.load().await.unwrap().1, before);
+    assert_eq!(issuer.auth.scim_snapshot().await.unwrap().1, before);
     assert!(!f.active().await);
     f.h.close().await;
 }
@@ -308,7 +320,7 @@ async fn bounded_failure_survives_worker_reopen_and_does_not_complete_work() {
     let f = Fixture::new().await;
     f.capture().await;
     let issuer = Issuer::new(&f.h.server).unwrap();
-    let (mut snapshot, etag) = issuer.load().await.unwrap();
+    let (mut snapshot, etag) = issuer.auth.scim_snapshot().await.unwrap();
     let group = snapshot.groups.get_mut(&f.group).unwrap();
     let work = group.work.as_mut().unwrap();
     let through = work.through;
@@ -317,7 +329,13 @@ async fn bounded_failure_survives_worker_reopen_and_does_not_complete_work() {
     let selected = unavailable.target;
     work.targets.push(unavailable);
     work.targets.sort_by_key(|row| row.target);
-    assert!(issuer.save(&mut snapshot, etag).await.unwrap());
+    assert!(
+        issuer
+            .auth
+            .save_scim_snapshot(&mut snapshot, etag)
+            .await
+            .unwrap()
+    );
     assert!(
         issuer
             .advance_target(f.group, through, selected)
@@ -325,7 +343,7 @@ async fn bounded_failure_survives_worker_reopen_and_does_not_complete_work() {
             .is_err()
     );
     let reopened = Issuer::new(&f.h.server).unwrap();
-    let saved = reopened.load().await.unwrap().0;
+    let saved = reopened.auth.scim_snapshot().await.unwrap().0;
     let work = saved.groups[&f.group].work.as_ref().unwrap();
     let failed = work
         .targets

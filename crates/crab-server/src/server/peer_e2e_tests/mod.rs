@@ -13,6 +13,7 @@ mod protected_pull;
 mod release_recovery;
 mod repository_grants;
 mod scim;
+mod scim_deletion;
 
 use crate::cells::{application::MutationIdentity, repository::*};
 use cellar::{

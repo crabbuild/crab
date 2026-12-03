@@ -21,7 +21,7 @@ enum Step {
 
 impl Issuer<'_> {
     async fn fill_people(&self, group_id: Uuid, through: u64, target: Target) -> Result<bool> {
-        let (state, _) = self.load().await?;
+        let (state, _) = self.auth.scim_snapshot().await?;
         let work = state
             .groups
             .get(&group_id)
@@ -67,7 +67,7 @@ impl Issuer<'_> {
         }
         let through = work.through;
         for _ in 0..ATTEMPTS {
-            let (mut state, etag) = self.load().await?;
+            let (mut state, etag) = self.auth.scim_snapshot().await?;
             let work = state
                 .groups
                 .get_mut(&group_id)
@@ -95,7 +95,7 @@ impl Issuer<'_> {
                 }
                 person.actor = Some(*actor);
             }
-            if self.save(&mut state, etag).await? {
+            if self.auth.save_scim_snapshot(&mut state, etag).await? {
                 return Ok(true);
             }
         }
@@ -111,7 +111,7 @@ impl Issuer<'_> {
         step: Step,
     ) -> Result<()> {
         for _ in 0..ATTEMPTS {
-            let (mut state, etag) = self.load().await?;
+            let (mut state, etag) = self.auth.scim_snapshot().await?;
             let group = state.groups.get_mut(&id).ok_or_else(Error::busy)?;
             let work = group
                 .work
@@ -187,7 +187,7 @@ impl Issuer<'_> {
                         })
                 });
             }
-            if self.save(&mut state, etag).await? {
+            if self.auth.save_scim_snapshot(&mut state, etag).await? {
                 return Ok(());
             }
         }
@@ -216,7 +216,7 @@ impl Issuer<'_> {
         .await;
         if let Err(error) = &result
             && !matches!(error, app::Error::Provisioning(_))
-            && let Ok((state, _)) = self.load().await
+            && let Ok((state, _)) = self.auth.scim_snapshot().await
             && let Some(row) = state
                 .groups
                 .get(&id)
@@ -252,7 +252,7 @@ impl Issuer<'_> {
         if cancel.is_cancelled() {
             return Err(Error::busy());
         }
-        let (captured, _) = self.load().await?;
+        let (captured, _) = self.auth.scim_snapshot().await?;
         let after = captured
             .groups
             .get(&id)
@@ -269,7 +269,7 @@ impl Issuer<'_> {
             if self.fill_people(id, through, target).await? {
                 return Ok(());
             }
-            let (state, _) = self.load().await?;
+            let (state, _) = self.auth.scim_snapshot().await?;
             let work = state
                 .groups
                 .get(&id)
@@ -427,7 +427,7 @@ impl Issuer<'_> {
         code: Failure,
     ) -> Result<()> {
         for _ in 0..ATTEMPTS {
-            let (mut state, etag) = self.load().await?;
+            let (mut state, etag) = self.auth.scim_snapshot().await?;
             let selected = state
                 .groups
                 .get_mut(&id)
@@ -443,7 +443,7 @@ impl Issuer<'_> {
                 code,
                 at: crate::auth::now_epoch().map_err(Error::unavailable)?,
             });
-            if self.save(&mut state, etag).await? {
+            if self.auth.save_scim_snapshot(&mut state, etag).await? {
                 return Ok(());
             }
         }

@@ -7,7 +7,9 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use super::{Authentication, Error, Result};
+pub(in crate::auth) mod audit;
 mod resources;
+mod source;
 use crate::{
     auth::accounts::ManagedProof,
     cells::organization::{
@@ -92,6 +94,7 @@ struct UserState {
     fence: Option<ManagedProof>,
     work: Option<UserWork>,
     negative: Option<UserWork>,
+    deletion: Option<audit::PendingDeletion>,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -226,82 +229,6 @@ impl<'a> Issuer<'a> {
             server,
             auth: server.auth.as_ref().ok_or_else(Error::not_found)?,
         })
-    }
-
-    fn path(&self, name: &str) -> Path {
-        let issuer = blake3::hash(self.auth.issuer().as_bytes());
-        Path::from(format!("{}/scim/{issuer}/{name}", self.auth.state.prefix))
-    }
-
-    async fn load(&self) -> Result<(Snapshot, Option<ETag>)> {
-        match self
-            .auth
-            .state
-            .store
-            .get_with_etag_bounded(&self.path("directory"), SNAPSHOT_BYTES as u64)
-            .await
-        {
-            Ok((bytes, etag)) => {
-                let snapshot: Snapshot =
-                    serde_json::from_slice(&bytes).map_err(Error::unavailable)?;
-                snapshot.validate(self.auth.issuer())?;
-                Ok((snapshot, Some(etag)))
-            }
-            Err(StorageError::NotFound { .. }) => {
-                // A missing primary cannot adopt the old separate Group authority.
-                // Explicit preparation alone consumes those original bytes.
-                match self.auth.state.store.head(&self.path("groups")).await {
-                    Err(StorageError::NotFound { .. }) => {}
-                    Ok(_) => return Err(Error::busy()),
-                    Err(error) => return Err(Error::unavailable(error)),
-                }
-                Ok((
-                    Snapshot {
-                        format: 1,
-                        issuer: self.auth.issuer().into(),
-                        revision: 0,
-                        phase: Phase::Ready,
-                        users: BTreeMap::new(),
-                        groups: BTreeMap::new(),
-                        scheduler: Scheduler::default(),
-                        evidence: None,
-                    },
-                    None,
-                ))
-            }
-            Err(error) => Err(Error::unavailable(error)),
-        }
-    }
-
-    async fn save(&self, snapshot: &mut Snapshot, etag: Option<ETag>) -> Result<bool> {
-        snapshot.revision = snapshot
-            .revision
-            .checked_add(1)
-            .ok_or_else(Error::capacity)?;
-        snapshot.validate(self.auth.issuer())?;
-        snapshot.reserve()?;
-        let bytes = Bytes::from(serde_json::to_vec(snapshot).map_err(Error::unavailable)?);
-        let write = match etag {
-            Some(etag) => self
-                .auth
-                .state
-                .store
-                .update(&self.path("directory"), bytes, etag)
-                .await
-                .map(drop),
-            None => {
-                self.auth
-                    .state
-                    .store
-                    .create_strict(&self.path("directory"), bytes)
-                    .await
-            }
-        };
-        match write {
-            Ok(()) => Ok(true),
-            Err(StorageError::StateConflict { .. }) => Ok(false),
-            Err(error) => Err(Error::unavailable(error)),
-        }
     }
 }
 

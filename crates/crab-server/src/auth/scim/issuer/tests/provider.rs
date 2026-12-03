@@ -105,7 +105,7 @@ async fn rustfs_enrollment_disable_and_exact_consent_replay_preserve_revocation(
     assert_eq!(linked["diagnostics"]["pending"], false);
 
     let directory = Issuer::new(&h.server).unwrap();
-    let snapshot_path = directory.path("directory");
+    let snapshot_path = directory.auth.scim_path("directory");
     let account_path = directory
         .auth
         .state
@@ -163,7 +163,7 @@ async fn rustfs_enrollment_disable_and_exact_consent_replay_preserve_revocation(
         crate::auth::scim::reconcile_pending(&h.server).await;
     }
     let reopened = Issuer::new(&h.server).unwrap();
-    let settled = reopened.load().await.unwrap().0;
+    let settled = reopened.auth.scim_snapshot().await.unwrap().0;
     assert!(settled.users[&bob_user].work.is_none() && settled.users[&bob_user].negative.is_none());
     assert!(settled.groups[&group].work.is_none());
     let member_key = MemberKey {

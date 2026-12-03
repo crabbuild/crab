@@ -46,7 +46,11 @@ impl Issuer<'_> {
                 _ => return Err(app::Error::Conflict),
             }
         }
-        let (state, _) = self.load().await.map_err(|_| app::Error::CellUnavailable)?;
+        let (state, _) = self
+            .auth
+            .scim_snapshot()
+            .await
+            .map_err(|_| app::Error::CellUnavailable)?;
         let selected = state
             .groups
             .get(&id)
@@ -109,7 +113,11 @@ impl Issuer<'_> {
         {
             return Err(app::Error::Conflict);
         }
-        let (state, _) = self.load().await.map_err(|_| app::Error::CellUnavailable)?;
+        let (state, _) = self
+            .auth
+            .scim_snapshot()
+            .await
+            .map_err(|_| app::Error::CellUnavailable)?;
         let group = state.groups.get(&id).ok_or(app::Error::Conflict)?;
         let work = group
             .work
@@ -219,7 +227,11 @@ impl Issuer<'_> {
         let admitted = matches!(replay, membership::CheckOutcome::Applied(_))
             || inspection.pending_revision == Some(input.binding.revision)
                 && inspection.pending_core == Some(core);
-        let (state, _) = self.load().await.map_err(|_| app::Error::CellUnavailable)?;
+        let (state, _) = self
+            .auth
+            .scim_snapshot()
+            .await
+            .map_err(|_| app::Error::CellUnavailable)?;
         let work = state
             .groups
             .get(&id)

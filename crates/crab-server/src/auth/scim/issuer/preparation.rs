@@ -47,6 +47,65 @@ pub(crate) struct Review {
     sealed: bool,
 }
 
+// Exact previous single-Snapshot format. Serving never decodes this shape.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SnapshotV1 {
+    format: u32,
+    issuer: String,
+    revision: u64,
+    phase: Phase,
+    users: BTreeMap<Uuid, UserStateV1>,
+    groups: BTreeMap<Uuid, GroupState>,
+    scheduler: Scheduler,
+    evidence: Option<PreparationEvidence>,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UserStateV1 {
+    resource: User,
+    actor: Option<Uuid>,
+    fence: Option<ManagedProof>,
+    work: Option<UserWork>,
+    negative: Option<UserWork>,
+}
+impl SnapshotV1 {
+    fn convert(self, issuer: &str) -> Result<Snapshot> {
+        if self.format != 1 {
+            return Err(Error::busy());
+        }
+        let snapshot = Snapshot {
+            format: 2,
+            issuer: self.issuer,
+            revision: self.revision,
+            phase: self.phase,
+            users: self
+                .users
+                .into_iter()
+                .map(|(id, row)| {
+                    (
+                        id,
+                        UserState {
+                            resource: row.resource,
+                            actor: row.actor,
+                            fence: row.fence,
+                            work: row.work,
+                            negative: row.negative,
+                            deletion: None,
+                        },
+                    )
+                })
+                .collect(),
+            groups: self.groups,
+            scheduler: self.scheduler,
+            evidence: self.evidence,
+        };
+        snapshot.validate(issuer)?;
+        snapshot.reserve()?;
+        Ok(snapshot)
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct LegacyUsers {
@@ -121,9 +180,17 @@ impl Issuer<'_> {
             .auth
             .state
             .store
-            .get_with_etag_bounded(&self.path("directory"), SNAPSHOT_BYTES as u64)
+            .get_with_etag_bounded(&self.auth.scim_path("directory"), SNAPSHOT_BYTES as u64)
             .await
             .map_err(Error::unavailable)?;
+        let value: serde_json::Value =
+            serde_json::from_slice(&bytes).map_err(Error::unavailable)?;
+        if value.get("format").and_then(serde_json::Value::as_u64) == Some(1) {
+            let old: SnapshotV1 = serde_json::from_slice(&bytes).map_err(Error::unavailable)?;
+            let mut status = old.convert(self.auth.issuer())?.status();
+            status.ready = false;
+            return Ok(status);
+        }
         let state: Snapshot = serde_json::from_slice(&bytes).map_err(Error::unavailable)?;
         state.validate(self.auth.issuer())?;
         Ok(state.status())
@@ -131,7 +198,7 @@ impl Issuer<'_> {
 
     async fn backup(&self, kind: &str, bytes: Bytes, etag: ETag) -> Result<OriginalDocument> {
         let digest = blake3::hash(&bytes).to_hex().to_string();
-        let path = self.path(&format!("preparation/{digest}/{kind}"));
+        let path = self.auth.scim_path(&format!("preparation/{digest}/{kind}"));
         match self
             .auth
             .state
@@ -171,7 +238,8 @@ impl Issuer<'_> {
         if reference.length > SECTION_BYTES as u64
             || reference.key
                 != self
-                    .path(&format!("preparation/{}/{kind}", reference.digest))
+                    .auth
+                    .scim_path(&format!("preparation/{}/{kind}", reference.digest))
                     .to_string()
             || blake3::Hash::from_hex(&reference.digest).is_err()
             || reference.etag.is_none() && reference.version.is_none()
@@ -198,12 +266,31 @@ impl Issuer<'_> {
             .auth
             .state
             .store
-            .get_with_etag_bounded(&self.path("directory"), SNAPSHOT_BYTES as u64)
+            .get_with_etag_bounded(&self.auth.scim_path("directory"), SNAPSHOT_BYTES as u64)
             .await
             .map_err(Error::unavailable)?;
-        if let Ok(snapshot) = serde_json::from_slice::<Snapshot>(&bytes) {
-            snapshot.validate(self.auth.issuer())?;
-            return Ok(snapshot.status());
+        let value: serde_json::Value =
+            serde_json::from_slice(&bytes).map_err(Error::unavailable)?;
+        match value.get("format").and_then(serde_json::Value::as_u64) {
+            Some(2) => {
+                let snapshot: Snapshot =
+                    serde_json::from_slice(&bytes).map_err(Error::unavailable)?;
+                snapshot.validate(self.auth.issuer())?;
+                snapshot.reserve()?;
+                return Ok(snapshot.status());
+            }
+            Some(1) => {
+                let old: SnapshotV1 = serde_json::from_slice(&bytes).map_err(Error::unavailable)?;
+                let snapshot = old.convert(self.auth.issuer())?;
+                // Only this drained preparation CAS changes the format. Preserve
+                // every captured consent/work/evidence field and all revisions.
+                if !self.auth.write_scim_snapshot(&snapshot, Some(etag)).await? {
+                    return Err(Error::busy());
+                }
+                return Ok(snapshot.status());
+            }
+            Some(_) => return Err(Error::busy()),
+            None => (),
         }
         if bytes.len() > SECTION_BYTES {
             return Err(Error::capacity());
@@ -220,7 +307,7 @@ impl Issuer<'_> {
             .auth
             .state
             .store
-            .get_with_etag_bounded(&self.path("groups"), SECTION_BYTES as u64)
+            .get_with_etag_bounded(&self.auth.scim_path("groups"), SECTION_BYTES as u64)
             .await
         {
             Ok((bytes, etag)) => {
@@ -241,7 +328,7 @@ impl Issuer<'_> {
         };
         let original = self.backup("users", bytes, etag.clone()).await?;
         let mut snapshot = Snapshot {
-            format: 1,
+            format: 2,
             issuer: self.auth.issuer().into(),
             revision: 0,
             phase: Phase::Preparing {
@@ -257,7 +344,11 @@ impl Issuer<'_> {
                 review: Vec::new(),
             }),
         };
-        if !self.save(&mut snapshot, Some(etag)).await? {
+        if !self
+            .auth
+            .save_scim_snapshot(&mut snapshot, Some(etag))
+            .await?
+        {
             return Err(Error::busy());
         }
         Ok(snapshot.status())
@@ -267,7 +358,7 @@ impl Issuer<'_> {
         if matches!(step, Prepare::Begin) {
             return self.begin().await;
         }
-        let (mut state, etag) = self.load().await?;
+        let (mut state, etag) = self.auth.scim_snapshot().await?;
         if matches!(state.phase, Phase::Ready) {
             return Ok(state.status());
         }
@@ -350,6 +441,7 @@ impl Issuer<'_> {
                             groups: BTreeMap::new(),
                         }),
                         negative: None,
+                        deletion: None,
                     },
                 );
                 if let Phase::Preparing { users_after, .. } = &mut state.phase {
@@ -476,12 +568,16 @@ impl Issuer<'_> {
                     .auth
                     .state
                     .store
-                    .head(&self.path("groups"))
+                    .head(&self.auth.scim_path("groups"))
                     .await
                     .map_err(Error::unavailable)
                     .map(|meta| meta.e_tag == original.etag && meta.version == original.version)?,
                 None => matches!(
-                    self.auth.state.store.head(&self.path("groups")).await,
+                    self.auth
+                        .state
+                        .store
+                        .head(&self.auth.scim_path("groups"))
+                        .await,
                     Err(StorageError::NotFound { .. })
                 ),
             };
@@ -504,7 +600,7 @@ impl Issuer<'_> {
             }
             state.phase = Phase::Ready;
         }
-        if !self.save(&mut state, etag).await? {
+        if !self.auth.save_scim_snapshot(&mut state, etag).await? {
             return Err(Error::busy());
         }
         Ok(state.status())

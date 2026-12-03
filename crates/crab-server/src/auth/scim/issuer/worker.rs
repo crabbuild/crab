@@ -11,7 +11,7 @@ use crate::{
 
 impl Issuer<'_> {
     pub(super) async fn advance_user(&self, id: Uuid) -> Result<()> {
-        let (snapshot, _) = self.load().await?;
+        let (snapshot, _) = self.auth.scim_snapshot().await?;
         snapshot.ready()?;
         let row = snapshot.users.get(&id).ok_or_else(Error::busy)?;
         let Some(work) = row.negative.as_ref().or(row.work.as_ref()) else {
@@ -32,7 +32,7 @@ impl Issuer<'_> {
             .map_err(Error::unavailable)?;
         let mut saved = false;
         for _ in 0..ATTEMPTS {
-            let (mut state, etag) = self.load().await?;
+            let (mut state, etag) = self.auth.scim_snapshot().await?;
             let row = state.users.get_mut(&id).ok_or_else(Error::busy)?;
             if ![&row.work, &row.negative]
                 .into_iter()
@@ -42,7 +42,7 @@ impl Issuer<'_> {
                 return Err(Error::busy());
             }
             row.fence = Some(proof);
-            if self.save(&mut state, etag).await? {
+            if self.auth.save_scim_snapshot(&mut state, etag).await? {
                 saved = true;
                 break;
             }
@@ -69,7 +69,7 @@ impl Issuer<'_> {
             return Err(Error::busy());
         };
         for _ in 0..ATTEMPTS {
-            let (mut state, etag) = self.load().await?;
+            let (mut state, etag) = self.auth.scim_snapshot().await?;
             let done = state
                 .users
                 .get(&id)
@@ -101,7 +101,7 @@ impl Issuer<'_> {
             {
                 row.work = None;
             }
-            if self.save(&mut state, etag).await? {
+            if self.auth.save_scim_snapshot(&mut state, etag).await? {
                 return Ok(());
             }
         }
@@ -110,7 +110,7 @@ impl Issuer<'_> {
 
     pub(super) async fn capture_group(&self, id: Uuid) -> Result<()> {
         for _ in 0..ATTEMPTS {
-            let (mut state, etag) = self.load().await?;
+            let (mut state, etag) = self.auth.scim_snapshot().await?;
             state.ready()?;
             let group = state.groups.get(&id).ok_or_else(Error::busy)?;
             if group.work.is_some() {
@@ -235,7 +235,7 @@ impl Issuer<'_> {
             } else {
                 group.work = Some(work);
             }
-            if self.save(&mut state, etag).await? {
+            if self.auth.save_scim_snapshot(&mut state, etag).await? {
                 return Ok(());
             }
         }
@@ -244,7 +244,7 @@ impl Issuer<'_> {
 
     pub(in crate::auth::scim) async fn sweep(&self) -> Result<()> {
         for _ in 0..8 {
-            let (mut state, etag) = self.load().await?;
+            let (mut state, etag) = self.auth.scim_snapshot().await?;
             state.ready()?;
             let users: Vec<_> = state
                 .users
@@ -326,7 +326,7 @@ impl Issuer<'_> {
             }
             // Advance discovery before effects, including a failed target. A
             // restart cannot let the first unavailable organization starve peers.
-            if !self.save(&mut state, etag).await? {
+            if !self.auth.save_scim_snapshot(&mut state, etag).await? {
                 continue;
             }
             let result = if group_lane {

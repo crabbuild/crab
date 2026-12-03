@@ -29,6 +29,8 @@ pub(crate) struct AccountAuditScan {
     credentials_complete: [bool; 2],
     flows: super::super::flows::Scan,
     flows_complete: bool,
+    scim: super::super::scim::issuer::audit::Scan,
+    scim_complete: bool,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -229,7 +231,7 @@ impl Authentication {
             .try_lock()
             .map_err(|_| AuthError::Busy)?;
         let mut progress = ReconcileProgress::default();
-        // All five sources keep bounded service on every frame. Earlier EOF is
+        // All six sources keep bounded service on every frame. Earlier EOF is
         // progress, not permission to starve arrivals behind the longer stream.
         let account_result = async {
             let objects = scan.objects.get_or_insert_with(|| {
@@ -324,7 +326,7 @@ impl Authentication {
         .enumerate()
         {
             match self
-                .reconcile_credentials(cells, family, &mut scan.credentials[position], 3)
+                .reconcile_credentials(cells, family, &mut scan.credentials[position], 2)
                 .await
             {
                 Ok(result) => {
@@ -339,7 +341,7 @@ impl Authentication {
                 }
             }
         }
-        match self.reconcile_flows(cells, &mut scan.flows, 3).await {
+        match self.reconcile_flows(cells, &mut scan.flows, 2).await {
             Ok(result) => {
                 progress.attempted += result.attempted;
                 progress.acknowledged += result.acknowledged;
@@ -351,10 +353,26 @@ impl Authentication {
                 tracing::warn!(error=%error,"login attempt source discovery will retry");
             }
         }
+        match self
+            .reconcile_scim_deletions(cells, &mut scan.scim, 3)
+            .await
+        {
+            Ok(result) => {
+                progress.attempted += result.attempted;
+                progress.acknowledged += result.acknowledged;
+                progress.failed += result.failed;
+                scan.scim_complete |= result.sweep_complete;
+            }
+            Err(error) => {
+                progress.failed += 1;
+                tracing::warn!(error=%error,"SCIM deletion discovery will retry");
+            }
+        }
         progress.sweep_complete = scan.accounts_complete
             && scan.sessions_complete
             && scan.credentials_complete.iter().all(|complete| *complete)
-            && scan.flows_complete;
+            && scan.flows_complete
+            && scan.scim_complete;
         if progress.sweep_complete {
             // Reset every cursor together so a subsequent idle sweep cannot
             // count a previous partial tail as complete source coverage.

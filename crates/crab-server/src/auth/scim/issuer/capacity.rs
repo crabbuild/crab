@@ -33,7 +33,7 @@ fn add(total: &mut usize, bytes: usize, limit: usize) -> Result<()> {
 
 impl Snapshot {
     pub(super) fn validate(&self, issuer: &str) -> Result<()> {
-        if self.format != 1
+        if self.format != 2
             || self.issuer != issuer
             || self.users.len() > MAX_RECORDS
             || self.groups.len() > MAX_RECORDS
@@ -60,6 +60,9 @@ impl Snapshot {
                 })
             {
                 return Err(Error::busy());
+            }
+            if let Some(deletion) = &row.deletion {
+                deletion.validate(&self.issuer, &row.resource)?;
             }
             for work in [&row.work, &row.negative].into_iter().flatten() {
                 if work.groups.iter().any(|(id, revision)| {
@@ -157,6 +160,26 @@ impl Snapshot {
         let mut users = encoded(&self.users, SECTION_BYTES)?;
         let mut groups = encoded(&self.groups, SECTION_BYTES)?;
         for (id, row) in &self.users {
+            if !row.resource.deleted {
+                if row.resource.version == u64::MAX {
+                    return Err(Error::capacity());
+                }
+                let mut future = row.clone();
+                future.resource.version = u64::MAX;
+                future.resource.deleted = true;
+                // timestamp() emits UTC Rfc3339: four year digits and at most
+                // nine fractional digits. Reserve that longest successful value.
+                future.resource.updated = "9999-12-31T23:59:59.999999999Z".into();
+                let mut deletion =
+                    audit::PendingDeletion::reserved(&self.issuer, &future.resource)?;
+                // This is only a size reservation: each byte of the actual
+                // canonical digest may require three JSON digits.
+                deletion.digest = [u8::MAX; 32];
+                future.deletion = Some(deletion);
+                let growth =
+                    encoded(&future, SECTION_BYTES)?.saturating_sub(encoded(row, SECTION_BYTES)?);
+                add(&mut users, growth, SECTION_BYTES)?;
+            }
             if row.resource.profile.active && !row.resource.deleted {
                 let identity = crate::cells::directory::IdentityKey {
                     issuer: self.issuer.clone(),
@@ -220,8 +243,16 @@ impl Snapshot {
         let current_sections =
             encoded(&self.users, SECTION_BYTES)? + encoded(&self.groups, SECTION_BYTES)?;
         let reserve = users + groups - current_sections;
+        // Ordinary saves still advance this counter. Reserve only its possible
+        // encoded digit growth, never a numeric quota on worker continuation.
+        let counter_bytes = if self.users.values().any(|row| !row.resource.deleted) {
+            u64::MAX.to_string().len() - self.revision.to_string().len()
+        } else {
+            0
+        };
         if actual
             .checked_add(reserve)
+            .and_then(|size| size.checked_add(counter_bytes))
             .is_none_or(|size| size > SNAPSHOT_BYTES)
         {
             return Err(Error::capacity());

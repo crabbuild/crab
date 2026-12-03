@@ -19,7 +19,7 @@ use crate::{app, auth::Authentication, server::Server};
 
 mod discovery;
 pub(crate) mod groups;
-mod issuer;
+pub(in crate::auth) mod issuer;
 mod profile;
 use issuer::{Issuer, User};
 use profile::{Patch, Profile, UserInput, valid_subject};
@@ -521,10 +521,10 @@ pub(crate) async fn issuer_preparation_status(
     server: &Arc<Server>,
 ) -> app::Result<IssuerPreparationStatus> {
     Issuer::new(server)
-        .map_err(|_| app::Error::CellUnavailable)?
+        .map_err(|error| app::Error::Provisioning(Box::new(error)))?
         .preparation_status()
         .await
-        .map_err(|_| app::Error::CellUnavailable)
+        .map_err(|error| app::Error::Provisioning(Box::new(error)))
 }
 
 pub(crate) async fn prepare_issuer(
@@ -532,8 +532,8 @@ pub(crate) async fn prepare_issuer(
     input: PrepareIssuer,
 ) -> app::Result<IssuerPreparationStatus> {
     Issuer::new(server)
-        .map_err(|_| app::Error::CellUnavailable)?
+        .map_err(|error| app::Error::Provisioning(Box::new(error)))?
         .prepare(input)
         .await
-        .map_err(|_| app::Error::CellUnavailable)
+        .map_err(|error| app::Error::Provisioning(Box::new(error)))
 }

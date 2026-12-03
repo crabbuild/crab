@@ -720,14 +720,35 @@ outbox-plus-grant slots and128KiB. Pending delivery can backpressure issuance;
 revocation uses its reservation without waiting for the sink. Acknowledgement
 removes only the exact event ID/digest after a nonzero native sequence reply.
 
-The existing background/private reconciliation shares a16-visit frame: five
-account-source lanes receive up to three visits each, and one Repository Cell
-gets one pending-event attempt. Failures rotate too. Repository delivery stays
+The existing background/private reconciliation shares a16-visit frame:
+Account, Session and SCIM each receive up to three visits; PAT, S3 and Flow each
+receive up to two; one Repository Cell gets one pending-event attempt. Failures rotate too. Repository delivery stays
 active with authentication disabled and includes deleted/personal-fork tombstones;
 restore-window expiry is not physical purge. Fleet sweep latency and capacity
 remain unqualified. The new deploy regressions and real RustFS process smoke
 require reviewer execution; source existence alone is not working qualification.
-SCIM desired User deletion is a separate source still pending implementation.
+### SCIM desired User deletion audit
+
+SCIM Snapshot format2 commits one deletion delta with the false-to-true desired
+User tombstone, including an already-inactive User. Its qualified private target,
+resource UUID and deleted resource version are attributed to provisioning; this
+adds no account activity transition. Stale If-Match and duplicate404 behavior is
+unchanged. Every undeleted User reserves a future deletion event and version;
+recreating the same resource UUID waits for the previous exact audit ACK.
+
+Stop old provisioning writers and back up the whole root plus external keys,
+then run `provisioning status` and `provisioning prepare` through private mTLS
+management before enabling format2 writers. Preparation alone reads format1,
+preserves captured work, consent, counters and evidence, and adds empty audit
+slots without historical events. Unreservable source bytes or resource versions
+require operator review; serving does not decode the old format.
+
+Delivery is independent of projection settlement. Exact event-ID/digest/nonzero
+sequence ACK clears only delivery metadata by Snapshot ETag CAS, without spending
+provisioning or resource revisions. The ordinary Snapshot revision counter remains
+finite; this change does not remove its existing exhaustion boundary. Focused
+source tests and the ignored RustFS process smoke still require execution before
+claiming this slice works.
 
 ## SSO and repository access
 

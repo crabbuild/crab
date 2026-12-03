@@ -17,6 +17,7 @@ pub(crate) struct DelayedAuth {
     inner: object_store::memory::InMemory,
     pub(crate) next: std::sync::Mutex<Option<PausedPut>>,
     pub(crate) next_create: std::sync::Mutex<Option<PausedPut>>,
+    pub(crate) fail_update_reply: std::sync::Mutex<Option<object_store::path::Path>>,
     pub(crate) fail_create_reply: std::sync::Mutex<Option<object_store::path::Path>>,
     pub(crate) fail_create_reply_prefix: std::sync::Mutex<Option<object_store::path::Path>>,
     pub(crate) next_get: std::sync::Mutex<Option<PausedGet>>,
@@ -81,9 +82,18 @@ impl object_store::ObjectStore for DelayedAuth {
                 false
             }
         };
+        let fail_update = matches!(&options.mode, object_store::PutMode::Update(_)) && {
+            let mut next = self.fail_update_reply.lock().unwrap();
+            if next.as_ref().is_some_and(|selected| selected == path) {
+                next.take();
+                true
+            } else {
+                false
+            }
+        };
         // The gate precedes the provider's conditional update, not its reply.
         let result = self.inner.put_opts(path, body, options).await;
-        if result.is_ok() && (fail_reply || fail_prefix) {
+        if result.is_ok() && (fail_reply || fail_prefix || fail_update) {
             return Err(object_store::Error::Generic {
                 store: "auth fixture",
                 source: Box::new(std::io::Error::other("committed PUT reply was lost")),

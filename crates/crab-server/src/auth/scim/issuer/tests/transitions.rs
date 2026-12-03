@@ -134,7 +134,13 @@ async fn owner_offboarding_covers_pending_consent_even_when_owner_is_absent_from
         let f = Fixture::new().await;
         let request = f.capture().await;
         if admitted {
-            let state = Issuer::new(&f.h.server).unwrap().load().await.unwrap().0;
+            let state = Issuer::new(&f.h.server)
+                .unwrap()
+                .auth
+                .scim_snapshot()
+                .await
+                .unwrap()
+                .0;
             let work = state.groups[&f.group].work.as_ref().unwrap();
             let selected = &work.targets[0];
             let input = work.input(selected).unwrap();
@@ -166,7 +172,13 @@ async fn owner_offboarding_covers_pending_consent_even_when_owner_is_absent_from
         for _ in 0..4 {
             crate::auth::scim::reconcile_pending(&f.h.server).await;
         }
-        let state = Issuer::new(&f.h.server).unwrap().load().await.unwrap().0;
+        let state = Issuer::new(&f.h.server)
+            .unwrap()
+            .auth
+            .scim_snapshot()
+            .await
+            .unwrap()
+            .0;
         let settled = state.users[&f.owner_user].work.is_none()
             && state.users[&f.owner_user].negative.is_none();
         let receipt =
@@ -232,7 +244,13 @@ async fn deleting_and_recreating_provider_group_does_not_revive_retired_consent(
         crate::auth::scim::reconcile_pending(&f.h.server).await;
     }
     let retired = !f.active().await;
-    let state = Issuer::new(&f.h.server).unwrap().load().await.unwrap().0;
+    let state = Issuer::new(&f.h.server)
+        .unwrap()
+        .auth
+        .scim_snapshot()
+        .await
+        .unwrap()
+        .0;
     let mut group = state.groups[&f.group].resource.clone();
     group.deleted = false;
     group.revision += 1;
@@ -251,7 +269,8 @@ async fn deleting_and_recreating_provider_group_does_not_revive_retired_consent(
     let revived = f.active().await;
     let current = Issuer::new(&f.h.server)
         .unwrap()
-        .load()
+        .auth
+        .scim_snapshot()
         .await
         .unwrap()
         .0
@@ -290,7 +309,13 @@ async fn thousand_person_projection_and_user_retirement_continue_without_another
     let provider_etag = selected.headers()[header::ETAG].clone();
     let request = f.capture().await;
     crate::auth::scim::reconcile_pending(&f.h.server).await;
-    let pending = Issuer::new(&f.h.server).unwrap().load().await.unwrap().0;
+    let pending = Issuer::new(&f.h.server)
+        .unwrap()
+        .auth
+        .scim_snapshot()
+        .await
+        .unwrap()
+        .0;
     let initial_work = pending.groups[&f.group].work.as_ref().unwrap();
     assert_eq!(initial_work.people.len(), 1000);
     assert!(initial_work.targets[0].after.is_some());
@@ -322,13 +347,25 @@ async fn thousand_person_projection_and_user_retirement_continue_without_another
             .await
             .unwrap()
             .suspended;
-    let before_restart = Issuer::new(&f.h.server).unwrap().load().await.unwrap().0;
+    let before_restart = Issuer::new(&f.h.server)
+        .unwrap()
+        .auth
+        .scim_snapshot()
+        .await
+        .unwrap()
+        .0;
     assert!(before_restart.users[&f.outsider_user].work.is_some());
     // Each fresh worker reads only the durable source; no SCIM GET/PATCH drives it.
     for _ in 0..8 {
         crate::auth::scim::reconcile_pending(&f.h.server).await;
     }
-    let finished = Issuer::new(&f.h.server).unwrap().load().await.unwrap().0;
+    let finished = Issuer::new(&f.h.server)
+        .unwrap()
+        .auth
+        .scim_snapshot()
+        .await
+        .unwrap()
+        .0;
     let retired = !f.active().await;
     let unchanged_etag =
         scim(&f.h, Method::GET, &path, Value::Null).await.headers()[header::ETAG].clone();
@@ -413,7 +450,7 @@ async fn legacy_preparation_retains_uncommitted_consent_for_explicit_no_executio
     use crate::cells::organization::membership::{OwnerRequestState, OwnerRequestStatus};
     let f = Fixture::new().await;
     let issuer = Issuer::new(&f.h.server).unwrap();
-    let (current, etag) = issuer.load().await.unwrap();
+    let (current, etag) = issuer.auth.scim_snapshot().await.unwrap();
     let generation = Uuid::now_v7();
     let users = Bytes::from(serde_json::to_vec(&json!({
         "users":current.users.iter().map(|(id,row)| (*id, row.resource.clone())).collect::<BTreeMap<_,_>>(),
@@ -433,14 +470,18 @@ async fn legacy_preparation_retains_uncommitted_consent_for_explicit_no_executio
         .auth
         .state
         .store
-        .update(&issuer.path("directory"), users.clone(), etag.unwrap())
+        .update(
+            &issuer.auth.scim_path("directory"),
+            users.clone(),
+            etag.unwrap(),
+        )
         .await
         .unwrap();
     issuer
         .auth
         .state
         .store
-        .create_strict(&issuer.path("groups"), groups.clone())
+        .create_strict(&issuer.auth.scim_path("groups"), groups.clone())
         .await
         .unwrap();
     assert!(issuer.users().await.is_err());
@@ -454,7 +495,7 @@ async fn legacy_preparation_retains_uncommitted_consent_for_explicit_no_executio
     assert_eq!(status["ready"], false);
     let digest = status["review"][0]["digest"].as_str().unwrap().to_owned();
     let restored = Issuer::new(&f.h.server).unwrap();
-    let (snapshot, _) = restored.load().await.unwrap();
+    let (snapshot, _) = restored.auth.scim_snapshot().await.unwrap();
     let evidence = snapshot.evidence.as_ref().unwrap();
     let (saved_users, _) = restored
         .auth
@@ -534,7 +575,7 @@ async fn failed_targets_in_other_groups_do_not_starve_a_healthy_target_suffix() 
     let f = Fixture::new().await;
     f.capture().await;
     let issuer = Issuer::new(&f.h.server).unwrap();
-    let (mut snapshot, etag) = issuer.load().await.unwrap();
+    let (mut snapshot, etag) = issuer.auth.scim_snapshot().await.unwrap();
     let group = snapshot.groups.get_mut(&f.group).unwrap();
     let healthy = group.work.as_ref().unwrap().targets[0].clone();
     let mut unavailable = healthy.clone();
@@ -564,11 +605,17 @@ async fn failed_targets_in_other_groups_do_not_starve_a_healthy_target_suffix() 
     other.work.as_mut().unwrap().targets = vec![higher];
     snapshot.groups.insert(other_id, other);
     snapshot.scheduler = Scheduler::default();
-    assert!(issuer.save(&mut snapshot, etag).await.unwrap());
+    assert!(
+        issuer
+            .auth
+            .save_scim_snapshot(&mut snapshot, etag)
+            .await
+            .unwrap()
+    );
     for _ in 0..4 {
         crate::auth::scim::reconcile_pending(&f.h.server).await;
     }
-    let state = issuer.load().await.unwrap().0;
+    let state = issuer.auth.scim_snapshot().await.unwrap().0;
     let original = state.groups[&f.group].work.as_ref().unwrap();
     let healthy_finished = original
         .targets
@@ -608,7 +655,13 @@ async fn deleting_group_before_owner_admission_never_enrolls_its_captured_roster
     for _ in 0..4 {
         crate::auth::scim::reconcile_pending(&f.h.server).await;
     }
-    let snapshot = Issuer::new(&f.h.server).unwrap().load().await.unwrap().0;
+    let snapshot = Issuer::new(&f.h.server)
+        .unwrap()
+        .auth
+        .scim_snapshot()
+        .await
+        .unwrap()
+        .0;
     let group = &snapshot.groups[&f.group];
     let complete = group.resource.deleted
         && group.work.is_none()

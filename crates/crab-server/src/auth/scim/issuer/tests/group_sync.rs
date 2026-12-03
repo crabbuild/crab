@@ -118,7 +118,7 @@ async fn exercise_group_sync() -> (Harness, Uuid) {
         assert_eq!(roster["items"][0]["actor"], json!(bob_actor));
     }
     let directory = Issuer::new(&h.server).unwrap();
-    let linked = directory.load().await.unwrap().0;
+    let linked = directory.auth.scim_snapshot().await.unwrap().0;
     let generations: BTreeMap<_, _> = linked.groups[&group]
         .links
         .iter()
@@ -212,15 +212,21 @@ async fn exercise_group_sync() -> (Harness, Uuid) {
     .error_for_status()
     .unwrap();
     assert_eq!(git_access().await, StatusCode::OK);
-    let (mut pending, cas) = directory.load().await.unwrap();
+    let (mut pending, cas) = directory.auth.scim_snapshot().await.unwrap();
     let entry = pending.groups.get_mut(&group).unwrap();
     entry.resource.members.remove(&bob_id);
     entry.resource.members.insert(alice_id);
     entry.resource.revision += 1;
     entry.request().unwrap();
-    assert!(directory.save(&mut pending, cas).await.unwrap());
+    assert!(
+        directory
+            .auth
+            .save_scim_snapshot(&mut pending, cas)
+            .await
+            .unwrap()
+    );
     directory.capture_group(group).await.unwrap();
-    let frozen = directory.load().await.unwrap().0.groups[&group]
+    let frozen = directory.auth.scim_snapshot().await.unwrap().0.groups[&group]
         .work
         .clone()
         .unwrap();
@@ -247,14 +253,14 @@ async fn exercise_group_sync() -> (Harness, Uuid) {
         .unwrap();
     }
     assert!(
-        directory.load().await.unwrap().0.groups[&group]
+        directory.auth.scim_snapshot().await.unwrap().0.groups[&group]
             .work
             .is_some()
     );
     assert!(!git_access().await.is_success());
     reconcile_pending(&h.server).await;
     assert!(
-        directory.load().await.unwrap().0.groups[&group]
+        directory.auth.scim_snapshot().await.unwrap().0.groups[&group]
             .work
             .is_none()
     );

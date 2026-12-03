@@ -30,6 +30,10 @@ pub(crate) enum Initiator {
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum Change {
+    ScimUserDeleted {
+        resource_id: Uuid,
+        version: u64,
+    },
     DeployTokenIssued {
         repository_id: Uuid,
         credential_id: Uuid,
@@ -128,6 +132,7 @@ pub(crate) struct Delta {
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Source {
+    ScimUser,
     DeployToken,
     Flow,
     Account,
@@ -158,6 +163,14 @@ impl Event {
         }
         let d = &self.delta;
         let valid_change = match (self.source, &d.initiator, &d.change) {
+            (
+                Source::ScimUser,
+                Initiator::Provisioning,
+                Change::ScimUserDeleted {
+                    resource_id,
+                    version,
+                },
+            ) => !resource_id.is_nil() && *version > 1 && *version == d.revision,
             (
                 Source::DeployToken,
                 Initiator::Browser { sign_in_id },

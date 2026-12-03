@@ -110,3 +110,25 @@ events, requiring fresh sign-in while preserving real existing sessions. Flow
 lifecycle expiry must be disabled. Source tests are authored; compile/runtime
 acceptance is pending. Native deploy-token and distinct desired-SCIM-resource
 delete events remain outside this slice.
+
+
+## SCIM desired User deletion execution slice
+
+Snapshot format2 adds one pending provisioning-attributed deletion delta per User,
+committed with its desired tombstone. Active and already-inactive deletion share
+that owner; Account activity events stay unchanged. Every undeleted User reserves
+canonical event/source bytes and one future resource version. Same-UUID recreation
+backpressures until exact prior ACK; no mutation waits on sink delivery.
+Authentication owns one raw bounded codec/ETag CAS used by provisioning,
+preparation and delivery. Format1 is read only during stopped-writer preparation,
+which preserves complete work/consent/evidence and creates no historical events.
+ACK is metadata-only: exact UUID/digest/nonzero sink sequence clears the captured
+slot without changing Snapshot/resource/Group revisions, proofs, work or scheduler.
+Do not reserve global provisioning revision counts: worker continuation can save
+indefinitely and retains its existing finite-counter Capacity boundary.
+
+Auth lane quotas are Account3 +Session3 +PAT2 +S3Key2 +Flow2 +SCIM3 =15; one
+Repository visit keeps the combined bound16. Failed targets rotate. New source,
+capacity/migration/CAS regressions and an existing-fixture RustFS deletion/restart
+smoke are authored; compiler, focused runtime, strict lint and live-provider gates
+remain unrun until parent integration. This is no enterprise readiness claim.
