@@ -204,8 +204,6 @@ impl Mutation for ChangeMember {
         context: &mut Transaction<'_>,
         input: Self::Input,
     ) -> Result<MutationResult<Self::Output>> {
-        teams::ensure_ready(context)?;
-        membership::ensure_ready(context)?;
         if !input.valid() {
             return Err(Error::Invalid("member request is invalid"));
         }
@@ -528,6 +526,10 @@ pub(super) fn recover_member_change(
     context: &Transaction<'_>,
     request: &MemberChange,
 ) -> Result<Option<ChangeOutcome<Member>>> {
+    // Authorization also looks up receipts before command dispatch.
+    // Missing receipt tables must return the migration error at either entry.
+    teams::ensure_ready(context)?;
+    membership::ensure_ready(context)?;
     let rows = context.query(
         "SELECT actor,digest,outcome FROM organization_team_submissions WHERE request_id=?",
         &[blob(request.request_id)],
@@ -553,8 +555,6 @@ impl Read for CheckMemberChange {
     type Input = MemberChange;
     type Output = ();
     fn execute(context: &mut Transaction<'_>, input: MemberChange) -> Result<()> {
-        teams::ensure_ready(context)?;
-        membership::ensure_ready(context)?;
         if !input.valid() {
             return Err(Error::Invalid("member request is invalid"));
         }
