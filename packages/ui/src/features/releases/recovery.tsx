@@ -8,6 +8,13 @@ import {
 } from "react";
 import { useMutation } from "@/components/discussion/mutations";
 import { Link } from "@/components/navigation/link";
+import { TagIcon } from "@primer/octicons-react";
+import { Alert, AlertDescription } from "@/components/ui/alert";
+import { Badge } from "@/components/ui/badge";
+import {
+  RecoveryDetails,
+  RecoveryPanel,
+} from "@/components/request/recovery-panel";
 import { Button } from "@/components/ui/button";
 import { endpoint, type Repository } from "@/lib/api";
 import { RequestIdentity, useRequestLifetime } from "@/lib/request-lifetime";
@@ -241,154 +248,207 @@ export function ReleaseRecovery({
     !storageError
   )
     return null;
+  const failure = storageError || error || commands.error;
   return (
-    <section
-      aria-label="Saved release work"
-      className="notice mx-auto max-w-6xl space-y-2"
+    <RecoveryPanel
+      title="Saved release work"
+      icon={<TagIcon aria-hidden="true" />}
+      description="Saved in this tab. Opening or retrying a release requires current repository access."
     >
-      <h2>Saved release work</h2>
-      <p>
-        Saved in this tab for your account. Closing this tab ends local
-        recovery. Current repository access is still required.
-      </p>
-      {(storageError || error || commands.error) && (
-        <p role="alert">{storageError || error || commands.error}</p>
-      )}
-      {commands.confirmed && (
-        <p role="status">
-          Release #{commands.confirmed.number} ({commands.confirmed.tag_name})
-          was confirmed.{" "}
-          <a
-            download="crab-release-result.json"
-            href={`data:application/json;charset=utf-8,${encodeURIComponent(JSON.stringify(commands.confirmed))}`}
-          >
-            Export confirmed release result
-          </a>
-        </p>
-      )}
-      {commands.raw && (
-        <div className="space-y-2">
-          <p>
-            {commands.intent
-              ? `${commands.intent.repo.owner}/${commands.intent.repo.name} · ${commands.intent.body.tag_name} · ${commands.intent.body.target_oid}`
-              : "Unreadable release submission"}
-          </p>
-          <p>
-            {commands.unsent
-              ? "No release request was sent: its checkpoint could not be saved. The captured input remains available for export."
-              : "A missing reply does not prove that no release or Git tag was created. Retry only the original submission; conflicts and access denials retain it."}
-          </p>
-          {commands.intent && (
+      {failure && (
+        <div className="grid gap-2 border-b px-4 py-3">
+          <Alert variant="destructive">
+            <AlertDescription className="wrap-anywhere">
+              {failure}
+            </AlertDescription>
+          </Alert>
+          {(storageError || !commands.intent) && (
             <Button
-              disabled={commands.pending}
-              onClick={() => void commands.retry()}
-            >
-              Retry saved release submission
-            </Button>
-          )}
-          <Button asChild variant="ghost">
-            <a
-              download="crab-release-submission.json"
-              href={`data:application/json;charset=utf-8,${encodeURIComponent(commands.raw)}`}
-            >
-              Export release submission
-            </a>
-          </Button>
-          {discard === commands.raw ? (
-            <>
-              <p>
-                Discard removes local recovery only. A release or tag may
-                already exist; inspect the server before creating another
-                request.
-              </p>
-              <Button
-                variant="destructive"
-                disabled={commands.pending}
-                onClick={() => {
-                  if (discard !== null) commands.discard(discard);
-                  setDiscard(null);
-                }}
-              >
-                Confirm discard release submission
-              </Button>
-              <Button variant="ghost" onClick={() => setDiscard(null)}>
-                Keep release submission
-              </Button>
-            </>
-          ) : (
-            <Button
+              className="w-fit"
+              size="sm"
               variant="outline"
               disabled={commands.pending}
-              onClick={() => setDiscard(commands.raw)}
+              onClick={() => {
+                commands.reload();
+                setError(undefined);
+                refresh((value) => value + 1);
+              }}
             >
-              Discard release submission
+              Retry release storage
             </Button>
           )}
         </div>
       )}
-      <Button
-        variant="outline"
-        disabled={commands.pending}
-        onClick={() => {
-          commands.reload();
-          setError(undefined);
-          refresh((value) => value + 1);
-        }}
-      >
-        Retry release storage
-      </Button>
+      {commands.confirmed && (
+        <div
+          className="flex flex-wrap items-center gap-2 px-4 py-3"
+          role="status"
+        >
+          <Badge variant="success">Confirmed</Badge>
+          <span className="wrap-anywhere">
+            Release #{commands.confirmed.number} · {commands.confirmed.tag_name}
+          </span>
+          <Button asChild size="sm" variant="ghost">
+            <a
+              download="crab-release-result.json"
+              href={`data:application/json;charset=utf-8,${encodeURIComponent(JSON.stringify(commands.confirmed))}`}
+            >
+              Export confirmed release result
+            </a>
+          </Button>
+        </div>
+      )}
+      {commands.raw && (
+        <div className="grid gap-2 px-4 py-3">
+          <div className="flex min-w-0 flex-wrap items-center gap-2">
+            <strong className="font-medium wrap-anywhere">
+              {commands.intent?.body.tag_name ??
+                "Unreadable release submission"}
+            </strong>
+            {commands.intent && (
+              <span className="text-muted-foreground wrap-anywhere">
+                {commands.intent.repo.owner}/{commands.intent.repo.name}
+              </span>
+            )}
+            <Badge variant="warning">
+              {commands.unsent ? "Unsent" : "Outcome unknown"}
+            </Badge>
+          </div>
+          <p className="max-w-prose text-muted-foreground">
+            {commands.unsent
+              ? "Crab couldn’t save the recovery record. Export your input before leaving."
+              : "The release or tag may already exist. Retry the saved submission to recover its outcome."}
+          </p>
+          <div className="flex flex-wrap items-center gap-2">
+            {commands.intent && (
+              <Button
+                size="sm"
+                disabled={commands.pending}
+                onClick={() => void commands.retry()}
+              >
+                Retry saved release submission
+              </Button>
+            )}
+            <Button asChild size="sm" variant="ghost">
+              <a
+                download="crab-release-submission.json"
+                href={`data:application/json;charset=utf-8,${encodeURIComponent(commands.raw)}`}
+              >
+                Export release submission
+              </a>
+            </Button>
+            {discard !== commands.raw && (
+              <Button
+                size="sm"
+                variant="ghost"
+                disabled={commands.pending}
+                onClick={() => setDiscard(commands.raw)}
+              >
+                Discard release submission
+              </Button>
+            )}
+          </div>
+          {commands.intent && (
+            <RecoveryDetails
+              label="Submission details"
+              values={[["Target commit", commands.intent.body.target_oid]]}
+            />
+          )}
+          {discard === commands.raw && (
+            <Alert variant="destructive">
+              <AlertDescription>
+                Discard removes this tab’s copy only. Check whether the release
+                or tag already exists before submitting again.
+              </AlertDescription>
+              <div className="mt-2 flex flex-wrap gap-2">
+                <Button
+                  size="sm"
+                  variant="destructive"
+                  disabled={commands.pending}
+                  onClick={() => {
+                    commands.discard(discard);
+                    setDiscard(null);
+                  }}
+                >
+                  Confirm discard release submission
+                </Button>
+                <Button
+                  size="sm"
+                  variant="outline"
+                  onClick={() => setDiscard(null)}
+                >
+                  Keep release submission
+                </Button>
+              </div>
+            </Alert>
+          )}
+        </div>
+      )}
       {drafts.map((draft) => {
         const repo =
           draft.record &&
           repositories.find((repo) => repo.id === draft.record?.repo.id);
         return (
-          <div key={draft.key} className="flex flex-wrap items-center gap-2">
-            <span>
-              {draft.record
-                ? `${draft.record.repo.owner}/${draft.record.repo.name} · ${draft.record.data.title || "Untitled release"}`
-                : "Unreadable release draft"}
-            </span>
-            {repo && (
-              <Button asChild variant="outline">
-                <Link
-                  href={repoHref(repo, { view: "releases", action: "new" })}
+          <div
+            key={draft.key}
+            className="flex flex-wrap items-center justify-between gap-2 border-t px-4 py-3"
+          >
+            <div className="min-w-0">
+              <p className="font-medium wrap-anywhere">
+                {draft.record
+                  ? draft.record.data.title || "Untitled release"
+                  : "Unreadable release draft"}
+              </p>
+              {draft.record && (
+                <p className="text-muted-foreground wrap-anywhere">
+                  {draft.record.repo.owner}/{draft.record.repo.name}
+                </p>
+              )}
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              {repo && (
+                <Button asChild size="sm" variant="outline">
+                  <Link
+                    href={repoHref(repo, { view: "releases", action: "new" })}
+                  >
+                    Open saved release draft
+                  </Link>
+                </Button>
+              )}
+              <Button asChild size="sm" variant="ghost">
+                <a
+                  download="crab-release-draft.json"
+                  href={`data:application/json;charset=utf-8,${encodeURIComponent(draft.content)}`}
                 >
-                  Open saved release draft
-                </Link>
+                  Export release draft
+                </a>
               </Button>
-            )}
-            <Button asChild variant="ghost">
-              <a
-                download="crab-release-draft.json"
-                href={`data:application/json;charset=utf-8,${encodeURIComponent(draft.content)}`}
-              >
-                Export release draft
-              </a>
-            </Button>
-            <Button
-              variant="ghost"
-              disabled={commands.pending}
-              onClick={() => {
-                try {
-                  if (!clearReleaseDraft(draft))
-                    throw new Error(
-                      "The release draft changed. Review its latest copy before discarding.",
+              <Button
+                size="sm"
+                variant="ghost"
+                disabled={commands.pending}
+                onClick={() => {
+                  try {
+                    if (!clearReleaseDraft(draft))
+                      throw new Error(
+                        "The release draft changed. Review its latest copy before discarding.",
+                      );
+                    setError(undefined);
+                  } catch (cause) {
+                    setError(
+                      cause instanceof Error
+                        ? cause.message
+                        : "The release draft could not be discarded.",
                     );
-                  setError(undefined);
-                } catch (cause) {
-                  setError(
-                    cause instanceof Error
-                      ? cause.message
-                      : "The release draft could not be discarded.",
-                  );
-                }
-              }}
-            >
-              Discard release draft
-            </Button>
+                  }
+                }}
+              >
+                Discard release draft
+              </Button>
+            </div>
           </div>
         );
       })}
-    </section>
+    </RecoveryPanel>
   );
 }

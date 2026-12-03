@@ -1,3 +1,4 @@
+import { FileIcon } from "@primer/octicons-react";
 import { Button } from "@/components/ui/button";
 
 export function CreationRecoveryNotice({
@@ -14,49 +15,64 @@ export function CreationRecoveryNotice({
   };
 }) {
   return (
-    <div className="my-4 flex flex-wrap items-center gap-2 text-sm">
-      <p className="text-muted-foreground" role="status">
-        {recovery.saved
-          ? "Draft recovery is saved in this tab for your account. Closing this tab ends its saved draft."
-          : "Your current input can be exported. Browser recovery must be saved before submission."}
-      </p>
-      <Button asChild variant="ghost" size="sm">
-        <a
-          download="crab-discussion-draft.json"
-          href={`data:application/json;charset=utf-8,${encodeURIComponent(recovery.exportContent)}`}
-        >
-          Export discussion draft
-        </a>
-      </Button>
-      {recovery.savedExport !== undefined && (
+    <div className="my-4 flex flex-wrap items-center justify-between gap-2 rounded-md border bg-muted/30 px-3 py-2 text-sm">
+      <div className="flex items-center gap-2" role="status">
+        <FileIcon
+          aria-hidden="true"
+          className="shrink-0 text-muted-foreground"
+        />
+        <span className="font-medium">
+          {recovery.locked
+            ? "Original submission"
+            : recovery.saved
+              ? "Draft saved in this tab"
+              : "Draft available to export"}
+        </span>
+        {recovery.saved && !recovery.locked && (
+          <span className="text-muted-foreground">
+            Export to keep it after closing the tab.
+          </span>
+        )}
+      </div>
+      <div className="flex flex-wrap items-center gap-1">
         <Button asChild variant="ghost" size="sm">
           <a
-            download="crab-saved-discussion.json"
-            href={`data:application/json;charset=utf-8,${encodeURIComponent(recovery.savedExport)}`}
+            download="crab-discussion-draft.json"
+            href={`data:application/json;charset=utf-8,${encodeURIComponent(recovery.exportContent)}`}
           >
-            Export earlier saved record
+            Export discussion draft
           </a>
         </Button>
-      )}
-      {recovery.storageError && (
+        {recovery.savedExport !== undefined && (
+          <Button asChild variant="ghost" size="sm">
+            <a
+              download="crab-saved-discussion.json"
+              href={`data:application/json;charset=utf-8,${encodeURIComponent(recovery.savedExport)}`}
+            >
+              Export earlier saved record
+            </a>
+          </Button>
+        )}
+        {recovery.storageError && (
+          <Button
+            variant="outline"
+            size="sm"
+            type="button"
+            onClick={recovery.retryStorage}
+          >
+            Retry draft storage
+          </Button>
+        )}
         <Button
-          variant="outline"
+          variant="ghost"
           size="sm"
           type="button"
-          onClick={recovery.retryStorage}
+          disabled={recovery.locked}
+          onClick={recovery.discard}
         >
-          Retry draft storage
+          Discard discussion draft
         </Button>
-      )}
-      <Button
-        variant="ghost"
-        size="sm"
-        type="button"
-        disabled={recovery.locked}
-        onClick={recovery.discard}
-      >
-        Discard discussion draft
-      </Button>
+      </div>
     </div>
   );
 }

@@ -1,4 +1,5 @@
 import { FieldSelect } from "@/components/ui/field-select";
+import { RecoveryDetails } from "@/components/request/recovery-panel";
 import { Result } from "@/components/request/result";
 import { CreationForm } from "@/components/discussion/create/form";
 import {
@@ -32,7 +33,11 @@ import {
 } from "@/lib/api";
 import type { CodeThemes } from "@/lib/code-theme";
 import { repoHref, repositoryRoute } from "@/lib/repository-route";
-import { GitMergeIcon } from "@primer/octicons-react";
+import {
+  ArrowLeftIcon,
+  GitBranchIcon,
+  GitMergeIcon,
+} from "@primer/octicons-react";
 import { useEffect } from "react";
 
 import type { PullRequest } from "./model";
@@ -237,6 +242,7 @@ export function NewPull({
     if (!creation.locked && description === undefined && templates.data)
       setDescription(initialTemplate?.body ?? "");
   }, [templates.data, description, creation.locked]);
+  const attempt = creation.attempt;
   return (
     <section className="pulls-page pull-compose">
       {fork ? (
@@ -268,20 +274,17 @@ export function NewPull({
           the original comparison before submitting.
         </p>
       )}
-      {creation.attempt && (
-        <p className="notice break-words" role="status">
-          Original comparison: {creation.attempt.base_ref} ←{" "}
-          {creation.attempt.head_ref}; repository{" "}
-          {creation.attempt.head_repository ?? repo.id}; base{" "}
-          {creation.attempt.expected?.base_oid}; head{" "}
-          {creation.attempt.expected?.head_oid}. Recovery sends these exact
-          captured commits.
-        </p>
-      )}
       <div className="compare-heading">
         <div className="flex flex-wrap items-center gap-3">
-          <h2>{fork ? "Compare with upstream" : "Compare changes"}</h2>
-          {!fork &&
+          <h2>
+            {attempt
+              ? "Saved comparison"
+              : fork
+                ? "Compare with upstream"
+                : "Compare changes"}
+          </h2>
+          {!attempt &&
+            !fork &&
             repo.organization_id &&
             !repo.forked_from &&
             !repo.public_read_only && (
@@ -293,75 +296,113 @@ export function NewPull({
               />
             )}
         </div>
-        {!isFork && (
+        {!attempt && !isFork && (
           <p className="muted">
             Choose a base branch and a different head branch to review.
           </p>
         )}
       </div>
-      <div className="panel compare-picker">
-        <GitMergeIcon />
-        <Field orientation="horizontal" className="w-auto gap-2">
-          <FieldLabel htmlFor="pull-base">
-            {isFork ? "Upstream branch" : "base:"}
-          </FieldLabel>
-          <FieldSelect
-            id="pull-base"
-            disabled={creation.locked}
-            value={base}
-            onValueChange={(nextValue) => setBase(nextValue)}
-            options={[
-              ...(!base ? [{ value: "", label: "Choose a branch" }] : []),
-              ...(creation.attempt?.base_ref &&
-              !branches.some((ref) => ref.name === base)
-                ? [{ value: base, label: branch(base) }]
-                : []),
-              ...branches.map((ref) => ({
-                value: ref.name,
-                label: (
-                  <>
-                    {isFork && `${repo.name}:`}
-                    {branch(ref.name)}
-                  </>
-                ),
-              })),
-            ]}
-          />
-        </Field>
-        <span aria-hidden="true">←</span>
-        <Field orientation="horizontal" className="w-auto gap-2">
-          <FieldLabel htmlFor={isFork ? "fork-compare-head" : "pull-head"}>
-            {isFork ? "Fork branch" : "compare:"}
-          </FieldLabel>
-          <FieldSelect
-            id={isFork ? "fork-compare-head" : "pull-head"}
-            disabled={creation.locked || !headRefs}
-            value={head}
-            onValueChange={(nextValue) =>
-              patchPull((current) => ({
-                heads: { ...current.heads, [headRepo.id]: nextValue },
-                expected: undefined,
-              }))
-            }
-            options={[
-              ...(!head ? [{ value: "", label: "Choose a branch" }] : []),
-              ...(creation.attempt?.head_ref &&
-              !headBranches.some((ref) => ref.name === head)
-                ? [{ value: head, label: branch(head) }]
-                : []),
-              ...headBranches.map((ref) => ({
-                value: ref.name,
-                label: (
-                  <>
-                    {isFork && `${headRepo.name}:`}
-                    {branch(ref.name)}
-                  </>
-                ),
-              })),
-            ]}
-          />
-        </Field>
-      </div>
+      {attempt ? (
+        <div className="grid gap-3 rounded-lg border bg-muted/30 px-4 py-3 text-sm">
+          <div
+            className="flex flex-wrap items-center gap-x-3 gap-y-2"
+            role="status"
+          >
+            <span className="flex min-w-0 items-center gap-1.5">
+              <GitBranchIcon
+                aria-hidden="true"
+                className="shrink-0 text-muted-foreground"
+              />
+              <span className="text-muted-foreground">Base</span>
+              <code className="font-medium wrap-anywhere">
+                {branch(attempt.base_ref ?? "")}
+              </code>
+            </span>
+            <ArrowLeftIcon
+              aria-hidden="true"
+              className="hidden shrink-0 text-muted-foreground sm:block"
+            />
+            <span className="flex min-w-0 items-center gap-1.5">
+              <span className="text-muted-foreground">Head</span>
+              <code className="font-medium wrap-anywhere">
+                {branch(attempt.head_ref ?? "")}
+              </code>
+            </span>
+          </div>
+          <div className="border-t pt-1">
+            <RecoveryDetails
+              label="Comparison details"
+              values={[
+                ["Base ref", attempt.base_ref ?? ""],
+                ["Head ref", attempt.head_ref ?? ""],
+                ["Head repository ID", attempt.head_repository ?? repo.id],
+                ...(attempt.expected
+                  ? ([
+                      ["Base commit", attempt.expected.base_oid],
+                      ["Head commit", attempt.expected.head_oid],
+                    ] as const)
+                  : []),
+              ]}
+            />
+          </div>
+        </div>
+      ) : (
+        <div className="panel compare-picker">
+          <GitMergeIcon />
+          <Field orientation="horizontal" className="w-auto gap-2">
+            <FieldLabel htmlFor="pull-base">
+              {isFork ? "Upstream branch" : "base:"}
+            </FieldLabel>
+            <FieldSelect
+              id="pull-base"
+              disabled={creation.locked}
+              value={base}
+              onValueChange={(nextValue) => setBase(nextValue)}
+              options={[
+                ...(!base ? [{ value: "", label: "Choose a branch" }] : []),
+                ...branches.map((ref) => ({
+                  value: ref.name,
+                  label: (
+                    <>
+                      {isFork && `${repo.name}:`}
+                      {branch(ref.name)}
+                    </>
+                  ),
+                })),
+              ]}
+            />
+          </Field>
+          <span aria-hidden="true">←</span>
+          <Field orientation="horizontal" className="w-auto gap-2">
+            <FieldLabel htmlFor={isFork ? "fork-compare-head" : "pull-head"}>
+              {isFork ? "Fork branch" : "compare:"}
+            </FieldLabel>
+            <FieldSelect
+              id={isFork ? "fork-compare-head" : "pull-head"}
+              disabled={creation.locked || !headRefs}
+              value={head}
+              onValueChange={(nextValue) =>
+                patchPull((current) => ({
+                  heads: { ...current.heads, [headRepo.id]: nextValue },
+                  expected: undefined,
+                }))
+              }
+              options={[
+                ...(!head ? [{ value: "", label: "Choose a branch" }] : []),
+                ...headBranches.map((ref) => ({
+                  value: ref.name,
+                  label: (
+                    <>
+                      {isFork && `${headRepo.name}:`}
+                      {branch(ref.name)}
+                    </>
+                  ),
+                })),
+              ]}
+            />
+          </Field>
+        </div>
+      )}
       {selectedFork && !headRefs ? (
         <Result state={forkRefs} timingLabel="Fork references">
           {() => null}
@@ -417,9 +458,11 @@ export function NewPull({
             (!isFork || canSubmit || comparisonChanged || creation.locked) && (
               <>
                 <h3>
-                  {isFork
-                    ? `Open a pull request in ${repo.name}`
-                    : "Open a pull request"}
+                  {creation.recovering
+                    ? "Review saved submission"
+                    : isFork
+                      ? `Open a pull request in ${repo.name}`
+                      : "Open a pull request"}
                 </h3>
                 <CreationForm
                   repo={repo}

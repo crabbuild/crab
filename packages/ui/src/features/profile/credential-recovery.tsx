@@ -6,6 +6,13 @@ import {
   type ReactNode,
 } from "react";
 import { useMutation } from "@/components/discussion/mutations";
+import { KeyIcon } from "@primer/octicons-react";
+import { Alert, AlertDescription } from "@/components/ui/alert";
+import { Badge } from "@/components/ui/badge";
+import {
+  RecoveryDetails,
+  RecoveryPanel,
+} from "@/components/request/recovery-panel";
 import { Button } from "@/components/ui/button";
 import type {
   AccountCredentialRequestStatus,
@@ -270,116 +277,145 @@ function FamilyRecovery({ family }: { family: CredentialFamily }) {
   const commands = useCredentialRecovery(family);
   const [discard, setDiscard] = useState<string | null>(null);
   if (!commands.raw && !commands.error) return null;
+  const token = family === "personal-access-tokens";
   const state = commands.status?.state;
+  const closed = state === "cancelled" || state === "revoked";
+  const guidance = commands.unsent
+    ? "The checkpoint could not be saved; no issuance request was sent."
+    : state === "active"
+      ? "The secret can’t be retrieved. Revoke this credential if you didn’t save it."
+      : state === "absent" || state === "pending"
+        ? "Issuance can still complete later. Cancel this request before creating a replacement."
+        : closed
+          ? "This request is closed."
+          : commands.intent
+            ? "Inspect the original request before creating a replacement."
+            : "Export the unreadable record before removing it from this tab.";
   return (
-    <section
-      aria-label={
-        family === "personal-access-tokens"
-          ? "Saved token request"
-          : "Saved S3 key request"
-      }
-      className="notice mx-auto max-w-6xl space-y-2"
+    <RecoveryPanel
+      title={token ? "Saved token request" : "Saved S3 key request"}
+      icon={<KeyIcon aria-hidden="true" />}
+      description="Recovery is available in this tab. Credential secrets aren’t stored here."
     >
-      <h2>Saved credential request</h2>
-      <p>
-        Saved in this tab for this account. Closing the tab ends local recovery.
-        Secrets are never saved or returned again.
-      </p>
-      {commands.error && <p role="alert">{commands.error}</p>}
-      {commands.intent && (
-        <p>
-          {commands.intent.family === "personal-access-tokens"
-            ? "Personal access token"
-            : "S3 access key"}{" "}
-          · {commands.intent.body.name} · {commands.intent.body.request_id}
-        </p>
-      )}
-      <p>
-        {commands.unsent
-          ? "The checkpoint could not be saved; no issuance request was sent."
-          : "A lost reply may hide an issued credential. Inspect the original request, then cancel or revoke it before starting a new request. Creation is never retried automatically."}
-      </p>
-      {commands.status && (
-        <p role="status">
-          Original request: {state}. Credential ID:{" "}
-          <code>{commands.status.credential_id}</code>.{" "}
-          {state === "absent"
-            ? "Absent does not fence a delayed issuance. Cancel this request to prevent it arriving later."
-            : state === "active"
-              ? "The secret cannot be retrieved. Cancel or revoke this exact credential if it was not saved."
-              : state === "pending"
-                ? "Issuance is unfinished. Cancel this exact request before creating a replacement."
-                : "This request cannot issue a new credential."}
-        </p>
-      )}
-      {commands.intent && (
-        <div className="flex flex-wrap gap-2">
-          <Button
-            disabled={commands.pending}
-            onClick={() => void commands.inspect()}
-          >
-            Inspect original credential request
-          </Button>
-          <Button
-            variant="outline"
-            disabled={
-              commands.pending || state === "cancelled" || state === "revoked"
-            }
-            onClick={() => void commands.cancel()}
-          >
-            Cancel or revoke original credential
-          </Button>
+      <div className="grid gap-3 px-4 py-3">
+        {commands.error && (
+          <Alert variant="destructive">
+            <AlertDescription className="wrap-anywhere">
+              {commands.error}
+            </AlertDescription>
+          </Alert>
+        )}
+        <div className="grid gap-1" role="status">
+          <div className="flex flex-wrap items-center gap-2">
+            {commands.intent && (
+              <strong className="font-medium wrap-anywhere">
+                {commands.intent.body.name}
+              </strong>
+            )}
+            <Badge variant={closed ? "success" : "warning"}>
+              {state
+                ? `Original request: ${state}`
+                : commands.unsent
+                  ? "Unsent"
+                  : "Outcome unknown"}
+            </Badge>
+          </div>
+          <p className="max-w-prose text-muted-foreground">{guidance}</p>
         </div>
-      )}
-      {commands.raw && (
         <div className="flex flex-wrap items-center gap-2">
-          <Button asChild variant="ghost">
-            <a
-              download="crab-credential-request.json"
-              href={`data:application/json;charset=utf-8,${encodeURIComponent(commands.raw)}`}
-            >
-              Export credential request
-            </a>
-          </Button>
-          {discard === commands.raw ? (
+          {commands.intent && (
             <>
-              <p>
-                Discard removes local recovery only. It does not cancel a
-                delayed request or revoke a credential. Export first if the
-                outcome is unknown.
-              </p>
               <Button
+                size="sm"
+                variant={state ? "outline" : "default"}
+                disabled={commands.pending}
+                onClick={() => void commands.inspect()}
+              >
+                Inspect original credential request
+              </Button>
+              <Button
+                size="sm"
+                variant={state && !closed ? "default" : "outline"}
+                disabled={commands.pending || closed}
+                onClick={() => void commands.cancel()}
+              >
+                Cancel or revoke original credential
+              </Button>
+            </>
+          )}
+          {commands.raw && (
+            <>
+              <Button asChild size="sm" variant="ghost">
+                <a
+                  download="crab-credential-request.json"
+                  href={`data:application/json;charset=utf-8,${encodeURIComponent(commands.raw)}`}
+                >
+                  Export credential request
+                </a>
+              </Button>
+              {discard !== commands.raw && (
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  disabled={commands.pending}
+                  onClick={() => setDiscard(commands.raw)}
+                >
+                  Discard credential request
+                </Button>
+              )}
+            </>
+          )}
+          {commands.error && !commands.intent && (
+            <Button
+              size="sm"
+              variant="outline"
+              disabled={commands.pending}
+              onClick={commands.reload}
+            >
+              Reload credential recovery
+            </Button>
+          )}
+        </div>
+        {commands.intent && (
+          <RecoveryDetails
+            label="Request details"
+            values={[
+              ["Request ID", commands.intent.body.request_id],
+              ...(commands.status
+                ? [["Credential ID", commands.status.credential_id] as const]
+                : []),
+            ]}
+          />
+        )}
+        {commands.raw && discard === commands.raw && (
+          <Alert variant="destructive">
+            <AlertDescription>
+              Discard removes this tab’s copy only. Cancel or revoke the
+              original request separately.
+            </AlertDescription>
+            <div className="mt-2 flex flex-wrap gap-2">
+              <Button
+                size="sm"
                 variant="destructive"
                 disabled={commands.pending}
                 onClick={() => {
-                  if (discard !== null) commands.discard(discard);
+                  commands.discard(discard);
                   setDiscard(null);
                 }}
               >
                 Confirm discard credential request
               </Button>
-              <Button variant="ghost" onClick={() => setDiscard(null)}>
+              <Button
+                size="sm"
+                variant="outline"
+                onClick={() => setDiscard(null)}
+              >
                 Keep credential request
               </Button>
-            </>
-          ) : (
-            <Button
-              variant="outline"
-              disabled={commands.pending}
-              onClick={() => setDiscard(commands.raw)}
-            >
-              Discard credential request
-            </Button>
-          )}
-        </div>
-      )}
-      <Button
-        variant="outline"
-        disabled={commands.pending}
-        onClick={commands.reload}
-      >
-        Reload credential recovery
-      </Button>
-    </section>
+            </div>
+          </Alert>
+        )}
+      </div>
+    </RecoveryPanel>
   );
 }

@@ -409,7 +409,7 @@ test("a reloaded public import keeps its visibility and takes a fresh source tok
     ),
   );
   expect(savedImport).toBe(saved!.id);
-  await expect(page.getByLabel("Git source")).toBeDisabled();
+  await expect(page.getByLabel("Git source")).not.toBeEditable();
   await expect(publicRadio).toBeDisabled();
   await expect(publicRadio).toBeChecked();
   await expect(page.getByLabel("Repository name")).toHaveValue("repo");
@@ -446,6 +446,109 @@ test("repository creation and import alias routes render standalone pages", asyn
     await page.goto(path);
     await expect(page.getByRole("heading", { name: heading })).toBeVisible();
   }
+});
+
+test("repository import keeps the owner compact and preserves the draft when changing destinations", async ({
+  page,
+}) => {
+  await session(page);
+  const id = "01900000-0000-7000-8000-000000000010";
+  const organization = "Crab engineering and infrastructure operations";
+  await page.route("**/api/organizations", (route) =>
+    route.fulfill({
+      json: {
+        next: null,
+        items: [
+          {
+            kind: "member",
+            actor: "actor-id",
+            role: "owner",
+            can_create: true,
+            organization: {
+              id,
+              handle: "platform",
+              name: organization,
+              description: "",
+            },
+          },
+        ],
+      },
+    }),
+  );
+  await page.route(
+    `**/api/organizations/${id}/repositories/creation`,
+    (route) =>
+      route.fulfill({
+        json: { owner: "platform", visibilities: ["private"], properties: [] },
+      }),
+  );
+  await page.route("**/api/repos/creation", (route) =>
+    route.fulfill({
+      json: {
+        owner,
+        default_branch: "main",
+        visibilities: ["private", "public"],
+      },
+    }),
+  );
+  await page.goto("/-/repositories/import");
+  const source = page.getByRole("group", {
+    name: "Source repository",
+    exact: true,
+  });
+  await source.getByLabel("Git source").fill("crabbuild/crab");
+  const destination = page.getByRole("group", {
+    name: "Destination repository",
+    exact: true,
+  });
+  const ownerButton = destination.getByRole("button", {
+    name: "Owner",
+    exact: true,
+  });
+  const nameInput = destination.getByRole("textbox", {
+    name: "Repository name",
+  });
+  await expect(nameInput).toHaveValue("crab");
+  const wide = [await ownerButton.boundingBox(), await nameInput.boundingBox()];
+  expect(wide[0]!.y).toBeCloseTo(wide[1]!.y, 0);
+  expect(wide[0]!.height).toBeCloseTo(wide[1]!.height, 0);
+  expect(wide[0]!.width).toBeLessThan(120);
+  await expect(ownerButton).toHaveAccessibleDescription(owner);
+  await expectNoAccessibilityViolations(page);
+
+  await page.setViewportSize({ width: 390, height: 844 });
+  await selectTheme(page, "dark");
+  const narrow = [
+    await ownerButton.boundingBox(),
+    await nameInput.boundingBox(),
+  ];
+  expect(narrow[0]!.y + narrow[0]!.height).toBeLessThan(narrow[1]!.y);
+  expect(narrow[0]!.width).toBeCloseTo(wide[0]!.width, 0);
+  await expectNoAccessibilityViolations(page);
+
+  await nameInput.fill("custom-crab");
+  await page.getByLabel("Description (optional)").fill("Imported history");
+  const token = source.getByLabel(
+    "Source token (optional, HTTPS private repos)",
+    { exact: true },
+  );
+  await token.fill("fixture-token");
+  await ownerButton.focus();
+  await page.keyboard.press("Enter");
+  await expect(
+    page.getByRole("menuitem", { name: organization }),
+  ).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(ownerButton).toBeFocused();
+  await ownerButton.click();
+  await page.getByRole("menuitem", { name: organization }).click();
+  await expect(ownerButton).toHaveAccessibleDescription(organization);
+  await expect(source.getByLabel("Git source")).toHaveValue("crabbuild/crab");
+  await expect(nameInput).toHaveValue("custom-crab");
+  await expect(page.getByLabel("Description (optional)")).toHaveValue(
+    "Imported history",
+  );
+  await expect(token).toHaveValue("");
 });
 
 test("new repository aligns owner and name heights and initializes readme, gitignore, and license", async ({
@@ -741,14 +844,19 @@ test("an import with unknown status reloads and retries its non-secret original 
   await expect(page.getByRole("alert")).toContainText(
     "Import status is unavailable",
   );
+  await page.setViewportSize({ width: 390, height: 844 });
   await page.reload();
-  await expect(page.getByRole("alert")).toContainText(
+  const recovery = page.getByRole("region", { name: "Original import saved" });
+  await expect(recovery.getByRole("alert")).toContainText(
     "Import status is unavailable",
   );
+  await expect(
+    recovery.getByRole("button", { name: "Retry original import submission" }),
+  ).toBeInViewport();
   await expect(page.getByLabel("Git source")).toHaveValue(
     "https://git.example/team/project.git",
   );
-  await expect(page.getByLabel("Git source")).toBeDisabled();
+  await expect(page.getByLabel("Git source")).not.toBeEditable();
   await expect(
     page.getByLabel("Source token (optional, HTTPS private repos)", {
       exact: true,

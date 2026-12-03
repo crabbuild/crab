@@ -169,8 +169,10 @@ for (const action of ["Save draft", "Publish release"]) {
       .getByRole("button", { name: "Retry saved release submission" })
       .click();
     await expect(
-      page.getByText("was confirmed.", { exact: false }),
-    ).toBeVisible();
+      page
+        .getByRole("region", { name: "Saved release work" })
+        .getByRole("status"),
+    ).toContainText("Confirmed");
     expect(state.requests).toEqual([saved, saved]);
     expect(state.effects.size).toBe(1);
     expect(state.tags).toBe(action === "Publish release" ? 1 : 0);

@@ -1,4 +1,11 @@
 import { useRequestLifetime, isStaleRequest } from "@/lib/request-lifetime";
+import {
+  InputGroup,
+  InputGroupAddon,
+  InputGroupButton,
+  InputGroupInput,
+} from "@/components/ui/input-group";
+import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Input } from "@/components/ui/input";
 import { Spinner } from "@/components/ui/spinner";
 import { Button } from "@/components/ui/button";
@@ -16,6 +23,9 @@ import {
   FieldContent,
   FieldDescription,
   FieldLabel,
+  FieldLegend,
+  FieldSeparator,
+  FieldSet,
 } from "@/components/ui/field";
 import {
   useEffect,
@@ -28,9 +38,14 @@ import {
 import {
   AlertIcon,
   CheckCircleFillIcon,
+  EyeClosedIcon,
+  EyeIcon,
   GitPullRequestIcon,
+  KeyIcon,
+  RepoCloneIcon,
   RepoForkedIcon,
   RepoIcon,
+  SyncIcon,
   XIcon,
 } from "@primer/octicons-react";
 import {
@@ -70,6 +85,13 @@ interface ImportedRepository {
   name: string;
 }
 
+export interface ImportDraft {
+  source: string;
+  name: string;
+  nameEdited: boolean;
+  description: string;
+}
+
 const visibilityLabels = { private: "Private", public: "Public" } as const;
 
 export function GitImport({
@@ -83,12 +105,14 @@ export function GitImport({
   standalone = false,
   requestedJob,
   destinationPicker,
+  initialDraft,
 }: {
   account: string;
   csrf: string;
   standalone?: boolean;
   requestedJob?: string;
-  destinationPicker?: (locked: boolean) => ReactNode;
+  destinationPicker?: (locked: boolean, draft: ImportDraft) => ReactNode;
+  initialDraft?: ImportDraft;
   defaultOwner?: string;
   personal?: boolean;
   organization?: {
@@ -217,8 +241,11 @@ export function GitImport({
       : null,
   );
   const definitions = organizationDestination.data?.properties ?? [];
+  const draft = !savedId && !loadedIntent.error ? initialDraft : undefined;
   const [source, setSource] = useState(
-    loadedIntent.value?.kind === "git" ? loadedIntent.value.body.source : "",
+    loadedIntent.value?.kind === "git"
+      ? loadedIntent.value.body.source
+      : (draft?.source ?? ""),
   );
   const [owner, setOwner] = useState(
     loadedIntent.value?.kind === "git"
@@ -231,10 +258,10 @@ export function GitImport({
       : fork.name
     : "";
   const [name, setName] = useState(
-    loadedIntent.value?.body.name ?? defaultName,
+    loadedIntent.value?.body.name ?? draft?.name ?? defaultName,
   );
   const [description, setDescription] = useState(
-    loadedIntent.value?.body.description ?? "",
+    loadedIntent.value?.body.description ?? draft?.description ?? "",
   );
   const [defaultBranchOnly, setDefaultBranchOnly] = useState(
     loadedIntent.value?.kind === "fork"
@@ -255,7 +282,7 @@ export function GitImport({
   const incomplete = needsExplicitPropertyValues(definitions, properties);
   const [token, setToken] = useState("");
   const [showToken, setShowToken] = useState(false);
-  const [nameEdited, setNameEdited] = useState(false);
+  const [nameEdited, setNameEdited] = useState(draft?.nameEdited ?? false);
   const [job, setJob] = useState<GitImportJob>();
   const forkJob = Boolean(fork || job?.fork_source);
   const operation = forkJob ? "fork" : "import";
@@ -321,9 +348,11 @@ export function GitImport({
               requestOwner.current()
             ) {
               setError(
-                failure instanceof Error
-                  ? failure.message
-                  : `Could not check ${operation} progress`,
+                failure instanceof TypeError
+                  ? `Could not reach Crab to check ${operation} status. Try again when the connection returns.`
+                  : failure instanceof Error
+                    ? failure.message
+                    : `Could not check ${operation} progress.`,
               );
               // Keep polling after a transient network failure; a single failed
               // status request must not strand an otherwise healthy import.
@@ -640,6 +669,7 @@ export function GitImport({
     </Button>
   ) : null;
   const Title = fork ? DialogTitle : "h2";
+  const RecoveryTitle = standalone ? "h2" : "h3";
   const Description = fork ? DialogDescription : "p";
 
   const running =
@@ -654,289 +684,460 @@ export function GitImport({
     const value = job?.properties?.[id];
     return value === undefined ? [] : [{ id, name, value }];
   });
-  const form = (
-    <section
-      className={fork ? "min-w-0" : "panel git-import"}
-      aria-labelledby="git-import-title"
-    >
-      <header className="git-import-header">
-        <div>
-          {!forkJob && <p className="git-import-eyebrow">REMOTE IMPORT</p>}
-          <Title id="git-import-title">
-            {forkJob ? "Fork repository" : "Bring a repository from Git"}
-          </Title>
-          <Description className="muted">
-            {forkJob ? (
-              fork?.visibility === "public" || job?.visibility === "public" ? (
-                "The fork is public and links to the source repository."
-              ) : (
-                "The fork stays private and keeps a link to the source repository."
-              )
-            ) : (
-              <>
-                Crab copies branches, tags, and Git LFS files from an allowed
-                Git host straight into your object storage. An HTTPS token is
-                only needed for private repositories and is never stored.
-              </>
-            )}
-          </Description>
-        </div>
-        {!fork && !standalone && (
+  const actions = (
+    <div className="git-import-actions">
+      {((jobId && !job && error) ||
+        job?.resumable ||
+        job?.recovery ||
+        job?.state === "abandoned") && (
+        <Button
+          type="button"
+          variant="outline"
+          onClick={() => {
+            setJob(undefined);
+            setError(undefined);
+            setStatusCheck((value) => value + 1);
+          }}
+        >
+          Check {operation} status
+        </Button>
+      )}
+      {((!job && canStart) || running || (job?.resumable && canStart)) && (
+        <Button
+          type="submit"
+          disabled={
+            running ||
+            submitting ||
+            (!!jobId && !job && !frozen) ||
+            (!!jobOrganization &&
+              !job &&
+              (!organizationDestination.data || incomplete)) ||
+            (personal && !job && !personalDestination.data) ||
+            (!forkJob && !selectedVisibility)
+          }
+        >
+          {submitting || running
+            ? forkJob
+              ? "Creating fork…"
+              : "Importing…"
+            : job?.resumable
+              ? forkJob
+                ? "Resume fork"
+                : "Resume import"
+              : frozen
+                ? "Retry original import submission"
+                : forkJob
+                  ? "Create fork"
+                  : "Start import"}
+        </Button>
+      )}
+      {(job?.state === "succeeded" ||
+        job?.state === "abandoned" ||
+        !canStart) &&
+        !running && (
           <Button
             variant="outline"
-            aria-label="Close Git import"
-            onClick={() => {
-              setOpen(false);
-              setToken("");
-              setShowToken(false);
-            }}
+            type="button"
+            onClick={reset}
+            disabled={submitting}
           >
-            <XIcon data-icon="inline-start" />
-            Close
+            {!canStart
+              ? "Back to repositories"
+              : job?.state === "abandoned"
+                ? "Review a new import"
+                : fork
+                  ? "Start another fork"
+                  : "Start another import"}
           </Button>
         )}
-      </header>
-      <form className="git-import-form" onSubmit={submit}>
-        <div className="git-import-grid">
-          {fork && (
-            <Field>
-              <FieldLabel htmlFor="fork-owner">Owner</FieldLabel>
-              <FieldSelect
-                id="fork-owner"
-                label="Fork owner"
-                value={forkDestination}
-                disabled={fixedDestination || !!jobId}
-                options={{
-                  personal: "Personal",
-                  ...(organization &&
-                  (fork.can_fork_to_organization ||
-                    jobOrganization === organization.id)
-                    ? { [organization.id]: organization.name }
-                    : {}),
-                  ...(externalDestination
-                    ? {
-                        [externalDestination]:
-                          externalName ?? "Other organization",
-                      }
-                    : {}),
-                }}
-                onValueChange={(value) => {
-                  setForkDestination(value);
-                  setChoosingOrganization(false);
-                  setProperties({});
-                  if (!nameEdited)
-                    setName(
-                      value === organizationId
-                        ? `${fork.name}-fork`
-                        : fork.name,
-                    );
-                }}
-              />
-              {fork.can_fork_to_other_organizations &&
-                !fixedDestination &&
-                !jobId && (
-                  <Button
-                    type="button"
-                    variant="outline"
-                    size="sm"
-                    className="self-start"
-                    aria-expanded={choosingOrganization}
-                    onClick={() => setChoosingOrganization((value) => !value)}
-                  >
-                    Choose another organization
-                  </Button>
-                )}
-              {choosingOrganization && !fixedDestination && !jobId && (
-                <OrganizationChoices
-                  eligible={(entry) =>
-                    (fork.visibility === "public"
-                      ? entry.can_create_public
-                      : entry.can_create_private) &&
-                    entry.organization.id !== organizationId
-                  }
-                  select={({ organization: selected }) => {
-                    setChosenOrganization(selected);
-                    setForkDestination(selected.id);
-                    setProperties({});
-                    if (!nameEdited) setName(fork.name);
-                    setChoosingOrganization(false);
-                  }}
-                />
-              )}
-            </Field>
-          )}
-          {!forkJob && (
-            <label>
-              Git source
-              <Input
-                required
-                value={job?.source ?? source}
-                onChange={(event) => {
-                  const value = event.target.value;
-                  setSource(value);
-                  const parsedName = parseGitRepository(value);
-                  if (!nameEdited && parsedName) setName(parsedName);
-                }}
-                placeholder="https://github.com/owner/repository.git"
-                autoComplete="url"
-                disabled={fixedDestination}
-              />
-            </label>
-          )}
-          {standalone && destinationPicker
-            ? destinationPicker(fixedDestination || !!jobId)
-            : !forkJob && (
-                <label>
-                  {organization
-                    ? "Organization"
-                    : personal
-                      ? "Personal namespace"
-                      : "Crab owner"}
-                  <Input
-                    required
-                    value={
-                      organization?.name ??
-                      job?.owner ??
-                      (personal
-                        ? (personalDestination.data?.owner ?? "")
-                        : owner)
-                    }
-                    onChange={(event) => setOwner(event.target.value)}
-                    placeholder={
-                      personalDestination.loading
-                        ? "Loading namespace…"
-                        : personal
-                          ? undefined
-                          : "team"
-                    }
-                    autoComplete="organization"
-                    disabled={!!organization || personal || fixedDestination}
-                  />
-                </label>
-              )}
-          <label>
-            Repository name
-            <Input
-              id={standalone ? "import-repository-name" : undefined}
-              required
-              value={job?.name ?? name}
-              onChange={(event) => {
-                setNameEdited(true);
-                setName(event.target.value);
+    </div>
+  );
+  const exportSubmission = frozen && (
+    <Button asChild variant="ghost" className="w-fit">
+      <a
+        download="crab-import-recovery.json"
+        href={`data:application/json;charset=utf-8,${encodeURIComponent(JSON.stringify(frozen))}`}
+      >
+        Export import submission
+      </a>
+    </Button>
+  );
+  const form = (
+    <section
+      className={standalone || fork ? "min-w-0" : "panel git-import"}
+      aria-labelledby={
+        standalone ? "import-repository-title" : "git-import-title"
+      }
+    >
+      {!standalone && (
+        <header className="flex flex-wrap items-start justify-between gap-3 border-b px-4 py-4 sm:px-6">
+          <div>
+            <Title id="git-import-title">
+              {forkJob ? "Fork repository" : "Import from Git"}
+            </Title>
+            <Description className="mt-1 text-sm text-muted-foreground">
+              {forkJob
+                ? fork?.visibility === "public" || job?.visibility === "public"
+                  ? "The fork is public and links to the source repository."
+                  : "The fork stays private and keeps a link to the source repository."
+                : "Copy branches, tags, and Git LFS files into your object storage."}
+            </Description>
+          </div>
+          {!fork && (
+            <Button
+              variant="outline"
+              aria-label="Close Git import"
+              onClick={() => {
+                setOpen(false);
+                setToken("");
+                setShowToken(false);
               }}
-              placeholder="repository"
-              autoComplete="off"
-              disabled={fixedDestination}
-            />
-          </label>
-          {!forkJob && (!job || job.resumable) && (
-            <Field>
-              <FieldLabel htmlFor="git-import-source-token">
-                {standalone ? (
-                  "Source token (optional, HTTPS private repos)"
-                ) : (
-                  <>
-                    Source token{" "}
-                    <span className="muted">(HTTPS private repos)</span>
-                  </>
-                )}
-              </FieldLabel>
-              <div className="flex items-center gap-2">
-                <Input
-                  id="git-import-source-token"
-                  type={showToken ? "text" : "password"}
-                  value={token}
-                  onChange={(event) => setToken(event.target.value)}
-                  placeholder="Optional personal access token"
-                  autoComplete="new-password"
-                  disabled={running || submitting}
-                />
-                {standalone && (
-                  <Button
-                    type="button"
-                    variant="ghost"
-                    aria-label={
-                      showToken ? "Hide source token" : "Show source token"
-                    }
-                    aria-pressed={showToken}
-                    disabled={running || submitting}
-                    onClick={() => setShowToken((value) => !value)}
-                  >
-                    {showToken ? "Hide source token" : "Show source token"}
-                  </Button>
-                )}
-              </div>
-            </Field>
+            >
+              <XIcon data-icon="inline-start" />
+              Close
+            </Button>
           )}
-          {!forkJob &&
-            (standalone ? (
-              <VisibilityFieldSet
-                idPrefix="import-repository"
-                visibilities={visibilities}
-                value={selectedVisibility}
-                disabled={fixedDestination || !!jobId || !selectedVisibility}
-                onChange={setVisibility}
-              />
-            ) : (
+        </header>
+      )}
+      <form
+        className={
+          standalone
+            ? "@container mt-6 grid gap-5"
+            : "@container grid gap-5 p-4 sm:p-6"
+        }
+        onSubmit={submit}
+      >
+        {frozen && !job && (
+          <section
+            aria-labelledby="git-import-recovery-title"
+            className="grid gap-3 rounded-lg border bg-muted/30 p-3 text-sm"
+          >
+            <div>
+              <RecoveryTitle
+                id="git-import-recovery-title"
+                className="m-0 text-base font-semibold"
+              >
+                Original import saved
+              </RecoveryTitle>
+              <p className="mt-1 text-muted-foreground">
+                Check its status or retry the same request. Re-enter the source
+                token if required.
+              </p>
+            </div>
+            {error && (
+              <Alert variant="destructive">
+                <AlertIcon aria-hidden="true" />
+                <AlertDescription className="wrap-anywhere">
+                  {error}
+                </AlertDescription>
+              </Alert>
+            )}
+            <div className="flex flex-wrap items-center gap-2">
+              {actions}
+              {exportSubmission}
+            </div>
+          </section>
+        )}
+        {!forkJob && (
+          <>
+            <FieldSet>
+              <FieldLegend>Source repository</FieldLegend>
               <Field>
-                <FieldLabel htmlFor="git-import-visibility">
-                  Visibility
+                <FieldLabel htmlFor="git-import-source">
+                  Git source <span aria-hidden="true">*</span>
                 </FieldLabel>
-                <FieldSelect
-                  id="git-import-visibility"
-                  label="Visibility"
-                  aria-describedby="git-import-visibility-help"
-                  value={selectedVisibility}
-                  disabled={fixedDestination || !!jobId || !selectedVisibility}
-                  options={visibilities.map((value) => ({
-                    value,
-                    label: visibilityLabels[value],
-                  }))}
-                  onValueChange={(value) => {
-                    setVisibility(value === "public" ? "public" : "private");
-                  }}
-                />
-                <FieldDescription id="git-import-visibility-help">
-                  {selectedVisibility === "public"
-                    ? "Anyone can view the imported code and commit history once setup finishes."
-                    : "Only people with access can view the imported repository."}
+                <InputGroup className="has-[:read-only]:bg-muted/40">
+                  <InputGroupAddon align="inline-start">
+                    <RepoCloneIcon aria-hidden="true" />
+                  </InputGroupAddon>
+                  <InputGroupInput
+                    id="git-import-source"
+                    required
+                    value={job?.source ?? source}
+                    onChange={(event) => {
+                      const value = event.target.value;
+                      setSource(value);
+                      const parsedName = parseGitRepository(value);
+                      if (!nameEdited && parsedName) setName(parsedName);
+                    }}
+                    placeholder="https://github.com/owner/repository.git"
+                    autoComplete="url"
+                    readOnly={fixedDestination}
+                    aria-describedby="git-import-source-help"
+                  />
+                </InputGroup>
+                <FieldDescription id="git-import-source-help">
+                  Enter an HTTPS or SSH Git clone URL, or a GitHub{" "}
+                  <code>owner/name</code>.
                 </FieldDescription>
               </Field>
-            ))}
-          {!job && (
-            <label className="git-import-description">
-              <span>
-                Description <span className="muted">(optional)</span>
-              </span>
+              {(!job || job.resumable) && (
+                <Field>
+                  <FieldLabel htmlFor="git-import-source-token">
+                    Source token (optional, HTTPS private repos)
+                  </FieldLabel>
+                  <InputGroup>
+                    <InputGroupAddon align="inline-start">
+                      <KeyIcon aria-hidden="true" />
+                    </InputGroupAddon>
+                    <InputGroupInput
+                      id="git-import-source-token"
+                      type={showToken ? "text" : "password"}
+                      value={token}
+                      onChange={(event) => setToken(event.target.value)}
+                      placeholder="Personal access token"
+                      autoComplete="new-password"
+                      disabled={running || submitting}
+                      aria-describedby="git-import-token-help"
+                    />
+                    <InputGroupAddon align="inline-end">
+                      <InputGroupButton
+                        type="button"
+                        size="icon-xs"
+                        aria-label={
+                          showToken ? "Hide source token" : "Show source token"
+                        }
+                        aria-pressed={showToken}
+                        disabled={running || submitting}
+                        onClick={() => setShowToken((value) => !value)}
+                      >
+                        {showToken ? (
+                          <EyeClosedIcon aria-hidden="true" />
+                        ) : (
+                          <EyeIcon aria-hidden="true" />
+                        )}
+                      </InputGroupButton>
+                    </InputGroupAddon>
+                  </InputGroup>
+                  <FieldDescription id="git-import-token-help">
+                    {frozen || job?.resumable
+                      ? "Re-enter a token if the source requires one."
+                      : "Crab keeps the token on the server only for read-only mirror sync."}
+                  </FieldDescription>
+                </Field>
+              )}
+            </FieldSet>
+            <FieldSeparator />
+          </>
+        )}
+        <FieldSet>
+          {!forkJob && <FieldLegend>Destination repository</FieldLegend>}
+          <div className="grid items-end gap-3 @md:grid-cols-[fit-content(40%)_auto_minmax(0,1fr)] @md:gap-2">
+            {fork && (
+              <Field>
+                <FieldLabel htmlFor="fork-owner">Owner</FieldLabel>
+                <FieldSelect
+                  id="fork-owner"
+                  label="Fork owner"
+                  value={forkDestination}
+                  disabled={fixedDestination || !!jobId}
+                  options={{
+                    personal: "Personal",
+                    ...(organization &&
+                    (fork.can_fork_to_organization ||
+                      jobOrganization === organization.id)
+                      ? { [organization.id]: organization.name }
+                      : {}),
+                    ...(externalDestination
+                      ? {
+                          [externalDestination]:
+                            externalName ?? "Other organization",
+                        }
+                      : {}),
+                  }}
+                  onValueChange={(value) => {
+                    setForkDestination(value);
+                    setChoosingOrganization(false);
+                    setProperties({});
+                    if (!nameEdited)
+                      setName(
+                        value === organizationId
+                          ? `${fork.name}-fork`
+                          : fork.name,
+                      );
+                  }}
+                />
+                {fork.can_fork_to_other_organizations &&
+                  !fixedDestination &&
+                  !jobId && (
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      className="self-start"
+                      aria-expanded={choosingOrganization}
+                      onClick={() => setChoosingOrganization((value) => !value)}
+                    >
+                      Choose another organization
+                    </Button>
+                  )}
+                {choosingOrganization && !fixedDestination && !jobId && (
+                  <OrganizationChoices
+                    eligible={(entry) =>
+                      (fork.visibility === "public"
+                        ? entry.can_create_public
+                        : entry.can_create_private) &&
+                      entry.organization.id !== organizationId
+                    }
+                    select={({ organization: selected }) => {
+                      setChosenOrganization(selected);
+                      setForkDestination(selected.id);
+                      setProperties({});
+                      if (!nameEdited) setName(fork.name);
+                      setChoosingOrganization(false);
+                    }}
+                  />
+                )}
+              </Field>
+            )}
+            {standalone && destinationPicker
+              ? destinationPicker(fixedDestination || !!jobId, {
+                  source,
+                  name,
+                  nameEdited,
+                  description,
+                })
+              : !forkJob && (
+                  <Field>
+                    <FieldLabel htmlFor="git-import-owner">
+                      {organization
+                        ? "Organization"
+                        : personal
+                          ? "Personal namespace"
+                          : "Crab owner"}
+                    </FieldLabel>
+                    <Input
+                      id="git-import-owner"
+                      required
+                      value={
+                        organization?.name ??
+                        job?.owner ??
+                        (personal
+                          ? (personalDestination.data?.owner ?? "")
+                          : owner)
+                      }
+                      onChange={(event) => setOwner(event.target.value)}
+                      placeholder={
+                        personalDestination.loading
+                          ? "Loading namespace…"
+                          : undefined
+                      }
+                      autoComplete="organization"
+                      disabled={!!organization || personal || fixedDestination}
+                    />
+                  </Field>
+                )}
+            <span
+              className="hidden pb-1 text-xl leading-6 text-muted-foreground @md:block"
+              aria-hidden="true"
+            >
+              /
+            </span>
+            <Field className="min-w-0">
+              <FieldLabel htmlFor="import-repository-name">
+                Repository name <span aria-hidden="true">*</span>
+              </FieldLabel>
               <Input
+                id="import-repository-name"
+                required
+                value={job?.name ?? name}
+                onChange={(event) => {
+                  setNameEdited(true);
+                  setName(event.target.value);
+                }}
+                placeholder="repository"
+                autoComplete="off"
+                disabled={fixedDestination}
+                aria-describedby={
+                  !forkJob && !job ? "git-import-name-help" : undefined
+                }
+              />
+            </Field>
+          </div>
+          {!forkJob && !job && (
+            <FieldDescription id="git-import-name-help">
+              Filled from the Git source until you edit it.
+            </FieldDescription>
+          )}
+          {!job && (
+            <Field>
+              <FieldLabel htmlFor="git-import-description">
+                Description (optional)
+              </FieldLabel>
+              <Input
+                id="git-import-description"
                 value={description}
                 onChange={(event) => setDescription(event.target.value)}
-                placeholder="What should people know about this repository?"
+                placeholder="Short description"
                 disabled={fixedDestination}
               />
-            </label>
+            </Field>
           )}
-        </div>
-        {!forkJob && (
-          <Field orientation="horizontal">
-            <Checkbox
-              id="git-import-mirror"
-              aria-describedby="git-import-mirror-help"
-              checked={job ? (job.mirror ?? false) : mirror}
-              disabled={fixedDestination}
-              onCheckedChange={(checked) => setMirror(checked === true)}
+        </FieldSet>
+        {!forkJob && <FieldSeparator />}
+        {!forkJob &&
+          (standalone ? (
+            <VisibilityFieldSet
+              idPrefix="import-repository"
+              visibilities={visibilities}
+              value={selectedVisibility}
+              disabled={fixedDestination || !!jobId || !selectedVisibility}
+              onChange={setVisibility}
             />
-            <FieldContent>
-              <FieldLabel htmlFor="git-import-mirror">
-                Keep as a read-only mirror
+          ) : (
+            <Field>
+              <FieldLabel htmlFor="git-import-visibility">
+                Visibility
               </FieldLabel>
-              <FieldDescription id="git-import-mirror-help">
-                Crab follows the source&apos;s branches and tags every 15
-                minutes, and pushes and browser edits are refused. A source
-                token is sealed on the server for those syncs.
+              <FieldSelect
+                id="git-import-visibility"
+                label="Visibility"
+                aria-describedby="git-import-visibility-help"
+                value={selectedVisibility}
+                disabled={fixedDestination || !!jobId || !selectedVisibility}
+                options={visibilities.map((value) => ({
+                  value,
+                  label: visibilityLabels[value],
+                }))}
+                onValueChange={(value) => {
+                  setVisibility(value === "public" ? "public" : "private");
+                }}
+              />
+              <FieldDescription id="git-import-visibility-help">
+                {selectedVisibility === "public"
+                  ? "Anyone can view the imported code and commit history once setup finishes."
+                  : "Only people with access can view the imported repository."}
               </FieldDescription>
-            </FieldContent>
-          </Field>
+            </Field>
+          ))}
+        {!forkJob && (
+          <FieldSet>
+            <FieldLegend variant="label">Sync options</FieldLegend>
+            <div className="rounded-md border p-3">
+              <Field orientation="horizontal">
+                <Checkbox
+                  id="git-import-mirror"
+                  aria-describedby="git-import-mirror-help"
+                  checked={job ? (job.mirror ?? false) : mirror}
+                  disabled={fixedDestination}
+                  onCheckedChange={(checked) => setMirror(checked === true)}
+                />
+                <FieldContent>
+                  <FieldLabel htmlFor="git-import-mirror" className="gap-1.5">
+                    <SyncIcon
+                      aria-hidden="true"
+                      className="text-muted-foreground"
+                    />
+                    Keep as a read-only mirror
+                  </FieldLabel>
+                  <FieldDescription id="git-import-mirror-help">
+                    Syncs branches and tags every 15 minutes. Pushes and browser
+                    edits are blocked.
+                  </FieldDescription>
+                </FieldContent>
+              </Field>
+            </div>
+          </FieldSet>
         )}
         {forkJob && (
           <Field orientation="horizontal">
@@ -1005,22 +1206,7 @@ export function GitImport({
             </Button>
           </div>
         )}
-        {frozen && (
-          <div className="git-import-feedback" role="status">
-            <span>
-              The original submission is retained. Retry it with the same fields
-              and ID; re-enter the source token if required.
-            </span>
-            <Button asChild variant="ghost">
-              <a
-                download="crab-import-recovery.json"
-                href={`data:application/json;charset=utf-8,${encodeURIComponent(JSON.stringify(frozen))}`}
-              >
-                Export import submission
-              </a>
-            </Button>
-          </div>
-        )}
+        {job && exportSubmission}
         {abandoned && (
           <div className="git-import-feedback" role="status">
             <span>
@@ -1084,10 +1270,10 @@ export function GitImport({
             </a>
           </Button>
         )}
-        {error && (
+        {error && (!frozen || job) && (
           <div className="git-import-feedback error" role="alert">
             <AlertIcon aria-hidden="true" />
-            <span>{error}</span>
+            <span className="wrap-anywhere">{error}</span>
           </div>
         )}
         {!!jobId && !job && !error && (
@@ -1138,72 +1324,7 @@ export function GitImport({
             )}
           </div>
         )}
-        <div className="git-import-actions">
-          {((jobId && !job && error) ||
-            job?.resumable ||
-            job?.recovery ||
-            job?.state === "abandoned") && (
-            <Button
-              type="button"
-              variant="outline"
-              onClick={() => {
-                setJob(undefined);
-                setError(undefined);
-                setStatusCheck((value) => value + 1);
-              }}
-            >
-              Check {operation} status
-            </Button>
-          )}
-          {((!job && canStart) || running || (job?.resumable && canStart)) && (
-            <Button
-              type="submit"
-              disabled={
-                running ||
-                submitting ||
-                (!!jobId && !job && !frozen) ||
-                (!!jobOrganization &&
-                  !job &&
-                  (!organizationDestination.data || incomplete)) ||
-                (personal && !job && !personalDestination.data) ||
-                (!forkJob && !selectedVisibility)
-              }
-            >
-              {submitting || running
-                ? forkJob
-                  ? "Creating fork…"
-                  : "Importing…"
-                : job?.resumable
-                  ? forkJob
-                    ? "Resume fork"
-                    : "Resume import"
-                  : frozen
-                    ? "Retry original import submission"
-                    : forkJob
-                      ? "Create fork"
-                      : "Start import"}
-            </Button>
-          )}
-          {(job?.state === "succeeded" ||
-            job?.state === "abandoned" ||
-            !canStart) &&
-            !running && (
-              <Button
-                variant="outline"
-                type="button"
-                onClick={reset}
-                disabled={submitting}
-              >
-                {!canStart
-                  ? "Back to repositories"
-                  : job?.state === "abandoned"
-                    ? "Review a new import"
-                    : fork
-                      ? "Start another fork"
-                      : "Start another import"}
-              </Button>
-            )}
-        </div>
+        {(!frozen || job) && <div className="border-t pt-4">{actions}</div>}
       </form>
     </section>
   );

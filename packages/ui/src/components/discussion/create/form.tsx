@@ -2,7 +2,8 @@ import type { FormEventHandler, ReactNode } from "react";
 import { Field, FieldGroup, FieldLabel } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
 import { Button } from "@/components/ui/button";
-import { Alert, AlertDescription } from "@/components/ui/alert";
+import { AlertIcon } from "@primer/octicons-react";
+import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Editor } from "../editor";
 import { CreationMetadata, type MetadataDraft } from "./metadata";
 import type { Repository } from "@/lib/api";
@@ -46,79 +47,83 @@ export function CreationForm({
   metadataFields?: ReactNode;
   children: ReactNode;
 }) {
+  const actions = (
+    <div className="flex flex-wrap items-center gap-2">{children}</div>
+  );
   return (
-    <form
-      onSubmit={onSubmit}
-      className="discussion-create-layout mt-6"
-      aria-label="Create discussion"
-    >
-      <div className="min-w-0">
-        <FieldGroup>
-          <Field>
-            <FieldLabel htmlFor="discussion-title">Title</FieldLabel>
-            <Input
-              id="discussion-title"
-              autoFocus
-              required
-              maxLength={256}
-              value={title}
-              onChange={(event) => onTitle(event.target.value)}
-              disabled={disabled}
-              placeholder="Title"
-            />
-          </Field>
-          {descriptionBefore}
-          {descriptionFields ?? (
+    <form onSubmit={onSubmit} className="mt-6" aria-label="Create discussion">
+      {recovering && (
+        <Alert className="mb-4 bg-muted/30">
+          <AlertIcon aria-hidden="true" />
+          <AlertTitle>Submission outcome unknown</AlertTitle>
+          <AlertDescription className="wrap-anywhere">
+            {error ?? "Retry sends the original submission."}
+            <div className="mt-2">{actions}</div>
+          </AlertDescription>
+        </Alert>
+      )}
+      <div className="discussion-create-layout">
+        <div className="min-w-0">
+          <FieldGroup>
             <Field>
-              <Editor
-                id="discussion-description"
-                label="Description"
-                value={body}
-                onChange={onBody}
+              <FieldLabel htmlFor="discussion-title">Title</FieldLabel>
+              <Input
+                id="discussion-title"
+                autoFocus
+                required
+                maxLength={256}
+                value={title}
+                onChange={(event) => onTitle(event.target.value)}
                 disabled={disabled}
-                hint={descriptionHint}
+                placeholder="Title"
               />
             </Field>
-          )}
-        </FieldGroup>
-      </div>
-      <CreationMetadata
-        repo={repo}
-        value={metadata}
-        onChange={onMetadata}
-        disabled={disabled}
-      >
-        {metadataFields}
-      </CreationMetadata>
-      <div className="discussion-create-actions flex flex-col gap-3">
-        {error && (
-          <Alert variant="destructive">
-            <AlertDescription>
-              <p>{error}</p>
-              {recovering && (
-                <p>
-                  The original title, description and metadata are retained.
-                  Retry the original submission to recover a possible completed
-                  creation.
-                </p>
-              )}
-              {rejected && (
-                <>
-                  <p>
-                    This submission was rejected. Review your selections before
-                    creating a new submission.
-                  </p>
-                  <Button variant="outline" onClick={onReview}>
-                    Review inputs
-                  </Button>
-                </>
-              )}
-            </AlertDescription>
-          </Alert>
-        )}
-        <div className="flex flex-wrap items-center justify-end gap-2">
-          {children}
+            {descriptionBefore}
+            {descriptionFields ?? (
+              <Field>
+                <Editor
+                  id="discussion-description"
+                  label="Description"
+                  value={body}
+                  onChange={onBody}
+                  disabled={disabled}
+                  hint={descriptionHint}
+                />
+              </Field>
+            )}
+          </FieldGroup>
         </div>
+        <CreationMetadata
+          repo={repo}
+          value={metadata}
+          onChange={onMetadata}
+          disabled={disabled}
+        >
+          {metadataFields}
+        </CreationMetadata>
+        {!recovering && (
+          <div className="discussion-create-actions flex flex-col gap-3">
+            {error && (
+              <Alert variant="destructive">
+                <AlertDescription>
+                  <p>{error}</p>
+                  {rejected && (
+                    <>
+                      <p>
+                        This submission was rejected. Review your selections
+                        before creating a new submission.
+                      </p>
+                      <Button variant="outline" onClick={onReview}>
+                        Review inputs
+                      </Button>
+                    </>
+                  )}
+                </AlertDescription>
+              </Alert>
+            )}
+            <div className="flex justify-end">{actions}</div>
+          </div>
+        )}
       </div>
     </form>
   );

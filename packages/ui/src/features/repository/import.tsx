@@ -3,7 +3,7 @@ import { Link } from "@/components/navigation/link";
 import { Input } from "@/components/ui/input";
 import { Button } from "@/components/ui/button";
 import { Spinner } from "@/components/ui/spinner";
-import { GitImport } from "@/features/imports";
+import { GitImport, type ImportDraft } from "@/features/imports";
 import type { OrganizationMembershipEntry } from "@/features/organizations/choices";
 import { useOrganizationDirectory } from "@/features/organizations/directory";
 import { navigate, useRequest } from "@/lib/api";
@@ -37,13 +37,16 @@ export function ImportRepository({
   );
   const shared = Boolean(requestedJob);
   const organization = shared ? requestedOrganization : chosen;
-  const account =
-    selected?.actor ??
-    (session.mode === "local"
+  const personalAccount =
+    session.mode === "local" || !session.user
       ? "local"
-      : session.user
-        ? JSON.stringify([session.user.issuer, session.user.subject])
-        : "local");
+      : JSON.stringify([session.user.issuer, session.user.subject]);
+  const account = selected?.actor ?? personalAccount;
+  const [handoff, setHandoff] = useState<{
+    organization?: string;
+    account: string;
+    draft: ImportDraft;
+  }>();
   const personal = useRequest<Destination>(
     organization ? null : "/api/repos/creation",
   );
@@ -53,7 +56,9 @@ export function ImportRepository({
   return (
     <div className="mx-auto w-full max-w-3xl px-4 py-8 sm:px-6">
       <header className="border-b pb-4">
-        <h1 className="text-2xl font-semibold">Import a repository</h1>
+        <h1 id="import-repository-title" className="text-2xl font-semibold">
+          Import a repository
+        </h1>
         <p className="mt-1 mb-0 text-sm text-muted-foreground">
           Crab copies branches, tags, and Git LFS files from an existing Git
           repository straight into your object storage. Starting fresh instead?{" "}
@@ -100,7 +105,14 @@ export function ImportRepository({
                 }
               : undefined
           }
-          destinationPicker={(locked) => (
+          initialDraft={
+            handoff &&
+            handoff.account === account &&
+            handoff.organization === organization
+              ? handoff.draft
+              : undefined
+          }
+          destinationPicker={(locked, draft) => (
             <OwnerField htmlFor="import-repository-owner">
               {organization && !selected ? (
                 <Input
@@ -123,7 +135,21 @@ export function ImportRepository({
                   )}
                   selected={selected}
                   disabled={shared || locked}
-                  onSelect={setChosen}
+                  onSelect={(next) => {
+                    if (next === chosen) return;
+                    // The new owner must load its own policy and recovery record.
+                    // Carry only the editable fields common to both destinations.
+                    const nextAccount =
+                      memberships.find(
+                        (entry) => entry.organization.id === next,
+                      )?.actor ?? personalAccount;
+                    setHandoff({
+                      organization: next,
+                      account: nextAccount,
+                      draft,
+                    });
+                    setChosen(next);
+                  }}
                 />
               )}
             </OwnerField>

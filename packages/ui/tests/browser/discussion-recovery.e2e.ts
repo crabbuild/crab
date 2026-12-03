@@ -135,11 +135,16 @@ test("an uncertain pull displays and retries captured refs and commits after the
   );
   await page.reload();
   await expect(
-    page.getByRole("status").filter({ hasText: "Original comparison:" }),
-  ).toContainText("refs/heads/feature/docs");
+    page.getByRole("heading", { name: "Saved comparison" }),
+  ).toBeVisible();
+  const details = page.getByRole("button", { name: "Comparison details" });
+  await expect(details).toHaveAttribute("aria-expanded", "false");
+  await details.focus();
+  await page.keyboard.press("Enter");
   await expect(
-    page.getByRole("status").filter({ hasText: "Original comparison:" }),
-  ).toContainText("b".repeat(40));
+    page.getByText("refs/heads/feature/docs", { exact: true }),
+  ).toBeVisible();
+  await expect(page.getByText("b".repeat(40), { exact: true })).toBeVisible();
   await page
     .getByRole("button", { name: "Retry original submission", exact: true })
     .click();

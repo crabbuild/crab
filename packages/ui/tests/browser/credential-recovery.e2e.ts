@@ -276,7 +276,7 @@ test("absent status requires a durable cancellation before a replacement is offe
     .getByRole("button", { name: "Inspect original credential request" })
     .click();
   await expect(recovery.getByRole("status")).toContainText(
-    "Absent does not fence a delayed issuance",
+    "Issuance can still complete later.",
   );
   await expect(
     page.getByRole("button", { name: "Generate token", exact: true }),
