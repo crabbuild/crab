@@ -88,7 +88,7 @@ async fn deleted_repository_delivery_survives_disabled_auth_and_no_auth_worker_s
     )
     .unwrap();
     let mut service = Server::for_test(
-        crate::repository::RepositoryIndex::new(0, BTreeMap::new()).into(),
+        crate::repository::catalog::RepositoryIndex::new(0, BTreeMap::new()).into(),
         crate::transfer_admission::TransferAdmission::new(
             catalog.root().store.clone(),
             "audit/no-auth/admission".into(),
