@@ -249,6 +249,8 @@ main {
 }
 .repo-body.repo-pull-files-workspace {
   max-width: none;
+  margin: 0;
+  padding: 0;
 }
 .toolbar,
 .panel-header,
@@ -895,11 +897,16 @@ main {
   position: sticky;
   top: 16px;
 }
+.change-diff-column {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+}
 .change-tree-pane {
   min-width: 0;
   min-height: 0;
   overflow: hidden;
-  background: var(--muted);
+  background: var(--background);
   border-right: 1px solid var(--border);
   display: flex;
   flex-direction: column;
@@ -926,16 +933,16 @@ main {
 .change-tree-shell {
   display: grid;
   grid-template-rows: auto minmax(0, 1fr);
+  flex: 1 1 0;
   min-height: 0;
-  height: 100%;
 }
 .change-tree-header {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: --spacing(3);
-  min-height: 40px;
-  padding: --spacing(1.5) --spacing(3);
+  gap: --spacing(2);
+  min-height: 32px;
+  padding: --spacing(1) --spacing(2.5);
   border-bottom: 1px solid var(--border);
   background: var(--background);
 }
@@ -946,7 +953,7 @@ main {
   min-width: 0;
 }
 .change-tree-header strong {
-  font-size: var(--text-sm);
+  font-size: var(--text-xs);
 }
 .change-tree-hint {
   color: var(--muted-foreground);
@@ -965,11 +972,12 @@ main {
   min-height: 0;
   color: var(--foreground);
   --trees-accent-override: var(--info);
-  --trees-bg-override: var(--muted);
+  --trees-bg-override: var(--background);
   --trees-bg-muted-override: var(--secondary);
   --trees-selected-bg-override: var(--secondary);
   --trees-selected-fg-override: var(--foreground);
   --trees-border-color-override: var(--border);
+  --trees-border-radius-override: var(--radius-md);
   --trees-fg-override: var(--foreground);
   --trees-fg-muted-override: var(--muted-foreground);
   --trees-font-family-override: var(--font-sans);
@@ -980,6 +988,105 @@ main {
   --trees-git-modified-color-override: var(--info);
   --trees-item-margin-x-override: 0px;
   --trees-item-padding-x-override: 6px;
+}
+html:has(.change-workspace-full) {
+  scroll-padding-top: 100px;
+}
+.change-workspace.change-workspace-full {
+  height: auto;
+  min-height: calc(100dvh - var(--pull-context-h, 45px));
+  max-height: none;
+  overflow: visible;
+  border: 0;
+  border-radius: 0;
+}
+.change-workspace-full .change-workspace-toolbar {
+  position: sticky;
+  top: var(--pull-context-h, 45px);
+  z-index: 20;
+  min-height: 44px;
+  padding: --spacing(1.5) --spacing(4);
+  background: color-mix(in srgb, var(--background) 96%, transparent);
+  backdrop-filter: blur(8px);
+}
+@media (max-width: 1480px) {
+  .change-workspace-full .change-workspace-breakdown {
+    display: none;
+  }
+}
+.change-workspace-full .pull-review-viewed-status [data-slot="progress"] {
+  width: 72px;
+}
+.change-workspace-full .diff-large-pr-banner {
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+}
+.change-workspace-full .change-workspace-body {
+  flex: 1 0 auto;
+}
+.change-workspace-full .change-workspace-body:not(.tree-collapsed) {
+  grid-template-columns:
+    minmax(220px, var(--change-tree-width, 290px)) 1px
+    minmax(0, 1fr);
+}
+.change-workspace-full
+  .change-workspace-body.has-side-panel:not(.tree-collapsed) {
+  grid-template-columns:
+    minmax(220px, var(--change-tree-width, 290px)) 1px
+    minmax(0, 1fr)
+    minmax(280px, 340px);
+}
+.change-workspace-full .change-tree-pane {
+  border-right: 0;
+}
+.change-workspace-full .change-diff-pane {
+  overflow: visible;
+  scrollbar-gutter: auto;
+  flex: 1 0 auto;
+}
+.change-workspace-full .change-diff-list {
+  padding: --spacing(5) --spacing(4) --spacing(4);
+}
+.change-workspace-full .pull-review-bar {
+  position: static;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  backdrop-filter: none;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: --spacing(1.5) --spacing(2);
+}
+.change-workspace-full .pull-review-bar-threads {
+  flex: 0 1 auto;
+  gap: --spacing(1.5) --spacing(2);
+}
+@media (min-width: 641px) {
+  .change-workspace-full .change-tree-pane,
+  .change-workspace-full .change-tree-resizer {
+    contain: size;
+    align-self: stretch;
+    position: sticky;
+    top: var(--pull-context-h, 45px);
+    height: var(
+      --workspace-available-height,
+      calc(100dvh - var(--pull-context-h, 45px))
+    );
+  }
+  .change-workspace-full .pull-description-drawer {
+    contain: size;
+    align-self: stretch;
+    position: sticky;
+    top: var(--pull-context-h, 45px);
+    height: var(
+      --workspace-available-height,
+      calc(100dvh - var(--pull-context-h, 45px))
+    );
+  }
 }
 .change-diff-pane {
   min-width: 0;
@@ -1108,6 +1215,10 @@ main {
 .diff-panel {
   margin-top: --spacing(6);
   scroll-margin-top: --spacing(4);
+}
+.change-workspace-full .diff-panel,
+.change-workspace-full [data-thread-number] {
+  scroll-margin-top: calc(var(--pull-context-h, 45px) + 64px);
 }
 .diff-file-actions {
   display: flex;
@@ -2003,9 +2114,21 @@ main {
   }
   .change-workspace-body,
   .change-workspace-body.has-side-panel,
-  .change-workspace-body.tree-collapsed.has-side-panel {
+  .change-workspace-body.tree-collapsed.has-side-panel,
+  .change-workspace-full .change-workspace-body:not(.tree-collapsed),
+  .change-workspace-full
+    .change-workspace-body.has-side-panel:not(.tree-collapsed) {
     grid-template-columns: minmax(0, 1fr);
     flex: 0 0 auto;
+  }
+  .change-workspace-full .change-tree-resizer {
+    display: none;
+  }
+  .change-workspace-full .change-tree-pane,
+  .change-workspace-full .change-workspace-toolbar,
+  .change-workspace-full .pull-description-drawer {
+    position: static;
+    height: auto;
   }
   .pull-description-drawer {
     border-left: 0;
@@ -2015,6 +2138,10 @@ main {
   .change-workspace-toolbar {
     align-items: flex-start;
   }
+  .change-workspace-toolbar-right {
+    width: 100%;
+    justify-content: space-between;
+  }
   .change-filter {
     width: 100%;
   }
@@ -2023,6 +2150,7 @@ main {
     border-bottom: 1px solid var(--border);
   }
   .change-tree-shell {
+    flex: 0 0 auto;
     height: auto;
   }
   .change-file-tree {
@@ -2093,6 +2221,38 @@ main {
 .pulls-page.pull-detail-wide {
   max-width: none;
 }
+.pull-detail-wide .pull-context-bar {
+  margin: 0;
+  padding: --spacing(1.5) --spacing(4);
+  min-height: 45px;
+  border-inline: 0;
+  border-top: 0;
+  border-radius: 0;
+}
+.pull-detail-wide .pull-header-shell {
+  padding: --spacing(4) var(--page-gutter) 0;
+  border-bottom: 1px solid var(--border);
+  background: var(--background);
+}
+.pull-detail-wide .pull-header-shell > * {
+  max-width: 1216px;
+  margin-inline: auto;
+}
+.pull-detail-wide .pull-title {
+  padding-bottom: --spacing(3);
+}
+.pull-detail-wide .pull-tabs {
+  margin-bottom: 0;
+  border-bottom: 0;
+}
+.pull-files-notice {
+  max-width: 1216px;
+  margin: --spacing(3) auto;
+  padding: 0 var(--page-gutter);
+}
+.pull-files-notice:empty {
+  display: none;
+}
 .pull-context-bar {
   position: sticky;
   top: 0;
@@ -2137,7 +2297,9 @@ main {
   flex-wrap: wrap;
   align-items: center;
   gap: --spacing(2);
-  flex: 0 0 auto;
+  flex: 0 1 auto;
+  max-width: 100%;
+  min-width: 0;
 }
 .pull-title-row {
   display: flex;
@@ -6363,18 +6525,21 @@ main {
   border-width: 0;
   border-radius: 0;
 }
-.repo-file-workspace .pane-resizer {
+.repo-file-workspace .pane-resizer,
+.change-workspace-full .pane-resizer {
   border: 0;
   background: transparent;
 }
-.repo-file-workspace .pane-resizer::before {
+.repo-file-workspace .pane-resizer::before,
+.change-workspace-full .pane-resizer::before {
   inset: 0 auto 0 50%;
   width: 1px;
   opacity: 1;
   background: var(--border);
   transform: translateX(-50%);
 }
-.repo-file-workspace .tree-resizer {
+.repo-file-workspace .tree-resizer,
+.change-workspace-full .change-tree-resizer {
   /* A one-pixel track owns the border; the wider button remains easy to grab. */
   --resize-target-width: 24px;
   --resize-target-height: --spacing(11);
@@ -6389,10 +6554,12 @@ main {
   margin-inline: calc((1px - var(--resize-target-width)) / 2);
   pointer-events: none;
 }
-.repo-file-workspace .tree-resizer::after {
+.repo-file-workspace .tree-resizer::after,
+.change-workspace-full .change-tree-resizer::after {
   top: var(--tree-grip-center);
 }
-.repo-file-workspace .tree-resizer > .pane-resizer-target {
+.repo-file-workspace .tree-resizer > .pane-resizer-target,
+.change-workspace-full .change-tree-resizer > .pane-resizer-target {
   position: absolute;
   top: var(--tree-grip-center);
   left: 0;
@@ -6402,11 +6569,13 @@ main {
   pointer-events: auto;
 }
 @media (pointer: coarse) {
-  .repo-file-workspace .tree-resizer {
+  .repo-file-workspace .tree-resizer,
+  .change-workspace-full .change-tree-resizer {
     --resize-target-width: 44px;
   }
 }
 .repo-file-workspace .pane-resizer::after,
+.change-workspace-full .pane-resizer::after,
 .code-symbols-resizer > div {
   width: 3px;
   height: 24px;
@@ -6418,6 +6587,7 @@ main {
     opacity 120ms ease;
 }
 .repo-file-workspace .pane-resizer:is(:hover, :focus-visible, :active)::after,
+.change-workspace-full .pane-resizer:is(:hover, :focus-visible, :active)::after,
 .code-symbols-resizer:is(
     :hover,
     :focus-visible,
@@ -6430,11 +6600,13 @@ main {
   opacity: 1;
 }
 .repo-file-workspace .pane-resizer:focus-visible,
+.change-workspace-full .pane-resizer:focus-visible,
 .code-symbols-resizer:focus-visible {
   outline: 0;
   box-shadow: none;
 }
 .repo-file-workspace .pane-resizer:focus-visible::after,
+.change-workspace-full .pane-resizer:focus-visible::after,
 .code-symbols-resizer:focus-visible > div {
   outline: 2px solid var(--ring);
   outline-offset: 2px;

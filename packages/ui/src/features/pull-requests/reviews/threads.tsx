@@ -82,7 +82,6 @@ export function PullReviewThreads({
   submittingReview,
   suggestions,
   unresolvedOnly,
-  reviewAction,
   pendingComments,
   onFilesCount,
   showDescriptionPanel,
@@ -98,7 +97,6 @@ export function PullReviewThreads({
   submittingReview: boolean;
   suggestions: SuggestionBatch;
   unresolvedOnly: boolean;
-  reviewAction?: ReactNode;
   pendingComments?: ReactNode;
   onFilesCount?: (count: number) => void;
   showDescriptionPanel?: boolean;
@@ -462,122 +460,119 @@ export function PullReviewThreads({
       </div>
     </aside>
   ) : undefined;
+  const reviewControls = (
+    <div className="pull-review-bar" aria-label="Pull request review bar">
+      {viewed.status && (
+        <div className="pull-review-bar-progress">{viewed.status}</div>
+      )}
+      <nav
+        className="pull-review-bar-threads"
+        aria-label="Review conversation navigation"
+      >
+        <div role="status" className="text-xs text-muted-foreground">
+          {summary
+            ? `${summary.open} open · ${summary.resolved} resolved · ${summary.outdated} outdated`
+            : navigation.error
+              ? "Conversation counts unavailable."
+              : comparisonChanged
+                ? "The comparison changed. Refresh to continue."
+                : "Loading conversation counts…"}
+        </div>
+        <div className="flex flex-wrap items-center gap-1.5">
+          {(navigation.error || comparisonChanged) && (
+            <Button variant="outline" size="sm" onClick={refreshThreads}>
+              Refresh conversations
+            </Button>
+          )}
+          {unresolvedOnly ? (
+            <Button asChild variant="outline" size="sm">
+              <Link
+                href={repoHref(repo, {
+                  view: "pulls",
+                  pull: String(pull.number),
+                  pull_tab: "files",
+                })}
+              >
+                Show all
+              </Link>
+            </Button>
+          ) : summary && summary.open > 0 ? (
+            <Button asChild variant="outline" size="sm">
+              <Link
+                href={repoHref(repo, {
+                  view: "pulls",
+                  pull: String(pull.number),
+                  pull_tab: "files",
+                  threads: "unresolved",
+                })}
+              >
+                Unresolved only ({summary.open})
+              </Link>
+            </Button>
+          ) : null}
+          <Button
+            variant="outline"
+            size="sm"
+            disabled={summary?.previous == null}
+            onClick={() =>
+              summary?.previous != null && navigateToThread(summary.previous)
+            }
+          >
+            Previous unresolved
+          </Button>
+          <Button
+            variant="outline"
+            size="sm"
+            disabled={summary?.next == null}
+            onClick={() =>
+              summary?.next != null && navigateToThread(summary.next)
+            }
+          >
+            Next unresolved
+          </Button>
+          {suggestions.enabled && suggestions.selected.length > 0 && (
+            <Button
+              size="sm"
+              variant="outline"
+              disabled={suggestions.pending}
+              onClick={() => suggestions.review()}
+            >
+              {suggestions.pending
+                ? "Committing…"
+                : `Commit suggestions (${suggestions.selected.length})`}
+            </Button>
+          )}
+        </div>
+      </nav>
+    </div>
+  );
   return (
     <section className="pull-review-threads" aria-label="Inline review threads">
       {unresolvedOnly && (
-        <div className="section-heading">
-          <h3>Unresolved review conversations</h3>
-          <Link
-            className="underline underline-offset-4"
-            href={repoHref(repo, {
-              view: "pulls",
-              pull: String(pull.number),
-              pull_tab: "files",
-            })}
-          >
-            Show all conversations
-          </Link>
+        <div className="pull-files-notice">
+          <div className="section-heading">
+            <h3>Unresolved review conversations</h3>
+            <Link
+              className="underline underline-offset-4"
+              href={repoHref(repo, {
+                view: "pulls",
+                pull: String(pull.number),
+                pull_tab: "files",
+              })}
+            >
+              Show all conversations
+            </Link>
+          </div>
         </div>
       )}
-      <div className="pull-review-bar" aria-label="Pull request review bar">
-        <div className="pull-review-bar-main">
-          {viewed.status && (
-            <div className="pull-review-bar-progress">{viewed.status}</div>
-          )}
-          <nav
-            className="pull-review-bar-threads"
-            aria-label="Review conversation navigation"
-          >
-            <div role="status" className="text-sm text-muted-foreground">
-              {summary
-                ? `${summary.open} open · ${summary.resolved} resolved · ${summary.outdated} outdated`
-                : navigation.error
-                  ? "Conversation counts unavailable."
-                  : comparisonChanged
-                    ? "The comparison changed. Refresh to continue."
-                    : "Loading conversation counts…"}
-            </div>
-            <div className="flex flex-wrap items-center gap-2">
-              {(navigation.error || comparisonChanged) && (
-                <Button variant="outline" size="sm" onClick={refreshThreads}>
-                  Refresh conversations
-                </Button>
-              )}
-              {unresolvedOnly ? (
-                <Button asChild variant="outline" size="sm">
-                  <Link
-                    href={repoHref(repo, {
-                      view: "pulls",
-                      pull: String(pull.number),
-                      pull_tab: "files",
-                    })}
-                  >
-                    Show all
-                  </Link>
-                </Button>
-              ) : summary && summary.open > 0 ? (
-                <Button asChild variant="outline" size="sm">
-                  <Link
-                    href={repoHref(repo, {
-                      view: "pulls",
-                      pull: String(pull.number),
-                      pull_tab: "files",
-                      threads: "unresolved",
-                    })}
-                  >
-                    Unresolved only ({summary.open})
-                  </Link>
-                </Button>
-              ) : null}
-              <Button
-                variant="outline"
-                size="sm"
-                disabled={summary?.previous == null}
-                onClick={() =>
-                  summary?.previous != null &&
-                  navigateToThread(summary.previous)
-                }
-              >
-                Previous unresolved
-              </Button>
-              <Button
-                variant="outline"
-                size="sm"
-                disabled={summary?.next == null}
-                onClick={() =>
-                  summary?.next != null && navigateToThread(summary.next)
-                }
-              >
-                Next unresolved
-              </Button>
-            </div>
-          </nav>
-          {(suggestions.enabled && suggestions.selected.length > 0) ||
-          reviewAction ? (
-            <div className="pull-review-bar-actions">
-              {suggestions.enabled && suggestions.selected.length > 0 && (
-                <Button
-                  size="sm"
-                  variant="outline"
-                  disabled={suggestions.pending}
-                  onClick={() => suggestions.review()}
-                >
-                  {suggestions.pending
-                    ? "Committing…"
-                    : `Commit suggestions (${suggestions.selected.length})`}
-                </Button>
-              )}
-              {reviewAction}
-            </div>
-          ) : null}
-        </div>
+      <div className="pull-files-notice">
+        <SuggestionCommit
+          suggestions={suggestions}
+          branch={branch(pull.head_ref)}
+          onSaved={refreshThreads}
+        />
+        {pendingComments}
       </div>
-      <SuggestionCommit
-        suggestions={suggestions}
-        branch={branch(pull.head_ref)}
-        onSaved={refreshThreads}
-      />
-      {pendingComments}
       <ChangeComparison
         state={displayedComparison}
         repo={comparisonRepo}
@@ -585,31 +580,37 @@ export function PullReviewThreads({
         rev={preview?.commit ?? ""}
         theme={theme}
         codeThemes={codeThemes}
+        fullScreen
+        reviewControls={reviewControls}
         review={review}
         fileAction={savedComparison && `${savedComparison}/file`}
         sidePanel={descriptionDrawer}
       />
       {linkedThread.error && (
-        <Failure
-          message={`Could not open the linked thread. ${linkedThread.error}`}
-        />
+        <div className="pull-files-notice">
+          <Failure
+            message={`Could not open the linked thread. ${linkedThread.error}`}
+          />
+        </div>
       )}
       {unresolvedOnly && outdatedItems.length > 0 && (
-        <div
-          className="inline-review-list"
-          aria-label="Outdated unresolved conversations"
-        >
-          {outdatedItems.map((thread) => (
-            <ReviewThreadCard
-              key={thread.number}
-              repo={repo}
-              pull={pull}
-              thread={thread}
-              csrf={csrf}
-              linked={thread.number === focusNumber}
-              refresh={refreshThreads}
-            />
-          ))}
+        <div className="pull-files-notice">
+          <div
+            className="inline-review-list"
+            aria-label="Outdated unresolved conversations"
+          >
+            {outdatedItems.map((thread) => (
+              <ReviewThreadCard
+                key={thread.number}
+                repo={repo}
+                pull={pull}
+                thread={thread}
+                csrf={csrf}
+                linked={thread.number === focusNumber}
+                refresh={refreshThreads}
+              />
+            ))}
+          </div>
         </div>
       )}
     </section>

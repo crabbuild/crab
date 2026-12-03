@@ -1,3 +1,5 @@
+import { PaneResizer } from "@/components/layout/pane-resizer";
+import { useWorkspaceHeight } from "@/components/layout/use-workspace-height";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
@@ -26,9 +28,11 @@ import {
 import {
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
+  type CSSProperties,
   type ReactNode,
 } from "react";
 import { DiffView } from "./file";
@@ -39,6 +43,10 @@ import { ChangeTree } from "./tree";
 
 const LARGE_PR_FILE_THRESHOLD = 100;
 const ALL_FILES_BATCH_SIZE = 40;
+const DEFAULT_CHANGE_TREE_WIDTH = 290;
+const MIN_CHANGE_TREE_WIDTH = 220;
+const MAX_CHANGE_TREE_WIDTH = 520;
+const CHANGE_TREE_KEYBOARD_STEP = 24;
 
 export function ChangeWorkspace({
   changes,
@@ -48,6 +56,8 @@ export function ChangeWorkspace({
   theme,
   codeThemes,
   sticky,
+  fullScreen = false,
+  reviewControls,
   idPrefix = "",
   review,
   fileAction,
@@ -60,15 +70,21 @@ export function ChangeWorkspace({
   theme: "light" | "dark";
   codeThemes: CodeThemes;
   sticky: boolean;
+  fullScreen?: boolean;
+  reviewControls?: ReactNode;
   idPrefix?: string;
   review?: DiffReviewState;
   fileAction?: string;
   sidePanel?: ReactNode;
 }) {
+  const [workspaceEl, setWorkspaceEl] = useState<HTMLElement | null>(null);
   const diffPane = useRef<HTMLDivElement>(null);
+  const toolbarEl = useRef<HTMLDivElement>(null);
   const heading = `${idPrefix}changed-files-heading`;
   const scope = review?.preferenceScope ?? "comparison";
   const [treeOpen, setTreeOpen] = useState(true);
+  const [treePaneWidth, setTreePaneWidth] = useState(DEFAULT_CHANGE_TREE_WIDTH);
+  const [contextBarHeight, setContextBarHeight] = useState(45);
   const [selectedPath, setSelectedPath] = useState<string>();
   const [query, setQuery] = useState("");
   const [hideViewed, setHideViewed] = useState(false);
@@ -77,6 +93,37 @@ export function ChangeWorkspace({
     Record<string, boolean>
   >({});
   const pendingScrollHex = useRef<string | undefined>(undefined);
+
+  useLayoutEffect(() => {
+    if (!fullScreen || !workspaceEl) return;
+    const contextBar = workspaceEl
+      .closest(".pull-detail")
+      ?.querySelector<HTMLElement>(".pull-context-bar");
+    if (!contextBar) {
+      setContextBarHeight(0);
+      return;
+    }
+    const measure = () => {
+      const next =
+        getComputedStyle(contextBar).position === "sticky"
+          ? Math.round(contextBar.getBoundingClientRect().height)
+          : 0;
+      setContextBarHeight(next);
+    };
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(contextBar);
+    window.addEventListener("resize", measure);
+    return () => {
+      observer.disconnect();
+      window.removeEventListener("resize", measure);
+    };
+  }, [fullScreen, workspaceEl]);
+
+  useWorkspaceHeight(
+    fullScreen ? workspaceEl : null,
+    fullScreen ? contextBarHeight : 0,
+  );
 
   const [whitespace, setWhitespace] = useBrowserPreference(
     `crab-diff-whitespace-${scope}`,
@@ -91,11 +138,7 @@ export function ChangeWorkspace({
     ["auto", "all", "single"],
   );
   const viewMode: "all" | "single" =
-    viewPreference === "auto"
-      ? review !== undefined && changes.length >= LARGE_PR_FILE_THRESHOLD
-        ? "single"
-        : "all"
-      : viewPreference;
+    viewPreference === "auto" ? "all" : viewPreference;
   const narrow = useMediaQuery("(max-width: 900px)");
   const diffLayout = narrow ? "unified" : layout;
   const [dismissedTarget, setDismissedTarget] = useState<DiffTarget>();
@@ -156,11 +199,29 @@ export function ChangeWorkspace({
     [renderLimit, viewMode, visible],
   );
 
+  const scrollDiffPaneToTop = useCallback(() => {
+    const pane = diffPane.current;
+    if (!pane) return;
+    if (!fullScreen) {
+      pane.scrollTo({ top: 0 });
+      return;
+    }
+    const toolbarBottom =
+      toolbarEl.current?.getBoundingClientRect().bottom ??
+      contextBarHeight + 44;
+    const paneTop = pane.getBoundingClientRect().top;
+    if (paneTop < toolbarBottom) {
+      window.scrollTo({
+        top: Math.max(0, window.scrollY + paneTop - toolbarBottom),
+      });
+    }
+  }, [contextBarHeight, fullScreen]);
+
   function resetView() {
     setDismissedTarget(review?.target);
     setSelectedPath(undefined);
     setRenderLimit(ALL_FILES_BATCH_SIZE);
-    diffPane.current?.scrollTo({ top: 0 });
+    scrollDiffPaneToTop();
   }
 
   function updateQuery(next: string) {
@@ -181,39 +242,43 @@ export function ChangeWorkspace({
 
   useEffect(() => {
     const pane = diffPane.current;
-    if (!pane || !tracksScroll || visible.length < 2) return;
+    if (!pane || !tracksScroll || renderedFiles.length < 2) return;
     let frame = 0;
     const updateSelection = () => {
       frame = 0;
-      const paneTop = pane.getBoundingClientRect().top;
+      const anchorTop = fullScreen
+        ? (toolbarEl.current?.getBoundingClientRect().bottom ??
+          contextBarHeight + 44)
+        : pane.getBoundingClientRect().top;
       // Panels are in file order. Find the last one at the top of the pane
       // without measuring every mounted panel each time the reviewer scrolls.
       let start = 0;
-      let end = visible.length;
+      let end = renderedFiles.length;
       while (start < end) {
         const middle = Math.floor((start + end) / 2);
         const panel = document.getElementById(
-          idPrefix + changePanelId(visible[middle].path_hex),
+          idPrefix + changePanelId(renderedFiles[middle].path_hex),
         );
-        if (panel && panel.getBoundingClientRect().top - paneTop <= 32) {
+        if (panel && panel.getBoundingClientRect().top - anchorTop <= 32) {
           start = middle + 1;
         } else {
           end = middle;
         }
       }
-      setSelectedPath(visible[Math.max(0, start - 1)].path);
+      setSelectedPath(renderedFiles[Math.max(0, start - 1)].path);
     };
     const onScroll = () => {
       if (frame) return;
       frame = requestAnimationFrame(updateSelection);
     };
     updateSelection();
-    pane.addEventListener("scroll", onScroll, { passive: true });
+    const target: EventTarget = fullScreen ? window : pane;
+    target.addEventListener("scroll", onScroll, { passive: true });
     return () => {
-      pane.removeEventListener("scroll", onScroll);
+      target.removeEventListener("scroll", onScroll);
       if (frame) cancelAnimationFrame(frame);
     };
-  }, [idPrefix, tracksScroll, visible]);
+  }, [contextBarHeight, fullScreen, idPrefix, renderedFiles, tracksScroll]);
 
   const scrollToChange = useCallback(
     (change: Change) => {
@@ -273,7 +338,7 @@ export function ChangeWorkspace({
   function selectFile(change: Change, revealMobile = true) {
     setSelectedPath(change.path);
     if (viewMode === "single") {
-      diffPane.current?.scrollTo({ top: 0 });
+      scrollDiffPaneToTop();
       if (revealMobile && window.matchMedia("(max-width: 640px)").matches) {
         requestAnimationFrame(() => {
           document
@@ -308,7 +373,7 @@ export function ChangeWorkspace({
     if (!saved) return;
     setDismissedTarget(review.target);
     if (nextTarget) selectFile(nextTarget, false);
-    else diffPane.current?.scrollTo({ top: 0 });
+    else scrollDiffPaneToTop();
   }
 
   const allExpanded =
@@ -405,390 +470,434 @@ export function ChangeWorkspace({
     );
   }
 
+  const toolbar = (
+    <div ref={toolbarEl} className="change-workspace-toolbar">
+      <div className="change-workspace-toolbar-left">
+        <Button
+          type="button"
+          variant="ghost"
+          size="icon-sm"
+          aria-label={treeOpen ? "Hide file tree" : "Show file tree"}
+          aria-pressed={!treeOpen}
+          title={treeOpen ? "Hide file tree" : "Show file tree"}
+          onClick={() => setTreeOpen((open) => !open)}
+        >
+          {treeOpen ? (
+            <PanelLeftCloseIcon aria-hidden="true" />
+          ) : (
+            <PanelLeftOpenIcon aria-hidden="true" />
+          )}
+        </Button>
+        <h3 id={heading} className="change-workspace-count">
+          {changes.length} changed {changes.length === 1 ? "file" : "files"}
+        </h3>
+        <div className="change-workspace-breakdown" aria-label="Change summary">
+          {counts.added > 0 && (
+            <Badge variant="success">{counts.added} added</Badge>
+          )}
+          {counts.modified > 0 && (
+            <Badge variant="secondary">{counts.modified} modified</Badge>
+          )}
+          {counts.deleted > 0 && (
+            <Badge variant="destructive">{counts.deleted} deleted</Badge>
+          )}
+        </div>
+        {!treeOpen && (
+          <div className="change-filter-inline">
+            <SearchIcon aria-hidden="true" size={14} />
+            <Input
+              type="search"
+              aria-label="Filter changed files"
+              placeholder="Filter files…"
+              value={query}
+              className="change-filter"
+              onChange={(event) => updateQuery(event.target.value)}
+              onKeyDown={(event) => {
+                if (event.key === "Escape") updateQuery("");
+              }}
+            />
+          </div>
+        )}
+        {filtered && (
+          <Button size="sm" variant="ghost" onClick={clearFilters}>
+            Clear filters
+          </Button>
+        )}
+        {filtered && (
+          <p className="change-filter-status" role="status">
+            {visible.length} of {changes.length} files shown
+          </p>
+        )}
+      </div>
+      <div className="change-workspace-toolbar-right">
+        {reviewControls}
+        <Popover modal={false}>
+          <PopoverTrigger asChild>
+            <Button
+              type="button"
+              variant="ghost"
+              size="icon-sm"
+              aria-label="Diff settings"
+              title="Diff settings"
+            >
+              <SettingsIcon aria-hidden="true" />
+            </Button>
+          </PopoverTrigger>
+          <PopoverContent align="end" className="diff-settings-popover w-72">
+            <div className="diff-settings-section">
+              <span className="diff-settings-label">Diff view</span>
+              <ToggleGroup
+                role="group"
+                type="single"
+                variant="outline"
+                spacing={0}
+                className="w-full"
+                aria-label="Diff layout"
+                value={diffLayout}
+                onValueChange={(value) => {
+                  if (value === "split" || value === "unified")
+                    setLayout(value);
+                }}
+              >
+                <ToggleGroupItem
+                  value="split"
+                  role="button"
+                  className="flex-1"
+                  aria-pressed={diffLayout === "split"}
+                  aria-checked={undefined}
+                  disabled={narrow}
+                  title={narrow ? "Split view needs a wider screen" : undefined}
+                >
+                  Split
+                </ToggleGroupItem>
+                <ToggleGroupItem
+                  value="unified"
+                  role="button"
+                  className="flex-1"
+                  aria-pressed={diffLayout === "unified"}
+                  aria-checked={undefined}
+                >
+                  Unified
+                </ToggleGroupItem>
+              </ToggleGroup>
+            </div>
+            {changes.length > 1 && (
+              <div className="diff-settings-section">
+                <span className="diff-settings-label">Review mode</span>
+                <ToggleGroup
+                  role="group"
+                  type="single"
+                  variant="outline"
+                  spacing={0}
+                  className="w-full"
+                  aria-label="Review view"
+                  value={viewMode}
+                  onValueChange={(value) => {
+                    if (value === "all" || value === "single")
+                      setViewPreference(value);
+                  }}
+                >
+                  <ToggleGroupItem
+                    value="all"
+                    role="button"
+                    className="flex-1"
+                    aria-pressed={viewMode === "all"}
+                    aria-checked={undefined}
+                  >
+                    All files
+                  </ToggleGroupItem>
+                  <ToggleGroupItem
+                    value="single"
+                    role="button"
+                    className="flex-1"
+                    aria-pressed={viewMode === "single"}
+                    aria-checked={undefined}
+                  >
+                    File by file
+                  </ToggleGroupItem>
+                </ToggleGroup>
+              </div>
+            )}
+            <div className="diff-settings-section">
+              <span className="diff-settings-label">Whitespace & files</span>
+              <label className="change-display-toggle">
+                <Checkbox
+                  aria-label="Hide whitespace"
+                  checked={whitespace === "hide"}
+                  onCheckedChange={(checked) => {
+                    setDismissedTarget(review?.target);
+                    setWhitespace(checked === true ? "hide" : "show");
+                  }}
+                />
+                Hide whitespace
+              </label>
+              {review && (
+                <label className="change-display-toggle">
+                  <Checkbox
+                    aria-label="Hide viewed"
+                    checked={hideViewed}
+                    disabled={!review.isViewed}
+                    onCheckedChange={(checked) =>
+                      updateViewed(checked === true)
+                    }
+                  />
+                  Hide viewed
+                </label>
+              )}
+              {viewMode === "all" && visible.length > 1 && (
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  className="mt-1 w-full justify-center"
+                  onClick={() => setAllCollapsed(allExpanded)}
+                >
+                  {allExpanded ? (
+                    <>
+                      <ChevronsDownUpIcon aria-hidden="true" />
+                      Collapse all diffs
+                    </>
+                  ) : (
+                    <>
+                      <ChevronsUpDownIcon aria-hidden="true" />
+                      Expand all diffs
+                    </>
+                  )}
+                </Button>
+              )}
+            </div>
+            <div className="my-1 h-px bg-border" />
+            <DiffThemeSection />
+          </PopoverContent>
+        </Popover>
+      </div>
+    </div>
+  );
+
+  const largePrBanner =
+    review !== undefined && changes.length >= LARGE_PR_FILE_THRESHOLD ? (
+      <div className="diff-large-pr-banner" role="status">
+        <span>
+          {viewMode === "all"
+            ? `This page is optimized for large pull requests (${changes.length} files). Files load progressively as you scroll.`
+            : `Large pull request (${changes.length} files) · Reviewing one file at a time.`}
+        </span>
+        {viewMode === "all" ? (
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            onClick={() => setViewPreference("single")}
+          >
+            Switch to single file mode
+          </Button>
+        ) : (
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            onClick={() => setViewPreference("all")}
+          >
+            Show all files
+          </Button>
+        )}
+      </div>
+    ) : null;
+
+  const treePane = treeOpen ? (
+    <div id={`${idPrefix}change-tree-pane`} className="change-tree-pane">
+      <div className="change-tree-search">
+        <SearchIcon aria-hidden="true" size={14} />
+        <Input
+          type="search"
+          aria-label="Filter changed files"
+          placeholder="Filter files…"
+          value={query}
+          className="change-tree-filter-input"
+          onChange={(event) => updateQuery(event.target.value)}
+          onKeyDown={(event) => {
+            if (event.key === "Escape") updateQuery("");
+          }}
+        />
+      </div>
+      <ChangeTree
+        key={`${scope}:${hideViewed ? "hide-viewed" : "all"}`}
+        changes={baseFiles}
+        query={query}
+        selected={activePath}
+        onSelect={selectFile}
+        review={review}
+      />
+    </div>
+  ) : null;
+
+  const diffPaneContent = (
+    <div
+      ref={diffPane}
+      id={`${idPrefix}change-diff-pane`}
+      className="change-diff-pane"
+      aria-label="Changed file diffs"
+    >
+      {visible.length ? (
+        viewMode === "single" && activeChange ? (
+          <div className="change-diff-list">
+            {fullScreen && largePrBanner}
+            {renderSingleFileNav("top")}
+            <DiffView
+              key={activeChange.path_hex}
+              id={idPrefix + changePanelId(activeChange.path_hex)}
+              repo={repo}
+              rev={rev}
+              base={base}
+              change={activeChange}
+              theme={theme}
+              codeThemes={codeThemes}
+              eager
+              forceExpanded
+              review={review}
+              fileAction={fileAction}
+              defaultMarkdownView={review ? "raw" : "preview"}
+              layout={diffLayout}
+              hideWhitespace={whitespace === "hide"}
+              target={
+                activeChange.path_hex === revealedPath ? target : undefined
+              }
+            />
+            {visible.length > 1 && renderSingleFileNav("bottom")}
+          </div>
+        ) : (
+          <div className="change-diff-list">
+            {fullScreen && largePrBanner}
+            {renderedFiles.map((change, index) => {
+              const collapsed =
+                collapseOverrides[change.path_hex] ??
+                Boolean(isViewed?.(change));
+              return (
+                <DiffView
+                  key={change.path_hex}
+                  id={idPrefix + changePanelId(change.path_hex)}
+                  repo={repo}
+                  rev={rev}
+                  base={base}
+                  change={change}
+                  theme={theme}
+                  codeThemes={codeThemes}
+                  eager={index === 0}
+                  collapsed={collapsed}
+                  onToggleCollapsed={() =>
+                    setCollapseOverrides((current) => ({
+                      ...current,
+                      [change.path_hex]: !collapsed,
+                    }))
+                  }
+                  review={review}
+                  fileAction={fileAction}
+                  defaultMarkdownView={review ? "raw" : "preview"}
+                  layout={diffLayout}
+                  hideWhitespace={whitespace === "hide"}
+                  target={change.path_hex === revealedPath ? target : undefined}
+                />
+              );
+            })}
+            {renderedFiles.length < visible.length && (
+              <div className="diff-batch-footer" role="status">
+                <span>
+                  Showing {renderedFiles.length} of {visible.length} files
+                </span>
+                <div className="flex flex-wrap gap-2">
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    onClick={() =>
+                      setRenderLimit((limit) => limit + ALL_FILES_BATCH_SIZE)
+                    }
+                  >
+                    Show{" "}
+                    {Math.min(
+                      ALL_FILES_BATCH_SIZE,
+                      visible.length - renderedFiles.length,
+                    )}{" "}
+                    more
+                  </Button>
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="sm"
+                    onClick={() => setRenderLimit(visible.length)}
+                  >
+                    Show all {visible.length}
+                  </Button>
+                </div>
+              </div>
+            )}
+          </div>
+        )
+      ) : (
+        <p className="muted change-workspace-empty">
+          No changed files match these filters.
+        </p>
+      )}
+    </div>
+  );
+
   return (
     <>
       {changes.length ? (
         <section
-          className={`change-workspace${sticky ? " change-workspace-sticky" : ""}`}
+          ref={setWorkspaceEl}
+          className={`change-workspace${sticky ? " change-workspace-sticky" : ""}${fullScreen ? " change-workspace-full" : ""}`}
+          style={
+            fullScreen
+              ? ({
+                  "--change-tree-width": `${treePaneWidth}px`,
+                  "--pull-context-h": `${contextBarHeight}px`,
+                } as CSSProperties)
+              : undefined
+          }
           aria-labelledby={heading}
         >
-          <div className="change-workspace-toolbar">
-            <div className="change-workspace-toolbar-left">
-              <Button
-                type="button"
-                variant="ghost"
-                size="icon-sm"
-                aria-label={treeOpen ? "Hide file tree" : "Show file tree"}
-                aria-pressed={!treeOpen}
-                title={treeOpen ? "Hide file tree" : "Show file tree"}
-                onClick={() => setTreeOpen((open) => !open)}
-              >
-                {treeOpen ? (
-                  <PanelLeftCloseIcon aria-hidden="true" />
-                ) : (
-                  <PanelLeftOpenIcon aria-hidden="true" />
-                )}
-              </Button>
-              <h3 id={heading} className="change-workspace-count">
-                {changes.length} changed{" "}
-                {changes.length === 1 ? "file" : "files"}
-              </h3>
-              <div
-                className="change-workspace-breakdown"
-                aria-label="Change summary"
-              >
-                {counts.added > 0 && (
-                  <Badge variant="success">{counts.added} added</Badge>
-                )}
-                {counts.modified > 0 && (
-                  <Badge variant="secondary">{counts.modified} modified</Badge>
-                )}
-                {counts.deleted > 0 && (
-                  <Badge variant="destructive">{counts.deleted} deleted</Badge>
-                )}
-              </div>
-              {!treeOpen && (
-                <div className="change-filter-inline">
-                  <SearchIcon aria-hidden="true" size={14} />
-                  <Input
-                    type="search"
-                    aria-label="Filter changed files"
-                    placeholder="Filter files…"
-                    value={query}
-                    className="change-filter"
-                    onChange={(event) => updateQuery(event.target.value)}
-                    onKeyDown={(event) => {
-                      if (event.key === "Escape") updateQuery("");
-                    }}
-                  />
-                </div>
-              )}
-              {filtered && (
-                <Button size="sm" variant="ghost" onClick={clearFilters}>
-                  Clear filters
-                </Button>
-              )}
-              {filtered && (
-                <p className="change-filter-status" role="status">
-                  {visible.length} of {changes.length} files shown
-                </p>
-              )}
-            </div>
-            <div className="change-workspace-toolbar-right">
-              <Popover modal={false}>
-                <PopoverTrigger asChild>
-                  <Button
-                    type="button"
-                    variant="ghost"
-                    size="icon-sm"
-                    aria-label="Diff settings"
-                    title="Diff settings"
-                  >
-                    <SettingsIcon aria-hidden="true" />
-                  </Button>
-                </PopoverTrigger>
-                <PopoverContent
-                  align="end"
-                  className="diff-settings-popover w-72"
-                >
-                  <div className="diff-settings-section">
-                    <span className="diff-settings-label">Diff view</span>
-                    <ToggleGroup
-                      role="group"
-                      type="single"
-                      variant="outline"
-                      spacing={0}
-                      className="w-full"
-                      aria-label="Diff layout"
-                      value={diffLayout}
-                      onValueChange={(value) => {
-                        if (value === "split" || value === "unified")
-                          setLayout(value);
-                      }}
-                    >
-                      <ToggleGroupItem
-                        value="split"
-                        role="button"
-                        className="flex-1"
-                        aria-pressed={diffLayout === "split"}
-                        aria-checked={undefined}
-                        disabled={narrow}
-                        title={
-                          narrow ? "Split view needs a wider screen" : undefined
-                        }
-                      >
-                        Split
-                      </ToggleGroupItem>
-                      <ToggleGroupItem
-                        value="unified"
-                        role="button"
-                        className="flex-1"
-                        aria-pressed={diffLayout === "unified"}
-                        aria-checked={undefined}
-                      >
-                        Unified
-                      </ToggleGroupItem>
-                    </ToggleGroup>
-                  </div>
-                  {changes.length > 1 && (
-                    <div className="diff-settings-section">
-                      <span className="diff-settings-label">Review mode</span>
-                      <ToggleGroup
-                        role="group"
-                        type="single"
-                        variant="outline"
-                        spacing={0}
-                        className="w-full"
-                        aria-label="Review view"
-                        value={viewMode}
-                        onValueChange={(value) => {
-                          if (value === "all" || value === "single")
-                            setViewPreference(value);
-                        }}
-                      >
-                        <ToggleGroupItem
-                          value="all"
-                          role="button"
-                          className="flex-1"
-                          aria-pressed={viewMode === "all"}
-                          aria-checked={undefined}
-                        >
-                          All files
-                        </ToggleGroupItem>
-                        <ToggleGroupItem
-                          value="single"
-                          role="button"
-                          className="flex-1"
-                          aria-pressed={viewMode === "single"}
-                          aria-checked={undefined}
-                        >
-                          File by file
-                        </ToggleGroupItem>
-                      </ToggleGroup>
-                    </div>
-                  )}
-                  <div className="diff-settings-section">
-                    <span className="diff-settings-label">
-                      Whitespace & files
-                    </span>
-                    <label className="change-display-toggle">
-                      <Checkbox
-                        aria-label="Hide whitespace"
-                        checked={whitespace === "hide"}
-                        onCheckedChange={(checked) => {
-                          setDismissedTarget(review?.target);
-                          setWhitespace(checked === true ? "hide" : "show");
-                        }}
-                      />
-                      Hide whitespace
-                    </label>
-                    {review && (
-                      <label className="change-display-toggle">
-                        <Checkbox
-                          aria-label="Hide viewed"
-                          checked={hideViewed}
-                          disabled={!review.isViewed}
-                          onCheckedChange={(checked) =>
-                            updateViewed(checked === true)
-                          }
-                        />
-                        Hide viewed
-                      </label>
-                    )}
-                    {viewMode === "all" && visible.length > 1 && (
-                      <Button
-                        type="button"
-                        size="sm"
-                        variant="outline"
-                        className="mt-1 w-full justify-center"
-                        onClick={() => setAllCollapsed(allExpanded)}
-                      >
-                        {allExpanded ? (
-                          <>
-                            <ChevronsDownUpIcon aria-hidden="true" />
-                            Collapse all diffs
-                          </>
-                        ) : (
-                          <>
-                            <ChevronsUpDownIcon aria-hidden="true" />
-                            Expand all diffs
-                          </>
-                        )}
-                      </Button>
-                    )}
-                  </div>
-                  <div className="my-1 h-px bg-border" />
-                  <DiffThemeSection />
-                </PopoverContent>
-              </Popover>
-            </div>
-          </div>
-          {review !== undefined &&
-            changes.length >= LARGE_PR_FILE_THRESHOLD &&
-            viewPreference === "auto" &&
-            viewMode === "single" && (
-              <div className="diff-large-pr-banner" role="status">
-                <span>
-                  Large pull request ({changes.length} files) · Reviewing file
-                  by file for fast navigation.
-                </span>
-                <Button
-                  type="button"
-                  variant="outline"
-                  size="sm"
-                  onClick={() => setViewPreference("all")}
-                >
-                  Show all files
-                </Button>
-              </div>
-            )}
+          {!fullScreen && toolbar}
+          {!fullScreen && largePrBanner}
           <div
             className={`change-workspace-body${!treeOpen ? " tree-collapsed" : ""}${sidePanel ? " has-side-panel" : ""}`}
           >
-            {treeOpen && (
-              <div className="change-tree-pane">
-                <div className="change-tree-search">
-                  <SearchIcon aria-hidden="true" size={14} />
-                  <Input
-                    type="search"
-                    aria-label="Filter changed files"
-                    placeholder="Filter files…"
-                    value={query}
-                    className="change-tree-filter-input"
-                    onChange={(event) => updateQuery(event.target.value)}
-                    onKeyDown={(event) => {
-                      if (event.key === "Escape") updateQuery("");
-                    }}
-                  />
-                </div>
-                <ChangeTree
-                  key={`${scope}:${hideViewed ? "hide-viewed" : "all"}`}
-                  changes={baseFiles}
-                  query={query}
-                  selected={activePath}
-                  onSelect={selectFile}
-                  review={review}
-                />
-              </div>
+            {treePane}
+            {fullScreen && treeOpen && (
+              <PaneResizer
+                className="change-tree-resizer"
+                label="Resize changed files tree"
+                controls={`${idPrefix}change-tree-pane ${idPrefix}change-diff-pane`}
+                value={treePaneWidth}
+                min={MIN_CHANGE_TREE_WIDTH}
+                max={MAX_CHANGE_TREE_WIDTH}
+                defaultValue={DEFAULT_CHANGE_TREE_WIDTH}
+                step={CHANGE_TREE_KEYBOARD_STEP}
+                unit="pixels"
+                valueText={`${treePaneWidth} pixels wide`}
+                onChange={setTreePaneWidth}
+              />
             )}
-            <div
-              ref={diffPane}
-              className="change-diff-pane"
-              aria-label="Changed file diffs"
-            >
-              {visible.length ? (
-                viewMode === "single" && activeChange ? (
-                  <div className="change-diff-list">
-                    {renderSingleFileNav("top")}
-                    <DiffView
-                      key={activeChange.path_hex}
-                      id={idPrefix + changePanelId(activeChange.path_hex)}
-                      repo={repo}
-                      rev={rev}
-                      base={base}
-                      change={activeChange}
-                      theme={theme}
-                      codeThemes={codeThemes}
-                      eager
-                      forceExpanded
-                      review={review}
-                      fileAction={fileAction}
-                      defaultMarkdownView={review ? "raw" : "preview"}
-                      layout={diffLayout}
-                      hideWhitespace={whitespace === "hide"}
-                      target={
-                        activeChange.path_hex === revealedPath
-                          ? target
-                          : undefined
-                      }
-                    />
-                    {visible.length > 1 && renderSingleFileNav("bottom")}
-                  </div>
-                ) : (
-                  <div className="change-diff-list">
-                    {renderedFiles.map((change, index) => {
-                      const collapsed =
-                        collapseOverrides[change.path_hex] ??
-                        Boolean(isViewed?.(change));
-                      return (
-                        <DiffView
-                          key={change.path_hex}
-                          id={idPrefix + changePanelId(change.path_hex)}
-                          repo={repo}
-                          rev={rev}
-                          base={base}
-                          change={change}
-                          theme={theme}
-                          codeThemes={codeThemes}
-                          eager={index === 0}
-                          collapsed={collapsed}
-                          onToggleCollapsed={() =>
-                            setCollapseOverrides((current) => ({
-                              ...current,
-                              [change.path_hex]: !collapsed,
-                            }))
-                          }
-                          review={review}
-                          fileAction={fileAction}
-                          defaultMarkdownView={review ? "raw" : "preview"}
-                          layout={diffLayout}
-                          hideWhitespace={whitespace === "hide"}
-                          target={
-                            change.path_hex === revealedPath
-                              ? target
-                              : undefined
-                          }
-                        />
-                      );
-                    })}
-                    {renderedFiles.length < visible.length && (
-                      <div className="diff-batch-footer" role="status">
-                        <span>
-                          Showing {renderedFiles.length} of {visible.length}{" "}
-                          files
-                        </span>
-                        <div className="flex flex-wrap gap-2">
-                          <Button
-                            type="button"
-                            variant="outline"
-                            size="sm"
-                            onClick={() =>
-                              setRenderLimit(
-                                (limit) => limit + ALL_FILES_BATCH_SIZE,
-                              )
-                            }
-                          >
-                            Show{" "}
-                            {Math.min(
-                              ALL_FILES_BATCH_SIZE,
-                              visible.length - renderedFiles.length,
-                            )}{" "}
-                            more
-                          </Button>
-                          <Button
-                            type="button"
-                            variant="ghost"
-                            size="sm"
-                            onClick={() => setRenderLimit(visible.length)}
-                          >
-                            Show all {visible.length}
-                          </Button>
-                        </div>
-                      </div>
-                    )}
-                  </div>
-                )
-              ) : (
-                <p className="muted change-workspace-empty">
-                  No changed files match these filters.
-                </p>
-              )}
-            </div>
+            {fullScreen ? (
+              <div className="change-diff-column">
+                {toolbar}
+                {diffPaneContent}
+              </div>
+            ) : (
+              diffPaneContent
+            )}
             {sidePanel}
           </div>
         </section>
       ) : (
-        <p className="muted">This comparison has no changed files.</p>
+        <>
+          {reviewControls && (
+            <div className="pull-files-notice">{reviewControls}</div>
+          )}
+          <p className="muted pull-files-notice">
+            This comparison has no changed files.
+          </p>
+        </>
       )}
     </>
   );

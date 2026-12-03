@@ -194,10 +194,18 @@ test("Files changed combines review action, viewed progress, conversation contro
   await page.setViewportSize({ width: 1280, height: 900 });
   await page.goto("/team/project/pull/1/files");
 
-  const reviewBar = page.locator(".pull-review-bar");
+  const contextBar = page.locator(".pull-context-bar");
+  await expect(contextBar).toContainText("#1");
   await expect(
-    reviewBar.getByRole("button", { name: "Review changes", exact: true }),
+    contextBar.getByRole("button", { name: "Review changes", exact: true }),
   ).toBeVisible();
+
+  const workspace = page.locator(".change-workspace.change-workspace-full");
+  await expect(workspace).toBeVisible();
+  const workspaceBox = (await workspace.boundingBox())!;
+  expect(workspaceBox.width).toBeGreaterThanOrEqual(1278);
+
+  const reviewBar = workspace.locator(".pull-review-bar");
   await expect(
     reviewBar.getByRole("progressbar", { name: "Viewed files progress" }),
   ).toBeVisible();
@@ -209,11 +217,37 @@ test("Files changed combines review action, viewed progress, conversation contro
     reviewBar.getByRole("button", { name: "Next unresolved" }),
   ).toBeVisible();
 
-  const barBox = (await reviewBar.boundingBox())!;
-  const workspaceBox = (await page.locator(".change-workspace").boundingBox())!;
-  expect(barBox.y + barBox.height).toBeLessThanOrEqual(workspaceBox.y + 1);
+  const contextBox = (await contextBar.boundingBox())!;
+  expect(contextBox.y + contextBox.height).toBeLessThanOrEqual(
+    workspaceBox.y + 1,
+  );
 
-  await expect(page.locator(".pull-context-bar")).toContainText("#1");
+  // Folders in the changed file tree expand and collapse on click like RepositoryTree.
+  const srcFolder = page
+    .locator(".change-file-tree")
+    .getByRole("treeitem", { name: "src", exact: true });
+  await expect(srcFolder).toHaveAttribute("aria-expanded", "true");
+  await srcFolder.click();
+  await expect(srcFolder).toHaveAttribute("aria-expanded", "false");
+  await srcFolder.click();
+  await expect(srcFolder).toHaveAttribute("aria-expanded", "true");
+
+  // Scrolling down keeps the context bar and left file tree pinned without overlap.
+  await page.evaluate(() => window.scrollTo(0, 400));
+  const pinnedContext = (await contextBar.boundingBox())!;
+  const pinnedTree = (await page.locator(".change-tree-pane").boundingBox())!;
+  const pinnedToolbar = (await page
+    .locator(".change-workspace-toolbar")
+    .boundingBox())!;
+  expect(pinnedContext.y).toBeLessThanOrEqual(2);
+  expect(pinnedTree.y).toBeGreaterThanOrEqual(
+    pinnedContext.y + pinnedContext.height - 2,
+  );
+  expect(pinnedToolbar.y).toBeGreaterThanOrEqual(
+    pinnedContext.y + pinnedContext.height - 2,
+  );
+  await page.evaluate(() => window.scrollTo(0, 0));
+
   await expect(
     page
       .getByRole("navigation", { name: "Pull request" })
@@ -295,7 +329,7 @@ test("Files changed combines review action, viewed progress, conversation contro
   await expectNoAccessibilityViolations(page);
 });
 
-test("extremely large pull requests default to file-by-file review and progressively batch All files", async ({
+test("extremely large pull requests progressively batch All files and offer single-file review mode", async ({
   page,
 }) => {
   const paths = Array.from(
@@ -311,11 +345,22 @@ test("extremely large pull requests default to file-by-file review and progressi
     page.getByRole("heading", { name: "120 changed files", exact: true }),
   ).toBeVisible();
   await expect(
-    page.getByText(/Large pull request \(120 files\) · Reviewing file by file/),
+    page.getByText(
+      /This page is optimized for large pull requests \(120 files\)/,
+    ),
   ).toBeVisible();
+  await expect(page.locator(".diff-panel")).toHaveCount(40);
+  await expect(page.getByText("Showing 40 of 120 files")).toBeVisible();
+  await expectNoAccessibilityViolations(page);
+
+  await page.getByRole("button", { name: "Show 40 more", exact: true }).click();
+  await expect(page.locator(".diff-panel")).toHaveCount(80);
+
+  await page
+    .getByRole("button", { name: "Switch to single file mode", exact: true })
+    .click();
   await expect(page.locator(".diff-panel")).toHaveCount(1);
   await expect(page.getByText("File 1 of 120").first()).toBeVisible();
-  await expectNoAccessibilityViolations(page);
 
   await page
     .getByRole("button", { name: "Next file", exact: true })
@@ -326,9 +371,6 @@ test("extremely large pull requests default to file-by-file review and progressi
   await page
     .getByRole("button", { name: "Show all files", exact: true })
     .click();
-  await expect(page.locator(".diff-panel")).toHaveCount(40);
-  await expect(page.getByText("Showing 40 of 120 files")).toBeVisible();
-  await page.getByRole("button", { name: "Show 40 more", exact: true }).click();
   await expect(page.locator(".diff-panel")).toHaveCount(80);
 });
 

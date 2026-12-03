@@ -36,6 +36,8 @@ export function ChangeComparison({
   theme,
   codeThemes,
   sticky = false,
+  fullScreen = false,
+  reviewControls,
   idPrefix,
   review,
   fileAction,
@@ -49,6 +51,8 @@ export function ChangeComparison({
   theme: "light" | "dark";
   codeThemes: CodeThemes;
   sticky?: boolean;
+  fullScreen?: boolean;
+  reviewControls?: ReactNode;
   idPrefix?: string;
   review?: DiffReviewState;
   fileAction?: string;
@@ -71,6 +75,8 @@ export function ChangeComparison({
           theme={theme}
           codeThemes={codeThemes}
           sticky={sticky}
+          fullScreen={fullScreen}
+          reviewControls={reviewControls}
           idPrefix={idPrefix}
           review={review}
           fileAction={fileAction}

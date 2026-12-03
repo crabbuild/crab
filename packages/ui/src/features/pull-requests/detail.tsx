@@ -110,6 +110,7 @@ function PublicPullFiles({
       rev={comparison.data?.commit ?? ""}
       theme={theme}
       codeThemes={codeThemes}
+      fullScreen
       onCount={onFilesCount}
     />
   );
@@ -263,6 +264,27 @@ export function PullDetail({
       revision={`${reviewRevision}:${data.merge_requirements.approvals}:${data.merge_requirements.changes_requested}:${data.can_manage}:${epoch}`}
     />
   );
+  const reviewAction =
+    tab === "files" &&
+    !publicReader &&
+    (reviewDraft?.attempt ||
+      (data.branches_available && data.state === "open" && !repo.archived)) ? (
+      <ReviewChanges
+        repo={repo}
+        pull={data}
+        csrf={csrf}
+        refresh={refresh}
+        disabled={
+          pull.loading ||
+          Boolean(pull.error) ||
+          conversationLock?.lock?.can_post === false
+        }
+        draft={reviewDraft}
+        onDraft={setReviewDraft}
+        submission={reviewSubmission}
+        pendingReview={pendingReview}
+      />
+    ) : null;
   return (
     <section
       className={
@@ -319,6 +341,7 @@ export function PullDetail({
                   <ArrowDownIcon aria-hidden="true" size={12} />
                 </Link>
               )}
+              {reviewAction}
               {canShowDescriptionDrawer && (
                 <Button
                   type="button"
@@ -338,164 +361,166 @@ export function PullDetail({
               )}
             </div>
           </div>
-          <div className="pull-title">
-            <div className="pull-title-row">
-              <h2>
-                {data.title} <span className="muted">#{data.number}</span>
-              </h2>
-              <EditPullRequest
-                repo={repo}
-                pull={data}
-                csrf={csrf}
-                accept={accept}
-                compact
-              />
-            </div>
-            <div className="pull-summary">
-              <PullBadge pull={data} />
-              {data.merge ? (
-                <span>
-                  <strong>
-                    <Author author={data.merge.author} />
-                  </strong>{" "}
-                  {mergeMethod(data.merge.method).completion}{" "}
-                  <code>{short(data.merge.commit_oid)}</code> on{" "}
-                  <code>{branch(data.base_ref)}</code>{" "}
-                  <RelativeTime value={data.merged_at} />
-                </span>
-              ) : (
-                <span>
-                  <strong>
-                    <Author author={data.author} />
-                  </strong>{" "}
-                  opened <RelativeTime value={data.created_at} /> · merging{" "}
-                  {!data.head_ref ? (
-                    "from an unavailable source branch"
-                  ) : data.head_repository ? (
-                    <>
-                      <code>{short(data.head_oid)}</code> from{" "}
-                      <Link
-                        href={repoHref(data.head_repository, {
-                          rev: data.head_ref,
-                        })}
-                      >
-                        <code>
-                          {data.head_repository.name}:{branch(data.head_ref)}
-                        </code>
-                      </Link>
-                    </>
-                  ) : (
-                    <>
-                      <code>{short(data.head_oid)}</code> from{" "}
-                      <code>{branch(data.head_ref)}</code>
-                    </>
-                  )}{" "}
-                  into <code>{branch(data.base_ref)}</code>
-                </span>
-              )}
-              {data.head_ref && (
-                <Button
-                  type="button"
-                  variant="ghost"
-                  size="icon-sm"
-                  className="pull-copy-branch"
-                  aria-label="Copy head branch name"
-                  title={
-                    copiedBranch
-                      ? "Copied branch name"
-                      : `Copy ${branch(data.head_ref)}`
-                  }
-                  onClick={() =>
-                    void copyText(branch(data.head_ref), setCopiedBranch)
-                  }
-                >
-                  {copiedBranch ? (
-                    <CheckIcon aria-hidden="true" />
-                  ) : (
-                    <CopyIcon aria-hidden="true" />
-                  )}
-                </Button>
-              )}
-              {data.can_change_base && !repo.archived && (
-                <ChangeBase
+          <div className="pull-header-shell">
+            <div className="pull-title">
+              <div className="pull-title-row">
+                <h2>
+                  {data.title} <span className="muted">#{data.number}</span>
+                </h2>
+                <EditPullRequest
                   repo={repo}
                   pull={data}
                   csrf={csrf}
-                  theme={theme}
-                  codeThemes={codeThemes}
-                  refresh={refresh}
+                  accept={accept}
+                  compact
                 />
-              )}
+              </div>
+              <div className="pull-summary">
+                <PullBadge pull={data} />
+                {data.merge ? (
+                  <span>
+                    <strong>
+                      <Author author={data.merge.author} />
+                    </strong>{" "}
+                    {mergeMethod(data.merge.method).completion}{" "}
+                    <code>{short(data.merge.commit_oid)}</code> on{" "}
+                    <code>{branch(data.base_ref)}</code>{" "}
+                    <RelativeTime value={data.merged_at} />
+                  </span>
+                ) : (
+                  <span>
+                    <strong>
+                      <Author author={data.author} />
+                    </strong>{" "}
+                    opened <RelativeTime value={data.created_at} /> · merging{" "}
+                    {!data.head_ref ? (
+                      "from an unavailable source branch"
+                    ) : data.head_repository ? (
+                      <>
+                        <code>{short(data.head_oid)}</code> from{" "}
+                        <Link
+                          href={repoHref(data.head_repository, {
+                            rev: data.head_ref,
+                          })}
+                        >
+                          <code>
+                            {data.head_repository.name}:{branch(data.head_ref)}
+                          </code>
+                        </Link>
+                      </>
+                    ) : (
+                      <>
+                        <code>{short(data.head_oid)}</code> from{" "}
+                        <code>{branch(data.head_ref)}</code>
+                      </>
+                    )}{" "}
+                    into <code>{branch(data.base_ref)}</code>
+                  </span>
+                )}
+                {data.head_ref && (
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="icon-sm"
+                    className="pull-copy-branch"
+                    aria-label="Copy head branch name"
+                    title={
+                      copiedBranch
+                        ? "Copied branch name"
+                        : `Copy ${branch(data.head_ref)}`
+                    }
+                    onClick={() =>
+                      void copyText(branch(data.head_ref), setCopiedBranch)
+                    }
+                  >
+                    {copiedBranch ? (
+                      <CheckIcon aria-hidden="true" />
+                    ) : (
+                      <CopyIcon aria-hidden="true" />
+                    )}
+                  </Button>
+                )}
+                {data.can_change_base && !repo.archived && (
+                  <ChangeBase
+                    repo={repo}
+                    pull={data}
+                    csrf={csrf}
+                    theme={theme}
+                    codeThemes={codeThemes}
+                    refresh={refresh}
+                  />
+                )}
+              </div>
             </div>
-          </div>
-          <ConversationLockControl
-            repo={repo}
-            target={`pulls/${number}`}
-            csrf={csrf}
-            onChanged={() => setEpoch((value) => value + 1)}
-          />
-          <nav className="pull-tabs" aria-label="Pull request">
-            <Link
-              className={tab === "conversation" ? "active" : ""}
-              aria-current={tab === "conversation" ? "page" : undefined}
-              href={repoHref(repo, {
-                view: "pulls",
-                pull: String(number),
-              })}
-            >
-              <CommentIcon /> Conversation
-            </Link>
-            <Link
-              className={tab === "commits" ? "active" : ""}
-              aria-current={tab === "commits" ? "page" : undefined}
-              href={repoHref(repo, {
-                view: "pulls",
-                pull: String(number),
-                pull_tab: "commits",
-              })}
-            >
-              <GitCommitIcon /> Commits
-              {commitsCount !== undefined && (
-                <span className="pull-tab-count" aria-hidden="true">
-                  {commitsCount}
-                </span>
-              )}
-            </Link>
-            {!publicReader && (
+            <ConversationLockControl
+              repo={repo}
+              target={`pulls/${number}`}
+              csrf={csrf}
+              onChanged={() => setEpoch((value) => value + 1)}
+            />
+            <nav className="pull-tabs" aria-label="Pull request">
               <Link
-                className={tab === "checks" ? "active" : ""}
-                aria-current={tab === "checks" ? "page" : undefined}
+                className={tab === "conversation" ? "active" : ""}
+                aria-current={tab === "conversation" ? "page" : undefined}
                 href={repoHref(repo, {
                   view: "pulls",
                   pull: String(number),
-                  pull_tab: "checks",
                 })}
               >
-                <ChecklistIcon /> Checks
-                {checksCount > 0 && (
+                <CommentIcon /> Conversation
+              </Link>
+              <Link
+                className={tab === "commits" ? "active" : ""}
+                aria-current={tab === "commits" ? "page" : undefined}
+                href={repoHref(repo, {
+                  view: "pulls",
+                  pull: String(number),
+                  pull_tab: "commits",
+                })}
+              >
+                <GitCommitIcon /> Commits
+                {commitsCount !== undefined && (
                   <span className="pull-tab-count" aria-hidden="true">
-                    {checksCount}
+                    {commitsCount}
                   </span>
                 )}
               </Link>
-            )}
-            <Link
-              className={tab === "files" ? "active" : ""}
-              aria-current={tab === "files" ? "page" : undefined}
-              href={repoHref(repo, {
-                view: "pulls",
-                pull: String(number),
-                pull_tab: "files",
-              })}
-            >
-              <FileDiffIcon /> Files changed
-              {filesCount !== undefined && (
-                <span className="pull-tab-count" aria-hidden="true">
-                  {filesCount}
-                </span>
+              {!publicReader && (
+                <Link
+                  className={tab === "checks" ? "active" : ""}
+                  aria-current={tab === "checks" ? "page" : undefined}
+                  href={repoHref(repo, {
+                    view: "pulls",
+                    pull: String(number),
+                    pull_tab: "checks",
+                  })}
+                >
+                  <ChecklistIcon /> Checks
+                  {checksCount > 0 && (
+                    <span className="pull-tab-count" aria-hidden="true">
+                      {checksCount}
+                    </span>
+                  )}
+                </Link>
               )}
-            </Link>
-          </nav>
+              <Link
+                className={tab === "files" ? "active" : ""}
+                aria-current={tab === "files" ? "page" : undefined}
+                href={repoHref(repo, {
+                  view: "pulls",
+                  pull: String(number),
+                  pull_tab: "files",
+                })}
+              >
+                <FileDiffIcon /> Files changed
+                {filesCount !== undefined && (
+                  <span className="pull-tab-count" aria-hidden="true">
+                    {filesCount}
+                  </span>
+                )}
+              </Link>
+            </nav>
+          </div>
           {tab !== "checks" && !data.branches_available && (
             <div className="notice error">
               {publicReader
@@ -554,27 +579,6 @@ export function PullDetail({
             )
           ) : tab === "files" ? (
             (() => {
-              const reviewAction =
-                reviewDraft?.attempt ||
-                (data.branches_available &&
-                  data.state === "open" &&
-                  !repo.archived) ? (
-                  <ReviewChanges
-                    repo={repo}
-                    pull={data}
-                    csrf={csrf}
-                    refresh={refresh}
-                    disabled={
-                      pull.loading ||
-                      Boolean(pull.error) ||
-                      conversationLock?.lock?.can_post === false
-                    }
-                    draft={reviewDraft}
-                    onDraft={setReviewDraft}
-                    submission={reviewSubmission}
-                    pendingReview={pendingReview}
-                  />
-                ) : null;
               const pendingComments = (
                 <PendingComments
                   repo={repo}
@@ -588,7 +592,9 @@ export function PullDetail({
               return (
                 <>
                   {data.branches_available && (
-                    <PullCodeOwners repo={repo} pull={data} />
+                    <div className="pull-files-notice">
+                      <PullCodeOwners repo={repo} pull={data} />
+                    </div>
                   )}
                   {data.branches_available ? (
                     <PullReviewThreads
@@ -603,7 +609,6 @@ export function PullDetail({
                       pendingReview={pendingReview}
                       submittingReview={!!reviewDraft?.attempt}
                       suggestions={suggestions}
-                      reviewAction={reviewAction}
                       pendingComments={pendingComments}
                       onFilesCount={setFilesCount}
                       showDescriptionPanel={showDescriptionPanel}
@@ -612,19 +617,14 @@ export function PullDetail({
                       }
                     />
                   ) : (
-                    <>
-                      {reviewAction && (
-                        <div className="flex justify-end py-2">
-                          {reviewAction}
-                        </div>
-                      )}
+                    <div className="pull-files-notice">
                       {pendingComments}
                       <SuggestionCommit
                         suggestions={suggestions}
                         branch={branch(data.head_ref)}
                         onSaved={refresh}
                       />
-                    </>
+                    </div>
                   )}
                 </>
               );

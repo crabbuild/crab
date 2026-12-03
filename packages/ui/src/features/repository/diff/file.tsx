@@ -102,13 +102,13 @@ export function DiffView({
     if (!node || !target) return;
     setLoad(true);
     const previousFocus = document.activeElement;
-    node.scrollIntoView({ block: "center" });
+    node.scrollIntoView({ block: "nearest" });
     const focusAnnotation = () => {
       const annotation = node.querySelector<HTMLElement>(
         `[data-thread-number="${target.thread}"]`,
       );
       if (annotation) {
-        annotation.scrollIntoView({ block: "center" });
+        annotation.scrollIntoView({ block: "nearest" });
         if (
           document.activeElement === previousFocus ||
           document.activeElement === document.body
@@ -133,7 +133,11 @@ export function DiffView({
       setLoad(true);
       return;
     }
-    const root = node.closest(".change-diff-pane");
+    const pane = node.closest<HTMLElement>(".change-diff-pane");
+    const paneScrolls =
+      pane !== null &&
+      ["auto", "scroll"].includes(getComputedStyle(pane).overflowY);
+    const root = paneScrolls ? pane : null;
     const observer = new IntersectionObserver(
       (entries) => {
         if (!entries.some((entry) => entry.isIntersecting)) return;
