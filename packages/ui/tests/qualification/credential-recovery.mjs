@@ -221,9 +221,11 @@ try {
       const status = await response.json();
       assert.equal(status.credential_id, active.credential_id);
       assert.equal(status.state, state);
-      await expect(saved.getByRole("status")).toContainText(
-        `Original request: ${state}.`,
-      );
+      await expect(
+        saved.getByRole("status").getByText(`Original request: ${state}`, {
+          exact: true,
+        }),
+      ).toBeVisible();
     }
     await checkpoint("revoked");
     assert.equal((await inspectPeer()).state, "revoked");
