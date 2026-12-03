@@ -334,7 +334,7 @@ async fn bounded_deletion_discovery_services_late_arrivals_and_rotates_failed_ev
     let cells = h.server.cells().unwrap();
     let mut scan = audit::Scan::default();
     assert!(
-        auth.reconcile_scim_deletions(cells, &mut scan, 3)
+        auth.reconcile_scim_deletions(cells.as_ref(), &mut scan, 3)
             .await
             .unwrap()
             .sweep_complete
@@ -360,7 +360,7 @@ async fn bounded_deletion_discovery_services_late_arrivals_and_rotates_failed_ev
         .await
         .unwrap();
     let progress = auth
-        .reconcile_scim_deletions(cells, &mut scan, 3)
+        .reconcile_scim_deletions(cells.as_ref(), &mut scan, 3)
         .await
         .unwrap();
     assert_eq!(
@@ -373,7 +373,7 @@ async fn bounded_deletion_discovery_services_late_arrivals_and_rotates_failed_ev
         (3, 2, 1, false)
     );
     let progress = auth
-        .reconcile_scim_deletions(cells, &mut scan, 3)
+        .reconcile_scim_deletions(cells.as_ref(), &mut scan, 3)
         .await
         .unwrap();
     assert_eq!(
