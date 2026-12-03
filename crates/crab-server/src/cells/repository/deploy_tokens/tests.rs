@@ -277,3 +277,93 @@ async fn explicit_preparation_preserves_legacy_grants_and_reserves_negative_revi
     }
     close(node).await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn audit_maintenance_during_index_rebuild_keeps_discussion_writes_blocked() {
+    use crate::cells::repository::{
+        CreateIssue, CreateIssueInput,
+        search::index::{
+            GetSearchIndexStatus, RebuildIndex, RebuildSearchInput, RebuildSearchOutcome,
+            SearchIndexStatus,
+        },
+    };
+    let directory = tempfile::tempdir().unwrap();
+    let node = runtime::test_node(directory.path(), "127.0.0.1:8788".parse().unwrap()).await;
+    let legacy = Uuid::new_v4();
+    let queued = Uuid::new_v4();
+    for repository in [legacy, queued] {
+        node.client.initialize(repository).await.unwrap();
+    }
+    write::<Seed>(&node.client, legacy, json!({"version":0,"tokens":[]})).await;
+    assert!(matches!(
+        write::<Change>(&node.client, queued, create(0, Uuid::new_v4())).await,
+        Outcome::Saved
+    ));
+    node.client.initialize(Address::Directory).await.unwrap();
+    write::<sink::Prepare>(&node.client, Address::Directory, ()).await;
+    let event = pending(&node.client, queued).await.unwrap();
+    let ack = write::<sink::Append>(
+        &node.client,
+        Address::Directory,
+        sink::AppendInput {
+            event: event.event,
+            digest: event.digest,
+        },
+    )
+    .await;
+    for repository in [legacy, queued] {
+        assert!(matches!(
+            write::<RebuildIndex>(
+                &node.client,
+                repository,
+                RebuildSearchInput::Begin {
+                    expected: Some(repository),
+                    generation: Uuid::new_v4()
+                }
+            )
+            .await,
+            RebuildSearchOutcome::Progress {
+                status: SearchIndexStatus::Building { .. }
+            }
+        ));
+        let blocked = node
+            .client
+            .command::<CreateIssue>(
+                repository,
+                app::mutation_identity().unwrap(),
+                CreateIssueInput {
+                    metadata: Default::default(),
+                    submission_id: *Uuid::new_v4().as_bytes(),
+                    author: RepositoryAuthor {
+                        issuer: "https://issuer.test".into(),
+                        subject: "alice".into(),
+                        name: "Alice".into(),
+                    },
+                    title: "Blocked during rebuild".into(),
+                    body: String::new(),
+                },
+            )
+            .await;
+        assert!(matches!(
+            blocked,
+            Err(crate::cells::Error::IndexUnavailable)
+        ));
+    }
+    assert_eq!(
+        write::<PrepareAudit>(&node.client, legacy, ()).await,
+        AuditStatus::Ready { pending: 0 }
+    );
+    assert!(write::<Acknowledge>(&node.client, queued, ack).await);
+    assert!(pending(&node.client, queued).await.is_none());
+    for repository in [legacy, queued] {
+        assert!(matches!(
+            node.client
+                .query::<GetSearchIndexStatus>(repository, None, ())
+                .await
+                .unwrap()
+                .output,
+            SearchIndexStatus::Building { .. }
+        ));
+    }
+    close(node).await;
+}

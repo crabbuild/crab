@@ -26,7 +26,10 @@ pub(in crate::cells) fn dispatch_mutation(
         || id == issues::lifecycle::PrepareIssueLifecycle::ID
         || id == PreparePullLifecycle::ID
         || id == review_dismissals::PrepareReviewState::ID
-        || id == collaboration::submissions::preparation::Prepare::ID;
+        || id == collaboration::submissions::preparation::Prepare::ID
+        // Audit delivery/preparation touches its own ledger, never projections.
+        || id == deploy_tokens::PrepareAudit::ID
+        || id == deploy_tokens::Acknowledge::ID;
     // Check reports and Git push attribution have independent storage. They
     // can commit while the discussion index is being prepared.
     let maintenance = maintenance
