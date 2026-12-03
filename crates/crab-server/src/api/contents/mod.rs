@@ -603,12 +603,11 @@ async fn change(
         )
     };
     // Historical commitment precedes mutable HEAD/path predicates and rebuilding.
-    if let Some(intended) = &record.intended {
-        if receive::file_command_committed(&server, &principal, &repo, &record.binding, intended)
+    if let Some(intended) = &record.intended
+        && receive::file_command_committed(&server, &principal, &repo, &record.binding, intended)
             .await?
-        {
-            return Ok(result(intended));
-        }
+    {
+        return Ok(result(intended));
     }
     let cancel = server.cancellation.child_token();
     let repository = repo.open_current(&server, server.options, &cancel).await?;

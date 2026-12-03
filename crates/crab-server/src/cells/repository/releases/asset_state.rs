@@ -71,17 +71,15 @@ fn stored(context: &Transaction<'_>) -> crate::cells::Result<Option<Preparation>
         copied,
         ..
     }) = &value
-    {
-        if *version == 0
+        && (*version == 0
             || *version > MAX_NUMBER
             || *copied > MAX_NUMBER
             || after
-                .is_some_and(|(release, id)| release == 0 || release > MAX_NUMBER || id == [0; 16])
-        {
-            return Err(crate::cells::Error::Invalid(
-                "release asset preparation progress is invalid",
-            ));
-        }
+                .is_some_and(|(release, id)| release == 0 || release > MAX_NUMBER || id == [0; 16]))
+    {
+        return Err(crate::cells::Error::Invalid(
+            "release asset preparation progress is invalid",
+        ));
     }
     Ok(value)
 }

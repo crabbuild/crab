@@ -133,7 +133,7 @@ pub(crate) fn decode_asset_digest(value: &str) -> crate::cells::Result<[u8; 32]>
         }
     };
     let mut result = [0; 32];
-    for (output, pair) in result.iter_mut().zip(value.as_bytes().chunks_exact(2)) {
+    for (output, pair) in result.iter_mut().zip(value.as_bytes().as_chunks::<2>().0) {
         *output = (digit(pair[0]) << 4) | digit(pair[1]);
     }
     Ok(result)

@@ -475,10 +475,10 @@ async fn run_request(
     {
         return Err(ReceiveError::NotFound);
     }
-    if let Publication::FileCommand(file) = &input.publication {
-        if file_command_committed(server, principal, &entry, &file.binding, &file.intended).await? {
-            return Ok(vec![]);
-        }
+    if let Publication::FileCommand(file) = &input.publication
+        && file_command_committed(server, principal, &entry, &file.binding, &file.intended).await?
+    {
+        return Ok(vec![]);
     }
     let current = crate::app::membership(server, principal, &entry).await?;
     if !current.principal.can_write(entry.id) {

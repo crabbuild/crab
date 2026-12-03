@@ -632,7 +632,7 @@ async fn browser_release_publishes_and_recovers_native_git_tags() {
             .unwrap()
             .is_empty()
     );
-    crate::repository::settings::replace_lifecycle(&h.server, &repo, 0, true)
+    crate::repository::settings::replace_lifecycle(&h.server, repo, 0, true)
         .await
         .unwrap();
     assert_eq!(
@@ -668,7 +668,7 @@ async fn browser_release_publishes_and_recovers_native_git_tags() {
         delete_release(&h, &alice, csrf, 3, 1).await,
         StatusCode::FORBIDDEN
     );
-    crate::repository::settings::replace_lifecycle(&h.server, &repo, 1, false)
+    crate::repository::settings::replace_lifecycle(&h.server, repo, 1, false)
         .await
         .unwrap();
 
@@ -772,7 +772,7 @@ async fn browser_release_publishes_and_recovers_native_git_tags() {
         h.json(&format!("{RELEASES}?query=REVIEWED"), &bob).await["items"][0]["number"],
         4
     );
-    let cell = crate::app::repository_cell(&h.server, &repo).unwrap();
+    let cell = crate::app::repository_cell(&h.server, repo).unwrap();
     let pending = cell
         .client
         .query::<crate::cells::repository::collaboration::mentions::Pending>(&cell.target, None, ())
