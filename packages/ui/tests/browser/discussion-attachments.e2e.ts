@@ -1,3 +1,4 @@
+import { mockDiscussionCreation } from "./discussion-creation-fixture";
 import { expect, test, type Locator } from "@playwright/test";
 import { mockPullRequest } from "./pulls/fixture";
 
@@ -295,4 +296,150 @@ test("a ready attachment cannot replace edited text that no longer contains its 
     page.getByRole("alert").filter({ hasText: "original placeholder changed" }),
   ).toBeVisible();
   await expect(editor).toHaveValue("Newer authored text");
+});
+
+test("new creation waits for owned uploads without freezing an attempt, then submits the same draft", async ({
+  page,
+}) => {
+  const state = await mockDiscussionCreation(page, "issues", "none");
+  let finish = () => {};
+  let received = false;
+  await page.route("**/discussion-attachments?*", async (route) => {
+    const url = new URL(route.request().url());
+    received = true;
+    await new Promise<void>((resolve) => {
+      finish = resolve;
+    });
+    await route.fulfill({
+      json: {
+        url: `/api/discussion-attachments/00000000-0000-4000-8000-000000000099/${url.searchParams.get("id")}`,
+        name: "notes.txt",
+        inline: false,
+      },
+    });
+  });
+  await page.goto("/team/project/issues/new");
+  await page
+    .getByRole("textbox", { name: "Title", exact: true })
+    .fill("Deferred issue");
+  const editor = page.getByRole("textbox", {
+    name: "Description",
+    exact: true,
+  });
+  await editor.fill("Original authored text");
+  const picker = page.waitForEvent("filechooser");
+  await page.getByRole("button", { name: "Attach files", exact: true }).click();
+  await (
+    await picker
+  ).setFiles({
+    name: "notes.txt",
+    mimeType: "text/plain",
+    buffer: Buffer.from("notes"),
+  });
+  await expect.poll(() => received).toBe(true);
+  await page.getByRole("button", { name: "Create issue", exact: true }).click();
+  await expect(
+    page
+      .getByRole("alert")
+      .filter({ hasText: "Wait for attachments to finish" }),
+  ).toBeVisible();
+  expect(state.writes).toHaveLength(0);
+  await expect(editor).toBeEditable();
+  const saved = await page.evaluate(
+    () =>
+      Object.entries(sessionStorage).find(([key]) =>
+        key.startsWith("crab.discussions.creation."),
+      )?.[1],
+  );
+  expect(JSON.parse(saved!).attempt).toBeUndefined();
+  finish();
+  await expect(editor).toHaveValue(
+    /Original authored text.*\[notes\.txt\]\(\/api\/discussion-attachments/s,
+  );
+  await page.getByRole("button", { name: "Create issue", exact: true }).click();
+  await expect.poll(() => state.writes.length).toBe(1);
+  expect(state.writes[0].body).not.toContain("?uploading");
+});
+
+test("Create more retires an old upload even if its exact placeholder is copied into the same editor", async ({
+  page,
+}) => {
+  const state = await mockDiscussionCreation(page, "issues", "none");
+  let finish = () => {};
+  let received = false;
+  let replied = false;
+  await page.route("**/discussion-attachments?*", async (route) => {
+    const url = new URL(route.request().url());
+    received = true;
+    await new Promise<void>((resolve) => {
+      finish = resolve;
+    });
+    await route.fulfill({
+      json: {
+        url: `/api/discussion-attachments/00000000-0000-4000-8000-000000000099/${url.searchParams.get("id")}`,
+        name: "notes.txt",
+        inline: false,
+      },
+    });
+    replied = true;
+  });
+  await page.goto("/team/project/pull/1");
+  await page.getByRole("button", { name: "Create new", exact: true }).click();
+  await page.getByRole("menuitem", { name: "New issue", exact: true }).click();
+  const chooser = page.getByRole("dialog", { name: "New issue", exact: true });
+  if (await chooser.isVisible())
+    await chooser.getByRole("button", { name: /team \/ project/ }).click();
+  const modal = page.getByRole("dialog", {
+    name: "Create new issue in team/project",
+  });
+  const editor = modal.getByRole("textbox", {
+    name: "Add a description",
+    exact: true,
+  });
+  await editor.evaluate((element) => {
+    element.dataset.attachmentOwner = "original-mounted-editor";
+  });
+  await modal.getByRole("textbox", { name: /Add a title/ }).fill("First issue");
+  await modal.getByLabel("Create more", { exact: true }).check();
+  const picker = page.waitForEvent("filechooser");
+  await modal
+    .getByRole("button", { name: "Attach files", exact: true })
+    .click();
+  await (
+    await picker
+  ).setFiles({
+    name: "notes.txt",
+    mimeType: "text/plain",
+    buffer: Buffer.from("notes"),
+  });
+  await expect.poll(() => received).toBe(true);
+  const placeholder = await editor.inputValue();
+  expect(placeholder).toContain("?uploading");
+  await editor.fill("First issue without this upload");
+  await modal.getByRole("button", { name: /^Create/ }).click();
+  await expect.poll(() => state.writes.length).toBe(1);
+  await expect(modal.getByRole("textbox", { name: /Add a title/ })).toHaveValue(
+    "",
+  );
+  await expect(editor).toHaveAttribute(
+    "data-attachment-owner",
+    "original-mounted-editor",
+  );
+  await editor.fill(placeholder);
+  finish();
+  await expect.poll(() => replied).toBe(true);
+  await page.evaluate(
+    () => new Promise((resolve) => requestAnimationFrame(resolve)),
+  );
+  await expect(editor).toHaveValue(placeholder);
+  const raw = await page.evaluate(
+    () =>
+      Object.entries(sessionStorage).find(([key]) =>
+        key.startsWith("crab.discussions.creation."),
+      )?.[1],
+  );
+  expect(JSON.parse(raw!).attachments ?? []).toEqual([]);
+  await expect(
+    modal.getByRole("list", { name: "Attachment uploads" }),
+  ).toHaveCount(0);
 });

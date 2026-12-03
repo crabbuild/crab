@@ -128,6 +128,17 @@ export function useCreateSubmission<
   }
   async function submit(input: Input) {
     if (busy.current || record.completed) return;
+    if (
+      !current.current.attempt &&
+      current.current.attachments?.some((item) =>
+        input.body.includes(item.placeholder),
+      )
+    ) {
+      setValidation(
+        "Wait for attachments to finish, recover the original uploads or remove their placeholders before creating this discussion. No creation request was sent.",
+      );
+      return;
+    }
     const next = current.current.attempt ?? {
       ...input,
       request_id: crypto.randomUUID(),

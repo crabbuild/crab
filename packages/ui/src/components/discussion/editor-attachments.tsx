@@ -53,11 +53,35 @@ export function useEditorAttachments(
       setError(undefined);
     },
   });
+  function owns(upload: AttachmentIntent) {
+    return manifest.current.some(
+      (item) =>
+        item.id === upload.id &&
+        item.placeholder === upload.placeholder &&
+        item.name === upload.name &&
+        item.content_type === upload.content_type &&
+        item.size === upload.size &&
+        item.sha256 === upload.sha256,
+    );
+  }
   useLayoutEffect(() => {
     draft.current = { value, onChange };
     savedDraft.current = recovery;
     manifest.current = recovery?.items ?? manifest.current;
-  }, [value, onChange, recovery]);
+    // A reset may retain copied text in the same mounted editor. Only the
+    // actual current manifest owns callbacks, never a matching HTML/body string.
+    for (const item of uploads)
+      if (!owns(item)) transfers.current.get(item.id)?.abort();
+    const retained = uploads.filter(owns);
+    for (const item of restored())
+      if (!retained.some((upload) => upload.id === item.id))
+        retained.push(item);
+    if (
+      retained.length !== uploads.length ||
+      retained.some((item, index) => item !== uploads[index])
+    )
+      setUploads(retained);
+  }, [value, onChange, recovery, uploads]);
   useEffect(() => {
     const current = transfers.current;
     return () => {
@@ -86,6 +110,10 @@ export function useEditorAttachments(
       ),
     );
     try {
+      if (!owns(upload))
+        throw new Error(
+          "This upload no longer belongs to the current draft manifest. No retry was sent.",
+        );
       if (!draft.current.value.includes(upload.placeholder))
         throw new Error(
           "The original upload placeholder changed. Its retained request was not replayed.",
@@ -129,6 +157,10 @@ export function useEditorAttachments(
         throw new Error("Attachment response changed the upload URL");
       if (!lifetime.current()) return;
       const text = draft.current.value;
+      if (!owns(upload))
+        throw new Error(
+          "The original upload was retired from this draft. Its reply cannot change the current draft.",
+        );
       if (!text.includes(upload.placeholder))
         throw new Error(
           "The file is ready, but its original placeholder changed. The retained request was not applied to another draft.",
