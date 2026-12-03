@@ -159,6 +159,12 @@ impl Mutation for Prepare {
             let release = result_u64_from_row(row, 0)?;
             let id = <[u8; 16]>::try_from(result_blob(row, 1)?)
                 .map_err(|_| crate::cells::Error::Invalid("release asset request ID is invalid"))?;
+            validate_number(release)?;
+            if id == [0; 16] {
+                return Err(crate::cells::Error::Invalid(
+                    "release asset request ID is invalid",
+                ));
+            }
             prepare_row(context, phase, release, id)?;
             cursor = Some((release, id));
         }
