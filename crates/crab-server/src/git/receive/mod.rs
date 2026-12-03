@@ -1164,5 +1164,5 @@ async fn publish_ref(
 mod tests;
 #[cfg(test)]
 pub(crate) use tests::{
-    fault_plan_intent, fault_plan_receipt, hold_policy_lease, reject_plan_marker,
+    fault_plan_intent, fault_plan_receipt, hold_policy_lease, reject_plan_commit,
 };

@@ -315,14 +315,23 @@ async fn ordinary_pointer_text_is_literal_but_managed_attribute_intent_is_refuse
         .await
         .unwrap();
     let preview = h
-        .json(
-            &format!(
-                "/api/repos/team/private/file-preview?rev={}&path_hex=7265706f72742e747874",
-                published["commit"].as_str().unwrap()
-            ),
-            &cookie,
-        )
-        .await;
+        .http
+        .get(format!(
+            "{}/api/repos/team/private/file-preview?rev={}&path_hex=7265706f72742e747874",
+            h.origin,
+            published["commit"].as_str().unwrap()
+        ))
+        .header(reqwest::header::COOKIE, &cookie)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    assert_eq!(
+        preview.headers()[reqwest::header::CACHE_CONTROL],
+        "private, no-cache"
+    );
+    let preview: Value = preview.json().await.unwrap();
     assert_eq!(preview["preview"]["text"], pointer);
     let refused = h.write(Method::POST,path,&cookie,json!({"request_id":uuid::Uuid::new_v4(),"branch":EDIT_REF,"expected_head":published["commit"],"path_hex":"646174612e6e6174697665","content":pointer,"message":"Cannot claim native authority from ordinary text"})).await;
     assert!(!refused.status().is_success());
@@ -339,18 +348,18 @@ async fn attempted_file_plan_without_commit_stays_uncertain_after_storage_recove
     use crate::tests::http::Harness;
     use reqwest::Method;
     use serde_json::json;
-    let (store, reject_marker) = crate::git::receive::reject_plan_marker();
+    let (store, reject_commit) = crate::git::receive::reject_plan_commit();
     let h = Harness::new_with_store(false, false, store).await;
     let (cookie, head, _directory) = seed_files(&h).await;
     let repo = &h.server.repositories.values()[0];
     let before = plan_locations(repo).await;
     let body = json!({"request_id":uuid::Uuid::new_v4(),"branch":EDIT_REF,"expected_head":head,"path_hex":"756e6365727461696e2e747874","content":"Never ACK\n","message":"Uncertain original"});
-    reject_marker(true);
+    reject_commit(true);
     let path = "/api/repos/team/private/contents";
     let first = h.write(Method::POST, path, &cookie, body.clone()).await;
     assert!(!first.status().is_success());
     assert!(!first.headers().contains_key("x-crab-write-outcome"));
-    reject_marker(false);
+    reject_commit(false);
     let plans = plan_locations(repo).await;
     assert_eq!(
         plans

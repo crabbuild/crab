@@ -4,6 +4,7 @@ use crate::tests::server as fixtures;
 use axum::body::Body;
 use axum::extract::Request;
 use axum::http::StatusCode;
+use crab_metadata::capsule_protocol::{CapsuleTransactionRecord, CapsuleTransactionStatus};
 use crab_remote_git::RepositoryIdentity;
 use crab_remote_git::RepositoryOptions;
 use crab_storage::Store;
@@ -28,7 +29,7 @@ enum Fault {
     LostMarkerReply,
     LostMarkerReadback,
     RejectedMarker,
-    ArmedRejectedMarker,
+    RejectedPlanCommit,
     CancelAfterHead,
     CancelAfterMarker,
     ReadinessAfterMarker,
@@ -112,7 +113,7 @@ pub(crate) fn fault_plan_receipt() -> (Store, impl Fn(bool)) {
     })
 }
 
-pub(crate) fn reject_plan_marker() -> (Store, impl Fn(bool)) {
+pub(crate) fn reject_plan_commit() -> (Store, impl Fn(bool)) {
     let backing = Arc::new(FaultStore {
         inner: Arc::new(object_store::memory::InMemory::new()),
         marker_prefix: String::new(),
@@ -121,7 +122,7 @@ pub(crate) fn reject_plan_marker() -> (Store, impl Fn(bool)) {
         committed: AtomicBool::new(false),
         fail_plan_io: AtomicBool::new(false),
         cancel: CancellationToken::new(),
-        fault: Fault::ArmedRejectedMarker,
+        fault: Fault::RejectedPlanCommit,
     });
     let store = Store::with_retry(
         backing.clone(),
@@ -211,11 +212,16 @@ impl ObjectStore for FaultStore {
         } else {
             location.as_ref().starts_with(&self.marker_prefix)
         };
-        if marker
-            && (matches!(self.fault, Fault::RejectedMarker)
-                || (matches!(self.fault, Fault::ArmedRejectedMarker)
-                    && self.fail_plan_io.load(Ordering::SeqCst)))
+        // Reject the coordinator's commit CAS before either record can prove commitment.
+        if matches!(self.fault, Fault::RejectedPlanCommit)
+            && self.fail_plan_io.load(Ordering::SeqCst)
+            && location.as_ref().contains("/v2/transactions/records/")
+            && CapsuleTransactionRecord::decode(&bytes::Bytes::from(payload.clone()))
+                .is_ok_and(|record| record.status() == CapsuleTransactionStatus::Committed)
         {
+            return Err(disconnected());
+        }
+        if marker && matches!(self.fault, Fault::RejectedMarker) {
             return Err(disconnected());
         }
         let result = self.inner.put_opts(location, payload, options).await?;
