@@ -2824,6 +2824,7 @@ html:has(.change-workspace-full) {
   display: grid;
   grid-template-columns: 280px minmax(0, 1fr);
   min-height: 420px;
+  margin-top: --spacing(5);
   overflow: hidden;
   border: 1px solid var(--border);
   border-radius: var(--radius);
