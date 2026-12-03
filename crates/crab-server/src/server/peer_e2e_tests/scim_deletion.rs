@@ -17,6 +17,10 @@ async fn rustfs_scim_user_deletion_survives_restart_and_exports_once() {
     let outcome=std::panic::AssertUnwindSafe(async {
         run(fixture.command(replica).args(["cells","initialize-directory"])).await;
         fixture.prepare_account_audit(replica).await;
+        run(fixture.command(replica).args(["accounts","prepare-credentials"])).await;
+        // A configured but never-written issuer is canonically Ready; the
+        // preflight must not require initializing a source merely to inspect it.
+        run(fixture.command(replica).arg("team-preflight")).await;
         let active=provision(client,origin,"delete-active").await;
         let inactive=provision(client,origin,"delete-inactive").await;
         scim_response(client.patch(format!("{origin}/scim/v2/Users/{inactive}"))

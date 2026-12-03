@@ -739,7 +739,9 @@ finishes; recreating the same resource UUID waits for the previous exact audit A
 
 Stop old provisioning writers and back up the whole root plus external keys,
 then run `provisioning status` and `provisioning prepare` through private mTLS
-management before enabling format2 writers. Preparation alone reads format1,
+management before enabling format2 writers. `team-preflight` requires this issuer
+readiness when `auth.scim_token_file` is configured; a fresh empty issuer is Ready
+without creating source state. Preparation alone reads format1,
 preserves captured work, consent, counters and evidence, and adds empty audit
 slots without historical events. Unreservable source bytes or resource versions
 require operator review; serving does not decode the old format.

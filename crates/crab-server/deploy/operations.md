@@ -160,7 +160,10 @@ Missing/mismatched/expired pairs remain denied. Strict serving reads never decod
 legacy credentials. This explicit upgrade applies to native, container and
 Kubernetes installations; bootstrap/health readiness alone is not preparation.
 New human session/Git issuance and provider logout effects require completed
-source preparation. `team-preflight` checks source and sink readiness. Keep public
+source preparation. `team-preflight` checks source and sink readiness, including
+the issuer Snapshot when `auth.scim_token_file` is configured. Stop old
+provisioning writers and run `provisioning prepare` for the format2 upgrade; a
+never-written issuer needs no initialization. Keep public
 ingress closed until these explicit private commands finish. Local-trust containers
 have no human authentication to prepare; entrypoint does not migrate existing
 authentication state automatically.

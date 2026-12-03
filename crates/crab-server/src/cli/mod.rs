@@ -738,6 +738,19 @@ async fn team_preflight(config: &crab_server::Config) -> crab_server::Result<()>
             ));
         }
     }
+    if config
+        .auth
+        .as_ref()
+        .is_some_and(|auth| auth.scim_token_file.is_some())
+    {
+        let provisioning: serde_json::Value =
+            serde_json::from_slice(&management_body(config, "/internal/provisioning").await?)?;
+        if provisioning["ready"] != true {
+            return Err(crab_server::Error::TeamPreflight(
+                "SCIM issuer source is not prepared. Stop old provisioning writers, back up the root and external keys, then run provisioning prepare before public ingress",
+            ));
+        }
+    }
     let sink: serde_json::Value =
         serde_json::from_slice(&management_body(config, "/internal/security-audit").await?)?;
     if sink["state"] != "ready" {
