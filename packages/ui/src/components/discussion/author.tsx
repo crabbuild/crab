@@ -7,6 +7,12 @@ export interface DiscussionAuthor {
   profile: Pick<ActorProfile, "id" | "handle" | "name" | "avatar"> | null;
 }
 
+export function sameAuthor(a: DiscussionAuthor, b: DiscussionAuthor): boolean {
+  if (a.profile && b.profile) return a.profile.id === b.profile.id;
+  if (a.profile || b.profile) return false;
+  return a.name === b.name;
+}
+
 export function Author({
   author,
   showAvatar = false,

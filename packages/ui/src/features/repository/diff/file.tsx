@@ -32,6 +32,7 @@ import type {
   InlineDiffThread,
 } from "./model";
 import { RepositoryMarkdown } from "../files/markdown";
+import { commentedLinesCss } from "./highlights";
 import { diffIgnoringWhitespace } from "./whitespace";
 
 type DiffAnnotation =
@@ -158,6 +159,35 @@ export function DiffView({
           })
         : endpoint(repo, "diff", { rev, base, path_hex: change.path_hex }),
   );
+  const fileThreads = useMemo(
+    () =>
+      (review?.threads ?? []).filter(
+        (thread) =>
+          thread.path_hex === change.path_hex &&
+          !thread.outdated &&
+          !thread.vanished,
+      ),
+    [change.path_hex, review?.threads],
+  );
+  const fileSelections = useMemo(
+    () =>
+      (review?.selections ?? []).filter(
+        (selection) => selection.pathHex === change.path_hex,
+      ),
+    [change.path_hex, review?.selections],
+  );
+  const commentHighlightCss = useMemo(
+    () =>
+      review
+        ? commentedLinesCss({
+            threads: fileThreads,
+            selections: fileSelections,
+            layout,
+            targetThread: target?.thread,
+          })
+        : undefined,
+    [fileSelections, fileThreads, layout, review, target?.thread],
+  );
   const options = useMemo(
     () => ({
       theme: codeThemes,
@@ -167,6 +197,7 @@ export function DiffView({
       disableFileHeader: true,
       preferredHighlighter: "highlights" as const,
       onPostRender: enableCodeKeyboardScroll,
+      ...(commentHighlightCss ? { unsafeCSS: commentHighlightCss } : {}),
       ...(review
         ? {
             enableLineSelection: true,
@@ -175,7 +206,7 @@ export function DiffView({
           }
         : {}),
     }),
-    [change, codeThemes, layout, review, theme],
+    [change, codeThemes, commentHighlightCss, layout, review, theme],
   );
   const files = useMemo(() => {
     const data = state.data;
@@ -231,33 +262,22 @@ export function DiffView({
     kind: "Blob",
   });
   const lineAnnotations = useMemo<DiffLineAnnotation<DiffAnnotation>[]>(() => {
-    const threads = (review?.threads ?? [])
-      .filter(
-        (thread) =>
-          thread.path_hex === change.path_hex &&
-          !thread.outdated &&
-          !thread.vanished,
-      )
-      .map((thread) => ({
-        side:
-          thread.side === "old"
-            ? ("deletions" as const)
-            : ("additions" as const),
-        lineNumber: thread.end_line,
-        metadata: { kind: "thread" as const, thread },
-      }));
-    const selections = (review?.selections ?? [])
-      .filter((selection) => selection.pathHex === change.path_hex)
-      .map((selection) => ({
-        side:
-          selection.side === "old"
-            ? ("deletions" as const)
-            : ("additions" as const),
-        lineNumber: selection.end,
-        metadata: { kind: "selection" as const, selection },
-      }));
+    const threads = fileThreads.map((thread) => ({
+      side:
+        thread.side === "old" ? ("deletions" as const) : ("additions" as const),
+      lineNumber: thread.end_line,
+      metadata: { kind: "thread" as const, thread },
+    }));
+    const selections = fileSelections.map((selection) => ({
+      side:
+        selection.side === "old"
+          ? ("deletions" as const)
+          : ("additions" as const),
+      lineNumber: selection.end,
+      metadata: { kind: "selection" as const, selection },
+    }));
     return [...threads, ...selections];
-  }, [change.path_hex, review?.selections, review?.threads]);
+  }, [fileSelections, fileThreads]);
   const complete =
     !state.data?.old?.text_truncated && !state.data?.new?.text_truncated;
   const filteredDiff = useMemo(
