@@ -38,6 +38,11 @@ import {
 import type { FilePreview } from "@/lib/contracts";
 import { Result } from "@/components/request/result";
 
+function fileSize(bytes: number) {
+  if (bytes < 1024) return `${bytes} B`;
+  return `${(bytes / 1024).toFixed(bytes < 10 * 1024 ? 1 : 0)} KB`;
+}
+
 type BaseProps = {
   repo: Repository;
   branch: string;

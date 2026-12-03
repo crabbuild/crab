@@ -223,16 +223,12 @@ export function FileCommandsProvider({
             : null),
         unsent: !!saved.intent && saved.raw === null,
         reload: () => {
-          try {
-            const next = load(account);
-            if (next.intent || next.raw || next.error || !original.current) {
-              original.current = next.intent;
-              setSaved(next);
-            } else setSaved((old) => ({ ...old, error: undefined }));
-            mutation.reset();
-          } catch {
-            /* load retains the exact unreadable record. */
-          }
+          const next = load(account);
+          if (next.intent || next.raw || next.error || !original.current) {
+            original.current = next.intent;
+            setSaved(next);
+          } else setSaved((old) => ({ ...old, error: undefined }));
+          mutation.reset();
         },
         discard: (raw) => {
           if (!account || busy.current) return;
@@ -295,6 +291,16 @@ export function FileCommandsProvider({
             return Promise.resolve(undefined);
           return run(async (signal, current) => {
             const request = { ...body, request_id: crypto.randomUUID() };
+            if (
+              !files.length ||
+              files.length > 100 ||
+              files.some(({ file }) => file.size > 900 * 1024) ||
+              files.reduce((sum, { file }) => sum + file.size, 0) >
+                4 * 1024 * 1024
+            )
+              throw new Error(
+                "Choose 1–100 files, each at most 900 KB and at most 4 MB in total.",
+              );
             const manifest = [];
             const rows = [];
             for (const { file, path_hex } of files) {

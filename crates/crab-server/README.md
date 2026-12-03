@@ -137,8 +137,16 @@ Stop old writers and back up the full root/external keys before running private
 `cells prepare-file-commands --owner OWNER --name NAME` on existing repositories.
 New Cells initialize the metadata directly. Preparation creates no historical file
 receipts; tagged clients without request UUIDs must refresh after coordinated UI
-upgrade. The native/server tests are authored but unrun; UI journal integration,
-real process/browser recovery and repository-GC qualification remain open.
+upgrade.
+
+The account-bound tab journal retains exact text commands and compact upload
+manifests; binary bytes stay in memory. Upload recovery requires reselecting the
+original files and verifying their names, sizes, SHA256 and reconstructed wire
+identity before HTTP. Reload never retries automatically. Storage failure blocks
+HTTP and keeps an exportable volatile copy; access failures retain the original.
+The UI typecheck, five journal units, seven focused mock browser checks and normal
+production build passed. Native/server and real-process Chromium regressions are
+authored but unrun; actual RustFS/process and repository-GC qualification remain open.
 
 ## Browser navigation
 

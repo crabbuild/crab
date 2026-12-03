@@ -311,6 +311,7 @@ test.beforeEach(async ({ page }) => {
     }
     if (url.pathname.endsWith("/uploads")) {
       const body = route.request().postDataJSON() as {
+        request_id: string;
         branch: string;
         expected_head: string;
         files: { path_hex: string; content_base64: string }[];
@@ -318,6 +319,7 @@ test.beforeEach(async ({ page }) => {
       };
       expect(route.request().method()).toBe("POST");
       expect(body).toEqual({
+        request_id: expect.any(String),
         branch: "refs/heads/main",
         expected_head: oid,
         files: [
@@ -337,6 +339,8 @@ test.beforeEach(async ({ page }) => {
       return route.fulfill({
         status: 201,
         json: {
+          request_id: body.request_id,
+          repository_id: "00000000-0000-4000-8000-000000000099",
           branch: "refs/heads/main",
           commit: currentHead,
           paths_hex: body.files.map((file) => file.path_hex),
@@ -345,6 +349,7 @@ test.beforeEach(async ({ page }) => {
     }
     if (url.pathname.endsWith("/contents")) {
       const body = route.request().postDataJSON() as {
+        request_id: string;
         branch: string;
         expected_head: string;
         new_branch?: string;
@@ -357,6 +362,7 @@ test.beforeEach(async ({ page }) => {
       if (body.new_branch) {
         expect(method).toBe("PATCH");
         expect(body).toEqual({
+          request_id: expect.any(String),
           branch: "refs/heads/main",
           expected_head: oid,
           new_branch: "docs/readme-review",
@@ -370,6 +376,8 @@ test.beforeEach(async ({ page }) => {
         return route.fulfill({
           status: 200,
           json: {
+            request_id: body.request_id,
+            repository_id: "00000000-0000-4000-8000-000000000099",
             branch: createdBranch,
             commit: createdBranchHead,
             path_hex: body.path_hex,
@@ -378,6 +386,7 @@ test.beforeEach(async ({ page }) => {
       }
       if (method === "POST") {
         expect(body).toEqual({
+          request_id: expect.any(String),
           branch: "refs/heads/main",
           expected_head: oid,
           path_hex: pathHex("NEW.md"),
@@ -387,6 +396,7 @@ test.beforeEach(async ({ page }) => {
         created = true;
       } else if (method === "PATCH") {
         expect(body).toEqual({
+          request_id: expect.any(String),
           branch: "refs/heads/main",
           expected_head: oid,
           expected_blob: oid,
@@ -400,6 +410,7 @@ test.beforeEach(async ({ page }) => {
       } else {
         expect(method).toBe("DELETE");
         expect(body).toEqual({
+          request_id: expect.any(String),
           branch: "refs/heads/main",
           expected_head: "e".repeat(40),
           expected_blob: "f".repeat(40),
@@ -412,6 +423,8 @@ test.beforeEach(async ({ page }) => {
       return route.fulfill({
         status: method === "POST" ? 201 : 200,
         json: {
+          request_id: body.request_id,
+          repository_id: "00000000-0000-4000-8000-000000000099",
           branch: "refs/heads/main",
           commit: currentHead,
           path_hex: body.path_hex,
@@ -3657,6 +3670,7 @@ test("inline file creation keeps editor settings and drafts through preview and 
     async (route) => {
       if (route.request().method() !== "POST") return route.fallback();
       expect(route.request().postDataJSON()).toEqual({
+        request_id: expect.any(String),
         branch: "refs/heads/main",
         expected_head: oid,
         path_hex: pathHex("src/guide.md"),
@@ -5588,4 +5602,188 @@ test("a delayed branch creation cannot navigate a surviving repository view afte
     page.getByRole("button", { name: /^Switch branches or tags/ }),
   ).toHaveText("main");
   expect(effects).toBe(1);
+});
+
+test("file command retains original bytes after lost reply and reload without automatic replay", async ({
+  page,
+}) => {
+  const requests: string[] = [];
+  const result = "7".repeat(40);
+  await page.route(
+    (url) => url.pathname.endsWith("/contents"),
+    async (route) => {
+      if (route.request().method() !== "POST") return route.fallback();
+      requests.push(route.request().postData()!);
+      if (requests.length === 1) return route.abort("failed");
+      if (requests.length === 2)
+        return route.fulfill({
+          status: 404,
+          json: { error: { message: "Repository not found" } },
+        });
+      const body = route.request().postDataJSON();
+      await route.fulfill({
+        status: 201,
+        json: {
+          request_id: body.request_id,
+          repository_id: "00000000-0000-4000-8000-000000000099",
+          branch: body.branch,
+          commit: result,
+          path_hex: body.path_hex,
+        },
+      });
+    },
+  );
+  await page.goto("/team/project/new/main");
+  await page.getByLabel("File name", { exact: true }).fill("retained.md");
+  await page
+    .getByLabel("File content", { exact: true })
+    .fill("Exact original content\n");
+  await page
+    .getByRole("button", { name: "Commit changes…", exact: true })
+    .click();
+  await page
+    .getByRole("dialog")
+    .getByRole("button", { name: "Commit changes", exact: true })
+    .click();
+  const recovery = page.getByRole("region", {
+    name: "Saved file command",
+    exact: true,
+  });
+  await expect(
+    recovery.getByRole("button", { name: "Retry original file command" }),
+  ).toBeEnabled();
+  expect(requests).toHaveLength(1);
+  await page.reload();
+  await expect(recovery).toBeVisible();
+  expect(requests).toHaveLength(1);
+  await recovery
+    .getByRole("button", { name: "Retry original file command" })
+    .click();
+  await expect(recovery.getByRole("alert")).toContainText(
+    "Repository not found",
+  );
+  const exported = await recovery
+    .getByRole("link", { name: "Export file command" })
+    .getAttribute("href");
+  expect(decodeURIComponent(exported!)).toContain("Exact original content");
+  await expect(
+    recovery.getByRole("button", { name: "Retry original file command" }),
+  ).toBeEnabled();
+  await recovery
+    .getByRole("button", { name: "Retry original file command" })
+    .click();
+  await expect(recovery.getByRole("status")).toContainText(result);
+  expect(requests).toEqual([requests[0], requests[0], requests[0]]);
+});
+
+test("file checkpoint failure prevents HTTP and preserves exportable input", async ({
+  page,
+}) => {
+  let writes = 0;
+  await page.addInitScript(() => {
+    const original = Storage.prototype.setItem;
+    Storage.prototype.setItem = function (key, value) {
+      if (key.startsWith("crab.files.submission"))
+        throw new DOMException("full", "QuotaExceededError");
+      return original.call(this, key, value);
+    };
+  });
+  await page.route(
+    (url) => url.pathname.endsWith("/contents"),
+    async (route) => {
+      if (route.request().method() === "POST") writes++;
+      await route.abort();
+    },
+  );
+  await page.goto("/team/project/new/main");
+  await page.getByLabel("File name", { exact: true }).fill("retained.md");
+  await page
+    .getByLabel("File content", { exact: true })
+    .fill("Keep unsent input");
+  await page
+    .getByRole("button", { name: "Commit changes…", exact: true })
+    .click();
+  await page
+    .getByRole("dialog")
+    .getByRole("button", { name: "Commit changes", exact: true })
+    .click();
+  const recovery = page.getByRole("region", {
+    name: "Saved file command",
+    exact: true,
+  });
+  await expect(recovery).toContainText("No file request was sent");
+  const href = await recovery
+    .getByRole("link", { name: "Export file command" })
+    .getAttribute("href");
+  expect(decodeURIComponent(href!)).toContain("Keep unsent input");
+  expect(writes).toBe(0);
+});
+
+test("file upload recovery verifies original bytes before exact resend", async ({
+  page,
+}) => {
+  const requests: string[] = [];
+  await page.route(
+    (url) => url.pathname.endsWith("/uploads"),
+    async (route) => {
+      requests.push(route.request().postData()!);
+      if (requests.length === 1) return route.abort("failed");
+      const body = route.request().postDataJSON();
+      await route.fulfill({
+        status: 201,
+        json: {
+          request_id: body.request_id,
+          repository_id: "00000000-0000-4000-8000-000000000099",
+          branch: body.branch,
+          commit: "8".repeat(40),
+          paths_hex: body.files.map((f: { path_hex: string }) => f.path_hex),
+        },
+      });
+    },
+  );
+  await page.goto("/team/project/upload/main");
+  const original = {
+    name: "notes.txt",
+    mimeType: "text/plain",
+    buffer: Buffer.from("original\n"),
+  };
+  await page.getByLabel("Choose files to upload").setInputFiles(original);
+  await page.getByLabel("Commit message").fill("Retain upload");
+  await page
+    .getByRole("button", { name: "Commit changes", exact: true })
+    .click();
+  const recovery = page.getByRole("region", {
+    name: "Saved file command",
+    exact: true,
+  });
+  await expect(
+    recovery.getByRole("button", { name: "Retry original file command" }),
+  ).toBeEnabled();
+  const stored = await page.evaluate(
+    () =>
+      Object.entries(sessionStorage).find(([k]) =>
+        k.startsWith("crab.files.submission"),
+      )?.[1],
+  );
+  expect(stored).not.toContain("content_base64");
+  expect(stored).not.toContain("original\\n");
+  await page.reload();
+  await expect(recovery).toBeVisible();
+  expect(requests).toHaveLength(1);
+  await recovery
+    .getByLabel("Reselect original upload files")
+    .setInputFiles({ ...original, buffer: Buffer.from("different") });
+  await recovery
+    .getByRole("button", { name: "Retry original file command" })
+    .click();
+  await expect(recovery.getByRole("alert")).toContainText("differ");
+  expect(requests).toHaveLength(1);
+  await recovery
+    .getByLabel("Reselect original upload files")
+    .setInputFiles(original);
+  await recovery
+    .getByRole("button", { name: "Retry original file command" })
+    .click();
+  await expect(recovery.getByRole("status")).toContainText("8".repeat(40));
+  expect(requests).toEqual([requests[0], requests[0]]);
 });

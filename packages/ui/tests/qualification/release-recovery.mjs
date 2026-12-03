@@ -185,8 +185,9 @@ try {
     assert.equal(recovered.target_oid, head);
     assert.equal(recovered.draft, draft);
     assert.equal(requests.length, before + 2);
+    await expect(recovery.getByRole("status")).toContainText("Confirmed");
     await expect(recovery.getByRole("status")).toContainText(
-      `Release #${committed.number} (${tag}) was confirmed.`,
+      `Release #${committed.number} · ${tag}`,
     );
     await expect(
       recovery.getByRole("button", {
