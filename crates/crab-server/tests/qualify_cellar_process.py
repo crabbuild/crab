@@ -834,12 +834,14 @@ with open(run / "commands.log", "w") as log:
             release_path = f"{repo_path}/releases/{release['number']}"
             asset_id = str(uuid.uuid4())
             payload = b"Crab release restore qualification\x00\xff"
+            asset_sha256 = hashlib.sha256(payload).hexdigest()
             release = request(release_path + "/assets?" + urllib.parse.urlencode({
                 "request_id": asset_id, "name": "restore-proof.bin", "version": release["version"],
+                "size": len(payload), "sha256": asset_sha256,
             }), payload)
             asset_path = f"{release_path}/assets/{asset_id}"
             asset = release["assets"][0]
-            assert asset["id"] == asset_id and asset["digest"] == "sha256:" + hashlib.sha256(payload).hexdigest()
+            assert asset["id"] == asset_id and asset["digest"] == "sha256:" + asset_sha256
             assert request(asset_path, raw=True) == payload
 
         # The same assertions cover graceful and abrupt process replacement.
