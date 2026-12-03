@@ -160,7 +160,6 @@ impl Harness {
             .initialize(record.id)
             .await
             .unwrap();
-        catalog.mark_cell_ready(primary.id).await.unwrap();
         catalog.mark_cell_ready(record.id).await.unwrap();
         let repository = Repository::new(
             record.id,
@@ -658,6 +657,8 @@ impl Harness {
             .initialize(repository.id)
             .await
             .unwrap();
+        // Match the deployed catalog boundary before exposing the ready repository.
+        catalog.mark_cell_ready(repository.id).await.unwrap();
         if let Some(auth) = &auth {
             use crate::cells::{Address, directory::security_audit};
             if !unprepared_directory {

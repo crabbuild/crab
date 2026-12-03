@@ -1,4 +1,16 @@
 use super::*;
+use crate::repository::Repository;
+use std::collections::BTreeSet;
+
+async fn plan_locations(repo: &Repository) -> BTreeSet<object_store::path::Path> {
+    repo.store
+        .list_prefix(&repo.layout.repo_path("v2/plans"))
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|object| object.location)
+        .collect()
+}
 
 #[test]
 fn multibyte_content_paths_return_bad_request() {
@@ -212,13 +224,14 @@ async fn original_receipt_repairs_a_missing_terminal_and_unreadable_proof_never_
     let (store, fail_receipt) = crate::git::receive::fault_plan_receipt();
     let h = Harness::new_with_store(false, false, store).await;
     let (cookie, head, _directory) = seed_files(&h).await;
+    let repo = &h.server.repositories.values()[0];
+    let before = plan_locations(repo).await;
     let body = json!({"request_id":uuid::Uuid::new_v4(),"branch":"refs/heads/main","expected_head":head,"path_hex":"726563656970742e747874","content":"Committed once\n","message":"Original receipt"});
     let path = "/api/repos/team/private/contents";
     fail_receipt(true);
     let first = h.write(Method::POST, path, &cookie, body.clone()).await;
     assert!(first.status().is_success() || first.status().is_server_error());
     assert!(!first.headers().contains_key("x-crab-write-outcome"));
-    let repo = &h.server.repositories.values()[0];
     let published = repo.ref_oid("refs/heads/main").await.unwrap().unwrap();
     assert_ne!(published, head);
     let unreadable = h.write(Method::POST, path, &cookie, body.clone()).await;
@@ -234,18 +247,14 @@ async fn original_receipt_repairs_a_missing_terminal_and_unreadable_proof_never_
         .await
         .unwrap();
     assert_eq!(original["commit"], published);
-    let terminals = repo
-        .store
-        .list_prefix(&repo.layout.repo_path("v2/plans"))
-        .await
-        .unwrap()
-        .into_iter()
-        .filter(|m| m.location.as_ref().ends_with("/terminal.json"))
+    let plans = plan_locations(repo).await;
+    let terminals = plans
+        .difference(&before)
+        .filter(|path| path.as_ref().ends_with("/terminal.json"))
         .collect::<Vec<_>>();
-    // The ordinary seed push has no reviewed plan; exactly this browser plan
-    // owns the only terminal. Reconstruct it from the canonical committed marker.
+    // Reconstruct the browser command's terminal from the canonical marker.
     assert_eq!(terminals.len(), 1);
-    let terminal = &terminals[0].location;
+    let terminal = terminals[0];
     let bytes = repo
         .store
         .get_with_etag_bounded(terminal, 64 * 1024)
@@ -330,6 +339,8 @@ async fn attempted_file_plan_without_commit_stays_uncertain_after_storage_recove
     let (store, reject_marker) = crate::git::receive::reject_plan_marker();
     let h = Harness::new_with_store(false, false, store).await;
     let (cookie, head, _directory) = seed_files(&h).await;
+    let repo = &h.server.repositories.values()[0];
+    let before = plan_locations(repo).await;
     let body = json!({"request_id":uuid::Uuid::new_v4(),"branch":"refs/heads/main","expected_head":head,"path_hex":"756e6365727461696e2e747874","content":"Never ACK\n","message":"Uncertain original"});
     reject_marker(true);
     let path = "/api/repos/team/private/contents";
@@ -337,23 +348,18 @@ async fn attempted_file_plan_without_commit_stays_uncertain_after_storage_recove
     assert!(!first.status().is_success());
     assert!(!first.headers().contains_key("x-crab-write-outcome"));
     reject_marker(false);
-    let repo = &h.server.repositories.values()[0];
-    let plans = repo
-        .store
-        .list_prefix(&repo.layout.repo_path("v2/plans"))
-        .await
-        .unwrap();
+    let plans = plan_locations(repo).await;
     assert_eq!(
         plans
-            .iter()
-            .filter(|m| m.location.as_ref().ends_with("/intent.json"))
+            .difference(&before)
+            .filter(|path| path.as_ref().ends_with("/intent.json"))
             .count(),
         1
     );
     assert!(
         !plans
-            .iter()
-            .any(|m| m.location.as_ref().ends_with("/terminal.json"))
+            .difference(&before)
+            .any(|path| path.as_ref().ends_with("/terminal.json"))
     );
     let retry = h.write(Method::POST, path, &cookie, body).await;
     assert_eq!(retry.status(), StatusCode::SERVICE_UNAVAILABLE);
@@ -362,14 +368,6 @@ async fn attempted_file_plan_without_commit_stays_uncertain_after_storage_recove
         repo.ref_oid("refs/heads/main").await.unwrap().as_deref(),
         Some(head.as_str())
     );
-    let after = repo
-        .store
-        .list_prefix(&repo.layout.repo_path("v2/plans"))
-        .await
-        .unwrap();
-    assert_eq!(
-        after.iter().map(|m| &m.location).collect::<Vec<_>>(),
-        plans.iter().map(|m| &m.location).collect::<Vec<_>>()
-    );
+    assert_eq!(plan_locations(repo).await, plans);
     h.close().await;
 }
