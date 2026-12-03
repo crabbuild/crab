@@ -91,7 +91,7 @@ function PullBadge({
     <Badge
       variant={pullBadgeVariants[status]}
       aria-live={compact ? undefined : "polite"}
-      className={compact ? "h-5 px-2" : "h-6 px-2.5"}
+      className={compact ? "h-5 px-2" : "pull-state h-6 px-2.5"}
     >
       <Icon aria-hidden="true" />
       {status[0].toUpperCase() + status.slice(1)}
