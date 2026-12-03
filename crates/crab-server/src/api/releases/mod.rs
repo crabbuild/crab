@@ -522,9 +522,6 @@ async fn upload_asset(
             "Release asset uploads require identity content encoding",
         ));
     }
-    let staging_bytes =
-        asset_transfer::staging_bytes(&headers, crate::server::MAX_RELEASE_ASSET_BYTES)
-            .map_err(upload_error)?;
     let sha256 = asset_transfer::declaration(
         input.size,
         &input.sha256,
@@ -548,6 +545,11 @@ async fn upload_asset(
         storage::AssetReservationOutcome::Reserved(reservation) => reservation,
     };
 
+    // A matching completed receipt needs no body or disk admission. Only an
+    // unfinished reservation can consume this request's transfer resources.
+    let staging_bytes =
+        asset_transfer::staging_bytes(&headers, crate::server::MAX_RELEASE_ASSET_BYTES)
+            .map_err(upload_error)?;
     let cancel = server.cancellation.child_token();
     let permit = server
         .acquire_transfer(&cancel)

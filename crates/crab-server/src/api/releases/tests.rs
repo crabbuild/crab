@@ -278,7 +278,14 @@ async fn browser_release_publishes_and_recovers_native_git_tags() {
             h.server.repositories.values()[0].id.to_string(),
         )
         .header(header::CONTENT_TYPE, "application/gzip")
-        .body("release asset bytes")
+        .header(
+            header::CONTENT_LENGTH,
+            (crate::server::MAX_RELEASE_ASSET_BYTES + 1).to_string(),
+        )
+        .body(reqwest::Body::wrap_stream(futures_util::stream::pending::<
+            Result<bytes::Bytes, std::io::Error>,
+        >()))
+        .timeout(std::time::Duration::from_secs(5))
         .send()
         .await
         .unwrap();
