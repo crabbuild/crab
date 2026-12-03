@@ -15,6 +15,9 @@ import { repoHref } from "@/lib/repository-route";
 import { MergePanel } from "../merge";
 import { BranchUpdate } from "../branch-update";
 import type { PullRequest } from "../model";
+import { PullOverviewCard } from "../overview-card";
+import type { SuggestionBatch } from "../reviews/suggestion";
+import { PullConversationThreads } from "./threads";
 export function PullConversation({
   repo,
   pull,
@@ -25,6 +28,9 @@ export function PullConversation({
   revision,
   reviewRevision,
   comment,
+  suggestions,
+  mergeJumpTick,
+  onJumpToMerge,
 }: {
   repo: Repository;
   pull: PullRequest;
@@ -35,6 +41,9 @@ export function PullConversation({
   revision: string;
   reviewRevision: string;
   comment: ReturnType<typeof useCommentSubmission>;
+  suggestions: SuggestionBatch;
+  mergeJumpTick?: number;
+  onJumpToMerge?: () => void;
 }) {
   const stateTrigger = useReturnFocus<HTMLButtonElement>(
     (comment.pending && comment.intent === "state") || refreshing,
@@ -44,6 +53,13 @@ export function PullConversation({
   const href = repoHref(repo, { view: "pulls", pull: String(pull.number) });
   return (
     <div className="pull-conversation">
+      {!repo.public_read_only && (
+        <PullOverviewCard
+          repo={repo}
+          pull={pull}
+          onJumpToMerge={onJumpToMerge}
+        />
+      )}
       <article className="panel discussion-card">
         <header>
           <strong>
@@ -75,11 +91,24 @@ export function PullConversation({
         {(busy, posted) => (
           <>
             {!repo.public_read_only && (
+              <PullConversationThreads
+                active={active}
+                repo={repo}
+                pull={pull}
+                csrf={csrf}
+                revision={revision}
+                suggestions={suggestions}
+                onChanged={refresh}
+              />
+            )}
+            {!repo.public_read_only && (
               <MergePanel
                 repo={repo}
                 pull={pull}
                 csrf={csrf}
                 refresh={refresh}
+                active={active}
+                jumpTick={mergeJumpTick}
               />
             )}
             {pull.can_update_branch && (
@@ -104,6 +133,7 @@ export function PullConversation({
                   readOnly={repo.archived}
                   onStateChanged={refresh}
                   actions={(change, withComment) =>
+                    withComment &&
                     pull.can_manage &&
                     !repo.archived && (
                       <Button
@@ -126,13 +156,9 @@ export function PullConversation({
                           })
                         }
                       >
-                        {withComment
-                          ? pull.state === "open"
-                            ? "Close with comment"
-                            : "Reopen with comment"
-                          : pull.state === "open"
-                            ? "Close pull request"
-                            : "Reopen pull request"}
+                        {pull.state === "open"
+                          ? "Close with comment"
+                          : "Reopen with comment"}
                       </Button>
                     )
                   }

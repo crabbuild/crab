@@ -32,8 +32,9 @@ import {
 } from "@/lib/api";
 import type { CodeThemes } from "@/lib/code-theme";
 import { repoHref, repositoryRoute } from "@/lib/repository-route";
+import { short } from "@/lib/format";
 import { GitMergeIcon } from "@primer/octicons-react";
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 
 import type { PullRequest } from "./model";
 import { branch } from "./presentation";
@@ -154,6 +155,133 @@ export function NewPull({
     : templates.data?.default;
   const body = description ?? initialTemplate?.body ?? "";
   const awaitingDescription = description === undefined && templates.loading;
+  const [staleComparison, setStaleComparison] = useState<{
+    base_oid: string;
+    head_oid: string;
+  }>();
+  const comparisonChanged =
+    creation.rejected && creation.code === "comparison_changed";
+  const reloadForMovedBranch = useRef(() => {});
+  reloadForMovedBranch.current = () => {
+    comparison.retry();
+    openComparison.retry();
+    if (selectedFork) forkRefs.retry();
+  };
+  const refreshedForChange = useRef(false);
+  useEffect(() => {
+    if (comparisonChanged && !refreshedForChange.current) {
+      refreshedForChange.current = true;
+      reloadForMovedBranch.current();
+    } else if (!comparisonChanged) {
+      refreshedForChange.current = false;
+    }
+  }, [comparisonChanged]);
+  const loadingUpdatedComparison =
+    comparisonChanged &&
+    (comparison.loading ||
+      (!refreshedForChange.current &&
+        Boolean(
+          preview &&
+          staleComparison &&
+          preview.base_tip === staleComparison.base_oid &&
+          preview.commit === staleComparison.head_oid,
+        )));
+
+  function acceptUpdatedComparison() {
+    creation.review();
+    setStaleComparison(undefined);
+  }
+
+  function resetBranches() {
+    creation.review();
+    setStaleComparison(undefined);
+    reloadForMovedBranch.current();
+  }
+
+  const branchMovedNotice = comparisonChanged ? (
+    loadingUpdatedComparison ? (
+      <>
+        <p role="status">
+          Loading the updated branch comparison before you can accept and
+          resubmit.
+        </p>
+        <div className="mt-2 flex flex-wrap gap-2">
+          <Button type="button" variant="outline" disabled>
+            Accept updated comparison
+          </Button>
+        </div>
+      </>
+    ) : comparison.error ? (
+      <>
+        <p>
+          Unable to refresh the comparison ({comparison.error}). Reload the
+          comparison or unlock the branch pickers to choose another branch.
+        </p>
+        <div className="mt-2 flex flex-wrap gap-2">
+          <Button
+            type="button"
+            variant="outline"
+            onClick={() => reloadForMovedBranch.current()}
+          >
+            Reload comparison
+          </Button>
+          <Button type="button" variant="outline" onClick={resetBranches}>
+            Choose different branches
+          </Button>
+        </div>
+      </>
+    ) : preview && !canSubmit ? (
+      <>
+        <p>
+          After the branch update, <code>{branch(head)}</code> has no remaining
+          commit difference against <code>{branch(base)}</code>. Choose
+          different branches to continue.
+        </p>
+        <div className="mt-2 flex flex-wrap gap-2">
+          <Button type="button" variant="outline" onClick={resetBranches}>
+            Choose different branches
+          </Button>
+        </div>
+      </>
+    ) : (
+      <>
+        <p>
+          {staleComparison && preview ? (
+            <>
+              Updated comparison loaded (
+              {staleComparison.base_oid !== preview.base_tip
+                ? `base ${short(staleComparison.base_oid)} → ${short(preview.base_tip)}`
+                : `base ${short(preview.base_tip)}`}
+              {", "}
+              {staleComparison.head_oid !== preview.commit
+                ? `head ${short(staleComparison.head_oid)} → ${short(preview.commit)}`
+                : `head ${short(preview.commit)}`}
+              ). Review the updated changes below and accept the comparison
+              before submitting again.
+            </>
+          ) : (
+            "Review the updated comparison below and accept it before submitting again."
+          )}
+        </p>
+        <div className="mt-2 flex flex-wrap gap-2">
+          <Button
+            type="button"
+            variant="outline"
+            onClick={acceptUpdatedComparison}
+          >
+            Accept updated comparison
+          </Button>
+          <Button
+            type="button"
+            variant="ghost"
+            onClick={() => reloadForMovedBranch.current()}
+          >
+            Reload comparison
+          </Button>
+        </div>
+      </>
+    )
+  ) : undefined;
   return (
     <section className="pulls-page pull-compose">
       {fork ? (
@@ -192,7 +320,10 @@ export function NewPull({
             id="pull-base"
             disabled={creation.locked}
             value={base}
-            onValueChange={(nextValue) => setBase(nextValue)}
+            onValueChange={(nextValue) => {
+              setStaleComparison(undefined);
+              setBase(nextValue);
+            }}
             options={[
               ...(!base ? [{ value: "", label: "Choose a branch" }] : []),
               ...branches.map((ref) => ({
@@ -216,12 +347,13 @@ export function NewPull({
             id={isFork ? "fork-compare-head" : "pull-head"}
             disabled={creation.locked || !headRefs}
             value={head}
-            onValueChange={(nextValue) =>
+            onValueChange={(nextValue) => {
+              setStaleComparison(undefined);
               setSelectedHeads((current) => ({
                 ...current,
                 [headRepo.id]: nextValue,
-              }))
-            }
+              }));
+            }}
             options={[
               ...(!head ? [{ value: "", label: "Choose a branch" }] : []),
               ...headBranches.map((ref) => ({
@@ -348,11 +480,8 @@ export function NewPull({
                 error={creation.error}
                 recovering={creation.recovering}
                 rejected={creation.rejected}
-                onReview={() => {
-                  creation.review();
-                  comparison.retry();
-                  openComparison.retry();
-                }}
+                rejectedNotice={branchMovedNotice}
+                onReview={resetBranches}
                 onSubmit={(event) => {
                   event.preventDefault();
                   if (
@@ -361,6 +490,11 @@ export function NewPull({
                   )
                     return;
                   setDescription(body);
+                  const expected = preview && {
+                    base_oid: preview.base_tip,
+                    head_oid: preview.commit,
+                  };
+                  setStaleComparison(expected);
                   const input = {
                     title,
                     body,
@@ -368,10 +502,7 @@ export function NewPull({
                     base_ref: base,
                     head_ref: head,
                     head_repository: isFork ? headRepo.id : undefined,
-                    expected: preview && {
-                      base_oid: preview.base_tip,
-                      head_oid: preview.commit,
-                    },
+                    expected,
                     metadata: selection(metadata),
                   };
                   void creation.submit(input);

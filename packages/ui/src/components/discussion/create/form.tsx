@@ -21,6 +21,7 @@ export function CreationForm({
   recovering,
   rejected,
   onReview,
+  rejectedNotice,
   descriptionBefore,
   descriptionHint,
   descriptionFields,
@@ -40,6 +41,7 @@ export function CreationForm({
   recovering: boolean;
   rejected: boolean;
   onReview: () => void;
+  rejectedNotice?: ReactNode;
   descriptionBefore?: ReactNode;
   descriptionHint?: ReactNode;
   descriptionFields?: ReactNode;
@@ -102,17 +104,18 @@ export function CreationForm({
                   creation.
                 </p>
               )}
-              {rejected && (
-                <>
-                  <p>
-                    This submission was rejected. Review your selections before
-                    creating a new submission.
-                  </p>
-                  <Button variant="outline" onClick={onReview}>
-                    Review inputs
-                  </Button>
-                </>
-              )}
+              {rejected &&
+                (rejectedNotice ?? (
+                  <>
+                    <p>
+                      This submission was rejected. Review your selections
+                      before creating a new submission.
+                    </p>
+                    <Button type="button" variant="outline" onClick={onReview}>
+                      Review inputs
+                    </Button>
+                  </>
+                ))}
             </AlertDescription>
           </Alert>
         )}

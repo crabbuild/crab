@@ -1,5 +1,4 @@
 import { useId, useRef, useState } from "react";
-import { MoreHorizontalIcon } from "lucide-react";
 import type { Repository } from "@/lib/api";
 import { endpoint, useRequest } from "@/lib/api";
 import { Button } from "@/components/ui/button";
@@ -11,13 +10,6 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
-import {
-  DropdownMenu,
-  DropdownMenuContent,
-  DropdownMenuGroup,
-  DropdownMenuItem,
-  DropdownMenuTrigger,
-} from "@/components/ui/dropdown-menu";
 import {
   Field,
   FieldError,
@@ -84,41 +76,24 @@ export function ReviewDismissal({
   const recovering = Boolean(intent && mutation.error && !mutation.rejected);
   return (
     <>
-      <DropdownMenu>
-        <DropdownMenuTrigger asChild>
-          <Button
-            ref={trigger}
-            variant="ghost"
-            size="icon-sm"
-            aria-label={`Review #${review.number} actions`}
-            disabled={mutation.pending}
-          >
-            <MoreHorizontalIcon />
-          </Button>
-        </DropdownMenuTrigger>
-        <DropdownMenuContent
-          align="end"
-          onCloseAutoFocus={(event) => {
-            if (open) event.preventDefault();
-          }}
-        >
-          <DropdownMenuGroup>
-            <DropdownMenuItem
-              onSelect={() => {
-                if (!intent) {
-                  setSnapshot(review);
-                  mutation.reset();
-                  setInspect(false);
-                }
-                completed.current = false;
-                setOpen(true);
-              }}
-            >
-              {intent ? "Recover review dismissal" : "Dismiss review"}
-            </DropdownMenuItem>
-          </DropdownMenuGroup>
-        </DropdownMenuContent>
-      </DropdownMenu>
+      <Button
+        ref={trigger}
+        type="button"
+        variant="outline"
+        size="sm"
+        disabled={mutation.pending}
+        onClick={() => {
+          if (!intent) {
+            setSnapshot(review);
+            mutation.reset();
+            setInspect(false);
+          }
+          completed.current = false;
+          setOpen(true);
+        }}
+      >
+        {intent ? "Recover review dismissal" : "Dismiss review"}
+      </Button>
       <Dialog
         open={open}
         onOpenChange={(value) => {

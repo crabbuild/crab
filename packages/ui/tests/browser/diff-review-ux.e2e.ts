@@ -129,21 +129,31 @@ test("one display toolbar drives every diff and split is unavailable on mobile",
   await page.setViewportSize({ width: 1280, height: 900 });
   await page.goto("/team/project/pull/1/files");
   await expect(page.locator(".diff-panel")).toHaveCount(2);
-  const layouts = page.getByRole("group", { name: "Diff layout" });
-  await expect(layouts).toHaveCount(1);
   await expect(
     page.locator('.diff-panel [aria-label="Diff layout"]'),
   ).toHaveCount(0);
+  await page
+    .getByRole("button", { name: "Diff settings", exact: true })
+    .click();
+  const layouts = page.getByRole("group", { name: "Diff layout" });
+  await expect(layouts).toHaveCount(1);
   await page.getByRole("button", { name: "Unified", exact: true }).click();
   await expect(
     page.getByRole("button", { name: "Unified", exact: true }),
   ).toHaveAttribute("aria-pressed", "true");
   await page.reload();
+  await page
+    .getByRole("button", { name: "Diff settings", exact: true })
+    .click();
   await expect(
     page.getByRole("button", { name: "Unified", exact: true }),
   ).toHaveAttribute("aria-pressed", "true");
+  await page.keyboard.press("Escape");
 
   await page.setViewportSize({ width: 390, height: 844 });
+  await page
+    .getByRole("button", { name: "Diff settings", exact: true })
+    .click();
   await expect(
     page.getByRole("button", { name: "Split", exact: true }),
   ).toBeDisabled();

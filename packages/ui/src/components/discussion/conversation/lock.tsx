@@ -6,7 +6,7 @@ import {
   useState,
   type ReactNode,
 } from "react";
-import { LockIcon } from "lucide-react";
+import { LockIcon, UnlockIcon } from "lucide-react";
 import { endpoint, useRequest, type Repository } from "@/lib/api";
 import { Button } from "@/components/ui/button";
 import {
@@ -93,16 +93,40 @@ export function ConversationLockProvider({
   );
 }
 
+export function ConversationLockStatus() {
+  const visible = useConversationLock()?.lock;
+  if (!visible?.locked) return null;
+  return (
+    <div className="pull-lock-status" role="status">
+      <LockIcon className="size-3.5" aria-hidden="true" />
+      <span>
+        Conversation locked
+        {visible.reason ? ` · ${reasons[visible.reason]}` : ""}
+        {visible.expires_at_ms !== undefined && (
+          <>
+            {" · Expires "}
+            <time dateTime={new Date(visible.expires_at_ms).toISOString()}>
+              {timestamp(visible.expires_at_ms)}
+            </time>
+          </>
+        )}
+      </span>
+    </div>
+  );
+}
+
 export function ConversationLockControl({
   repo,
   target,
   csrf,
   onChanged,
+  variant = "inline",
 }: {
   repo: Repository;
   target: string;
   csrf: string;
   onChanged: () => void;
+  variant?: "inline" | "sidebar";
 }) {
   const conversation = useConversationLock();
   const visible = conversation?.lock;
@@ -130,10 +154,21 @@ export function ConversationLockControl({
     }
   }
 
-  if (!visible?.locked && !visible?.can_manage) return null;
+  const sidebar = variant === "sidebar";
+  if (
+    !visible ||
+    (sidebar ? !visible.can_manage : !visible.locked && !visible.can_manage)
+  )
+    return null;
   return (
-    <div className="mb-3 flex flex-wrap items-center gap-2 text-sm">
-      {visible.locked && (
+    <div
+      className={
+        sidebar
+          ? "grid gap-1.5"
+          : "mb-3 flex flex-wrap items-center gap-2 text-sm"
+      }
+    >
+      {!sidebar && visible.locked && (
         <span className="flex items-center gap-2" role="status">
           <LockIcon className="size-4" aria-hidden="true" />
           Conversation locked
@@ -148,17 +183,24 @@ export function ConversationLockControl({
       {visible.can_manage &&
         (visible.locked ? (
           <Button
-            variant="outline"
+            variant={sidebar ? "ghost" : "outline"}
             size="sm"
+            className={sidebar ? "pull-sidebar-action" : undefined}
             disabled={mutation.pending || mutation.conflict}
             onClick={() => void change({ kind: "unlock" })}
           >
+            {sidebar && <UnlockIcon aria-hidden="true" />}
             Unlock conversation
           </Button>
         ) : (
           <Dialog open={open} onOpenChange={setOpen}>
             <DialogTrigger asChild>
-              <Button variant="outline" size="sm">
+              <Button
+                variant={sidebar ? "ghost" : "outline"}
+                size="sm"
+                className={sidebar ? "pull-sidebar-action" : undefined}
+              >
+                {sidebar && <LockIcon aria-hidden="true" />}
                 Lock conversation
               </Button>
             </DialogTrigger>

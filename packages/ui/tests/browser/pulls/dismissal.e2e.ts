@@ -125,9 +125,8 @@ async function setup(page: Page) {
   return model;
 }
 async function open(page: Page) {
-  await page.getByRole("button", { name: "Review #1 actions" }).click();
   await page
-    .getByRole("menuitem", { name: /Dismiss review|Recover review dismissal/ })
+    .getByRole("button", { name: /Dismiss review|Recover review dismissal/ })
     .click();
   await expect(
     page.getByRole("dialog", { name: "Dismiss review" }),
@@ -159,7 +158,7 @@ test("dismissal requires a reason, records it in history, and returns focus to t
   await page.reload();
   await expect(review).toContainText("The requested changes were completed.");
   await expect(
-    page.getByRole("button", { name: "Review #1 actions" }),
+    page.getByRole("button", { name: "Dismiss review" }),
   ).toHaveCount(0);
   await expectNoAccessibilityViolations(page);
 });
@@ -230,7 +229,7 @@ test("dismissal dialogs preserve a cancelled draft and fit narrow dark screens",
   await page.getByLabel("Reason for dismissal").fill("A useful explanation");
   await page.keyboard.press("Escape");
   await expect(
-    page.getByRole("button", { name: "Review #1 actions" }),
+    page.getByRole("button", { name: "Dismiss review" }),
   ).toBeFocused();
   await open(page);
   await expect(page.getByLabel("Reason for dismissal")).toHaveValue(

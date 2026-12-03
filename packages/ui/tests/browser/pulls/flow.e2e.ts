@@ -451,12 +451,16 @@ test("a rejected stale comparison reloads before submitting a fresh pull request
   fixture.lifecycle.head = "e".repeat(40);
   await submit.click();
   await expect(page.getByRole("alert")).toContainText("A branch moved");
+  await expect(page.getByRole("alert")).toContainText(
+    "accept the comparison before submitting again",
+  );
   await expect(submit).toBeDisabled();
   await page
-    .getByRole("button", { name: "Review inputs", exact: true })
+    .getByRole("button", { name: "Accept updated comparison", exact: true })
     .click();
   await expect(title).toHaveValue("Keep this draft");
   await expect(description).toHaveValue("Discuss the current branch.");
+  await expect(submit).toBeEnabled();
   await submit.click();
 
   await expect(page).toHaveURL(/\/pull\/2$/);
@@ -545,24 +549,36 @@ test("viewed files survive reload and clear when the file changes", async ({
   await expect(viewed).toBeChecked();
   await expect(page.getByText("1 of 1 files viewed")).toBeVisible();
   const filter = page.getByRole("searchbox", { name: "Filter changed files" });
-  const hideViewed = page.getByRole("checkbox", { name: "Hide viewed" });
   await filter.fill("README");
+  await page
+    .getByRole("button", { name: "Diff settings", exact: true })
+    .click();
+  const hideViewed = page.getByRole("checkbox", { name: "Hide viewed" });
   await hideViewed.check();
+  await page.keyboard.press("Escape");
   await expect(
     page.getByText("No changed files match these filters."),
   ).toBeVisible();
   await expect(page.locator(".diff-panel")).toHaveCount(0);
-  await page.getByRole("button", { name: "Jump to diff", exact: true }).click();
-  await expect(
-    page.getByRole("button", { name: "Open review thread #1" }),
-  ).toBeFocused();
+  await page
+    .getByRole("button", { name: "Previous unresolved", exact: true })
+    .click();
+  await expect(page.locator("#review-thread-1")).toBeFocused();
+  await page
+    .getByRole("button", { name: "Diff settings", exact: true })
+    .click();
   await expect(hideViewed).toBeChecked();
+  await page.keyboard.press("Escape");
   await expect(filter).toHaveValue("README");
   await page.setViewportSize({ width: 390, height: 844 });
   await filter.fill("missing");
   await expect(page.getByText("0 of 1 files shown")).toBeVisible();
   await page.getByRole("button", { name: "Clear filters" }).click();
+  await page
+    .getByRole("button", { name: "Diff settings", exact: true })
+    .click();
   await expect(hideViewed).not.toBeChecked();
+  await page.keyboard.press("Escape");
   await expect(viewed).toBeChecked();
   expirePage = true;
   await page.reload();
@@ -649,9 +665,9 @@ test("pending review comments survive reload and retry the same submission", asy
   await inline.getByRole("button", { name: "Add to review" }).click();
   const pending = page.getByRole("region", { name: "Pending review comments" });
   await expect(pending.getByText("Private draft comment")).toBeVisible();
-  await expect(page.locator(".inline-review-list")).not.toContainText(
-    "Private draft comment",
-  );
+  await expect(
+    page.locator(".diff-panel .review-thread-card"),
+  ).not.toContainText("Private draft comment");
   await page.reload();
   await expect(pending.getByText("Private draft comment")).toBeVisible();
   await pending.getByRole("button", { name: "Edit", exact: true }).click();
@@ -716,6 +732,9 @@ test("hide whitespace remembers the pull and can reveal a suppressed review anch
       }),
   );
   await page.goto("/team/project/pull/1/files");
+  await page
+    .getByRole("button", { name: "Diff settings", exact: true })
+    .click();
   const whitespace = page.getByRole("checkbox", {
     name: "Hide whitespace",
     exact: true,
@@ -728,6 +747,7 @@ test("hide whitespace remembers the pull and can reveal a suppressed review anch
   );
   await expect(formattingLine).toBeVisible();
   await whitespace.check();
+  await page.keyboard.press("Escape");
   await expect(formattingLine).toHaveCount(0);
   await expect(substantiveLine).toBeVisible();
   await substantiveLine.click();
@@ -737,23 +757,35 @@ test("hide whitespace remembers the pull and can reveal a suppressed review anch
   await expect(composer).toContainText("README.md");
   await expect(composer).toContainText("9");
   await page.reload();
+  await page
+    .getByRole("button", { name: "Diff settings", exact: true })
+    .click();
   await expect(whitespace).toBeChecked();
+  await page.keyboard.press("Escape");
   await expect(substantiveLine).toBeVisible();
   await expect(formattingLine).toHaveCount(0);
-  await page.getByRole("button", { name: "Jump to diff", exact: true }).click();
+  await page
+    .getByRole("button", { name: "Previous unresolved", exact: true })
+    .click();
   await expect(
     page.getByText("Showing whitespace for the selected review comment."),
   ).toBeVisible();
-  await expect(
-    page.getByRole("button", { name: "Open review thread #1" }),
-  ).toBeFocused();
+  await expect(page.locator("#review-thread-1")).toBeFocused();
   await expect(formattingLine).toBeVisible();
+  await page
+    .getByRole("button", { name: "Diff settings", exact: true })
+    .click();
   await expect(whitespace).toBeChecked();
+  await page.keyboard.press("Escape");
   await page.goto("/team/project/pull/2/files");
   await expect(
     page.getByRole("heading", { name: /Another pull with the same commits/ }),
   ).toBeVisible();
+  await page
+    .getByRole("button", { name: "Diff settings", exact: true })
+    .click();
   await expect(whitespace).not.toBeChecked();
+  await page.keyboard.press("Escape");
   await expect(formattingLine).toBeVisible();
 });
 
@@ -784,6 +816,29 @@ test("a selected suggestion batch recovers its original commit after reload", as
     start_line: 2,
     end_line: 2,
   });
+  await page.route("**/api/repos/team/project/diff?**", (route) =>
+    route.fulfill({
+      json: {
+        base: fixture.mergeBase,
+        commit: fixture.pull().head_oid,
+        path: "README.md",
+        old: {
+          oid: "c".repeat(40),
+          size: 24,
+          mode: "100644",
+          classification: "OrdinaryGit",
+          text: "Old line 1\nOld line 2\n",
+        },
+        new: {
+          oid: "d".repeat(40),
+          size: 24,
+          mode: "100644",
+          classification: "OrdinaryGit",
+          text: "New line 1\nNew line 2\n",
+        },
+      },
+    }),
+  );
   const oldHead = fixture.pull().head_oid;
   const commit = "d".repeat(40);
   let original: unknown;
@@ -898,63 +953,56 @@ test("review conversations and ambiguous merge recovery preserve the pull workfl
   await expect(page.getByText("Review files", { exact: true })).toBeVisible();
   await expect(page.locator(".change-tree-header")).toContainText("1 file");
   await expect(page.locator(".diff-panel")).toContainText("New content");
+  const inlineThread = page.locator(".diff-panel #review-thread-1");
+  await expect(inlineThread).toBeVisible();
+  await expect(page.locator(".inline-review-list")).toHaveCount(0);
+  await page
+    .getByRole("button", { name: "Previous unresolved", exact: true })
+    .click();
+  await expect(inlineThread).toBeFocused();
   await expect(
-    page.getByRole("button", { name: "Open review thread #1" }),
-  ).toBeVisible();
-  await expect(
-    page.getByRole("button", { name: "Jump to diff", exact: true }),
-  ).toBeVisible();
-  await page.getByRole("button", { name: "Jump to diff", exact: true }).click();
-  await expect(
-    page.getByRole("button", { name: "Open review thread #1" }),
-  ).toBeFocused();
-  await expect(
-    page.getByRole("button", { name: "Apply suggestion" }),
+    inlineThread.getByRole("button", { name: "Apply suggestion" }),
   ).toBeVisible();
   await selectTheme(page, "light");
   await expectNoAccessibilityViolations(page);
   await selectDarkTheme(page);
-  await react(page.locator(".review-thread-card"));
-  await page.getByRole("button", { name: "Apply suggestion" }).click();
+  await react(inlineThread);
+  await inlineThread.getByRole("button", { name: "Apply suggestion" }).click();
   await page
     .getByRole("dialog", { name: "Commit suggestion", exact: true })
     .getByRole("button", { name: "Commit changes" })
     .click();
   await page
-    .locator(".inline-review-outdated > [data-slot=collapsible-trigger]")
+    .getByRole("navigation", { name: "Pull request" })
+    .getByRole("link", { name: "Conversation", exact: true })
     .click();
-  await expect(page.locator(".inline-review-outdated")).toContainText(
-    "Outdated conversations (1)",
+  const outdatedThread = page.locator(
+    ".pull-conversation-threads #review-thread-1",
   );
-  await expect(page.locator(".review-thread-card")).toContainText(
-    "Consider a clearer opening.",
-  );
-  await page
-    .locator(".review-thread-card")
+  await expect(outdatedThread).toContainText("Consider a clearer opening.");
+  await expect(outdatedThread).toContainText("Outdated");
+  await outdatedThread
     .getByRole("button", { name: "Resolve", exact: true })
     .click();
-  await expect(page.locator(".review-thread-card")).toContainText("Resolved");
+  await expect(outdatedThread).toContainText("Resolved");
   await expect(
-    page.locator(".review-thread-card .review-thread-details"),
+    outdatedThread.locator(".review-thread-details"),
   ).toHaveAttribute("data-state", "closed");
-  const outdated = page.getByRole("button", { name: /Outdated conversations/ });
-  if ((await outdated.getAttribute("aria-expanded")) === "false")
-    await outdated.click();
-  await page.locator(".review-thread-card .review-thread-summary").click();
-  await page
-    .locator(".review-thread-card")
+  await outdatedThread.locator(".review-thread-summary").click();
+  await outdatedThread
     .getByRole("textbox", { name: "Reply", exact: true })
     .fill("I will update the wording.");
-  await page
-    .locator(".review-thread-card")
+  await outdatedThread
     .getByRole("button", { name: "Reply", exact: true })
     .click();
-  await expect(page.locator(".review-thread-card")).toContainText(
-    "I will update the wording.",
-  );
-  await react(page.locator(".review-reply"));
+  await expect(outdatedThread).toContainText("I will update the wording.");
+  await react(outdatedThread.locator(".review-reply"));
   await expectNoAccessibilityViolations(page);
 
+  await page
+    .getByRole("navigation", { name: "Pull request" })
+    .getByRole("link", { name: "Files changed", exact: true })
+    .click();
   await page
     .getByRole("button", { name: "Review changes", exact: true })
     .click();

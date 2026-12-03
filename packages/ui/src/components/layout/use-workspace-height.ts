@@ -1,15 +1,18 @@
 import { useLayoutEffect } from "react";
 
-export function useWorkspaceHeight(workspace: HTMLElement | null) {
+export function useWorkspaceHeight(
+  workspace: HTMLElement | null,
+  stickyTop = 0,
+) {
   useLayoutEffect(() => {
     if (!workspace) return;
     let frame = 0;
     const measure = () => {
       const bounds = workspace.getBoundingClientRect();
       if (bounds.width === 0 || bounds.height === 0) return;
-      // Sticky panes must shrink when the footer enters their workspace.
-      // A full viewport height would push their headers above the viewport.
-      const top = Math.max(0, bounds.top);
+      // Sticky panes must shrink when the footer enters their workspace or
+      // when a sticky bar reserves space at the top of the viewport.
+      const top = Math.max(stickyTop, bounds.top);
       const bottom = Math.min(window.innerHeight, bounds.bottom);
       workspace.style.setProperty(
         "--workspace-available-height",
@@ -34,5 +37,5 @@ export function useWorkspaceHeight(workspace: HTMLElement | null) {
       workspace.style.removeProperty("--workspace-available-height");
       workspace.style.removeProperty("--workspace-visible-top");
     };
-  }, [workspace]);
+  }, [stickyTop, workspace]);
 }
