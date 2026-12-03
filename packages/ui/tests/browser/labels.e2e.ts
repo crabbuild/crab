@@ -260,6 +260,23 @@ test("repository metadata can be managed and assigned to an issue", async ({
 
   await page.goto("/team/project/issues/1");
   await page.getByLabel("Edit labels").click();
+  const applyLabelsDialog = page.getByRole("dialog", { name: "Apply labels" });
+  const labelBadge = applyLabelsDialog
+    .locator(".discussion-label", { hasText: "kind/bug" })
+    .first();
+  await expect(labelBadge).toBeVisible();
+  const widthDiff = await labelBadge.evaluate((badge) => {
+    const range = document.createRange();
+    range.selectNodeContents(badge);
+    const textWidth = range.getBoundingClientRect().width;
+    const style = getComputedStyle(badge);
+    const horizontalPadding =
+      parseFloat(style.paddingLeft) + parseFloat(style.paddingRight);
+    return Math.abs(
+      badge.getBoundingClientRect().width - (textWidth + horizontalPadding),
+    );
+  });
+  expect(widthDiff).toBeLessThanOrEqual(2);
   await expectNoAccessibilityViolations(page);
   await page.getByRole("checkbox", { name: "kind/bug" }).check();
   await page.getByRole("button", { name: "Apply labels" }).click();

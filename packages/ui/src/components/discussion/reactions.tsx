@@ -86,17 +86,22 @@ export function Reactions({
               <SmileyIcon data-icon="inline-start" />
             </Button>
           </DropdownMenuTrigger>
-          <DropdownMenuContent className="w-44">
-            <DropdownMenuGroup>
+          <DropdownMenuContent className="w-auto p-1.5">
+            <DropdownMenuGroup className="grid grid-cols-4 gap-1">
               {kinds.map(({ kind, emoji, label }) => (
                 <DropdownMenuCheckboxItem
                   key={kind}
                   checked={current.groups[kind].reacted}
+                  aria-label={label}
+                  title={label}
+                  className="size-8 justify-center rounded-md p-0 text-base data-[state=checked]:bg-accent data-[state=checked]:text-accent-foreground data-[state=checked]:ring-1 data-[state=checked]:ring-border [&_[data-slot=dropdown-menu-checkbox-item-indicator]]:hidden"
                   onCheckedChange={() => {
                     void select(kind);
                   }}
                 >
-                  <span aria-hidden="true">{emoji}</span> {label}
+                  <span aria-hidden="true" className="leading-none">
+                    {emoji}
+                  </span>
                 </DropdownMenuCheckboxItem>
               ))}
             </DropdownMenuGroup>

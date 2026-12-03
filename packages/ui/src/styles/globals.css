@@ -2596,6 +2596,7 @@ main {
   visibility: hidden;
 }
 .issue-list {
+  container: discussion-list / inline-size;
   padding: 0;
   list-style: none;
   margin: 0;
@@ -2656,16 +2657,128 @@ main {
 .issue-list .pull-branches code {
   overflow-wrap: anywhere;
 }
+.issue-list[data-density="default"] li {
+  --discussion-title-line: 1.25rem;
+  padding: --spacing(2.5) --spacing(4);
+  gap: --spacing(2.5);
+}
+.issue-list[data-density="default"] .discussion-row-title {
+  font-size: var(--text-sm);
+}
+.issue-list[data-density="default"] p {
+  margin-top: --spacing(1);
+}
 .issue-list[data-density="compact"] li {
   --discussion-title-line: 1.25rem;
-  padding-block: --spacing(2);
+  padding: --spacing(2) --spacing(3);
   gap: --spacing(2);
-}
-.issue-list[data-density="compact"] p {
-  margin-top: --spacing(0.5);
 }
 .issue-list[data-density="compact"] .discussion-row-title {
   font-size: var(--text-sm);
+}
+.issue-list[data-density="compact"] .discussion-row-content {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  column-gap: --spacing(2);
+  row-gap: --spacing(0.5);
+}
+.issue-list[data-density="compact"] p {
+  margin: 0;
+  line-height: var(--discussion-title-line);
+  min-width: 0;
+  max-width: 100%;
+}
+.issue-list[data-density="compact"] .discussion-labels {
+  margin-left: --spacing(1.5);
+}
+.issue-list[data-density="compact"] .discussion-label {
+  min-height: 18px;
+  line-height: 16px;
+  padding: 0 --spacing(1.5);
+}
+.issue-list[data-density="compact"] .pull-branches code {
+  padding: 0 --spacing(1);
+  line-height: 1.35;
+}
+@container discussion-list (max-width: 40rem) {
+  .issue-list[data-density="comfortable"] li {
+    padding: --spacing(3.5);
+  }
+  .issue-list[data-density="default"] li {
+    padding: --spacing(2.5) --spacing(3);
+    gap: --spacing(2);
+  }
+}
+@container discussion-list (min-width: 44rem) {
+  .issue-list[data-density="compact"] li {
+    align-items: center;
+    padding: --spacing(1.5) --spacing(4);
+  }
+  .issue-list[data-density="compact"] .discussion-row-checkbox,
+  .issue-list[data-density="compact"] .discussion-row-status {
+    margin-block-start: 0;
+  }
+  .issue-list[data-density="compact"] .assignee-avatars,
+  .issue-list[data-density="compact"] .discussion-comment-count {
+    align-self: center;
+    flex-shrink: 0;
+  }
+  .issue-list[data-density="compact"] .discussion-row-content {
+    flex-wrap: nowrap;
+    align-items: center;
+    gap: --spacing(2.5);
+    overflow: hidden;
+  }
+  .issue-list[data-density="compact"] .discussion-row-title {
+    display: flex;
+    align-items: center;
+    gap: --spacing(1.5);
+    min-width: 10rem;
+    flex: 1 1 auto;
+    overflow: hidden;
+  }
+  .issue-list[data-density="compact"] .issue-link {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .issue-list[data-density="compact"]
+    .discussion-row-title
+    > :not(.issue-link) {
+    flex-shrink: 0;
+    margin-inline-start: 0;
+  }
+  .issue-list[data-density="compact"] .discussion-labels {
+    flex-wrap: nowrap;
+    max-width: 45%;
+    overflow: hidden;
+  }
+  .issue-list[data-density="compact"] .discussion-row-meta {
+    flex-shrink: 0;
+    white-space: nowrap;
+  }
+  .issue-list[data-density="compact"] .discussion-author {
+    display: inline-block;
+    max-width: 12rem;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    vertical-align: bottom;
+  }
+  .issue-list[data-density="compact"] .pull-branches {
+    flex-shrink: 1;
+    min-width: 0;
+    max-width: 16rem;
+    flex-wrap: nowrap;
+    overflow: hidden;
+    white-space: nowrap;
+  }
+  .issue-list[data-density="compact"] .pull-branches code {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
 }
 .issue-list li:last-child {
   border-bottom: 0;
@@ -2693,6 +2806,8 @@ main {
 .discussion-label {
   display: inline-flex;
   align-items: center;
+  width: fit-content;
+  max-width: 100%;
   min-height: 20px;
   border-radius: var(--radius-full);
   padding: 0 --spacing(2);
@@ -3611,9 +3726,6 @@ main {
   .discussion-card header {
     gap: --spacing(1.5);
     padding: --spacing(2.5);
-  }
-  .issue-list li {
-    padding: --spacing(3.5);
   }
   .label-form,
   .label-row,

@@ -130,9 +130,25 @@ test("reactions persist on refresh, stay scoped, and ignore older snapshots", as
   await issue
     .getByRole("button", { name: "Add reaction", exact: true })
     .click();
-  await page
-    .getByRole("menuitemcheckbox", { name: "Thumbs up", exact: true })
-    .click();
+  const thumbsUp = page.getByRole("menuitemcheckbox", {
+    name: "Thumbs up",
+    exact: true,
+  });
+  const thumbsDown = page.getByRole("menuitemcheckbox", {
+    name: "Thumbs down",
+    exact: true,
+  });
+  const confused = page.getByRole("menuitemcheckbox", {
+    name: "Confused",
+    exact: true,
+  });
+  const upBox = (await thumbsUp.boundingBox())!;
+  const downBox = (await thumbsDown.boundingBox())!;
+  const confusedBox = (await confused.boundingBox())!;
+  expect(Math.abs(upBox.y - downBox.y)).toBeLessThanOrEqual(2);
+  expect(downBox.x).toBeGreaterThan(upBox.x);
+  expect(confusedBox.y).toBeGreaterThan(upBox.y + 10);
+  await thumbsUp.click();
   const thumb = issue.getByRole("button", {
     name: "Thumbs up: 1 reaction",
     exact: true,

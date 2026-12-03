@@ -348,6 +348,24 @@ for (const view of ["issues", "pulls"] as const) {
     await reactions.focus();
     await page.keyboard.press("ArrowRight");
     await expect(total).toBeFocused();
+    const thumbsUp = page.getByRole("menuitemradio", {
+      name: "👍 reactions",
+      exact: true,
+    });
+    const thumbsDown = page.getByRole("menuitemradio", {
+      name: "👎 reactions",
+      exact: true,
+    });
+    const confused = page.getByRole("menuitemradio", {
+      name: "😕 reactions",
+      exact: true,
+    });
+    const upBox = (await thumbsUp.boundingBox())!;
+    const downBox = (await thumbsDown.boundingBox())!;
+    const confusedBox = (await confused.boundingBox())!;
+    expect(Math.abs(upBox.y - downBox.y)).toBeLessThanOrEqual(2);
+    expect(downBox.x).toBeGreaterThan(upBox.x);
+    expect(confusedBox.y).toBeGreaterThan(upBox.y + 10);
     await page.keyboard.press("Enter");
     await expect(page).not.toHaveURL(/before=/);
     await expect

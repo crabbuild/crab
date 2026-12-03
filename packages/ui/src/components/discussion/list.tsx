@@ -1,6 +1,5 @@
 import { useLayoutEffect, useRef, useState, type ComponentProps } from "react";
 import {
-  AlignJustifyIcon,
   ArrowDownIcon,
   ArrowUpIcon,
   CalendarPlusIcon,
@@ -9,6 +8,8 @@ import {
   ListFilterIcon,
   SmileIcon,
   Rows2Icon,
+  Rows3Icon,
+  Rows4Icon,
   ChevronDownIcon,
   MessageSquareIcon,
   ArrowDownWideNarrowIcon,
@@ -76,16 +77,19 @@ const sorts = [
   ["comments", "Comments", MessageSquareIcon],
   ["relevance", "Relevance", ListFilterIcon],
 ] as const;
+const emojiReactionSorts = [
+  ["thumbs_up", "👍", "👍 reactions"],
+  ["thumbs_down", "👎", "👎 reactions"],
+  ["laugh", "😄", "😄 reactions"],
+  ["hooray", "🎉", "🎉 reactions"],
+  ["confused", "😕", "😕 reactions"],
+  ["heart", "❤️", "❤️ reactions"],
+  ["rocket", "🚀", "🚀 reactions"],
+  ["eyes", "👀", "👀 reactions"],
+] as const;
 const reactionSorts = [
   ["reactions", "Total reactions"],
-  ["thumbs_up", "👍 reactions"],
-  ["thumbs_down", "👎 reactions"],
-  ["laugh", "😄 reactions"],
-  ["hooray", "🎉 reactions"],
-  ["confused", "😕 reactions"],
-  ["heart", "❤️ reactions"],
-  ["rocket", "🚀 reactions"],
-  ["eyes", "👀 reactions"],
+  ...emojiReactionSorts.map(([value, , label]) => [value, label] as const),
 ] as const;
 
 export const discussionSortOptions = [...sorts, ...reactionSorts].map(
@@ -109,6 +113,8 @@ export function discussionFilters(url: URL) {
   };
 }
 
+export type DiscussionDensity = "default" | "comfortable" | "compact";
+
 export function DiscussionListControls({
   repo,
   url,
@@ -128,8 +134,8 @@ export function DiscussionListControls({
     "counts" | "navigation" | "matching" | "lock_filter"
   >;
   loading: boolean;
-  density: "comfortable" | "compact";
-  onDensityChange: (density: "comfortable" | "compact") => void;
+  density: DiscussionDensity;
+  onDensityChange: (density: DiscussionDensity) => void;
   selecting: boolean;
   href: (filters: Record<string, string | undefined>) => string;
 }) {
@@ -147,7 +153,7 @@ export function DiscussionListControls({
       setLayout(
         width < 320
           ? "compact"
-          : width < (view === "pulls" ? 900 : 840)
+          : width < (view === "pulls" ? 932 : 872)
             ? "overflow"
             : "full",
       );
@@ -346,16 +352,33 @@ export function DiscussionListControls({
                       {reactionSelected && <CheckIcon aria-hidden="true" />}
                     </DropdownMenuSubTrigger>
                     <DropdownMenuPortal>
-                      <DropdownMenuSubContent className="w-48">
+                      <DropdownMenuSubContent className="w-auto min-w-44 p-1.5">
                         <DropdownMenuRadioGroup
                           value={filters.sort}
                           onValueChange={(sort) => change({ sort })}
                         >
-                          {reactionSorts.map(([value, label]) => (
-                            <DropdownMenuRadioItem key={value} value={value}>
-                              {label}
-                            </DropdownMenuRadioItem>
-                          ))}
+                          <DropdownMenuRadioItem value="reactions">
+                            Total reactions
+                          </DropdownMenuRadioItem>
+                          <DropdownMenuSeparator />
+                          <div className="grid grid-cols-4 gap-1">
+                            {emojiReactionSorts.map(([value, emoji, label]) => (
+                              <DropdownMenuRadioItem
+                                key={value}
+                                value={value}
+                                aria-label={label}
+                                title={label}
+                                className="h-8 w-full justify-center rounded-md p-0 text-base data-[state=checked]:bg-accent data-[state=checked]:text-accent-foreground data-[state=checked]:ring-1 data-[state=checked]:ring-border [&_[data-slot=dropdown-menu-radio-item-indicator]]:hidden"
+                              >
+                                <span
+                                  aria-hidden="true"
+                                  className="leading-none"
+                                >
+                                  {emoji}
+                                </span>
+                              </DropdownMenuRadioItem>
+                            ))}
+                          </div>
                         </DropdownMenuRadioGroup>
                       </DropdownMenuSubContent>
                     </DropdownMenuPortal>
@@ -398,14 +421,19 @@ export function DiscussionListControls({
           aria-label="List density"
           value={density}
           onValueChange={(value) => {
-            if (value === "comfortable" || value === "compact")
+            if (
+              value === "comfortable" ||
+              value === "default" ||
+              value === "compact"
+            )
               onDensityChange(value);
           }}
         >
           {(
             [
               { value: "comfortable", label: "Comfortable", Icon: Rows2Icon },
-              { value: "compact", label: "Compact", Icon: AlignJustifyIcon },
+              { value: "default", label: "Default", Icon: Rows3Icon },
+              { value: "compact", label: "Compact", Icon: Rows4Icon },
             ] as const
           ).map(({ value, label, Icon }) => (
             <Tooltip key={value}>

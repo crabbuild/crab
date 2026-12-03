@@ -83,6 +83,7 @@ test("discussion groups keep one frame on hover and row controls align with the 
   const state = page.getByRole("navigation", { name: "Issue state" });
   const density = page.getByRole("radiogroup", { name: "List density" });
   const comfortable = density.getByRole("radio", { name: "Comfortable" });
+  const naturalDefault = density.getByRole("radio", { name: "Default" });
   const compact = density.getByRole("radio", { name: "Compact" });
   const title = page.getByRole("link", { name: issueTitle, exact: true });
   const row = page.getByRole("listitem").filter({ has: title });
@@ -123,6 +124,8 @@ test("discussion groups keep one frame on hover and row controls align with the 
       await expect(segment).toHaveCSS("border-top-width", "0px");
       await expect(group).toHaveCSS("border-color", frame);
     }
+    await naturalDefault.click();
+    await expectAlignment();
     await comfortable.click();
     await expect(checkbox).toHaveCSS("margin-top", "3.2px");
     await expectAlignment();
@@ -133,6 +136,8 @@ test("discussion groups keep one frame on hover and row controls align with the 
   expect(
     await title.evaluate((element) => element.getClientRects().length),
   ).toBeGreaterThan(1);
+  await expectAlignment();
+  await naturalDefault.click();
   await expectAlignment();
 });
 
@@ -176,32 +181,77 @@ test("density changes both discussion kinds without fetching, rewriting the quer
     "/team/project/issues?q=is%3Aopen&sort=comments&direction=asc&powerbar=1",
   );
   const row = page.locator(".issue-list li").first();
+  const pullRow = page.locator(".issue-list li").nth(1);
   await expect(row).toContainText("Keep navigation predictable");
-  const comfortable = (await row.boundingBox())!.height;
+  await expect(page.locator(".issue-list")).toHaveAttribute(
+    "data-density",
+    "default",
+  );
+  const group = page.getByRole("radiogroup", { name: "List density" });
+  const comfortableRadio = group.getByRole("radio", {
+    name: "Comfortable",
+    exact: true,
+  });
+  const defaultRadio = group.getByRole("radio", {
+    name: "Default",
+    exact: true,
+  });
+  const compactRadio = group.getByRole("radio", {
+    name: "Compact",
+    exact: true,
+  });
+  await expect(defaultRadio).toHaveAttribute("aria-checked", "true");
+  const defaultHeight = (await row.boundingBox())!.height;
   const url = page.url();
   const before = reads.length;
-  const group = page.getByRole("radiogroup", { name: "List density" });
-  await group.getByRole("radio", { name: "Comfortable", exact: true }).focus();
-  await page.keyboard.press("ArrowRight");
-  await expect(
-    group.getByRole("radio", { name: "Compact", exact: true }),
-  ).toBeFocused();
+
+  await defaultRadio.focus();
+  await page.keyboard.press("ArrowLeft");
+  await expect(comfortableRadio).toBeFocused();
   await page.keyboard.press("Space");
-  await expect(
-    group.getByRole("radio", { name: "Compact", exact: true }),
-  ).toHaveAttribute("aria-checked", "true");
-  const selectedColor = await group
-    .getByRole("radio", { name: "Compact", exact: true })
-    .evaluate((element) => getComputedStyle(element).backgroundColor);
-  const unselectedColor = await group
-    .getByRole("radio", { name: "Comfortable", exact: true })
-    .evaluate((element) => getComputedStyle(element).backgroundColor);
+  await expect(comfortableRadio).toHaveAttribute("aria-checked", "true");
+  await expect(page.locator(".issue-list")).toHaveAttribute(
+    "data-density",
+    "comfortable",
+  );
+  const comfortableHeight = (await row.boundingBox())!.height;
+  expect(comfortableHeight).toBeGreaterThan(defaultHeight + 10);
+
+  await page.keyboard.press("ArrowRight");
+  await page.keyboard.press("ArrowRight");
+  await expect(compactRadio).toBeFocused();
+  await page.keyboard.press("Space");
+  await expect(compactRadio).toHaveAttribute("aria-checked", "true");
+  const selectedColor = await compactRadio.evaluate(
+    (element) => getComputedStyle(element).backgroundColor,
+  );
+  const unselectedColor = await comfortableRadio.evaluate(
+    (element) => getComputedStyle(element).backgroundColor,
+  );
   expect(selectedColor).not.toBe(unselectedColor);
   await expect(page.locator(".issue-list")).toHaveAttribute(
     "data-density",
     "compact",
   );
-  expect((await row.boundingBox())!.height).toBeLessThan(comfortable - 12);
+  const compactHeight = (await row.boundingBox())!.height;
+  expect(compactHeight).toBeLessThan(defaultHeight - 10);
+  expect(compactHeight).toBeLessThanOrEqual(46);
+  expect((await pullRow.boundingBox())!.height).toBeLessThanOrEqual(46);
+
+  // Compact renders title, metadata, and PR branches on the same horizontal row.
+  const singleRowSpread = await pullRow.evaluate((item) => {
+    const title = item.querySelector(".issue-link")!;
+    const meta = item.querySelector(".discussion-row-meta")!;
+    const branches = item.querySelector(".pull-branches")!;
+    const center = (element: Element) => {
+      const rect = element.getBoundingClientRect();
+      return rect.top + rect.height / 2;
+    };
+    const centers = [center(title), center(meta), center(branches)];
+    return Math.max(...centers) - Math.min(...centers);
+  });
+  expect(singleRowSpread).toBeLessThanOrEqual(4);
+
   expect(page.url()).toBe(url);
   expect(reads.length).toBe(before);
   await expect(row.getByText("Help wanted", { exact: true })).toBeVisible();
@@ -210,9 +260,7 @@ test("density changes both discussion kinds without fetching, rewriting the quer
   ).toBeVisible();
   await expect(row.getByRole("link", { name: "3 comments" })).toBeVisible();
   await expect(row).toContainText("by Alice");
-  await expect(page.locator(".issue-list li").nth(1)).toContainText(
-    "feature/navigation",
-  );
+  await expect(pullRow).toContainText("feature/navigation");
   await page.reload();
   await expect(page.locator(".issue-list")).toHaveAttribute(
     "data-density",
@@ -229,7 +277,12 @@ test("density changes both discussion kinds without fetching, rewriting the quer
   await expect(
     page.getByRole("complementary", { name: "Pull request navigation" }),
   ).toBeVisible();
-  await page.getByRole("radio", { name: "Comfortable", exact: true }).click();
+  await defaultRadio.click();
+  await expect(page.locator(".issue-list")).toHaveAttribute(
+    "data-density",
+    "default",
+  );
+  await comfortableRadio.click();
   await expect(page.locator(".issue-list")).toHaveAttribute(
     "data-density",
     "comfortable",
@@ -322,6 +375,10 @@ for (const view of ["issues", "pulls"] as const) {
     await fixture(page);
     await page.setViewportSize({ width: 390, height: 844 });
     await page.goto(`/team/project/${view}`);
+    await expect(page.locator(".issue-list")).toHaveAttribute(
+      "data-density",
+      "default",
+    );
     await selectDarkTheme(page);
     await page.getByRole("radio", { name: "Compact", exact: true }).click();
     await page
