@@ -1,7 +1,9 @@
 use crate::tests::git::{git, success};
 
 mod faults;
-pub(crate) use faults::{fault_plan_intent, fault_plan_receipt, hold_policy_lease};
+pub(crate) use faults::{
+    fault_plan_intent, fault_plan_receipt, hold_policy_lease, reject_plan_marker,
+};
 mod sdk;
 
 use crate::server::Server;

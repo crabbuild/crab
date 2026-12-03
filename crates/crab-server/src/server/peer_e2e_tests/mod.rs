@@ -6,6 +6,7 @@ use uuid::Uuid;
 mod automation;
 mod credential_recovery;
 mod deploy_audit;
+mod file_recovery;
 mod flow_audit;
 mod pending_credentials;
 mod process;

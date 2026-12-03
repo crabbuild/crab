@@ -182,7 +182,7 @@ async fn rustfs_release_creation_recovers_exact_draft_and_publish_after_reply_lo
     }
 }
 
-async fn seed_release_target(fixture: &ProcessFixture) -> String {
+pub(super) async fn seed_release_target(fixture: &ProcessFixture) -> String {
     let replica = &fixture.first;
     let origin = replica.origin.as_str();
     run(fixture

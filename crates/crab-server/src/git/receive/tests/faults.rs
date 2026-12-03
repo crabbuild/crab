@@ -28,6 +28,7 @@ enum Fault {
     LostMarkerReply,
     LostMarkerReadback,
     RejectedMarker,
+    ArmedRejectedMarker,
     CancelAfterHead,
     CancelAfterMarker,
     ReadinessAfterMarker,
@@ -111,6 +112,30 @@ pub(crate) fn fault_plan_receipt() -> (Store, impl Fn(bool)) {
     })
 }
 
+pub(crate) fn reject_plan_marker() -> (Store, impl Fn(bool)) {
+    let backing = Arc::new(FaultStore {
+        inner: Arc::new(object_store::memory::InMemory::new()),
+        marker_prefix: String::new(),
+        root_path: String::new(),
+        head_path: String::new(),
+        committed: AtomicBool::new(false),
+        fail_plan_io: AtomicBool::new(false),
+        cancel: CancellationToken::new(),
+        fault: Fault::ArmedRejectedMarker,
+    });
+    let store = Store::with_retry(
+        backing.clone(),
+        crab_storage::RetryPolicy {
+            max_attempts: 1,
+            base: Duration::ZERO,
+            cap: Duration::ZERO,
+        },
+    );
+    (store, move |active| {
+        backing.fail_plan_io.store(active, Ordering::SeqCst);
+    })
+}
+
 pub(crate) struct HeldPolicyLease(Arc<FaultStore>);
 
 impl HeldPolicyLease {
@@ -186,7 +211,11 @@ impl ObjectStore for FaultStore {
         } else {
             location.as_ref().starts_with(&self.marker_prefix)
         };
-        if marker && matches!(self.fault, Fault::RejectedMarker) {
+        if marker
+            && (matches!(self.fault, Fault::RejectedMarker)
+                || (matches!(self.fault, Fault::ArmedRejectedMarker)
+                    && self.fail_plan_io.load(Ordering::SeqCst)))
+        {
             return Err(disconnected());
         }
         let result = self.inner.put_opts(location, payload, options).await?;

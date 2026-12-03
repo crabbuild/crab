@@ -33,43 +33,11 @@ fn multibyte_upload_paths_return_bad_request() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn original_file_commands_recover_after_tips_advance_and_paths_disappear() {
-    use crate::tests::{git, http::Harness};
+    use crate::tests::http::Harness;
     use reqwest::Method;
     use serde_json::{Value, json};
     let h = Harness::new(false).await;
-    let cookie = h.login().await;
-    let issued: Value = h
-        .write(
-            Method::POST,
-            "/api/git-token",
-            &cookie,
-            json!({"owner":"team","repository":"private","access":"write"}),
-        )
-        .await
-        .error_for_status()
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    let directory = tempfile::tempdir().unwrap();
-    git::success(
-        directory.path(),
-        &["init", "--initial-branch=main", "--object-format=sha1", "."],
-    )
-    .await;
-    std::fs::write(directory.path().join("existing.txt"), "old\n").unwrap();
-    git::success(directory.path(), &["add", "."]).await;
-    git::success(directory.path(), &["commit", "-m", "Seed file recovery"]).await;
-    let mut head = git::success(directory.path(), &["rev-parse", "HEAD"]).await;
-    let remote = format!("{}/git/team/private.git", h.origin);
-    assert!(
-        git::with_http_token(
-            directory.path(),
-            issued["token"].as_str().unwrap(),
-            &["push", &remote, "HEAD:refs/heads/main"]
-        )
-        .await
-    );
+    let (cookie, mut head, _directory) = seed_files(&h).await;
     let root = "/api/repos/team/private";
     let existing = "6578697374696e672e747874";
     let mut blob = object_id(Kind::Blob, b"old\n").unwrap().to_string();
@@ -189,4 +157,220 @@ async fn original_file_commands_recover_after_tips_advance_and_paths_disappear()
 fn old_tabs_without_command_identity_are_rejected_actionably() {
     let body = serde_json::json!({"branch":"refs/heads/main","expected_head":"1".repeat(40),"path_hex":"61","content":"a","message":"Create"});
     assert!(serde_json::from_value::<CreateInput>(body).is_err());
+}
+
+async fn seed_files(h: &crate::tests::http::Harness) -> (String, String, tempfile::TempDir) {
+    use crate::tests::git;
+    use reqwest::Method;
+    use serde_json::{Value, json};
+    let cookie = h.login().await;
+    let issued: Value = h
+        .write(
+            Method::POST,
+            "/api/git-token",
+            &cookie,
+            json!({"owner":"team","repository":"private","access":"write"}),
+        )
+        .await
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let directory = tempfile::tempdir().unwrap();
+    git::success(
+        directory.path(),
+        &["init", "--initial-branch=main", "--object-format=sha1", "."],
+    )
+    .await;
+    std::fs::write(directory.path().join("existing.txt"), "old\n").unwrap();
+    std::fs::write(
+        directory.path().join(".gitattributes"),
+        "*.native filter=crab\n",
+    )
+    .unwrap();
+    git::success(directory.path(), &["add", "."]).await;
+    git::success(directory.path(), &["commit", "-m", "Seed file recovery"]).await;
+    let head = git::success(directory.path(), &["rev-parse", "HEAD"]).await;
+    let remote = format!("{}/git/team/private.git", h.origin);
+    assert!(
+        git::with_http_token(
+            directory.path(),
+            issued["token"].as_str().unwrap(),
+            &["push", &remote, "HEAD:refs/heads/main"]
+        )
+        .await
+    );
+    (cookie, head, directory)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn original_receipt_repairs_a_missing_terminal_and_unreadable_proof_never_rejects() {
+    use crate::tests::http::Harness;
+    use reqwest::Method;
+    use serde_json::{Value, json};
+    let (store, fail_receipt) = crate::git::receive::fault_plan_receipt();
+    let h = Harness::new_with_store(false, false, store).await;
+    let (cookie, head, _directory) = seed_files(&h).await;
+    let body = json!({"request_id":uuid::Uuid::new_v4(),"branch":"refs/heads/main","expected_head":head,"path_hex":"726563656970742e747874","content":"Committed once\n","message":"Original receipt"});
+    let path = "/api/repos/team/private/contents";
+    fail_receipt(true);
+    let first = h.write(Method::POST, path, &cookie, body.clone()).await;
+    assert!(first.status().is_success() || first.status().is_server_error());
+    assert!(!first.headers().contains_key("x-crab-write-outcome"));
+    let repo = &h.server.repositories.values()[0];
+    let published = repo.ref_oid("refs/heads/main").await.unwrap().unwrap();
+    assert_ne!(published, head);
+    let unreadable = h.write(Method::POST, path, &cookie, body.clone()).await;
+    assert!(unreadable.status().is_server_error());
+    assert!(!unreadable.headers().contains_key("x-crab-write-outcome"));
+    fail_receipt(false);
+    let original: Value = h
+        .write(Method::POST, path, &cookie, body.clone())
+        .await
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(original["commit"], published);
+    let terminals = repo
+        .store
+        .list_prefix(&repo.layout.repo_path("v2/plans"))
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|m| m.location.as_ref().ends_with("/terminal.json"))
+        .collect::<Vec<_>>();
+    // The ordinary seed push has no reviewed plan; exactly this browser plan
+    // owns the only terminal. Reconstruct it from the canonical committed marker.
+    assert_eq!(terminals.len(), 1);
+    let terminal = &terminals[0].location;
+    let bytes = repo
+        .store
+        .get_with_etag_bounded(terminal, 64 * 1024)
+        .await
+        .unwrap()
+        .0;
+    repo.store.delete(terminal).await.unwrap();
+    let replay: Value = h
+        .write(Method::POST, path, &cookie, body)
+        .await
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(replay, original);
+    assert_eq!(
+        repo.store
+            .get_with_etag_bounded(terminal, 64 * 1024)
+            .await
+            .unwrap()
+            .0,
+        bytes
+    );
+    assert_eq!(
+        repo.ref_oid("refs/heads/main").await.unwrap().as_deref(),
+        original["commit"].as_str()
+    );
+    h.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn ordinary_pointer_text_is_literal_but_managed_attribute_intent_is_refused() {
+    use crate::tests::http::Harness;
+    use reqwest::Method;
+    use serde_json::{Value, json};
+    let h = Harness::new(false).await;
+    let (cookie, head, _directory) = seed_files(&h).await;
+    let pointer = String::from_utf8(
+        crab_types::pointer::Pointer {
+            file_hash: [7; 32],
+            size: 4096,
+            shard_hint: None,
+        }
+        .serialize(),
+    )
+    .unwrap();
+    let path = "/api/repos/team/private/contents";
+    let body = json!({"request_id":uuid::Uuid::new_v4(),"branch":"refs/heads/main","expected_head":head,"path_hex":"7265706f72742e747874","content":pointer,"message":"Store ordinary pointer text"});
+    let published: Value = h
+        .write(Method::POST, path, &cookie, body)
+        .await
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let preview = h
+        .json(
+            &format!(
+                "/api/repos/team/private/file-preview?rev={}&path_hex=7265706f72742e747874",
+                published["commit"].as_str().unwrap()
+            ),
+            &cookie,
+        )
+        .await;
+    assert_eq!(preview["preview"]["text"], pointer);
+    let refused = h.write(Method::POST,path,&cookie,json!({"request_id":uuid::Uuid::new_v4(),"branch":"refs/heads/main","expected_head":published["commit"],"path_hex":"646174612e6e6174697665","content":pointer,"message":"Cannot claim native authority from ordinary text"})).await;
+    assert!(!refused.status().is_success());
+    let repo = &h.server.repositories.values()[0];
+    assert_eq!(
+        repo.ref_oid("refs/heads/main").await.unwrap().as_deref(),
+        published["commit"].as_str()
+    );
+    h.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn attempted_file_plan_without_commit_stays_uncertain_after_storage_recovers() {
+    use crate::tests::http::Harness;
+    use reqwest::Method;
+    use serde_json::json;
+    let (store, reject_marker) = crate::git::receive::reject_plan_marker();
+    let h = Harness::new_with_store(false, false, store).await;
+    let (cookie, head, _directory) = seed_files(&h).await;
+    let body = json!({"request_id":uuid::Uuid::new_v4(),"branch":"refs/heads/main","expected_head":head,"path_hex":"756e6365727461696e2e747874","content":"Never ACK\n","message":"Uncertain original"});
+    reject_marker(true);
+    let path = "/api/repos/team/private/contents";
+    let first = h.write(Method::POST, path, &cookie, body.clone()).await;
+    assert!(!first.status().is_success());
+    assert!(!first.headers().contains_key("x-crab-write-outcome"));
+    reject_marker(false);
+    let repo = &h.server.repositories.values()[0];
+    let plans = repo
+        .store
+        .list_prefix(&repo.layout.repo_path("v2/plans"))
+        .await
+        .unwrap();
+    assert_eq!(
+        plans
+            .iter()
+            .filter(|m| m.location.as_ref().ends_with("/intent.json"))
+            .count(),
+        1
+    );
+    assert!(
+        !plans
+            .iter()
+            .any(|m| m.location.as_ref().ends_with("/terminal.json"))
+    );
+    let retry = h.write(Method::POST, path, &cookie, body).await;
+    assert_eq!(retry.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(!retry.headers().contains_key("x-crab-write-outcome"));
+    assert_eq!(
+        repo.ref_oid("refs/heads/main").await.unwrap().as_deref(),
+        Some(head.as_str())
+    );
+    let after = repo
+        .store
+        .list_prefix(&repo.layout.repo_path("v2/plans"))
+        .await
+        .unwrap();
+    assert_eq!(
+        after.iter().map(|m| &m.location).collect::<Vec<_>>(),
+        plans.iter().map(|m| &m.location).collect::<Vec<_>>()
+    );
+    h.close().await;
 }
