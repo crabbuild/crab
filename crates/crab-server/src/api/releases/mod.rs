@@ -785,8 +785,12 @@ async fn detail_view(
         let workspace = storage::workspace(server, repo, selector)
             .await?
             .ok_or(Error::ReleaseNotFound)?;
-        let release = visible_release_record(Some(workspace.release), true)?;
+        let can_write = principal.can_write(repo.id);
+        let release = visible_release_record(Some(workspace.release), can_write)?;
         let mut value = view(&release);
+        if !can_write {
+            return Ok(value);
+        }
         value["pending_assets"] = match workspace.pending {
             Some(items) => json!(items.into_iter().map(|item| json!({"id":uuid::Uuid::from_bytes(item.id),"name":item.name,"expected_version":item.expected_version})).collect::<Vec<_>>()),
             None => Value::Null,
