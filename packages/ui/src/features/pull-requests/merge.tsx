@@ -684,14 +684,6 @@ export function MergePanel({
           refresh={refresh}
         />
       )}
-      {!pending && (
-        <PullReadinessControl
-          repo={repo}
-          pull={pull}
-          csrf={csrf}
-          onSaved={refresh}
-        />
-      )}
     </section>
   );
 }

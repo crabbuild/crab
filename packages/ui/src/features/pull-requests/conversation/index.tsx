@@ -133,6 +133,7 @@ export function PullConversation({
                   readOnly={repo.archived}
                   onStateChanged={refresh}
                   actions={(change, withComment) =>
+                    withComment &&
                     pull.can_manage &&
                     !repo.archived && (
                       <Button
@@ -155,13 +156,9 @@ export function PullConversation({
                           })
                         }
                       >
-                        {withComment
-                          ? pull.state === "open"
-                            ? "Close with comment"
-                            : "Reopen with comment"
-                          : pull.state === "open"
-                            ? "Close pull request"
-                            : "Reopen pull request"}
+                        {pull.state === "open"
+                          ? "Close with comment"
+                          : "Reopen with comment"}
                       </Button>
                     )
                   }

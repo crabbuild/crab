@@ -137,6 +137,20 @@ async function setupMultiFilePull(
     },
   );
 
+  await page.route(
+    (url) => url.pathname === "/api/repos/team/project/pulls/1/lock",
+    (route) =>
+      route.fulfill({
+        json: {
+          version: 0,
+          locked: false,
+          reason: null,
+          can_manage: true,
+          can_post: true,
+        },
+      }),
+  );
+
   return { fixture, changes };
 }
 
@@ -380,6 +394,32 @@ test("conversation overview summary and date-grouped commits match GitHub workfl
   await setupMultiFilePull(page, ["src/app.ts", "README.md"]);
   await page.setViewportSize({ width: 1280, height: 900 });
   await page.goto("/team/project/pull/1");
+
+  const conversationBox = (await page
+    .locator(".pull-conversation")
+    .boundingBox())!;
+  expect(conversationBox.width).toBeGreaterThan(880);
+  await expect(
+    page
+      .locator(".pull-header-shell")
+      .getByRole("button", { name: "Lock conversation", exact: true }),
+  ).toHaveCount(0);
+  const sidebar = page.getByRole("complementary", { name: "Metadata" });
+  await expect(
+    sidebar.getByRole("button", { name: "Convert to draft", exact: true }),
+  ).toBeVisible();
+  await expect(
+    sidebar.getByRole("button", { name: "Close pull request", exact: true }),
+  ).toBeVisible();
+  await expect(
+    sidebar.getByRole("button", { name: "Lock conversation", exact: true }),
+  ).toBeVisible();
+  await expect(
+    sidebar.getByRole("button", {
+      name: "Copy pull request link",
+      exact: true,
+    }),
+  ).toBeVisible();
 
   const overview = page.getByRole("region", {
     name: "Pull request status summary",

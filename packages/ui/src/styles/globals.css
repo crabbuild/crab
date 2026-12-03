@@ -990,7 +990,7 @@ main {
   --trees-item-padding-x-override: 6px;
 }
 html:has(.change-workspace-full) {
-  scroll-padding-top: 100px;
+  scroll-padding-top: 128px;
 }
 .change-workspace.change-workspace-full {
   height: auto;
@@ -1005,17 +1005,25 @@ html:has(.change-workspace-full) {
   top: var(--pull-context-h, 45px);
   z-index: 20;
   min-height: 44px;
-  padding: --spacing(1.5) --spacing(4);
+  gap: --spacing(1.5) --spacing(2);
+  padding: --spacing(1.5) --spacing(3);
   background: color-mix(in srgb, var(--background) 96%, transparent);
   backdrop-filter: blur(8px);
+}
+.change-workspace-full .change-workspace-toolbar-left,
+.change-workspace-full .change-workspace-toolbar-right {
+  gap: --spacing(1.5);
 }
 @media (max-width: 1480px) {
   .change-workspace-full .change-workspace-breakdown {
     display: none;
   }
 }
+.change-workspace-full .pull-review-viewed-status {
+  gap: --spacing(1.5);
+}
 .change-workspace-full .pull-review-viewed-status [data-slot="progress"] {
-  width: 72px;
+  width: 52px;
 }
 .change-workspace-full .diff-large-pr-banner {
   border: 1px solid var(--border);
@@ -2245,6 +2253,9 @@ html:has(.change-workspace-full) {
 .pulls-page {
   max-width: 1216px;
   margin: 0 auto;
+}
+.pulls-page.pull-detail:not(.pull-detail-wide) {
+  max-width: 1344px;
 }
 .pulls-page.pull-detail-wide {
   max-width: none;
@@ -3939,11 +3950,51 @@ html:has(.change-workspace-full) {
   align-items: start;
   gap: --spacing(8);
 }
+.pull-detail .discussion-detail-layout {
+  grid-template-columns: minmax(0, 1fr) 280px;
+}
 .discussion-main {
   min-width: 0;
 }
-.discussion-main .pull-conversation {
+.discussion-main .pull-conversation,
+.discussion-detail-layout > .pull-conversation {
   max-width: none;
+}
+.pull-lock-status {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: --spacing(2);
+  margin: 0 0 --spacing(2.5);
+  font-size: var(--text-xs);
+  color: var(--muted-foreground);
+}
+.discussion-metadata .pull-sidebar-actions {
+  display: grid;
+  gap: --spacing(1);
+  border-bottom: 0;
+  padding-bottom: 0;
+}
+.pull-sidebar-action {
+  width: 100%;
+  justify-content: flex-start;
+  gap: --spacing(2);
+  padding-inline: --spacing(1.5);
+  font-size: var(--text-xs);
+  font-weight: 500;
+  color: var(--foreground);
+}
+.pull-sidebar-action svg {
+  color: var(--muted-foreground);
+  flex-shrink: 0;
+}
+.pull-sidebar-action-danger,
+.pull-sidebar-action-danger svg {
+  color: var(--destructive);
+}
+.pull-sidebar-action-danger:hover {
+  color: var(--destructive);
+  background: color-mix(in srgb, var(--destructive) 8%, transparent);
 }
 .discussion-metadata {
   font-size: var(--text-xs);
@@ -4877,6 +4928,7 @@ html:has(.change-workspace-full) {
     grid-template-columns: 1fr;
   }
   .discussion-detail-layout,
+  .pull-detail .discussion-detail-layout,
   .discussion-create-layout {
     grid-template-columns: 1fr;
     gap: --spacing(5);

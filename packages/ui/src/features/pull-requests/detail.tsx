@@ -1,5 +1,6 @@
 import {
   ConversationLockControl,
+  ConversationLockStatus,
   useConversationLock,
 } from "@/components/discussion/conversation/lock";
 import { mergeMethod } from "./merge-methods";
@@ -38,6 +39,8 @@ import {
   GitMergeIcon,
   GitPullRequestClosedIcon,
   GitPullRequestDraftIcon,
+  GitPullRequestIcon,
+  LinkIcon,
   ShieldLockIcon,
 } from "@primer/octicons-react";
 import { PanelRightCloseIcon, PanelRightOpenIcon } from "lucide-react";
@@ -50,6 +53,7 @@ import { PullConversation } from "./conversation";
 import { useCommentSubmission } from "@/components/discussion/conversation/compose";
 import type { PullRequest } from "./model";
 import { branch, pullIcons, pullStatus } from "./presentation";
+import { PullReadinessControl } from "./readiness";
 import { ReviewChanges, type ReviewDraft } from "./reviews/form";
 import { PendingComments, usePendingReview } from "./reviews/pending";
 import { Reviewers } from "./reviews/reviewers";
@@ -452,12 +456,7 @@ export function PullDetail({
                 )}
               </div>
             </div>
-            <ConversationLockControl
-              repo={repo}
-              target={`pulls/${number}`}
-              csrf={csrf}
-              onChanged={() => setEpoch((value) => value + 1)}
-            />
+            <ConversationLockStatus />
             <nav className="pull-tabs" aria-label="Pull request">
               <Link
                 className={tab === "conversation" ? "active" : ""}
@@ -661,7 +660,100 @@ export function PullDetail({
                     onSaved={refresh}
                     allowIssueClosure={data.state !== "merged"}
                     reviewers={reviewers}
-                  />
+                  >
+                    {!publicReader && (
+                      <section
+                        className="metadata-section pull-sidebar-actions"
+                        aria-label="Pull request actions"
+                      >
+                        {data.can_manage &&
+                          data.state === "open" &&
+                          !data.draft &&
+                          !data.merge_pending &&
+                          !repo.archived && (
+                            <PullReadinessControl
+                              variant="sidebar"
+                              repo={repo}
+                              pull={data}
+                              csrf={csrf}
+                              onSaved={refresh}
+                            />
+                          )}
+                        {data.can_manage &&
+                          data.state !== "merged" &&
+                          !repo.archived && (
+                            <Button
+                              type="button"
+                              variant="ghost"
+                              size="sm"
+                              className={
+                                data.state === "open"
+                                  ? "pull-sidebar-action pull-sidebar-action-danger"
+                                  : "pull-sidebar-action"
+                              }
+                              disabled={
+                                pull.loading ||
+                                (data.state === "closed" &&
+                                  !data.branches_available) ||
+                                comment.pending ||
+                                Boolean(comment.intent) ||
+                                comment.conflict
+                              }
+                              onClick={() =>
+                                void comment
+                                  .submitState(
+                                    {
+                                      version: data.version,
+                                      state:
+                                        data.state === "open"
+                                          ? "closed"
+                                          : "open",
+                                    },
+                                    "omit",
+                                  )
+                                  .then((saved) => {
+                                    if (saved?.stateChanged) refresh();
+                                  })
+                              }
+                            >
+                              {data.state === "open" ? (
+                                <GitPullRequestClosedIcon aria-hidden="true" />
+                              ) : (
+                                <GitPullRequestIcon aria-hidden="true" />
+                              )}
+                              {data.state === "open"
+                                ? "Close pull request"
+                                : "Reopen pull request"}
+                            </Button>
+                          )}
+                        <ConversationLockControl
+                          variant="sidebar"
+                          repo={repo}
+                          target={`pulls/${number}`}
+                          csrf={csrf}
+                          onChanged={() => setEpoch((value) => value + 1)}
+                        />
+                        <Button
+                          type="button"
+                          variant="ghost"
+                          size="sm"
+                          className="pull-sidebar-action"
+                          onClick={() =>
+                            void copyText(window.location.href, setCopiedLink)
+                          }
+                        >
+                          {copiedLink ? (
+                            <CheckIcon aria-hidden="true" />
+                          ) : (
+                            <LinkIcon aria-hidden="true" />
+                          )}
+                          {copiedLink
+                            ? "Link copied"
+                            : "Copy pull request link"}
+                        </Button>
+                      </section>
+                    )}
+                  </DiscussionMetadata>
                 </div>
               </div>
             </OverlayVisibility>
