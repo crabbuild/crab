@@ -10,6 +10,16 @@ use super::process::{ProcessFixture, get_session, login, provision, run, stop};
 async fn rustfs_deploy_token_events_survive_restart_with_sign_in_disabled() {
     let fixture = ProcessFixture::new("deploy-audit").await;
     let replica = &fixture.first;
+    let catalog: crate::catalog::CatalogDocument =
+        serde_json::from_str(&run(fixture.command(replica).args(["repository", "list"])).await)
+            .unwrap();
+    let repository = catalog
+        .repositories
+        .iter()
+        .find(|repository| repository.owner == "team" && repository.name == "private")
+        .unwrap()
+        .id
+        .to_string();
     let origin = replica.origin.as_str();
     let mut server = Some(fixture.start(replica).await);
     let outcome = std::panic::AssertUnwindSafe(async {
@@ -22,12 +32,14 @@ async fn rustfs_deploy_token_events_survive_restart_with_sign_in_disabled() {
         let issue = fixture.client.post(&path)
             .header(header::COOKIE, &cookie).header(header::ORIGIN, origin)
             .header("x-csrf-token", session["csrf"].as_str().unwrap())
+            .header("x-crab-repository-id", &repository)
             .json(&json!({"expected_version":0,"edit":{"kind":"create","name":"Audit checkout","days":7}}))
             .send().await.unwrap();
-        assert_eq!(issue.status(), reqwest::StatusCode::OK);
+        let status=issue.status();
+        let issue: Value = issue.json().await.unwrap();
+        assert_eq!(status, reqwest::StatusCode::OK, "error code: {}", issue["error"]["code"]);
         // The original secret remains only in memory; neither export nor any
         // test output retains it. Inventory identifies the actual native CID.
-        let issue: Value = issue.json().await.unwrap();
         let secret = issue["token"].as_str().unwrap();
         let list: Value = fixture.client.get(&path).header(header::COOKIE, &cookie).send().await.unwrap().json().await.unwrap();
         let cid = list["tokens"][0]["id"].as_str().unwrap().to_owned();
@@ -35,17 +47,19 @@ async fn rustfs_deploy_token_events_survive_restart_with_sign_in_disabled() {
         let revoke = fixture.client.post(&path)
             .header(header::COOKIE, &cookie).header(header::ORIGIN, origin)
             .header("x-csrf-token", session["csrf"].as_str().unwrap())
+            .header("x-crab-repository-id", &repository)
             .json(&json!({"expected_version":1,"edit":{"kind":"revoke","id":cid}}))
             .send().await.unwrap();
-        assert_eq!(revoke.status(), reqwest::StatusCode::OK);
+        let status=revoke.status();
+        let revoke:Value=revoke.json().await.unwrap();
+        assert_eq!(status, reqwest::StatusCode::OK, "error code: {}", revoke["error"]["code"]);
         stop(server.take().unwrap()).await;
         let mut config: toml::Value = toml::from_str(&std::fs::read_to_string(&replica.config).unwrap()).unwrap();
         config.as_table_mut().unwrap().remove("auth");
         std::fs::write(&replica.config, toml::to_string(&config).unwrap()).unwrap();
         server = Some(fixture.start(replica).await);
-        let repository = secret.strip_prefix("crab_deploy_").unwrap().split('.').next().unwrap();
         for command in ["deploy-audit-status", "prepare-deploy-audit"] {
-            let status: Value = serde_json::from_str(&run(fixture.command(replica).args(["cells",command,"--repository",repository])).await).unwrap();
+            let status: Value = serde_json::from_str(&run(fixture.command(replica).args(["cells",command,"--repository",repository.as_str()])).await).unwrap();
             assert_eq!(status["state"], "ready");
         }
         let current = get_session(&fixture.client, origin, "").await;
