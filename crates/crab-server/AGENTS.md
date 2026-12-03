@@ -73,12 +73,18 @@ and migration limitations.
    prepared permanent sink and filter/upper-sequence-bound export. Private
    `server/management/security_audit.rs` and `cli/security_audit.rs` expose
    preparation, status, reconciliation and JSON/CSV export. Events currently use
-   `Source::Account`, `IdentitySessions`, `Session`, `PersonalToken`, `S3Key` and `Flow`;
+   `Source::Account`, `IdentitySessions`, `Session`, `PersonalToken`, `S3Key`, `Flow` and `DeployToken`;
    MarkerV2 owns browser/Git inventory and ReplayV2 pins provider generation
    fences. Credential primaries own PAT/S3 issue/revoke outboxes; admitted
    sign-in attempts are owned by `auth/flows/`: browser-bound single claim,
    fixed anonymous rejection before one-way session admission, explicit legacy
-   retirement and exact sink acknowledgement. Deploy-token audit remains open.
+   retirement and exact sink acknowledgement. `cells/repository/deploy_tokens/`
+   commits repository-owned deploy issue/revoke events with its token ledger.
+   Explicit private preparation alone reads retired ledgers. `server/security_audit/`
+   composes five authentication-source lanes (three visits each) and one repository
+   target visit per frame, including deleted Cells even with authentication off.
+   Exact sink acknowledgements clear outboxes without changing credential versions.
+   Fleet delivery latency/capacity and SCIM desired-resource deletion remain open.
    `auth/scim/` owns the bearer-only user directory and its durable pending
    change. Reconciliation applies managed state through the same account
    revision authority while preserving independent operator holds.

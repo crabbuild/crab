@@ -5,7 +5,7 @@ use crate::{
 };
 use axum::{
     Json, Router,
-    extract::{DefaultBodyLimit, State},
+    extract::{DefaultBodyLimit, Path, State},
     routing::{get, post},
 };
 use serde_json::{Value, json};
@@ -26,6 +26,10 @@ pub(super) fn routes() -> Router<Arc<Server>> {
         .route(
             "/internal/accounts/credentials",
             get(credentials_status).post(credentials_prepare),
+        )
+        .route(
+            "/internal/security-audit/repositories/{id}",
+            get(deploy_status).post(deploy_prepare),
         )
         .layer(DefaultBodyLimit::max(64 * 1024))
 }
@@ -133,14 +137,75 @@ async fn credentials_prepare(State(server): State<Arc<Server>>) -> app::Result<J
 }
 async fn reconcile(State(server): State<Arc<Server>>) -> app::Result<Json<Value>> {
     let _permit = super::admit(&server)?;
-    let auth = server
-        .auth
-        .as_ref()
-        .ok_or(app::Error::Invalid("Sign-in is not configured"))?;
-    let cells = server.cells().ok_or(app::Error::CellUnavailable)?;
     Ok(Json(
-        json!({"progress":auth.reconcile_account_audit(cells.as_ref()).await.map_err(|error| app::Error::IdentityAuthority(Box::new(error)))?}),
+        json!({"progress":crate::server::security_audit::reconcile(&server).await?}),
     ))
+}
+
+async fn deploy_target(server: &Server, id: uuid::Uuid) -> app::Result<()> {
+    if id.is_nil() {
+        return Err(app::Error::NotFound);
+    }
+    let (document, _) = server
+        .catalog()
+        .ok_or(app::Error::NotFound)?
+        .load_snapshot()
+        .await
+        .map_err(app::repository_access_error)?;
+    if !document
+        .repositories
+        .iter()
+        .chain(document.deleted_repositories.iter().map(|r| &r.repository))
+        .any(|r| {
+            r.id == id && r.application == crate::catalog::RepositoryApplicationState::CellReady
+        })
+    {
+        return Err(app::Error::NotFound);
+    }
+    Ok(())
+}
+async fn deploy_status(
+    State(server): State<Arc<Server>>,
+    Path(id): Path<uuid::Uuid>,
+) -> app::Result<Json<Value>> {
+    deploy_target(&server, id).await?;
+    let cells = server.cells().ok_or(app::Error::CellUnavailable)?;
+    Ok(Json(serde_json::to_value(app::query_output(
+        cells
+            .query::<crate::cells::repository::deploy_tokens::GetAuditStatus>(
+                Address::Repository(id),
+                None,
+                (),
+            )
+            .await,
+    )?)?))
+}
+async fn deploy_prepare(
+    State(server): State<Arc<Server>>,
+    Path(id): Path<uuid::Uuid>,
+) -> app::Result<Json<Value>> {
+    let _permit = super::admit(&server)?;
+    deploy_target(&server, id).await?;
+    let cells = server.cells().ok_or(app::Error::CellUnavailable)?;
+    if !matches!(
+        cells
+            .query::<audit::GetStatus>(Address::Directory, None, ())
+            .await
+            .map_err(app::Error::Cell)?
+            .output,
+        audit::Status::Ready { .. }
+    ) {
+        return Err(app::Error::Invalid("Prepare the security audit sink first"));
+    }
+    Ok(Json(serde_json::to_value(app::command_output(
+        cells
+            .command::<crate::cells::repository::deploy_tokens::PrepareAudit>(
+                Address::Repository(id),
+                app::mutation_identity()?,
+                (),
+            )
+            .await,
+    )?)?))
 }
 
 #[cfg(test)]

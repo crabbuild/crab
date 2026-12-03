@@ -181,6 +181,16 @@ enum CellsCommand {
     SecurityAuditStatus,
     /// Prepare the private security-event sink without historical events.
     PrepareSecurityAudit,
+    /// Prepare deploy-token audit while old writers are stopped.
+    PrepareDeployAudit {
+        #[arg(long)]
+        repository: uuid::Uuid,
+    },
+    /// Inspect deploy-token audit preparation and pending delivery.
+    DeployAuditStatus {
+        #[arg(long)]
+        repository: uuid::Uuid,
+    },
     /// Stream a captured security-event export through private management.
     ExportSecurityAudit {
         #[arg(long, requires = "subject")]
@@ -506,6 +516,20 @@ async fn cells(config: &crab_server::Config, command: CellsCommand) -> crab_serv
             name,
             mappings_file,
         } => assignments::migrate(config, &owner, &name, mappings_file.as_deref()).await?,
+        CellsCommand::PrepareDeployAudit { repository } => {
+            security_audit::post(
+                config,
+                &format!("/internal/security-audit/repositories/{repository}"),
+            )
+            .await?
+        }
+        CellsCommand::DeployAuditStatus { repository } => {
+            management_body(
+                config,
+                &format!("/internal/security-audit/repositories/{repository}"),
+            )
+            .await?
+        }
         CellsCommand::InitializeDirectory => {
             management_request(config, reqwest::Method::POST, "/internal/directory", None)
                 .await?

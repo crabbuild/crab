@@ -54,21 +54,22 @@ fn csv_cell(value: &str) -> String {
 fn csv_entry(entry: &Value) -> Result<String> {
     let event = &entry["event"];
     let delta = &event["delta"];
-    // Anonymous admitted Flow failures have no verified identity.
+    // Flow and repository-owned credentials have no account target.
     // Preserve empty identity cells rather than fabricating a subject.
-    let (issuer, subject) =
-        if event.get("target") == Some(&Value::Null) && event["source"] == "flow" {
-            ("", "")
-        } else {
-            (
-                event["target"]["issuer"]
-                    .as_str()
-                    .ok_or(Error::Config("Security audit export identity is invalid"))?,
-                event["target"]["subject"]
-                    .as_str()
-                    .ok_or(Error::Config("Security audit export identity is invalid"))?,
-            )
-        };
+    let (issuer, subject) = if event.get("target") == Some(&Value::Null)
+        && matches!(event["source"].as_str(), Some("flow" | "deploy_token"))
+    {
+        ("", "")
+    } else {
+        (
+            event["target"]["issuer"]
+                .as_str()
+                .ok_or(Error::Config("Security audit export identity is invalid"))?,
+            event["target"]["subject"]
+                .as_str()
+                .ok_or(Error::Config("Security audit export identity is invalid"))?,
+        )
+    };
     let cells = [
         entry["sequence"].to_string(),
         entry["recorded_at_ms"].to_string(),
@@ -204,6 +205,14 @@ mod tests {
                 .unwrap()
                 .contains("\"'=cmd()\",\"'+1\"")
         );
+    }
+    #[test]
+    fn repository_credentials_export_without_a_fabricated_account_target() {
+        let entry = json!({"sequence":1,"recorded_at_ms":2,"event":{"source":"deploy_token","target":null,"delta":{"id":"opaque-event","previous_revision":0,"revision":1,"initiator":{"kind":"browser","sign_in_id":"opaque-sign-in"},"change":{"kind":"deploy_token_issued","repository_id":"repository-id","credential_id":"credential-id","expires_at":5000}}}});
+        let line = csv_entry(&entry).unwrap();
+        assert!(line.contains("\"deploy_token\",\"\",\"\","));
+        assert!(line.contains("repository-id"));
+        assert!(line.contains("opaque-sign-in"));
     }
     #[test]
     fn csv_identities_cannot_be_spreadsheet_formulas() {

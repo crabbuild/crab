@@ -3052,6 +3052,25 @@ to the same endpoint. Revoke with `edit.kind` set to `revoke` and `edit.id`
 set to the token's ID. A stale version returns HTTP 409. A repository can
 have up to 32 active deploy tokens.
 
+Issue/revoke and their security-audit outbox commit in the same Repository Cell
+transaction. Events use `source: deploy_token`, `target: null`, the actual browser
+sign-in UUID and a typed change naming repository/credential UUIDs (plus issuance
+expiry). Neither the secret nor digest is exported. Native source revisions are
+the deploy ledger version, independently of the Directory recording sequence.
+Only real grant changes create events; repeated/no-effect revoke creates none.
+
+Ledger format2 requires stopped-writer preparation for existing repositories via
+`cells prepare-deploy-audit --repository UUID`; the corresponding
+`deploy-audit-status` inspects readiness. These private mTLS controls also accept
+catalog-deleted repository UUIDs. Preparation preserves legacy grants and invents
+no issue/revoke history. Malformed/oversized ledgers or insufficient future revoke
+revision capacity stop preparation actionably; serving does not decode legacy.
+Retain source/native data until exact acknowledgement. The background sweep and
+`accounts reconcile-security-audit` deliver at most one deploy event per frame,
+even with browser authentication disabled. Deleted repository retention and
+restoration semantics remain unchanged; a restore-window deadline cannot justify
+purging an undelivered source. Large-fleet delivery latency is not qualified.
+
 ### Fetch through smart HTTP
 
 The server rejects Git protocol versions older than version 2. Override a conflicting client configuration with `git -c protocol.version=2`.

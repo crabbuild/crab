@@ -124,6 +124,15 @@ async fn change(
 ) -> Result<Json<Changed>> {
     let repo = admin(&server, &principal, &address).await?;
     let cell = app::repository_cell(&server, &repo)?;
+    let session = principal.user_session().ok_or(Error::SessionRequired)?;
+    server
+        .auth
+        .as_ref()
+        .ok_or(Error::SessionRequired)?
+        .verified_account_revision(session)
+        .await
+        .ok_or(Error::SessionRequired)?;
+    let sign_in_id = session.sign_in_id;
     let (edit, token) = match input.edit {
         Edit::Create { name, days } => {
             let id = Uuid::now_v7();
@@ -151,6 +160,7 @@ async fn change(
                 app::mutation_identity()?,
                 stored::Input {
                     expected_version: input.expected_version,
+                    sign_in_id,
                     edit,
                 },
             )
@@ -160,6 +170,9 @@ async fn change(
         stored::Outcome::Saved => Ok(Json(Changed { token })),
         stored::Outcome::Stale => Err(Error::PageChanged),
         stored::Outcome::Archived => Err(Error::Archived),
+        stored::Outcome::AuditPending => Err(Error::IdentityAuthority(Box::new(
+            super::AuthError::AuditPending,
+        ))),
         stored::Outcome::Full => Err(Error::Invalid(
             "Revoke a deploy token before creating another",
         )),

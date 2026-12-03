@@ -24,7 +24,7 @@ ordinary reads/appends never install schema. Permanent event IDs and canonical
 body digests deduplicate append independently of expiring transport receipts.
 Sequence allocation and event/receipt persistence share the native transaction.
 The envelope identifies account, identity-session, session, personal-token or
-S3-key authority; delta revisions belong to that source, independently of
+S3-key, Flow or repository deploy-token authority; delta revisions belong to that source, independently of
 recording order. Exports bind filters and a captured recorded-sequence bound.
 AccountV3, MarkerV2 and per-credential primary CASes retain bounded deltas until
 exact event-ID/digest/nonzero-sequence acknowledgement is conditionally cleared.
@@ -42,6 +42,17 @@ fallback. These owners cover account operator/managed changes, session/Git
 issuance and fences, verified provider logout and PAT/S3 issue/revoke. Fresh
 PAT/S3 provider/process/restore qualification remains open; this is not an
 enterprise or disaster-recovery readiness claim.
+
+Repository deploy-token ledger format2 owns its issue/revoke outbox in the same
+native transaction. Its64 outbox-plus-grant slots, source-revision headroom and
+128KiB serialized reservation protect every retained grant's future revoke.
+Native event-ID/digest acknowledgement changes delivery only. Explicit private
+`cells prepare-deploy-audit --repository UUID` preserves old ledger authority
+without historical events; ordinary reads/mutations require the prepared format.
+The server's shared audit coordinator reserves one of16 source visits for native
+repository delivery, includes catalog-deleted/personal-fork tombstones, and runs
+with authentication disabled. Physical Cell purge and fleet sweep latency remain
+unqualified; restore-window expiry alone does not authorize source deletion.
 
 ## Native domain liveness
 

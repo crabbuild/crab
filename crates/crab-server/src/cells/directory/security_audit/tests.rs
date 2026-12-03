@@ -73,6 +73,37 @@ fn optional_target_preserves_identity_event_bytes_and_refuses_cross_source_targe
     let bytes = anonymous().bytes().unwrap();
     assert!(!String::from_utf8_lossy(&bytes).contains("subject"));
 }
+#[test]
+fn deploy_events_target_repository_authority_and_require_a_real_browser_initiator() {
+    let mut value = anonymous();
+    value.source = Source::DeployToken;
+    value.delta.initiator = Initiator::Browser {
+        sign_in_id: Uuid::new_v4(),
+    };
+    value.delta.change = Change::DeployTokenIssued {
+        repository_id: Uuid::new_v4(),
+        credential_id: Uuid::new_v4(),
+        expires_at: 5000,
+    };
+    let bytes = value.bytes().unwrap();
+    assert!(!String::from_utf8_lossy(&bytes).contains("subject"));
+    assert_eq!(value.digest().unwrap(), *blake3::hash(&bytes).as_bytes());
+    let mut invalid = value.clone();
+    invalid.target = event("alice").target;
+    assert!(invalid.bytes().is_err());
+    let mut invalid = value.clone();
+    invalid.delta.initiator = Initiator::CredentialMaintenance;
+    assert!(invalid.bytes().is_err());
+    value.delta.change = Change::DeployTokenRevoked {
+        repository_id: Uuid::new_v4(),
+        credential_id: Uuid::new_v4(),
+    };
+    assert!(value.bytes().is_ok());
+    value.delta.initiator = Initiator::Browser {
+        sign_in_id: Uuid::nil(),
+    };
+    assert!(value.bytes().is_err());
+}
 fn request() -> MutationIdentity {
     crate::app::mutation_identity().unwrap()
 }

@@ -5,9 +5,16 @@ use super::{collaboration::next_version, *};
 
 const KEY: &str = "automation/v1/deploy-tokens";
 const LIMIT: usize = 32;
+const AUDIT_LIMIT: usize = 2 * LIMIT;
+
+mod audit;
+pub(crate) use audit::{Acknowledge, AuditStatus, GetAuditStatus, PendingAudit, PrepareAudit};
+#[cfg(test)]
+pub(super) mod tests;
 const DAY_SECONDS: u64 = 24 * 60 * 60;
 
 #[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct Summary {
     pub id: Uuid,
     pub name: String,
@@ -16,20 +23,40 @@ pub(crate) struct Summary {
     pub creator_name: String,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 struct Token {
     summary: Summary,
     digest: [u8; 32],
 }
 
-#[derive(Default, Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 struct Ledger {
+    format: u32,
     version: u64,
     tokens: Vec<Token>,
+    outbox: Vec<audit::Pending>,
+}
+
+pub(super) fn initialize(context: &Transaction<'_>) -> crate::cells::Result<()> {
+    context.put_document(
+        KEY,
+        &Ledger {
+            format: 2,
+            version: 0,
+            tokens: vec![],
+            outbox: vec![],
+        },
+    )
 }
 
 fn ledger(context: &Transaction<'_>) -> crate::cells::Result<Ledger> {
-    Ok(context.document(KEY)?.unwrap_or_default())
+    let state: Ledger = context
+        .document(KEY)?
+        .ok_or(crate::cells::Error::SchemaUnavailable)?;
+    state.validate(context)?;
+    Ok(state)
 }
 
 #[derive(Deserialize, Serialize)]
@@ -102,6 +129,7 @@ pub(crate) enum Edit {
 #[derive(Deserialize, Serialize)]
 pub(crate) struct Input {
     pub expected_version: u64,
+    pub sign_in_id: Uuid,
     pub edit: Edit,
 }
 
@@ -111,6 +139,7 @@ pub(crate) enum Outcome {
     Stale,
     Archived,
     Full,
+    AuditPending,
 }
 
 pub(crate) struct Change;
@@ -124,6 +153,11 @@ impl Mutation for Change {
         context: &mut Transaction<'_>,
         input: Input,
     ) -> crate::cells::Result<MutationResult<Outcome>> {
+        if input.sign_in_id.is_nil() {
+            return Err(crate::cells::Error::Invalid(
+                "Deploy token requires a verified sign-in",
+            ));
+        }
         let mut state = ledger(context)?;
         // Removing an entry advances the version. A delayed create request
         // cannot recreate a credential after it has been revoked.
@@ -132,7 +166,7 @@ impl Mutation for Change {
         }
         let now = timestamp(context.now_ms())? / 1_000;
         state.tokens.retain(|token| token.summary.expires_at > now);
-        match input.edit {
+        let change = match input.edit {
             Edit::Create {
                 proof,
                 name,
@@ -152,6 +186,9 @@ impl Mutation for Change {
                 if settings::archived(context)? {
                     return Ok(MutationResult::Rejected(Outcome::Archived));
                 }
+                if state.outbox.len() + state.tokens.len() + 2 > AUDIT_LIMIT {
+                    return Ok(MutationResult::Rejected(Outcome::AuditPending));
+                }
                 if state.tokens.len() >= LIMIT {
                     return Ok(MutationResult::Rejected(Outcome::Full));
                 }
@@ -162,16 +199,22 @@ impl Mutation for Change {
                 {
                     return Ok(MutationResult::Rejected(Outcome::Stale));
                 }
+                let expires_at = now + u64::from(days) * DAY_SECONDS;
                 state.tokens.push(Token {
                     summary: Summary {
                         id: proof.id,
                         name,
                         created_at: now,
-                        expires_at: now + u64::from(days) * DAY_SECONDS,
+                        expires_at,
                         creator_name: creator.name,
                     },
                     digest: proof.digest,
                 });
+                crate::cells::directory::security_audit::Change::DeployTokenIssued {
+                    repository_id: audit::repository(context)?,
+                    credential_id: proof.id,
+                    expires_at,
+                }
             }
             Edit::Revoke { id } => {
                 let count = state.tokens.len();
@@ -179,9 +222,14 @@ impl Mutation for Change {
                 if state.tokens.len() == count {
                     return Ok(MutationResult::Rejected(Outcome::Saved));
                 }
+                crate::cells::directory::security_audit::Change::DeployTokenRevoked {
+                    repository_id: audit::repository(context)?,
+                    credential_id: id,
+                }
             }
-        }
-        state.version = next_version(state.version)?;
+        };
+        state.record(context, input.sign_in_id, change)?;
+        state.reserve(context)?;
         context.put_document(KEY, &state)?;
         Ok(MutationResult::Success(Outcome::Saved))
     }

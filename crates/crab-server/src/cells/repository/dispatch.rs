@@ -295,6 +295,16 @@ pub(in crate::cells) fn dispatch_mutation(
         viewed::SetViewedFile::ID => invoke_mutation::<viewed::SetViewedFile>(context, input),
         pending_reviews::Change::ID => invoke_mutation::<pending_reviews::Change>(context, input),
         pending_reviews::Submit::ID => invoke_mutation::<pending_reviews::Submit>(context, input),
+        deploy_tokens::PrepareAudit::ID => {
+            invoke_mutation::<deploy_tokens::PrepareAudit>(context, input)
+        }
+        deploy_tokens::Acknowledge::ID => {
+            invoke_mutation::<deploy_tokens::Acknowledge>(context, input)
+        }
+        #[cfg(test)]
+        deploy_tokens::tests::Seed::ID => {
+            invoke_mutation::<deploy_tokens::tests::Seed>(context, input)
+        }
         deploy_tokens::Change::ID => invoke_mutation::<deploy_tokens::Change>(context, input),
         webhooks::QueuePublication::ID => {
             invoke_mutation::<webhooks::QueuePublication>(context, input)
@@ -609,6 +619,12 @@ pub(in crate::cells) fn dispatch_read(
         }
         viewed::GetViewedFiles::ID => invoke_read::<viewed::GetViewedFiles>(context, input),
         pending_reviews::Get::ID => invoke_read::<pending_reviews::Get>(context, input),
+        deploy_tokens::GetAuditStatus::ID => {
+            invoke_read::<deploy_tokens::GetAuditStatus>(context, input)
+        }
+        deploy_tokens::PendingAudit::ID => {
+            invoke_read::<deploy_tokens::PendingAudit>(context, input)
+        }
         deploy_tokens::List::ID => invoke_read::<deploy_tokens::List>(context, input),
         deploy_tokens::Verify::ID => invoke_read::<deploy_tokens::Verify>(context, input),
         webhooks::View::ID => invoke_read::<webhooks::View>(context, input),

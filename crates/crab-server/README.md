@@ -696,12 +696,38 @@ credential authority revisions. Admitted browser-bound login attempts record a
 single known pre-admission rejection, with configured issuer, an opaque attempt ID
 and fixed stage/outcome only. Unknown/unbound/replayed callbacks have bounded
 counter telemetry, never an invented claimed identity. Once session admission
-begins, an interrupted result is not reported as rejection. Deploy-token events
-remain separate work. Provider/process qualification of the
+begins, an interrupted result is not reported as rejection. Repository deploy-token
+issue/revoke events commit with their native ledger and identify the repository
+UUID and actual browser sign-in, without an account target. Provider/process qualification of the
 new credential formats is still required. For authenticated native/team/container
 installs, run both commands before public ingress and run `team-preflight` to
 verify sink/source readiness. Container entrypoint does not migrate authentication
 state automatically; local-trust containers have no human credential preparation.
+
+Deploy-token audit uses native ledger format2. Stop old writers and retain the
+whole root before preparing each existing live or deleted Repository Cell:
+
+```sh
+crab-server --config server.toml cells deploy-audit-status --repository REPOSITORY_UUID
+crab-server --config server.toml cells prepare-deploy-audit --repository REPOSITORY_UUID
+```
+
+Prepare the shared security-audit sink first. Conversion preserves token IDs,
+digests, versions and expiry and creates no historical events. Ordinary serving
+requires prepared state; a new Repository Cell initializes the empty format.
+Issuance reserves one future revoke event/revision per grant within64 total
+outbox-plus-grant slots and128KiB. Pending delivery can backpressure issuance;
+revocation uses its reservation without waiting for the sink. Acknowledgement
+removes only the exact event ID/digest after a nonzero native sequence reply.
+
+The existing background/private reconciliation shares a16-visit frame: five
+account-source lanes receive up to three visits each, and one Repository Cell
+gets one pending-event attempt. Failures rotate too. Repository delivery stays
+active with authentication disabled and includes deleted/personal-fork tombstones;
+restore-window expiry is not physical purge. Fleet sweep latency and capacity
+remain unqualified. The new deploy regressions and real RustFS process smoke
+require reviewer execution; source existence alone is not working qualification.
+SCIM desired User deletion is a separate source still pending implementation.
 
 ## SSO and repository access
 

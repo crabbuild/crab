@@ -17,6 +17,7 @@ mod state;
 use session_state::IdentitySessionMarker;
 mod transport;
 pub(crate) use accounts::AccountState;
+pub(crate) use accounts::audit::ReconcileProgress;
 use backchannel_logout::backchannel_logout;
 use git_tokens::{issue_git_token, revoke_git_tokens};
 #[cfg(test)]

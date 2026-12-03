@@ -25,6 +25,7 @@ pub(crate) mod management;
 pub(crate) mod mentions;
 pub(crate) mod organization_membership;
 pub(crate) mod repository_route;
+pub(crate) mod security_audit;
 pub(crate) mod storage;
 pub(crate) mod webhooks;
 
@@ -91,6 +92,7 @@ pub(crate) struct Server {
     pub(crate) node_healthy: AtomicBool,
     pub(crate) cell_capacity: CellCapacityReport,
     pub(crate) metrics: crate::metrics::Metrics,
+    pub(crate) security_audit_scan: tokio::sync::Mutex<security_audit::Scan>,
 }
 
 impl Server {
@@ -139,6 +141,7 @@ impl Server {
             node_healthy: AtomicBool::new(false),
             cell_capacity: capacity::for_test(),
             metrics,
+            security_audit_scan: Default::default(),
         }
     }
 
@@ -495,6 +498,7 @@ pub async fn serve(config: Config) -> Result<()> {
         node_healthy: AtomicBool::new(false),
         cell_capacity: capacity,
         metrics,
+        security_audit_scan: Default::default(),
     });
     let management = management::router(server.clone(), incoming);
     let stopped = management_shutdown.clone();
@@ -574,11 +578,8 @@ pub async fn serve(config: Config) -> Result<()> {
                   background.spawn(async move { self::mentions::sweep(mentions).await; Ok(()) });
                   background.spawn(background::sweep_notification_filing(server.clone()));
                   background.spawn(background::sweep_provisioning(server.clone()));
-                  // An unconfigured audit worker returns immediately; supervising
-                  // that completion would stop a healthy no-auth server.
-                  if server.auth.is_some() {
-                      background.spawn(background::sweep_account_audit(server.clone()));
-                  }
+                  // Repository outboxes remain deliverable with sign-in disabled.
+                  background.spawn(background::sweep_account_audit(server.clone()));
                   background.spawn(crate::git_import::mirror::run(server.clone()));
                   if server.email.is_some() {
                       background.spawn(email::run(server.clone()));

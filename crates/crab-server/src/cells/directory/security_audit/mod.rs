@@ -30,6 +30,15 @@ pub(crate) enum Initiator {
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum Change {
+    DeployTokenIssued {
+        repository_id: Uuid,
+        credential_id: Uuid,
+        expires_at: u64,
+    },
+    DeployTokenRevoked {
+        repository_id: Uuid,
+        credential_id: Uuid,
+    },
     SignInRejected {
         issuer: String,
         attempt_id: Uuid,
@@ -119,6 +128,7 @@ pub(crate) struct Delta {
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Source {
+    DeployToken,
     Flow,
     Account,
     IdentitySessions,
@@ -138,8 +148,8 @@ pub(crate) struct Event {
 impl Event {
     pub(crate) fn bytes(&self) -> Result<Vec<u8>> {
         match (self.source, &self.target) {
-            (Source::Flow, None) => (),
-            (Source::Flow, Some(_)) | (_, None) => {
+            (Source::Flow | Source::DeployToken, None) => (),
+            (Source::Flow | Source::DeployToken, Some(_)) | (_, None) => {
                 return Err(Error::Invalid(
                     "security audit target does not match its source",
                 ));
@@ -148,6 +158,28 @@ impl Event {
         }
         let d = &self.delta;
         let valid_change = match (self.source, &d.initiator, &d.change) {
+            (
+                Source::DeployToken,
+                Initiator::Browser { sign_in_id },
+                Change::DeployTokenIssued {
+                    repository_id,
+                    credential_id,
+                    expires_at,
+                },
+            ) => {
+                !sign_in_id.is_nil()
+                    && !repository_id.is_nil()
+                    && !credential_id.is_nil()
+                    && *expires_at > 0
+            }
+            (
+                Source::DeployToken,
+                Initiator::Browser { sign_in_id },
+                Change::DeployTokenRevoked {
+                    repository_id,
+                    credential_id,
+                },
+            ) => !sign_in_id.is_nil() && !repository_id.is_nil() && !credential_id.is_nil(),
             (
                 Source::Flow,
                 Initiator::SignIn,
