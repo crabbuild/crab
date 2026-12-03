@@ -78,6 +78,28 @@ async fn rustfs_release_creation_recovers_exact_draft_and_publish_after_reply_lo
                 .unwrap();
             receipts.push(phase);
         }
+        // PATCH has no permanent command receipt. After the committed reply is
+        // lost, recovery must retain the original CAS proposal for comparison.
+        let line = tokio::time::timeout(Duration::from_secs(90), lines.next_line())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let edit: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(edit["phase"], "edit-reply-lost");
+        assert_eq!(edit["number"], receipts[0]["number"]);
+        let edited_input: Value = serde_json::from_str(edit["raw"].as_str().unwrap()).unwrap();
+        assert_eq!(edited_input["version"], 1);
+        assert_eq!(edited_input["draft"], true);
+        stop(server.take().unwrap()).await;
+        server = Some(fixture.start(replica).await);
+        child
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(b"continue-edit\n")
+            .await
+            .unwrap();
         let line = tokio::time::timeout(Duration::from_secs(60), lines.next_line())
             .await
             .unwrap()
@@ -130,7 +152,15 @@ async fn rustfs_release_creation_recovers_exact_draft_and_publish_after_reply_lo
             let release = matching[0];
             assert_eq!(release["number"], receipt["number"]);
             for key in ["title", "body", "draft", "prerelease", "target_oid"] {
-                assert_eq!(release[key], input[key], "{key}");
+                let expected = if receipt["number"] == edit["number"] && key != "target_oid" {
+                    &edited_input[key]
+                } else {
+                    &input[key]
+                };
+                assert_eq!(&release[key], expected, "{key}");
+            }
+            if receipt["number"] == edit["number"] {
+                assert_eq!(release["version"], 2);
             }
             assert_eq!(
                 release["tag_oid"],
