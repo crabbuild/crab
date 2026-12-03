@@ -1,8 +1,9 @@
 import { useEffect, useRef } from "react";
+import { CommentIcon } from "@primer/octicons-react";
+import { FileDiffIcon, XIcon } from "lucide-react";
 import { Editor } from "@/components/discussion/editor";
 import { Failure } from "@/components/discussion/failure";
 import { Button } from "@/components/ui/button";
-import { Checkbox } from "@/components/ui/checkbox";
 import { Textarea } from "@/components/ui/textarea";
 
 export type InlineDraft = {
@@ -60,27 +61,50 @@ export function InlineReviewComposer({
     editor.current?.focus({ preventScroll: true });
   }, [active]);
   const headingId = `${draft.key}-inline-review-heading`;
-  const range =
+  const sidePrefix = draft.side === "old" ? "L" : "R";
+  const rangeLabel =
     draft.start === draft.end
-      ? `line ${draft.start}`
-      : `lines ${draft.start}–${draft.end}`;
+      ? `Add a comment on line ${sidePrefix}${draft.start}`
+      : `Add a comment on lines ${sidePrefix}${draft.start} to ${sidePrefix}${draft.end}`;
+  const suggestionToggle =
+    draft.side === "new" ? (
+      <Button
+        type="button"
+        variant={draft.suggestionEnabled ? "secondary" : "ghost"}
+        size="icon-sm"
+        aria-label="Insert a suggestion"
+        aria-pressed={draft.suggestionEnabled}
+        title="Insert a suggestion"
+        disabled={busy}
+        onMouseDown={(event) => event.preventDefault()}
+        onClick={() =>
+          onChange({ suggestionEnabled: !draft.suggestionEnabled })
+        }
+      >
+        <FileDiffIcon data-icon="inline-start" />
+      </Button>
+    ) : undefined;
   return (
     <div ref={node} className="diff-selection-composer">
       <form
         className="diff-selection-form"
         onSubmit={onSubmit}
-        aria-labelledby={headingId}
+        aria-label="Comment on selected lines"
       >
         <div className="diff-selection-heading">
-          <h4 id={headingId}>Comment on selected lines</h4>
-          <p className="muted">
-            {draft.side === "old" ? "Old" : "New"} {range} ·{" "}
-            <code className="wrap-anywhere">{draft.path}</code>
-          </p>
+          <div className="diff-selection-title">
+            <CommentIcon size={16} aria-hidden="true" />
+            <h4 id={headingId}>{rangeLabel}</h4>
+          </div>
+          <code className="diff-selection-path">{draft.path}</code>
         </div>
         <Editor
           id={`${draft.key}-inline-review-body`}
           label="Comment"
+          placeholder="Leave a comment"
+          compact
+          rows={4}
+          toolbarStart={suggestionToggle}
           value={draft.body}
           onChange={(value) => onChange({ body: value })}
           disabled={busy}
@@ -88,37 +112,40 @@ export function InlineReviewComposer({
           autoFocus={active}
           ref={editor}
         />
-        {draft.side === "new" && (
+        {draft.side === "new" && draft.suggestionEnabled && (
           <div className="inline-review-suggestion">
-            <label>
-              <Checkbox
-                checked={draft.suggestionEnabled}
+            <div className="inline-review-suggestion-header">
+              <span>Suggested change</span>
+              <Button
+                type="button"
+                variant="ghost"
+                size="icon-sm"
+                aria-label="Remove suggested replacement"
                 disabled={busy}
-                onCheckedChange={(checked) =>
-                  onChange({ suggestionEnabled: checked === true })
-                }
-              />{" "}
-              Include suggested replacement
-            </label>
-            {draft.suggestionEnabled && (
-              <Textarea
-                aria-label="Suggested replacement"
-                value={draft.suggestion}
-                rows={4}
-                maxLength={65536}
-                disabled={busy}
-                onChange={(event) =>
-                  onChange({ suggestion: event.target.value })
-                }
-              />
-            )}
+                onClick={() => onChange({ suggestionEnabled: false })}
+              >
+                <XIcon aria-hidden="true" />
+              </Button>
+            </div>
+            <Textarea
+              aria-label="Suggested replacement"
+              value={draft.suggestion}
+              rows={4}
+              maxLength={65536}
+              disabled={busy}
+              onChange={(event) => onChange({ suggestion: event.target.value })}
+            />
           </div>
         )}
         <Failure message={error} />
-        <div className="discussion-actions">
+        <div className="discussion-actions diff-selection-footer">
+          <Button variant="outline" size="sm" type="button" onClick={onCancel}>
+            Cancel
+          </Button>
           <Button
             type="submit"
-            variant="default"
+            variant="outline"
+            size="sm"
             disabled={!canPost || busy || pendingBusy || !draft.body.trim()}
           >
             {busy ? "Posting…" : "Comment"}
@@ -126,7 +153,8 @@ export function InlineReviewComposer({
           <Button
             type="submit"
             value="pending-review"
-            variant="outline"
+            size="sm"
+            className="pull-review-cta"
             disabled={
               busy ||
               pendingBusy ||
@@ -136,9 +164,6 @@ export function InlineReviewComposer({
             }
           >
             {pendingBusy ? "Saving…" : "Add to review"}
-          </Button>
-          <Button variant="outline" type="button" onClick={onCancel}>
-            Cancel
           </Button>
         </div>
       </form>

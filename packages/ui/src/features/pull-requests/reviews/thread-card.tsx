@@ -1,25 +1,27 @@
+import { CheckCircleFillIcon } from "@primer/octicons-react";
+import { useState } from "react";
+import { Author } from "@/components/discussion/author";
 import { CommentActions } from "@/components/discussion/conversation/comment-actions";
-import { useReturnFocus } from "@/components/discussion/hooks";
-import { Disclosure } from "@/components/ui/collapsible";
-import { EditHistory } from "@/components/discussion/conversation/edit-history";
 import {
   CommentVisibility,
   useCommentVisibility,
 } from "@/components/discussion/conversation/comment-visibility";
+import { EditHistory } from "@/components/discussion/conversation/edit-history";
 import { useConversationLock } from "@/components/discussion/conversation/lock";
-import { Author } from "@/components/discussion/author";
-import { endpoint, useRequest, type Repository } from "@/lib/api";
-import { Reactions } from "@/components/discussion/reactions";
 import { Editor } from "@/components/discussion/editor";
 import { Failure } from "@/components/discussion/failure";
+import { useReturnFocus } from "@/components/discussion/hooks";
 import { DiscussionMarkdown } from "@/components/discussion/markdown";
 import { useMutation } from "@/components/discussion/mutations";
-import { Button } from "@/components/ui/button";
-import { Checkbox } from "@/components/ui/checkbox";
+import { Reactions } from "@/components/discussion/reactions";
+import { RelativeTime } from "@/components/discussion/time";
 import { Link } from "@/components/navigation/link";
 import { Result } from "@/components/request/result";
+import { Button } from "@/components/ui/button";
+import { Checkbox } from "@/components/ui/checkbox";
+import { Disclosure } from "@/components/ui/collapsible";
+import { endpoint, useRequest, type Repository } from "@/lib/api";
 import { repoHref } from "@/lib/repository-route";
-import { useState } from "react";
 
 import type { PullRequest, PullReviewThread } from "../model";
 import { branch } from "../presentation";
@@ -132,8 +134,8 @@ export function ReviewThreadCard({
   const [editBody, setEditBody] = useState(thread.body);
   const lineLocation =
     thread.start_line === thread.end_line
-      ? `line ${thread.start_line}`
-      : `lines ${thread.start_line}–${thread.end_line}`;
+      ? `Line ${thread.start_line}`
+      : `Lines ${thread.start_line}–${thread.end_line}`;
   const selected = suggestions?.selected.includes(thread.number);
   const target = `pulls/${pull.number}/threads/${thread.number}`;
   const minimized = useCommentVisibility().current(
@@ -162,6 +164,39 @@ export function ReviewThreadCard({
     );
     if (updated) refresh();
   }
+  const showJump = Boolean(
+    onJumpToDiff && !thread.outdated && !thread.vanished,
+  );
+  const showResolve = Boolean(
+    thread.can_resolve &&
+    !repo.archived &&
+    !(thread.resolved && pull.merge_pending),
+  );
+  const footerActions =
+    showJump || showResolve ? (
+      <div className="review-thread-footer-actions">
+        {showJump && onJumpToDiff && (
+          <Button
+            variant="outline"
+            size="sm"
+            onClick={() => onJumpToDiff(thread)}
+            disabled={mutation.pending}
+          >
+            Jump to diff
+          </Button>
+        )}
+        {showResolve && (
+          <Button
+            variant="outline"
+            size="sm"
+            disabled={mutation.pending}
+            onClick={toggleResolved}
+          >
+            {thread.resolved ? "Reopen" : "Resolve"}
+          </Button>
+        )}
+      </div>
+    ) : undefined;
   return (
     <article
       id={`review-thread-${thread.number}`}
@@ -175,21 +210,18 @@ export function ReviewThreadCard({
         summary={
           <>
             <span className="review-thread-summary-main">
-              <span className="review-author-avatar" aria-hidden="true">
-                {initials(thread.author.profile?.name ?? thread.author.name)}
+              <span className="review-thread-location">
+                <code>{thread.path}</code>
+                <span>{lineLocation}</span>
+                {thread.side === "old" && (
+                  <span className="review-thread-side">Old</span>
+                )}
               </span>
-              <span className="review-thread-summary-copy">
-                <span className="review-thread-author-line">
-                  <strong>
-                    {thread.author.profile?.handle ?? thread.author.name}
-                  </strong>{" "}
-                  <span className="muted">left a review comment</span>
-                </span>
-                <span className="review-thread-location">
-                  <code>{thread.path}</code>
-                  <span>{lineLocation}</span>
-                  <span>{thread.side === "old" ? "old file" : "new file"}</span>
-                </span>
+              <span className="review-thread-author-line">
+                <strong>
+                  {thread.author.profile?.handle ?? thread.author.name}
+                </strong>{" "}
+                <span className="muted">left a review comment</span>
               </span>
             </span>
             <span className="review-thread-statuses">
@@ -204,174 +236,181 @@ export function ReviewThreadCard({
                 <span className="review-thread-badge">Outdated</span>
               )}
               {thread.resolved && (
-                <span className="review-thread-badge resolved">Resolved</span>
+                <span className="review-thread-badge resolved">
+                  <CheckCircleFillIcon size={12} aria-hidden="true" />
+                  Resolved
+                </span>
               )}
             </span>
           </>
         }
       >
         <div className="review-thread-content">
-          <CommentVisibility
-            repo={repo}
-            csrf={csrf}
-            target={target}
-            minimization={thread.minimization}
-            onChanged={refresh}
-            actionRef={editTrigger}
-            header={(moderation, visible) => (
-              <div className="flex min-w-0 items-start gap-3">
-                <div className="comment-header-meta">
-                  <Author author={thread.author} />
-                  {thread.has_edit_history && (
-                    <EditHistory repo={repo} csrf={csrf} target={target} />
-                  )}
-                </div>
-                <CommentActions
-                  href={repoHref(repo, {
-                    view: "pulls",
-                    pull: String(pull.number),
-                    pull_tab: "files",
-                    thread: String(thread.number),
-                  })}
-                  body={visible ? thread.body : undefined}
-                  label={`Review comment #${thread.number} actions`}
-                  triggerRef={editTrigger}
-                  disabled={mutation.pending}
-                  moderation={moderation}
-                  edit={
-                    visible &&
-                    thread.can_edit &&
-                    canPost &&
-                    !repo.archived &&
-                    !editing
-                      ? {
-                          label: "Edit review comment",
-                          run: () => {
-                            setEditBody(thread.body);
-                            setEditing(true);
-                          },
-                        }
-                      : undefined
-                  }
-                />
-              </div>
-            )}
-          >
-            <div className="review-thread-body">
-              {editing ? (
-                <form className="review-thread-edit" onSubmit={saveEdit}>
-                  <Editor
-                    id={`thread-${thread.number}-edit`}
-                    label="Edit comment"
-                    value={editBody}
-                    onChange={setEditBody}
-                    disabled={mutation.pending}
-                    required
-                    autoFocus
-                  />
-                  <div className="discussion-actions">
-                    <Button
-                      size="sm"
-                      variant="default"
-                      type="submit"
-                      disabled={
-                        !canPost || mutation.pending || !editBody.trim()
-                      }
-                    >
-                      {mutation.pending ? "Saving…" : "Save"}
-                    </Button>
-                    <Button
-                      variant="outline"
-                      size="sm"
-                      type="button"
-                      disabled={mutation.pending}
-                      onClick={() => {
-                        setEditBody(thread.body);
-                        setEditing(false);
-                      }}
-                    >
-                      Cancel
-                    </Button>
-                  </div>
-                </form>
-              ) : (
-                <DiscussionMarkdown>{thread.body}</DiscussionMarkdown>
-              )}
-            </div>
-            <Reactions
-              repo={repo}
-              csrf={csrf}
-              target={`pulls/${pull.number}/threads/${thread.number}`}
-              summary={thread.reactions}
-            />
-            {thread.suggested_text !== null && (
-              <div className="review-suggestion">
-                <pre>{thread.suggested_text || "Remove selected lines"}</pre>
-                {suggestions?.enabled && canApplySuggestion(thread) && (
-                  <div className="discussion-actions">
-                    <Button
-                      size="sm"
-                      disabled={suggestions.pending}
-                      onClick={() => suggestions.review(thread)}
-                    >
-                      Apply suggestion
-                    </Button>
-                    {allowBatch && (
-                      <label className="inline-flex items-center gap-2 text-sm">
-                        <Checkbox
-                          checked={selected}
-                          aria-label={`Select suggestion from thread #${thread.number}`}
-                          disabled={
-                            suggestions.pending ||
-                            !!suggestions.retry ||
-                            (suggestions.atLimit && !selected)
-                          }
-                          onCheckedChange={() => suggestions.toggle(thread)}
-                        />
-                        Include in batch
-                      </label>
-                    )}
-                  </div>
+          {thread.resolved && (
+            <div className="review-thread-resolved-bar">
+              <span>
+                {thread.resolved_by ? (
+                  <>
+                    <strong>
+                      {thread.resolved_by.profile?.handle ??
+                        thread.resolved_by.name}
+                    </strong>{" "}
+                    marked this conversation as resolved.
+                  </>
+                ) : (
+                  "This conversation was marked as resolved."
                 )}
-              </div>
-            )}
-          </CommentVisibility>
-          <div className="discussion-actions review-thread-actions">
-            {onJumpToDiff && !thread.outdated && !thread.vanished && (
-              <Button
-                variant="outline"
-                size="sm"
-                onClick={() => onJumpToDiff(thread)}
-                disabled={mutation.pending}
-              >
-                Jump to diff
-              </Button>
-            )}
-            {thread.can_resolve &&
-              !repo.archived &&
-              !(thread.resolved && pull.merge_pending) && (
-                <Button
-                  variant="outline"
-                  size="sm"
-                  disabled={mutation.pending}
-                  onClick={toggleResolved}
-                >
-                  {thread.resolved ? "Reopen" : "Resolve"}
-                </Button>
-              )}
-          </div>
+              </span>
+            </div>
+          )}
           {thread.outdated && (
             <p className="muted review-thread-warning">
               This comment is attached to an earlier version of the file. The
               path or anchored lines may no longer exist.
             </p>
           )}
+          <div className="review-comment-row">
+            <CommentVisibility
+              repo={repo}
+              csrf={csrf}
+              target={target}
+              minimization={thread.minimization}
+              onChanged={refresh}
+              actionRef={editTrigger}
+              header={(moderation, visible) => (
+                <div className="review-comment-header">
+                  <div className="comment-header-meta">
+                    <span className="review-comment-avatar" aria-hidden="true">
+                      {initials(
+                        thread.author.profile?.name ?? thread.author.name,
+                      )}
+                    </span>
+                    <Author author={thread.author} />
+                    <RelativeTime value={thread.created_at} />
+                    {thread.has_edit_history && (
+                      <EditHistory repo={repo} csrf={csrf} target={target} />
+                    )}
+                  </div>
+                  <CommentActions
+                    href={repoHref(repo, {
+                      view: "pulls",
+                      pull: String(pull.number),
+                      pull_tab: "files",
+                      thread: String(thread.number),
+                    })}
+                    body={visible ? thread.body : undefined}
+                    label={`Review comment #${thread.number} actions`}
+                    triggerRef={editTrigger}
+                    disabled={mutation.pending}
+                    moderation={moderation}
+                    edit={
+                      visible &&
+                      thread.can_edit &&
+                      canPost &&
+                      !repo.archived &&
+                      !editing
+                        ? {
+                            label: "Edit review comment",
+                            run: () => {
+                              setEditBody(thread.body);
+                              setEditing(true);
+                            },
+                          }
+                        : undefined
+                    }
+                  />
+                </div>
+              )}
+            >
+              <div className="review-thread-body">
+                {editing ? (
+                  <form className="review-thread-edit" onSubmit={saveEdit}>
+                    <Editor
+                      id={`thread-${thread.number}-edit`}
+                      label="Edit comment"
+                      compact
+                      rows={4}
+                      value={editBody}
+                      onChange={setEditBody}
+                      disabled={mutation.pending}
+                      required
+                      autoFocus
+                    />
+                    <div className="discussion-actions">
+                      <Button
+                        size="sm"
+                        variant="default"
+                        type="submit"
+                        disabled={
+                          !canPost || mutation.pending || !editBody.trim()
+                        }
+                      >
+                        {mutation.pending ? "Saving…" : "Save"}
+                      </Button>
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        type="button"
+                        disabled={mutation.pending}
+                        onClick={() => {
+                          setEditBody(thread.body);
+                          setEditing(false);
+                        }}
+                      >
+                        Cancel
+                      </Button>
+                    </div>
+                  </form>
+                ) : (
+                  <DiscussionMarkdown>{thread.body}</DiscussionMarkdown>
+                )}
+              </div>
+              <Reactions
+                repo={repo}
+                csrf={csrf}
+                target={`pulls/${pull.number}/threads/${thread.number}`}
+                summary={thread.reactions}
+              />
+              {thread.suggested_text !== null && (
+                <div className="review-suggestion">
+                  <pre>{thread.suggested_text || "Remove selected lines"}</pre>
+                  {suggestions?.enabled && canApplySuggestion(thread) && (
+                    <div className="discussion-actions">
+                      <Button
+                        size="sm"
+                        disabled={suggestions.pending}
+                        onClick={() => suggestions.review(thread)}
+                      >
+                        Apply suggestion
+                      </Button>
+                      {allowBatch && (
+                        <label className="inline-flex items-center gap-2 text-sm">
+                          <Checkbox
+                            checked={selected}
+                            aria-label={`Select suggestion from thread #${thread.number}`}
+                            disabled={
+                              suggestions.pending ||
+                              !!suggestions.retry ||
+                              (suggestions.atLimit && !selected)
+                            }
+                            onCheckedChange={() => suggestions.toggle(thread)}
+                          />
+                          Include in batch
+                        </label>
+                      )}
+                    </div>
+                  )}
+                </div>
+              )}
+            </CommentVisibility>
+          </div>
           <ReviewReplies
             repo={repo}
             pull={pull}
             thread={thread}
             csrf={csrf}
             selected={reply}
+            footerActions={footerActions}
           />
           <Failure message={mutation.error} />
         </div>

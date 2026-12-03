@@ -73,18 +73,31 @@ export function ChangeTree({
   fileSummariesRef.current = fileSummaries;
   const partial = useRef(review?.fileSummaryPartial);
   partial.current = review?.fileSummaryPartial;
+  const isViewedRef = useRef(review?.isViewed);
+  isViewedRef.current = review?.isViewed;
   const syncingSelection = useRef(false);
   const renderRowDecoration = useRef(
     ({ item }: FileTreeRowDecorationContext) => {
       if (item.kind !== "file") return null;
       const change = pathsRef.current.get(item.path);
+      const viewed = Boolean(change && isViewedRef.current?.(change));
       const stats = fileSummariesRef.current.get(change?.path_hex ?? "");
-      if (!stats || stats.total === 0) return null;
-      const count = `${stats.total} ${stats.total === 1 ? "thread" : "threads"}`;
-      const label = partial.current ? `${count} loaded` : count;
+      const count =
+        stats && stats.total > 0
+          ? `${stats.total} ${stats.total === 1 ? "thread" : "threads"}`
+          : null;
+      const label = count && partial.current ? `${count} loaded` : count;
+      if (!viewed && !label) return null;
+      const titleParts: string[] = [];
+      if (viewed) titleParts.push("Viewed");
+      if (label && stats) {
+        titleParts.push(
+          `${label}; ${stats.open} open, ${stats.resolved} resolved${stats.outdated ? `, ${stats.outdated} outdated` : ""}`,
+        );
+      }
       return {
-        text: label,
-        title: `${label}; ${stats.open} open, ${stats.resolved} resolved${stats.outdated ? `, ${stats.outdated} outdated` : ""}`,
+        text: viewed ? (label ? `✓ · ${label}` : "✓") : label!,
+        title: titleParts.join(" · "),
       };
     },
   ).current;
@@ -166,6 +179,9 @@ export function ChangeTree({
     }
     syncingSelection.current = false;
   }, [model, selected, treeInput]);
+  useLayoutEffect(() => {
+    model.setComposition(model.getComposition());
+  }, [model, review?.fileSummaryVersion, review?.viewedVersion]);
   return (
     <div className="change-tree-shell">
       <header className="change-tree-header">

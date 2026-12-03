@@ -451,12 +451,16 @@ test("a rejected stale comparison reloads before submitting a fresh pull request
   fixture.lifecycle.head = "e".repeat(40);
   await submit.click();
   await expect(page.getByRole("alert")).toContainText("A branch moved");
+  await expect(page.getByRole("alert")).toContainText(
+    "accept the comparison before submitting again",
+  );
   await expect(submit).toBeDisabled();
   await page
-    .getByRole("button", { name: "Review inputs", exact: true })
+    .getByRole("button", { name: "Accept updated comparison", exact: true })
     .click();
   await expect(title).toHaveValue("Keep this draft");
   await expect(description).toHaveValue("Discuss the current branch.");
+  await expect(submit).toBeEnabled();
   await submit.click();
 
   await expect(page).toHaveURL(/\/pull\/2$/);

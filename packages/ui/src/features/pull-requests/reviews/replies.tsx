@@ -1,24 +1,35 @@
-import { CommentActions } from "@/components/discussion/conversation/comment-actions";
-import { repoHref } from "@/lib/repository-route";
-import { EditHistory } from "@/components/discussion/conversation/edit-history";
-import { CommentVisibility } from "@/components/discussion/conversation/comment-visibility";
-import { useConversationLock } from "@/components/discussion/conversation/lock";
+import { useState, type ReactNode } from "react";
 import { Author } from "@/components/discussion/author";
-import { endpoint, useRequest, type Repository } from "@/lib/api";
-import { Reactions } from "@/components/discussion/reactions";
+import { CommentActions } from "@/components/discussion/conversation/comment-actions";
+import { CommentVisibility } from "@/components/discussion/conversation/comment-visibility";
+import { EditHistory } from "@/components/discussion/conversation/edit-history";
+import { useConversationLock } from "@/components/discussion/conversation/lock";
 import { Editor } from "@/components/discussion/editor";
 import { Failure } from "@/components/discussion/failure";
-import { useContributionFocus } from "@/components/discussion/permalink";
-import { useSubmission, useReturnFocus } from "@/components/discussion/hooks";
+import { useReturnFocus, useSubmission } from "@/components/discussion/hooks";
 import { DiscussionMarkdown } from "@/components/discussion/markdown";
 import { useMutation } from "@/components/discussion/mutations";
-import { Button } from "@/components/ui/button";
+import { useContributionFocus } from "@/components/discussion/permalink";
+import { Reactions } from "@/components/discussion/reactions";
+import { RelativeTime } from "@/components/discussion/time";
 import { Result } from "@/components/request/result";
-import { useState } from "react";
+import { Button } from "@/components/ui/button";
+import { endpoint, useRequest, type Repository } from "@/lib/api";
+import { repoHref } from "@/lib/repository-route";
 
-import { timestamp } from "@/components/discussion/time";
 import type { PullRequest, PullReviewReply, PullReviewThread } from "../model";
 import { usePagedRequest } from "../pagination";
+
+function initials(value: string) {
+  const parts = value.trim().split(/\s+/).filter(Boolean);
+  const last = parts[parts.length - 1];
+  return (
+    (parts.length > 1
+      ? `${parts[0][0]}${last?.[0]}`
+      : parts[0]?.slice(0, 2)
+    )?.toUpperCase() || "?"
+  );
+}
 
 export function ReviewReplies({
   repo,
@@ -26,12 +37,14 @@ export function ReviewReplies({
   thread,
   csrf,
   selected,
+  footerActions,
 }: {
   repo: Repository;
   pull: PullRequest;
   thread: PullReviewThread;
   csrf: string;
   selected?: number;
+  footerActions?: ReactNode;
 }) {
   const repliesPath = (before?: number) =>
     endpoint(repo, `pulls/${pull.number}/threads/${thread.number}/replies`, {
@@ -52,7 +65,11 @@ export function ReviewReplies({
     : undefined;
   useContributionFocus(linkedReplyId, Boolean(linkedReply.data));
   const [body, setBody] = useState("");
+  const [replyOpen, setReplyOpen] = useState(false);
+  const replyExpanded = replyOpen || body.length > 0;
   const mutation = useMutation(csrf, repo);
+  const showReplyControls =
+    replyExpanded || mutation.pending || Boolean(mutation.error);
   const submission = useSubmission();
   async function submit(event: React.FormEvent) {
     event.preventDefault();
@@ -64,80 +81,126 @@ export function ReviewReplies({
     });
     if (created) {
       setBody("");
+      setReplyOpen(false);
       replies.retry();
     }
   }
+  const visibleReplies = replies.items.filter(
+    (reply) => reply.number !== selected,
+  );
+  const showComposer =
+    thread.can_reply && !repo.archived && (canPost || Boolean(body));
   return (
     <div className="review-replies">
-      <div className="review-replies-heading">
-        <strong>Replies</strong>
-        {replies.items.length > 0 && (
-          <span className="muted">{replies.items.length}</span>
-        )}
-      </div>
-      {selected && (
-        <div
-          aria-label="Linked reply"
-          role="region"
-          id={linkedReplyId}
-          tabIndex={-1}
-        >
-          <Result state={linkedReply} timingLabel="Linked reply">
-            {(reply) => (
-              <ReviewReplyItem
-                repo={repo}
-                pull={pull}
-                thread={thread}
-                reply={reply}
-                csrf={csrf}
-                refresh={linkedReply.retry}
-              />
-            )}
+      {(selected ||
+        visibleReplies.length > 0 ||
+        replies.loading ||
+        replies.error) && (
+        <div className="review-replies-list">
+          {selected && (
+            <div
+              aria-label="Linked reply"
+              role="region"
+              id={linkedReplyId}
+              tabIndex={-1}
+            >
+              <Result state={linkedReply} timingLabel="Linked reply">
+                {(reply) => (
+                  <ReviewReplyItem
+                    repo={repo}
+                    pull={pull}
+                    thread={thread}
+                    reply={reply}
+                    csrf={csrf}
+                    refresh={linkedReply.retry}
+                  />
+                )}
+              </Result>
+            </div>
+          )}
+          <Result state={replies} timingLabel="Thread replies">
+            {() =>
+              visibleReplies.map((reply) => (
+                <ReviewReplyItem
+                  key={reply.number}
+                  repo={repo}
+                  pull={pull}
+                  thread={thread}
+                  reply={reply}
+                  csrf={csrf}
+                  refresh={replies.retry}
+                />
+              ))
+            }
           </Result>
         </div>
       )}
-      <Result state={replies} timingLabel="Thread replies">
-        {() =>
-          replies.items
-            .filter((reply) => reply.number !== selected)
-            .map((reply) => (
-              <ReviewReplyItem
-                key={reply.number}
-                repo={repo}
-                pull={pull}
-                thread={thread}
-                reply={reply}
-                csrf={csrf}
-                refresh={replies.retry}
-              />
-            ))
-        }
-      </Result>
       {replies.next !== null && (
-        <Button variant="outline" size="sm" onClick={replies.loadMore}>
-          Load more replies
-        </Button>
-      )}
-      {thread.can_reply && !repo.archived && (canPost || Boolean(body)) && (
-        <form className="review-reply-form" onSubmit={submit}>
-          <Editor
-            id={`reply-${thread.number}`}
-            label="Reply"
-            value={body}
-            onChange={setBody}
-            disabled={mutation.pending}
-            required
-          />
-          <Failure message={mutation.error} />
-          <Button
-            variant="outline"
-            size="sm"
-            type="submit"
-            disabled={!canPost || mutation.pending || !body.trim()}
-          >
-            {mutation.pending ? "Replying…" : "Reply"}
+        <div className="review-replies-more">
+          <Button variant="outline" size="sm" onClick={replies.loadMore}>
+            Load more replies
           </Button>
-        </form>
+        </div>
+      )}
+      {(showComposer || footerActions) && (
+        <div className="review-thread-footer">
+          {showComposer ? (
+            <form className="review-reply-form" onSubmit={submit}>
+              <div
+                className={`review-reply-composer-row${showReplyControls ? " expanded" : ""}`}
+              >
+                <div className="review-reply-input-wrap">
+                  <Editor
+                    id={`reply-${thread.number}`}
+                    label="Reply"
+                    placeholder="Write a reply"
+                    compact
+                    collapsed={!showReplyControls}
+                    rows={showReplyControls ? 4 : 1}
+                    onExpand={() => setReplyOpen(true)}
+                    value={body}
+                    onChange={setBody}
+                    disabled={mutation.pending}
+                    required
+                  />
+                </div>
+                {!showReplyControls && footerActions}
+              </div>
+              <Failure message={mutation.error} />
+              {showReplyControls && (
+                <div className="review-reply-actions">
+                  {footerActions}
+                  <div className="review-reply-submit-group">
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      type="button"
+                      disabled={mutation.pending}
+                      onClick={() => {
+                        setBody("");
+                        setReplyOpen(false);
+                      }}
+                    >
+                      Cancel
+                    </Button>
+                    <Button
+                      size="sm"
+                      type="submit"
+                      className="pull-review-cta"
+                      disabled={!canPost || mutation.pending || !body.trim()}
+                    >
+                      {mutation.pending ? "Replying…" : "Reply"}
+                    </Button>
+                  </div>
+                </div>
+              )}
+            </form>
+          ) : (
+            footerActions && (
+              <div className="review-reply-actions">{footerActions}</div>
+            )
+          )}
+        </div>
       )}
     </div>
   );
@@ -190,14 +253,15 @@ function ReviewReplyItem({
         onChanged={refresh}
         actionRef={editTrigger}
         header={(moderation, visible) => (
-          <div className="flex min-w-0 items-start gap-3">
+          <div className="review-comment-header">
             <div className="comment-header-meta">
+              <span className="review-comment-avatar" aria-hidden="true">
+                {initials(reply.author.profile?.name ?? reply.author.name)}
+              </span>
               <strong>
                 <Author author={reply.author} />
               </strong>
-              <span className="muted">
-                replied {timestamp(reply.created_at)}
-              </span>
+              <RelativeTime value={reply.created_at} />
               {reply.has_edit_history && (
                 <EditHistory
                   repo={repo}
@@ -237,6 +301,8 @@ function ReviewReplyItem({
             <Editor
               id={`reply-${thread.number}-${reply.number}-edit`}
               label="Edit reply"
+              compact
+              rows={4}
               value={body}
               onChange={setBody}
               disabled={mutation.pending}
@@ -267,9 +333,7 @@ function ReviewReplyItem({
             </div>
           </form>
         ) : (
-          <>
-            <DiscussionMarkdown>{body}</DiscussionMarkdown>
-          </>
+          <DiscussionMarkdown>{body}</DiscussionMarkdown>
         )}
         <Reactions
           repo={repo}

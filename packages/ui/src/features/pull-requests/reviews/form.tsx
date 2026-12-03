@@ -74,6 +74,7 @@ export function ReviewChanges({
   submission,
   disabled,
   pendingReview,
+  className,
 }: {
   repo: Repository;
   pull: PullRequest;
@@ -84,6 +85,7 @@ export function ReviewChanges({
   submission: (input: object) => string;
   disabled: boolean;
   pendingReview: PendingReview;
+  className?: string;
 }) {
   const [open, setOpen] = useState(false);
   const id = useId();
@@ -118,7 +120,7 @@ export function ReviewChanges({
         (draft.state === "commented" || pull.can_decide) &&
         (!requiresSummary || !!draft.body.trim())));
   return (
-    <div className="flex justify-end py-3">
+    <div className={className ?? "pull-review-trigger"}>
       <Dialog
         open={open}
         onOpenChange={(next) => {
@@ -134,6 +136,7 @@ export function ReviewChanges({
       >
         <DialogTrigger asChild>
           <Button
+            className="pull-review-cta"
             disabled={
               !attempt &&
               (disabled || !pendingReview.ready || pendingReview.pending)

@@ -1,5 +1,5 @@
 import { Author } from "@/components/discussion/author";
-import { endpoint, type Repository } from "@/lib/api";
+import { endpoint, useLocation, type Repository } from "@/lib/api";
 import { PullReadinessControl } from "./readiness";
 import { Failure } from "@/components/discussion/failure";
 import { useSubmission } from "@/components/discussion/hooks";
@@ -25,7 +25,7 @@ import {
   ShieldLockIcon,
 } from "@primer/octicons-react";
 import { ChevronDownIcon } from "lucide-react";
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 
 import { RelativeTime } from "@/components/discussion/time";
 import type { MergeMethod, PullRequest, RulesetId } from "./model";
@@ -36,17 +36,104 @@ import { RequiredChecks } from "./required-checks";
 import { CodeOwnersSummary } from "./codeowners";
 import { HeadBranch } from "./head-branch";
 
+export type MergeStatusTone =
+  | "merged"
+  | "closed"
+  | "draft"
+  | "pending"
+  | "ready"
+  | "blocked"
+  | "muted";
+
+export type MergeStatusIcon =
+  | "merge"
+  | "closed"
+  | "draft"
+  | "pending"
+  | "ready"
+  | "blocked";
+
+export function mergeStatusSummary(
+  pull: PullRequest,
+  repo: Pick<Repository, "archived">,
+): { label: string; tone: MergeStatusTone; icon: MergeStatusIcon } {
+  if (pull.merge)
+    return { label: "Merged · Merge details", tone: "merged", icon: "merge" };
+  if (pull.state === "closed")
+    return { label: "Closed · Merge status", tone: "closed", icon: "closed" };
+  if (pull.draft)
+    return {
+      label: "Draft · Merge requirements",
+      tone: "draft",
+      icon: "draft",
+    };
+  if (repo.archived && !pull.merge_pending)
+    return { label: "Archived · Merge status", tone: "muted", icon: "blocked" };
+  if (pull.merge_pending)
+    return { label: "Merge pending", tone: "pending", icon: "pending" };
+  if (pull.merge_queued)
+    return { label: "In merge queue", tone: "pending", icon: "pending" };
+  if (!pull.branches_available)
+    return { label: "Cannot merge", tone: "blocked", icon: "blocked" };
+  const ready =
+    pull.merge_requirements.satisfied &&
+    (pull.merge_queue_required ||
+      !pull.merge_requirements.linear_history_required ||
+      pull.merge_methods.length > 0);
+  if (ready && pull.merge_queue_required)
+    return { label: "Merge queue required", tone: "pending", icon: "pending" };
+  if (ready) return { label: "Ready to merge", tone: "ready", icon: "ready" };
+  return { label: "Merging blocked", tone: "blocked", icon: "blocked" };
+}
+
 export function MergePanel({
   repo,
   pull,
   csrf,
   refresh,
+  active = true,
+  jumpTick = 0,
 }: {
   repo: Repository;
   pull: PullRequest;
   csrf: string;
   refresh: () => void;
+  active?: boolean;
+  jumpTick?: number;
 }) {
+  const sectionRef = useRef<HTMLElement>(null);
+  const location = useLocation();
+  const hash = new URL(location, window.location.origin).hash;
+  const handledJump = useRef({ hash: "", tick: 0 });
+  useEffect(() => {
+    if (!active) return;
+    const hashTarget = hash === "#merge-requirements";
+    const triggeredByTick =
+      jumpTick > 0 && jumpTick !== handledJump.current.tick;
+    const triggeredByHash = hashTarget && handledJump.current.hash !== hash;
+    if (!triggeredByTick && !triggeredByHash) {
+      if (!hashTarget) handledJump.current.hash = "";
+      return;
+    }
+    const element = sectionRef.current;
+    if (!element) return;
+    handledJump.current = { hash: hashTarget ? hash : "", tick: jumpTick };
+    element.scrollIntoView({
+      block: "center",
+      behavior: window.matchMedia("(prefers-reduced-motion: reduce)").matches
+        ? "auto"
+        : "smooth",
+    });
+    element.focus({ preventScroll: true });
+  }, [
+    active,
+    hash,
+    jumpTick,
+    pull.state,
+    pull.draft,
+    pull.merge,
+    repo.archived,
+  ]);
   const mutation = useMutation(csrf, repo);
   const submission = useSubmission();
   const pending = pull.merge_pending;
@@ -134,7 +221,13 @@ export function MergePanel({
 
   if (pull.merge)
     return (
-      <section className="pull-merge-note merged" aria-label="Merge status">
+      <section
+        ref={sectionRef}
+        id="merge-requirements"
+        tabIndex={-1}
+        className="pull-merge-note merged"
+        aria-label="Merge status"
+      >
         <div className="merge-summary">
           <GitMergeIcon className="merge-status-icon" size={24} />
           <div>
@@ -159,7 +252,13 @@ export function MergePanel({
     );
   if (pull.state === "closed")
     return (
-      <section className="pull-merge-note closed" aria-label="Merge status">
+      <section
+        ref={sectionRef}
+        id="merge-requirements"
+        tabIndex={-1}
+        className="pull-merge-note closed"
+        aria-label="Merge status"
+      >
         <div className="merge-summary">
           <GitPullRequestClosedIcon size={24} />
           <div>
@@ -176,7 +275,13 @@ export function MergePanel({
     );
   if (pull.draft)
     return (
-      <section className="pull-merge-note draft" aria-label="Merge status">
+      <section
+        ref={sectionRef}
+        id="merge-requirements"
+        tabIndex={-1}
+        className="pull-merge-note draft"
+        aria-label="Merge status"
+      >
         <div className="merge-summary">
           <GitPullRequestDraftIcon size={24} />
           <div>
@@ -197,7 +302,13 @@ export function MergePanel({
     );
   if (repo.archived && !pending)
     return (
-      <section className="pull-merge-note archived" aria-label="Merge status">
+      <section
+        ref={sectionRef}
+        id="merge-requirements"
+        tabIndex={-1}
+        className="pull-merge-note archived"
+        aria-label="Merge status"
+      >
         <div className="merge-summary">
           <ShieldLockIcon size={24} />
           <div>
@@ -228,6 +339,9 @@ export function MergePanel({
         : ShieldLockIcon;
   return (
     <section
+      ref={sectionRef}
+      id="merge-requirements"
+      tabIndex={-1}
       className={`pull-merge-note ${pending || queued ? "pending" : ready ? "ready" : "blocked"}`}
       aria-label="Merge status"
     >

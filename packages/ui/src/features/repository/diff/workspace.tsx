@@ -1,3 +1,4 @@
+import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Input } from "@/components/ui/input";
@@ -6,12 +7,32 @@ import { type Change, type Repository } from "@/lib/api";
 import { useBrowserPreference } from "@/lib/browser-preference";
 import { type CodeThemes } from "@/lib/code-theme";
 import { useMediaQuery } from "@/lib/media-query";
-import { useEffect, useMemo, useRef, useState } from "react";
+import {
+  CheckIcon,
+  ChevronLeftIcon,
+  ChevronRightIcon,
+  ChevronsDownUpIcon,
+  ChevronsUpDownIcon,
+  PanelLeftCloseIcon,
+  PanelLeftOpenIcon,
+  SearchIcon,
+} from "lucide-react";
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ReactNode,
+} from "react";
 import { DiffView } from "./file";
 import type { DiffReviewState, DiffTarget } from "./model";
 import { changePanelId } from "./model";
 import { DiffThemeControl } from "./theme";
 import { ChangeTree } from "./tree";
+
+const LARGE_PR_FILE_THRESHOLD = 100;
+const ALL_FILES_BATCH_SIZE = 40;
 
 export function ChangeWorkspace({
   changes,
@@ -24,6 +45,7 @@ export function ChangeWorkspace({
   idPrefix = "",
   review,
   fileAction,
+  sidePanel,
 }: {
   changes: Change[];
   repo: Pick<Repository, "owner" | "name">;
@@ -35,13 +57,20 @@ export function ChangeWorkspace({
   idPrefix?: string;
   review?: DiffReviewState;
   fileAction?: string;
+  sidePanel?: ReactNode;
 }) {
   const diffPane = useRef<HTMLDivElement>(null);
   const heading = `${idPrefix}changed-files-heading`;
   const scope = review?.preferenceScope ?? "comparison";
+  const [treeOpen, setTreeOpen] = useState(true);
   const [selectedPath, setSelectedPath] = useState<string>();
   const [query, setQuery] = useState("");
   const [hideViewed, setHideViewed] = useState(false);
+  const [renderLimit, setRenderLimit] = useState(ALL_FILES_BATCH_SIZE);
+  const [collapseOverrides, setCollapseOverrides] = useState<
+    Record<string, boolean>
+  >({});
+  const pendingScrollHex = useRef<string | undefined>(undefined);
 
   const [whitespace, setWhitespace] = useBrowserPreference(
     `crab-diff-whitespace-${scope}`,
@@ -51,6 +80,16 @@ export function ChangeWorkspace({
     `crab-diff-layout-${scope}`,
     ["split", "unified"],
   );
+  const [viewPreference, setViewPreference] = useBrowserPreference(
+    `crab-diff-view-${scope}`,
+    ["auto", "all", "single"],
+  );
+  const viewMode: "all" | "single" =
+    viewPreference === "auto"
+      ? review !== undefined && changes.length >= LARGE_PR_FILE_THRESHOLD
+        ? "single"
+        : "all"
+      : viewPreference;
   const narrow = useMediaQuery("(max-width: 900px)");
   const diffLayout = narrow ? "unified" : layout;
   const [dismissedTarget, setDismissedTarget] = useState<DiffTarget>();
@@ -81,11 +120,40 @@ export function ChangeWorkspace({
   const activePath = visible.some((file) => file.path === selectedPath)
     ? selectedPath
     : visible[0]?.path;
-  const tracksScroll = review !== undefined;
+  const activeIndex = Math.max(
+    0,
+    visible.findIndex((file) => file.path === activePath),
+  );
+  const activeChange = visible[activeIndex];
+  const nextUnviewed = useMemo(() => {
+    if (!isViewed || visible.length < 2) return undefined;
+    for (let offset = 1; offset < visible.length; offset++) {
+      const candidate = visible[(activeIndex + offset) % visible.length];
+      if (!isViewed(candidate)) return candidate;
+    }
+    return undefined;
+  }, [activeIndex, isViewed, visible]);
+  const counts = useMemo(() => {
+    let added = 0;
+    let deleted = 0;
+    let modified = 0;
+    for (const file of changes) {
+      if (file.kind === "Added") added += 1;
+      else if (file.kind === "Deleted") deleted += 1;
+      else modified += 1;
+    }
+    return { added, modified, deleted };
+  }, [changes]);
+  const tracksScroll = review !== undefined && viewMode === "all";
+  const renderedFiles = useMemo(
+    () => (viewMode === "all" ? visible.slice(0, renderLimit) : visible),
+    [renderLimit, viewMode, visible],
+  );
 
   function resetView() {
     setDismissedTarget(review?.target);
     setSelectedPath(undefined);
+    setRenderLimit(ALL_FILES_BATCH_SIZE);
     diffPane.current?.scrollTo({ top: 0 });
   }
 
@@ -141,58 +209,290 @@ export function ChangeWorkspace({
     };
   }, [idPrefix, tracksScroll, visible]);
 
-  function scrollToChange(change: Change) {
-    const pane = diffPane.current;
-    const panel = document.getElementById(
-      idPrefix + changePanelId(change.path_hex),
-    );
-    if (!pane || !panel) return;
-    setSelectedPath(change.path);
-    const paneScrolls =
-      getComputedStyle(pane).overflowY !== "visible" &&
-      pane.scrollHeight > pane.clientHeight + 1;
-    if (paneScrolls) {
-      pane.scrollTo({
-        top:
-          pane.scrollTop +
-          panel.getBoundingClientRect().top -
-          pane.getBoundingClientRect().top,
+  const scrollToChange = useCallback(
+    (change: Change) => {
+      const pane = diffPane.current;
+      const panel = document.getElementById(
+        idPrefix + changePanelId(change.path_hex),
+      );
+      if (!pane || !panel) return false;
+      setSelectedPath(change.path);
+      const paneScrolls =
+        getComputedStyle(pane).overflowY !== "visible" &&
+        pane.scrollHeight > pane.clientHeight + 1;
+      if (paneScrolls) {
+        pane.scrollTo({
+          top:
+            pane.scrollTop +
+            panel.getBoundingClientRect().top -
+            pane.getBoundingClientRect().top,
+        });
+        return true;
+      }
+      // Stacked narrow layouts scroll the page instead of the pane; without this
+      // the selected diff stays off-screen below the 240px file tree.
+      panel.scrollIntoView({
+        block: "start",
+        behavior: window.matchMedia("(prefers-reduced-motion: reduce)").matches
+          ? "auto"
+          : "smooth",
       });
+      return true;
+    },
+    [idPrefix],
+  );
+
+  useEffect(() => {
+    if (!target) return;
+    setCollapseOverrides((current) =>
+      current[target.pathHex] === false
+        ? current
+        : { ...current, [target.pathHex]: false },
+    );
+    const index = visible.findIndex((file) => file.path_hex === target.pathHex);
+    if (index >= 0) {
+      setSelectedPath(visible[index].path);
+      setRenderLimit((limit) => Math.max(limit, index + 10));
+    }
+  }, [target, visible]);
+
+  useEffect(() => {
+    const hex = pendingScrollHex.current;
+    if (!hex || viewMode !== "all") return;
+    const match = renderedFiles.find((file) => file.path_hex === hex);
+    if (!match) return;
+    if (scrollToChange(match)) pendingScrollHex.current = undefined;
+  }, [renderedFiles, scrollToChange, viewMode]);
+
+  function selectFile(change: Change, revealMobile = true) {
+    setSelectedPath(change.path);
+    if (viewMode === "single") {
+      diffPane.current?.scrollTo({ top: 0 });
+      if (revealMobile && window.matchMedia("(max-width: 640px)").matches) {
+        requestAnimationFrame(() => {
+          document
+            .getElementById(idPrefix + changePanelId(change.path_hex))
+            ?.scrollIntoView({
+              block: "start",
+              behavior: window.matchMedia("(prefers-reduced-motion: reduce)")
+                .matches
+                ? "auto"
+                : "smooth",
+            });
+        });
+      }
       return;
     }
-    // Stacked narrow layouts scroll the page instead of the pane; without this
-    // the selected diff stays off-screen below the 240px file tree.
-    panel.scrollIntoView({
-      block: "start",
-      behavior: window.matchMedia("(prefers-reduced-motion: reduce)").matches
-        ? "auto"
-        : "smooth",
+    if (scrollToChange(change)) return;
+    const index = visible.findIndex(
+      (file) => file.path_hex === change.path_hex,
+    );
+    if (index >= 0) {
+      pendingScrollHex.current = change.path_hex;
+      setRenderLimit((limit) => Math.max(limit, index + 10));
+    }
+  }
+
+  async function markViewedAndNext() {
+    if (!review?.markViewed || !activeChange) return;
+    const nextTarget =
+      nextUnviewed ??
+      (activeIndex + 1 < visible.length ? visible[activeIndex + 1] : undefined);
+    const saved = await review.markViewed(activeChange, true);
+    if (!saved) return;
+    setDismissedTarget(review.target);
+    if (nextTarget) selectFile(nextTarget, false);
+    else diffPane.current?.scrollTo({ top: 0 });
+  }
+
+  const allExpanded =
+    renderedFiles.length > 0 &&
+    renderedFiles.every(
+      (file) =>
+        !(collapseOverrides[file.path_hex] ?? Boolean(isViewed?.(file))),
+    );
+
+  function setAllCollapsed(collapsed: boolean) {
+    setCollapseOverrides((current) => {
+      const next = { ...current };
+      for (const file of visible) next[file.path_hex] = collapsed;
+      return next;
     });
+  }
+
+  function renderSingleFileNav(position: "top" | "bottom") {
+    if (viewMode !== "single" || !activeChange) return null;
+    const activeViewed = Boolean(isViewed?.(activeChange));
+    return (
+      <div
+        className="diff-file-nav"
+        role="navigation"
+        aria-label={
+          position === "top"
+            ? "File by file navigation"
+            : "File by file footer navigation"
+        }
+      >
+        <div className="diff-file-nav-status">
+          <strong>
+            File {activeIndex + 1} of {visible.length}
+          </strong>
+          <span className="diff-file-nav-path" title={activeChange.path}>
+            {activeChange.path}
+          </span>
+        </div>
+        <div className="diff-file-nav-actions">
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            disabled={activeIndex <= 0}
+            onClick={() =>
+              activeIndex > 0 && selectFile(visible[activeIndex - 1], false)
+            }
+          >
+            <ChevronLeftIcon aria-hidden="true" />
+            Previous file
+          </Button>
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            disabled={activeIndex >= visible.length - 1}
+            onClick={() =>
+              activeIndex < visible.length - 1 &&
+              selectFile(visible[activeIndex + 1], false)
+            }
+          >
+            Next file
+            <ChevronRightIcon aria-hidden="true" />
+          </Button>
+          {isViewed && (
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              disabled={!nextUnviewed}
+              onClick={() => nextUnviewed && selectFile(nextUnviewed, false)}
+            >
+              Next unviewed
+            </Button>
+          )}
+          {review?.markViewed && activeChange.view_id && (
+            <Button
+              type="button"
+              variant={activeViewed ? "secondary" : "default"}
+              size="sm"
+              disabled={review.viewedPending || activeViewed}
+              onClick={() => void markViewedAndNext()}
+            >
+              <CheckIcon aria-hidden="true" />
+              {activeViewed
+                ? "Viewed"
+                : nextUnviewed || activeIndex < visible.length - 1
+                  ? "Mark viewed & next"
+                  : "Mark as viewed"}
+            </Button>
+          )}
+        </div>
+      </div>
+    );
   }
 
   return (
     <>
-      <h3 id={heading}>
-        {changes.length} changed {changes.length === 1 ? "file" : "files"}
-      </h3>
+      <div className="change-workspace-heading">
+        <h3 id={heading}>
+          {changes.length} changed {changes.length === 1 ? "file" : "files"}
+        </h3>
+        {changes.length > 0 && (
+          <div
+            className="change-workspace-breakdown"
+            aria-label="Change summary"
+          >
+            {counts.added > 0 && (
+              <Badge variant="success">{counts.added} added</Badge>
+            )}
+            {counts.modified > 0 && (
+              <Badge variant="secondary">{counts.modified} modified</Badge>
+            )}
+            {counts.deleted > 0 && (
+              <Badge variant="destructive">{counts.deleted} deleted</Badge>
+            )}
+          </div>
+        )}
+      </div>
       {changes.length ? (
         <section
           className={`change-workspace${sticky ? " change-workspace-sticky" : ""}`}
           aria-labelledby={heading}
         >
           <div className="change-workspace-toolbar">
-            <Input
-              type="search"
-              aria-label="Filter changed files"
-              placeholder="Filter by path"
-              value={query}
-              className="change-filter"
-              onChange={(event) => updateQuery(event.target.value)}
-              onKeyDown={(event) => {
-                if (event.key === "Escape") updateQuery("");
-              }}
-            />
+            <div className="flex flex-wrap items-center gap-2">
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                aria-label={treeOpen ? "Hide file tree" : "Show file tree"}
+                aria-pressed={!treeOpen}
+                onClick={() => setTreeOpen((open) => !open)}
+              >
+                {treeOpen ? (
+                  <PanelLeftCloseIcon aria-hidden="true" />
+                ) : (
+                  <PanelLeftOpenIcon aria-hidden="true" />
+                )}
+                <span>{treeOpen ? "Hide tree" : "Files"}</span>
+              </Button>
+              {!treeOpen && (
+                <div className="change-filter-inline">
+                  <SearchIcon aria-hidden="true" size={14} />
+                  <Input
+                    type="search"
+                    aria-label="Filter changed files"
+                    placeholder="Filter files…"
+                    value={query}
+                    className="change-filter"
+                    onChange={(event) => updateQuery(event.target.value)}
+                    onKeyDown={(event) => {
+                      if (event.key === "Escape") updateQuery("");
+                    }}
+                  />
+                </div>
+              )}
+            </div>
             <div className="change-display-controls">
+              {changes.length > 1 && (
+                <ToggleGroup
+                  role="group"
+                  type="single"
+                  variant="outline"
+                  spacing={0}
+                  aria-label="Review view"
+                  value={viewMode}
+                  onValueChange={(value) => {
+                    if (value === "all" || value === "single")
+                      setViewPreference(value);
+                  }}
+                >
+                  <ToggleGroupItem
+                    value="all"
+                    role="button"
+                    aria-pressed={viewMode === "all"}
+                    aria-checked={undefined}
+                  >
+                    All files
+                  </ToggleGroupItem>
+                  <ToggleGroupItem
+                    value="single"
+                    role="button"
+                    aria-pressed={viewMode === "single"}
+                    aria-checked={undefined}
+                  >
+                    File by file
+                  </ToggleGroupItem>
+                </ToggleGroup>
+              )}
               <ToggleGroup
                 role="group"
                 type="single"
@@ -225,6 +525,26 @@ export function ChangeWorkspace({
                 </ToggleGroupItem>
               </ToggleGroup>
               <DiffThemeControl />
+              {viewMode === "all" && visible.length > 1 && (
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  onClick={() => setAllCollapsed(allExpanded)}
+                >
+                  {allExpanded ? (
+                    <>
+                      <ChevronsDownUpIcon aria-hidden="true" />
+                      Collapse all diffs
+                    </>
+                  ) : (
+                    <>
+                      <ChevronsUpDownIcon aria-hidden="true" />
+                      Expand all diffs
+                    </>
+                  )}
+                </Button>
+              )}
               <label className="change-display-toggle">
                 <Checkbox
                   aria-label="Hide whitespace"
@@ -261,52 +581,168 @@ export function ChangeWorkspace({
               )}
             </div>
           </div>
-          <div className="change-workspace-body">
-            <div className="change-tree-pane">
-              <ChangeTree
-                key={`${scope}:${hideViewed ? "hide-viewed" : "all"}`}
-                changes={baseFiles}
-                query={query}
-                selected={activePath}
-                onSelect={scrollToChange}
-                review={review}
-              />
-            </div>
+          {review !== undefined &&
+            changes.length >= LARGE_PR_FILE_THRESHOLD &&
+            viewPreference === "auto" &&
+            viewMode === "single" && (
+              <div className="diff-large-pr-banner" role="status">
+                <span>
+                  Large pull request ({changes.length} files) · Reviewing file
+                  by file for fast navigation.
+                </span>
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  onClick={() => setViewPreference("all")}
+                >
+                  Show all files
+                </Button>
+              </div>
+            )}
+          <div
+            className={`change-workspace-body${!treeOpen ? " tree-collapsed" : ""}${sidePanel ? " has-side-panel" : ""}`}
+          >
+            {treeOpen && (
+              <div className="change-tree-pane">
+                <div className="change-tree-search">
+                  <SearchIcon aria-hidden="true" size={14} />
+                  <Input
+                    type="search"
+                    aria-label="Filter changed files"
+                    placeholder="Filter files…"
+                    value={query}
+                    className="change-tree-filter-input"
+                    onChange={(event) => updateQuery(event.target.value)}
+                    onKeyDown={(event) => {
+                      if (event.key === "Escape") updateQuery("");
+                    }}
+                  />
+                </div>
+                <ChangeTree
+                  key={`${scope}:${hideViewed ? "hide-viewed" : "all"}`}
+                  changes={baseFiles}
+                  query={query}
+                  selected={activePath}
+                  onSelect={selectFile}
+                  review={review}
+                />
+              </div>
+            )}
             <div
               ref={diffPane}
               className="change-diff-pane"
               aria-label="Changed file diffs"
             >
               {visible.length ? (
-                <div className="change-diff-list">
-                  {visible.map((change, index) => (
+                viewMode === "single" && activeChange ? (
+                  <div className="change-diff-list">
+                    {renderSingleFileNav("top")}
                     <DiffView
-                      key={change.path_hex}
-                      id={idPrefix + changePanelId(change.path_hex)}
+                      key={activeChange.path_hex}
+                      id={idPrefix + changePanelId(activeChange.path_hex)}
                       repo={repo}
                       rev={rev}
                       base={base}
-                      change={change}
+                      change={activeChange}
                       theme={theme}
                       codeThemes={codeThemes}
-                      eager={index === 0}
+                      eager
+                      forceExpanded
                       review={review}
                       fileAction={fileAction}
                       defaultMarkdownView={review ? "raw" : "preview"}
                       layout={diffLayout}
                       hideWhitespace={whitespace === "hide"}
                       target={
-                        change.path_hex === revealedPath ? target : undefined
+                        activeChange.path_hex === revealedPath
+                          ? target
+                          : undefined
                       }
                     />
-                  ))}
-                </div>
+                    {visible.length > 1 && renderSingleFileNav("bottom")}
+                  </div>
+                ) : (
+                  <div className="change-diff-list">
+                    {renderedFiles.map((change, index) => {
+                      const collapsed =
+                        collapseOverrides[change.path_hex] ??
+                        Boolean(isViewed?.(change));
+                      return (
+                        <DiffView
+                          key={change.path_hex}
+                          id={idPrefix + changePanelId(change.path_hex)}
+                          repo={repo}
+                          rev={rev}
+                          base={base}
+                          change={change}
+                          theme={theme}
+                          codeThemes={codeThemes}
+                          eager={index === 0}
+                          collapsed={collapsed}
+                          onToggleCollapsed={() =>
+                            setCollapseOverrides((current) => ({
+                              ...current,
+                              [change.path_hex]: !collapsed,
+                            }))
+                          }
+                          review={review}
+                          fileAction={fileAction}
+                          defaultMarkdownView={review ? "raw" : "preview"}
+                          layout={diffLayout}
+                          hideWhitespace={whitespace === "hide"}
+                          target={
+                            change.path_hex === revealedPath
+                              ? target
+                              : undefined
+                          }
+                        />
+                      );
+                    })}
+                    {renderedFiles.length < visible.length && (
+                      <div className="diff-batch-footer" role="status">
+                        <span>
+                          Showing {renderedFiles.length} of {visible.length}{" "}
+                          files
+                        </span>
+                        <div className="flex flex-wrap gap-2">
+                          <Button
+                            type="button"
+                            variant="outline"
+                            size="sm"
+                            onClick={() =>
+                              setRenderLimit(
+                                (limit) => limit + ALL_FILES_BATCH_SIZE,
+                              )
+                            }
+                          >
+                            Show{" "}
+                            {Math.min(
+                              ALL_FILES_BATCH_SIZE,
+                              visible.length - renderedFiles.length,
+                            )}{" "}
+                            more
+                          </Button>
+                          <Button
+                            type="button"
+                            variant="ghost"
+                            size="sm"
+                            onClick={() => setRenderLimit(visible.length)}
+                          >
+                            Show all {visible.length}
+                          </Button>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                )
               ) : (
                 <p className="muted change-workspace-empty">
                   No changed files match these filters.
                 </p>
               )}
             </div>
+            {sidePanel}
           </div>
         </section>
       ) : (

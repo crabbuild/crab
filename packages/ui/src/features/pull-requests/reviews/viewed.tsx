@@ -1,6 +1,7 @@
 import { useMutation } from "@/components/discussion/mutations";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
+import { Progress as ProgressBar } from "@/components/ui/progress";
 import {
   endpoint,
   request,
@@ -68,35 +69,47 @@ export function useViewedFiles(
     },
     [progress],
   );
+  async function setViewed(file: Change, viewed: boolean): Promise<boolean> {
+    const id = file.view_id;
+    const loaded = request.data;
+    if (!id || !progress || !loaded || repo.archived) return false;
+    const result = await mutation.run<{ version: number }>(url, "PUT", {
+      version: progress.version,
+      file: id,
+      viewed,
+    });
+    if (!result) return false;
+    if (result.version !== progress.version) {
+      const path = id.slice(0, 64);
+      const files = { ...progress.files };
+      if (viewed) files[path] = id.slice(64);
+      else delete files[path];
+      setSaved({ loaded, current: { version: result.version, files } });
+    }
+    return true;
+  }
   function renderFileActions(file: Change) {
     const id = file.view_id;
     const loaded = request.data;
     if (!id || !progress || !loaded) return null;
+    const viewed = isViewed(file);
     return (
-      <label className="inline-flex items-center gap-2 text-sm">
+      <label
+        className={viewed ? "diff-viewed-pill viewed" : "diff-viewed-pill"}
+      >
         <Checkbox
-          checked={isViewed(file)}
+          checked={viewed}
           aria-label={`Viewed ${file.path}`}
           disabled={repo.archived || mutation.pending || !!mutation.error}
-          onCheckedChange={async (viewed) => {
-            const result = await mutation.run<{ version: number }>(url, "PUT", {
-              version: progress.version,
-              file: id,
-              viewed: viewed === true,
-            });
-            if (result && result.version !== progress.version) {
-              const path = id.slice(0, 64);
-              const files = { ...progress.files };
-              if (viewed === true) files[path] = id.slice(64);
-              else delete files[path];
-              setSaved({ loaded, current: { version: result.version, files } });
-            }
+          onCheckedChange={(checked) => {
+            void setViewed(file, checked === true);
           }}
         />
         Viewed
       </label>
     );
   }
+  const viewedCount = progress ? tracked.filter(isViewed).length : 0;
   const status =
     request.error || mutation.error ? (
       <div className="discussion-actions">
@@ -114,9 +127,17 @@ export function useViewedFiles(
         </Button>
       </div>
     ) : progress && tracked.length > 0 ? (
-      <p className="muted" role="status">
-        {tracked.filter(isViewed).length} of {tracked.length} files viewed
-      </p>
+      <div className="pull-review-viewed-status">
+        <ProgressBar
+          value={viewedCount}
+          max={tracked.length}
+          aria-label="Viewed files progress"
+          className="h-2 w-24 sm:w-32"
+        />
+        <span className="muted" role="status">
+          {viewedCount} of {tracked.length} files viewed
+        </span>
+      </div>
     ) : request.loading && tracked.length > 0 ? (
       <p className="muted" role="status">
         Loading viewed files…
@@ -127,5 +148,10 @@ export function useViewedFiles(
     status,
     renderFileActions,
     isViewed: progress ? isViewed : undefined,
+    setViewed: progress && !repo.archived ? setViewed : undefined,
+    viewedPending: mutation.pending,
+    viewedCount,
+    totalCount: tracked.length,
+    version: progress ? `${progress.version}:${viewedCount}` : "",
   };
 }

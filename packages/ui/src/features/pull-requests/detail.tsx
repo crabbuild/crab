@@ -7,6 +7,7 @@ import { useCallback, useEffect, useState } from "react";
 import { OverlayVisibility } from "@/components/ui/use-overlay-state";
 import { useSubmission } from "@/components/discussion/hooks";
 import { Author } from "@/components/discussion/author";
+import { RelativeTime } from "@/components/discussion/time";
 import { endpoint, useRequest, type Repository } from "@/lib/api";
 import { PullChecks } from "./candidate-checks";
 import { waitingForChecks } from "./required-checks";
@@ -25,10 +26,23 @@ import {
 } from "@/features/repository/diff";
 import { short } from "@/lib/format";
 import {
+  ArrowDownIcon,
+  CheckCircleFillIcon,
+  CheckIcon,
   ChecklistIcon,
+  ClockIcon,
   CommentIcon,
+  CopyIcon,
+  FileDiffIcon,
   GitCommitIcon,
+  GitMergeIcon,
+  GitPullRequestClosedIcon,
+  GitPullRequestDraftIcon,
+  ShieldLockIcon,
 } from "@primer/octicons-react";
+import { PanelRightCloseIcon, PanelRightOpenIcon } from "lucide-react";
+
+import { mergeStatusSummary, type MergeStatusIcon } from "./merge";
 
 import { PullCommits } from "./commits";
 import { PullCodeOwners } from "./codeowners";
@@ -43,11 +57,31 @@ import { PullReviewThreads } from "./reviews/threads";
 import { LinkedReviewThread } from "./reviews/thread-card";
 import { SuggestionCommit, useSuggestionBatch } from "./reviews/suggestion";
 
-function PullBadge({ pull }: { pull: PullRequest }) {
+const mergeJumpIcons: Record<MergeStatusIcon, typeof CheckCircleFillIcon> = {
+  merge: GitMergeIcon,
+  closed: GitPullRequestClosedIcon,
+  draft: GitPullRequestDraftIcon,
+  pending: ClockIcon,
+  ready: CheckCircleFillIcon,
+  blocked: ShieldLockIcon,
+};
+
+function PullBadge({
+  pull,
+  compact = false,
+}: {
+  pull: PullRequest;
+  compact?: boolean;
+}) {
   const status = pullStatus(pull);
   const Icon = pullIcons[status];
   return (
-    <span className={`pull-state ${status}`} aria-live="polite">
+    <span
+      className={
+        compact ? `pull-context-state ${status}` : `pull-state ${status}`
+      }
+      aria-live={compact ? undefined : "polite"}
+    >
       <Icon />
       {status[0].toUpperCase() + status.slice(1)}
     </span>
@@ -59,11 +93,13 @@ function PublicPullFiles({
   pull,
   theme,
   codeThemes,
+  onFilesCount,
 }: {
   repo: Repository;
   pull: PullRequest;
   theme: "light" | "dark";
   codeThemes: CodeThemes;
+  onFilesCount?: (count: number) => void;
 }) {
   const comparison = usePullComparison(repo, pull.base_oid, pull.head_oid);
   return (
@@ -74,6 +110,7 @@ function PublicPullFiles({
       rev={comparison.data?.commit ?? ""}
       theme={theme}
       codeThemes={codeThemes}
+      onCount={onFilesCount}
     />
   );
 }
@@ -97,7 +134,18 @@ export function PullDetail({
 }) {
   const conversationLock = useConversationLock();
   const [reviewDraft, setReviewDraft] = useState<ReviewDraft>();
+  const [mergeJumpTick, setMergeJumpTick] = useState(0);
+  const [filesCount, setFilesCount] = useState<number>();
+  const [commitsCount, setCommitsCount] = useState<string>();
+  const [showDescriptionPanel, setShowDescriptionPanel] = useState(false);
+  const [copiedLink, setCopiedLink] = useState(false);
+  const [copiedBranch, setCopiedBranch] = useState(false);
   const reviewSubmission = useSubmission();
+  useEffect(() => {
+    setFilesCount(undefined);
+    setCommitsCount(undefined);
+    setShowDescriptionPanel(false);
+  }, [repo.id, number]);
   // Draft and submission identity outlive tab changes and metadata refreshes.
   const comment = useCommentSubmission(repo, `pulls/${number}`, csrf);
   const path = endpoint(repo, `pulls/${number}`);
@@ -185,6 +233,27 @@ export function PullDetail({
       </section>
     );
   const reviewRevision = `${data.version}:${data.head_oid}`;
+  const mergeStatus = mergeStatusSummary(data, repo);
+  const MergeJumpIcon = mergeJumpIcons[mergeStatus.icon];
+  const checksCount = data.merge_requirements.checks.length;
+  const canShowDescriptionDrawer =
+    tab === "files" &&
+    !publicReader &&
+    !linkedThread &&
+    data.branches_available;
+  const mergeHref = `${repoHref(repo, {
+    view: "pulls",
+    pull: String(number),
+  })}#merge-requirements`;
+  async function copyText(value: string, setFlag: (next: boolean) => void) {
+    try {
+      await navigator.clipboard?.writeText(value);
+      setFlag(true);
+      window.setTimeout(() => setFlag(false), 2000);
+    } catch {
+      // Clipboard may be unavailable outside secure contexts.
+    }
+  }
   const reviewers = !publicReader && (
     <Reviewers
       repo={repo}
@@ -195,7 +264,13 @@ export function PullDetail({
     />
   );
   return (
-    <section className="pulls-page pull-detail">
+    <section
+      className={
+        tab === "files"
+          ? "pulls-page pull-detail pull-detail-wide"
+          : "pulls-page pull-detail"
+      }
+    >
       <RequestWidget timing={pull.timing} label="Pull request">
         <>
           {pull.error && (
@@ -208,8 +283,63 @@ export function PullDetail({
               </AlertDescription>
             </Alert>
           )}
+          <div className="pull-context-bar">
+            <div className="pull-context-main">
+              <PullBadge pull={data} compact />
+              <span className="pull-context-number">#{data.number}</span>
+              <span className="pull-context-title">{data.title}</span>
+              <Button
+                type="button"
+                variant="ghost"
+                size="icon-sm"
+                className="pull-context-copy"
+                aria-label="Copy pull request link"
+                title={copiedLink ? "Link copied" : "Copy pull request link"}
+                onClick={() =>
+                  void copyText(window.location.href, setCopiedLink)
+                }
+              >
+                {copiedLink ? (
+                  <CheckIcon aria-hidden="true" />
+                ) : (
+                  <CopyIcon aria-hidden="true" />
+                )}
+              </Button>
+            </div>
+            <div className="pull-context-actions">
+              {!publicReader && (
+                <Link
+                  className={`pull-merge-jump ${mergeStatus.tone}`}
+                  aria-label={`${mergeStatus.label} — jump to merge requirements`}
+                  href={mergeHref}
+                  onClick={() => setMergeJumpTick((value) => value + 1)}
+                >
+                  <MergeJumpIcon aria-hidden="true" />
+                  <span>{mergeStatus.label}</span>
+                  <ArrowDownIcon aria-hidden="true" size={12} />
+                </Link>
+              )}
+              {canShowDescriptionDrawer && (
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  aria-pressed={showDescriptionPanel}
+                  aria-label="Toggle pull request description panel"
+                  onClick={() => setShowDescriptionPanel((open) => !open)}
+                >
+                  {showDescriptionPanel ? (
+                    <PanelRightCloseIcon aria-hidden="true" />
+                  ) : (
+                    <PanelRightOpenIcon aria-hidden="true" />
+                  )}
+                  <span>Description</span>
+                </Button>
+              )}
+            </div>
+          </div>
           <div className="pull-title">
-            <div className="flex flex-wrap items-start justify-between gap-3">
+            <div className="pull-title-row">
               <h2>
                 {data.title} <span className="muted">#{data.number}</span>
               </h2>
@@ -218,6 +348,7 @@ export function PullDetail({
                 pull={data}
                 csrf={csrf}
                 accept={accept}
+                compact
               />
             </div>
             <div className="pull-summary">
@@ -229,14 +360,15 @@ export function PullDetail({
                   </strong>{" "}
                   {mergeMethod(data.merge.method).completion}{" "}
                   <code>{short(data.merge.commit_oid)}</code> on{" "}
-                  <code>{branch(data.base_ref)}</code>
+                  <code>{branch(data.base_ref)}</code>{" "}
+                  <RelativeTime value={data.merged_at} />
                 </span>
               ) : (
                 <span>
                   <strong>
                     <Author author={data.author} />
                   </strong>{" "}
-                  wants to merge{" "}
+                  opened <RelativeTime value={data.created_at} /> · merging{" "}
                   {!data.head_ref ? (
                     "from an unavailable source branch"
                   ) : data.head_repository ? (
@@ -260,6 +392,29 @@ export function PullDetail({
                   )}{" "}
                   into <code>{branch(data.base_ref)}</code>
                 </span>
+              )}
+              {data.head_ref && (
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="icon-sm"
+                  className="pull-copy-branch"
+                  aria-label="Copy head branch name"
+                  title={
+                    copiedBranch
+                      ? "Copied branch name"
+                      : `Copy ${branch(data.head_ref)}`
+                  }
+                  onClick={() =>
+                    void copyText(branch(data.head_ref), setCopiedBranch)
+                  }
+                >
+                  {copiedBranch ? (
+                    <CheckIcon aria-hidden="true" />
+                  ) : (
+                    <CopyIcon aria-hidden="true" />
+                  )}
+                </Button>
               )}
               {data.can_change_base && !repo.archived && (
                 <ChangeBase
@@ -300,6 +455,11 @@ export function PullDetail({
               })}
             >
               <GitCommitIcon /> Commits
+              {commitsCount !== undefined && (
+                <span className="pull-tab-count" aria-hidden="true">
+                  {commitsCount}
+                </span>
+              )}
             </Link>
             {!publicReader && (
               <Link
@@ -312,6 +472,11 @@ export function PullDetail({
                 })}
               >
                 <ChecklistIcon /> Checks
+                {checksCount > 0 && (
+                  <span className="pull-tab-count" aria-hidden="true">
+                    {checksCount}
+                  </span>
+                )}
               </Link>
             )}
             <Link
@@ -323,7 +488,12 @@ export function PullDetail({
                 pull_tab: "files",
               })}
             >
-              Files changed
+              <FileDiffIcon /> Files changed
+              {filesCount !== undefined && (
+                <span className="pull-tab-count" aria-hidden="true">
+                  {filesCount}
+                </span>
+              )}
             </Link>
           </nav>
           {tab !== "checks" && !data.branches_available && (
@@ -356,6 +526,7 @@ export function PullDetail({
                 selected={route?.pullCommit}
                 theme={theme}
                 codeThemes={codeThemes}
+                onCount={setCommitsCount}
               />
             ) : null
           ) : linkedThread ? (
@@ -378,62 +549,85 @@ export function PullDetail({
                 pull={data}
                 theme={theme}
                 codeThemes={codeThemes}
+                onFilesCount={setFilesCount}
               />
             )
           ) : tab === "files" ? (
-            <>
-              {data.branches_available && (
-                <PullCodeOwners repo={repo} pull={data} />
-              )}
-              {(reviewDraft?.attempt ||
+            (() => {
+              const reviewAction =
+                reviewDraft?.attempt ||
                 (data.branches_available &&
                   data.state === "open" &&
-                  !repo.archived)) && (
-                <ReviewChanges
-                  repo={repo}
-                  pull={data}
-                  csrf={csrf}
-                  refresh={refresh}
-                  disabled={
-                    pull.loading ||
-                    Boolean(pull.error) ||
-                    conversationLock?.lock?.can_post === false
-                  }
-                  draft={reviewDraft}
-                  onDraft={setReviewDraft}
-                  submission={reviewSubmission}
-                  pendingReview={pendingReview}
+                  !repo.archived) ? (
+                  <ReviewChanges
+                    repo={repo}
+                    pull={data}
+                    csrf={csrf}
+                    refresh={refresh}
+                    disabled={
+                      pull.loading ||
+                      Boolean(pull.error) ||
+                      conversationLock?.lock?.can_post === false
+                    }
+                    draft={reviewDraft}
+                    onDraft={setReviewDraft}
+                    submission={reviewSubmission}
+                    pendingReview={pendingReview}
+                  />
+                ) : null;
+              const pendingComments = (
+                <PendingComments
+                  review={pendingReview}
+                  head={data.head_oid}
+                  canEdit={data.branches_available && data.state === "open"}
+                  canDiscard={!repo.archived}
+                  busy={!!reviewDraft?.attempt}
                 />
-              )}
-              <PendingComments
-                review={pendingReview}
-                head={data.head_oid}
-                canEdit={data.branches_available && data.state === "open"}
-                canDiscard={!repo.archived}
-                busy={!!reviewDraft?.attempt}
-              />
-              {data.branches_available ? (
-                <PullReviewThreads
-                  key={unresolvedOnly ? "unresolved" : "all"}
-                  unresolvedOnly={unresolvedOnly}
-                  repo={repo}
-                  pull={data}
-                  csrf={csrf}
-                  theme={theme}
-                  codeThemes={codeThemes}
-                  refresh={refresh}
-                  pendingReview={pendingReview}
-                  submittingReview={!!reviewDraft?.attempt}
-                  suggestions={suggestions}
-                />
-              ) : (
-                <SuggestionCommit
-                  suggestions={suggestions}
-                  branch={branch(data.head_ref)}
-                  onSaved={refresh}
-                />
-              )}
-            </>
+              );
+              return (
+                <>
+                  {data.branches_available && (
+                    <PullCodeOwners repo={repo} pull={data} />
+                  )}
+                  {data.branches_available ? (
+                    <PullReviewThreads
+                      key={unresolvedOnly ? "unresolved" : "all"}
+                      unresolvedOnly={unresolvedOnly}
+                      repo={repo}
+                      pull={data}
+                      csrf={csrf}
+                      theme={theme}
+                      codeThemes={codeThemes}
+                      refresh={refresh}
+                      pendingReview={pendingReview}
+                      submittingReview={!!reviewDraft?.attempt}
+                      suggestions={suggestions}
+                      reviewAction={reviewAction}
+                      pendingComments={pendingComments}
+                      onFilesCount={setFilesCount}
+                      showDescriptionPanel={showDescriptionPanel}
+                      onCloseDescriptionPanel={() =>
+                        setShowDescriptionPanel(false)
+                      }
+                    />
+                  ) : (
+                    <>
+                      {reviewAction && (
+                        <div className="flex justify-end py-2">
+                          {reviewAction}
+                        </div>
+                      )}
+                      {pendingComments}
+                      <SuggestionCommit
+                        suggestions={suggestions}
+                        branch={branch(data.head_ref)}
+                        onSaved={refresh}
+                      />
+                    </>
+                  )}
+                </>
+              );
+            })()
           ) : null}
           {/* Keep drafts and pending writes mounted; hide portals with their panel. */}
           {(tab === "conversation" || visitedConversation) && (
@@ -450,6 +644,8 @@ export function PullDetail({
                     pull={data}
                     csrf={csrf}
                     refresh={refresh}
+                    mergeJumpTick={mergeJumpTick}
+                    onJumpToMerge={() => setMergeJumpTick((value) => value + 1)}
                   />
                   <DiscussionMetadata
                     repo={repo}
