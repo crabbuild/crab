@@ -265,7 +265,11 @@ async function setup(
       });
     }
     if (path.endsWith("/pulls/1")) return route.fulfill({ json: pull() });
-    if (path.endsWith("/comments") || path.endsWith("/reviews"))
+    if (
+      path.endsWith("/comments") ||
+      path.endsWith("/reviews") ||
+      path.endsWith("/threads")
+    )
       return route.fulfill({ json: { items: [], next: null } });
     if (path.endsWith("/activity"))
       return route.fulfill({ json: { items: events, next: null } });

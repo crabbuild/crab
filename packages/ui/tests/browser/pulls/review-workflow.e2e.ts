@@ -239,7 +239,16 @@ test("Files changed combines review action, viewed progress, conversation contro
   ).toBeVisible();
   await page.getByRole("button", { name: "Show file tree" }).click();
 
+  // Inline review threads render directly inside diffs, not repeated below.
+  await expect(page.locator(".diff-panel #review-thread-1")).toBeVisible();
+  await expect(page.locator(".inline-review-list")).toHaveCount(0);
+
+  // Switch review modes through the Diff settings gear menu
+  await page
+    .getByRole("button", { name: "Diff settings", exact: true })
+    .click();
   await page.getByRole("button", { name: "File by file", exact: true }).click();
+  await page.keyboard.press("Escape");
   await expect(page.locator(".diff-panel")).toHaveCount(1);
   await expect(page.getByText("File 1 of 3").first()).toBeVisible();
   await expect(page.locator(".diff-panel h4")).toHaveText("src/app.ts");
@@ -266,19 +275,23 @@ test("Files changed combines review action, viewed progress, conversation contro
     .click();
   await expect(page.locator(".diff-panel h4")).toHaveText("src/lib/diff.ts");
 
+  await page
+    .getByRole("button", { name: "Diff settings", exact: true })
+    .click();
   await page.getByRole("button", { name: "All files", exact: true }).click();
+  await page.keyboard.press("Escape");
   await expect(page.locator(".diff-panel")).toHaveCount(3);
   await expect(
     page.getByRole("button", { name: "Expand diff for src/app.ts" }),
   ).toHaveAttribute("aria-expanded", "false");
 
-  await page.getByRole("button", { name: "Jump to diff", exact: true }).click();
+  await page
+    .getByRole("button", { name: "Previous unresolved", exact: true })
+    .click();
   await expect(
     page.getByRole("button", { name: "Collapse diff for src/app.ts" }),
   ).toHaveAttribute("aria-expanded", "true");
-  await expect(
-    page.getByRole("button", { name: "Open review thread #1" }),
-  ).toBeFocused();
+  await expect(page.locator("#review-thread-1")).toBeFocused();
   await expectNoAccessibilityViolations(page);
 });
 
@@ -333,7 +346,19 @@ test("conversation overview summary and date-grouped commits match GitHub workfl
   await expect(overview).toContainText("Merging blocked");
   await expect(overview).toContainText("1 pending");
   await expect(overview).toContainText("0 of 1 required");
+  const reviewThreadsSection = page.getByRole("region", {
+    name: "Review conversations",
+  });
+  await expect(reviewThreadsSection).toBeVisible();
+  await expect(
+    reviewThreadsSection.locator(".review-code-snippet"),
+  ).toBeVisible();
+  await expect(
+    reviewThreadsSection.getByRole("link", { name: "View file" }),
+  ).toBeVisible();
   await selectTheme(page, "light");
+  await expectNoAccessibilityViolations(page);
+  await selectDarkTheme(page);
   await expectNoAccessibilityViolations(page);
 
   await page

@@ -2,6 +2,11 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Input } from "@/components/ui/input";
+import {
+  Popover,
+  PopoverContent,
+  PopoverTrigger,
+} from "@/components/ui/popover";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { type Change, type Repository } from "@/lib/api";
 import { useBrowserPreference } from "@/lib/browser-preference";
@@ -16,6 +21,7 @@ import {
   PanelLeftCloseIcon,
   PanelLeftOpenIcon,
   SearchIcon,
+  SettingsIcon,
 } from "lucide-react";
 import {
   useCallback,
@@ -28,7 +34,7 @@ import {
 import { DiffView } from "./file";
 import type { DiffReviewState, DiffTarget } from "./model";
 import { changePanelId } from "./model";
-import { DiffThemeControl } from "./theme";
+import { DiffThemeSection } from "./theme";
 import { ChangeTree } from "./tree";
 
 const LARGE_PR_FILE_THRESHOLD = 100;
@@ -401,40 +407,20 @@ export function ChangeWorkspace({
 
   return (
     <>
-      <div className="change-workspace-heading">
-        <h3 id={heading}>
-          {changes.length} changed {changes.length === 1 ? "file" : "files"}
-        </h3>
-        {changes.length > 0 && (
-          <div
-            className="change-workspace-breakdown"
-            aria-label="Change summary"
-          >
-            {counts.added > 0 && (
-              <Badge variant="success">{counts.added} added</Badge>
-            )}
-            {counts.modified > 0 && (
-              <Badge variant="secondary">{counts.modified} modified</Badge>
-            )}
-            {counts.deleted > 0 && (
-              <Badge variant="destructive">{counts.deleted} deleted</Badge>
-            )}
-          </div>
-        )}
-      </div>
       {changes.length ? (
         <section
           className={`change-workspace${sticky ? " change-workspace-sticky" : ""}`}
           aria-labelledby={heading}
         >
           <div className="change-workspace-toolbar">
-            <div className="flex flex-wrap items-center gap-2">
+            <div className="change-workspace-toolbar-left">
               <Button
                 type="button"
-                variant="outline"
-                size="sm"
+                variant="ghost"
+                size="icon-sm"
                 aria-label={treeOpen ? "Hide file tree" : "Show file tree"}
                 aria-pressed={!treeOpen}
+                title={treeOpen ? "Hide file tree" : "Show file tree"}
                 onClick={() => setTreeOpen((open) => !open)}
               >
                 {treeOpen ? (
@@ -442,8 +428,25 @@ export function ChangeWorkspace({
                 ) : (
                   <PanelLeftOpenIcon aria-hidden="true" />
                 )}
-                <span>{treeOpen ? "Hide tree" : "Files"}</span>
               </Button>
+              <h3 id={heading} className="change-workspace-count">
+                {changes.length} changed{" "}
+                {changes.length === 1 ? "file" : "files"}
+              </h3>
+              <div
+                className="change-workspace-breakdown"
+                aria-label="Change summary"
+              >
+                {counts.added > 0 && (
+                  <Badge variant="success">{counts.added} added</Badge>
+                )}
+                {counts.modified > 0 && (
+                  <Badge variant="secondary">{counts.modified} modified</Badge>
+                )}
+                {counts.deleted > 0 && (
+                  <Badge variant="destructive">{counts.deleted} deleted</Badge>
+                )}
+              </div>
               {!treeOpen && (
                 <div className="change-filter-inline">
                   <SearchIcon aria-hidden="true" size={14} />
@@ -460,115 +463,6 @@ export function ChangeWorkspace({
                   />
                 </div>
               )}
-            </div>
-            <div className="change-display-controls">
-              {changes.length > 1 && (
-                <ToggleGroup
-                  role="group"
-                  type="single"
-                  variant="outline"
-                  spacing={0}
-                  aria-label="Review view"
-                  value={viewMode}
-                  onValueChange={(value) => {
-                    if (value === "all" || value === "single")
-                      setViewPreference(value);
-                  }}
-                >
-                  <ToggleGroupItem
-                    value="all"
-                    role="button"
-                    aria-pressed={viewMode === "all"}
-                    aria-checked={undefined}
-                  >
-                    All files
-                  </ToggleGroupItem>
-                  <ToggleGroupItem
-                    value="single"
-                    role="button"
-                    aria-pressed={viewMode === "single"}
-                    aria-checked={undefined}
-                  >
-                    File by file
-                  </ToggleGroupItem>
-                </ToggleGroup>
-              )}
-              <ToggleGroup
-                role="group"
-                type="single"
-                variant="outline"
-                spacing={0}
-                aria-label="Diff layout"
-                value={diffLayout}
-                onValueChange={(value) => {
-                  if (value === "split" || value === "unified")
-                    setLayout(value);
-                }}
-              >
-                <ToggleGroupItem
-                  value="split"
-                  role="button"
-                  aria-pressed={diffLayout === "split"}
-                  aria-checked={undefined}
-                  disabled={narrow}
-                  title={narrow ? "Split view needs a wider screen" : undefined}
-                >
-                  Split
-                </ToggleGroupItem>
-                <ToggleGroupItem
-                  value="unified"
-                  role="button"
-                  aria-pressed={diffLayout === "unified"}
-                  aria-checked={undefined}
-                >
-                  Unified
-                </ToggleGroupItem>
-              </ToggleGroup>
-              <DiffThemeControl />
-              {viewMode === "all" && visible.length > 1 && (
-                <Button
-                  type="button"
-                  size="sm"
-                  variant="outline"
-                  onClick={() => setAllCollapsed(allExpanded)}
-                >
-                  {allExpanded ? (
-                    <>
-                      <ChevronsDownUpIcon aria-hidden="true" />
-                      Collapse all diffs
-                    </>
-                  ) : (
-                    <>
-                      <ChevronsUpDownIcon aria-hidden="true" />
-                      Expand all diffs
-                    </>
-                  )}
-                </Button>
-              )}
-              <label className="change-display-toggle">
-                <Checkbox
-                  aria-label="Hide whitespace"
-                  checked={whitespace === "hide"}
-                  onCheckedChange={(checked) => {
-                    setDismissedTarget(review?.target);
-                    setWhitespace(checked === true ? "hide" : "show");
-                  }}
-                />
-                Hide whitespace
-              </label>
-              {review && (
-                <label className="change-display-toggle">
-                  <Checkbox
-                    aria-label="Hide viewed"
-                    checked={hideViewed}
-                    disabled={!review.isViewed}
-                    onCheckedChange={(checked) =>
-                      updateViewed(checked === true)
-                    }
-                  />
-                  Hide viewed
-                </label>
-              )}
               {filtered && (
                 <Button size="sm" variant="ghost" onClick={clearFilters}>
                   Clear filters
@@ -579,6 +473,154 @@ export function ChangeWorkspace({
                   {visible.length} of {changes.length} files shown
                 </p>
               )}
+            </div>
+            <div className="change-workspace-toolbar-right">
+              <Popover modal={false}>
+                <PopoverTrigger asChild>
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="icon-sm"
+                    aria-label="Diff settings"
+                    title="Diff settings"
+                  >
+                    <SettingsIcon aria-hidden="true" />
+                  </Button>
+                </PopoverTrigger>
+                <PopoverContent
+                  align="end"
+                  className="diff-settings-popover w-72"
+                >
+                  <div className="diff-settings-section">
+                    <span className="diff-settings-label">Diff view</span>
+                    <ToggleGroup
+                      role="group"
+                      type="single"
+                      variant="outline"
+                      spacing={0}
+                      className="w-full"
+                      aria-label="Diff layout"
+                      value={diffLayout}
+                      onValueChange={(value) => {
+                        if (value === "split" || value === "unified")
+                          setLayout(value);
+                      }}
+                    >
+                      <ToggleGroupItem
+                        value="split"
+                        role="button"
+                        className="flex-1"
+                        aria-pressed={diffLayout === "split"}
+                        aria-checked={undefined}
+                        disabled={narrow}
+                        title={
+                          narrow ? "Split view needs a wider screen" : undefined
+                        }
+                      >
+                        Split
+                      </ToggleGroupItem>
+                      <ToggleGroupItem
+                        value="unified"
+                        role="button"
+                        className="flex-1"
+                        aria-pressed={diffLayout === "unified"}
+                        aria-checked={undefined}
+                      >
+                        Unified
+                      </ToggleGroupItem>
+                    </ToggleGroup>
+                  </div>
+                  {changes.length > 1 && (
+                    <div className="diff-settings-section">
+                      <span className="diff-settings-label">Review mode</span>
+                      <ToggleGroup
+                        role="group"
+                        type="single"
+                        variant="outline"
+                        spacing={0}
+                        className="w-full"
+                        aria-label="Review view"
+                        value={viewMode}
+                        onValueChange={(value) => {
+                          if (value === "all" || value === "single")
+                            setViewPreference(value);
+                        }}
+                      >
+                        <ToggleGroupItem
+                          value="all"
+                          role="button"
+                          className="flex-1"
+                          aria-pressed={viewMode === "all"}
+                          aria-checked={undefined}
+                        >
+                          All files
+                        </ToggleGroupItem>
+                        <ToggleGroupItem
+                          value="single"
+                          role="button"
+                          className="flex-1"
+                          aria-pressed={viewMode === "single"}
+                          aria-checked={undefined}
+                        >
+                          File by file
+                        </ToggleGroupItem>
+                      </ToggleGroup>
+                    </div>
+                  )}
+                  <div className="diff-settings-section">
+                    <span className="diff-settings-label">
+                      Whitespace & files
+                    </span>
+                    <label className="change-display-toggle">
+                      <Checkbox
+                        aria-label="Hide whitespace"
+                        checked={whitespace === "hide"}
+                        onCheckedChange={(checked) => {
+                          setDismissedTarget(review?.target);
+                          setWhitespace(checked === true ? "hide" : "show");
+                        }}
+                      />
+                      Hide whitespace
+                    </label>
+                    {review && (
+                      <label className="change-display-toggle">
+                        <Checkbox
+                          aria-label="Hide viewed"
+                          checked={hideViewed}
+                          disabled={!review.isViewed}
+                          onCheckedChange={(checked) =>
+                            updateViewed(checked === true)
+                          }
+                        />
+                        Hide viewed
+                      </label>
+                    )}
+                    {viewMode === "all" && visible.length > 1 && (
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="outline"
+                        className="mt-1 w-full justify-center"
+                        onClick={() => setAllCollapsed(allExpanded)}
+                      >
+                        {allExpanded ? (
+                          <>
+                            <ChevronsDownUpIcon aria-hidden="true" />
+                            Collapse all diffs
+                          </>
+                        ) : (
+                          <>
+                            <ChevronsUpDownIcon aria-hidden="true" />
+                            Expand all diffs
+                          </>
+                        )}
+                      </Button>
+                    )}
+                  </div>
+                  <div className="my-1 h-px bg-border" />
+                  <DiffThemeSection />
+                </PopoverContent>
+              </Popover>
             </div>
           </div>
           {review !== undefined &&

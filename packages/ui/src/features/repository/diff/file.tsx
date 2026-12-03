@@ -104,14 +104,17 @@ export function DiffView({
     const previousFocus = document.activeElement;
     node.scrollIntoView({ block: "center" });
     const focusAnnotation = () => {
-      const annotation = node.querySelector<HTMLButtonElement>(
+      const annotation = node.querySelector<HTMLElement>(
         `[data-thread-number="${target.thread}"]`,
       );
-      if (
-        document.activeElement === previousFocus ||
-        document.activeElement === document.body
-      ) {
-        annotation?.focus({ preventScroll: true });
+      if (annotation) {
+        annotation.scrollIntoView({ block: "center" });
+        if (
+          document.activeElement === previousFocus ||
+          document.activeElement === document.body
+        ) {
+          annotation.focus({ preventScroll: true });
+        }
       }
       return annotation !== null;
     };
@@ -459,6 +462,9 @@ export function DiffView({
                         null
                       );
                     const { thread } = metadata;
+                    if (review?.renderAnnotation) {
+                      return review.renderAnnotation(thread);
+                    }
                     return (
                       <Button
                         variant="ghost"
@@ -468,8 +474,7 @@ export function DiffView({
                         aria-label={`Open review thread #${thread.number}`}
                         onClick={() => review?.onThreadSelected(thread)}
                       >
-                        {review?.renderAnnotation?.(thread) ??
-                          `Comment #${thread.number}`}
+                        {`Comment #${thread.number}`}
                       </Button>
                     );
                   }}

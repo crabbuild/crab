@@ -1,6 +1,4 @@
 import { Author } from "@/components/discussion/author";
-import { Disclosure } from "@/components/ui/collapsible";
-import { useCommentVisibility } from "@/components/discussion/conversation/comment-visibility";
 import { useConversationLock } from "@/components/discussion/conversation/lock";
 import { DiscussionMarkdown } from "@/components/discussion/markdown";
 import { RelativeTime } from "@/components/discussion/time";
@@ -10,7 +8,6 @@ import { Failure } from "@/components/discussion/failure";
 import { useSubmission } from "@/components/discussion/hooks";
 import { useMutation } from "@/components/discussion/mutations";
 import { useContributionFocus } from "@/components/discussion/permalink";
-import { Result } from "@/components/request/result";
 import { Button } from "@/components/ui/button";
 import { XIcon } from "lucide-react";
 import {
@@ -20,7 +17,6 @@ import {
 import {
   type DiffReviewFileSummary,
   type DiffReviewState,
-  type DiffTarget,
   type InlineDiffThread,
 } from "@/features/repository/diff/model";
 import {
@@ -45,17 +41,6 @@ import { SuggestionCommit, type SuggestionBatch } from "./suggestion";
 
 function isOutdatedThread(thread: InlineDiffThread) {
   return thread.outdated || thread.vanished;
-}
-
-function threadInitials(value: string) {
-  const parts = value.trim().split(/\s+/).filter(Boolean);
-  const last = parts[parts.length - 1];
-  return (
-    (parts.length > 1
-      ? `${parts[0][0]}${last?.[0]}`
-      : parts[0]?.slice(0, 2)
-    )?.toUpperCase() || "?"
-  );
 }
 
 type ThreadDraft = InlineDraft & {
@@ -119,7 +104,6 @@ export function PullReviewThreads({
   showDescriptionPanel?: boolean;
   onCloseDescriptionPanel?: () => void;
 }) {
-  const visibility = useCommentVisibility();
   const canPost = useConversationLock()?.lock?.can_post !== false;
   const path = (before?: number) =>
     endpoint(repo, `pulls/${pull.number}/threads`, {
@@ -167,15 +151,9 @@ export function PullReviewThreads({
       ? [linkedThread.data, ...outdatedThreads.items]
       : outdatedThreads.items;
   const selected = currentMatch ?? outdatedMatch ?? linkedThread.data;
-  const [manualJump, setManualJump] = useState<{
-    location: string;
-    target: DiffTarget;
-  }>();
-  const jumpTarget =
-    manualJump?.location === location ? manualJump.target : undefined;
   const navigation = useRequest<ReviewNavigation>(
     endpoint(repo, `pulls/${pull.number}/threads/navigation`, {
-      around: (jumpTarget?.thread ?? focusNumber)?.toString(),
+      around: focusNumber?.toString(),
     }),
   );
   function refreshThreads() {
@@ -209,19 +187,17 @@ export function PullReviewThreads({
   const summary = comparisonChanged ? undefined : navigation.data?.summary;
   const directTarget = useMemo(
     () =>
-      focus?.[1] === "diff" &&
+      (focus?.[1] === "diff" || focus?.[1] === "thread") &&
       selected &&
-      !isOutdatedThread(selected) &&
-      selected.base_oid === preview?.base &&
-      selected.head_oid === preview?.commit
+      !isOutdatedThread(selected)
         ? { pathHex: selected.path_hex, thread: selected.number }
         : undefined,
-    [focus?.[1], preview?.base, preview?.commit, selected],
+    [focus?.[1], selected],
   );
   const focusConversation =
-    focus?.[1] === "thread" ||
-    (selected &&
-      (isOutdatedThread(selected) || (!preview && !comparison.loading)));
+    selected &&
+    (isOutdatedThread(selected) ||
+      (!preview && !comparison.loading && focus?.[1] === "thread"));
   useContributionFocus(
     focusNumber && focusConversation
       ? `review-thread-${focusNumber}`
@@ -262,7 +238,6 @@ export function PullReviewThreads({
     [fileSummaries, incompleteFiles],
   );
   function navigateToThread(target: number) {
-    setManualJump(undefined);
     navigate(`${location.split("#")[0]}#review-diff-${target}`);
   }
   function updateDraft(key: string, patch: Partial<ThreadDraft>) {
@@ -276,16 +251,10 @@ export function PullReviewThreads({
     setDrafts((current) => current.filter((draft) => draft.key !== key));
     setActiveDraft((active) => (active === key ? undefined : active));
   }
-  function jumpToDiff(thread: InlineDiffThread) {
-    setManualJump({
-      location,
-      target: { pathHex: thread.path_hex, thread: thread.number },
-    });
-  }
   const review: DiffReviewState = {
     preferenceScope: `${repo.id}-${pull.number}`,
     threads: currentItems,
-    target: jumpTarget ?? directTarget,
+    target: directTarget,
     isViewed: viewed.isViewed,
     viewedVersion: viewed.version,
     markViewed: viewed.setViewed,
@@ -373,44 +342,20 @@ export function PullReviewThreads({
     fileSummaryPartial: incompleteFiles,
     fileSummaryVersion,
     renderAnnotation(thread) {
-      const target = `pulls/${pull.number}/threads/${thread.number}`;
-      const minimized = visibility.current(target, thread.minimization)?.reason;
-      const preview = minimized
-        ? "Comment hidden"
-        : thread.body.replace(/\s+/g, " ").trim();
-      const authorName = thread.author.profile?.handle ?? thread.author.name;
+      const full = currentItems.find((item) => item.number === thread.number);
+      if (!full) return null;
       return (
-        <span className="inline-review-annotation-content">
-          <span className="inline-review-annotation-header">
-            <span className="inline-review-annotation-meta">
-              <span
-                className="inline-review-annotation-avatar"
-                aria-hidden="true"
-              >
-                {threadInitials(
-                  thread.author.profile?.name ?? thread.author.name,
-                )}
-              </span>
-              <strong>{authorName}</strong>
-              <span className="inline-review-annotation-number">
-                #{thread.number}
-              </span>
-              <span
-                className={`inline-review-annotation-status${thread.resolved ? " resolved" : ""}`}
-              >
-                {thread.resolved
-                  ? "Resolved"
-                  : thread.suggested_text !== null
-                    ? "Suggestion"
-                    : "Open"}
-              </span>
-            </span>
-            <span className="inline-review-annotation-cue">View thread</span>
-          </span>
-          <span className="inline-review-annotation-preview">
-            {preview || "No comment text"}
-          </span>
-        </span>
+        <ReviewThreadCard
+          inline
+          repo={repo}
+          pull={pull}
+          thread={full}
+          csrf={csrf}
+          linked={full.number === focusNumber}
+          refresh={refreshThreads}
+          suggestions={suggestions}
+          allowBatch
+        />
       );
     },
   };
@@ -458,6 +403,33 @@ export function PullReviewThreads({
       refreshThreads();
     }
   }
+  const displayedComparison = useMemo(() => {
+    if (!unresolvedOnly || !comparison.data || threads.loading || threads.error)
+      return comparison;
+    const openPaths = new Set(
+      currentItems
+        .filter((item) => !item.resolved && !isOutdatedThread(item))
+        .map((item) => item.path_hex),
+    );
+    return {
+      ...comparison,
+      data: {
+        ...comparison.data,
+        changes: comparison.data.changes.filter(
+          (file) =>
+            openPaths.has(file.path_hex) ||
+            file.path_hex === directTarget?.pathHex,
+        ),
+      },
+    };
+  }, [
+    comparison,
+    currentItems,
+    directTarget?.pathHex,
+    threads.error,
+    threads.loading,
+    unresolvedOnly,
+  ]);
   const descriptionDrawer = showDescriptionPanel ? (
     <aside
       className="pull-description-drawer"
@@ -580,14 +552,34 @@ export function PullReviewThreads({
               </Button>
             </div>
           </nav>
-          {reviewAction && (
-            <div className="pull-review-bar-actions">{reviewAction}</div>
-          )}
+          {(suggestions.enabled && suggestions.selected.length > 0) ||
+          reviewAction ? (
+            <div className="pull-review-bar-actions">
+              {suggestions.enabled && suggestions.selected.length > 0 && (
+                <Button
+                  size="sm"
+                  variant="outline"
+                  disabled={suggestions.pending}
+                  onClick={() => suggestions.review()}
+                >
+                  {suggestions.pending
+                    ? "Committing…"
+                    : `Commit suggestions (${suggestions.selected.length})`}
+                </Button>
+              )}
+              {reviewAction}
+            </div>
+          ) : null}
         </div>
       </div>
+      <SuggestionCommit
+        suggestions={suggestions}
+        branch={branch(pull.head_ref)}
+        onSaved={refreshThreads}
+      />
       {pendingComments}
       <ChangeComparison
-        state={comparison}
+        state={displayedComparison}
         repo={comparisonRepo}
         base={preview?.base}
         rev={preview?.commit ?? ""}
@@ -602,118 +594,24 @@ export function PullReviewThreads({
           message={`Could not open the linked thread. ${linkedThread.error}`}
         />
       )}
-      <Result state={threads} timingLabel="Review threads">
-        {() => (
-          <div className="inline-review-list">
-            <div className="section-heading">
-              <div>
-                <h3 id="inline-review-heading">Inline review threads</h3>
-                <p className="muted">
-                  {incompleteFiles
-                    ? "File indicators count conversations loaded below."
-                    : "Outdated threads remain visible for context."}
-                </p>
-              </div>
-              <div className="discussion-actions">
-                {suggestions.enabled && suggestions.selected.length > 0 && (
-                  <Button
-                    size="sm"
-                    disabled={suggestions.pending}
-                    onClick={() => suggestions.review()}
-                  >
-                    {suggestions.pending
-                      ? "Committing…"
-                      : `Commit suggestions (${suggestions.selected.length})`}
-                  </Button>
-                )}
-                <Button variant="outline" size="sm" onClick={refreshThreads}>
-                  Refresh
-                </Button>
-              </div>
-            </div>
-            <SuggestionCommit
-              suggestions={suggestions}
-              branch={branch(pull.head_ref)}
-              onSaved={refreshThreads}
+      {unresolvedOnly && outdatedItems.length > 0 && (
+        <div
+          className="inline-review-list"
+          aria-label="Outdated unresolved conversations"
+        >
+          {outdatedItems.map((thread) => (
+            <ReviewThreadCard
+              key={thread.number}
+              repo={repo}
+              pull={pull}
+              thread={thread}
+              csrf={csrf}
+              linked={thread.number === focusNumber}
+              refresh={refreshThreads}
             />
-            {currentItems.length ? (
-              currentItems.map((thread) => (
-                <ReviewThreadCard
-                  key={thread.number}
-                  repo={repo}
-                  pull={pull}
-                  thread={thread}
-                  csrf={csrf}
-                  linked={thread.number === focusNumber}
-                  onJumpToDiff={jumpToDiff}
-                  refresh={refreshThreads}
-                  suggestions={suggestions}
-                  allowBatch
-                />
-              ))
-            ) : (
-              <p className="muted">
-                {unresolvedOnly
-                  ? "No unresolved threads on this revision."
-                  : "No inline review threads on this revision."}
-              </p>
-            )}
-            {threads.next !== null && (
-              <Button variant="outline" size="sm" onClick={threads.loadMore}>
-                Load more threads
-              </Button>
-            )}
-          </div>
-        )}
-      </Result>
-      <Disclosure
-        className="inline-review-outdated"
-        expanded={
-          unresolvedOnly ||
-          Boolean(outdatedMatch) ||
-          linkedOutdated ||
-          undefined
-        }
-        summary={
-          <>
-            Outdated conversations
-            {summary &&
-              ` (${unresolvedOnly ? summary.outdated_unresolved : summary.outdated})`}
-          </>
-        }
-      >
-        <Result state={outdatedThreads} timingLabel="Outdated review threads">
-          {() =>
-            outdatedItems.length ? (
-              <div className="inline-review-list">
-                {outdatedItems.map((thread) => (
-                  <ReviewThreadCard
-                    key={thread.number}
-                    repo={repo}
-                    pull={pull}
-                    thread={thread}
-                    csrf={csrf}
-                    linked={thread.number === focusNumber}
-                    onJumpToDiff={jumpToDiff}
-                    refresh={refreshThreads}
-                  />
-                ))}
-                {outdatedThreads.next !== null && (
-                  <Button
-                    variant="outline"
-                    size="sm"
-                    onClick={outdatedThreads.loadMore}
-                  >
-                    Load more outdated conversations
-                  </Button>
-                )}
-              </div>
-            ) : (
-              <p className="muted">No outdated conversations.</p>
-            )
-          }
-        </Result>
-      </Disclosure>
+          ))}
+        </div>
+      )}
     </section>
   );
 }

@@ -29,6 +29,144 @@ const modes = [
   { value: "dark", label: "Dark", icon: MoonIcon },
 ] as const;
 
+export function DiffThemeSection() {
+  const settings = useThemeSettings();
+  const [view, setView] = useState<"main" | "light" | "dark">("main");
+  if (!settings) return null;
+  const { theme, setTheme, codeTheme, setCodeTheme } = settings;
+  const choice = codeThemeChoices[codeTheme];
+  const themes = Object.entries(codeThemeChoices) as [
+    CodeTheme,
+    (typeof codeThemeChoices)[CodeTheme],
+  ][];
+  if (view !== "main") {
+    return (
+      <div className="diff-settings-section">
+        <Button
+          type="button"
+          variant="ghost"
+          size="sm"
+          className="w-full justify-start gap-2 px-2"
+          onClick={() => setView("main")}
+        >
+          <ChevronLeftIcon
+            aria-hidden="true"
+            className="text-muted-foreground"
+          />
+          {view === "light" ? (
+            <SunIcon aria-hidden="true" />
+          ) : (
+            <MoonIcon aria-hidden="true" />
+          )}
+          <span className="flex-1 text-left">
+            {view === "light" ? "Light theme" : "Dark theme"}
+          </span>
+        </Button>
+        <div className="max-h-56 space-y-0.5 overflow-y-auto overscroll-contain">
+          {themes.map(([value, option]) => {
+            const name = option.themes[view];
+            const selected = codeTheme === value;
+            return (
+              <Button
+                key={value}
+                type="button"
+                variant={selected ? "secondary" : "ghost"}
+                size="sm"
+                aria-label={name}
+                className="w-full justify-between gap-2 px-2"
+                onClick={() => {
+                  setCodeTheme(value);
+                  setTheme(view);
+                  setView("main");
+                }}
+              >
+                <span className="min-w-0 truncate">{name}</span>
+                {selected ? (
+                  <CheckIcon aria-hidden="true" />
+                ) : (
+                  <span className="text-xs text-muted-foreground">
+                    {option.label}
+                  </span>
+                )}
+              </Button>
+            );
+          })}
+        </div>
+      </div>
+    );
+  }
+  return (
+    <div className="diff-settings-section">
+      <span className="diff-settings-label">Theme</span>
+      <div
+        role="group"
+        aria-label="Appearance"
+        className="grid grid-cols-3 gap-1"
+      >
+        {modes.map(({ value, label, icon: Icon }) => (
+          <Button
+            key={value}
+            type="button"
+            variant={theme === value ? "secondary" : "ghost"}
+            size="sm"
+            aria-pressed={theme === value}
+            className="justify-center gap-1.5 px-2"
+            onClick={() => setTheme(value)}
+          >
+            <Icon aria-hidden="true" />
+            {label}
+          </Button>
+        ))}
+      </div>
+      <div className="space-y-0.5">
+        <Button
+          type="button"
+          variant="ghost"
+          size="sm"
+          className="w-full justify-between gap-2 px-2"
+          onClick={() => setView("light")}
+        >
+          <span className="inline-flex min-w-0 items-center gap-2">
+            <SunIcon aria-hidden="true" />
+            <span className="truncate">{choice.themes.light}</span>
+          </span>
+          <ChevronRightIcon
+            aria-hidden="true"
+            className="text-muted-foreground"
+          />
+        </Button>
+        <Button
+          type="button"
+          variant="ghost"
+          size="sm"
+          className="w-full justify-between gap-2 px-2"
+          onClick={() => setView("dark")}
+        >
+          <span className="inline-flex min-w-0 items-center gap-2">
+            <MoonIcon aria-hidden="true" />
+            <span className="truncate">{choice.themes.dark}</span>
+          </span>
+          <ChevronRightIcon
+            aria-hidden="true"
+            className="text-muted-foreground"
+          />
+        </Button>
+        {codeTheme !== defaultTheme && (
+          <Button
+            type="button"
+            variant="ghost"
+            size="sm"
+            className="w-full justify-center text-xs text-muted-foreground"
+            onClick={() => setCodeTheme(defaultTheme)}
+          >
+            Reset to default theme
+          </Button>
+        )}
+      </div>
+    </div>
+  );
+}
+
 // DiffsHub's theme picker keeps appearance, light theme, and dark theme in one
 // popover. The inline list view avoids submenu overflow on narrow screens.
 export function DiffThemeControl() {

@@ -798,9 +798,37 @@ main {
   align-items: center;
   justify-content: space-between;
   gap: --spacing(2) --spacing(3);
-  padding: --spacing(2.5) --spacing(3);
+  padding: --spacing(2) --spacing(3);
   border-bottom: 1px solid var(--border);
   background: var(--background);
+}
+.change-workspace-toolbar-left,
+.change-workspace-toolbar-right {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: --spacing(2);
+  min-width: 0;
+}
+.change-workspace-count {
+  margin: 0;
+  font-size: var(--text-sm);
+  font-weight: 600;
+  white-space: nowrap;
+}
+.diff-settings-popover {
+  display: grid;
+  gap: --spacing(2.5);
+  padding: --spacing(3);
+}
+.diff-settings-section {
+  display: grid;
+  gap: --spacing(1.5);
+}
+.diff-settings-label {
+  color: var(--muted-foreground);
+  font-size: var(--text-xs);
+  font-weight: 600;
 }
 .change-filter {
   width: min(100%, 15rem);
@@ -1549,6 +1577,148 @@ main {
   align-items: center;
   gap: --spacing(2);
   flex-shrink: 0;
+}
+.review-thread-card.inline {
+  margin: --spacing(2) --spacing(3) --spacing(3);
+  width: calc(100% - --spacing(6));
+  max-width: 960px;
+  box-shadow: var(--shadow-xs);
+}
+.review-code-snippet {
+  overflow-x: auto;
+  border-bottom: 1px solid var(--border);
+  background: var(--background);
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+  line-height: 1.5;
+}
+.review-code-snippet table {
+  width: 100%;
+  border-collapse: collapse;
+}
+.review-code-line {
+  background: transparent;
+}
+.review-code-line.addition {
+  background: color-mix(in srgb, var(--success) 10%, var(--background));
+}
+.review-code-line.deletion {
+  background: color-mix(in srgb, var(--destructive) 10%, var(--background));
+}
+.review-code-line.anchored {
+  box-shadow: inset 3px 0 0 var(--info);
+}
+.review-code-line.addition.anchored {
+  background: color-mix(in srgb, var(--success) 16%, var(--background));
+}
+.review-code-line.deletion.anchored {
+  background: color-mix(in srgb, var(--destructive) 16%, var(--background));
+}
+.review-code-num {
+  width: 1%;
+  min-width: 3ch;
+  padding: 1px --spacing(1.5);
+  color: var(--muted-foreground);
+  text-align: right;
+  user-select: none;
+  vertical-align: top;
+}
+.review-code-marker {
+  width: 2ch;
+  padding: 1px --spacing(1);
+  color: var(--muted-foreground);
+  text-align: center;
+  user-select: none;
+  vertical-align: top;
+}
+.review-code-line.addition .review-code-marker {
+  color: var(--success);
+}
+.review-code-line.deletion .review-code-marker {
+  color: var(--destructive);
+}
+.review-code-text {
+  padding: 1px --spacing(3) 1px --spacing(1);
+  white-space: pre;
+  color: var(--foreground);
+}
+.review-code-text code {
+  font-family: inherit;
+  font-size: inherit;
+  background: transparent;
+  padding: 0;
+}
+.dark .review-code-token {
+  color: var(--shiki-dark) !important;
+}
+.pull-conversation-threads {
+  display: grid;
+  gap: --spacing(3);
+  margin: --spacing(4) 0;
+}
+.pull-conversation-threads-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: --spacing(2);
+}
+.pull-conversation-threads-header h3 {
+  margin: 0;
+  font-size: var(--text-base);
+  font-weight: 600;
+}
+.pull-conversation-threads-list {
+  display: grid;
+  gap: --spacing(3);
+}
+.pull-review-pending-disclosure {
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: color-mix(in srgb, var(--muted) 35%, var(--background));
+}
+.pull-review-pending-summary {
+  display: flex;
+  align-items: center;
+  gap: --spacing(2);
+  width: 100%;
+  padding: --spacing(2.5) --spacing(3);
+  font-size: var(--text-sm);
+  font-weight: 600;
+  cursor: pointer;
+}
+.pull-pending-preview-list {
+  display: grid;
+  gap: --spacing(2.5);
+  max-height: 300px;
+  overflow-y: auto;
+  margin: 0;
+  padding: 0 --spacing(3) --spacing(3);
+  list-style: none;
+}
+.pull-pending-preview-card {
+  overflow: hidden;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--background);
+}
+.pull-pending-preview-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: --spacing(2);
+  padding: --spacing(1.5) --spacing(3);
+  border-bottom: 1px solid var(--border);
+  background: color-mix(in srgb, var(--muted) 50%, var(--background));
+  font-size: var(--text-xs);
+}
+.pull-pending-preview-body {
+  margin: 0;
+  padding: --spacing(2.5) --spacing(3);
+  font-size: var(--text-sm);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }
 .blame-view {
   overflow-x: auto;

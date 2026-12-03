@@ -16,6 +16,8 @@ import { MergePanel } from "../merge";
 import { BranchUpdate } from "../branch-update";
 import type { PullRequest } from "../model";
 import { PullOverviewCard } from "../overview-card";
+import type { SuggestionBatch } from "../reviews/suggestion";
+import { PullConversationThreads } from "./threads";
 export function PullConversation({
   repo,
   pull,
@@ -26,6 +28,7 @@ export function PullConversation({
   revision,
   reviewRevision,
   comment,
+  suggestions,
   mergeJumpTick,
   onJumpToMerge,
 }: {
@@ -38,6 +41,7 @@ export function PullConversation({
   revision: string;
   reviewRevision: string;
   comment: ReturnType<typeof useCommentSubmission>;
+  suggestions: SuggestionBatch;
   mergeJumpTick?: number;
   onJumpToMerge?: () => void;
 }) {
@@ -86,6 +90,17 @@ export function PullConversation({
       >
         {(busy, posted) => (
           <>
+            {!repo.public_read_only && (
+              <PullConversationThreads
+                active={active}
+                repo={repo}
+                pull={pull}
+                csrf={csrf}
+                revision={revision}
+                suggestions={suggestions}
+                onChanged={refresh}
+              />
+            )}
             {!repo.public_read_only && (
               <MergePanel
                 repo={repo}

@@ -577,6 +577,7 @@ export function PullDetail({
                 ) : null;
               const pendingComments = (
                 <PendingComments
+                  repo={repo}
                   review={pendingReview}
                   head={data.head_oid}
                   canEdit={data.branches_available && data.state === "open"}
@@ -644,6 +645,7 @@ export function PullDetail({
                     pull={data}
                     csrf={csrf}
                     refresh={refresh}
+                    suggestions={suggestions}
                     mergeJumpTick={mergeJumpTick}
                     onJumpToMerge={() => setMergeJumpTick((value) => value + 1)}
                   />
