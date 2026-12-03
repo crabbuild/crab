@@ -97,18 +97,16 @@ impl Record {
         if let Phase::Rejected {
             pending: Some(pending),
         } = &self.phase
-        {
-            if !matches!(&pending.delta.change,audit::Change::SignInRejected{issuer,attempt_id,..} if issuer==&self.issuer && attempt_id==&self.attempt_id)
+            && (!matches!(&pending.delta.change,audit::Change::SignInRejected{issuer,attempt_id,..} if issuer==&self.issuer && attempt_id==&self.attempt_id)
                 || pending.delta.previous_revision != 1
                 || pending.delta.revision != 2
                 || self
                     .event(pending.delta.clone())
                     .digest()
                     .map_err(|error| AuthError::Authority(Box::new(app::Error::Cell(error))))?
-                    != pending.digest
-            {
-                return Err(AuthError::Invalid);
-            }
+                    != pending.digest)
+        {
+            return Err(AuthError::Invalid);
         }
         encoded(self, MAX_FLOW as usize)
     }
