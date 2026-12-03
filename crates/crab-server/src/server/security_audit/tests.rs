@@ -5,7 +5,7 @@ use crate::{
 };
 use reqwest::Method;
 use serde_json::{Value, json};
-use std::sync::Arc;
+use std::{collections::BTreeMap, sync::Arc};
 
 #[tokio::test(flavor = "multi_thread")]
 async fn deleted_repository_delivery_survives_disabled_auth_and_no_auth_worker_stays_alive() {
@@ -88,7 +88,7 @@ async fn deleted_repository_delivery_survives_disabled_auth_and_no_auth_worker_s
     )
     .unwrap();
     let mut service = Server::for_test(
-        Default::default(),
+        crate::repository::RepositoryIndex::new(0, BTreeMap::new()).into(),
         crate::transfer_admission::TransferAdmission::new(
             catalog.root().store.clone(),
             "audit/no-auth/admission".into(),
@@ -141,5 +141,125 @@ async fn deleted_repository_delivery_survives_disabled_auth_and_no_auth_worker_s
     service.cancellation.cancel();
     worker.await.unwrap();
     crate::tests::server::close(&service).await;
+    h.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn acknowledgement_for_another_queued_delta_cannot_clear_the_source() {
+    let h = Harness::new(false).await;
+    let cookie = h.login().await;
+    let repository = h
+        .server
+        .repositories
+        .get(&("team".into(), "private".into()))
+        .unwrap()
+        .id;
+    let cells = h.server.cells().unwrap();
+    let mut first = None;
+    for version in 0..2 {
+        h.write(
+            Method::POST,
+            "/api/repos/team/private/settings/deploy-tokens",
+            &cookie,
+            json!({"expected_version":version,"edit":{"kind":"create","name":"Checkout","days":7}}),
+        )
+        .await
+        .error_for_status()
+        .unwrap();
+        if version == 0 {
+            first = cells
+                .query::<deploy_tokens::PendingAudit>(repository, None, ())
+                .await
+                .unwrap()
+                .output;
+        }
+    }
+    let first = first.unwrap();
+    let append = sink::AppendInput {
+        event: first.event.clone(),
+        digest: first.digest,
+    };
+    let first_ack = app::command_output(
+        cells
+            .command::<sink::Append>(
+                Address::Directory,
+                app::mutation_identity().unwrap(),
+                append,
+            )
+            .await,
+    )
+    .unwrap();
+    // Another deliverer finishes the first event while this sender still owns
+    // its capture. The second ACK is valid, but belongs to a different request.
+    app::command_output(
+        cells
+            .command::<deploy_tokens::Acknowledge>(
+                repository,
+                app::mutation_identity().unwrap(),
+                first_ack,
+            )
+            .await,
+    )
+    .unwrap();
+    let second = cells
+        .query::<deploy_tokens::PendingAudit>(repository, None, ())
+        .await
+        .unwrap()
+        .output
+        .unwrap();
+    let second_ack = app::command_output(
+        cells
+            .command::<sink::Append>(
+                Address::Directory,
+                app::mutation_identity().unwrap(),
+                sink::AppendInput {
+                    event: second.event.clone(),
+                    digest: second.digest,
+                },
+            )
+            .await,
+    )
+    .unwrap();
+    assert_ne!(first.event.delta.id, second.event.delta.id);
+    let expected = (first.event.delta.id, first.digest);
+    assert!(
+        acknowledge(cells.as_ref(), repository, expected, second_ack.clone())
+            .await
+            .is_err()
+    );
+    let expected = (second.event.delta.id, second.digest);
+    let mut wrong = second_ack.clone();
+    wrong.digest[0] ^= 1;
+    assert!(
+        acknowledge(cells.as_ref(), repository, expected, wrong)
+            .await
+            .is_err()
+    );
+    let mut zero = second_ack.clone();
+    zero.sequence = 0;
+    assert!(
+        acknowledge(cells.as_ref(), repository, expected, zero)
+            .await
+            .is_err()
+    );
+    let retained = cells
+        .query::<deploy_tokens::PendingAudit>(repository, None, ())
+        .await
+        .unwrap()
+        .output
+        .unwrap();
+    assert_eq!(retained.event, second.event);
+    assert_eq!(retained.digest, second.digest);
+    acknowledge(cells.as_ref(), repository, expected, second_ack)
+        .await
+        .unwrap();
+    assert!(
+        cells
+            .query::<deploy_tokens::PendingAudit>(repository, None, ())
+            .await
+            .unwrap()
+            .output
+            .is_none()
+    );
     h.close().await;
 }

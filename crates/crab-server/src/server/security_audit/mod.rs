@@ -6,7 +6,7 @@ use crate::{
     app::{self, Error, Result},
     auth::ReconcileProgress,
     catalog::RepositoryApplicationState,
-    cells::{Address, directory::security_audit as sink, repository::deploy_tokens},
+    cells::{Address, CellClient, directory::security_audit as sink, repository::deploy_tokens},
 };
 
 #[derive(Default)]
@@ -72,6 +72,7 @@ pub(crate) async fn reconcile(server: &Server) -> Result<ReconcileProgress> {
                 .await,
         )?;
         if let Some(pending) = pending {
+            let expected = (pending.event.delta.id, pending.digest);
             let ack = app::command_output(
                 cells
                     .command::<sink::Append>(
@@ -84,15 +85,7 @@ pub(crate) async fn reconcile(server: &Server) -> Result<ReconcileProgress> {
                     )
                     .await,
             )?;
-            app::command_output(
-                cells
-                    .command::<deploy_tokens::Acknowledge>(
-                        Address::Repository(repository),
-                        app::mutation_identity()?,
-                        ack,
-                    )
-                    .await,
-            )?;
+            acknowledge(cells.as_ref(), repository, expected, ack).await?;
             progress.acknowledged += 1;
         }
         Ok::<_, Error>(())
@@ -108,6 +101,31 @@ pub(crate) async fn reconcile(server: &Server) -> Result<ReconcileProgress> {
         scan.repositories_complete = false;
     }
     Ok(progress)
+}
+
+async fn acknowledge(
+    cells: &CellClient,
+    repository: Uuid,
+    expected: (Uuid, [u8; 32]),
+    ack: sink::Ack,
+) -> Result<()> {
+    // A reply for another queued delta cannot acknowledge the captured request,
+    // even if its ID/digest would independently match this source ledger.
+    if ack.id != expected.0 || ack.digest != expected.1 || ack.sequence == 0 {
+        return Err(Error::CellContract(
+            "security audit acknowledgement differs from its captured event",
+        ));
+    }
+    app::command_output(
+        cells
+            .command::<deploy_tokens::Acknowledge>(
+                Address::Repository(repository),
+                app::mutation_identity()?,
+                ack,
+            )
+            .await,
+    )?;
+    Ok(())
 }
 
 #[cfg(test)]
