@@ -2,6 +2,7 @@ import { Checkbox } from "@/components/ui/checkbox";
 import { Input } from "@/components/ui/input";
 import { Button } from "@/components/ui/button";
 import { useState } from "react";
+import { LinkIcon } from "@primer/octicons-react";
 
 import { endpoint, useRequest, type Repository } from "@/lib/api";
 import { useMutation } from "./mutations";
@@ -94,7 +95,14 @@ export function LinkedWork({
   return (
     <section className="linked-work metadata-section" aria-label={title}>
       <header>
-        <strong>{title}</strong>
+        <strong className="inline-flex items-center gap-2">
+          <LinkIcon
+            size={16}
+            className="shrink-0 text-muted-foreground"
+            aria-hidden="true"
+          />
+          {title}
+        </strong>
       </header>
       <Result state={resource} timingLabel={title}>
         {(page) => (

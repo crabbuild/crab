@@ -191,7 +191,11 @@ async function setup(page: Page) {
       return route.fulfill({
         json: { milestone: null, version: 0, can_manage: false },
       });
-    if (path.endsWith("/comments") || path.endsWith("/reviews"))
+    if (
+      path.endsWith("/comments") ||
+      path.endsWith("/reviews") ||
+      path.endsWith("/threads")
+    )
       return route.fulfill({ json: { items: [], next: null } });
     if (path.endsWith("/issues/1"))
       return route.fulfill({ json: { ...record, title: "Related issue" } });

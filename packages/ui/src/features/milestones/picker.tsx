@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
-import { PencilIcon, XIcon } from "lucide-react";
+import { MilestoneIcon } from "@primer/octicons-react";
+import { SettingsIcon, XIcon } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { FieldError } from "@/components/ui/field";
 import {
@@ -66,17 +67,24 @@ export function MilestonePicker({
   return (
     <section className="milestone-metadata metadata-section">
       <header>
-        <strong>Milestone</strong>
-        {saved?.can_manage && !repo.archived && (
+        {saved?.can_manage && !repo.archived ? (
           <Popover open={open} onOpenChange={changeOpen}>
             <PopoverTrigger asChild>
               <Button
                 variant="ghost"
-                size="icon-sm"
+                size="lg"
+                className="w-full justify-between"
                 aria-label="Edit milestone"
                 disabled={mutation.pending}
               >
-                <PencilIcon />
+                <span className="inline-flex items-center gap-2">
+                  <MilestoneIcon
+                    className="text-muted-foreground"
+                    aria-hidden="true"
+                  />
+                  Milestone
+                </span>
+                <SettingsIcon data-icon="inline-end" />
               </Button>
             </PopoverTrigger>
             {/* A fresh focus scope prevents closing animations from stealing focus on reopen. */}
@@ -183,6 +191,15 @@ export function MilestonePicker({
               </PopoverContent>
             )}
           </Popover>
+        ) : (
+          <strong className="inline-flex items-center gap-2">
+            <MilestoneIcon
+              size={16}
+              className="shrink-0 text-muted-foreground"
+              aria-hidden="true"
+            />
+            Milestone
+          </strong>
         )}
       </header>
       <Result state={selection} timingLabel="Discussion milestone">

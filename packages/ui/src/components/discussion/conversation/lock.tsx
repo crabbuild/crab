@@ -184,7 +184,7 @@ export function ConversationLockControl({
         (visible.locked ? (
           <Button
             variant={sidebar ? "ghost" : "outline"}
-            size="sm"
+            size={sidebar ? "lg" : "sm"}
             className={sidebar ? "pull-sidebar-action" : undefined}
             disabled={mutation.pending || mutation.conflict}
             onClick={() => void change({ kind: "unlock" })}
@@ -197,7 +197,7 @@ export function ConversationLockControl({
             <DialogTrigger asChild>
               <Button
                 variant={sidebar ? "ghost" : "outline"}
-                size="sm"
+                size={sidebar ? "lg" : "sm"}
                 className={sidebar ? "pull-sidebar-action" : undefined}
               >
                 {sidebar && <LockIcon aria-hidden="true" />}

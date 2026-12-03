@@ -2794,6 +2794,7 @@ html:has(.change-workspace-full) {
   display: grid;
   grid-template-columns: 280px minmax(0, 1fr);
   min-height: 420px;
+  margin-top: --spacing(5);
   overflow: hidden;
   border: 1px solid var(--border);
   border-radius: var(--radius);
@@ -3931,16 +3932,15 @@ html:has(.change-workspace-full) {
 }
 .discussion-metadata .pull-sidebar-actions {
   display: grid;
-  gap: --spacing(1);
+  gap: --spacing(0.5);
   border-bottom: 0;
   padding-bottom: 0;
 }
+/* Size="lg" supplies the same 10px inset as the section triggers above. */
 .pull-sidebar-action {
   width: 100%;
   justify-content: flex-start;
   gap: --spacing(2);
-  padding-inline: --spacing(1.5);
-  font-size: var(--text-xs);
   font-weight: 500;
   color: var(--foreground);
 }
@@ -3962,13 +3962,36 @@ html:has(.change-workspace-full) {
 .discussion-detail-metadata {
   display: flex;
   flex-direction: column;
-  gap: --spacing(4);
+  min-width: 0;
+  font-size: var(--text-sm);
+  overflow-wrap: anywhere;
 }
 /* Only metadata boundaries own dividers; nested relationship groups do not. */
 .creation-metadata section,
 .discussion-metadata .metadata-section {
   padding: 0 0 --spacing(4);
   border-bottom: 1px solid var(--border);
+}
+.discussion-detail-metadata .metadata-section + .metadata-section {
+  padding-top: --spacing(4);
+}
+.discussion-detail-metadata .metadata-section:last-child {
+  border-bottom: 0;
+  padding-bottom: 0;
+}
+/* Match the issue creation sidebar: full-row triggers carry a 10px inset,
+   so direct section headings and bodies use the same inset to share one left edge. */
+.discussion-detail-metadata .metadata-section > header > strong,
+.discussion-detail-metadata
+  .metadata-section:not(.pull-sidebar-actions)
+  > :not(header) {
+  padding-inline: --spacing(2.5);
+}
+.discussion-detail-metadata .metadata-section > header > strong {
+  font-weight: 500;
+}
+.discussion-detail-metadata .metadata-section > header {
+  min-height: 36px;
 }
 .discussion-metadata header {
   display: flex;

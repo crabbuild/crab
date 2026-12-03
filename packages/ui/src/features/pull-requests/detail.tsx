@@ -701,7 +701,7 @@ export function PullDetail({
                             <Button
                               type="button"
                               variant="ghost"
-                              size="sm"
+                              size="lg"
                               className={
                                 data.state === "open"
                                   ? "pull-sidebar-action pull-sidebar-action-danger"
@@ -752,7 +752,7 @@ export function PullDetail({
                         <Button
                           type="button"
                           variant="ghost"
-                          size="sm"
+                          size="lg"
                           className="pull-sidebar-action"
                           onClick={() =>
                             void copyText(window.location.href, setCopiedLink)

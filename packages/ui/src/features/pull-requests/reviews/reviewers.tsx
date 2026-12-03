@@ -132,7 +132,16 @@ export function Reviewers({
             aria-label="Reviewers"
           >
             <header>
-              <strong>Reviewers</strong>
+              {!canManage && (
+                <strong className="inline-flex items-center gap-2">
+                  <CodeReviewIcon
+                    size={16}
+                    className="shrink-0 text-muted-foreground"
+                    aria-hidden="true"
+                  />
+                  Reviewers
+                </strong>
+              )}
               {canManage && (
                 <Popover
                   open={open}
@@ -144,11 +153,19 @@ export function Reviewers({
                   <PopoverTrigger asChild>
                     <Button
                       variant="ghost"
-                      size="icon-sm"
+                      size="lg"
+                      className="w-full justify-between"
                       aria-label="Request reviewers"
                       disabled={disabled}
                     >
-                      <SettingsIcon />
+                      <span className="inline-flex items-center gap-2">
+                        <CodeReviewIcon
+                          className="text-muted-foreground"
+                          aria-hidden="true"
+                        />
+                        Reviewers
+                      </span>
+                      <SettingsIcon data-icon="inline-end" />
                     </Button>
                   </PopoverTrigger>
                   {open && (
@@ -270,7 +287,7 @@ export function Reviewers({
               )}
             </header>
             {reviewers.length || teams.length ? (
-              <ul className="m-0 flex list-none flex-col gap-3 p-0">
+              <ul className="m-0 flex list-none flex-col gap-3 py-0">
                 {teams.map((team) => {
                   const name = team.name ?? "Deleted team";
                   return (
@@ -466,26 +483,28 @@ export function Reviewers({
             ) : (
               <p className="text-muted-foreground">No reviews yet.</p>
             )}
-            <div className="discussion-actions">
-              {after && (
-                <Button
-                  variant="outline"
-                  size="sm"
-                  onClick={() => setAfter(undefined)}
-                >
-                  First reviewer page
-                </Button>
-              )}
-              {page.next !== null && (
-                <Button
-                  variant="outline"
-                  size="sm"
-                  onClick={() => setAfter(page.next ?? undefined)}
-                >
-                  More reviewers
-                </Button>
-              )}
-            </div>
+            {(after || page.next !== null) && (
+              <div className="discussion-actions">
+                {after && (
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    onClick={() => setAfter(undefined)}
+                  >
+                    First reviewer page
+                  </Button>
+                )}
+                {page.next !== null && (
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    onClick={() => setAfter(page.next ?? undefined)}
+                  >
+                    More reviewers
+                  </Button>
+                )}
+              </div>
+            )}
             {!open && mutation.error && (
               <FieldError>{mutation.error}</FieldError>
             )}
