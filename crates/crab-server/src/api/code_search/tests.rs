@@ -151,8 +151,6 @@ async fn searchable_repository(
         .json()
         .await
         .unwrap();
-    // Another token can only be issued after this session's audit event drains.
-    h.drain_account_audit().await;
     let mut remote = url::Url::parse(&format!("{}/git/{owner}/{name}.git", h.origin)).unwrap();
     remote.set_username("crab").unwrap();
     remote.set_password(token["token"].as_str()).unwrap();

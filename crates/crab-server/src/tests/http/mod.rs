@@ -265,6 +265,7 @@ impl Harness {
         cookie: &str,
         body: Value,
     ) -> reqwest::Response {
+        let issues_git_token = method == reqwest::Method::POST && path == "/api/git-token";
         let session = self.json("/api/session", cookie).await;
         let mut request = self
             .http
@@ -283,7 +284,13 @@ impl Harness {
         {
             request = request.header("x-crab-repository-id", repository.id.to_string());
         }
-        request.json(&body).send().await.unwrap()
+        let response = request.json(&body).send().await.unwrap();
+        if issues_git_token && response.status().is_success() {
+            // These router fixtures have no production audit reconciler. Tests
+            // for credential backpressure send the raw requests themselves.
+            self.drain_account_audit().await;
+        }
+        response
     }
 
     pub(crate) async fn local() -> Self {
