@@ -77,8 +77,11 @@ composes native v2 SDK reads and the bundled CLI. There is no Python package.
 
 Share one local Kache store. Keep Cargo's intermediates and final artifacts
 private to each checkout under `$HOME/Workspace`, which links to
-`/Volumes/Workspace` on this host. If the volume is unmounted, stop and
-report. Building on the main disk can exhaust it.
+`/Volumes/Workspace` on this host. Keep all build artifacts, including
+scratch outputs, off the Mac's internal disk. Use the mounted volume for
+these artifacts and avoid other paths under `$HOME`, plus `/tmp`, `/var`,
+`/private/tmp`, and `/private/var`. If the volume is unmounted, stop and
+report.
 
 ### One-time host setup
 
@@ -107,6 +110,7 @@ jobs = 4
 [cache]
 local_store = "/Volumes/Workspace/CrabBuild/cargo-cache"
 local_max_size = "200GB"
+count_held_in_max_size = true
 local_only = true
 seed_new_targets = true
 auto_clean_orphaned_targets = false
@@ -157,8 +161,31 @@ checkout with its target directory set.
 - Before packaging, install, release, benchmark, or smoke-test targets,
   inspect how they locate artifacts under `CARGO_TARGET_DIR` to avoid
   triggering a second build.
-- Before removing a worktree, use the metadata command above to identify
-  its build and target directories. Remove only that checkout's directories.
+
+### Scratch builds and disk cleanup
+
+- Put temporary builds under `$HOME/Workspace`. Set both Cargo directory
+  variables so outputs from a temporary checkout stay together, including
+  when using a separate target for qualification. Use a fresh directory for
+  each concurrent run.
+
+  ```bash
+  (
+    scratch=$(mktemp -d "$HOME/Workspace/crabbuild-target/crab-scratch.XXXXXXXX") || exit
+    printf 'Crab scratch directory %s\n' "$scratch"
+    export CARGO_TARGET_DIR="$scratch/target"
+    export CARGO_BUILD_BUILD_DIR="$scratch/build"
+    cargo check -p crab-types --locked
+  )
+  ```
+
+- Check free space with `df -h "$HOME" "$HOME/Workspace"` and cache usage
+  with `kache stats`. The 200 GB eviction budget counts cached blobs shared
+  with worktrees. Cargo outputs have separate disk usage. [Kache storage guide](https://ninja.kunobi.com/docs/kache/getting-started/storage)
+- Preview candidates with `kache clean --dry-run`. For a worktree being
+  removed, use `cargo metadata` as shown above to identify its directories.
+  For a finished scratch build, remove its generated build and target
+  directories once idle. Preserve source, logs and qualification evidence.
   Run `cargo clean` only when the task requires it.
 
 ## External checkouts
