@@ -44,11 +44,45 @@ export interface ReleaseAssetIntent {
   release: number;
   files: ReleaseAssetFile[];
 }
-export type ReleaseIntent = ReleaseCreateIntent | ReleaseAssetIntent;
+export interface ReleaseEditBody {
+  version: number;
+  title: string;
+  body: string;
+  prerelease: boolean;
+  draft: boolean;
+}
+export interface ReleaseEditDraftRecord {
+  format: 1;
+  kind: "edit";
+  account: string;
+  repo: ReleaseRepository;
+  release: number;
+  tag: string;
+  data: ReleaseEditBody;
+}
+export interface ReleaseEditIntent {
+  kind: "edit";
+  account: string;
+  repo: ReleaseRepository;
+  release: number;
+  tag: string;
+  body: ReleaseEditBody;
+  prepared: string;
+  draft: ReleaseDraftCheckpoint;
+}
+export type ReleaseIntent =
+  | ReleaseCreateIntent
+  | ReleaseAssetIntent
+  | ReleaseEditIntent;
+export function isEditIntent(
+  intent: ReleaseIntent,
+): intent is ReleaseEditIntent {
+  return "kind" in intent && intent.kind === "edit";
+}
 export function isAssetIntent(
   intent: ReleaseIntent,
 ): intent is ReleaseAssetIntent {
-  return "kind" in intent;
+  return "kind" in intent && intent.kind === "assets";
 }
 export function validAssetFile(value: unknown): value is ReleaseAssetFile {
   return (
@@ -187,6 +221,103 @@ export function saveReleaseDraft(
   window.dispatchEvent(new Event(releaseDraftEvent));
   return checkpoint;
 }
+export const releaseEditDraftKey = (
+  account: string,
+  id: string,
+  number: number,
+) => `${releaseDraftKey(account, id)}:edit:${number}`;
+function editBody(value: unknown): value is ReleaseEditBody {
+  return (
+    object(value) &&
+    Number.isSafeInteger(value.version) &&
+    Number(value.version) > 0 &&
+    typeof value.title === "string" &&
+    typeof value.body === "string" &&
+    typeof value.prerelease === "boolean" &&
+    typeof value.draft === "boolean" &&
+    keys(value, ["version", "title", "body", "prerelease", "draft"])
+  );
+}
+function parseEditDraft(
+  content: string,
+  account: string,
+  id: string,
+  number: number,
+): ReleaseEditDraftRecord {
+  const value: unknown = JSON.parse(content);
+  if (
+    !object(value) ||
+    value.format !== 1 ||
+    value.kind !== "edit" ||
+    value.account !== account ||
+    !repository(value.repo) ||
+    value.repo.id !== id ||
+    value.release !== number ||
+    !Number.isSafeInteger(number) ||
+    number < 1 ||
+    typeof value.tag !== "string" ||
+    !value.tag ||
+    !editBody(value.data) ||
+    !keys(value, [
+      "format",
+      "kind",
+      "account",
+      "repo",
+      "release",
+      "tag",
+      "data",
+    ])
+  )
+    throw new Error(
+      "The saved release edit could not be read. Export its retained record before discarding it.",
+    );
+  return value as unknown as ReleaseEditDraftRecord;
+}
+export function readReleaseEditDraft(
+  account: string,
+  id: string,
+  number: number,
+) {
+  const content = sessionStorage.getItem(
+    releaseEditDraftKey(account, id, number),
+  );
+  return content === null ? null : parseEditDraft(content, account, id, number);
+}
+export function saveReleaseEditDraft(
+  account: string,
+  repo: ReleaseRepository,
+  release: number,
+  tag: string,
+  data: ReleaseEditBody,
+) {
+  const old = readReleaseEditDraft(account, repo.id, release);
+  if (old && (old.data.version !== data.version || old.tag !== tag))
+    throw new Error(
+      "The original release version has changed. Export or explicitly discard the saved edit before starting another.",
+    );
+  const checkpoint = {
+    key: releaseEditDraftKey(account, repo.id, release),
+    content: JSON.stringify({
+      format: 1,
+      kind: "edit",
+      account,
+      repo: { id: repo.id, owner: repo.owner, name: repo.name },
+      release,
+      tag,
+      data,
+    } satisfies ReleaseEditDraftRecord),
+  };
+  try {
+    sessionStorage.setItem(checkpoint.key, checkpoint.content);
+  } catch (cause) {
+    throw new Error(
+      "The browser could not save this release edit. Copy your text or allow site storage, then retry. No new changes were sent.",
+      { cause },
+    );
+  }
+  window.dispatchEvent(new Event(releaseDraftEvent));
+  return checkpoint;
+}
 export function clearReleaseDraft(checkpoint: ReleaseDraftCheckpoint) {
   if (sessionStorage.getItem(checkpoint.key) !== checkpoint.content)
     return false;
@@ -206,10 +337,27 @@ export function listReleaseDrafts(account: string) {
     .flatMap((key) => {
       const content = sessionStorage.getItem(key);
       if (content === null) return [];
-      let record: ReleaseDraftRecord | undefined;
+      let record: ReleaseDraftRecord | ReleaseEditDraftRecord | undefined;
       try {
         const id = key.slice(prefix(account).length);
-        if (uuid(id)) record = parseDraft(content, account, id);
+        const parts = id.split(":");
+        if (parts.length === 1 && uuid(id))
+          record = parseDraft(content, account, id);
+        else {
+          const [repositoryId, family, number] = parts;
+          if (
+            parts.length === 3 &&
+            uuid(repositoryId) &&
+            family === "edit" &&
+            String(Number(number)) === number
+          )
+            record = parseEditDraft(
+              content,
+              account,
+              repositoryId,
+              Number(number),
+            );
+        }
       } catch {
         /* Keep unsupported siblings exportable without hiding valid drafts. */
       }
@@ -241,6 +389,51 @@ export const releaseJournal = submissionJournal<ReleaseIntent>(
           "The saved asset manifest could not be read. Its original record has been retained for export.",
         );
       return value as unknown as ReleaseAssetIntent;
+    }
+    if (value.kind === "edit") {
+      if (
+        value.account !== account ||
+        !repository(value.repo) ||
+        !Number.isSafeInteger(value.release) ||
+        Number(value.release) < 1 ||
+        typeof value.tag !== "string" ||
+        !value.tag ||
+        !editBody(value.body) ||
+        typeof value.prepared !== "string" ||
+        value.prepared !== JSON.stringify(value.body) ||
+        !object(value.draft) ||
+        typeof value.draft.content !== "string" ||
+        value.draft.key !==
+          releaseEditDraftKey(account, value.repo.id, Number(value.release)) ||
+        !keys(value.draft, ["key", "content"]) ||
+        !keys(value, [
+          "kind",
+          "account",
+          "repo",
+          "release",
+          "tag",
+          "body",
+          "prepared",
+          "draft",
+        ])
+      )
+        throw new Error(
+          "The saved release edit submission could not be read. Its original record has been retained for export.",
+        );
+      const draft = parseEditDraft(
+        value.draft.content,
+        account,
+        value.repo.id,
+        Number(value.release),
+      );
+      if (
+        draft.tag !== value.tag ||
+        JSON.stringify(draft.data) !== value.prepared
+      )
+        throw new Error(
+          "The saved release edit does not match its captured draft. Keep the original record for export.",
+        );
+      return value as unknown as ReleaseEditIntent;
     }
     const body = value.body;
     if (

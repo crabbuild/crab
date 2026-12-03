@@ -7,7 +7,14 @@ import { useContext, useEffect, useRef, useState, type ReactNode } from "react";
 import { RequestIdentity } from "@/lib/request-lifetime";
 import { hashFile } from "@/lib/file-identity";
 import { useReleaseCommands } from "./recovery";
-import { validAssetFile, type ReleaseAssetIntent } from "./recovery-storage";
+import {
+  validAssetFile,
+  readReleaseEditDraft,
+  saveReleaseEditDraft,
+  releaseDraftEvent,
+  type ReleaseEditBody,
+  type ReleaseAssetIntent,
+} from "./recovery-storage";
 
 import {
   DownloadIcon,
@@ -25,12 +32,7 @@ import {
 } from "@/lib/api";
 import { Editor } from "@/components/discussion/editor";
 import { Failure } from "@/components/discussion/failure";
-import {
-  mutateRelease,
-  removeReleaseAsset,
-  type Release,
-  type ReleaseAsset,
-} from "./api";
+import { removeReleaseAsset, type Release, type ReleaseAsset } from "./api";
 import { Result } from "@/components/request/result";
 import { short } from "@/lib/format";
 import { ReleaseNotesGenerator } from "./generate-notes";
@@ -358,14 +360,66 @@ function EditReleaseForm({
   csrf: string;
   onPublished: () => void;
 }) {
-  const [title, setTitle] = useState(release.title);
-  const [body, setBody] = useState(release.body);
-  const [prerelease, setPrerelease] = useState(release.prerelease);
+  const account = useContext(RequestIdentity);
+  const commands = useReleaseCommands();
+  const [initial] = useState(() => {
+    try {
+      const saved = account
+        ? readReleaseEditDraft(account, repo.id, release.number)
+        : null;
+      return { saved, error: undefined as string | undefined };
+    } catch (cause) {
+      return {
+        saved: null,
+        error:
+          cause instanceof Error
+            ? cause.message
+            : "Release edit storage is unavailable.",
+      };
+    }
+  });
+  const restored =
+    initial.saved?.data.version === release.version &&
+    initial.saved.tag === release.tag_name
+      ? initial.saved.data
+      : null;
+  const [proposal, setProposal] = useState<ReleaseEditBody>(
+    () =>
+      restored ?? {
+        version: release.version,
+        title: release.title,
+        body: release.body,
+        prerelease: release.prerelease,
+        draft: release.draft,
+      },
+  );
   const [assets, setAssets] = useState(release.assets ?? []);
   const [version, setVersion] = useState(release.version);
   const [pendingAction, setPendingAction] = useState<"draft" | "publish">();
-  const [error, setError] = useState<string>();
-  const pending = Boolean(pendingAction);
+  const [error, setError] = useState(initial.error);
+  const [, refresh] = useState(0);
+  useEffect(() => {
+    const changed = () => refresh((value) => value + 1);
+    window.addEventListener(releaseDraftEvent, changed);
+    return () => window.removeEventListener(releaseDraftEvent, changed);
+  }, []);
+  let stale = version !== proposal.version;
+  let storageError: string | undefined;
+  try {
+    const saved = account
+      ? readReleaseEditDraft(account, repo.id, release.number)
+      : null;
+    stale ||=
+      !!saved &&
+      (saved.data.version !== release.version ||
+        saved.tag !== release.tag_name);
+  } catch (cause) {
+    storageError =
+      cause instanceof Error
+        ? cause.message
+        : "Release edit storage is unavailable.";
+  }
+  const pending = commands.locked || Boolean(pendingAction);
   const capture = useRequestLifetime({
     scope: repo.id,
     route: true,
@@ -378,40 +432,64 @@ function EditReleaseForm({
     view: "releases",
     release: release.tag_name,
   });
+  function change(update: Partial<ReleaseEditBody>) {
+    const next = { ...proposal, ...update };
+    setProposal(next);
+    setError(undefined);
+    if (!account) return;
+    try {
+      saveReleaseEditDraft(
+        account,
+        repo,
+        release.number,
+        release.tag_name,
+        next,
+      );
+    } catch (cause) {
+      setError(
+        cause instanceof Error
+          ? cause.message
+          : "Release edit storage is unavailable. Keep your text before leaving.",
+      );
+    }
+  }
   const update = async (draft: boolean) => {
+    if (!account || pending || stale || storageError) return;
     const lifetime = capture();
     setPendingAction(draft ? "draft" : "publish");
     setError(undefined);
+    const body = { ...proposal, draft };
     try {
-      await mutateRelease(
+      const checkpoint = saveReleaseEditDraft(
+        account,
         repo,
-        csrf,
-        release,
-        "PATCH",
-        {
-          version,
-          title,
-          body,
-          prerelease,
-          draft,
-        },
-        lifetime,
+        release.number,
+        release.tag_name,
+        body,
       );
       lifetime.check();
+      const result = await commands.submitEdit({
+        kind: "edit",
+        account,
+        repo: { id: repo.id, owner: repo.owner, name: repo.name },
+        release: release.number,
+        tag: release.tag_name,
+        body,
+        prepared: JSON.stringify(body),
+        draft: checkpoint,
+      });
+      if (!lifetime.current() || !result) return;
       if (release.draft && !draft) onPublished();
       navigate(detailHref);
     } catch (failure) {
-      if (isStaleRequest(failure) || !lifetime.current()) return;
+      if (!lifetime.current() || isStaleRequest(failure)) return;
       setError(
         failure instanceof Error
           ? failure.message
-          : !release.draft
-            ? "The release could not be updated"
-            : draft
-              ? "The draft could not be saved"
-              : "The release could not be published",
+          : "The release edit could not be saved. Keep the original proposal.",
       );
-      setPendingAction(undefined);
+    } finally {
+      if (lifetime.current()) setPendingAction(undefined);
     }
   };
   return (
@@ -439,13 +517,13 @@ function EditReleaseForm({
         <code>{short(release.target_oid)}</code>
       </div>
       <ReleaseNotesFields
-        title={title}
-        body={body}
-        prerelease={prerelease}
-        pending={pending}
-        setTitle={setTitle}
-        setBody={setBody}
-        setPrerelease={setPrerelease}
+        title={proposal.title}
+        body={proposal.body}
+        prerelease={proposal.prerelease}
+        pending={pending || stale || !!storageError}
+        setTitle={(title) => change({ title })}
+        setBody={(body) => change({ body })}
+        setPrerelease={(prerelease) => change({ prerelease })}
         generator={
           release.draft && (
             <ReleaseNotesGenerator
@@ -453,9 +531,9 @@ function EditReleaseForm({
               tag={release.tag_name}
               tags={tags}
               target={release.target_oid}
-              pending={pending}
+              pending={pending || stale || !!storageError}
               append={(notes) =>
-                setBody((current) => appendNotes(current, notes))
+                change({ body: appendNotes(proposal.body, notes) })
               }
             />
           )
@@ -472,7 +550,15 @@ function EditReleaseForm({
         setVersion={setVersion}
         setError={setError}
       />
-      <Failure message={error} />
+      {stale && (
+        <p role="alert">
+          The saved edit targets an older release version. Its original text
+          remains available in Saved release work for export. Compare current
+          state and explicitly discard local work before reloading to review a
+          new edit; the proposal is never rebased automatically.
+        </p>
+      )}
+      <Failure message={storageError || error} />
       <div className="release-form-actions">
         <Button
           variant="outline"
@@ -484,14 +570,18 @@ function EditReleaseForm({
         </Button>
         <div className="release-form-submit">
           {release.draft && (
-            <Button variant="outline" type="submit" disabled={pending}>
+            <Button
+              variant="outline"
+              type="submit"
+              disabled={pending || stale || !!storageError}
+            >
               {pendingAction === "draft" ? "Saving…" : "Save draft"}
             </Button>
           )}
           <Button
             type={release.draft ? "button" : "submit"}
             variant="default"
-            disabled={pending}
+            disabled={pending || stale || !!storageError}
             onClick={release.draft ? () => void update(false) : undefined}
           >
             {release.draft
@@ -521,6 +611,7 @@ export function EditRelease({
   csrf: string;
   onPublished: () => void;
 }) {
+  const account = useContext(RequestIdentity);
   const release = useRequest<Release>(
     endpoint(repo, `releases/tag/${encodeURIComponent(tag)}`),
   );
@@ -528,7 +619,7 @@ export function EditRelease({
     <Result state={release}>
       {(current) => (
         <EditReleaseForm
-          key={`${current.number}:${current.version}`}
+          key={`${account}:${repo.id}:${current.number}:${current.version}`}
           repo={repo}
           release={current}
           tags={refs.refs.filter((ref) => ref.name.startsWith("refs/tags/"))}

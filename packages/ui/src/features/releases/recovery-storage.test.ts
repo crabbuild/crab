@@ -7,6 +7,11 @@ import {
   releaseDraftKey,
   releaseJournal,
   saveReleaseDraft,
+  readReleaseEditDraft,
+  saveReleaseEditDraft,
+  releaseEditDraftKey,
+  isEditIntent,
+  isAssetIntent,
   type ReleaseDraft,
   type ReleaseCreateIntent,
 } from "./recovery-storage";
@@ -209,4 +214,61 @@ it("retains exact asset UUIDs, byte declarations and versions without binary or 
   );
   expect(() => releaseJournal.read(account)).toThrow("retained for export");
   expect(releaseJournal.raw(account)).toContain("forbidden");
+});
+
+it("keeps edit drafts separate from creation and refuses implicit version rebasing", () => {
+  saveReleaseDraft(account, repo, data);
+  const proposal = {
+    version: 4,
+    title: "Edited",
+    body: "Exact original\n",
+    prerelease: false,
+    draft: true,
+  };
+  const checkpoint = saveReleaseEditDraft(account, repo, 7, "v1", proposal);
+  expect(readReleaseDraft(account, repo.id)?.data).toEqual(data);
+  expect(readReleaseEditDraft(account, repo.id, 7)?.data).toEqual(proposal);
+  expect(() =>
+    saveReleaseEditDraft(account, repo, 7, "v1", { ...proposal, version: 5 }),
+  ).toThrow("original release version");
+  const intent = {
+    kind: "edit" as const,
+    account,
+    repo,
+    release: 7,
+    tag: "v1",
+    body: proposal,
+    prepared: JSON.stringify(proposal),
+    draft: checkpoint,
+  };
+  releaseJournal.save(intent);
+  const saved = releaseJournal.read(account)!;
+  expect(isEditIntent(saved)).toBe(true);
+  expect(isAssetIntent(saved)).toBe(false);
+  expect(saved).toEqual(intent);
+  saveReleaseEditDraft(account, repo, 7, "v1", {
+    ...proposal,
+    title: "Newer local text",
+  });
+  expect(clearReleaseDraft(checkpoint)).toBe(false);
+  releaseJournal.remove(intent);
+  expect(readReleaseEditDraft(account, repo.id, 7)?.data.title).toBe(
+    "Newer local text",
+  );
+});
+it("retains unreadable edit drafts exportably and never overwrites them", () => {
+  const key = releaseEditDraftKey(account, repo.id, 7);
+  records.set(key, '{"format":99,"body":"retained"}');
+  expect(() =>
+    saveReleaseEditDraft(account, repo, 7, "v1", {
+      version: 1,
+      title: "new",
+      body: "",
+      prerelease: false,
+      draft: false,
+    }),
+  ).toThrow();
+  expect(listReleaseDrafts(account)).toEqual([
+    { key, content: records.get(key), record: undefined },
+  ]);
 });

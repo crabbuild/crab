@@ -197,6 +197,139 @@ try {
     ).toHaveCount(0);
     receipts.push({ kind, raw, number: committed.number });
   }
+  // A CAS edit has no historical receipt: retain its exact proposal instead of
+  // turning matching current state into a claim that this request succeeded.
+  await page.goto("/team/private/releases/edit/recovery-draft");
+  await page
+    .getByLabel("Release title", { exact: true })
+    .fill("Edited draft after reply loss");
+  await page
+    .getByRole("textbox", { name: "Release notes", exact: true })
+    .fill("Original CAS notes retained through restart.");
+  await page.reload();
+  await expect(page.getByLabel("Release title", { exact: true })).toHaveValue(
+    "Edited draft after reply loss",
+  );
+  const patches = [];
+  page.on("request", (request) => {
+    if (
+      request.method() === "PATCH" &&
+      new URL(request.url()).pathname === `${api}/${receipts[0].number}`
+    )
+      patches.push(request.postData());
+  });
+  const devtools = await page.context().newCDPSession(page);
+  let edited;
+  let editFailure;
+  await devtools.send("Fetch.enable", {
+    patterns: [
+      {
+        urlPattern: `${origin.origin}${api}/${receipts[0].number}*`,
+        requestStage: "Response",
+      },
+    ],
+  });
+  devtools.on(
+    "Fetch.requestPaused",
+    async ({ requestId, request, responseStatusCode }) => {
+      try {
+        if (request.method !== "PATCH") {
+          await devtools.send("Fetch.continueRequest", { requestId });
+          return;
+        }
+        assert.equal(responseStatusCode, 200);
+        const value = await devtools.send("Fetch.getResponseBody", {
+          requestId,
+        });
+        edited = JSON.parse(
+          value.base64Encoded
+            ? Buffer.from(value.body, "base64").toString()
+            : value.body,
+        );
+        await devtools.send("Fetch.failRequest", {
+          requestId,
+          errorReason: "Failed",
+        });
+      } catch (error) {
+        editFailure = error;
+        await devtools.send("Fetch.failRequest", {
+          requestId,
+          errorReason: "Failed",
+        });
+      }
+    },
+  );
+  const lostEdit = page.waitForEvent("requestfailed", {
+    predicate: (request) => request.method() === "PATCH",
+    timeout: 45000,
+  });
+  await page.getByRole("button", { name: "Save draft", exact: true }).click();
+  const raw = (await lostEdit).postData();
+  if (editFailure) throw editFailure;
+  assert.equal(edited.version, 2);
+  assert.equal(patches.length, 1);
+  await devtools.detach();
+  const recovery = page.getByRole("region", {
+    name: "Saved release work",
+    exact: true,
+  });
+  await expect(
+    recovery.getByRole("button", {
+      name: "Compare current release",
+      exact: true,
+    }),
+  ).toBeEnabled();
+  const saved = await page.evaluate(
+    () =>
+      Object.entries(sessionStorage).find(([key]) =>
+        key.startsWith("crab.releases.submission.v1:"),
+      )?.[1],
+  );
+  assert.ok(saved);
+  assert.equal(JSON.parse(saved).intent.prepared, raw);
+  console.log(
+    JSON.stringify({ phase: "edit-reply-lost", raw, number: edited.number }),
+  );
+  const resumed = await Promise.race([
+    lines.next(),
+    new Promise((_, reject) => {
+      const timer = setTimeout(
+        () => reject(new Error("Edit restart controller timed out")),
+        90000,
+      );
+      timer.unref();
+    }),
+  ]);
+  assert.equal(resumed.done, false);
+  assert.equal(resumed.value, "continue-edit");
+  await page.reload();
+  await recovery
+    .getByRole("button", { name: "Compare current release", exact: true })
+    .click();
+  await expect(recovery.getByRole("status")).toContainText(
+    "This read cannot confirm the outcome",
+  );
+  await expect(recovery.getByRole("button", { name: /Retry/ })).toHaveCount(0);
+  assert.equal(
+    patches.length,
+    1,
+    "Reload and comparison must never replay PATCH",
+  );
+  assert.equal(
+    await page.evaluate(
+      () =>
+        Object.entries(sessionStorage).find(([key]) =>
+          key.startsWith("crab.releases.submission.v1:"),
+        )?.[1],
+    ),
+    saved,
+  );
+  const current = await page.request.get(`${api}/${edited.number}`);
+  assert.equal(current.status(), 200);
+  const actual = await current.json();
+  assert.equal(actual.version, 2);
+  for (const key of ["title", "body", "prerelease", "draft"])
+    assert.equal(actual[key], JSON.parse(raw)[key]);
   console.log(JSON.stringify({ phase: "complete", receipts }));
 } finally {
   await browser.close();

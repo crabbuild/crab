@@ -149,7 +149,17 @@ or conflict does not prove rejection; retry retains the original command and
 cannot create a new request automatically. Confirmed replies clear only their
 matching draft and submission, preserving newer local edits. Closing the tab
 ends local recovery; server receipts do not rediscover a discarded local UUID.
-Release edits and asset uploads retain their separate recovery limitations.
+Release edits save a separate account/repository/release-number draft with its
+original version. Reload restores editable text only at that same version;
+changed versions keep the original proposal for comparison and export. Before
+PATCH, the same release journal captures the exact CAS body. A directly received
+matching success clears only its original local records. A missing reply,
+conflict or denial retains the proposal: **Compare current release** performs a
+read, never replays PATCH and never treats matching values as historical proof.
+Export or keep the original before explicitly discarding local recovery and
+reviewing a new edit. Discard cannot cancel a late PATCH. These records last in
+this tab only; asset uploads use their distinct receipt/reselection controls
+below.
 
 Personal-token and S3-key issuance share an account-bound recovery owner, with one unresolved slot per family in
 this tab. Each new request saves its exact public input, request UUID and original

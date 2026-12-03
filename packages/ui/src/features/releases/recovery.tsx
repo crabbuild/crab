@@ -24,6 +24,7 @@ import {
 } from "@/lib/request-lifetime";
 import { repoHref } from "@/lib/repository-route";
 import { uploadReleaseAsset, removeReleaseAsset, type Release } from "./api";
+import { ReleaseEditComparison } from "./edit-recovery";
 import { hashFile } from "@/lib/file-identity";
 import { Input } from "@/components/ui/input";
 import {
@@ -36,6 +37,8 @@ import {
   type ReleaseCreateIntent,
   type ReleaseAssetIntent,
   isAssetIntent,
+  isEditIntent,
+  type ReleaseEditIntent,
   matchesAssetReceipt,
 } from "./recovery-storage";
 
@@ -71,6 +74,7 @@ interface Commands {
   reload: () => void;
   discard: (raw: string) => void;
   submit: (intent: ReleaseCreateIntent) => Promise<Release | undefined>;
+  submitEdit: (intent: ReleaseEditIntent) => Promise<Release | undefined>;
   submitAssets: (
     intent: ReleaseAssetIntent,
     files: File[],
@@ -164,6 +168,63 @@ export function ReleaseRecoveryProvider({
             ? cause.message
             : "Release recovery storage is unavailable.",
       }));
+    } finally {
+      if (busy.current === operation) busy.current = null;
+    }
+  }
+  async function sendEdit(intent: ReleaseEditIntent) {
+    if (intent.account !== account || busy.current?.current()) return;
+    const operation = capture();
+    busy.current = operation;
+    try {
+      const result = await mutation.run<Release>(
+        endpoint(intent.repo, `releases/${intent.release}`),
+        "PATCH",
+        intent.body,
+        intent.repo,
+        {
+          prepared: intent.prepared,
+          current: operation.current,
+          save: () => {
+            releaseJournal.save(intent);
+            setSaved({
+              intent,
+              raw: releaseJournal.raw(intent.account),
+              error: undefined,
+            });
+          },
+        },
+      );
+      if (!operation.current() || !result) return;
+      // Only this awaited successful PATCH can acknowledge the CAS proposal.
+      // A later GET with identical fields cannot establish historical ownership.
+      if (
+        result.number !== intent.release ||
+        result.tag_name !== intent.tag ||
+        result.version !== intent.body.version + 1 ||
+        result.title !== intent.body.title.trim() ||
+        result.body !== intent.body.body ||
+        result.prerelease !== intent.body.prerelease ||
+        result.draft !== intent.body.draft
+      )
+        throw new Error(
+          "The reply did not confirm the exact saved release edit. Keep the original proposal for comparison.",
+        );
+      setConfirmed(result);
+      clearReleaseDraft(intent.draft);
+      releaseJournal.remove(intent);
+      current.current = null;
+      setSaved({ intent: null, raw: null, error: undefined });
+      return result;
+    } catch (cause) {
+      if (operation.current())
+        setSaved((old) => ({
+          ...old,
+          error:
+            cause instanceof Error
+              ? cause.message
+              : "Keep the original release edit for comparison.",
+        }));
     } finally {
       if (busy.current === operation) busy.current = null;
     }
@@ -358,7 +419,9 @@ export function ReleaseRecoveryProvider({
         unsent: !!saved.intent && saved.raw === null,
         reload,
         retry: () =>
-          current.current && !isAssetIntent(current.current)
+          current.current &&
+          !isAssetIntent(current.current) &&
+          !isEditIntent(current.current)
             ? send(current.current)
             : Promise.resolve(undefined),
         discard: (raw) => {
@@ -405,6 +468,20 @@ export function ReleaseRecoveryProvider({
         },
         retryAssets: reselectAssets,
         cancelAssets,
+        submitEdit: (intent) => {
+          if (
+            intent.account !== account ||
+            current.current ||
+            saved.raw ||
+            saved.error ||
+            busy.current?.current()
+          )
+            return Promise.resolve(undefined);
+          current.current = intent;
+          setSaved({ intent, raw: null, error: undefined });
+          setConfirmed(null);
+          return sendEdit(intent);
+        },
         submit: (intent) => {
           if (
             intent.account !== account ||
@@ -525,7 +602,9 @@ export function ReleaseRecovery({
               {commands.intent
                 ? isAssetIntent(commands.intent)
                   ? `Release #${commands.intent.release} · ${commands.intent.files.length} asset(s)`
-                  : commands.intent.body.tag_name
+                  : isEditIntent(commands.intent)
+                    ? `Release #${commands.intent.release} · edit at version ${commands.intent.body.version}`
+                    : commands.intent.body.tag_name
                 : "Unreadable release submission"}
             </strong>
             {commands.intent && (
@@ -542,10 +621,17 @@ export function ReleaseRecovery({
               ? "Crab couldn’t save the recovery record. Export your input before leaving."
               : commands.intent && isAssetIntent(commands.intent)
                 ? "An upload may already have attached. Reselect the original files and explicitly retry, or cancel or remove the saved request IDs. Access denials retain the manifest."
-                : "The release or tag may already exist. Retry the saved submission to recover its outcome."}
+                : commands.intent && isEditIntent(commands.intent)
+                  ? "The edit may already have committed. Compare current state with the original proposal; matching values cannot prove which request wrote them. The original is retained and is never replayed automatically."
+                  : "The release or tag may already exist. Retry the saved submission to recover its outcome."}
           </p>
           <div className="flex flex-wrap items-center gap-2">
-            {commands.intent && isAssetIntent(commands.intent) ? (
+            {commands.intent && isEditIntent(commands.intent) ? (
+              <ReleaseEditComparison
+                intent={commands.intent}
+                disabled={commands.pending}
+              />
+            ) : commands.intent && isAssetIntent(commands.intent) ? (
               <div className="grid gap-2">
                 <p>
                   Reselect every original file in order. Name, type, size and
@@ -616,18 +702,21 @@ export function ReleaseRecovery({
               </Button>
             )}
           </div>
-          {commands.intent && !isAssetIntent(commands.intent) && (
-            <RecoveryDetails
-              label="Submission details"
-              values={[["Target commit", commands.intent.body.target_oid]]}
-            />
-          )}
+          {commands.intent &&
+            !isAssetIntent(commands.intent) &&
+            !isEditIntent(commands.intent) && (
+              <RecoveryDetails
+                label="Submission details"
+                values={[["Target commit", commands.intent.body.target_oid]]}
+              />
+            )}
           {discard === commands.raw && (
             <Alert variant="destructive">
               <AlertDescription>
                 Discard removes local recovery only. It does not cancel an
-                upload, release or tag. Inspect the server and cancel unfinished
-                requests before creating replacements.
+                upload, release, tag or late edit. Inspect current server state
+                before starting another edit; discarding cannot cancel an
+                in-flight PATCH.
               </AlertDescription>
               <div className="mt-2 flex flex-wrap gap-2">
                 <Button
@@ -654,6 +743,8 @@ export function ReleaseRecovery({
         </div>
       )}
       {drafts.map((draft) => {
+        const edit =
+          draft.record && "kind" in draft.record ? draft.record : null;
         const repo =
           draft.record &&
           repositories.find((repo) => repo.id === draft.record?.repo.id);
@@ -668,6 +759,30 @@ export function ReleaseRecovery({
                   ? draft.record.data.title || "Untitled release"
                   : "Unreadable release draft"}
               </p>
+              {edit && (
+                <p>
+                  Release edit #{edit.release} · original version{" "}
+                  {edit.data.version}
+                </p>
+              )}
+              {edit &&
+                !(
+                  commands.intent &&
+                  isEditIntent(commands.intent) &&
+                  commands.intent.repo.id === edit.repo.id &&
+                  commands.intent.release === edit.release
+                ) && (
+                  <ReleaseEditComparison
+                    intent={{
+                      repo: edit.repo,
+                      release: edit.release,
+                      tag: edit.tag,
+                      body: edit.data,
+                      prepared: JSON.stringify(edit.data),
+                    }}
+                    disabled={commands.pending}
+                  />
+                )}
               {draft.record && (
                 <p className="text-muted-foreground wrap-anywhere">
                   {draft.record.repo.owner}/{draft.record.repo.name}
@@ -678,7 +793,16 @@ export function ReleaseRecovery({
               {repo && (
                 <Button asChild size="sm" variant="outline">
                   <Link
-                    href={repoHref(repo, { view: "releases", action: "new" })}
+                    href={repoHref(
+                      repo,
+                      edit
+                        ? {
+                            view: "releases",
+                            release: edit.tag,
+                            action: "edit",
+                          }
+                        : { view: "releases", action: "new" },
+                    )}
                   >
                     Open saved release draft
                   </Link>
