@@ -25,6 +25,8 @@ export interface FileDraftCheckpoint {
   key: string;
   content: string;
 }
+export class FileDraftError extends Error {}
+
 export const fileDraftEvent = "crab-file-drafts-changed";
 const prefix = (account: string) =>
   `crab.files.draft.v1:${encodeURIComponent(account)}:`;
@@ -69,28 +71,40 @@ export function parseFileDraft(
     v.source.branch.length > 4096 ||
     !oid(v.source.head) ||
     typeof v.source.path_hex !== "string" ||
-    !/^(?:[0-9a-f]{2}){0,1024}$/.test(v.source.path_hex) ||
+    !/^(?:[0-9a-f]{2}){0,1024}$/i.test(v.source.path_hex) ||
     (v.source.kind === "edit"
       ? !v.source.path_hex || !oid(v.source.blob)
       : v.source.blob !== undefined) ||
     !object(v.data) ||
     !keys(v.data, ["name", "content", "message", "mode", "new_branch"]) ||
     typeof v.data.name !== "string" ||
-    v.data.name.length > 1024 ||
     typeof v.data.content !== "string" ||
-    new TextEncoder().encode(v.data.content).length > 900 * 1024 ||
     typeof v.data.message !== "string" ||
-    v.data.message.length > 256 ||
     !["direct", "pull"].includes(String(v.data.mode)) ||
-    typeof v.data.new_branch !== "string" ||
-    v.data.new_branch.length > 4096
+    typeof v.data.new_branch !== "string"
   )
-    throw new Error(
+    throw new FileDraftError(
       "The saved file draft cannot be read. Export its exact record before discarding it.",
+    );
+  if (v.data.name.length > 1024)
+    throw new FileDraftError(
+      "File names must be at most 1024 characters before saving the draft.",
+    );
+  if (new TextEncoder().encode(v.data.content).length > 900 * 1024)
+    throw new FileDraftError(
+      "File content must be 900 KiB or smaller before saving the draft.",
+    );
+  if (Array.from(v.data.message.trim()).length > 256)
+    throw new FileDraftError(
+      "Commit messages must be at most 256 characters before saving the draft.",
+    );
+  if (v.data.new_branch.length > 4096)
+    throw new FileDraftError(
+      "The proposed branch name must be at most 4096 characters before saving the draft.",
     );
   const record = v as unknown as FileDraft;
   if (checkpoint.key !== fileDraftKey(account, record.repo.id, record.source))
-    throw new Error(
+    throw new FileDraftError(
       "The saved file draft belongs to another source. Its exact record is retained.",
     );
   return record;
@@ -119,7 +133,7 @@ export function saveFileDraft(
   // A mounted editor owns exactly the raw version it restored or last saved.
   // Never overwrite another editor, an unreadable original, or a newer draft.
   if (sessionStorage.getItem(checkpoint.key) !== previous)
-    throw new Error(
+    throw new FileDraftError(
       "The saved file draft changed. Export or discard its original copy before replacing it.",
     );
   sessionStorage.setItem(checkpoint.key, checkpoint.content);

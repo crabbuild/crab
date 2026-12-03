@@ -2,6 +2,7 @@ import { useContext, useEffect, useRef, useState } from "react";
 import type { Repository } from "@/lib/api";
 import { RequestIdentity, useRequestLifetime } from "@/lib/request-lifetime";
 import {
+  FileDraftError,
   fileDraftKey,
   fileDraftEvent,
   readFileDraft,
@@ -123,13 +124,15 @@ export function useFileDraft(
       current.current = next;
       setState(next);
       return checkpoint;
-    } catch {
+    } catch (cause) {
       const next = {
         ...old,
         data,
         touched: true,
         error:
-          "The file draft could not be saved. Allow browser storage or free site storage, then retry saving. No file command will be sent until this draft is durable.",
+          cause instanceof FileDraftError
+            ? cause.message
+            : "The file draft could not be saved. Allow browser storage or free site storage, then retry saving. No file command will be sent until this draft is durable.",
       };
       current.current = next;
       setState(next);

@@ -148,3 +148,62 @@ it("a foreign draft reference cannot accompany an otherwise valid command", () =
   expect(() => fileJournal.read(account)).toThrow();
   expect(fileJournal.raw(account)).toBe(raw);
 });
+
+it("uses native Unicode scalar message limits without truncating the original", () => {
+  for (const count of [160, 256]) {
+    records.clear();
+    const original = {
+      ...draft,
+      data: { ...draft.data, message: ` ${"🦀".repeat(count)} ` },
+    };
+    saveFileDraft(original, null);
+    expect(
+      readFileDraft(account, repo.id, draft.source)?.record.data.message,
+    ).toBe(original.data.message);
+  }
+  const raw = readFileDraft(account, repo.id, draft.source)!.checkpoint.content;
+  expect(() =>
+    saveFileDraft(
+      { ...draft, data: { ...draft.data, message: "🦀".repeat(257) } },
+      raw,
+    ),
+  ).toThrow("Commit messages must be at most 256 characters");
+  expect(
+    readFileDraft(account, repo.id, draft.source)?.checkpoint.content,
+  ).toBe(raw);
+});
+it.each(["create", "edit"] as const)(
+  "retains uppercase path bytes through a %s draft and its exact command binding",
+  (kind) => {
+    const source = {
+      ...draft.source,
+      kind,
+      path_hex: kind === "create" ? "ABCD" : "ABCD2E747874",
+      ...(kind === "edit" ? { blob: "b".repeat(40) } : {}),
+    };
+    const original: FileDraft = { ...draft, source };
+    const checkpoint = saveFileDraft(original, null);
+    expect(readFileDraft(account, repo.id, source)?.record).toEqual(original);
+    const body = {
+      request_id: "00000000-0000-4000-8000-000000000011",
+      branch: source.branch,
+      expected_head: source.head,
+      path_hex: kind === "create" ? "ABCD2f6e65772e747874" : source.path_hex,
+      ...(kind === "edit" ? { expected_blob: source.blob } : {}),
+      content: original.data.content,
+      message: original.data.message,
+      new_branch: original.data.new_branch,
+    };
+    const intent: TextIntent = {
+      account,
+      repo,
+      kind: "text",
+      method: kind === "create" ? "POST" : "PATCH",
+      body,
+      prepared: JSON.stringify(body),
+      draft: checkpoint,
+    };
+    fileJournal.save(intent);
+    expect(fileJournal.read(account)).toEqual(intent);
+  },
+);
