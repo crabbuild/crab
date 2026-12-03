@@ -97,3 +97,16 @@ pass. Actual native mTLS certificate attribution, JSON/CSV formula protection,
 duplicate reconciliation/restart persistence and two-process SCIM revocation
 against fresh RustFS also pass. Session/Git/provider,
 PAT/S3, Flow and deploy-token producers remain open; do not mark StageB complete.
+
+## Admitted Flow rejection slice
+
+Source implementation adds FlowV2 single-claim rejection authority and a fifth
+bounded delivery source (three visits each, at most15 per frame). Original claim
+CAS commits Admitting before email/session effects; interruption after that point
+is uncertain, never a fabricated rejection. Anonymous events reuse the existing
+BLOB sink with `target:null`; existing identity event bytes/digests remain exact.
+Stopped-writer preparation retires legacy login attempts without historical
+events, requiring fresh sign-in while preserving real existing sessions. Flow
+lifecycle expiry must be disabled. Source tests are authored; compile/runtime
+acceptance is pending. Native deploy-token and distinct desired-SCIM-resource
+delete events remain outside this slice.

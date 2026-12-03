@@ -27,6 +27,8 @@ pub(crate) struct AccountAuditScan {
     sessions: super::super::session_state::audit::Scan,
     credentials: [super::super::account_credentials::discovery::Scan; 2],
     credentials_complete: [bool; 2],
+    flows: super::super::flows::Scan,
+    flows_complete: bool,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -64,7 +66,13 @@ impl Authentication {
         }
         let path = ObjectPath::from(format!("{}/security-audit/sessions-v2", self.state.prefix));
         match self.state.store.get_with_etag_bounded(&path, 1024).await {
-            Ok((body, _)) => Ok(serde_json::from_slice(&body)?),
+            Ok((body, _)) => {
+                let sessions = serde_json::from_slice(&body)?;
+                if sessions != Preparation::Ready {
+                    return Ok(sessions);
+                }
+                self.flow_preparation().await
+            }
             Err(StorageError::NotFound { .. }) => Ok(Preparation::Preparing),
             Err(e) => Err(e.into()),
         }
@@ -85,7 +93,11 @@ impl Authentication {
         let path = self.preparation_path();
         let status = self.account_preparation().await?;
         if status == Preparation::Ready {
-            return self.prepare_session_audit().await;
+            let sessions = self.prepare_session_audit().await?;
+            if sessions != Preparation::Ready {
+                return Ok(sessions);
+            }
+            return self.prepare_flows().await;
         }
         if status == Preparation::Missing {
             match self
@@ -217,7 +229,7 @@ impl Authentication {
             .try_lock()
             .map_err(|_| AuthError::Busy)?;
         let mut progress = ReconcileProgress::default();
-        // All four sources keep bounded service on every frame. Earlier EOF is
+        // All five sources keep bounded service on every frame. Earlier EOF is
         // progress, not permission to starve arrivals behind the longer stream.
         let account_result = async {
             let objects = scan.objects.get_or_insert_with(|| {
@@ -227,7 +239,7 @@ impl Authentication {
             });
             // Keep the provider stream between frames, not a guessed lexicographic
             // key cursor. Failed objects cannot monopolize the next frame.
-            for _ in 0..4 {
+            for _ in 0..3 {
                 let Some(meta) = objects.next().await else {
                     scan.objects = None;
                     scan.accounts_complete = true;
@@ -290,7 +302,7 @@ impl Authentication {
             tracing::warn!(error = %error, "account source discovery will retry");
         }
         match self
-            .reconcile_session_audit(cells, &mut scan.sessions, 4)
+            .reconcile_session_audit(cells, &mut scan.sessions, 3)
             .await
         {
             Ok(sessions) => {
@@ -312,7 +324,7 @@ impl Authentication {
         .enumerate()
         {
             match self
-                .reconcile_credentials(cells, family, &mut scan.credentials[position], 4)
+                .reconcile_credentials(cells, family, &mut scan.credentials[position], 3)
                 .await
             {
                 Ok(result) => {
@@ -327,9 +339,22 @@ impl Authentication {
                 }
             }
         }
+        match self.reconcile_flows(cells, &mut scan.flows, 3).await {
+            Ok(result) => {
+                progress.attempted += result.attempted;
+                progress.acknowledged += result.acknowledged;
+                progress.failed += result.failed;
+                scan.flows_complete |= result.sweep_complete;
+            }
+            Err(error) => {
+                progress.failed += 1;
+                tracing::warn!(error=%error,"login attempt source discovery will retry");
+            }
+        }
         progress.sweep_complete = scan.accounts_complete
             && scan.sessions_complete
-            && scan.credentials_complete.iter().all(|complete| *complete);
+            && scan.credentials_complete.iter().all(|complete| *complete)
+            && scan.flows_complete;
         if progress.sweep_complete {
             // Reset every cursor together so a subsequent idle sweep cannot
             // count a previous partial tail as complete source coverage.

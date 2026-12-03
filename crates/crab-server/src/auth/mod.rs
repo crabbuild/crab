@@ -6,6 +6,7 @@ mod accounts;
 pub(crate) mod automation;
 mod backchannel_logout;
 pub(crate) mod deploy_tokens;
+mod flows;
 mod git_tokens;
 mod http;
 pub(crate) mod personal_tokens;
@@ -255,6 +256,7 @@ struct AuthState {
     account_audit_scan: Arc<Mutex<accounts::AccountAuditScan>>,
     account_audit_preparation_scan: Arc<Mutex<accounts::AccountAuditScan>>,
     credential_preparation_scan: Arc<Mutex<account_credentials::preparation::Scan>>,
+    flow_preparation_scan: Arc<Mutex<flows::Scan>>,
     pending_checks: Arc<Mutex<HashMap<Key, futures_util::future::WeakShared<SessionCheck>>>>,
 }
 
@@ -271,17 +273,6 @@ struct VerifiedSession {
 }
 
 type SessionCheck = futures_util::future::BoxFuture<'static, Option<Arc<VerifiedSession>>>;
-
-#[derive(Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-struct StoredFlow {
-    provider: AuthProvider,
-    nonce: String,
-    verifier: String,
-    return_to: String,
-    expires_at: u64,
-    consumed: bool,
-}
 
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -368,6 +359,7 @@ impl Authentication {
             account_audit_preparation_scan: Arc::default(),
             pending_checks: Arc::default(),
             credential_preparation_scan: Arc::default(),
+            flow_preparation_scan: Arc::default(),
         };
         let secret = config
             .client_secret_file

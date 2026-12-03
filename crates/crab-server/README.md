@@ -669,7 +669,13 @@ unbound until a future qualified mutation binds the same object. Serving reads
 accept only AccountV3, MarkerV2 and the new static session/Git formats; they do
 not migrate legacy records. New session/Git issuance and provider logout effects
 require completed source preparation. The same command explicitly prepares sessions, Git
-children and provider replay records in bounded resumable frames. Preparation
+children, provider replay records and FlowV2 attempts in bounded resumable frames.
+This upgrade retires outstanding legacy login attempts without historical events;
+users start a fresh sign-in. Existing prepared sessions remain unchanged. Remove
+bucket lifecycle expiry from `flows/` before enabling the new producer. Claimed
+attempts discard their persisted nonce/verifier; terminal source/outbox records
+remain until exact acknowledgement and canonical cleanup. No state key is added
+to the existing loopback browser-login contract. Preparation
 retains valid old parent/marker authority and does not reactivate orphan children.
 
 Operator hold and managed lifecycle changes retain compact security events in the
@@ -686,8 +692,12 @@ to a subsequent export. The scope covers account changes, session activation/rev
 batch fences, and identity-session fences from verified provider logout.
 Git issuance records the exact repository UUID/access/close-issue scope, using
 opaque credential/sign-in IDs. PAT/S3 issue and revoke events use their own
-credential authority revisions. Rejected sign-in and deploy-token events remain
-separate work. Provider/process qualification of the
+credential authority revisions. Admitted browser-bound login attempts record a
+single known pre-admission rejection, with configured issuer, an opaque attempt ID
+and fixed stage/outcome only. Unknown/unbound/replayed callbacks have bounded
+counter telemetry, never an invented claimed identity. Once session admission
+begins, an interrupted result is not reported as rejection. Deploy-token events
+remain separate work. Provider/process qualification of the
 new credential formats is still required. For authenticated native/team/container
 installs, run both commands before public ingress and run `team-preflight` to
 verify sink/source readiness. Container entrypoint does not migrate authentication

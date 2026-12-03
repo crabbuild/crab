@@ -165,7 +165,7 @@ mod tests {
             let event = audit::Event {
                 format: 1,
                 source: audit::Source::Account,
-                target: target.clone(),
+                target: Some(target.clone()),
                 delta: audit::Delta {
                     id: uuid::Uuid::new_v4(),
                     occurred_at_ms: 1000,

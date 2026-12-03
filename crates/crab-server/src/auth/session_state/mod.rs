@@ -88,7 +88,7 @@ impl IdentitySessionMarker {
         Event {
             format: 1,
             source: Source::Session,
-            target: self.target(),
+            target: Some(self.target()),
             delta,
         }
     }

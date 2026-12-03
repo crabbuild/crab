@@ -51,6 +51,50 @@ fn csv_cell(value: &str) -> String {
     let escaped = value.replace('"', "\"\"");
     format!("\"{}{escaped}\"", if formula { "'" } else { "" })
 }
+fn csv_entry(entry: &Value) -> Result<String> {
+    let event = &entry["event"];
+    let delta = &event["delta"];
+    // Anonymous admitted Flow failures have no verified identity.
+    // Preserve empty identity cells rather than fabricating a subject.
+    let (issuer, subject) =
+        if event.get("target") == Some(&Value::Null) && event["source"] == "flow" {
+            ("", "")
+        } else {
+            (
+                event["target"]["issuer"]
+                    .as_str()
+                    .ok_or(Error::Config("Security audit export identity is invalid"))?,
+                event["target"]["subject"]
+                    .as_str()
+                    .ok_or(Error::Config("Security audit export identity is invalid"))?,
+            )
+        };
+    let cells = [
+        entry["sequence"].to_string(),
+        entry["recorded_at_ms"].to_string(),
+        delta["id"]
+            .as_str()
+            .ok_or(Error::Config("Security audit export identity is invalid"))?
+            .to_owned(),
+        event["source"]
+            .as_str()
+            .ok_or(Error::Config("Security audit export source is invalid"))?
+            .to_owned(),
+        issuer.to_owned(),
+        subject.to_owned(),
+        serde_json::to_string(&delta["initiator"])?,
+        serde_json::to_string(&delta["change"])?,
+        delta["previous_revision"].to_string(),
+        delta["revision"].to_string(),
+    ];
+    let line = cells
+        .iter()
+        .map(|value| csv_cell(value))
+        .collect::<Vec<_>>()
+        .join(",");
+    Ok(line)
+}
+
 pub(super) async fn export(
     config: &Config,
     issuer: Option<String>,
@@ -105,38 +149,7 @@ pub(super) async fn export(
             .ok_or(Error::Config("Security audit export entries are invalid"))?;
         for entry in entries {
             if csv {
-                let event = &entry["event"];
-                let delta = &event["delta"];
-                let cells = [
-                    entry["sequence"].to_string(),
-                    entry["recorded_at_ms"].to_string(),
-                    delta["id"]
-                        .as_str()
-                        .ok_or(Error::Config("Security audit export identity is invalid"))?
-                        .to_owned(),
-                    event["source"]
-                        .as_str()
-                        .ok_or(Error::Config("Security audit export source is invalid"))?
-                        .to_owned(),
-                    event["target"]["issuer"]
-                        .as_str()
-                        .ok_or(Error::Config("Security audit export identity is invalid"))?
-                        .to_owned(),
-                    event["target"]["subject"]
-                        .as_str()
-                        .ok_or(Error::Config("Security audit export identity is invalid"))?
-                        .to_owned(),
-                    serde_json::to_string(&delta["initiator"])?,
-                    serde_json::to_string(&delta["change"])?,
-                    delta["previous_revision"].to_string(),
-                    delta["revision"].to_string(),
-                ];
-                let line = cells
-                    .iter()
-                    .map(|value| csv_cell(value))
-                    .collect::<Vec<_>>()
-                    .join(",");
-                writeln!(output, "{line}")?;
+                writeln!(output, "{}", csv_entry(entry)?)?;
             } else {
                 if !first {
                     write!(output, ",")?;
@@ -174,6 +187,24 @@ pub(super) async fn export(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn anonymous_flow_csv_has_blank_identity_cells_and_preserves_formula_protection() {
+        let entry = json!({"sequence":1,"recorded_at_ms":2,"event":{"source":"flow","target":null,"delta":{"id":"opaque-attempt-event","previous_revision":1,"revision":2,"initiator":{"kind":"sign_in"},"change":{"kind":"sign_in_rejected","issuer":"https://issuer.example"}}}});
+        let line = csv_entry(&entry).unwrap();
+        assert!(line.contains("\"flow\",\"\",\"\","));
+        assert!(!line.contains("subject"));
+        let mut malformed = entry.clone();
+        malformed["event"]["source"] = json!("account");
+        assert!(csv_entry(&malformed).is_err());
+        let mut attributed = entry;
+        attributed["event"]["source"] = json!("account");
+        attributed["event"]["target"] = json!({"issuer":"=cmd()","subject":"+1"});
+        assert!(
+            csv_entry(&attributed)
+                .unwrap()
+                .contains("\"'=cmd()\",\"'+1\"")
+        );
+    }
     #[test]
     fn csv_identities_cannot_be_spreadsheet_formulas() {
         for value in [

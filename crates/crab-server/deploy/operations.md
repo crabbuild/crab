@@ -126,10 +126,12 @@ The identity-session index is mandatory. Sessions without a matching marker are
 rejected; the server neither repairs old records nor scans the entire session
 namespace during revocation.
 
-Scope one-day expiration only to `flows/` and `preflight/` beneath
-`.crab/http-server/v1/auth/`. Remove lifecycle expiration from `git-tokens/`,
+Scope one-day expiration only to `preflight/` beneath
+`.crab/http-server/v1/auth/`. Remove lifecycle expiration from `flows/`, `git-tokens/`,
 `identity-sessions/` and `sessions/` before admitting credentials: these objects
-retain source events and cleanup inventory until exact sink acknowledgement. Users
+retain source events and cleanup inventory until exact sink acknowledgement.
+The explicit accounts audit preparation retires legacy in-flight login attempts;
+start a fresh sign-in after upgrade. It preserves actual existing sessions. Users
 and groups under `auth/scim/` and suspension records under
 `.crab/http-server/v1/accounts/` are persistent.
 

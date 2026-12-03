@@ -2815,7 +2815,7 @@ material binding, current index membership/generation and account revision.
 These fences do not cancel already-admitted work atomically.
 
 `GET/POST /internal/accounts/security-audit` inspects/prepares AccountV3 plus
-MarkerV2/static session2/Git token3 and provider ReplayV2.
+MarkerV2/static session2/Git token3, provider ReplayV2 and FlowV2.
 Preparation is private, bounded and resumable after draining old writers. Only
 preparation decodes the legacy shape; opaque legacy identities remain unbound
 without an outbox until a future qualified CAS verifies the key and binds them.
@@ -2831,9 +2831,10 @@ Operator attribution uses only the verified management client-certificate SHA256
 provisioning attribution refers to the event target's authenticated issuer.
 
 The envelope's typed `source` is `account`, `identity_sessions`, `session`,
-`personal_token`, or `s3_key`.
+`personal_token`, `s3_key`, or `flow`.
 Delta revisions belong respectively to account lifecycle, identity-session
-generation, sign-in marker authority, or individual credential authority; each
+generation, sign-in marker authority, individual credential authority, or Flow
+claim transitions; each
 is independent of the sink's recorded sequence.
 JSON and CSV exports include this source. The sink permanently binds opaque event
 UUID + canonical typed-body digest to a recorded sequence. Source removal requires exact UUID/digest acknowledgement in
@@ -7398,5 +7399,21 @@ clear; no stale worker can select a newer generation. A pending fence blocks new
 sign-ins, allowing repeated deliveries to record terminal Covered proof without
 an unbounded pending transition queue. Legacy incomplete deliveries remain
 uncertain and effect-free; verified redelivery cannot reconstruct their original
-selection boundary. Sign-in failures and provider delivery-attempt audit remain
-separate from these actual authority transitions.
+selection boundary. Admitted Flow failures are separate from these actual authority transitions.
+FlowV2 claims a browser-bound attempt once, strips durable nonce/verifier data,
+and records at most one known rejection before credential/session admission.
+The event has `target:null`, configured issuer, opaque attempt UUID and fixed
+stage/outcome; it contains no unverified subject or provider/query/error payload.
+A callback must commit its original claim's one-way `admitting` transition before
+email/session effects. Unknown outcomes beyond that boundary remain uncertain;
+no callback exchange is retried or rejection fabricated. Existing Browser session
+revocation attribution, including replacement sign-in, is unchanged.
+Private unfiltered JSON/CSV exports include anonymous Flow events. Exact identity
+filters exclude them while advancing every scanned sequence; CSV leaves identity
+columns blank. Existing identity event bytes/digests and the BLOB sink schema are
+unchanged. Five source families receive three visits each per fair delivery frame
+(at most15). Explicit stopped-writer preparation retires legacy login attempts
+without inventing historical failures and requires fresh sign-in; actual existing
+sessions remain intact. Remove lifecycle expiry from `flows/`; source/outbox state
+cannot be collected before exact acknowledgement. Provider delivery-attempt audit
+and deploy-token producers remain separate work.

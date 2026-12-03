@@ -326,7 +326,8 @@ async fn exhaustive_discovery_advances_past_failed_objects_to_unregistered_subje
         if progress.sweep_complete {
             break;
         }
-        assert!(frames < 10);
+        // Thirty-two account rows, three visits per coordinator frame.
+        assert!(frames < 12);
     }
     let status = node
         .client

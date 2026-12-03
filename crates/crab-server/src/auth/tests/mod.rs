@@ -110,6 +110,7 @@ pub(in crate::auth) fn unprepared_auth(store: Store) -> Authentication {
             account_audit_preparation_scan: Arc::default(),
             pending_checks: Arc::default(),
             credential_preparation_scan: Arc::default(),
+            flow_preparation_scan: Arc::default(),
         },
         cursor_key: [7; 32],
         webhook_key: None,
@@ -308,7 +309,7 @@ async fn shared_state_crosses_replica_boundaries_and_consumes_flows_once() {
         .await
         .unwrap();
     assert_eq!(
-        second.take_flow(flow_key).await.unwrap().return_to,
+        second.take_flow(flow_key).await.unwrap().flow.return_to,
         "/team/private"
     );
     assert!(matches!(

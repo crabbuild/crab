@@ -1,14 +1,11 @@
 use super::{
-    AuthError, AuthState, Authentication, Flow, GROUP_SESSION_LIFETIME, IdentitySessionMarker, Key,
-    Session, StoredFlow, StoredSession, VerifiedSession, hex_key, now_epoch,
-    principal::group_access,
+    AuthError, AuthState, Authentication, GROUP_SESSION_LIFETIME, IdentitySessionMarker, Key,
+    Session, StoredSession, VerifiedSession, hex_key, now_epoch, principal::group_access,
 };
 use crate::RepositoryGroup;
-use bytes::Bytes;
 use crab_storage::StorageError;
 use futures_util::{FutureExt, StreamExt, future::Shared};
 use object_store::path::Path as ObjectPath;
-use openidconnect::{Nonce, PkceCodeVerifier};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -100,60 +97,6 @@ impl Authentication {
             }
         }
         Ok(None)
-    }
-
-    pub(super) async fn store_flow(&self, state_key: Key, flow: Flow) -> Result<(), AuthError> {
-        let state = &self.state;
-        let record = StoredFlow {
-            provider: flow.provider,
-            nonce: flow.nonce.secret().clone(),
-            verifier: flow.verifier.secret().clone(),
-            return_to: flow.return_to,
-            expires_at: flow.expires_at,
-            consumed: false,
-        };
-        state
-            .store
-            .create_strict(
-                &state.path("flows", &state_key),
-                Bytes::from(serde_json::to_vec(&record)?),
-            )
-            .await?;
-        Ok(())
-    }
-
-    pub(super) async fn take_flow(&self, state_key: Key) -> Result<Flow, AuthError> {
-        let state = &self.state;
-        let path = state.path("flows", &state_key);
-        let (body, etag) = state
-            .store
-            .get_with_etag_bounded(&path, 64 * 1024)
-            .await
-            .map_err(|error| match error {
-                StorageError::NotFound { .. } => AuthError::Invalid,
-                other => AuthError::Storage(other),
-            })?;
-        let mut record: StoredFlow = serde_json::from_slice(&body)?;
-        if record.consumed || record.expires_at <= now_epoch()? {
-            let _ = state.store.delete(&path).await;
-            return Err(AuthError::Invalid);
-        }
-        record.consumed = true;
-        state
-            .store
-            .update(&path, Bytes::from(serde_json::to_vec(&record)?), etag)
-            .await
-            .map_err(|error| match error {
-                StorageError::StateConflict { .. } => AuthError::Invalid,
-                other => AuthError::Storage(other),
-            })?;
-        Ok(Flow {
-            provider: record.provider,
-            nonce: Nonce::new(record.nonce),
-            verifier: PkceCodeVerifier::new(record.verifier),
-            return_to: record.return_to,
-            expires_at: record.expires_at,
-        })
     }
 
     pub(super) async fn load_session(&self, session_key: Key) -> Option<Arc<Session>> {

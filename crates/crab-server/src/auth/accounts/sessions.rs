@@ -38,7 +38,7 @@ impl FenceIntent {
         let event = Event {
             format: 1,
             source: Source::IdentitySessions,
-            target: target.clone(),
+            target: Some(target.clone()),
             delta: delta.clone(),
         };
         Ok(Self {
@@ -61,7 +61,7 @@ impl FenceIntent {
         let event = Event {
             format: 1,
             source: Source::IdentitySessions,
-            target: self.target.clone(),
+            target: Some(self.target.clone()),
             delta: self.delta.clone(),
         };
         if event.digest().map_err(|_| AuthError::Invalid)? != self.digest {
@@ -178,7 +178,7 @@ pub(super) fn reserve_negatives(record: &AccountRecord) -> Result<(), AuthError>
         let event = Event {
             format: 1,
             source,
-            target: target.clone(),
+            target: Some(target.clone()),
             delta: delta.clone(),
         };
         let digest = event.digest().map_err(|_| AuthError::Invalid)?;

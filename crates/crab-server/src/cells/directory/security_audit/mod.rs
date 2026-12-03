@@ -30,6 +30,12 @@ pub(crate) enum Initiator {
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum Change {
+    SignInRejected {
+        issuer: String,
+        attempt_id: Uuid,
+        stage: SignInStage,
+        outcome: SignInOutcome,
+    },
     CredentialIssued {
         credential_id: Uuid,
         account_revision: u64,
@@ -75,6 +81,22 @@ pub(crate) enum Change {
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
+pub(crate) enum SignInStage {
+    Request,
+    Discovery,
+    Exchange,
+    Verification,
+    Profile,
+}
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum SignInOutcome {
+    Rejected,
+    Unavailable,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
 pub(crate) enum CredentialRevocation {
     Explicit,
     AccountChanged,
@@ -97,6 +119,7 @@ pub(crate) struct Delta {
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Source {
+    Flow,
     Account,
     IdentitySessions,
     Session,
@@ -109,14 +132,34 @@ pub(crate) enum Source {
 pub(crate) struct Event {
     pub(crate) format: u32,
     pub(crate) source: Source,
-    pub(crate) target: IdentityKey,
+    pub(crate) target: Option<IdentityKey>,
     pub(crate) delta: Delta,
 }
 impl Event {
     pub(crate) fn bytes(&self) -> Result<Vec<u8>> {
-        self.target.validate()?;
+        match (self.source, &self.target) {
+            (Source::Flow, None) => (),
+            (Source::Flow, Some(_)) | (_, None) => {
+                return Err(Error::Invalid(
+                    "security audit target does not match its source",
+                ));
+            }
+            (_, Some(target)) => target.validate()?,
+        }
         let d = &self.delta;
         let valid_change = match (self.source, &d.initiator, &d.change) {
+            (
+                Source::Flow,
+                Initiator::SignIn,
+                Change::SignInRejected {
+                    issuer, attempt_id, ..
+                },
+            ) => {
+                !attempt_id.is_nil()
+                    && !issuer.is_empty()
+                    && issuer.chars().count() <= 4096
+                    && !issuer.chars().any(char::is_control)
+            }
             (
                 source @ (Source::PersonalToken | Source::S3Key),
                 Initiator::Browser { sign_in_id },
@@ -479,7 +522,7 @@ impl Read for Export {
                 .filter
                 .target
                 .as_ref()
-                .is_none_or(|target| *target == event.target)
+                .is_none_or(|target| event.target.as_ref() == Some(target))
             {
                 entries.push(Entry {
                     sequence: scanned,

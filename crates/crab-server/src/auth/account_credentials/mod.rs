@@ -321,7 +321,7 @@ impl Primary {
         audit::Event {
             format: 1,
             source: self.family.source(),
-            target: self.target.clone(),
+            target: Some(self.target.clone()),
             delta,
         }
     }

@@ -63,6 +63,10 @@ impl AccountRecord {
             || self.revision == 0 && self.outbox.iter().any(|v| v.source == Source::Account)
             || self.outbox.len() > 4
             || self
+                .outbox
+                .iter()
+                .any(|event| !matches!(event.source, Source::Account | Source::IdentitySessions))
+            || self
                 .managed
                 .is_some_and(|v| v.id.is_nil() || v.version == 0)
             || self.target.is_none()
@@ -204,7 +208,7 @@ impl AccountRecord {
         let event = Event {
             format: 1,
             source: Source::Account,
-            target: target.clone(),
+            target: Some(target.clone()),
             delta: delta.clone(),
         };
         let digest = event.digest().map_err(|_| AuthError::Invalid)?;
@@ -222,7 +226,7 @@ impl PendingEvent {
         Event {
             format: 1,
             source: self.source,
-            target: target.clone(),
+            target: Some(target.clone()),
             delta: self.delta.clone(),
         }
     }
