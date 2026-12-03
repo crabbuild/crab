@@ -6,7 +6,9 @@ import {
   FolderKanbanIcon,
   PlusIcon,
   ListTreeIcon,
+  SettingsIcon,
 } from "lucide-react";
+import { ProjectIcon } from "@primer/octicons-react";
 import { endpoint, useRequest, type Repository } from "@/lib/api";
 import { Result } from "@/components/request/result";
 import { Link } from "@/components/navigation/link";
@@ -60,16 +62,32 @@ export function DiscussionProjects({
   return (
     <section className="discussion-projects metadata-section">
       <header>
-        <strong>Projects</strong>
-        {resource.data?.can_manage && !repo.archived && (
+        {resource.data?.can_manage && !repo.archived ? (
           <Button
-            size="icon-sm"
+            size="lg"
             variant="ghost"
+            className="w-full justify-between"
             aria-label="Add to a project"
             onClick={() => setOpen(true)}
           >
-            <PlusIcon />
+            <span className="inline-flex items-center gap-2">
+              <ProjectIcon
+                className="text-muted-foreground"
+                aria-hidden="true"
+              />
+              Projects
+            </span>
+            <SettingsIcon data-icon="inline-end" />
           </Button>
+        ) : (
+          <strong className="inline-flex items-center gap-2">
+            <ProjectIcon
+              size={16}
+              className="shrink-0 text-muted-foreground"
+              aria-hidden="true"
+            />
+            Projects
+          </strong>
         )}
       </header>
       <Result state={resource} timingLabel="Discussion projects">

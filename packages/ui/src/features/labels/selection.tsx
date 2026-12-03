@@ -1,5 +1,6 @@
 import { useId, useRef, useState } from "react";
-import { TagIcon, XIcon } from "lucide-react";
+import { TagIcon } from "@primer/octicons-react";
+import { SettingsIcon, XIcon } from "lucide-react";
 import { useMutation } from "@/components/discussion/mutations";
 import { SelectionReview } from "@/components/discussion/selection-review";
 import { Link } from "@/components/navigation/link";
@@ -107,11 +108,16 @@ export function LabelPicker({
       <PopoverTrigger asChild>
         <Button
           variant="ghost"
-          size="icon-sm"
+          size="lg"
+          className="w-full justify-between"
           aria-label="Edit labels"
           disabled={mutation.pending}
         >
-          <TagIcon />
+          <span className="inline-flex items-center gap-2">
+            <TagIcon className="text-muted-foreground" aria-hidden="true" />
+            Labels
+          </span>
+          <SettingsIcon data-icon="inline-end" />
         </Button>
       </PopoverTrigger>
       {/* A fresh focus scope prevents closing animations from stealing focus on reopen. */}

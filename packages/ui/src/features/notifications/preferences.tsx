@@ -94,7 +94,13 @@ export function DiscussionWatch({
   return (
     <section className="metadata-section">
       <header>
-        <strong>Notifications</strong>
+        <strong className="inline-flex items-center gap-2">
+          <BellIcon
+            className="size-4 shrink-0 text-muted-foreground"
+            aria-hidden="true"
+          />
+          Notifications
+        </strong>
       </header>
       <DiscussionWatchButton repo={repo} csrf={csrf} subject={subject} />
     </section>

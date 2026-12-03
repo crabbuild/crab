@@ -252,7 +252,8 @@ async function fixture(page: Page, withTeam = false) {
     if (
       path.endsWith("/comments") ||
       path.endsWith("/reviews") ||
-      path.endsWith("/activity")
+      path.endsWith("/activity") ||
+      path.endsWith("/threads")
     )
       return route.fulfill({ json: { items: [], next: null } });
     if (path.endsWith("/links"))
