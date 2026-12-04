@@ -1,3 +1,4 @@
+import { useForkCommands } from "./fork-commands";
 import { SyncIcon } from "@primer/octicons-react";
 import { useState } from "react";
 import { Button } from "@/components/ui/button";
@@ -8,12 +9,7 @@ import {
   PopoverTrigger,
 } from "@/components/ui/popover";
 import { Spinner } from "@/components/ui/spinner";
-import {
-  endpoint,
-  updateForkBranch,
-  useRequest,
-  type Repository,
-} from "@/lib/api";
+import { endpoint, useRequest, type Repository } from "@/lib/api";
 
 const statusText = {
   behind: "This branch is behind upstream and can be updated.",
@@ -30,24 +26,25 @@ interface Comparison {
   branch: string;
   fork_oid: string | null;
   upstream_oid: string | null;
+  upstream_repository_id: string;
 }
 
 export function ForkSync({
   repo,
   branch,
-  csrf,
   onUpdated,
 }: {
   repo: Repository;
   branch: string;
-  csrf: string;
   onUpdated: () => void;
 }) {
+  const commands = useForkCommands();
   const [open, setOpen] = useState(false);
   const [updating, setUpdating] = useState(false);
   const [error, setError] = useState<string>();
   const comparison = useRequest<Comparison>(
     open ? endpoint(repo, "fork-sync", { branch }) : null,
+    repo.id,
   );
 
   async function update() {
@@ -62,25 +59,24 @@ export function ForkSync({
     setUpdating(true);
     setError(undefined);
     try {
-      await updateForkBranch(
-        repo,
-        {
-          branch: preview.branch,
-          fork_oid: preview.fork_oid,
-          upstream_oid: preview.upstream_oid,
-        },
-        csrf,
-      );
+      const saved = await commands.submit(repo, {
+        branch: preview.branch,
+        fork_oid: preview.fork_oid,
+        upstream_oid: preview.upstream_oid,
+        upstream_repository_id: preview.upstream_repository_id,
+      });
+      if (!saved) return;
       setOpen(false);
       onUpdated();
     } catch (failure) {
+      if (!commands.current()) return;
       setError(
         failure instanceof Error
           ? failure.message
           : "Could not update the branch",
       );
     } finally {
-      setUpdating(false);
+      if (commands.current()) setUpdating(false);
     }
   }
 
@@ -124,7 +120,7 @@ export function ForkSync({
                 </p>
                 <Button
                   size="sm"
-                  disabled={updating}
+                  disabled={updating || commands.locked}
                   onClick={() => void update()}
                 >
                   {updating ? "Updating…" : "Update branch"}
@@ -133,13 +129,13 @@ export function ForkSync({
             )}
           </>
         )}
-        {(error || comparison.error) && (
+        {(error || commands.error || comparison.error) && (
           <>
-            <p role="alert">{error ?? comparison.error}</p>
+            <p role="alert">{error ?? commands.error ?? comparison.error}</p>
             <Button
               variant="outline"
               size="sm"
-              disabled={updating}
+              disabled={updating || commands.locked}
               onClick={refresh}
             >
               Refresh comparison

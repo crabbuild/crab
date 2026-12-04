@@ -1,6 +1,6 @@
 mod authority;
 mod git;
-mod jobs;
+pub(crate) mod jobs;
 mod lfs;
 pub(crate) mod mirror;
 mod native;
@@ -34,6 +34,8 @@ use crate::{
     Config, app, auth::Principal, cells::organization::properties::PropertyValue,
     repository::Repository, server::Server,
 };
+
+const NATIVE_POINTER_MESSAGE: &str = "The source history contains managed Crab pointer files. External Git imports cannot copy their backing content; use a Crab-native fork with verified backing content.";
 
 #[derive(Clone)]
 pub(crate) struct ImportContext {
@@ -70,24 +72,6 @@ impl ImportContext {
             admission: jobs::Admission::default(),
             importing: Arc::default(),
         }
-    }
-
-    fn begin_repository(
-        &self,
-        repository: Arc<Repository>,
-        writer: Arc<jobs::Writer>,
-        snapshot: jobs::Snapshot,
-        organization: Option<OrganizationDestination>,
-        fork: Option<Arc<ForkSource>>,
-    ) -> ImportGuard {
-        self.register(InternalGit::Receive(Arc::new(ReceiveGrant {
-            route: repository_route(&repository),
-            repository,
-            writer,
-            snapshot,
-            organization,
-            fork,
-        })))
     }
 
     /// Whether a stored source still normalizes to itself under the current allowlist.
@@ -215,6 +199,10 @@ impl InternalGit {
 }
 
 pub(crate) struct FetchGrant {
+    capture: Arc<(
+        crab_read::capsule_protocol::CapsuleRepositoryView,
+        crab_remote_git::RemoteGitRepository,
+    )>,
     route: String,
     writer: Arc<jobs::Writer>,
     fork: Arc<ForkSource>,
@@ -222,6 +210,15 @@ pub(crate) struct FetchGrant {
 }
 
 impl FetchGrant {
+    pub(crate) fn capture(
+        &self,
+    ) -> (
+        crab_read::capsule_protocol::CapsuleRepositoryView,
+        crab_remote_git::RemoteGitRepository,
+    ) {
+        (self.capture.0.clone(), self.capture.1.clone())
+    }
+
     async fn principal(&self, server: &Server) -> Result<Principal, ImportError> {
         self.writer.verify().await?;
         if let Some(owner) = self.destination {
@@ -244,6 +241,7 @@ fn repository_route(repository: &Repository) -> String {
 }
 
 pub(crate) struct ReceiveGrant {
+    pub(crate) source_view: Option<(Uuid, crab_read::capsule_protocol::CapsuleRepositoryView)>,
     pub(crate) repository: Arc<Repository>,
     writer: Arc<jobs::Writer>,
     snapshot: jobs::Snapshot,
@@ -253,6 +251,25 @@ pub(crate) struct ReceiveGrant {
 }
 
 impl ReceiveGrant {
+    fn new(
+        repository: Arc<Repository>,
+        writer: Arc<jobs::Writer>,
+        snapshot: jobs::Snapshot,
+        organization: Option<OrganizationDestination>,
+        fork: Option<Arc<ForkSource>>,
+        source_view: Option<(Uuid, crab_read::capsule_protocol::CapsuleRepositoryView)>,
+    ) -> Self {
+        Self {
+            route: repository_route(&repository),
+            repository,
+            writer,
+            snapshot,
+            organization,
+            fork,
+            source_view,
+        }
+    }
+
     fn accepts(&self, method: &axum::http::Method, uri: &axum::http::Uri) -> bool {
         let tail = uri.path().strip_prefix(&self.route);
         matches!(
@@ -360,7 +377,7 @@ impl Drop for ImportGuard {
 }
 
 #[derive(Debug, thiserror::Error)]
-enum ImportError {
+pub(crate) enum ImportError {
     #[error("invalid request: {0}")]
     Invalid(&'static str),
     #[error("the import service is unavailable")]
@@ -387,6 +404,10 @@ enum ImportError {
     SubmissionConflict,
     #[error("the Git source no longer matches the pinned snapshot")]
     SourceChanged,
+    #[error(
+        "the original import has no complete saved ref snapshot; offline operator recovery is required"
+    )]
+    LegacySnapshotUnavailable,
     #[error("the import destination no longer matches the reserved repository")]
     DestinationChanged,
     #[error("the import worker lost its durable lease")]
@@ -401,6 +422,8 @@ enum ImportError {
     Timeout,
     #[error("git command failed: {0}")]
     Git(String),
+    #[error("the Git source contains native Crab pointer blob {0}")]
+    NativePointer(gix_hash::ObjectId),
     #[error("repository setup failed")]
     Setup(#[source] crate::Error),
     #[error("repository catalog failed")]
@@ -413,6 +436,8 @@ enum ImportError {
     History(#[from] crab_git::import_graph::ImportGraphError),
     #[error("staged Git pack storage failed")]
     Stage(#[source] crab_storage::StorageError),
+    #[error("repository storage format must be upgraded before import publication")]
+    RepositoryFormat(#[source] crab_metadata::error::MetadataError),
     #[error("import publication failed")]
     Publication(#[source] Box<dyn std::error::Error + Send + Sync>),
     #[error("fetched Git history failed receive validation")]
@@ -421,7 +446,12 @@ enum ImportError {
 
 impl From<crab_metadata::error::MetadataError> for ImportError {
     fn from(error: crab_metadata::error::MetadataError) -> Self {
-        Self::Publication(Box::new(error))
+        match error {
+            error @ crab_metadata::error::MetadataError::RepositoryFormatUpgradeRequired {
+                ..
+            } => Self::RepositoryFormat(error),
+            error => Self::Publication(Box::new(error)),
+        }
     }
 }
 
@@ -503,6 +533,11 @@ impl IntoResponse for ImportError {
                 "import_submission_conflict",
                 "This import request ID belongs to a different submission",
             ),
+            Self::LegacySnapshotUnavailable => (
+                StatusCode::CONFLICT,
+                "legacy_snapshot_unavailable",
+                "The original import has no complete saved ref snapshot. Ask an operator to inspect offline recovery; its evidence is retained.",
+            ),
             Self::SourceChanged | Self::DestinationChanged | Self::LeaseLost => (
                 StatusCode::CONFLICT,
                 "import_conflict",
@@ -524,6 +559,16 @@ impl IntoResponse for ImportError {
                 StatusCode::BAD_GATEWAY,
                 "git_source_unavailable",
                 "The Git source could not be cloned or published; verify the URL, access, token, and server capacity",
+            ),
+            Self::RepositoryFormat(_) => (
+                StatusCode::CONFLICT,
+                "repository_format_upgrade_required",
+                "An operator must upgrade repository storage before this import can resume",
+            ),
+            Self::NativePointer(_) => (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "git_source_native_pointer",
+                NATIVE_POINTER_MESSAGE,
             ),
             Self::Pack(_) | Self::History(_) | Self::Validation(_) => (
                 StatusCode::BAD_GATEWAY,
@@ -754,7 +799,7 @@ async fn submit(
     }
     let catalog = server.catalog().ok_or(ImportError::Unavailable)?;
     account.namespace(&request.owner, request.visibility)?;
-    let jobs = account.jobs(catalog.root());
+    let jobs = account.jobs(&catalog);
     if let Some(status) = jobs.replay(id, &request).await? {
         account.check_viewer(server).await?;
         return Ok((StatusCode::ACCEPTED, Json(status)));
@@ -813,7 +858,7 @@ async fn resume(
     let id = path.id.ok_or(ImportError::NotFound)?;
     let Json(ResumeRequest { token }) =
         body.map_err(|_| ImportError::Invalid("invalid resume request"))?;
-    let jobs = account.jobs(catalog.root());
+    let jobs = account.jobs(&catalog);
     let (status, request) = jobs
         .resume_request(id, token, &context.allowed_hosts)
         .await?;
@@ -879,7 +924,7 @@ async fn status(
     let catalog = server.catalog().ok_or(ImportError::Unavailable)?;
     let account = ImportAccount::resolve(&server, &principal, path.organization).await?;
     let id = path.id.ok_or(ImportError::NotFound)?;
-    let status = account.jobs(catalog.root()).status(id).await?;
+    let status = account.jobs(&catalog).status(id).await?;
     account.check_viewer(&server).await?;
     require_job_source(&server, &account, &status).await?;
     app::account(&principal).map_err(|_| ImportError::NotFound)?;

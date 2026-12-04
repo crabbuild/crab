@@ -197,8 +197,76 @@ async fn browser_release_publishes_and_recovers_native_git_tags() {
     );
     assert!(created.1["assets"].as_array().unwrap().is_empty());
 
+    let old_query = h
+        .http
+        .post(format!(
+            "{}{RELEASES}/1/assets?request_id={}&name=old-tab.bin&version=1",
+            h.origin,
+            uuid::Uuid::now_v7()
+        ))
+        .header(header::COOKIE, &alice)
+        .header(header::ORIGIN, &h.origin)
+        .header("x-csrf-token", csrf)
+        .header("x-crab-repository-id", repo.id.to_string())
+        .body("old browser bytes")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(old_query.status(), StatusCode::BAD_REQUEST);
+    assert!(
+        old_query.json::<Value>().await.unwrap()["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("Refresh this page")
+    );
+    assert_eq!(
+        h.json(&format!("{RELEASES}/1"), &alice).await["pending_assets"],
+        json!([])
+    );
+
+    // Bind declared bytes before any canonical object upload. A failed body
+    // leaves discoverable intent, which the existing DELETE can explicitly fence.
+    let mismatch_id = uuid::Uuid::now_v7();
+    let mismatched = h.http.post(format!("{}{RELEASES}/1/assets?request_id={mismatch_id}&name=unfinished.bin&version=1&size=18&sha256=b1fb5a929aa04a033823f4d88f3d5d046edb4cf775aaea7abff6970589c99f1a", h.origin))
+        .header(header::COOKIE, &alice).header(header::ORIGIN, &h.origin)
+        .header("x-csrf-token", csrf).header("x-crab-repository-id", h.server.repositories.values()[0].id.to_string())
+        .header(header::CONTENT_TYPE, "application/octet-stream").body("release asset bytes").send().await.unwrap();
+    assert_eq!(mismatched.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    let repo = &h.server.repositories.values()[0];
+    assert!(
+        repo.store
+            .list_prefix(&repo.layout.repo_path("release-assets/v1/sha256"))
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let workspace = h.json(&format!("{RELEASES}/1"), &alice).await;
+    assert_eq!(
+        workspace["pending_assets"],
+        json!([{"id":mismatch_id,"name":"unfinished.bin","expected_version":1}])
+    );
+    let cancelled = h
+        .write(
+            reqwest::Method::DELETE,
+            &format!("{RELEASES}/1/assets/{mismatch_id}"),
+            &alice,
+            json!({"version":1}),
+        )
+        .await;
+    assert_eq!(cancelled.status(), StatusCode::OK);
+    assert_eq!(cancelled.json::<Value>().await.unwrap()["version"], 1);
+    let terminal = h.http.post(format!("{}{RELEASES}/1/assets?request_id={mismatch_id}&name=unfinished.bin&version=1&size=18&sha256=b1fb5a929aa04a033823f4d88f3d5d046edb4cf775aaea7abff6970589c99f1a", h.origin))
+        .header(header::COOKIE, &alice).header(header::ORIGIN, &h.origin)
+        .header("x-csrf-token", csrf).header("x-crab-repository-id", repo.id.to_string())
+        .header(header::CONTENT_TYPE, "application/octet-stream").body("release asset bytes").send().await.unwrap();
+    assert_eq!(terminal.status(), StatusCode::GONE);
+    assert_eq!(
+        terminal.json::<Value>().await.unwrap()["error"]["code"],
+        "asset_request_retired"
+    );
+
     let asset_url = format!(
-        "{}{RELEASES}/1/assets?request_id=99999999-9999-4999-8999-999999999999&name=crab-linux.tar.gz&version=1",
+        "{}{RELEASES}/1/assets?request_id=99999999-9999-4999-8999-999999999999&name=crab-linux.tar.gz&version=1&size=19&sha256=b1fb5a929aa04a033823f4d88f3d5d046edb4cf775aaea7abff6970589c99f1a",
         h.origin
     );
     let asset = h
@@ -237,7 +305,14 @@ async fn browser_release_publishes_and_recovers_native_git_tags() {
             h.server.repositories.values()[0].id.to_string(),
         )
         .header(header::CONTENT_TYPE, "application/gzip")
-        .body("release asset bytes")
+        .header(
+            header::CONTENT_LENGTH,
+            (crate::server::MAX_RELEASE_ASSET_BYTES + 1).to_string(),
+        )
+        .body(reqwest::Body::wrap_stream(futures_util::stream::pending::<
+            Result<bytes::Bytes, std::io::Error>,
+        >()))
+        .timeout(std::time::Duration::from_secs(5))
         .send()
         .await
         .unwrap();
@@ -245,7 +320,7 @@ async fn browser_release_publishes_and_recovers_native_git_tags() {
     let duplicate = h
         .http
         .post(format!(
-            "{}{RELEASES}/1/assets?request_id=aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa&name=crab-linux.tar.gz&version=2",
+            "{}{RELEASES}/1/assets?request_id=aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa&name=crab-linux.tar.gz&version=2&size=11&sha256=a3ead5eedad5df82318c51685dbc1c147a36d1ff8584fc82de6b08d0bf63a795",
             h.origin
         ))
         .header(header::COOKIE, &alice)
@@ -557,7 +632,7 @@ async fn browser_release_publishes_and_recovers_native_git_tags() {
             .unwrap()
             .is_empty()
     );
-    crate::repository::settings::replace_lifecycle(&h.server, &repo, 0, true)
+    crate::repository::settings::replace_lifecycle(&h.server, repo, 0, true)
         .await
         .unwrap();
     assert_eq!(
@@ -593,7 +668,7 @@ async fn browser_release_publishes_and_recovers_native_git_tags() {
         delete_release(&h, &alice, csrf, 3, 1).await,
         StatusCode::FORBIDDEN
     );
-    crate::repository::settings::replace_lifecycle(&h.server, &repo, 1, false)
+    crate::repository::settings::replace_lifecycle(&h.server, repo, 1, false)
         .await
         .unwrap();
 
@@ -697,7 +772,7 @@ async fn browser_release_publishes_and_recovers_native_git_tags() {
         h.json(&format!("{RELEASES}?query=REVIEWED"), &bob).await["items"][0]["number"],
         4
     );
-    let cell = crate::app::repository_cell(&h.server, &repo).unwrap();
+    let cell = crate::app::repository_cell(&h.server, repo).unwrap();
     let pending = cell
         .client
         .query::<crate::cells::repository::collaboration::mentions::Pending>(&cell.target, None, ())
@@ -1037,5 +1112,110 @@ async fn native_browser_watches_releases_and_opens_the_published_version() {
             .contains("release_number=1")
     );
     drop(browser);
+    h.close().await;
+}
+
+#[tokio::test]
+async fn writer_workspace_refreshes_catalog_grant_before_disclosing_pending_requests() {
+    use crate::cells::repository::releases::{self, asset_state::Selector};
+    let h = Harness::new(false).await;
+    let cookie = h.login().await;
+    let repo = h
+        .server
+        .repositories
+        .get(&("team".into(), "private".into()))
+        .unwrap();
+    let auth = h.server.auth.as_ref().unwrap();
+    let mut headers = axum::http::HeaderMap::new();
+    headers.insert(header::COOKIE, cookie.parse().unwrap());
+    let raw = auth.principal(&headers).await;
+    let identity = raw.identity().unwrap();
+    let admitted = raw.with_membership(repo.id, &repo.config, auth.issuer(), None);
+    assert!(admitted.can_write(repo.id));
+    let cell = crate::app::repository_cell(&h.server, &repo).unwrap();
+    let create = releases::CreateReleaseInput {
+        submission_id: *uuid::Uuid::now_v7().as_bytes(),
+        author: (&identity).into(),
+        tag_name: "v-workspace".into(),
+        target_oid: "a".repeat(40),
+        title: "Workspace".into(),
+        body: String::new(),
+        prerelease: false,
+        draft: false,
+    };
+    cell.client
+        .command::<releases::CreateRelease>(
+            &cell.target,
+            crate::app::mutation_identity().unwrap(),
+            create,
+        )
+        .await
+        .unwrap();
+    cell.client
+        .command::<releases::CompleteReleasePublication>(
+            &cell.target,
+            crate::app::mutation_identity().unwrap(),
+            releases::CompleteReleasePublicationInput {
+                number: 1,
+                expected_version: 0,
+                tag_oid: "a".repeat(40),
+                publisher: (&identity).into(),
+            },
+        )
+        .await
+        .unwrap();
+    cell.client
+        .command::<releases::ReserveReleaseAsset>(
+            &cell.target,
+            crate::app::mutation_identity().unwrap(),
+            releases::ReserveReleaseAssetInput {
+                reservation: releases::ReleaseAssetReservation {
+                    release: 1,
+                    request_id: *uuid::Uuid::now_v7().as_bytes(),
+                    expected_version: 1,
+                    name: "private-pending.bin".into(),
+                    content_type: "application/octet-stream".into(),
+                    uploader: (&identity).into(),
+                    size: 0,
+                    sha256: [7; 32],
+                },
+            },
+        )
+        .await
+        .unwrap();
+    let catalog = h.server.catalog().unwrap();
+    let mut members = repo.config.members.clone();
+    for member in &mut members {
+        if member.subject == identity.subject {
+            member.access = crate::RepositoryAccess::Read;
+        }
+    }
+    catalog
+        .set_members("team", "private", members.clone(), true)
+        .await
+        .unwrap();
+    // This admitted object deliberately retains its old write snapshot. The
+    // private owner must resolve the changed durable authority itself.
+    assert!(admitted.can_write(repo.id));
+    let value = super::detail_view(&h.server, &repo, &admitted, Selector::Number(1))
+        .await
+        .unwrap();
+    assert!(value.get("pending_assets").is_none());
+    assert_eq!(value["number"], 1);
+    members.retain(|member| member.subject != identity.subject);
+    catalog
+        .set_members("team", "private", members, true)
+        .await
+        .unwrap();
+    assert!(matches!(
+        super::detail_view(
+            &h.server,
+            &repo,
+            &admitted,
+            Selector::Tag("v-workspace".into())
+        )
+        .await,
+        Err(crate::app::Error::NotFound)
+    ));
     h.close().await;
 }

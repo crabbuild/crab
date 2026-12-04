@@ -1,17 +1,12 @@
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 
-use super::{
-    AuthError, AuthState, Authentication, GitToken, Key, Principal, STATE_CAS_ATTEMPTS, Session,
-    StoredGitToken, StoredSession, key, now_epoch,
-};
+use super::{AuthError, Authentication, GitToken, Key, Principal, StoredGitToken, key, now_epoch};
 use crate::{RepositoryAccess, server::Server};
 use axum::{
     Extension, Json,
     extract::State,
     http::{HeaderMap, StatusCode, header},
 };
-use bytes::Bytes;
-use crab_storage::StorageError;
 use openidconnect::CsrfToken;
 use serde::Deserialize;
 use serde_json::json;
@@ -135,6 +130,9 @@ impl Authentication {
     }
 
     pub(super) async fn load_git_token(&self, token_key: Key) -> Option<Arc<GitToken>> {
+        // Snapshot enrollment before provider I/O. A local fence invalidates a
+        // loader even if its old authority reply arrives after cache revocation.
+        let capture = Arc::clone(&self.git_tokens.lock().await.capture);
         let state = &self.state;
         let body = state
             .store
@@ -143,19 +141,25 @@ impl Authentication {
             .ok()?
             .0;
         let record: StoredGitToken = serde_json::from_slice(&body).ok()?;
-        if record.format != 2 || record.repository_id.is_nil() {
+        if record.format != 3
+            || record.repository_id.is_nil()
+            || record.audit_id.is_nil()
+            || record.sign_in_id.is_nil()
+        {
             return None;
         }
         if record.expires_at <= now_epoch().ok()? {
-            let _ = state
-                .store
-                .delete(&state.path("git-tokens", &token_key))
-                .await;
             return None;
         }
         let session = self
-            .load_session_scoped(record.session_key, Some(token_key))
+            .load_session_scoped(
+                record.session_key,
+                Some((token_key, *blake3::hash(&body).as_bytes())),
+            )
             .await?;
+        if session.sign_in_id != record.sign_in_id || session.expires_at != record.expires_at {
+            return None;
+        }
         let token = Arc::new(GitToken {
             repository_id: record.repository_id,
             session,
@@ -169,8 +173,15 @@ impl Authentication {
             return None;
         }
         let mut tokens = self.git_tokens.lock().await;
-        tokens.retain(|_, token| token.active());
-        if let Some(cached) = tokens.get(&token_key) {
+        if !Arc::ptr_eq(&capture, &tokens.capture) {
+            return None;
+        }
+        // Only the cache owns these Arcs, with no Weak consumers. Reclaiming
+        // unused entries never strands a retained grant outside revocation.
+        tokens
+            .entries
+            .retain(|_, token| token.active() && Arc::strong_count(token) > 1);
+        if let Some(cached) = tokens.entries.get(&token_key) {
             if Arc::ptr_eq(&cached.session, &token.session)
                 && cached.repository_id == token.repository_id
                 && cached.owner == token.owner
@@ -182,10 +193,50 @@ impl Authentication {
             }
             cached.revoked.store(true, Ordering::Release);
         }
-        if tokens.len() < 4096 {
-            tokens.insert(token_key, Arc::clone(&token));
+        if tokens.entries.len() >= 4096 {
+            return None;
         }
+        tokens.entries.insert(token_key, Arc::clone(&token));
         Some(token)
+    }
+
+    pub(super) async fn begin_git_fence(&self, session: &super::Session) -> Vec<Arc<GitToken>> {
+        let mut cache = self.git_tokens.lock().await;
+        // A global local-cache capture conservatively denies concurrent loaders
+        // for other sessions too; a fresh request rechecks their durable grants.
+        cache.capture = Arc::new(());
+        cache
+            .entries
+            .values()
+            .filter(|token| {
+                token.session.session_key == session.session_key
+                    && token.session.sign_in_id == session.sign_in_id
+            })
+            .cloned()
+            .collect()
+    }
+
+    pub(super) async fn finish_git_fence(
+        &self,
+        session: &super::Session,
+        captured: &[Arc<GitToken>],
+        fenced: &[Key],
+    ) {
+        let mut cache = self.git_tokens.lock().await;
+        cache.capture = Arc::new(());
+        for token in captured {
+            token.revoked.store(true, Ordering::Release);
+        }
+        cache.entries.retain(|key, token| {
+            let selected = captured.iter().any(|old| Arc::ptr_eq(old, token))
+                || (token.session.session_key == session.session_key
+                    && token.session.sign_in_id == session.sign_in_id
+                    && fenced.contains(key));
+            if selected {
+                token.revoked.store(true, Ordering::Release);
+            }
+            !selected
+        });
     }
 
     pub(super) async fn store_git_token(
@@ -194,8 +245,11 @@ impl Authentication {
         token: Arc<GitToken>,
     ) -> Result<(), AuthError> {
         let state = &self.state;
+        let (marker, etag) = self.capture_git_attachment(&token.session).await?;
         let record = StoredGitToken {
-            format: 2,
+            format: 3,
+            audit_id: uuid::Uuid::new_v4(),
+            sign_in_id: token.session.sign_in_id,
             repository_id: token.repository_id,
             session_key: token.session.session_key,
             owner: token.owner.clone(),
@@ -204,118 +258,16 @@ impl Authentication {
             close_related_issues: token.close_related_issues,
             expires_at: token.session.expires_at,
         };
+        let body = super::session_state::encoded(&record, 64 * 1024)?;
+        let digest = *blake3::hash(&body).as_bytes();
         state
             .store
-            .create_strict(
-                &state.path("git-tokens", &token_key),
-                Bytes::from(serde_json::to_vec(&record)?),
-            )
+            .create_strict(&state.path("git-tokens", &token_key), body)
             .await?;
-        if let Err(error) = self
-            .attach_git_token(state, token.session.session_key, token_key)
+        // A failed/uncertain attachment may have committed. The marker scanner
+        // retains authoritative descriptors; never delete its evidence here.
+        self.attach_git_child(marker, etag, token_key, &record, digest)
             .await
-        {
-            let _ = state
-                .store
-                .delete(&state.path("git-tokens", &token_key))
-                .await;
-            return Err(error);
-        }
-        Ok(())
-    }
-
-    async fn attach_git_token(
-        &self,
-        state: &AuthState,
-        session_key: Key,
-        token_key: Key,
-    ) -> Result<(), AuthError> {
-        let path = state.path("sessions", &session_key);
-        for _ in 0..STATE_CAS_ATTEMPTS {
-            let (body, etag) = state
-                .store
-                .get_with_etag_bounded(&path, 64 * 1024)
-                .await
-                .map_err(|error| match error {
-                    StorageError::NotFound { .. } => AuthError::Invalid,
-                    other => AuthError::Storage(other),
-                })?;
-            let mut session: StoredSession = serde_json::from_slice(&body)?;
-            if session.expires_at <= now_epoch()? {
-                return Err(AuthError::Invalid);
-            }
-            if session.git_tokens.contains(&token_key) {
-                return Ok(());
-            }
-            if session.git_tokens.len() >= 10 {
-                return Err(AuthError::Busy);
-            }
-            session.git_tokens.push(token_key);
-            match state
-                .store
-                .update(&path, Bytes::from(serde_json::to_vec(&session)?), etag)
-                .await
-            {
-                Ok(_) => return Ok(()),
-                Err(StorageError::StateConflict { .. }) => continue,
-                Err(error) => return Err(error.into()),
-            }
-        }
-        Err(AuthError::Busy)
-    }
-
-    pub(super) async fn remove_git_tokens(&self, session: &Arc<Session>) -> Result<(), AuthError> {
-        let state = &self.state;
-        let session_path = state.path("sessions", &session.session_key);
-        let mut token_keys = None;
-        for _ in 0..STATE_CAS_ATTEMPTS {
-            let (body, etag) = state
-                .store
-                .get_with_etag_bounded(&session_path, 64 * 1024)
-                .await
-                .map_err(|error| match error {
-                    StorageError::NotFound { .. } => AuthError::Invalid,
-                    other => AuthError::Storage(other),
-                })?;
-            let mut stored: StoredSession = serde_json::from_slice(&body)?;
-            let keys = std::mem::take(&mut stored.git_tokens);
-            match state
-                .store
-                .update(
-                    &session_path,
-                    Bytes::from(serde_json::to_vec(&stored)?),
-                    etag,
-                )
-                .await
-            {
-                Ok(_) => {
-                    token_keys = Some(keys);
-                    break;
-                }
-                Err(StorageError::StateConflict { .. }) => continue,
-                Err(error) => return Err(error.into()),
-            }
-        }
-        let token_keys = token_keys.ok_or(AuthError::Busy)?;
-        self.git_tokens.lock().await.retain(|key, token| {
-            if token_keys.contains(key) {
-                token.revoked.store(true, Ordering::Release);
-                false
-            } else {
-                true
-            }
-        });
-        for token_key in token_keys {
-            if state
-                .delete_if_present(&state.path("git-tokens", &token_key))
-                .await
-                .is_err()
-            {
-                // The detachment already denies use. Auth-state expiration collects abandoned records.
-                tracing::warn!("could not clean up a revoked Git token object");
-            }
-        }
-        Ok(())
     }
 }
 

@@ -306,6 +306,7 @@ async fn organization_rejoining_does_not_restore_team_grants_and_own_acknowledge
         client,
         f.organization,
         MemberChange {
+            request_id: uuid::Uuid::now_v7(),
             actor: f.owner,
             member: f.bob,
             version: 1,
@@ -380,6 +381,7 @@ async fn organization_rejoining_does_not_restore_team_grants_and_own_acknowledge
         client,
         f.organization,
         MemberChange {
+            request_id: uuid::Uuid::now_v7(),
             actor: f.owner,
             member: f.bob,
             version: 3,
@@ -392,6 +394,7 @@ async fn organization_rejoining_does_not_restore_team_grants_and_own_acknowledge
         client,
         f.organization,
         MemberChange {
+            request_id: uuid::Uuid::now_v7(),
             actor: f.owner,
             member: f.bob,
             version: 4,
@@ -600,5 +603,9 @@ async fn visible_search_and_scoped_cursors_cover_all_native_pages() {
 
 mod cancellation;
 mod hierarchy_requests;
+mod managed;
+pub(in crate::cells::organization) use managed::{
+    FailedSourceStep, MaximumTeamVersion, WithoutSources,
+};
 mod preparation;
 pub(in crate::cells::organization) use preparation::{FailedStep, WithoutTeams};

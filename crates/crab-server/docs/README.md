@@ -9,6 +9,7 @@ limitations. Only native Cellar application storage is supported.
 | Goal | Page |
 | --- | --- |
 | Build and initialize a local server | [Run the current development build](development.md) |
+| Upgrade an existing Git root | [Offline Git root upgrade](development.md#upgrade-an-existing-git-root-offline) |
 | Build and operate the container | [Run the container](container.md) |
 | Read and write catalog repositories with S3 clients | [Serve S3 to accounts](s3.md#serve-s3-to-accounts) |
 | Serve gateway buckets from the same process | [Host the S3 gateway](s3.md#host-the-s3-gateway) |
@@ -17,6 +18,8 @@ limitations. Only native Cellar application storage is supported.
 | Call repository browser APIs | [Repository browser and application APIs](repository-apis.md) |
 | Configure browser sign-in (OIDC or GitHub OAuth) | [Team sign-in](sign-in.md) |
 | Import a repository from Git | [Git imports](repository-apis.md#git-imports) |
+| Prepare identity, credentials and audit data | [Account security audit preparation](sign-in.md#account-security-audit-preparation) |
+| Recover file writes and release asset uploads | [File commands](repository-apis.md#browser-file-command-recovery), [release assets](repository-apis.md#recover-uploads-and-prepare-existing-release-asset-ledgers) |
 | Fork a repository | [Public and private forks](repository-apis.md#public-and-private-forks) |
 | Clone or fetch with native Git | [Git HTTP reads](git.md#git-http-reads) |
 | Transfer LFS objects | [Git LFS transfers](git.md#git-lfs-transfers) |

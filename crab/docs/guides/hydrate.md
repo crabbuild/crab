@@ -44,6 +44,31 @@ reporting used by the released CLI. Whole-command progress/result composition,
 missing-pointer admission and descriptor-race qualification remain open in
 Plan 017.
 
+Hydration and post-pull hydration leave `.gitattributes` unchanged. Native
+catalog-backed Git files remain selectable without filter attributes. Ordinary
+pointer-shaped Git reports remain byte-identical, including when a native file
+shares the same payload hash or filename extension. A configured catalog error
+stays an error; it cannot authorize hydration or reinterpret a candidate as
+ordinary content. Use `crab track` to define future clean policy explicitly.
+
+## Literal-bearing repository limits
+
+Native reads, checkout/smudge, selective hydration and ordinary Git publication
+resolve exact Git intent from the authenticated captured catalog. Advanced
+transformations have a narrower first-release boundary: `crab dehydrate`, `crab unadopt`, `crab
+reset` (including `--sync`), `crab lfs convert`, native-related `crab lfs migrate`
+import/export, `crab release create` and `crab release verify --deep` refuse
+literal-bearing repositories before reconstruction, history rewrite, staging
+retirement or publication. Repositories containing only native managed content
+remain supported by those commands. Manifest-only release inspection/export
+and explicit tracking policy commands retain their existing behavior.
+
+These capability checks require a readable configured catalog. A capture error
+cannot authorize an advanced transformation. An unconfigured local repository
+retains the tagged syntax-only contract; it has no authenticated literal evidence.
+Status and other diagnostic syntax inventories are not qualified as semantic
+literal-content inspection in this release.
+
 ## Arguments
 
 | Argument | Required | Description |
@@ -60,9 +85,11 @@ Plan 017.
 
 ## How It Works
 
-1. Reads `.gitattributes` to identify crab-tracked patterns.
-2. Walks the working tree to find pointer files matching the requested patterns.
-3. For each pointer file:
+1. Collects bounded Git-index candidates and tracked working-tree candidates
+   matching the requested patterns, retaining each exact Git blob identity.
+2. Resolves native versus ordinary intent from one captured authenticated
+   catalog before payload deduplication, recovery, or speculative work.
+3. For each managed native file:
    a. Parses the pointer to extract the file hash and shard hint.
    b. Resolves the file index from the shard metadata.
    c. Downloads the required xorb chunks from the remote store (or local cache).

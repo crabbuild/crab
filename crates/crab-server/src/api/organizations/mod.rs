@@ -1,5 +1,7 @@
-use std::{future::Future, sync::Arc};
-use tokio_util::sync::CancellationToken;
+pub(in crate::api) use crate::server::organization_membership::{
+    actor, applied, read_error, record_candidate, require_owner, target, with_policy,
+};
+use std::sync::Arc;
 
 use axum::{
     Extension, Json, Router,
@@ -18,11 +20,10 @@ use crate::{
         Address, CellClient,
         directory::ActorSummary,
         organization::{
-            self, Bootstrap, BootstrapInput, Caller, ChangeMember, ChangeOutcome, Collection, Edit,
-            EditInput, FindMembers, GetOrganization, MemberChange, Role,
+            self, Bootstrap, BootstrapInput, Caller, Collection, Edit, EditInput, FindMembers,
+            GetOrganization, MemberChange, Role,
         },
     },
-    repository::settings::{RulesetScope, with_ruleset_lease},
     server::Server,
 };
 
@@ -102,18 +103,6 @@ pub(super) fn routes(server: Arc<Server>) -> Router<Arc<Server>> {
         .merge(properties::organization_routes())
         .merge(issue_types::routes().layer(axum::extract::DefaultBodyLimit::max(32 * 1024)))
         .route_layer(middleware::from_fn_with_state(server, app::admit))
-}
-pub(in crate::api) async fn actor(server: &Server, principal: &Principal) -> Result<Uuid> {
-    let identity = app::account(principal)?;
-    let actor = crate::repository::access::actor_id(server, identity).await?;
-    app::account(principal)?;
-    actor.ok_or(Error::NotFound)
-}
-pub(super) fn read_error(error: crate::cells::Error) -> Error {
-    match error {
-        crate::cells::Error::NotInitialized | crate::cells::Error::AccessDenied => Error::NotFound,
-        other => Error::Cell(other),
-    }
 }
 async fn load_own(server: &Server, principal: &Principal, id: Uuid) -> Result<OrganizationView> {
     let actor = actor(server, principal).await?;
@@ -282,7 +271,7 @@ async fn create(
     let cells = server.cells().ok_or(Error::CellUnavailable)?;
     // Discovery must know the candidate before ownership commits, or an
     // interrupted creation could leave an owner unable to find the organization.
-    discovery::record_candidate(&cells, input.id, actor).await?;
+    record_candidate(&cells, input.id, actor).await?;
     cells.initialize(address).await.map_err(Error::Cell)?;
     app::account(&principal)?;
     let outcome = app::command_output(
@@ -381,16 +370,6 @@ async fn edit(
     claim_handle(&cells, updated.id, &updated.handle).await?;
     Ok(Json(updated))
 }
-fn applied<T>(outcome: ChangeOutcome<T>) -> Result<T> {
-    match outcome {
-        ChangeOutcome::Applied(value) => Ok(value),
-        ChangeOutcome::Conflict => Err(Error::Conflict),
-        ChangeOutcome::NotFound => Err(Error::NotFound),
-        ChangeOutcome::LastOwner => Err(Error::Invalid(
-            "An organization must retain at least one owner. Invite or promote another owner first",
-        )),
-    }
-}
 async fn members(
     State(server): State<Arc<Server>>,
     Extension(principal): Extension<Principal>,
@@ -469,7 +448,7 @@ async fn remove_member(
     Path((id, member)): Path<(Uuid, Uuid)>,
     Json(input): Json<Version>,
 ) -> Result<Json<Value>> {
-    let removed = membership_changes::depart(
+    let removed = crate::server::organization_membership::depart(
         &server,
         principal,
         id,
@@ -496,77 +475,19 @@ async fn change_member(
     role: Option<Role>,
 ) -> Result<Json<Value>> {
     let actor = actor(server, &principal).await?;
-    let cells = server.cells().ok_or(Error::CellUnavailable)?;
-    let address = target(id)?;
-    let value = with_org_policy(server, id, move |_| async move {
-        app::account(&principal)?;
-        app::command_output(
-            cells
-                .command::<ChangeMember>(
-                    address,
-                    app::mutation_identity()?,
-                    MemberChange {
-                        actor,
-                        member,
-                        version,
-                        role,
-                    },
-                )
-                .await,
-        )
-    })
-    .await?;
+    let command =
+        crate::catalog::membership_changes::NativeAuthorityCommand::Member(MemberChange {
+            request_id: Uuid::now_v7(),
+            actor,
+            member,
+            version,
+            role,
+        });
+    let value =
+        crate::server::organization_membership::edit_authority(server, principal, id, command)
+            .await?;
+    let crate::server::organization_membership::NativeOutcome::Member(value) = value else {
+        return Err(Error::CellContract("Member edit returned a team result"));
+    };
     Ok(Json(serde_json::to_value(applied(value)?)?))
-}
-
-pub(super) async fn with_org_policy<T, F, Fut>(server: &Arc<Server>, id: Uuid, work: F) -> Result<T>
-where
-    T: Send + 'static,
-    F: FnOnce(CancellationToken) -> Fut + Send + 'static,
-    Fut: Future<Output = Result<T>> + Send,
-{
-    // Settle pending membership changes before reusing this organization's
-    // authority for another membership change, team command, or reservation.
-    let worker = Arc::clone(server);
-    server
-        .receives
-        .spawn(async move {
-            with_ruleset_lease(
-                &worker,
-                RulesetScope::Organization(id),
-                &worker.cancellation,
-                |cancel| async {
-                    if cancel.is_cancelled() {
-                        return Err(Error::MergeBusy);
-                    }
-                    membership_changes::recover_locked(&worker, id).await?;
-                    if cancel.is_cancelled() {
-                        return Err(Error::MergeBusy);
-                    }
-                    work(cancel).await
-                },
-            )
-            .await
-        })
-        .await
-        .map_err(|_| Error::MergeBusy)?
-}
-fn target(id: Uuid) -> Result<Address> {
-    if id.is_nil() {
-        return Err(Error::Invalid("Organization ID is invalid"));
-    }
-    Ok(Address::Organization(id))
-}
-
-async fn require_owner(cells: &CellClient, address: Address, owner: Uuid) -> Result<()> {
-    let role = cells
-        .query::<GetOrganization>(address, None, Caller { actor: owner })
-        .await
-        .map_err(read_error)?
-        .output
-        .map(|result| result.role);
-    if role != Some(Role::Owner) {
-        return Err(Error::NotFound);
-    }
-    Ok(())
 }

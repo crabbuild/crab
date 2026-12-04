@@ -1,3 +1,7 @@
+import {
+  useRequestLifetime,
+  type RequestSessionOwner,
+} from "@/lib/request-lifetime";
 import { useMutation } from "@/components/discussion/mutations";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
@@ -24,8 +28,18 @@ async function loadProgress(
   url: string,
   signal: AbortSignal,
   repositoryId?: string,
+  identity?: string | null,
+  session?: RequestSessionOwner | null,
+  current?: () => boolean,
 ) {
-  const first = await request<ProgressPage>(url, signal, repositoryId);
+  const first = await request<ProgressPage>(
+    url,
+    signal,
+    repositoryId,
+    identity,
+    session,
+    current,
+  );
   const { version } = first.data;
   let { next } = first.data;
   const files = { ...first.data.files };
@@ -38,6 +52,9 @@ async function loadProgress(
       `${url.split("?", 1)[0]}?${query}`,
       signal,
       repositoryId,
+      identity,
+      session,
+      current,
     );
     Object.assign(files, page.data.files);
     next = page.data.next;
@@ -59,6 +76,7 @@ export function useViewedFiles(
     loadProgress,
   );
   const mutation = useMutation(csrf, repo);
+  const capture = useRequestLifetime({ scope: url, route: true });
   const [saved, setSaved] = useState<{ loaded: Progress; current: Progress }>();
   const progress =
     saved?.loaded === request.data ? saved?.current : request.data;
@@ -73,12 +91,13 @@ export function useViewedFiles(
     const id = file.view_id;
     const loaded = request.data;
     if (!id || !progress || !loaded || repo.archived) return false;
+    const operation = capture();
     const result = await mutation.run<{ version: number }>(url, "PUT", {
       version: progress.version,
       file: id,
       viewed,
     });
-    if (!result) return false;
+    if (!operation.current() || !result) return false;
     if (result.version !== progress.version) {
       const path = id.slice(0, 64);
       const files = { ...progress.files };
@@ -131,8 +150,8 @@ export function useViewedFiles(
         <ProgressBar
           value={viewedCount}
           max={tracked.length}
-          aria-label="Viewed files progress"
-          className="h-2 w-24 sm:w-32"
+          aria-label="Files viewed"
+          className="h-2 w-24 sm:w-32 motion-reduce:[&_[data-slot=progress-indicator]]:transition-none"
         />
         <span className="muted" role="status">
           {viewedCount} of {tracked.length} files viewed

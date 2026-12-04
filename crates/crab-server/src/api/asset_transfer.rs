@@ -15,6 +15,10 @@ use crate::{local_disk, server::Server};
 pub(crate) enum Error {
     #[error("Upload exceeded its byte limit")]
     TooLarge,
+    #[error("Upload bytes differ from the declared size or SHA256")]
+    IdentityMismatch,
+    #[error("Upload declaration is invalid")]
+    Declaration(#[source] crate::cells::Error),
     #[error("Upload was cancelled")]
     Cancelled,
     #[error("Upload staging is unavailable")]
@@ -85,4 +89,19 @@ pub(super) async fn stage(
         hash: *blake3.finalize().as_bytes(),
         prefix,
     })
+}
+
+pub(super) fn declaration(size: u64, sha256: &str, maximum: u64) -> Result<[u8; 32], Error> {
+    if size > maximum {
+        return Err(Error::TooLarge);
+    }
+    crate::cells::repository::releases::decode_asset_digest(sha256).map_err(Error::Declaration)
+}
+pub(super) fn verify(staged: &StagedUpload, size: u64, sha256: &[u8; 32]) -> Result<(), Error> {
+    let actual = crate::cells::repository::releases::decode_asset_digest(&staged.digest)
+        .map_err(Error::Declaration)?;
+    if staged.size != size || &actual != sha256 {
+        return Err(Error::IdentityMismatch);
+    }
+    Ok(())
 }

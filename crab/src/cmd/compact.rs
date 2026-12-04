@@ -130,6 +130,7 @@ async fn compact_view(
         },
     )
     .await?;
+    view.root().root().require_current_format()?;
     if view.refs().is_empty() {
         info!(repo = %args.repo, protocol = "capsule-v2", "no visible refs to compact");
         return Ok(CompactOutcome {
@@ -326,6 +327,9 @@ fn compacted_pointer_catalog(
         });
     }
     let mut replacement = crab_metadata::capsule_protocol::PointerCatalog::new();
+    for (oid, size) in current.literals() {
+        replacement.insert_literal(oid.clone(), *size)?;
+    }
     for shard in compacted {
         for xorb in &shard.xorbs {
             let entry = current

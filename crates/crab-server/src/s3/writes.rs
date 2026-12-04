@@ -132,7 +132,7 @@ impl Tenants {
         let edit = Edit {
             path: address.path,
             change: Change::Put {
-                content,
+                content: Box::new(content),
                 if_match: input.if_match,
                 if_none_match: input.if_none_match,
             },
@@ -220,7 +220,7 @@ impl Tenants {
             )
             .await?;
             Change::Put {
-                content,
+                content: Box::new(content),
                 if_match,
                 if_none_match,
             }
@@ -456,7 +456,7 @@ impl Tenants {
 
 pub(super) enum Change {
     Put {
-        content: Content,
+        content: Box<Content>,
         if_match: Option<ETagCondition>,
         if_none_match: Option<ETagCondition>,
     },

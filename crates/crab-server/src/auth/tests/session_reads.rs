@@ -66,7 +66,7 @@ struct Fixture {
 async fn fixture(block_first: usize) -> Fixture {
     let backend = Arc::new(object_store::memory::InMemory::new());
     let store = Store::new(backend.clone());
-    let mut auth = shared_auth(store.clone());
+    let mut auth = shared_auth(store.clone()).await;
     let session = active_session(key("queued-check"));
     auth.store_session(session.clone()).await.unwrap();
     auth.load_session(session.session_key).await.unwrap();
@@ -183,7 +183,7 @@ async fn the_registry_does_not_retain_an_abandoned_verification() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_revoked_shared_result_cannot_delete_newer_session_state() {
+async fn a_late_shared_result_cannot_repair_or_delete_a_mismatched_parent() {
     let Fixture {
         auth,
         session,
@@ -197,7 +197,7 @@ async fn a_revoked_shared_result_cannot_delete_newer_session_state() {
     assert!(futures_util::poll!(first.as_mut()).is_pending());
     assert!(futures_util::poll!(late.as_mut()).is_pending());
     reads.release.add_permits(1);
-    let initial = first.await.unwrap();
+    first.await.unwrap();
     let path = auth.state.path("sessions", &session.session_key);
     let (body, _) = store.get_with_etag_bounded(&path, 64 * 1024).await.unwrap();
     let mut current: serde_json::Value = serde_json::from_slice(&body).unwrap();
@@ -209,13 +209,27 @@ async fn a_revoked_shared_result_cannot_delete_newer_session_state() {
         )
         .await
         .unwrap();
-    let refreshed = auth.load_session(session.session_key).await.unwrap();
-    assert!(!initial.active() && refreshed.active());
+    let replacement = store.get_with_etag_bounded(&path, 64 * 1024).await.unwrap();
+    assert!(auth.load_session(session.session_key).await.is_none());
     let _ = late.await;
+    assert!(auth.load_session(session.session_key).await.is_none());
     assert_eq!(
-        auth.load_session(session.session_key)
-            .await
-            .map(|session| session.csrf.clone()),
-        Some("replacement".to_owned())
+        store.get_with_etag_bounded(&path, 64 * 1024).await.unwrap(),
+        replacement
     );
+}
+
+#[tokio::test]
+async fn consent_capture_does_not_borrow_a_revision_after_reactivation() {
+    let Fixture { auth, session, .. } = fixture(0).await;
+    assert_eq!(auth.verified_account_revision(&session).await, Some(0));
+    let disabled = auth
+        .set_account_suspended([1; 32], "alice", 0, true)
+        .await
+        .unwrap();
+    super::drain_account_audit(&auth).await;
+    auth.set_account_suspended([1; 32], "alice", disabled.revision, false)
+        .await
+        .unwrap();
+    assert_eq!(auth.verified_account_revision(&session).await, None);
 }

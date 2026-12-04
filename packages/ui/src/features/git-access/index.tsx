@@ -1,3 +1,4 @@
+import { useRequestLifetime, isStaleRequest } from "@/lib/request-lifetime";
 import { Disclosure } from "@/components/ui/collapsible";
 import { Field, FieldLabel } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
@@ -58,13 +59,23 @@ export function GitAccess({
     repository?.access === "write" && !repository.archived ? access : "read";
   const canCloseRelatedIssues =
     requestedAccess === "write" && !!repository?.organization_id;
+  const capture = useRequestLifetime({
+    scope: JSON.stringify([selected, requestedAccess, closeRelatedIssues]),
+    route: true,
+    reset: () => {
+      setPending(false);
+      setToken(undefined);
+      setMessage(undefined);
+    },
+  });
   async function change(method: "POST" | "DELETE") {
+    const lifetime = capture();
     if (method === "POST" && !repository) return;
     setPending(true);
     setToken(undefined);
     setMessage(undefined);
     try {
-      const response = await fetch("/api/git-token", {
+      const response = await lifetime.fetch("/api/git-token", {
         method,
         headers: {
           "X-CSRF-Token": session.csrf ?? "",
@@ -84,17 +95,21 @@ export function GitAccess({
       });
       if (!response.ok)
         throw new Error("Could not update Git access. Reload and try again.");
-      setToken(
-        method === "POST" ? ((await response.json()) as GitToken) : undefined,
-      );
+      const issued =
+        method === "POST"
+          ? ((await lifetime.read(() => response.json())) as GitToken)
+          : undefined;
+      lifetime.check();
+      setToken(issued);
       if (method === "DELETE")
         setMessage("Tokens from this sign-in have been revoked.");
     } catch (error) {
+      if (isStaleRequest(error) || !lifetime.current()) return;
       setMessage(
         error instanceof Error ? error.message : "Could not update Git access",
       );
     } finally {
-      setPending(false);
+      if (lifetime.current()) setPending(false);
     }
   }
   return (

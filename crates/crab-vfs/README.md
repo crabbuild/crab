@@ -551,3 +551,26 @@ CARGO_TARGET_DIR="$HOME/Workspace/crabbuild-target/crab-your-worktree-linux" \
   VFS owns mount lifecycle and filesystem presentation.
 - [`crab-cache`](../crab-cache/README.md) owns reusable chunk/cache contracts;
   VFS owns per-mount integration and invalidation.
+
+## Captured literal Git intent
+
+Root format2 authenticates exact pointer-shaped ordinary Git blob OIDs and byte
+lengths. A snapshot generation and its `PointerReader` must come from the same
+captured catalog. Ordinary reports keep their Git OID, raw byte length and bytes;
+managed native files still require verified payload closure. Classification uses
+complete Git bytes and the shared Git cutoff, including the ordinary1024-byte
+boundary, before logical-size gates or native reconstruction.
+
+Source adapters written against `v2.0.0-alpha.1` must supply the captured reader
+to `SnapshotStore::publish_generation_from_git`, `update_node_from_blob` and
+`publish::commit_overlay`. These source signatures change because the old
+syntax-only calls cannot safely interpret Root2 content. The blob-update owner
+derives exact identity from bytes; callers cannot supply a literal boolean.
+`None` is valid only for an explicitly non-catalog source. A configured capture
+failure must stop the operation, rather than selecting syntax-only behavior.
+The CLI offline commit callers resolve the recorded source before commit/push,
+hold its capture through snapshot installation and drain it on success or failure.
+Live generation publication retains the existing mount-owned capture.
+
+This contract does not claim complete writable mount, kernel or cross-platform
+qualification; those gates remain described above.

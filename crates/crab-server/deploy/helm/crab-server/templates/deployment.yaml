@@ -128,8 +128,13 @@ spec:
                 - healthcheck
             {{- toYaml .Values.readinessProbe | nindent 12 }}
           livenessProbe:
-            tcpSocket:
-              port: management
+            exec:
+              command:
+                - crab-server
+                - --config
+                - /etc/crab/http-server/server.toml
+                - healthcheck
+                - --liveness
             {{- toYaml .Values.livenessProbe | nindent 12 }}
           resources:
             {{- toYaml .Values.resources | nindent 12 }}

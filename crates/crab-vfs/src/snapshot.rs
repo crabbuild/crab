@@ -227,6 +227,7 @@ impl SnapshotStore {
         git_dir: &Path,
         head_oid: &str,
         ref_name: &str,
+        reader: Option<&crab_read::PointerReader>,
     ) -> Result<usize> {
         let mut conn = self.connection()?;
         let tx = conn.transaction().map_err(map_sqlite_err)?;
@@ -249,7 +250,7 @@ impl SnapshotStore {
                      (generation, parent_path, name, path) VALUES (?1, ?2, ?3, ?4)",
                 )
                 .map_err(map_sqlite_err)?;
-            walk_snapshot(git_dir, head_oid, |node| {
+            walk_snapshot(git_dir, head_oid, reader, |node| {
                 let value = serialize_base_node(&node);
                 node_stmt
                     .execute(params![next_gen, node.path.as_str(), value.as_slice()])
@@ -380,8 +381,9 @@ impl SnapshotStore {
         generation: i64,
         path: &str,
         blob: &[u8],
+        reader: Option<&crab_read::PointerReader>,
     ) -> Result<(u64, Option<FilePointer>)> {
-        let (size, pointer) = classify_blob(blob)?;
+        let (size, pointer) = classify_blob(blob, reader)?;
         let mut conn = self.connection()?;
         let tx = conn.transaction().map_err(map_sqlite_err)?;
         let existing = tx
@@ -402,6 +404,16 @@ impl SnapshotStore {
         };
 
         let mut node = deserialize_base_node(&existing)?;
+        if matches!(crab_git::classify(blob), crab_git::PointerKind::Crab(_)) {
+            let actual = crab_git::pointer_intent::blob_id(blob).map_err(|source| {
+                CrabError::Internal(format!("literal candidate identity: {source}"))
+            })?;
+            if node.object_oid.as_deref() != Some(actual.to_string().as_str()) {
+                return Err(CrabError::Internal(
+                    "fetched pointer candidate differs from snapshot Git identity".into(),
+                ));
+            }
+        }
         node.size = size;
         node.pointer = pointer.clone();
         let value = serialize_base_node(&node);
@@ -632,7 +644,7 @@ fn map_sqlite_err(e: rusqlite::Error) -> CrabError {
 /// Walk the git tree at `head_oid` and produce a flat list of `BaseNode`s.
 pub fn build_snapshot(git_dir: &Path, head_oid_hex: &str) -> Result<Vec<BaseNode>> {
     let mut nodes = Vec::new();
-    walk_snapshot(git_dir, head_oid_hex, |node| {
+    walk_snapshot(git_dir, head_oid_hex, None, |node| {
         nodes.push(node);
         Ok(())
     })?;
@@ -643,6 +655,7 @@ pub fn build_snapshot(git_dir: &Path, head_oid_hex: &str) -> Result<Vec<BaseNode
 fn walk_snapshot(
     git_dir: &Path,
     head_oid_hex: &str,
+    reader: Option<&crab_read::PointerReader>,
     mut visit_node: impl FnMut(BaseNode) -> Result<()>,
 ) -> Result<()> {
     let objects_dir = crab_git::discover::resolve_common_dir(git_dir).join("objects");
@@ -674,7 +687,7 @@ fn walk_snapshot(
     };
 
     let mut visitor = SnapshotTreeVisitor::new(|path, oid, mode| {
-        if let Some(node) = snapshot_node_from_entry(&odb, path, oid, mode)? {
+        if let Some(node) = snapshot_node_from_entry(&odb, path, oid, mode, reader)? {
             visit_node(node)?;
         }
         Ok(())
@@ -693,6 +706,7 @@ fn snapshot_node_from_entry<O>(
     path: BString,
     oid: ObjectId,
     entry_mode: gix_object::tree::EntryMode,
+    reader: Option<&crab_read::PointerReader>,
 ) -> Result<Option<BaseNode>>
 where
     O: Find + gix_odb::Header,
@@ -751,7 +765,17 @@ where
                 "tree entry {path} references non-blob object {oid_hex}"
             )));
         }
-        (size, pointer) = classify_blob(data.data)?;
+        if matches!(
+            crab_git::classify(data.data),
+            crab_git::PointerKind::Crab(_)
+        ) {
+            data.verify_checksum(&oid).map_err(|source| {
+                CrabError::Internal(format!(
+                    "literal candidate checksum differs from {oid}: {source}"
+                ))
+            })?;
+        }
+        (size, pointer) = classify_blob(data.data, reader)?;
     }
 
     Ok(Some(BaseNode {
@@ -764,7 +788,21 @@ where
     }))
 }
 
-pub(crate) fn classify_blob(blob: &[u8]) -> Result<(u64, Option<FilePointer>)> {
+pub(crate) fn classify_blob(
+    blob: &[u8],
+    reader: Option<&crab_read::PointerReader>,
+) -> Result<(u64, Option<FilePointer>)> {
+    if matches!(crab_git::classify(blob), crab_git::PointerKind::Crab(_)) {
+        let oid = crab_git::pointer_intent::blob_id(blob).map_err(|source| {
+            CrabError::Internal(format!("literal candidate identity: {source}"))
+        })?;
+        if reader.map_or(Ok(false), |reader| {
+            reader.is_literal_blob(&oid.to_string(), blob.len() as u64)
+        })? {
+            return Ok((blob.len() as u64, None));
+        }
+    }
+    // None is reserved for explicitly non-catalog sources; captured Root2 mounts pass their reader.
     let pointer = FilePointer::classify(blob)?;
     let size = pointer
         .as_ref()
@@ -1048,7 +1086,7 @@ mod tests {
             size: 6 * 1024 * 1024,
             extensions: Vec::new(),
         };
-        let (size, classified) = classify_blob(&pointer.serialize()).unwrap();
+        let (size, classified) = classify_blob(&pointer.serialize(), None).unwrap();
         let node = BaseNode {
             path: "large.bin".into(),
             node_type: NodeType::File,
@@ -1068,7 +1106,7 @@ mod tests {
     fn lfs_extensions_fail_before_exposing_transformed_object_bytes() {
         let pointer = b"version https://git-lfs.github.com/spec/v1\next-0-test sha256:0000000000000000000000000000000000000000000000000000000000000000\noid sha256:1111111111111111111111111111111111111111111111111111111111111111\nsize 6\n";
         assert!(matches!(
-            classify_blob(pointer),
+            classify_blob(pointer, None),
             Err(CrabError::Configuration { .. })
         ));
     }
@@ -1329,6 +1367,60 @@ mod tests {
         assert_eq!(retrieved.size, 1_048_576);
     }
 
+    #[cfg(any(feature = "fuse", feature = "nfs"))]
+    #[tokio::test]
+    async fn fetched_literal_keeps_exact_git_metadata_beside_native_hydration() {
+        use bytes::Bytes;
+        let cache = tempfile::tempdir().unwrap();
+        let content = Bytes::from_static(b"real native payload");
+        let mut fixture =
+            crate::test_support::StoredPointer::new(cache.path(), content.clone()).await;
+        let literal = Pointer {
+            file_hash: fixture.pointer.file_hash,
+            size: u64::MAX,
+            shard_hint: None,
+        }
+        .serialize();
+        fixture = fixture.with_catalog_literals(&[literal.clone()]).await;
+        let reader =
+            crab_read::PointerReader::new(Some(fixture.context.hydrator.clone()), None, None);
+        let (_dir, store) = temp_store();
+        let oid = crab_git::pointer_intent::blob_id(&literal)
+            .unwrap()
+            .to_string();
+        let mut node = make_file_node("report.bin", 0);
+        node.object_oid = Some(oid.clone());
+        store
+            .publish_generation("aabb", "refs/heads/main", &[node])
+            .unwrap();
+        let before = fixture.origin.requests().len();
+        assert_eq!(
+            store
+                .update_node_from_blob(1, "report.bin", &literal, Some(&reader))
+                .unwrap(),
+            (literal.len() as u64, None)
+        );
+        assert_eq!(fixture.origin.requests().len(), before);
+        let after = store.get_node(1, "report.bin").unwrap().unwrap();
+        assert_eq!(after.object_oid, Some(oid));
+        assert_eq!(after.size, literal.len() as u64);
+        assert!(after.pointer.is_none());
+        let native = fixture.pointer.serialize();
+        let (size, pointer) = classify_blob(&native, Some(&reader)).unwrap();
+        assert_eq!(size, content.len() as u64);
+        assert!(matches!(pointer, Some(FilePointer::Crab(_))));
+        let result = reader
+            .read_range(
+                &fixture.pointer,
+                0..content.len() as u64,
+                &tokio_util::sync::CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(result.bytes, content);
+        fixture.context.catalog.shutdown().await.unwrap();
+    }
+
     #[test]
     fn update_node_from_blob_backfills_ordinary_blob_size() {
         let (_dir, store) = temp_store();
@@ -1343,7 +1435,9 @@ mod tests {
 
         // Backfill with actual size.
         let blob = vec![b'x'; 1234];
-        let result = store.update_node_from_blob(1, "readme.md", &blob).unwrap();
+        let result = store
+            .update_node_from_blob(1, "readme.md", &blob, None)
+            .unwrap();
 
         let after = store.get_node(1, "readme.md").unwrap().unwrap();
         assert_eq!(result, (1234, None));
@@ -1357,23 +1451,51 @@ mod tests {
     #[test]
     fn update_node_from_blob_records_pointer_logical_size() {
         let (_dir, store) = temp_store();
-        let node = make_file_node("model.bin", 0);
-        store
-            .publish_generation("aabb", "refs/heads/main", &[node])
-            .unwrap();
         let pointer = Pointer {
             file_hash: [7; 32],
             size: 1_048_576,
             shard_hint: None,
         };
         let blob = pointer.serialize();
+        let mut node = make_file_node("model.bin", 0);
+        node.object_oid = Some(
+            crab_git::pointer_intent::blob_id(&blob)
+                .unwrap()
+                .to_string(),
+        );
+        store
+            .publish_generation("aabb", "refs/heads/main", &[node])
+            .unwrap();
 
-        let result = store.update_node_from_blob(1, "model.bin", &blob).unwrap();
+        let result = store
+            .update_node_from_blob(1, "model.bin", &blob, None)
+            .unwrap();
 
         let after = store.get_node(1, "model.bin").unwrap().unwrap();
         assert_eq!(result, (pointer.size, Some(pointer.clone().into())));
         assert_eq!(after.size, pointer.size);
         assert_eq!(after.pointer, Some(pointer.into()));
+    }
+
+    #[test]
+    fn fetched_pointer_with_wrong_git_identity_cannot_change_snapshot_metadata() {
+        let (_dir, store) = temp_store();
+        let node = make_file_node("report.bin", 0);
+        store
+            .publish_generation("aabb", "refs/heads/main", &[node.clone()])
+            .unwrap();
+        let bytes = Pointer {
+            file_hash: [7; 32],
+            size: u64::MAX,
+            shard_hint: None,
+        }
+        .serialize();
+        assert!(
+            store
+                .update_node_from_blob(1, "report.bin", &bytes, None)
+                .is_err()
+        );
+        assert_eq!(store.get_node(1, "report.bin").unwrap(), Some(node));
     }
 
     #[test]
@@ -1385,7 +1507,7 @@ mod tests {
 
         // Updating a non-existent path succeeds silently.
         let result = store
-            .update_node_from_blob(1, "nonexistent.txt", b"content")
+            .update_node_from_blob(1, "nonexistent.txt", b"content", None)
             .unwrap();
 
         // Original node unchanged.
@@ -1403,7 +1525,7 @@ mod tests {
 
         // Wrong generation — no update.
         let result = store
-            .update_node_from_blob(99, "a.txt", &vec![b'x'; 500])
+            .update_node_from_blob(99, "a.txt", &vec![b'x'; 500], None)
             .unwrap();
 
         assert_eq!(result, (500, None));
@@ -1524,7 +1646,7 @@ mod tests {
 
         let streamed = SnapshotStore::open_or_create(&repo_dir.join("streamed.sqlite")).unwrap();
         let streamed_count = streamed
-            .publish_generation_from_git(&git_dir, &head_sha, "refs/heads/main")
+            .publish_generation_from_git(&git_dir, &head_sha, "refs/heads/main", None)
             .unwrap();
         assert_eq!(streamed_count, nodes.len());
         assert_eq!(

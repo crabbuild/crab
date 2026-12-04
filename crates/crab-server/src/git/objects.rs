@@ -18,7 +18,16 @@ pub(crate) fn commit_bytes(
         })?,
         offset_minutes: 0,
     };
-    // HTTP commits retain the server's actor identity and trailing-newline policy.
+    commit_bytes_from_signature(tree, parents, identity, message)
+}
+
+pub(crate) fn commit_bytes_from_signature(
+    tree: ObjectId,
+    parents: &[ObjectId],
+    identity: crab_remote::objects::Signature<'_>,
+    message: &str,
+) -> Result<Vec<u8>, crab_remote::objects::Error> {
+    // Both live and frozen HTTP authors use the same trailing-newline policy.
     let mut bytes =
         crab_remote::objects::encode_commit(tree, parents, identity, identity, message.as_bytes())?;
     bytes.push(b'\n');

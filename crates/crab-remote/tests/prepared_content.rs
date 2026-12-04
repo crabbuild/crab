@@ -54,6 +54,16 @@ async fn prepared_catalog_orders_multi_xorb_closures_by_protocol_identity() {
     let (shard, shard_hash) = session.finalize().unwrap().pop().unwrap();
     let shard_path = directory.path().join("shard");
     std::fs::write(&shard_path, &shard).unwrap();
+    let pointer = crab_types::pointer::Pointer {
+        file_hash: file_hash.into(),
+        size: file.len() as u64,
+        shard_hint: None,
+    }
+    .serialize();
+    let pointer_blobs = std::collections::BTreeMap::from([(
+        crab_git::pointer_intent::blob_id(&pointer).unwrap(),
+        pointer.len() as u64,
+    )]);
     let content = PreparedContent::new(
         artifacts,
         vec![ContentArtifact::new(
@@ -71,6 +81,11 @@ async fn prepared_catalog_orders_multi_xorb_closures_by_protocol_identity() {
         &CancellationToken::new(),
     )
     .await
+    .unwrap()
+    .with_pointer_blobs(std::collections::BTreeMap::from([(
+        file_hash.into(),
+        pointer_blobs,
+    )]))
     .unwrap();
     expected.sort_unstable();
     assert_eq!(

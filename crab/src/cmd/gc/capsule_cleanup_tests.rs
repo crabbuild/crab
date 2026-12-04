@@ -464,3 +464,252 @@ async fn capsule_gc_does_not_report_revalidated_retained_objects_as_deleted() {
         );
     }
 }
+
+#[tokio::test]
+async fn planned_receipt_survives_checkpoint_and_aged_gc_after_ref_advances() {
+    use crab_metadata::capsule_protocol::{
+        CapsuleGitPack, CapsuleSection, CapsuleSectionKind, CapsuleVisibilityDelta,
+        resolve_capsule_plan_receipt,
+    };
+    use crab_metadata::git_visibility::GitVisibilityEdit;
+    use gix_object::Kind;
+    use std::collections::BTreeMap;
+
+    const LIMIT: u64 = 8 * 1024 * 1024;
+    let tree = crab_remote::objects::object_id(Kind::Tree, b"")
+        .unwrap()
+        .to_string();
+    let first = format!(
+        "tree {tree}\nauthor Fixture <fixture@example.test> 1 +0000\ncommitter Fixture <fixture@example.test> 1 +0000\n\nOriginal command\n"
+    );
+    let original = crab_remote::objects::object_id(Kind::Commit, first.as_bytes())
+        .unwrap()
+        .to_string();
+    let second = format!(
+        "tree {tree}\nparent {original}\nauthor Fixture <fixture@example.test> 2 +0000\ncommitter Fixture <fixture@example.test> 2 +0000\n\nLater command\n"
+    );
+    let later = crab_remote::objects::object_id(Kind::Commit, second.as_bytes())
+        .unwrap()
+        .to_string();
+    let objects = [
+        (Kind::Tree, &b""[..]),
+        (Kind::Commit, first.as_bytes()),
+        (Kind::Commit, second.as_bytes()),
+    ];
+    let mut bytes = Vec::new();
+    crab_git::pack_writer::write_pack(
+        &mut bytes,
+        objects
+            .iter()
+            .map(|(kind, body)| Ok((*kind, body.len() as u64, *body))),
+        LIMIT,
+        || false,
+    )
+    .unwrap();
+    let directory = tempfile::tempdir().unwrap();
+    let pack_path = directory.path().join("source.pack");
+    std::fs::write(&pack_path, &bytes).unwrap();
+    let installed = crab_git::pack::install_pack_file_from_path(
+        &directory.path().join("indexed"),
+        &pack_path,
+        blake3::hash(&bytes).to_hex().as_ref(),
+        LIMIT,
+        true,
+    )
+    .unwrap();
+    let checksum = gix_hash::ObjectId::from_hex(installed.git_sha1.as_bytes()).unwrap();
+    let locator =
+        crab_git::pack_locator::encode_pack_kind_metadata(checksum, &objects.map(|(kind, _)| kind))
+            .unwrap();
+    let pack = CapsuleGitPack::new(
+        bytes.into(),
+        std::fs::read(installed.idx_path).unwrap().into(),
+        std::fs::read(installed.rev_path).unwrap().into(),
+        locator.into(),
+        installed.git_sha1,
+        3,
+    )
+    .unwrap();
+
+    let store = Store::new(Arc::new(InMemory::new()));
+    let router = StoreLayout::new(store.clone(), "org/planned-gc".into());
+    let layout = crab_storage::StoreLayout::with_global_prefix(
+        store.as_storage().clone(),
+        router.repo_prefix().into(),
+        router.global_prefix().into(),
+    );
+    let base =
+        crab_write::capsule_protocol::initialize(&layout, &"1".repeat(64), "refs/heads/main")
+            .await
+            .unwrap();
+    let plan = "9".repeat(64);
+    let transaction = CapsuleTransaction::for_plan(
+        base.record().digest(),
+        &plan,
+        vec![CapsuleRefEdit::new(
+            "refs/heads/main",
+            None,
+            Some(original.clone()),
+            None,
+        )],
+    )
+    .unwrap();
+    let visibility = CapsuleVisibilityDelta::new(BTreeMap::from([(
+        "refs/heads/main".into(),
+        GitVisibilityEdit::from_replacement_objects(
+            None,
+            original.clone(),
+            vec![tree.clone(), original.clone()],
+        ),
+    )]))
+    .unwrap();
+    let capsule = Capsule::build(
+        &transaction,
+        vec![pack],
+        vec![CapsuleSection::new(
+            CapsuleSectionKind::VisibilityDelta,
+            visibility.encode().unwrap(),
+        )],
+    )
+    .unwrap();
+    crab_write::capsule_protocol::publish(&layout, base, &transaction, capsule)
+        .await
+        .unwrap();
+    assert!(
+        crab_remote::checkpoint::publish_capsule_checkpoint(
+            &layout,
+            1,
+            LIMIT,
+            &CancellationToken::new()
+        )
+        .await
+        .unwrap()
+        .published
+    );
+    let base = crab_write::capsule_protocol::open_root(&layout)
+        .await
+        .unwrap();
+    assert!(base.record().root().checkpoint().is_some());
+    let next = CapsuleTransaction::new(
+        base.record().digest(),
+        vec![CapsuleRefEdit::new(
+            "refs/heads/main",
+            Some(original.clone()),
+            Some(later.clone()),
+            None,
+        )],
+    )
+    .unwrap();
+    let visibility = CapsuleVisibilityDelta::new(BTreeMap::from([(
+        "refs/heads/main".into(),
+        GitVisibilityEdit::from_replacement_objects(
+            Some(original.clone()),
+            later.clone(),
+            vec![tree, original.clone(), later.clone()],
+        ),
+    )]))
+    .unwrap();
+    let capsule = Capsule::build(
+        &next,
+        Vec::new(),
+        vec![CapsuleSection::new(
+            CapsuleSectionKind::VisibilityDelta,
+            visibility.encode().unwrap(),
+        )],
+    )
+    .unwrap();
+    let root = crab_write::capsule_protocol::publish(&layout, base, &next, capsule)
+        .await
+        .unwrap();
+    let receipt = resolve_capsule_plan_receipt(layout.store(), &layout, &plan)
+        .await
+        .unwrap()
+        .unwrap();
+    let controls = [
+        layout.capsule_plan_intent_path(&plan),
+        layout.capsule_plan_receipt_path(&plan),
+        layout.capsule_committed_transaction_path(receipt.committed_activation_id()),
+    ];
+    let mut saved = Vec::new();
+    for path in &controls {
+        saved.push(store.get_with_etag(path).await.unwrap().0);
+    }
+
+    // A valid unpublished run is actual garbage. Advancing only the sweep's
+    // test snapshot makes it eligible without bypassing the v2 reader grace.
+    let unused = CapsuleTransaction::new(
+        root.record().digest(),
+        vec![CapsuleRefEdit::new(
+            "refs/tags/unpublished",
+            None,
+            Some(original.clone()),
+            None,
+        )],
+    )
+    .unwrap();
+    let orphan = crab_write::capsule_protocol::capsule_leaf_run(
+        Capsule::build(&unused, Vec::new(), Vec::new()).unwrap(),
+    )
+    .unwrap();
+    let orphan_path = layout.capsule_path(orphan.hash());
+    store
+        .put_exact(&orphan_path, orphan.bytes().clone())
+        .await
+        .unwrap();
+    let view = crab_read::capsule_protocol::open_view_from_root_with_control(
+        &layout,
+        root.clone(),
+        crab_read::capsule_protocol::CapsuleReadLimits {
+            max_capsule_bytes: LIMIT,
+            max_frontier_bytes: LIMIT,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(view.refs().get("refs/heads/main"), Some(&later));
+    let snapshot = view.git_snapshot().unwrap();
+    let outcome = sweep_capsule_objects(
+        &GcArgs::default(),
+        &store,
+        &layout,
+        root.record().root(),
+        view.capsule_run_pointers(),
+        &snapshot.manifest,
+        &HashSet::new(),
+        &CancellationToken::new(),
+        SystemTime::now() + Duration::from_secs(2 * 3600),
+        Duration::from_secs(3600),
+        Instant::now(),
+        None,
+    )
+    .await
+    .unwrap();
+    assert!(outcome.packs_deleted > 0);
+    assert!(matches!(
+        store.head(&orphan_path).await,
+        Err(CrabError::NotFound { .. })
+    ));
+    for (path, body) in controls.iter().zip(&saved) {
+        assert_eq!(&store.get_with_etag(path).await.unwrap().0, body);
+    }
+
+    // Repair must use historical activation evidence, not today's different tip.
+    store.delete(&controls[1]).await.unwrap();
+    let recovered = resolve_capsule_plan_receipt(layout.store(), &layout, &plan)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(recovered, receipt);
+    assert_eq!(recovered.transaction(), &transaction);
+    assert_eq!(store.get_with_etag(&controls[1]).await.unwrap().0, saved[1]);
+    let current = crab_read::capsule_protocol::open_view(
+        &layout,
+        crab_read::capsule_protocol::CapsuleReadLimits {
+            max_capsule_bytes: LIMIT,
+            max_frontier_bytes: LIMIT,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(current.refs().get("refs/heads/main"), Some(&later));
+}

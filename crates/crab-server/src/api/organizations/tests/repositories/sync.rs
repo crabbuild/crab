@@ -18,9 +18,13 @@ pub(super) async fn exercise(
 ) {
     let sync = format!("{fork}/fork-sync");
     let preview = format!("{sync}?branch=refs%2Fheads%2Fmain");
-    let comparison = |value: Value| json!({"branch":value["branch"],"fork_oid":value["fork_oid"],"upstream_oid":value["upstream_oid"]});
+    let comparison = |value: Value| json!({"branch":value["branch"],"fork_oid":value["fork_oid"],"upstream_oid":value["upstream_oid"],"upstream_repository_id":value["upstream_repository_id"],"request_id":Uuid::now_v7()});
     let update = |value| repository_write(h, Method::POST, &sync, bob, id, value);
-    assert_eq!(h.json(&preview, bob).await["state"], "up_to_date");
+    let initial = h.json(&preview, bob).await;
+    assert_eq!(initial["state"], "up_to_date");
+    let mut nil_nonce = comparison(initial);
+    nil_nonce["request_id"] = json!(Uuid::nil());
+    assert_eq!(update(nil_nonce).await.status(), StatusCode::BAD_REQUEST);
     git(upstream_work, &["checkout", "main"]).await;
     advance(upstream_work, upstream_remote, "first upstream change").await;
     let old = h.json(&preview, bob).await;
@@ -80,6 +84,54 @@ pub(super) async fn exercise(
     }
     assert!(!h.drop_next_fork_sync_reply.load(Ordering::SeqCst));
     assert_eq!(h.json(&preview, bob).await["state"], "up_to_date");
+    git(fork_work, &["fetch", "origin", "main"]).await;
+    git(fork_work, &["merge", "--ff-only", "FETCH_HEAD"]).await;
+    let rulesets = format!("{fork}/rulesets");
+    let original_rules = h.json(&rulesets, alice).await;
+    repository_write(h, Method::PUT, &rulesets, alice, id, json!({
+        "expected_version": original_rules["version"],
+        "rulesets": [{"id":Uuid::now_v7(),"name":"Allow deliberate reset","target":"branch","enforcement":"active","include":["main"],"exclude":[],
+            "restrict_creations":false,"restrict_deletions":false,"require_pull_request":false,"required_approvals":0,
+            "required_code_owner_reviews":false,"required_checks":[],"required_integrations":[],"force_pushes":"allow"}]
+    })).await.error_for_status().unwrap();
+    let old_tip = snapshot["fork_oid"].as_str().unwrap();
+    let synchronized_tip = snapshot["upstream_oid"].as_str().unwrap();
+    git(fork_work, &["reset", "--hard", old_tip]).await;
+    git(
+        fork_work,
+        &[
+            "push",
+            &format!("--force-with-lease=refs/heads/main:{synchronized_tip}"),
+            "origin",
+            "main",
+        ],
+    )
+    .await;
+    // Historical recovery must not replay effects into a deliberately reset ref.
+    update(body.clone()).await.error_for_status().unwrap();
+    assert_eq!(
+        h.json(&preview, bob).await["fork_oid"],
+        snapshot["fork_oid"]
+    );
+    let mut deliberate = body.clone();
+    deliberate["request_id"] = json!(Uuid::now_v7());
+    update(deliberate).await.error_for_status().unwrap();
+    assert_eq!(
+        h.json(&preview, bob).await["fork_oid"],
+        snapshot["upstream_oid"]
+    );
+    let changed_rules = h.json(&rulesets, alice).await;
+    repository_write(
+        h,
+        Method::PUT,
+        &rulesets,
+        alice,
+        id,
+        json!({"expected_version":changed_rules["version"],"rulesets":original_rules["rulesets"]}),
+    )
+    .await
+    .error_for_status()
+    .unwrap();
     git(fork_work, &["fetch", "origin", "main"]).await;
     git(fork_work, &["merge", "--ff-only", "FETCH_HEAD"]).await;
     advance(fork_work, "origin", "fork branch change").await;

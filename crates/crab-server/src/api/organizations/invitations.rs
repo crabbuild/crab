@@ -100,23 +100,27 @@ async fn invite(
     }
     // Record the candidate before the offer can commit. Discovery and mail
     // disclose only offers that the Organization Cell currently confirms.
-    super::discovery::record_candidate(&cells, id, recipient).await?;
-    app::account(&principal)?;
-    let result = app::command_output(
-        cells
-            .command::<Invite>(
-                target(id)?,
-                app::mutation_identity()?,
-                InviteInput {
-                    actor,
-                    recipient,
-                    version: input.version,
-                    role: input.role,
-                    reinstate_version: input.reinstate_version,
-                },
-            )
-            .await,
-    )?;
+    let result = super::with_policy(&server, id, move |_| async move {
+        app::account(&principal)?;
+        super::record_candidate(&cells, id, recipient).await?;
+        app::account(&principal)?;
+        app::command_output(
+            cells
+                .command::<Invite>(
+                    target(id)?,
+                    app::mutation_identity()?,
+                    InviteInput {
+                        actor,
+                        recipient,
+                        version: input.version,
+                        role: input.role,
+                        reinstate_version: input.reinstate_version,
+                    },
+                )
+                .await,
+        )
+    })
+    .await?;
     Ok(Json(applied(result)?))
 }
 async fn cancel(
@@ -127,19 +131,23 @@ async fn cancel(
 ) -> Result<Json<organization::Invitation>> {
     let actor = actor(&server, &principal).await?;
     let cells = server.cells().ok_or(Error::CellUnavailable)?;
-    let result = app::command_output(
-        cells
-            .command::<CancelInvitation>(
-                target(id)?,
-                app::mutation_identity()?,
-                InvitationKey {
-                    actor,
-                    recipient,
-                    version: input.version,
-                },
-            )
-            .await,
-    )?;
+    let result = super::with_policy(&server, id, move |_| async move {
+        app::account(&principal)?;
+        app::command_output(
+            cells
+                .command::<CancelInvitation>(
+                    target(id)?,
+                    app::mutation_identity()?,
+                    InvitationKey {
+                        actor,
+                        recipient,
+                        version: input.version,
+                    },
+                )
+                .await,
+        )
+    })
+    .await?;
     Ok(Json(applied(result)?))
 }
 #[derive(Deserialize)]
@@ -156,8 +164,8 @@ async fn decide(
 ) -> Result<Json<organization::Invitation>> {
     let actor = actor(&server, &principal).await?;
     let worker = Arc::clone(&server);
-    let result = super::with_org_policy(&server, id, move |cancel| async move {
-        super::membership_changes::decide_locked(
+    let result = super::with_policy(&server, id, move |cancel| async move {
+        crate::server::organization_membership::decide_locked(
             &worker,
             id,
             &principal,

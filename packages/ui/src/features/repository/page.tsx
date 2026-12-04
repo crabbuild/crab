@@ -1,3 +1,4 @@
+import { useRequestLifetime } from "@/lib/request-lifetime";
 import { RepositoryStar } from "./star";
 import { RepositoryWatch } from "@/features/notifications/preferences";
 import { PaneResizer } from "@/components/layout/pane-resizer";
@@ -154,6 +155,7 @@ export function RepositoryPage({
   account: string | null;
   onRepositoryChanged: () => void;
 }) {
+  const capture = useRequestLifetime({ scope: repo.id, route: true });
   const route = repositoryRoute(url);
   const view = route?.view ?? "code";
   const publicReader = repo.public_read_only === true;
@@ -316,9 +318,10 @@ export function RepositoryPage({
     setSearchFocusRequest((request) => request + 1);
   }
   async function createBranch(name: string) {
+    const lifetime = capture();
     if (!rev)
       throw new Error("Select a source commit before creating a branch");
-    const response = await fetch(endpoint(repo, "branches"), {
+    const response = await lifetime.fetch(endpoint(repo, "branches"), {
       method: "POST",
       headers: {
         Accept: "application/json",
@@ -328,9 +331,8 @@ export function RepositoryPage({
       },
       body: JSON.stringify({ name, source_oid: rev }),
     });
-    if (response.status === 401)
-      window.dispatchEvent(new Event("crab-session-expired"));
-    const body: unknown = await response.json();
+    const body: unknown = await lifetime.read(() => response.json());
+    lifetime.check();
     if (!response.ok) {
       const failure = body as { error?: { code?: string; message?: string } };
       if (failure.error?.code === "branch_changed") refs.retry();
@@ -361,8 +363,9 @@ export function RepositoryPage({
     retarget: import("./refs").BranchRetarget | null,
     requestId: string,
   ) {
+    const lifetime = capture();
     const path = retarget ? `pulls/${retarget.pull}/head-branch` : "branches";
-    const response = await fetch(endpoint(repo, path), {
+    const response = await lifetime.fetch(endpoint(repo, path), {
       method: retarget ? "POST" : "DELETE",
       headers: {
         Accept: "application/json",
@@ -386,9 +389,8 @@ export function RepositoryPage({
             },
       ),
     });
-    if (response.status === 401)
-      window.dispatchEvent(new Event("crab-session-expired"));
-    const body: unknown = await response.json();
+    const body: unknown = await lifetime.read(() => response.json());
+    lifetime.check();
     if (!response.ok) {
       const failure = body as { error?: { message?: string } };
       throw new Error(
@@ -633,7 +635,6 @@ export function RepositoryPage({
                     key={`${repo.id}:${branch.name}`}
                     repo={repo}
                     branch={branch.name}
-                    csrf={csrf}
                     onUpdated={() => {
                       setSyncedBranch(branch.name);
                       setCreatedRefs((current) =>
@@ -934,7 +935,6 @@ export function RepositoryPage({
                     repo={repo}
                     refs={data}
                     type={view === "branches" ? "branches" : "tags"}
-                    csrf={csrf}
                     onDeleteBranch={canWrite ? deleteBranch : undefined}
                     onBranchCopied={canWrite ? refs.retry : undefined}
                   />
@@ -963,7 +963,6 @@ export function RepositoryPage({
                           directoryHex={
                             kind === "Tree" ? path : parentHex(path)
                           }
-                          csrf={csrf}
                         />
                       ) : (
                         <div className="notice error" role="alert">
@@ -976,7 +975,6 @@ export function RepositoryPage({
                         branch={branch.name}
                         expectedHead={branch.oid}
                         pathHex={path}
-                        csrf={csrf}
                         theme={theme}
                         codeThemes={codeThemes}
                       />
@@ -986,7 +984,6 @@ export function RepositoryPage({
                         branch={branch.name}
                         expectedHead={branch.oid}
                         pathHex={path}
-                        csrf={csrf}
                       />
                     ) : view === "edit" || view === "delete" ? (
                       <div className="notice error" role="alert">
@@ -1164,7 +1161,6 @@ export function RepositoryPage({
                                   directoryHex={
                                     kind === "Tree" ? path : parentHex(path)
                                   }
-                                  csrf={csrf}
                                   theme={theme}
                                   codeThemes={codeThemes}
                                   onOpenTree={

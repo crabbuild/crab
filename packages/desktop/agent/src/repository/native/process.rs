@@ -62,19 +62,85 @@ impl Process {
         selected: Option<&Connection>,
         stop: &CancellationToken,
         id: &str,
-    ) -> Result<u64> {
+    ) -> Result<Opened> {
         self.send(request).await?;
         let response = tokio::select! {
             () = stop.cancelled() => return Err(cancelled(id)),
             result = tokio::time::timeout(READ_TIMEOUT, response(&mut self.stdout, &mut self.receipts, None)) => result.map_err(|_| AgentError::Other("native reader open timed out".into()))??,
         };
-        let Response::Ready { size, remote_url } = response else {
+        let Response::Ready {
+            protocol_version,
+            content,
+            size,
+            remote_url,
+        } = response
+        else {
             return Err(unexpected(response));
         };
+        if protocol_version != crab_types::pointer_read::VERSION {
+            return Err(AgentError::Other(
+                "native pointer protocol mismatch; use the matching bundled CLI".into(),
+            ));
+        }
         if let (Some(selected), Some(remote)) = (selected, remote_url) {
             selected.repository_prefix(&remote)?;
         }
-        Ok(size)
+        Ok(Opened { size, content })
+    }
+
+    pub(super) async fn classify(
+        &mut self,
+        candidates: &[Bytes],
+        selected: Option<&Connection>,
+        stop: &CancellationToken,
+        id: &str,
+    ) -> Result<Vec<crab_types::pointer_read::Classification>> {
+        self.send(Request::Classify {
+            candidates_b64: candidates
+                .iter()
+                .map(|bytes| STANDARD.encode(bytes))
+                .collect(),
+        })
+        .await?;
+        let response = tokio::select! {
+            () = stop.cancelled() => return Err(cancelled(id)),
+            result = tokio::time::timeout(READ_TIMEOUT, response(&mut self.stdout, &mut self.receipts, None)) => result.map_err(|_| AgentError::Other("native catalog classification timed out".into()))??,
+        };
+        let Response::Classified {
+            protocol_version,
+            remote_url,
+            blobs,
+        } = response
+        else {
+            return Err(unexpected(response));
+        };
+        if protocol_version != crab_types::pointer_read::VERSION || blobs.len() != candidates.len()
+        {
+            return Err(AgentError::Other(
+                "native catalog protocol or batch mismatch".into(),
+            ));
+        }
+        if let (Some(selected), Some(remote)) = (selected, remote_url) {
+            selected.repository_prefix(&remote)?;
+        }
+        for (blob, bytes) in blobs.iter().zip(candidates) {
+            let oid = crab_git::pointer_intent::blob_id(bytes)
+                .map_err(std::io::Error::other)?
+                .to_string();
+            let content_matches = match &blob.content {
+                ContentKind::Git { oid: literal } => *literal == oid,
+                ContentKind::Crab => {
+                    matches!(crab_git::classify(bytes), crab_git::PointerKind::Crab(_))
+                }
+                ContentKind::Lfs => false,
+            };
+            if blob.oid != oid || blob.git_size != bytes.len() as u64 || !content_matches {
+                return Err(AgentError::Other(
+                    "native catalog classification changed candidate identity".into(),
+                ));
+            }
+        }
+        Ok(blobs)
     }
 
     pub(super) async fn serve(

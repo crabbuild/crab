@@ -45,14 +45,27 @@ impl Restoration {
         let size = command::blob_size(root, &index.oid, &scope).await?;
         if size < crab_git::MAX_LFS_POINTER_SIZE as u64 {
             let bytes = command::blob(root, &index.oid, 0, size as usize, size, &scope).await?;
-            if let Some((size, identity)) = pointer_metadata(&bytes) {
+            let literal = if matches!(crab_git::classify(&bytes), crab_git::PointerKind::Crab(_)) {
+                let classified = repo
+                    .readers
+                    .classify(root, vec![bytes.clone()], &scope.stop)
+                    .await?;
+                matches!(
+                    classified.first().map(|blob| &blob.content),
+                    Some(crab_types::pointer_read::ContentKind::Git { .. })
+                )
+            } else {
+                false
+            };
+            if !literal && let Some((size, identity)) = pointer_metadata(&bytes) {
                 let target = MaterializationTarget {
                     working,
                     bytes: bytes.clone(),
                     index: Some(index),
                 };
                 let source =
-                    FileSource::pointer(repo, root, bytes, size, identity, Some(target), scope)?;
+                    FileSource::pointer(repo, root, bytes, size, identity, Some(target), scope)
+                        .await?;
                 return Ok(Self {
                     source: RestoreSource::Pointer(Arc::new(source)),
                 });

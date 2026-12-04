@@ -90,6 +90,40 @@ impl RunCatalogSource {
         })
     }
 
+    pub(in crate::capsule_protocol) async fn literal_keys(
+        &self,
+        store: &Store,
+        cache: &PageCache,
+        layer: usize,
+        ranks: &BTreeMap<String, usize>,
+        work: &mut PageWork,
+    ) -> Result<Vec<Vec<u8>>> {
+        if !self
+            .capsules
+            .iter()
+            .any(|(hash, _)| ranks.contains_key(hash))
+        {
+            return Ok(Vec::new());
+        }
+        let Some(Some(root)) = self.pages.roots.get(4) else {
+            return Ok(Vec::new());
+        };
+        Ok(cache
+            .scan(
+                store,
+                &self.path,
+                layer,
+                self.range.clone(),
+                root,
+                Kind::RunCatalogLiterals,
+                work,
+            )
+            .await?
+            .into_iter()
+            .map(|(key, _)| key)
+            .collect())
+    }
+
     pub(in crate::capsule_protocol) async fn lookup(
         &self,
         store: &Store,
@@ -105,6 +139,7 @@ impl RunCatalogSource {
             Kind::CatalogShards => 1,
             Kind::CatalogXorbs => 2,
             Kind::CatalogChunks => 3,
+            Kind::CatalogLiterals => 4,
             _ => return Err(corrupt("unsupported run catalog directory")),
         };
         let mut output = (0..keys.len()).map(|_| Vec::new()).collect::<Vec<_>>();
@@ -115,7 +150,7 @@ impl RunCatalogSource {
         {
             return Ok(output);
         }
-        let Some(root) = &self.pages.roots[position] else {
+        let Some(Some(root)) = self.pages.roots.get(position) else {
             return Ok(output);
         };
         // Verified catalog footer bounds prove absence, as in object-backed

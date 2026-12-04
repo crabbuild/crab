@@ -370,7 +370,7 @@ async fn verify_downloads(cdn: bool) {
             // A shared warm body must not cause another origin payload GET.
             browser.run(&["click", &selector]).await;
             tokio::time::timeout(BUDGET, async {
-                while !std::fs::metadata(&downloads.join(name)).is_ok_and(|file| file.len() == SIZE)
+                while !std::fs::metadata(downloads.join(name)).is_ok_and(|file| file.len() == SIZE)
                     || partial.exists()
                 {
                     tokio::time::sleep(Duration::from_millis(250)).await;

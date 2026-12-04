@@ -4,7 +4,8 @@ use tokio::io::AsyncRead;
 
 use crate::{EntryMode, Error, ErrorKind, GitPath, ObjectId, RepositoryLocator, Result};
 
-const RECOVERY_TOKEN_VERSION: u32 = 6;
+const RECOVERY_TOKEN_VERSION: u32 = 7;
+const TAGGED_RECOVERY_TOKEN_VERSION: u32 = 6;
 
 const MAX_TOKEN_BYTES: usize = 1024 * 1024;
 pub(crate) const MAX_REF_UPDATES: usize = 1024;
@@ -501,13 +502,27 @@ impl RefBatch {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct RequestBinding {
+pub(crate) struct RequestBinding {
     placement: [u8; 32],
     repository: String,
     refs: RefBatch,
     pack: Option<PackBinding>,
     content: Option<ContentBinding>,
     commit: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "present_column",
+        skip_serializing_if = "Option::is_none"
+    )]
+    git_literals: Option<std::collections::BTreeMap<String, u64>>,
+}
+
+fn present_column<'de, D, T>(deserializer: D) -> std::result::Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    T::deserialize(deserializer).map(Some)
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -531,6 +546,12 @@ pub(crate) struct ContentFileBinding {
     pub(crate) file_hash: [u8; 32],
     pub(crate) size: u64,
     pub(crate) shard_hash: [u8; 32],
+    #[serde(
+        default,
+        deserialize_with = "present_column",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub(crate) git_blobs: Option<std::collections::BTreeMap<String, u64>>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -560,12 +581,36 @@ impl ContentBinding {
                     file_hash: *file.file_hash(),
                     size: file.size(),
                     shard_hash: *file.shard_hash(),
+                    git_blobs: Some(
+                        file.pointer_blobs()
+                            .iter()
+                            .map(|(oid, size)| (oid.to_string(), *size))
+                            .collect(),
+                    ),
                 })
                 .collect(),
         }
     }
 
-    fn validate(&self) -> Result<()> {
+    fn validate(&self, version: u32) -> Result<()> {
+        let mut blobs = std::collections::BTreeSet::new();
+        for file in &self.files {
+            match (version, &file.git_blobs) {
+                (TAGGED_RECOVERY_TOKEN_VERSION, None) => {}
+                (RECOVERY_TOKEN_VERSION, Some(identities))
+                    if !identities.is_empty()
+                        && identities.iter().all(|(oid, size)| {
+                            ObjectId::from_hex(oid).is_ok()
+                                && (1..=crab_types::pointer::MAX_POINTER_SIZE as u64).contains(size)
+                                && blobs.insert(oid)
+                        }) => {}
+                _ => {
+                    return Err(invalid(
+                        "recovery native Git pointer associations do not match its version",
+                    ));
+                }
+            }
+        }
         let valid_artifacts = |artifacts: &[ContentArtifactBinding]| {
             let mut identities = std::collections::BTreeSet::new();
             artifacts
@@ -605,7 +650,60 @@ impl ContentBinding {
 }
 
 impl RequestBinding {
-    fn validate(&self, backend: &RecoveryBackend) -> Result<()> {
+    pub(crate) fn new(
+        placement: [u8; 32],
+        repository: String,
+        refs: RefBatch,
+        pack: Option<&crab_remote::prepare::PackBinding>,
+        content: Option<&crab_remote::prepare::PreparedContent>,
+        git_literals: &std::collections::BTreeMap<String, u64>,
+        commit: Option<ObjectId>,
+    ) -> Self {
+        Self {
+            placement,
+            repository,
+            refs,
+            pack: pack.map(|pack| PackBinding {
+                pack_id: pack.pack_id().to_owned(),
+                size: pack.size(),
+            }),
+            content: content.map(ContentBinding::from_owner),
+            commit: commit.map(|oid| oid.to_string()),
+            git_literals: Some(git_literals.clone()),
+        }
+    }
+
+    fn validate(&self, backend: &RecoveryBackend, version: u32) -> Result<()> {
+        match (version, &self.git_literals) {
+            (TAGGED_RECOVERY_TOKEN_VERSION, None) => {}
+            (RECOVERY_TOKEN_VERSION, Some(rows)) => {
+                let mut catalog = crab_metadata::capsule_protocol::PointerCatalog::new();
+                for (oid, size) in rows {
+                    catalog
+                        .insert_literal(oid.clone(), *size)
+                        .map_err(|_| invalid("recovery literal Git binding is invalid"))?;
+                }
+                if self
+                    .content
+                    .iter()
+                    .flat_map(|content| &content.files)
+                    .any(|file| {
+                        file.git_blobs
+                            .as_ref()
+                            .is_some_and(|blobs| blobs.keys().any(|oid| rows.contains_key(oid)))
+                    })
+                {
+                    return Err(invalid(
+                        "one recovery Git blob cannot be both literal and managed",
+                    ));
+                }
+            }
+            _ => {
+                return Err(invalid(
+                    "recovery literal Git bindings do not match its version",
+                ));
+            }
+        }
         match backend {
             RecoveryBackend::Direct => {
                 RepositoryLocator::new(&self.repository)?;
@@ -644,7 +742,7 @@ impl RequestBinding {
             return Err(invalid("recovery token contains an invalid prepared pack"));
         }
         if let Some(content) = &self.content {
-            content.validate()?;
+            content.validate(version)?;
             if self.pack.is_none() {
                 return Err(invalid("prepared content requires a Git pack"));
             }
@@ -702,70 +800,32 @@ impl RecoveryToken {
         refs: RefBatch,
         pack: Option<&crab_remote::prepare::PackBinding>,
         content: Option<&crab_remote::prepare::PreparedContent>,
+        git_literals: &std::collections::BTreeMap<String, u64>,
         commit: Option<ObjectId>,
     ) -> Result<Self> {
-        let backend = RecoveryBackend::Direct;
-        let request = RequestBinding {
+        let request = RequestBinding::new(
             placement,
-            repository: repository.direct_prefix()?.to_owned(),
+            repository.direct_prefix()?.to_owned(),
             refs,
-            pack: pack.map(|pack| PackBinding {
-                pack_id: pack.pack_id().to_owned(),
-                size: pack.size(),
-            }),
-            content: content.map(ContentBinding::from_owner),
-            commit: commit.map(|oid| oid.to_string()),
-        };
-        request.validate(&backend)?;
-        let digest = crab_metadata::receipts::publication_request_digest(&(
-            RECOVERY_TOKEN_VERSION,
-            &backend,
-            &request,
-        ))
-        .map_err(metadata_error)?;
-        let nonce = *uuid::Uuid::now_v7().as_bytes();
-        let plan = crab_metadata::receipts::publication_plan_id(&digest, &nonce);
-        let token = Self(TokenBinding {
-            version: RECOVERY_TOKEN_VERSION,
-            backend,
-            operation_nonce: nonce,
-            request,
-            request_digest: digest,
-            plan_id: blake3::Hash::from(plan).to_hex().to_string(),
-        });
-        if token.to_json()?.len() > MAX_TOKEN_BYTES {
-            return Err(invalid("recovery token exceeds 1 MiB"));
-        }
-        Ok(token)
+            pack,
+            content,
+            git_literals,
+            commit,
+        );
+        Self::bind(request, RecoveryBackend::Direct)
     }
 
     #[cfg(feature = "service")]
     pub(crate) fn new_managed(
-        placement: [u8; 32],
-        repository: &RepositoryLocator,
-        refs: RefBatch,
-        pack: Option<&crab_remote::prepare::PackBinding>,
-        content: Option<&crab_remote::prepare::PreparedContent>,
-        commit: Option<ObjectId>,
+        request: RequestBinding,
         push_id: uuid::Uuid,
         finalize: crab_auth::managed::PushFinalizeRequest,
     ) -> Result<Self> {
-        let repository = repository
-            .managed_url()
-            .ok_or_else(|| invalid("managed recovery requires a managed repository"))?;
-        let backend = RecoveryBackend::Managed { push_id, finalize };
-        let request = RequestBinding {
-            placement,
-            repository,
-            refs,
-            pack: pack.map(|pack| PackBinding {
-                pack_id: pack.pack_id().to_owned(),
-                size: pack.size(),
-            }),
-            content: content.map(ContentBinding::from_owner),
-            commit: commit.map(|oid| oid.to_string()),
-        };
-        request.validate(&backend)?;
+        Self::bind(request, RecoveryBackend::Managed { push_id, finalize })
+    }
+
+    fn bind(request: RequestBinding, backend: RecoveryBackend) -> Result<Self> {
+        request.validate(&backend, RECOVERY_TOKEN_VERSION)?;
         let digest = crab_metadata::receipts::publication_request_digest(&(
             RECOVERY_TOKEN_VERSION,
             &backend,
@@ -803,7 +863,10 @@ impl RecoveryToken {
         let binding: TokenBinding = serde_json::from_str(json).map_err(|source| {
             Error::with_source(ErrorKind::InvalidInput, "invalid recovery token", source)
         })?;
-        if binding.version != RECOVERY_TOKEN_VERSION {
+        if !matches!(
+            binding.version,
+            TAGGED_RECOVERY_TOKEN_VERSION | RECOVERY_TOKEN_VERSION
+        ) {
             return Err(Error::new(
                 ErrorKind::UnsupportedCapability,
                 "unsupported recovery token version or backend",
@@ -815,9 +878,11 @@ impl RecoveryToken {
                 "recovery token requires its original UUIDv7 operation nonce",
             ));
         }
-        binding.request.validate(&binding.backend)?;
+        binding
+            .request
+            .validate(&binding.backend, binding.version)?;
         let digest = crab_metadata::receipts::publication_request_digest(&(
-            RECOVERY_TOKEN_VERSION,
+            binding.version,
             &binding.backend,
             &binding.request,
         ))
@@ -840,6 +905,19 @@ impl RecoveryToken {
     #[cfg(feature = "local")]
     pub(crate) fn ref_batch(&self) -> &RefBatch {
         &self.0.request.refs
+    }
+
+    pub(crate) fn tagged_read_only(&self) -> bool {
+        self.0.version == TAGGED_RECOVERY_TOKEN_VERSION
+    }
+
+    pub(crate) fn literal_blobs(&self) -> Result<&std::collections::BTreeMap<String, u64>> {
+        self.0.request.git_literals.as_ref().ok_or_else(|| {
+            Error::new(
+                ErrorKind::UnsupportedCapability,
+                "tagged recovery tokens permit read-only reconciliation",
+            )
+        })
     }
 
     pub(crate) fn placement(&self) -> &[u8; 32] {
@@ -1031,9 +1109,84 @@ mod tests {
             RefBatch::new(vec![RefUpdate::create("refs/tags/v1", oid).unwrap()]).unwrap(),
             None,
             None,
+            &std::collections::BTreeMap::new(),
             None,
         )
         .unwrap()
+    }
+
+    #[test]
+    fn tagged_v6_native_recovery_fixture_keeps_exact_identity_and_encoding() {
+        let json = include_str!("../tests/fixtures/recovery-v6/direct-native.json");
+        let token = RecoveryToken::from_json(json).unwrap();
+        assert_eq!(token.0.version, 6);
+        assert_eq!(token.to_json().unwrap(), json);
+    }
+
+    #[cfg(feature = "service")]
+    #[test]
+    fn tagged_v6_managed_native_fixture_keeps_exact_identity_and_encoding() {
+        let json = include_str!("../tests/fixtures/recovery-v6/managed-native.json");
+        let token = RecoveryToken::from_json(json).unwrap();
+        assert!(token.managed_finalize().is_some());
+        assert_eq!(token.0.version, 6);
+        assert_eq!(token.to_json().unwrap(), json);
+    }
+
+    #[test]
+    fn recovery_version_dispatch_rejects_retagging_and_null_columns() {
+        let mut future: serde_json::Value =
+            serde_json::from_str(&token().to_json().unwrap()).unwrap();
+        assert_eq!(future["version"], 7);
+        future["version"] = 8.into();
+        assert_eq!(
+            RecoveryToken::from_json(&future.to_string())
+                .unwrap_err()
+                .kind(),
+            ErrorKind::UnsupportedCapability
+        );
+        let legacy: serde_json::Value = serde_json::from_str(include_str!(
+            "../tests/fixtures/recovery-v6/direct-native.json"
+        ))
+        .unwrap();
+        for (path, value) in [
+            ("/request/git_literals", serde_json::json!({})),
+            ("/request/git_literals", serde_json::Value::Null),
+            ("/request/content/files/0/git_blobs", serde_json::json!({})),
+            (
+                "/request/content/files/0/git_blobs",
+                serde_json::Value::Null,
+            ),
+        ] {
+            let mut changed = legacy.clone();
+            if path == "/request/git_literals" {
+                changed["request"]["git_literals"] = value;
+            } else {
+                changed["request"]["content"]["files"][0]["git_blobs"] = value;
+            }
+            let digest = crab_metadata::receipts::publication_request_digest(&(
+                6,
+                &changed["backend"],
+                &changed["request"],
+            ))
+            .unwrap();
+            changed["request_digest"] = serde_json::json!(digest);
+            let nonce: [u8; 16] =
+                serde_json::from_value(changed["operation_nonce"].clone()).unwrap();
+            changed["plan_id"] = blake3::Hash::from(crab_metadata::receipts::publication_plan_id(
+                &digest, &nonce,
+            ))
+            .to_hex()
+            .to_string()
+            .into();
+            assert!(
+                RecoveryToken::from_json(&changed.to_string()).is_err(),
+                "{path}"
+            );
+        }
+        let mut relabeled = legacy;
+        relabeled["version"] = 7.into();
+        assert!(RecoveryToken::from_json(&relabeled.to_string()).is_err());
     }
 
     #[test]

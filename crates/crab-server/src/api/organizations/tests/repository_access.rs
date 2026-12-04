@@ -226,7 +226,7 @@ async fn owner_inspects_configured_roles_and_a_team_revocation_invalidates_the_p
         .auth
         .as_ref()
         .unwrap()
-        .set_account_suspended("bob-id", 0, true)
+        .set_account_suspended([1; 32], "bob-id", 0, true)
         .await
         .unwrap();
     let blocked = f.h.json(&path, &f.alice).await;

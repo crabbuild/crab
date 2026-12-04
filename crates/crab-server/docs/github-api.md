@@ -14,12 +14,15 @@ accepts only an interactive browser session (a token cannot mint tokens):
 
 ```http
 POST /api/personal-access-tokens
-{"name": "GitHub CLI", "scopes": ["repo", "read:org", "gist"], "expires_in_days": 30}
+{"name": "GitHub CLI", "scopes": ["repo", "read:org", "gist"], "expires_in_days": 30, "request_id": "UUID", "expected_sign_in_id": "CURRENT_SESSION_SIGN_IN_UUID"}
 ```
 
-The response contains `token` once; Crab stores only its digest. `GET` lists
-your tokens and `DELETE /api/personal-access-tokens/{id}` revokes one. Tokens
-expire after 1 to 366 days, and at most 50 exist per account.
+Only the original proved issuance returns `{state:"issued",credential:{token,...}}`;
+Crab stores only its digest. `GET` returns `missing` or a bounded `ready` inventory
+with issued `items` and `pending` admissions.
+`DELETE /api/personal-access-tokens/{id}` cancels or revokes one, including a listed Pending
+reservation whose request journal is lost. Tokens expire after 1 to 366 days, and
+at most50 reservations exist per account.
 
 | Scope | Effect |
 | --- | --- |

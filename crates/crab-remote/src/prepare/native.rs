@@ -44,14 +44,59 @@ struct StagedFile {
     file_hash: crab_xet::hash::MerkleHash,
     size: u64,
     chunks: Vec<crab_xet::hash::MerkleHash>,
-    placements: crab_xet::reconstruction::ChunkPlacementMap,
-    dependencies: Vec<Arc<crab_xet::shard::MDBXorbInfo>>,
 }
 
 struct NativeArtifact {
     body_hash: [u8; 32],
     size: u64,
     path: PathBuf,
+}
+
+#[derive(Default)]
+struct NativeInventory {
+    placements: crab_xet::reconstruction::ChunkPlacementMap,
+    dependencies: HashMap<crab_xet::hash::MerkleHash, Arc<crab_xet::shard::MDBXorbInfo>>,
+    artifacts: BTreeMap<[u8; 32], NativeArtifact>,
+}
+
+impl NativeInventory {
+    fn record(
+        &mut self,
+        hash: crab_xet::hash::MerkleHash,
+        placements: &[crab_xet::xorb::format::ChunkPlacement],
+        artifact: NativeArtifact,
+    ) -> Result<()> {
+        let info = Arc::new(
+            crab_xet::shard::xorb_info_from_placements(hash, placements)
+                .map_err(Error::ContentFormat)?,
+        );
+        if let Some(existing) = self.dependencies.get(&hash) {
+            if existing.as_ref() != info.as_ref() {
+                return Err(content("prepared xorb metadata collision"));
+            }
+        } else {
+            self.dependencies.insert(hash, info);
+        }
+        for placement in placements {
+            if let Some(existing) = self.placements.get(&placement.chunk_hash) {
+                if existing.uncompressed_size != placement.uncompressed_size {
+                    return Err(content("prepared chunk size collision"));
+                }
+            } else {
+                self.placements
+                    .insert(placement.chunk_hash, placement.clone());
+            }
+        }
+        let key = hash.into();
+        if let Some(existing) = self.artifacts.get(&key) {
+            if existing.body_hash != artifact.body_hash || existing.size != artifact.size {
+                return Err(content("prepared xorb identity collision"));
+            }
+        } else {
+            self.artifacts.insert(key, artifact);
+        }
+        Ok(())
+    }
 }
 
 /// Chunks `sources` into xorbs and shards below `directory` and returns the
@@ -74,102 +119,98 @@ pub async fn prepare_native_content(
         crab_xet::xorb::builder::XorbBuilder::new,
     );
     let mut staged_files = Vec::with_capacity(sources.len());
-    let mut xorbs = BTreeMap::<[u8; 32], NativeArtifact>::new();
-    for (index, source) in sources.iter().enumerate() {
-        #[cfg(feature = "local")]
-        let source = match source {
-            NativeSource::Hydrated(source) => source,
-            NativeSource::Staged(_) => continue,
-        };
-        #[cfg(not(feature = "local"))]
-        let NativeSource::Hydrated(source) = source;
-        let repository_path = format!("hydrated-{index}");
-        let progress = crab_staging::stream::StreamStageProgress {
-            xorb_builder: Some(builder.clone()),
-            ..Default::default()
-        };
-        let result = match &source.descriptor {
-            Some(descriptor) => {
-                crab_staging::stream::stage_file_streaming_from_descriptor_as(
-                    descriptor.try_clone()?,
-                    &source.path,
-                    directory,
-                    Path::new(&repository_path),
-                    &staging,
-                    progress,
-                    cancel,
-                )
-                .await
-            }
-            None => {
-                crab_staging::stream::stage_file_streaming_as(
-                    &source.path,
-                    directory,
-                    Path::new(&repository_path),
-                    &staging,
-                    progress,
-                    cancel,
-                )
-                .await
-            }
-        }
-        .map_err(staging_error)?;
-        let file_hash = crab_xet::hash::MerkleHash::from(result.file_hash);
-        if result.size != source.size
-            || source
-                .expected_hash
-                .is_some_and(|expected| expected != result.file_hash)
-        {
-            return Err(content(
-                "hydrated content differs from its committed Crab pointer",
-            ));
-        }
-        let mut chunks =
-            Vec::with_capacity(usize::try_from(result.recipe.chunk_count()).unwrap_or(0));
-        let mut occurrence = 0u64;
-        while occurrence < result.recipe.chunk_count() {
-            let page = staging
-                .recipe_page(&result.recipe, occurrence)
-                .map_err(staging_error)?;
-            if page.chunks.is_empty() || page.start_occurrence != occurrence {
-                return Err(content("staged hydrated recipe is incomplete"));
-            }
-            occurrence = page.next_occurrence();
-            chunks.extend(page.chunks.into_iter().map(|chunk| chunk.chunk_hash));
-        }
-        let mut placements = HashMap::new();
-        let mut dependencies = Vec::new();
-        for xorb in result.prepared_xorbs {
-            let info = crab_xet::shard::xorb_info_from_placements(xorb.hash, &xorb.placements)
-                .map_err(Error::ContentFormat)?;
-            for placement in &xorb.placements {
-                placements
-                    .entry(placement.chunk_hash)
-                    .or_insert_with(|| placement.clone());
-            }
-            dependencies.push(Arc::new(info));
-            let protocol_hash: [u8; 32] = xorb.hash.into();
-            let body_hash = body_hash(&xorb.payload_hash)?;
-            let artifact = NativeArtifact {
-                body_hash,
-                size: xorb.bytes,
-                path: crab_staging::push_plan::prepared_xorb_path(staging.root(), &xorb.hash),
+    let mut inventory = NativeInventory::default();
+    let gathered = async {
+        for (index, source) in sources.iter().enumerate() {
+            #[cfg(feature = "local")]
+            let source = match source {
+                NativeSource::Hydrated(source) => source,
+                NativeSource::Staged(_) => continue,
             };
-            if let Some(existing) = xorbs.insert(protocol_hash, artifact)
-                && (existing.body_hash != body_hash || existing.size != xorb.bytes)
-            {
-                return Err(content("prepared xorb identity collision"));
+            #[cfg(not(feature = "local"))]
+            let NativeSource::Hydrated(source) = source;
+            let repository_path = format!("hydrated-{index}");
+            let progress = crab_staging::stream::StreamStageProgress {
+                xorb_builder: Some(builder.clone()),
+                ..Default::default()
+            };
+            let result = match &source.descriptor {
+                Some(descriptor) => {
+                    crab_staging::stream::stage_file_streaming_from_descriptor_as(
+                        descriptor.try_clone()?,
+                        &source.path,
+                        directory,
+                        Path::new(&repository_path),
+                        &staging,
+                        progress,
+                        cancel,
+                    )
+                    .await
+                }
+                None => {
+                    crab_staging::stream::stage_file_streaming_as(
+                        &source.path,
+                        directory,
+                        Path::new(&repository_path),
+                        &staging,
+                        progress,
+                        cancel,
+                    )
+                    .await
+                }
             }
+            .map_err(staging_error)?;
+            let file_hash = crab_xet::hash::MerkleHash::from(result.file_hash);
+            if result.size != source.size
+                || source
+                    .expected_hash
+                    .is_some_and(|expected| expected != result.file_hash)
+            {
+                return Err(content(
+                    "hydrated content differs from its committed Crab pointer",
+                ));
+            }
+            let mut chunks =
+                Vec::with_capacity(usize::try_from(result.recipe.chunk_count()).unwrap_or(0));
+            let mut occurrence = 0u64;
+            while occurrence < result.recipe.chunk_count() {
+                let page = staging
+                    .recipe_page(&result.recipe, occurrence)
+                    .map_err(staging_error)?;
+                if page.chunks.is_empty() || page.start_occurrence != occurrence {
+                    return Err(content("staged hydrated recipe is incomplete"));
+                }
+                occurrence = page.next_occurrence();
+                chunks.extend(page.chunks.into_iter().map(|chunk| chunk.chunk_hash));
+            }
+            // Results contain newly prepared xorbs only. Later files can reuse
+            // earlier verified chunks, so recipes resolve against one candidate inventory.
+            for xorb in result.prepared_xorbs {
+                inventory.record(
+                    xorb.hash,
+                    &xorb.placements,
+                    NativeArtifact {
+                        body_hash: body_hash(&xorb.payload_hash)?,
+                        size: xorb.bytes,
+                        path: crab_staging::push_plan::prepared_xorb_path(
+                            staging.root(),
+                            &xorb.hash,
+                        ),
+                    },
+                )?;
+            }
+            staged_files.push(StagedFile {
+                file_hash,
+                size: result.size,
+                chunks,
+            });
         }
-        staged_files.push(StagedFile {
-            file_hash,
-            size: result.size,
-            chunks,
-            placements,
-            dependencies,
-        });
+        Ok::<_, Error>(())
     }
-    staging.close().await.map_err(staging_error)?;
+    .await;
+    let closed = staging.close().await.map_err(staging_error);
+    gathered?;
+    closed?;
 
     #[cfg(feature = "local")]
     for source in sources {
@@ -186,45 +227,35 @@ pub async fn prepare_native_content(
                 "prepared staging plan differs from its committed Crab pointer",
             ));
         }
-        let mut placements = HashMap::new();
-        let mut dependencies = Vec::new();
+        let mut covered = std::collections::HashSet::new();
         for planned in &source.plan.prepared_xorbs {
             if !planned.upload {
                 continue;
             }
             let xorb_hash = planned.hash().map_err(staging_error)?;
-            let planned_placements = planned
+            let placements = planned
                 .placements
                 .iter()
                 .map(crab_staging::push_plan::PlannedPlacement::to_placement)
                 .collect::<std::result::Result<Vec<_>, _>>()
                 .map_err(staging_error)?;
-            let info = crab_xet::shard::xorb_info_from_placements(xorb_hash, &planned_placements)
-                .map_err(Error::ContentFormat)?;
-            for placement in &planned_placements {
-                placements
-                    .entry(placement.chunk_hash)
-                    .or_insert_with(|| placement.clone());
-            }
-            dependencies.push(Arc::new(info));
-            let protocol_hash: [u8; 32] = xorb_hash.into();
-            let body_hash = body_hash(&planned.payload_hash)?;
-            let artifact = NativeArtifact {
-                body_hash,
-                size: planned.bytes,
-                path: crab_staging::push_plan::prepared_xorb_path(&source.staging_root, &xorb_hash),
-            };
-            if let Some(existing) = xorbs.insert(protocol_hash, artifact)
-                && (existing.body_hash != body_hash || existing.size != planned.bytes)
-            {
-                return Err(content("prepared xorb identity collision"));
-            }
+            covered.extend(placements.iter().map(|placement| placement.chunk_hash));
+            inventory.record(
+                xorb_hash,
+                &placements,
+                NativeArtifact {
+                    body_hash: body_hash(&planned.payload_hash)?,
+                    size: planned.bytes,
+                    path: crab_staging::push_plan::prepared_xorb_path(
+                        &source.staging_root,
+                        &xorb_hash,
+                    ),
+                },
+            )?;
         }
-        if source
-            .chunks
-            .iter()
-            .any(|chunk| !placements.contains_key(chunk))
-        {
+        // Each supplied staging plan proves its own complete local sequence;
+        // another source's inventory cannot repair an incomplete caller claim.
+        if source.chunks.iter().any(|chunk| !covered.contains(chunk)) {
             return Err(content(
                 "prepared staging plan does not cover every file chunk",
             ));
@@ -233,19 +264,25 @@ pub async fn prepare_native_content(
             file_hash: source.file_hash,
             size: source.size,
             chunks: source.chunks.clone(),
-            placements,
-            dependencies,
         });
     }
 
     let mut session = crab_xet::shard::PushShardSession::new();
     let mut shard_indices = Vec::with_capacity(staged_files.len());
     let mut referenced_xorbs = std::collections::BTreeSet::new();
+    let mut unique_files = HashMap::new();
     for file in &staged_files {
+        if let Some((size, shard)) = unique_files.get(&file.file_hash) {
+            if *size != file.size {
+                return Err(content("prepared file size collision"));
+            }
+            shard_indices.push(*shard);
+            continue;
+        }
         let info = crab_xet::shard::file_info_from_placements(
             file.file_hash,
             &file.chunks,
-            &file.placements,
+            &inventory.placements,
         )
         .map_err(Error::ContentFormat)?;
         let required = info
@@ -254,17 +291,21 @@ pub async fn prepare_native_content(
             .map(|segment| segment.xorb_hash)
             .collect::<std::collections::BTreeSet<_>>();
         referenced_xorbs.extend(required.iter().map(|hash| <[u8; 32]>::from(*hash)));
-        let dependencies = file
-            .dependencies
+        let dependencies = required
             .iter()
-            .filter(|dependency| required.contains(&dependency.metadata.xorb_hash))
-            .cloned()
-            .collect::<Vec<_>>();
-        shard_indices.push(
-            session
-                .add_file_bundle(info, &dependencies)
-                .map_err(Error::ContentFormat)?,
-        );
+            .map(|hash| {
+                inventory
+                    .dependencies
+                    .get(hash)
+                    .cloned()
+                    .ok_or_else(|| content("prepared file dependency is missing"))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let shard = session
+            .add_file_bundle(info, &dependencies)
+            .map_err(Error::ContentFormat)?;
+        unique_files.insert(file.file_hash, (file.size, shard));
+        shard_indices.push(shard);
     }
     let finalized = session.finalize().map_err(Error::ContentFormat)?;
     let mut shards = Vec::with_capacity(finalized.len());
@@ -281,27 +322,35 @@ pub async fn prepare_native_content(
             path,
         ));
     }
-    let mut files = Vec::with_capacity(staged_files.len());
+    let mut files: Vec<ContentFile> = Vec::with_capacity(unique_files.len());
+    let mut pointer_blobs = BTreeMap::<[u8; 32], BTreeMap<gix_hash::ObjectId, u64>>::new();
     let mut pointers = Vec::with_capacity(staged_files.len());
     for (file, shard_index) in staged_files.into_iter().zip(shard_indices) {
         let shard_hash = *shard_hashes
             .get(shard_index)
             .ok_or_else(|| content("prepared shard index is missing"))?;
-        pointers.push(
-            crab_types::pointer::Pointer {
-                file_hash: file.file_hash.into(),
-                size: file.size,
-                shard_hint: Some(shard_hash),
-            }
-            .serialize(),
-        );
-        files.push(ContentFile::new(
-            file.file_hash.into(),
-            file.size,
-            shard_hash,
-        ));
+        let pointer = crab_types::pointer::Pointer {
+            file_hash: file.file_hash.into(),
+            size: file.size,
+            shard_hint: Some(shard_hash),
+        }
+        .serialize();
+        let oid = crab_git::pointer_intent::blob_id(&pointer).map_err(std::io::Error::other)?;
+        let bindings = pointer_blobs
+            .entry(file.file_hash.into())
+            .or_insert_with(|| {
+                files.push(ContentFile::new(
+                    file.file_hash.into(),
+                    file.size,
+                    shard_hash,
+                ));
+                BTreeMap::new()
+            });
+        bindings.insert(oid, pointer.len() as u64);
+        pointers.push(pointer);
     }
-    let xorbs = xorbs
+    let xorbs = inventory
+        .artifacts
         .into_iter()
         .filter_map(|(protocol_hash, artifact)| {
             referenced_xorbs.contains(&protocol_hash).then(|| {
@@ -314,7 +363,9 @@ pub async fn prepare_native_content(
             })
         })
         .collect();
-    let content = PreparedContent::new(xorbs, shards, files, max_bytes, cancel).await?;
+    let content = PreparedContent::new(xorbs, shards, files, max_bytes, cancel)
+        .await?
+        .with_pointer_blobs(pointer_blobs)?;
     Ok((content, pointers))
 }
 

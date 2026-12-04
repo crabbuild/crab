@@ -9,6 +9,7 @@ pub(super) struct Preparation<'a> {
     pub updates: &'a [LocalPushUpdate],
     pub scratch: &'a std::path::Path,
     pub origin: &'a crab_storage::StoreLayout<crab_storage::Store>,
+    pub literals: &'a std::collections::BTreeMap<String, u64>,
     pub limits: crate::ReadLimits,
 }
 
@@ -24,10 +25,12 @@ pub(super) async fn prepare(
         updates,
         scratch,
         origin,
+        literals,
         limits,
     } = input;
     let max_bytes = limits.max_fetched_bytes;
-    let pointers = discover_push_pointers(tools, root, advertised, updates, cancel).await?;
+    let pointers =
+        discover_push_pointers(tools, root, advertised, updates, literals, cancel).await?;
     let lfs = prepare_lfs(
         tools,
         root,
@@ -52,7 +55,13 @@ pub(super) async fn prepare(
 }
 
 async fn prepare_xet(
-    pointers: std::collections::BTreeMap<[u8; 32], crab_types::pointer::Pointer>,
+    pointers: std::collections::BTreeMap<
+        [u8; 32],
+        (
+            crab_types::pointer::Pointer,
+            std::collections::BTreeMap<gix_hash::ObjectId, u64>,
+        ),
+    >,
     common: &std::path::Path,
     scratch: &std::path::Path,
     origin: &crab_storage::StoreLayout<crab_storage::Store>,
@@ -84,7 +93,7 @@ async fn prepare_xet(
         })?;
     let mut sources = Vec::new();
     let mut remote_xorbs = std::collections::BTreeMap::new();
-    for (index, pointer) in pointers.values().enumerate() {
+    for (index, (pointer, _)) in pointers.values().enumerate() {
         let file_hash = crab_xet::hash::MerkleHash::from(pointer.file_hash);
         let Some(recipe) = staging
             .published_recipe_for_file(&file_hash)
@@ -248,12 +257,37 @@ async fn prepare_xet(
         crab_remote::prepare::prepare_native_content(&sources, scratch, max_bytes, cancel)
             .await
             .map_err(preparation_error)?;
-    Ok(Some(content))
+    let bindings = content
+        .files()
+        .iter()
+        .map(|file| {
+            pointers
+                .get(file.file_hash())
+                .map(|(_, blobs)| (*file.file_hash(), blobs.clone()))
+                .ok_or_else(|| {
+                    Error::new(
+                        ErrorKind::Corruption,
+                        "prepared native file lost its exact Git identities",
+                    )
+                })
+        })
+        .collect::<Result<std::collections::BTreeMap<_, _>>>()?;
+    Ok(Some(
+        content
+            .with_pointer_blobs(bindings)
+            .map_err(preparation_error)?,
+    ))
 }
 
 #[derive(Default)]
 struct PushPointers {
-    crab: std::collections::BTreeMap<[u8; 32], crab_types::pointer::Pointer>,
+    crab: std::collections::BTreeMap<
+        [u8; 32],
+        (
+            crab_types::pointer::Pointer,
+            std::collections::BTreeMap<gix_hash::ObjectId, u64>,
+        ),
+    >,
     lfs: std::collections::BTreeMap<[u8; 32], crab_git::LfsPointer>,
 }
 
@@ -354,6 +388,7 @@ async fn discover_push_pointers(
     root: &std::path::Path,
     advertised: &std::collections::BTreeMap<String, String>,
     updates: &[LocalPushUpdate],
+    literals: &std::collections::BTreeMap<String, u64>,
     cancel: &tokio_util::sync::CancellationToken,
 ) -> Result<PushPointers> {
     let targets = updates
@@ -457,6 +492,19 @@ async fn discover_push_pointers(
                 .await
                 .map_err(local_error)?
                 .stdout;
+            let actual_oid = crab_git::pointer_intent::blob_id(&body).map_err(|source| {
+                Error::with_source(
+                    ErrorKind::Corruption,
+                    "cannot verify Git pointer identity",
+                    source,
+                )
+            })?;
+            if actual_oid.to_string() != oid || body.len() != size {
+                return Err(Error::new(
+                    ErrorKind::Corruption,
+                    "Git candidate bytes differ from its requested identity",
+                ));
+            }
             let pointer = match crab_git::classify(&body) {
                 crab_git::pointer_detect::PointerKind::Lfs(pointer) => {
                     if let Some(existing) = pointers.lfs.insert(pointer.oid, pointer.clone())
@@ -472,14 +520,26 @@ async fn discover_push_pointers(
                 crab_git::pointer_detect::PointerKind::Crab(pointer) => pointer,
                 crab_git::pointer_detect::PointerKind::NotAPointer => continue,
             };
-            if let Some(existing) = pointers.crab.insert(pointer.file_hash, pointer.clone())
-                && existing != pointer
-            {
+            if let Some(expected) = literals.get(oid) {
+                if *expected != body.len() as u64 {
+                    return Err(Error::new(
+                        ErrorKind::Corruption,
+                        "literal Git blob length differs from authenticated catalog",
+                    ));
+                }
+                continue;
+            }
+            let (existing, blobs) = pointers
+                .crab
+                .entry(pointer.file_hash)
+                .or_insert_with(|| (pointer.clone(), std::collections::BTreeMap::new()));
+            if existing.size != pointer.size {
                 return Err(Error::new(
                     ErrorKind::Corruption,
-                    "one Crab file identity has inconsistent pointer metadata",
+                    "one Crab file identity has inconsistent pointer sizes",
                 ));
             }
+            blobs.insert(actual_oid, body.len() as u64);
         }
     }
     Ok(pointers)

@@ -564,21 +564,26 @@ pub(super) async fn finish_preparation(
             replication: managed_push.request.replication,
         };
         let pack = prepared.pack_binding();
-        let token = RecoveryToken::new_managed(
+        let request = crate::mutation::RequestBinding::new(
             *store.target_identity().ok_or_else(|| {
                 Error::new(
                     ErrorKind::Corruption,
                     "managed push store has no placement identity",
                 )
             })?,
-            &locator,
+            locator.managed_url().ok_or_else(|| {
+                Error::new(
+                    ErrorKind::InvalidInput,
+                    "managed recovery requires a managed repository",
+                )
+            })?,
             batch,
             pack.as_ref(),
             prepared.content(),
+            prepared.literal_catalog().literals(),
             commit,
-            push_id,
-            finalize,
-        )?;
+        );
+        let token = RecoveryToken::new_managed(request, push_id, finalize)?;
         let artifacts = prepared
             .upload_capsule(&capsule, dependency_limits(options.read_limits()), cancel)
             .await
@@ -609,6 +614,7 @@ pub(super) async fn finish_preparation(
         batch,
         pack.as_ref(),
         prepared.content(),
+        prepared.literal_catalog().literals(),
         commit,
     )?;
     if persist_recovery {
@@ -658,7 +664,7 @@ async fn prepare_saved_batch(
     cancel: &CancellationToken,
 ) -> Result<(crab_remote::prepare::Prepared, tempfile::TempDir)> {
     let locator = token.locator()?;
-    prepare_batch(
+    let (prepared, directory) = prepare_batch(
         client,
         &locator,
         token.batch(),
@@ -674,7 +680,13 @@ async fn prepare_saved_batch(
             }),
         token.content(),
     )
-    .await
+    .await?;
+    Ok((
+        prepared
+            .attach_literal_blobs(token.literal_blobs()?)
+            .map_err(Failure::from)?,
+        directory,
+    ))
 }
 
 async fn prepare_batch(
@@ -697,6 +709,12 @@ async fn prepare_batch(
         .0
         .capture_repository(locator, options, cancel)
         .await?;
+    captured
+        .capsule
+        .root()
+        .root()
+        .require_current_format()
+        .map_err(crate::mutation::metadata_error)?;
     let layout = crab_storage::StoreLayout::new(captured.resolved.store, captured.resolved.prefix);
     let visibility = captured
         .capsule
@@ -885,6 +903,38 @@ async fn prepare_batch(
             )
             .await
             .map_err(Failure::from)?;
+            let associations = content
+                .files
+                .iter()
+                .map(|file| {
+                    let blobs = file
+                        .git_blobs
+                        .as_ref()
+                        .ok_or_else(|| {
+                            Error::new(
+                                ErrorKind::Corruption,
+                                "native recovery token lacks exact Git associations",
+                            )
+                        })?
+                        .iter()
+                        .map(|(oid, size)| {
+                            gix_hash::ObjectId::from_hex(oid.as_bytes())
+                                .map(|oid| (oid, *size))
+                                .map_err(|source| {
+                                    Error::with_source(
+                                        ErrorKind::Corruption,
+                                        "invalid native recovery Git identity",
+                                        source,
+                                    )
+                                })
+                        })
+                        .collect::<Result<BTreeMap<_, _>>>()?;
+                    Ok((file.file_hash, blobs))
+                })
+                .collect::<Result<BTreeMap<_, _>>>()?;
+            let prepared_content = prepared_content
+                .with_pointer_blobs(associations)
+                .map_err(Failure::from)?;
             if lfs_artifacts.is_empty() {
                 prepared_content
             } else {
@@ -999,6 +1049,9 @@ impl Client {
         scratch: PathBuf,
         options: OperationOptions,
     ) -> Result<MutationOutcome> {
+        if token.tagged_read_only() {
+            return self.reconcile(token, options).await;
+        }
         #[cfg(feature = "service")]
         if token.managed_finalize().is_some() {
             return execute_managed(self.clone(), token, options).await;
@@ -1074,6 +1127,18 @@ impl Client {
         token: RecoveryToken,
         options: OperationOptions,
     ) -> Result<MutationOutcome> {
+        #[cfg(feature = "service")]
+        if token.tagged_read_only() && token.managed_finalize().is_some() {
+            // Tagged managed finalization has no read-only status protocol.
+            // Replaying POST could create an effect under a new runtime.
+            return self
+                .0
+                .operations
+                .run_mutation(options, |_| async move {
+                    Ok(MutationOutcome::Indeterminate { recovery: token })
+                })
+                .await;
+        }
         #[cfg(feature = "service")]
         if token.managed_finalize().is_some() {
             return execute_managed(self.clone(), token, options).await;

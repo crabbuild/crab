@@ -25,6 +25,19 @@ pub async fn load_pointer_catalog_lookup_from_root(
     layout: &StoreLayout<Store>,
     root: &RootSnapshot,
 ) -> Result<PointerCatalogLookup> {
+    Ok(load_pointer_catalog_and_visibility_from_root(layout, root)
+        .await?
+        .0)
+}
+
+/// Capture pointer catalog and current Git closure authority from the same controls.
+///
+/// The caller retains these immutable sources against GC. Neither a selected
+/// ref advertisement nor physical object presence can replace this reconciliation.
+pub async fn load_pointer_catalog_and_visibility_from_root(
+    layout: &StoreLayout<Store>,
+    root: &RootSnapshot,
+) -> Result<(PointerCatalogLookup, VisibilityReconciliation)> {
     capture(layout, root).await?.lookup(layout)
 }
 
@@ -92,9 +105,12 @@ impl PublicationCatalogLookup {
         let authority = self
             .authority
             .get_or_try_init(|| async {
-                reconcile(&self.layout, &self.root, &self.captured)
-                    .await?
-                    .lookup(&self.layout)
+                Ok::<_, MetadataError>(
+                    reconcile(&self.layout, &self.root, &self.captured)
+                        .await?
+                        .lookup(&self.layout)?
+                        .0,
+                )
             })
             .await?;
         authority
@@ -235,10 +251,14 @@ struct Capture {
     checkpoint: Option<LayeredCheckpoint>,
     controls: Vec<CapsuleControl>,
     sources: Vec<RunCatalogSource>,
+    visibility: VisibilityReconciliation,
 }
 
 impl Capture {
-    fn lookup(self, layout: &StoreLayout<Store>) -> Result<PointerCatalogLookup> {
+    fn lookup(
+        self,
+        layout: &StoreLayout<Store>,
+    ) -> Result<(PointerCatalogLookup, VisibilityReconciliation)> {
         let lookup = self
             .checkpoint
             .as_ref()
@@ -250,7 +270,10 @@ impl Capture {
             .iter()
             .map(|control| control.hash().to_owned())
             .collect::<Vec<_>>();
-        lookup.with_run_sources(self.sources, &order)
+        Ok((
+            lookup.with_run_sources(self.sources, &order)?,
+            self.visibility,
+        ))
     }
 }
 
@@ -437,6 +460,7 @@ async fn reconcile(
         checkpoint: checkpoint.clone(),
         controls,
         sources,
+        visibility,
     })
 }
 

@@ -1,7 +1,12 @@
+import {
+  useRequestLifetime,
+  isStaleRequest,
+  type RequestLifetime,
+} from "@/lib/request-lifetime";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { IssueOpenedIcon, TableIcon } from "@primer/octicons-react";
 import { SettingsIcon, XIcon } from "lucide-react";
-import { endpoint, navigate, useRequest, type Repository } from "@/lib/api";
+import { endpoint, request, useRequest, type Repository } from "@/lib/api";
 import { repoHref } from "@/lib/repository-route";
 import { Result } from "@/components/request/result";
 import { Link } from "@/components/navigation/link";
@@ -28,7 +33,7 @@ import { MetadataMultiPicker } from "@/components/discussion/create/metadata";
 import { useMutation } from "@/components/discussion/mutations";
 import { useProjectCommands } from "@/features/projects/commands";
 import { blankItem, type Project } from "@/features/projects/model";
-import type { Issue } from "./model";
+import type { Issue, IssueTransfer } from "./model";
 
 export interface IssueTypeChoice {
   id: string;
@@ -273,29 +278,96 @@ export function FinishIssueCreation({
   csrf,
   issue,
   settings,
+  recovered,
   onDone,
 }: {
   repo: Repository;
   csrf: string;
-  issue: Issue;
+  issue: Pick<Issue, "number" | "title" | "issue_type_version"> & {
+    transferred?: boolean;
+  };
   settings: IssueSettings;
-  onDone?: () => void;
+  recovered: boolean;
+  onDone: () => void;
 }) {
   const mutation = useMutation(csrf, repo);
   const commands = useProjectCommands();
-  const [pending, setPending] = useState(true);
-  const [error, setError] = useState<string>();
-  const busy = useRef(false);
+  const [transferred, setTransferred] = useState(Boolean(issue.transferred));
+  const [pending, setPending] = useState(!recovered && !issue.transferred);
+  const [error, setError] = useState<string | undefined>(
+    issue.transferred
+      ? "The issue was transferred. Its remaining type and project selections are retained for export; they will not be applied to a moved or replacement target."
+      : recovered
+        ? "The issue was created. Review and finish the retained issue type and project selections; creation will not be repeated."
+        : undefined,
+  );
+  const busy = useRef<RequestLifetime | null>(null);
   const active = useRef(true);
+  const lifetime = useRef<AbortController | null>(null);
   const typeSaved = useRef(false);
   const projectsSaved = useRef(new Set<string>());
   const href = repoHref(repo, { view: "issues", issue: String(issue.number) });
+  const capture = useRequestLifetime({
+    scope: `${repo.id}:${issue.number}`,
+    route: true,
+    reset: () => {
+      busy.current = null;
+      setPending(false);
+    },
+  });
   async function finish() {
-    if (busy.current) return;
-    busy.current = true;
+    const controller = lifetime.current;
+    if (
+      busy.current?.current() ||
+      transferred ||
+      !controller ||
+      controller.signal.aborted
+    )
+      return;
+    const operation = capture(
+      () => active.current && !controller.signal.aborted,
+    );
+    if (!operation.current()) return;
+    busy.current = operation;
     setPending(true);
     setError(undefined);
     try {
+      const signal = AbortSignal.any([
+        controller.signal,
+        AbortSignal.timeout(35_000),
+      ]);
+      const latest = await request<Issue | IssueTransfer>(
+        endpoint(repo, `issues/${issue.number}`),
+        signal,
+        repo.id,
+        undefined,
+        undefined,
+        operation.current,
+      );
+      if (!operation.current()) return;
+      if ("transfer" in latest.data) {
+        setTransferred(true);
+        setError(
+          "The issue was transferred. Remaining selections are retained for export and will not be applied to another repository.",
+        );
+        return;
+      }
+      if (latest.data.number !== issue.number) {
+        setError(
+          "The original created issue could not be confirmed. Remaining selections are retained; no new settings were sent.",
+        );
+        return;
+      }
+      if (settings.type && !typeSaved.current) {
+        if (latest.data.issue_type?.id === settings.type.id)
+          typeSaved.current = true;
+        else if (latest.data.issue_type_version !== issue.issue_type_version) {
+          setError(
+            "The issue type changed after creation. Review the created issue before replacing its current type.",
+          );
+          return;
+        }
+      }
       if (settings.type && !typeSaved.current) {
         if (issue.issue_type_version === undefined) {
           setError(
@@ -311,6 +383,7 @@ export function FinishIssueCreation({
             type_id: settings.type.id,
           },
         );
+        if (!operation.current()) return;
         if (!saved) {
           setError(
             "The issue was created, but its issue type could not be saved.",
@@ -319,9 +392,27 @@ export function FinishIssueCreation({
         }
         typeSaved.current = true;
       }
+      const membershipSignal = AbortSignal.any([
+        controller.signal,
+        AbortSignal.timeout(35_000),
+      ]);
+      const memberships = settings.projects.length
+        ? await request<{ items: Array<{ project: { id: string } }> }>(
+            endpoint(repo, `issues/${issue.number}/projects`),
+            membershipSignal,
+            repo.id,
+            undefined,
+            undefined,
+            operation.current,
+          )
+        : undefined;
       for (const project of settings.projects) {
-        if (!active.current) return;
-        if (projectsSaved.current.has(project.id)) continue;
+        if (!operation.current()) return;
+        if (
+          projectsSaved.current.has(project.id) ||
+          memberships?.data.items.some((item) => item.project.id === project.id)
+        )
+          continue;
         // Use the existing Project journal and recovery controls. A lost reply
         // must recover that command before another membership is submitted.
         const outcome = await commands.submit(repo, {
@@ -333,6 +424,7 @@ export function FinishIssueCreation({
             subject: { kind: "issue", number: issue.number },
           },
         });
+        if (!operation.current()) return;
         if (outcome?.outcome !== "applied") {
           setError(
             outcome?.outcome === "rejected"
@@ -343,22 +435,34 @@ export function FinishIssueCreation({
         }
         projectsSaved.current.add(project.id);
       }
-      if (active.current) {
-        if (onDone) onDone();
-        else navigate(href);
-      }
+      // The caller owns clearing the exact recovery record and navigation;
+      // the modal can start another draft after these settings are confirmed.
+      if (operation.current()) onDone();
+    } catch (cause) {
+      if (!isStaleRequest(cause) && operation.current())
+        setError(
+          cause instanceof Error
+            ? cause.message
+            : "The remaining issue settings could not be confirmed.",
+        );
     } finally {
-      busy.current = false;
-      if (active.current) setPending(false);
+      if (busy.current === operation) busy.current = null;
+      if (operation.current()) setPending(false);
     }
   }
   useEffect(() => {
+    const controller = new AbortController();
+    lifetime.current = controller;
     active.current = true;
-    // These selections belong to the completed creation. Retrying only finishes
-    // its settings; it must never create a second issue or repeat saved projects.
-    void finish();
+    // Defer startup so StrictMode can cancel its provisional setup. Retrying
+    // finishes this created issue; it never repeats the creation command.
+    queueMicrotask(() => {
+      if (!controller.signal.aborted && !recovered && !issue.transferred)
+        void finish();
+    });
     return () => {
       active.current = false;
+      controller.abort();
     };
   }, []);
   return (
@@ -379,7 +483,7 @@ export function FinishIssueCreation({
         </Alert>
       )}
       <div className="mt-4 flex flex-wrap gap-2">
-        {!pending && (
+        {!pending && !transferred && (
           <Button onClick={() => void finish()}>
             Retry remaining settings
           </Button>
@@ -387,6 +491,24 @@ export function FinishIssueCreation({
         <Button variant="outline" asChild>
           <Link href={href}>View created issue</Link>
         </Button>
+        {!pending && (
+          <Button
+            variant="ghost"
+            onClick={() => {
+              try {
+                onDone();
+              } catch (cause) {
+                setError(
+                  cause instanceof Error
+                    ? cause.message
+                    : "The remaining settings could not be discarded.",
+                );
+              }
+            }}
+          >
+            Discard remaining settings
+          </Button>
+        )}
       </div>
     </section>
   );

@@ -145,13 +145,19 @@ pub(crate) async fn publish_runtime_snapshot(
     let preparation = config.clone();
     let oid = head_oid.to_owned();
     let selected_ref = head_ref.to_owned();
+    let captured_hydration = hydration.clone();
     let (generation, commit_time) = tokio::task::spawn_blocking(move || {
         refresh_mount_index(
             &preparation.git_dir,
             preparation.mount_index_path().as_deref(),
             &oid,
         )?;
-        snapshot.publish_generation_from_git(&preparation.git_dir, &oid, &selected_ref)?;
+        snapshot.publish_generation_from_git(
+            &preparation.git_dir,
+            &oid,
+            &selected_ref,
+            captured_hydration.pointer_reader(),
+        )?;
         let generation = snapshot
             .current_generation()?
             .ok_or_else(|| CrabError::Internal("no generation after publish".into()))?;
@@ -222,9 +228,12 @@ fn install_committed_tree(
     if output.snapshot.head_oid()?.as_deref() != Some(oid)
         || output.snapshot.ref_name()?.as_deref() != Some(head_ref)
     {
-        output
-            .snapshot
-            .publish_generation_from_git(&config.git_dir, oid, head_ref)?;
+        output.snapshot.publish_generation_from_git(
+            &config.git_dir,
+            oid,
+            head_ref,
+            hydration.pointer_reader(),
+        )?;
     }
     let generation = output
         .snapshot

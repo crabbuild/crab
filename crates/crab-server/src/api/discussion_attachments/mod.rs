@@ -3,7 +3,7 @@ use std::{sync::Arc, time::Duration};
 use axum::{
     Extension, Json, Router,
     body::Body,
-    extract::{Path, Query, Request, State},
+    extract::{Path, Query, Request, State, rejection::QueryRejection},
     http::{StatusCode, header},
     response::{IntoResponse, Response},
     routing::{get, post},
@@ -46,6 +46,8 @@ pub(super) fn routes() -> Router<Arc<Server>> {
 struct Parameters {
     id: Uuid,
     name: String,
+    size: u64,
+    sha256: String,
 }
 
 #[derive(Serialize)]
@@ -107,13 +109,14 @@ async fn upload(
     State(server): State<Arc<Server>>,
     Extension(principal): Extension<Principal>,
     Path(key): Path<(String, String)>,
-    Query(input): Query<Parameters>,
+    query: std::result::Result<Query<Parameters>, QueryRejection>,
     request: Request,
 ) -> Result<Json<View>> {
     let repo = app::repository(&server, &principal, &key)?;
     // Discussion writers can attach files with the same Read grant that lets
     // them comment. The native reservation also checks archive state.
     let owner = (&app::actor(&principal)?).into();
+    let Query(input) = query.map_err(Error::UploadQuery)?;
     let name = input.name.trim().to_owned();
     if input.id.is_nil()
         || name.is_empty()
@@ -136,6 +139,8 @@ async fn upload(
             "Attachment uploads require identity content encoding",
         ));
     }
+    let sha256 = asset_transfer::declaration(input.size, &input.sha256, MAX_BYTES)
+        .map_err(Error::AttachmentTransfer)?;
     let staging_bytes = asset_transfer::staging_bytes(request.headers(), MAX_BYTES)
         .map_err(Error::AttachmentTransfer)?;
     let cancel = server.cancellation.child_token();
@@ -151,6 +156,8 @@ async fn upload(
         let work = async {
             let staged = asset_transfer::stage(&worker, request, staging_bytes, &cancel)
                 .await
+                .map_err(Error::AttachmentTransfer)?;
+            asset_transfer::verify(&staged, input.size, &sha256)
                 .map_err(Error::AttachmentTransfer)?;
             let upload = Upload {
                 id: input.id,

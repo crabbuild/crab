@@ -3,6 +3,7 @@
 
 import argparse
 import copy
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 import os
@@ -13,16 +14,55 @@ import subprocess
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 
-import yaml
 
 import large_files
 from project_root_backup import copy_root
 
 
-def main():
+def ordinary_fence_exit(status, original_container):
+    """Return only the captured container's ordinary failure, never a later exit."""
+    for state in [status.get("state", {}), status.get("lastState", {})]:
+        terminated = state.get("terminated", {})
+        if terminated.get("containerID") != original_container:
+            continue
+        code = terminated.get("exitCode")
+        if not isinstance(code, int) or not terminated.get("finishedAt"):
+            raise RuntimeError("Captured container termination evidence is incomplete")
+        if not 0 < code < 128 or terminated.get("signal", 0) or terminated.get("reason") == "OOMKilled":
+            raise RuntimeError("Storage fencing did not produce an ordinary failed process exit")
+        return terminated
+    return None
+
+
+def private_file(path, content):
+    with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as target:
+        target.write(content)
+
+
+def restored_resource(captured, name):
+    # Server-assigned identities belong to the lost resource, not its backup.
+    restored = copy.deepcopy(captured)
+    restored["metadata"] = {"name": name}
+    restored.pop("status", None)
+    return restored
+
+
+def fixture_renderer(path, environment):
+    # The script contains only a protected-file reference. Restored deployments
+    # must read captured credentials, never the original live Python closure.
+    path.write_text(f"#!{sys.executable}\nimport sys,yaml,json\nenv=json.load(open({str(environment)!r}))\n"
+                    "for value in yaml.safe_load_all(sys.stdin):\n"
+                    " if value and value.get('kind') == 'Deployment':\n"
+                    "  value['spec']['template']['spec']['containers'][0]['env'] += [{'name':k,'value':v} for k,v in env.items()]\n"
+                    " if value: print(yaml.safe_dump(value)+'---')\n")
+    path.chmod(0o700)
+
+
+def arguments(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--kubeconfig", required=True, type=Path)
     parser.add_argument("--cluster", required=True, help="Disposable Kind cluster name")
@@ -30,13 +70,22 @@ def main():
     parser.add_argument("--source-revision", required=True)
     parser.add_argument("--artifacts", required=True, type=Path)
     parser.add_argument("--large-file-bytes", type=int, default=3 * 1024**3)
-    args = parser.parse_args()
+    parser.add_argument("--durability", choices=["object", "fleet"], default="fleet",
+                        help="Native durability profile; Object also exercises owned-provider outage")
+    args = parser.parse_args(argv)
     if args.large_file_bytes < 2:
         parser.error("--large-file-bytes must be at least two")
+    return args
+
+
+def main():
+    args = arguments()
+    import yaml
+
     run = args.artifacts.resolve() / str(uuid.uuid4())
     run.mkdir(parents=True)
     if shutil.disk_usage(run).free < 6 * args.large_file_bytes + 8 * 1024**3:
-        parser.error("insufficient artifact disk space for independent large-file copies")
+        raise RuntimeError("insufficient artifact disk space for independent large-file copies")
     namespace = "crab-qualification-" + uuid.uuid4().hex[:8]
     registry = namespace + "-registry"
     forwards = []
@@ -205,6 +254,7 @@ management_listen = "0.0.0.0:8789"
 [storage]
 url = "{storage}"
 [cells]
+durability = "{args.durability}"
 data_dir = "/var/lib/crab/cells"
 local_disk_limit_bytes = 34359738368
 peer_advertise = "https://127.0.0.1:8789"
@@ -217,6 +267,9 @@ peer_ca = "/run/secrets/crab/peer/ca.crt"
 
             config()
             chart = Path(__file__).resolve().parents[1] / "deploy/helm/crab-server"
+            chart_files = {str(path.relative_to(chart)): hashlib.sha256(path.read_bytes()).hexdigest()
+                           for path in chart.rglob("*") if path.is_file()}
+            chart_source_sha256 = hashlib.sha256(json.dumps(chart_files, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
             values = {"image": {"repository": repository, "digest": digest},
                       "config": {"existingConfigMap": "server"},
                       "secrets": {"existingSecret": "state", "oidcClientSecretKey": ""},
@@ -225,12 +278,8 @@ peer_ca = "/run/secrets/crab/peer/ca.crt"
             # Static credentials belong only to this isolated RustFS fixture.
             # Production chart admission continues to require workload identity.
             renderer = run / "fixture-renderer"
-            renderer.write_text(f"#!{sys.executable}\nimport sys,yaml\nenv={storage_env!r}\n"
-                                "for value in yaml.safe_load_all(sys.stdin):\n"
-                                " if value and value.get('kind') == 'Deployment':\n"
-                                "  value['spec']['template']['spec']['containers'][0]['env'] += [{'name':k,'value':v} for k,v in env.items()]\n"
-                                " if value: print(yaml.safe_dump(value)+'---')\n")
-            renderer.chmod(0o700)
+            private_file(run / "storage-env.json", json.dumps(storage_env).encode())
+            fixture_renderer(renderer, run / "storage-env.json")
             helm = ["helm", "--kubeconfig", str(args.kubeconfig.resolve()), "--kube-context", "kind-" + args.cluster]
             rendered = output(["helm", "template", "qualification", chart, "--namespace", namespace,
                                "--values", run / "values.json"])
@@ -263,6 +312,8 @@ peer_ca = "/run/secrets/crab/peer/ca.crt"
             pod = current[0]["metadata"]["name"]
             runtime = json.loads(output(server(pod, "cells", "runtime")))
             assert runtime["version"] == "0.1.2"
+            assert runtime["build"]["source_revision"] == args.source_revision
+            assert len(runtime["build"]["ui_manifest_sha256"]) == 64
             cmd(server(pod, "cells", "initialize-directory"))
             origin = forward("pod/" + pod, 8788)
             repository_id = request(origin, "/api/repos")["repositories"][0]["id"]
@@ -286,6 +337,7 @@ peer_ca = "/run/secrets/crab/peer/ca.crt"
                 assert recovered == expected, {"before": expected, "after": recovered}
 
             for index, peer in enumerate(current):
+                assert json.loads(output(server(peer["metadata"]["name"], "cells", "runtime"))) == runtime
                 peer_origin = forward("pod/" + peer["metadata"]["name"], 8788)
                 replay(peer_origin, "initial-" + str(index))
             content = large_files.prepare(cmd, run, origin, args.large_file_bytes, client_env)
@@ -294,6 +346,7 @@ peer_ca = "/run/secrets/crab/peer/ca.crt"
 
             status = current[0]["status"]["containerStatuses"][0]
             identity = status["containerID"].split("://", 1)[1]
+            crash_started = time.monotonic()
             cmd(["docker", "exec", current[0]["spec"]["nodeName"], "ctr", "--namespace", "k8s.io",
                  "tasks", "kill", "--signal", "SIGKILL", identity])
             for _ in range(240):
@@ -307,21 +360,223 @@ peer_ca = "/run/secrets/crab/peer/ca.crt"
                 raise RuntimeError("SIGKILL recovery did not become ready")
             origin = forward("pod/" + pod, 8788)
             replay(origin, "crash")
+            crash_application_seconds = time.monotonic() - crash_started
             large_files.verify(cmd, run, origin, content, "kubernetes-crash", client_env)
             (run / "crashed-container.log").write_text(output(kubectl("logs", pod, "--previous")))
 
+            outage = {"scope": "whole_owned_provider", "status": "not_run", "reason": "requires_object_durability"}
+            if args.durability == "object":
+                # This case freezes only the fixture's own RustFS process. It
+                # proves a whole-provider outage, not owner-only peer failover.
+                current = ready()
+                owned_storage = json.loads(output(kubectl("get", "pod/rustfs", "-o", "json")))
+                assert owned_storage["metadata"]["namespace"] == namespace
+                assert owned_storage["metadata"]["labels"]["fixture"] == "rustfs"
+                assert owned_storage["spec"]["nodeName"] == storage_node
+                storage_status = owned_storage["status"]["containerStatuses"][0]
+                assert storage_status["ready"]
+                storage_identity = storage_status["containerID"]
+                assert storage_identity.startswith("containerd://")
+                storage_task = storage_identity.split("://", 1)[1]
+                old = {peer["metadata"]["name"]: {
+                    "pod_uid": peer["metadata"]["uid"],
+                    "container": peer["status"]["containerStatuses"][0]["containerID"],
+                    "restarts": peer["status"]["containerStatuses"][0]["restartCount"],
+                } for peer in current}
+                before_events = json.loads(output(kubectl("get", "events", "-o", "json")))["items"]
+                event_counts = {event["metadata"]["uid"]: event.get("count", 1) for event in before_events}
+                log_streams = []
+                fault_attempted = False
+                fault_body = {"request_id": str(uuid.uuid4()), "title": "Object storage outage", "body": "Recover this exact uncertain submission"}
+                origins = {name: forward("pod/" + name, 8788) for name in old}
+                outage = {"scope": "whole_owned_provider", "status": "failed", "old": old,
+                          "provider_pod_uid": owned_storage["metadata"]["uid"],
+                          "provider_container": storage_identity, "terminations": {},
+                          "submission": fault_body, "provider_resumed": False}
+                try:
+                    for name in old:
+                        path_log = run / ("storage-outage-" + name + ".log")
+                        sink = path_log.open("w")
+                        process = subprocess.Popen(kubectl("logs", "--follow", "--timestamps", name), stdout=sink, stderr=log)
+                        log_streams.append((process, sink, path_log))
+                    # Nonempty streams plus unchanged IDs bind logs to the old
+                    # containers before the fault, rather than a restarted one.
+                    attached = time.monotonic() + 20
+                    while not all(path_log.stat().st_size for _, _, path_log in log_streams):
+                        assert time.monotonic() < attached, "Old-container log streams did not attach"
+                        assert all(process.poll() is None for process, _, _ in log_streams)
+                        time.sleep(0.1)
+                    captured = pods()
+                    assert {peer["metadata"]["name"] for peer in captured} == set(old)
+                    for peer in captured:
+                        name = peer["metadata"]["name"]
+                        assert peer["metadata"]["uid"] == old[name]["pod_uid"]
+                        assert peer["status"]["containerStatuses"][0]["containerID"] == old[name]["container"]
+                    checked_storage = json.loads(output(kubectl("get", "pod/rustfs", "-o", "json")))
+                    assert checked_storage["metadata"]["uid"] == owned_storage["metadata"]["uid"]
+                    assert checked_storage["spec"]["nodeName"] == storage_node
+                    assert checked_storage["status"]["containerStatuses"][0]["containerID"] == storage_identity
+                    labels = json.loads(output(["docker", "inspect", storage_node]))[0]["Config"]["Labels"]
+                    assert labels["io.x-k8s.kind.cluster"] == args.cluster
+                    outage_started = time.monotonic()
+                    fault_attempted = True
+                    cmd(["docker", "exec", storage_node, "ctr", "--namespace", "k8s.io", "tasks", "pause", storage_task], timeout=15)
+
+                    def unacknowledged(peer_origin):
+                        try:
+                            request(peer_origin, path, fault_body)
+                        except urllib.error.HTTPError as error:
+                            assert error.code in [500, 502, 503, 504], error.code
+                            return {"outcome": "http_error", "status": error.code}
+                        except (urllib.error.URLError, TimeoutError, ConnectionError):
+                            return {"outcome": "transport_uncertain"}
+                        raise AssertionError("Object-durable mutation acknowledged while the whole provider was paused")
+
+                    with ThreadPoolExecutor(max_workers=3) as writers:
+                        attempted = {name: writers.submit(unacknowledged, peer_origin) for name, peer_origin in origins.items()}
+                        deadline = time.monotonic() + 140
+                        while len(outage["terminations"]) < 3:
+                            assert time.monotonic() < deadline, "Native fence processes did not exit before the bounded observation deadline"
+                            for future in attempted.values():
+                                if future.done():
+                                    future.result()
+                            observed = pods()
+                            assert {peer["metadata"]["name"] for peer in observed} == set(old)
+                            for peer in observed:
+                                name = peer["metadata"]["name"]
+                                assert peer["metadata"]["uid"] == old[name]["pod_uid"], "Outage proof substituted another Pod"
+                                if name in outage["terminations"]:
+                                    continue
+                                state = peer["status"]["containerStatuses"][0]
+                                terminated = ordinary_fence_exit(state, old[name]["container"])
+                                if terminated:
+                                    outage["terminations"][name] = terminated
+                                elif state["restartCount"] > old[name]["restarts"] + 1:
+                                    raise RuntimeError("Original failed container evidence was lost")
+                            time.sleep(0.1)
+                        outage["writes"] = {name: future.result(timeout=40) for name, future in attempted.items()}
+                    outage["ordinary_exit_seconds"] = time.monotonic() - outage_started
+                    after_events = json.loads(output(kubectl("get", "events", "-o", "json")))["items"]
+                    affected = set(value["pod_uid"] for value in old.values())
+                    new_events = [event for event in after_events if event.get("count", 1) > event_counts.get(event["metadata"]["uid"], 0)]
+                    assert not any(event["reason"] == "Killing" and event.get("involvedObject", {}).get("uid") in affected for event in new_events), "Kubelet termination substituted for ordinary native failure"
+                    for process, _, path_log in log_streams:
+                        process.wait(timeout=10)
+                        assert "node_lease_watchdog_fence" in path_log.read_text(), "Missing native lease-expiry fence evidence"
+                finally:
+                    try:
+                        if fault_attempted:
+                            # The exact task is owned by this fixture. Even an
+                            # ambiguous pause reply must attempt restoration.
+                            cmd(["docker", "exec", storage_node, "ctr", "--namespace", "k8s.io", "tasks", "resume", storage_task], timeout=15)
+                            outage["provider_resumed"] = True
+                    finally:
+                        try:
+                            for process, _, _ in log_streams:
+                                if process.poll() is None:
+                                    process.terminate()
+                                try:
+                                    process.wait(timeout=10)
+                                except subprocess.TimeoutExpired:
+                                    process.kill()
+                                    process.wait(timeout=10)
+                        finally:
+                            for _, sink, _ in log_streams:
+                                sink.close()
+                            (run / "storage-outage.json").write_text(json.dumps(outage, indent=2))
+                healed = time.monotonic()
+                current = ready()
+                assert {peer["metadata"]["name"] for peer in current} == set(old)
+                recovered_number = None
+                for peer in current:
+                    name = peer["metadata"]["name"]
+                    state = peer["status"]["containerStatuses"][0]
+                    assert peer["metadata"]["uid"] == old[name]["pod_uid"]
+                    assert state["containerID"] != old[name]["container"]
+                    assert state["restartCount"] > old[name]["restarts"]
+                    peer_origin = forward("pod/" + name, 8788)
+                    replay(peer_origin, "storage-outage-" + name)
+                    recovered = request(peer_origin, path, fault_body)
+                    if recovered_number is None:
+                        recovered_number = recovered["number"]
+                    assert recovered["number"] == recovered_number
+                    assert request(peer_origin, path, fault_body)["number"] == recovered["number"]
+                    assert request(peer_origin, path + "?" + urllib.parse.urlencode({"q": '"Object storage outage"'}))["matching"] == 1
+                pod = current[0]["metadata"]["name"]
+                origin = forward("pod/" + pod, 8788)
+                assert output(["git", "ls-remote", origin + "/git/team/large-files.git"], env=client_env) == refs
+                large_files.verify(cmd, run, origin, content, "kubernetes-storage-outage", client_env)
+                large_files.verify_resume(run, origin, content)
+                outage.update(status="passed", kubelet_restart=True, acknowledged_state_preserved=True,
+                              exact_submission_replay=True, heal_to_verified_seconds=time.monotonic() - healed)
+                (run / "storage-outage.json").write_text(json.dumps(outage, indent=2))
+
+            restore_started = time.monotonic()
             cmd(kubectl("scale", "deployment/qualification-crab-server", "--replicas=0"))
             cmd(kubectl("wait", "--for=delete", "pod", "--selector", "app.kubernetes.io/instance=qualification", "--timeout=180s"))
             assert not pods(), "All native writers must stop before backup"
-            (run / "backup").mkdir()
+            (run / "backup").mkdir(mode=0o700)
+            material = run / "backup" / "external"
+            material.mkdir(mode=0o700)
+            resources = [("configmap", "server"), ("secret", "state"), ("secret", "peers")]
+            captured = {}
+            for kind, name in resources:
+                resource = json.loads(output(kubectl("get", kind, name, "-o", "json")))
+                assert resource["metadata"]["namespace"] == namespace
+                assert resource["metadata"]["name"] == name and resource["metadata"]["uid"]
+                captured[name] = resource
+                private_file(material / (name + ".json"), json.dumps(resource).encode())
+            provider = json.loads(output(kubectl("get", "pod/rustfs", "-o", "json")))
+            assert provider["metadata"]["namespace"] == namespace
+            assert provider["metadata"]["labels"]["fixture"] == "rustfs"
+            assert provider["spec"]["nodeName"] == storage_node
+            provider_env = {entry["name"]: entry["value"] for entry in provider["spec"]["containers"][0]["env"]}
+            assert provider_env["RUSTFS_ACCESS_KEY"] == storage_env["AWS_ACCESS_KEY_ID"], "Fixture storage identity changed"
+            assert provider_env["RUSTFS_SECRET_KEY"] == storage_env["AWS_SECRET_ACCESS_KEY"], "Fixture storage credential changed"
+            private_file(material / "storage-env.json", json.dumps(storage_env).encode())
+            private_file(material / "ca.key", (run / "ca.key").read_bytes())
+            original_storage = storage
             storage, backup, cleanup_backup = copy_root(storage, run / "backup", host_env)
-            config()
+            # Remove the live resource identities before recreating from backup.
+            # A same-resource remount does not demonstrate secret restoration.
+            cmd(kubectl("delete", "configmap/server", "secret/state", "secret/peers", "--wait=true"))
+            restored_material = {}
+            for kind, name in resources:
+                saved = json.loads((material / (name + ".json")).read_text())
+                resource = restored_resource(saved, name + "-restored")
+                if kind == "configmap":
+                    old_url = f'url = "{original_storage}"'
+                    text = resource["data"]["server.toml"]
+                    assert text.count(old_url) == 1, "Captured storage root is not exact"
+                    resource["data"]["server.toml"] = text.replace(old_url, f'url = "{storage}"', 1)
+                # Capture stderr privately: a rejected Secret body must never be
+                # echoed into commands.log or the exported qualification result.
+                created_resource = subprocess.run(kubectl("create", "-f", "-"),
+                    input=json.dumps(resource), text=True, capture_output=True)
+                assert created_resource.returncode == 0, "Could not recreate captured external resource"
+                actual = json.loads(output(kubectl("get", kind, name + "-restored", "-o", "json")))
+                assert actual["metadata"]["uid"] != captured[name]["metadata"]["uid"]
+                assert actual["data"] == resource["data"], "Restored external bytes differ"
+                restored_material[name] = actual["metadata"]["uid"]
+            values["config"]["existingConfigMap"] = "server-restored"
+            values["secrets"]["existingSecret"] = "state-restored"
+            values["cells"]["existingSecret"] = "peers-restored"
+            (run / "values.json").write_text(json.dumps(values))
+            renderer = run / "restored-renderer"
+            fixture_renderer(renderer, material / "storage-env.json")
             restored = deploy()
             assert not ({p["metadata"]["uid"] for p in current} & {p["metadata"]["uid"] for p in restored})
             origin = forward("pod/" + restored[0]["metadata"]["name"], 8788)
             replay(origin, "restore")
+            restore_application_seconds = time.monotonic() - restore_started
             assert output(["git", "ls-remote", origin + "/git/team/large-files.git"], env=client_env) == refs
             for index, peer in enumerate(restored):
+                volumes = {volume["name"]: volume for volume in peer["spec"]["volumes"]}
+                assert "emptyDir" in volumes["scratch"]
+                assert volumes["config"]["configMap"]["name"] == "server-restored"
+                assert {source["secret"]["name"] for source in volumes["secrets"]["projected"]["sources"]} == {"state-restored", "peers-restored"}
+                cmd(server(peer["metadata"]["name"], "healthcheck"))
+                assert json.loads(output(server(peer["metadata"]["name"], "cells", "runtime"))) == runtime
                 peer_origin = forward("pod/" + peer["metadata"]["name"], 8788)
                 replay(peer_origin, "restored-" + str(index))
             large_files.verify(cmd, run, origin, content, "kubernetes-restore", client_env)
@@ -334,12 +589,20 @@ peer_ca = "/run/secrets/crab/peer/ca.crt"
                        "large_file_helper_sha256": hashlib.sha256(Path(large_files.__file__).read_bytes()).hexdigest(),
                        "root_backup_helper_sha256": hashlib.sha256(Path(__file__).with_name("project_root_backup.py").read_bytes()).hexdigest(),
                        "deployment_template_sha256": hashlib.sha256((chart / "templates/deployment.yaml").read_bytes()).hexdigest(),
+                       "chart_source_sha256": chart_source_sha256,
                        "image_id": image["Id"], "image_ref": immutable, "platform": image["Os"] + "/" + image["Architecture"],
+                       "build": runtime["build"],
+                       "crash_application_verified_seconds": crash_application_seconds,
+                       "offline_restore_application_verified_seconds": restore_application_seconds,
                        "kubernetes": json.loads(output([*kube, "version", "--output=json"]))["serverVersion"],
                        "nodes": nodes, "native_pods": len(current), "native_runtime": runtime["version"],
+                       "durability": args.durability, "storage_outage": outage,
                        "object_store_filesystem": devices[0], "staging_filesystem": devices[1],
                        "recreate_strategy": True, "sigkill_exit_code": 137, "submission_replay": True,
                        "full_root_restore": backup, "empty_cache_restore": True, "git_refs_verified": True,
+                       "external_material_restore": {"fresh_resource_uids": restored_material,
+                           "config_state_peer_storage_restored": True, "private_mtls_verified": True,
+                           "oidc_scim": "not_exercised"},
                        "large_file": content | {"stock_git_lfs": True, "crash_clone": True, "restored_clone": True, "range_resume": True}}
             (run / "receipt.json").write_text(json.dumps(receipt, indent=2))
             print(json.dumps(receipt))

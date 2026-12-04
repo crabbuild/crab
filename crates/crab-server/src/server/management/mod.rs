@@ -22,8 +22,11 @@ mod accounts;
 mod assignments;
 mod directory;
 mod lifecycle;
+mod liveness;
 mod organizations;
+mod provisioning;
 mod search;
+mod security_audit;
 
 fn admit(server: &Server) -> crate::app::Result<tokio::sync::SemaphorePermit<'_>> {
     if server.cancellation.is_cancelled() {
@@ -40,12 +43,14 @@ fn admit(server: &Server) -> crate::app::Result<tokio::sync::SemaphorePermit<'_>
 pub(crate) fn router(server: Arc<Server>, peers: Router) -> Router {
     Router::new()
         .merge(accounts::routes())
+        .merge(security_audit::routes())
         .merge(search::routes())
         .merge(assignments::routes())
         .merge(directory::routes())
         .merge(lifecycle::routes())
         .merge(organizations::routes())
-        .route("/healthz", get(|| async { Json(json!({"status": "ok"})) }))
+        .merge(provisioning::routes())
+        .route("/healthz", get(liveness::status))
         .route("/readyz", get(readiness))
         .route("/capacity", get(render_capacity))
         .route("/integrityz", get(integrity_status))
@@ -60,11 +65,14 @@ pub(crate) fn router(server: Arc<Server>, peers: Router) -> Router {
 }
 
 async fn perform_scale_down(State(server): State<Arc<Server>>) -> Response {
-    server
-        .shutdown_mode
-        .send_replace(cellar::sdk::ShutdownMode::Handoff);
-    server.cancellation.cancel();
-    (StatusCode::ACCEPTED, Json(json!({"status": "draining"}))).into_response()
+    match server.request_graceful_shutdown(cellar::sdk::ShutdownMode::Handoff) {
+        Ok(()) => (StatusCode::ACCEPTED, Json(json!({"status": "draining"}))).into_response(),
+        Err(_) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({"status": "unavailable"})),
+        )
+            .into_response(),
+    }
 }
 
 async fn cell_status(
@@ -159,8 +167,8 @@ async fn render_metrics(State(server): State<Arc<Server>>) -> Response {
             BULK_READ_CAPACITY,
         ],
     });
-    if let Some(metrics) = &server.cell_metrics {
-        body.push_str(&metrics());
+    if let Some(services) = &server.native_services {
+        body.push_str(&services.metrics());
     }
     (
         [
@@ -293,7 +301,9 @@ mod tests {
         };
         assert_eq!(git_request().await.unwrap().status(), StatusCode::OK);
 
-        let private = router(Arc::clone(&h.server), Router::new());
+        let private = router(Arc::clone(&h.server), Router::new()).layer(axum::Extension(
+            axum::extract::ConnectInfo(crate::peer::tls::PeerTlsIdentity::test_identity()),
+        ));
         let suspend = Request::post("/internal/accounts/state")
             .header("content-type", "application/json")
             .body(Body::from(
@@ -311,6 +321,37 @@ mod tests {
         assert_eq!(
             git_request().await.unwrap().status(),
             StatusCode::UNAUTHORIZED
+        );
+        h.drain_account_audit().await;
+        let export = router(Arc::clone(&h.server), Router::new())
+            .oneshot(
+                Request::post("/internal/security-audit/export")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({"filter":{"target":null},"continuation":null}).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(export.status(), StatusCode::OK);
+        let exported: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(export.into_body(), 512 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(exported["entries"].as_array().unwrap().len(), 1);
+        let event = &exported["entries"][0]["event"];
+        assert_eq!(event["target"]["subject"], subject);
+        assert_eq!(event["source"], "account");
+        assert_eq!(
+            event["delta"]["initiator"],
+            json!({"kind":"operator","certificate_sha256":vec![1;32]})
+        );
+        assert_eq!(
+            event["delta"]["change"],
+            json!({"kind":"operator_hold","before":false,"after":true})
         );
         h.close().await;
     }

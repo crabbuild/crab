@@ -1,3 +1,4 @@
+import { useRequestLifetime, isStaleRequest } from "@/lib/request-lifetime";
 import { PencilIcon, RotateCcwIcon, ShuffleIcon } from "lucide-react";
 import { useState } from "react";
 import { useMutation } from "@/components/discussion/mutations";
@@ -59,6 +60,15 @@ export function ProfileAvatarPicker({
   const [customSaving, setCustomSaving] = useState(false);
   const [customError, setCustomError] = useState("");
   const mutation = useMutation(csrf, null);
+  const capture = useRequestLifetime({
+    scope: `${heading}:${fallbackName}`,
+    route: true,
+    reset: () => {
+      setCustomSaving(false);
+      setCustomError("");
+      setStatusMessage("");
+    },
+  });
 
   function openEditor() {
     const current = resolveAvatar(fallbackName, avatar);
@@ -89,23 +99,26 @@ export function ProfileAvatarPicker({
   }
 
   async function saveAvatar(next: AvatarConfig | null) {
+    const lifetime = capture();
     setStatusMessage("");
     setCustomError("");
     if (onSaveAvatar) {
       setCustomSaving(true);
       try {
-        const updated = await onSaveAvatar(next);
+        const updated = await lifetime.read(() => onSaveAvatar(next));
+        lifetime.check();
         onSaved(updated ?? null);
         setStatusMessage(
           updated ? "Profile picture updated." : "Profile picture reset.",
         );
         setOpen(false);
       } catch (error) {
+        if (isStaleRequest(error) || !lifetime.current()) return;
         setCustomError(
           error instanceof Error ? error.message : "Could not save avatar.",
         );
       } finally {
-        setCustomSaving(false);
+        if (lifetime.current()) setCustomSaving(false);
       }
       return;
     }
@@ -114,7 +127,7 @@ export function ProfileAvatarPicker({
       "PUT",
       { avatar: next },
     );
-    if (!response) return;
+    if (!response || !lifetime.current()) return;
     onSaved(response.avatar ?? null);
     setStatusMessage(
       response.avatar ? "Profile picture updated." : "Profile picture reset.",

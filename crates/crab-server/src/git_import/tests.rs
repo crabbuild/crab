@@ -19,6 +19,15 @@ mod xet;
 
 #[tokio::test(flavor = "multi_thread")]
 async fn resumes_published_git_snapshot_after_worker_loss() {
+    published_snapshot_worker_loss(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn legacy_pending_published_snapshot_is_read_only_even_when_refs_match() {
+    published_snapshot_worker_loss(true).await;
+}
+
+async fn published_snapshot_worker_loss(legacy: bool) {
     crate::tests::server::init_test_tracing();
     let h = Harness::new_with_store_and_prefix(
         false,
@@ -41,9 +50,9 @@ async fn resumes_published_git_snapshot_after_worker_loss() {
         .await
         .unwrap();
     let context = h.server.git_import.as_ref().unwrap();
-    let jobs = jobs::Jobs::new(catalog.root(), &actor);
+    let jobs = jobs::Jobs::new(&catalog, &actor);
     let id = Uuid::now_v7();
-    let repository_id = jobs.repository_id(id);
+    let repository_id = jobs.repository_id(id).unwrap();
     let request = ValidatedImport {
         fork_source: None,
         default_branch_only: false,
@@ -65,10 +74,14 @@ async fn resumes_published_git_snapshot_after_worker_loss() {
     let mirror = source.path().join(".git");
     let cancellation = CancellationToken::new();
     let refs = mirror_refs(&mirror, &cancellation).await.unwrap();
-    let snapshot = jobs::Snapshot::new(
-        default_branch(&mirror, &refs, &cancellation).await.unwrap(),
-        &refs,
-    );
+    let snapshot = job
+        .capture(&crate::git_import::native::Discovered {
+            head: default_branch(&mirror, &refs, &cancellation).await.unwrap(),
+            refs: refs.clone(),
+            peeled: Default::default(),
+        })
+        .await
+        .unwrap();
     job.pin(&snapshot).await.unwrap();
     let record = catalog
         .reserve_git_import(
@@ -97,13 +110,15 @@ async fn resumes_published_git_snapshot_after_worker_loss() {
         .await
         .unwrap();
 
-    let grant = context.begin_repository(
+    let receive = ReceiveGrant::new(
         Arc::clone(&private),
         Arc::clone(&job),
         snapshot.clone(),
         None,
         None,
+        None,
     );
+    let grant = context.register(InternalGit::Receive(Arc::new(receive)));
     let request_for = |url: &str| {
         axum::extract::Request::builder()
             .uri(url)
@@ -130,18 +145,17 @@ async fn resumes_published_git_snapshot_after_worker_loss() {
     drop(grant);
 
     h.drop_next_import_reply.store(true, Ordering::SeqCst);
-    publish_snapshot(
-        context,
-        &job,
-        snapshot.clone(),
+    let receive = ReceiveGrant::new(
         private,
-        &mirror,
-        &cancellation,
+        Arc::clone(&job),
+        snapshot.clone(),
         None,
         None,
-    )
-    .await
-    .unwrap();
+        None,
+    );
+    publish_snapshot(context, receive, &mirror, &cancellation)
+        .await
+        .unwrap();
     assert!(!h.drop_next_import_reply.load(Ordering::SeqCst));
     // Lose the worker after the stock Git push committed but before publishing
     // Cell readiness. The interrupted response must leave a private reservation.
@@ -155,6 +169,57 @@ async fn resumes_published_git_snapshot_after_worker_loss() {
     jobs.expire(id).await;
     let path = format!("/api/imports/git/{id}");
     assert_eq!(h.json(&path, &cookie).await["state"], "interrupted");
+    if legacy {
+        let saved_path = jobs.key(id).path(catalog.root());
+        let (body, _) = catalog
+            .root()
+            .store
+            .get_with_etag_bounded(&saved_path, 144 * 1024)
+            .await
+            .unwrap();
+        let mut saved: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        saved.as_object_mut().unwrap().remove("capture_format");
+        saved["snapshot"] = json!({"default_branch": saved["snapshot"]["default_branch"], "refs_digest": saved["snapshot"]["refs_digest"]});
+        let historical = bytes::Bytes::from(serde_json::to_vec(&saved).unwrap());
+        catalog
+            .root()
+            .store
+            .put_overwrite(&saved_path, historical.clone())
+            .await
+            .unwrap();
+        let catalog_before = catalog.load().await.unwrap();
+        let current = h.json(&path, &cookie).await;
+        assert_eq!(current["legacy_publication"], "matched_snapshot");
+        assert_eq!(current["recovery"], "legacy_snapshot_unavailable");
+        assert_eq!(current["resumable"], false);
+        let response = h
+            .write(
+                reqwest::Method::POST,
+                &format!("{path}/resume"),
+                &cookie,
+                json!({}),
+            )
+            .await;
+        assert_eq!(response.status(), StatusCode::ACCEPTED);
+        assert_eq!(
+            response.json::<serde_json::Value>().await.unwrap()["legacy_publication"],
+            "matched_snapshot"
+        );
+        assert_eq!(catalog.load().await.unwrap(), catalog_before);
+        assert_eq!(
+            catalog
+                .root()
+                .store
+                .get_with_etag_bounded(&saved_path, 144 * 1024)
+                .await
+                .unwrap()
+                .0,
+            historical
+        );
+        assert!(h.server.repositories.by_id(repository_id).is_none());
+        h.close().await;
+        return;
+    }
     let response = h
         .write(
             reqwest::Method::POST,
@@ -347,7 +412,7 @@ async fn organization_import_requires_current_ownership_and_resumes_under_anothe
     .error_for_status()
     .unwrap();
 
-    let scope = jobs::Jobs::for_organization(catalog.root(), organization);
+    let scope = jobs::Jobs::for_organization(&catalog, organization);
     let (_, request) = scope
         .resume_request(id, None, &["127.0.0.1".into()])
         .await
@@ -364,12 +429,16 @@ async fn organization_import_requires_current_ownership_and_resumes_under_anothe
     let cancellation = CancellationToken::new();
     let mirror = source.path().join(".git");
     let refs = mirror_refs(&mirror, &cancellation).await.unwrap();
-    let snapshot = jobs::Snapshot::new(
-        default_branch(&mirror, &refs, &cancellation).await.unwrap(),
-        &refs,
-    );
+    let snapshot = writer
+        .capture(&crate::git_import::native::Discovered {
+            head: default_branch(&mirror, &refs, &cancellation).await.unwrap(),
+            refs: refs.clone(),
+            peeled: Default::default(),
+        })
+        .await
+        .unwrap();
     writer.pin(&snapshot).await.unwrap();
-    let repository_id = scope.repository_id(id);
+    let repository_id = scope.repository_id(id).unwrap();
     let record = catalog
         .reserve_git_import(
             BrowserNamespace::Organization {
@@ -399,15 +468,19 @@ async fn organization_import_requires_current_ownership_and_resumes_under_anothe
     let repository = open_destination(&catalog, &record, &snapshot)
         .await
         .unwrap();
-    publish_snapshot(
-        h.server.git_import.as_ref().unwrap(),
-        &writer,
-        snapshot.clone(),
+    let receive = ReceiveGrant::new(
         repository,
-        &mirror,
-        &cancellation,
+        Arc::clone(&writer),
+        snapshot.clone(),
         Some(alice_owner),
         None,
+        None,
+    );
+    publish_snapshot(
+        h.server.git_import.as_ref().unwrap(),
+        receive,
+        &mirror,
+        &cancellation,
     )
     .await
     .unwrap();
@@ -573,7 +646,16 @@ async fn organization_import_requires_current_ownership_and_resumes_under_anothe
         .authorize_publication(&h.server, repository_id, &snapshot, 2)
         .await
         .unwrap();
-    let changed = jobs::Snapshot::new("other".into(), &refs);
+    let mut other_refs = refs.clone();
+    other_refs.insert("refs/heads/other".into(), refs["refs/heads/trunk"].clone());
+    let changed = writer
+        .capture(&crate::git_import::native::Discovered {
+            head: "other".into(),
+            refs: other_refs,
+            peeled: Default::default(),
+        })
+        .await
+        .unwrap();
     assert!(matches!(
         bob_owner
             .authorize_publication(&h.server, repository_id, &changed, 2)
@@ -688,6 +770,10 @@ async fn private_fork_resumes_after_missing_historical_lfs_payload_is_restored()
     )
     .await;
     let source_lfs = crab_lfs::LfsObjectStore::new(source.store.clone(), &source.config.prefix);
+    let saved_main = String::from_utf8(git(path, &["rev-parse", "refs/heads/main"]).await.stdout)
+        .unwrap()
+        .trim()
+        .to_owned();
     source_lfs.delete(&pointer.oid).await.unwrap();
 
     let id = Uuid::now_v7();
@@ -751,6 +837,16 @@ async fn private_fork_resumes_after_missing_historical_lfs_payload_is_restored()
     assert_eq!(token("fork", "read").await.status(), StatusCode::FORBIDDEN);
 
     upload().await.unwrap().error_for_status().unwrap();
+    // Retry must fetch the saved tip through a fresh authorized source capture,
+    // even though the original tip is now only historical in that capture.
+    std::fs::write(
+        path.join("later.txt"),
+        "New upstream state after failed fork\n",
+    )
+    .unwrap();
+    run_git(path, &["add", "later.txt"]).await;
+    run_git(path, &["commit", "-m", "Advance source after failed fork"]).await;
+    run_git(path, &["push", remote.as_str(), "main"]).await;
     crate::tests::http::organizations::set_private_forks(&h, organization, &alice, false).await;
     assert_eq!(
         h.write(Method::POST, &format!("{status}/resume"), &alice, json!({}))
@@ -771,6 +867,15 @@ async fn private_fork_resumes_after_missing_historical_lfs_payload_is_restored()
     let refs = refs["refs"].as_array().unwrap();
     assert_eq!(refs.len(), 1);
     assert_eq!(refs[0]["name"], "refs/heads/main");
+    let fork_repository = h
+        .server
+        .repositories
+        .get(&(owner.to_owned(), "fork".into()))
+        .unwrap();
+    assert_eq!(
+        fork_repository.open_ref_view().await.unwrap().refs()["refs/heads/main"],
+        saved_main
+    );
     let fork = h
         .json(&format!("/api/repos?owner={owner}&name=fork"), &alice)
         .await;
@@ -790,7 +895,7 @@ async fn private_fork_resumes_after_missing_historical_lfs_payload_is_restored()
             .header("origin", &h.origin)
             .header("x-csrf-token", session["csrf"].as_str().unwrap())
             .header("x-crab-repository-id", fork["repositories"][0]["id"].as_str().unwrap())
-            .json(&json!({"branch":"refs/heads/feature","fork_oid":null,"upstream_oid":commit,"request_id":request_id}))
+            .json(&json!({"branch":"refs/heads/feature","fork_oid":null,"upstream_oid":commit,"upstream_repository_id":upstream["upstream_repository_id"],"request_id":request_id}))
             .send().await.unwrap()
     };
     assert_eq!(

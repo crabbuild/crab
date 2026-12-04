@@ -2,13 +2,55 @@
 // Run npm run contracts:generate to update.
 
 // prettier-ignore
+export type CredentialRequestState = "absent" | "pending" | "active" | "revoked" | "cancelled";
+
+// prettier-ignore
+export type AccountCredentialRequestStatus = { request_id: string, credential_id: string, state: CredentialRequestState, };
+
+// prettier-ignore
+export type PersonalTokenScope = "repo" | "read:org" | "delete_repo" | "workflow" | "gist";
+
+// prettier-ignore
+export type PersonalTokenCreateRequest = { name: string, scopes: Array<string>, expires_in_days: number | null, request_id: string, expected_sign_in_id: string, };
+
+// prettier-ignore
+export type PersonalTokenSummary = { id: string, name: string, scopes: Array<PersonalTokenScope>, created_at: number, expires_at: number, expired: boolean, };
+
+// prettier-ignore
+export type CreatedPersonalToken = { token: string, id: string, name: string, scopes: Array<PersonalTokenScope>, created_at: number, expires_at: number, expired: boolean, };
+
+// prettier-ignore
+export type PersonalTokenCreation = { "state": "issued", credential: CreatedPersonalToken, } | { "state": "existing", request: AccountCredentialRequestStatus, };
+
+// prettier-ignore
+export type PersonalTokenInventory = { "state": "missing" } | { "state": "ready", items: Array<PersonalTokenSummary>, pending: Array<PersonalTokenSummary>, };
+
+// prettier-ignore
+export type S3KeyScope = "read" | "write";
+
+// prettier-ignore
+export type S3KeyCreateRequest = { name: string, scope: S3KeyScope, expires_in_days: number | null, request_id: string, expected_sign_in_id: string, };
+
+// prettier-ignore
+export type S3KeySummary = { access_key_id: string, name: string, scope: S3KeyScope, created_at: number, expires_at: number, expired: boolean, };
+
+// prettier-ignore
+export type CreatedS3Key = { secret_access_key: string, access_key_id: string, name: string, scope: S3KeyScope, created_at: number, expires_at: number, expired: boolean, };
+
+// prettier-ignore
+export type S3KeyCreation = { "state": "issued", credential: CreatedS3Key, } | { "state": "existing", request: AccountCredentialRequestStatus, };
+
+// prettier-ignore
+export type S3KeyInventory = { "state": "missing", enabled: boolean, } | { "state": "ready", enabled: boolean, endpoint: string | null, region: string, keys: Array<S3KeySummary>, pending: Array<S3KeySummary>, };
+
+// prettier-ignore
 export type SessionIdentity = { issuer: string, subject: string, name: string, };
 
 // prettier-ignore
 export type SessionMode = "local" | "oidc" | "github";
 
 // prettier-ignore
-export type Session = { authenticated: boolean, mode: SessionMode, user: SessionIdentity | null, csrf: string | null, can_sign_up: boolean, avatar?: AvatarConfig, };
+export type Session = { sign_in_id: string | null, authenticated: boolean, mode: SessionMode, user: SessionIdentity | null, csrf: string | null, can_sign_up: boolean, avatar?: AvatarConfig, };
 
 // prettier-ignore
 export type MergeQueueState = "waiting" | "preparing" | "candidate_scheduled" | "publishing";
@@ -252,3 +294,42 @@ export type TeamMember = { actor: string, role: TeamRole | null, version: number
 
 // prettier-ignore
 export type TeamRoster = { can_manage: boolean, items: Array<TeamMember>, next: string | null, revision: number, };
+
+// prettier-ignore
+export type OrganizationEnrollment = "existing_members" | "enroll_members";
+
+// prettier-ignore
+export type TeamIdentityGroupChange = { "kind": "link", group: string, enrollment: OrganizationEnrollment, } | { "kind": "unlink", generation: string, };
+
+// prettier-ignore
+export type OrganizationMembershipSource = { generation: string, team: string, group: string, enrollment: OrganizationEnrollment, effective: boolean, };
+
+// prettier-ignore
+export type OrganizationMemberSources = { manual: boolean, removed_version: number | null, sources: Array<OrganizationMembershipSource>, revision: number, next: string | null, };
+
+// prettier-ignore
+export type TeamIdentityGroup = { id: string, name: string, generation: string, enrollment: OrganizationEnrollment, };
+
+// prettier-ignore
+export type TeamIdentityGroupStatus = { group: TeamIdentityGroup | null, version: number, enabled: boolean, can_link: boolean, applied_revision: number | null, applied_at_ms: number | null, diagnostics: TeamProvisioningDiagnostics, };
+
+// prettier-ignore
+export type TeamProvisioningFailureCode = "authority_unavailable" | "source_changed" | "preparation_required";
+
+// prettier-ignore
+export type TeamProvisioningFailure = { code: TeamProvisioningFailureCode, at: number, };
+
+// prettier-ignore
+export type TeamProvisioningTarget = { group: string, generation: string, projection_revision: number, };
+
+// prettier-ignore
+export type TeamProvisioningDiagnostics = { "state": "available", desired_group_revision: number | null, desired_projection_revision: number | null, target: TeamProvisioningTarget | null, pending: boolean, failure: TeamProvisioningFailure | null, } | { "state": "unavailable" } | { "state": "preparation_required" } | { "state": "not_authorized" };
+
+// prettier-ignore
+export type TeamProvisioningRetryOutcome = { "state": "applied", target: TeamProvisioningTarget, } | { "state": "pending", target: TeamProvisioningTarget, } | { "state": "superseded", target: TeamProvisioningTarget, };
+
+// prettier-ignore
+export type TeamIdentityGroupRequest = { request_id: string, version: number, change: TeamIdentityGroupChange, };
+
+// prettier-ignore
+export type TeamIdentityGroupOutcome = { "state": "applied" } | { "state": "no_effect" };

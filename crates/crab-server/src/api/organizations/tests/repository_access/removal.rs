@@ -89,11 +89,9 @@ async fn native_browser_confirms_outside_collaborator_removal() {
             "--exact",
         ])
         .await;
-    crate::api::organizations::tests::audit::choose_action(
-        &browser,
-        "outside_collaborators_removed",
-    )
-    .await;
+    browser
+        .choose_audit_action("outside_collaborators_removed")
+        .await;
     browser
         .run(&[
             "find",

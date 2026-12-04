@@ -221,7 +221,7 @@ test("Files changed combines review action, viewed progress, conversation contro
 
   const reviewBar = workspace.locator(".pull-review-bar");
   await expect(
-    reviewBar.getByRole("progressbar", { name: "Viewed files progress" }),
+    reviewBar.getByRole("progressbar", { name: "Files viewed" }),
   ).toBeVisible();
   await expect(reviewBar).toContainText("0 of 3 files viewed");
   await expect(

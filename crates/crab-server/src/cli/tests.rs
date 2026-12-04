@@ -8,6 +8,95 @@ fn command_line_contract_is_valid() {
 }
 
 #[test]
+fn repository_format_upgrade_requires_only_a_catalog_address() {
+    let arguments = Arguments::try_parse_from([
+        "crab-server",
+        "--config",
+        "server.toml",
+        "repository",
+        "upgrade-format",
+        "--owner",
+        "team",
+        "--name",
+        "project",
+    ])
+    .unwrap();
+    assert!(matches!(
+        arguments.command,
+        Some(Command::Repository {
+            command: RepositoryCommand::UpgradeFormat { owner, name }
+        }) if owner == "team" && name == "project"
+    ));
+    for extra in [
+        vec![],
+        vec!["--name", "project", "--prefix", "another/prefix"],
+    ] {
+        let mut args = vec![
+            "crab-server",
+            "--config",
+            "server.toml",
+            "repository",
+            "upgrade-format",
+            "--owner",
+            "team",
+        ];
+        args.extend(extra);
+        assert!(Arguments::try_parse_from(args).is_err());
+    }
+}
+
+#[tokio::test]
+async fn repository_upgrade_shutdown_awaits_cleanup_after_cancellation() {
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let (started, observed) = tokio::sync::oneshot::channel();
+    let drained = std::cell::Cell::new(false);
+    let upgrade = async {
+        let _ = started.send(());
+        cancel.cancelled().await;
+        tokio::task::yield_now().await;
+        drained.set(true);
+        Err(crab_server::catalog::CatalogError::from(
+            crab_remote::checkpoint::CheckpointError::Cancelled,
+        ))
+    };
+    let shutdown = async {
+        observed.await.unwrap();
+        Ok(())
+    };
+    let result = repository_upgrade::finish_on_shutdown(upgrade, &cancel, shutdown).await;
+    assert!(drained.get());
+    assert!(matches!(
+        result,
+        Err(crab_server::Error::Catalog(
+            crab_server::catalog::CatalogError::FormatUpgrade(source)
+        )) if matches!(source.as_ref(), crab_remote::checkpoint::CheckpointError::Cancelled)
+    ));
+}
+
+#[tokio::test]
+async fn repository_upgrade_keeps_committed_root_when_signal_observation_fails() {
+    let layout = crab_storage::StoreLayout::new(
+        crab_storage::Store::new(std::sync::Arc::new(object_store::memory::InMemory::new())),
+        "signal-upgrade".into(),
+    );
+    let root =
+        crab_write::capsule_protocol::initialize(&layout, &"7".repeat(64), "refs/heads/main")
+            .await
+            .unwrap();
+    let digest = root.record().digest().to_owned();
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let upgrade = async {
+        cancel.cancelled().await;
+        Ok(root)
+    };
+    let shutdown = async { Err(std::io::Error::other("signal registration unavailable")) };
+    let actual = repository_upgrade::finish_on_shutdown(upgrade, &cancel, shutdown)
+        .await
+        .unwrap();
+    assert_eq!(actual.record().digest(), digest);
+}
+
+#[test]
 fn container_setup_requires_no_config_and_excludes_runtime_commands() {
     assert!(Arguments::try_parse_from(["crab-server", "--container-setup"]).is_ok());
     for args in [
@@ -79,6 +168,18 @@ fn cell_failure_zone_is_a_global_option() {
 }
 
 #[test]
+fn healthcheck_keeps_readiness_default_and_accepts_explicit_liveness() {
+    for (extra, expected) in [(None, false), (Some("--liveness"), true)] {
+        let mut args = vec!["crab-server", "--config", "server.toml", "healthcheck"];
+        args.extend(extra);
+        let arguments = Arguments::try_parse_from(args).unwrap();
+        assert!(
+            matches!(arguments.command, Some(Command::Healthcheck { liveness }) if liveness == expected)
+        );
+    }
+}
+
+#[test]
 fn healthcheck_uses_the_stable_tls_name_against_the_local_listener() {
     let config = crab_server::Config {
         listen: "127.0.0.1:8788".parse().unwrap(),
@@ -113,6 +214,12 @@ fn healthcheck_uses_the_stable_tls_name_against_the_local_listener() {
     let (url, resolution) = management_target(&config, "/readyz").unwrap();
 
     assert_eq!(url.as_str(), "https://crab-server-peer:8789/readyz");
+    assert_eq!(
+        resolution,
+        Some(("crab-server-peer".into(), "127.0.0.1:8789".parse().unwrap()))
+    );
+    let (url, resolution) = management_target(&config, "/healthz").unwrap();
+    assert_eq!(url.as_str(), "https://crab-server-peer:8789/healthz");
     assert_eq!(
         resolution,
         Some(("crab-server-peer".into(), "127.0.0.1:8789".parse().unwrap()))
@@ -360,4 +467,47 @@ fn authenticated_repository_requires_an_admin_member() {
         ))
     ));
     assert!(identity.members(false).unwrap().is_empty());
+}
+
+#[test]
+fn repository_import_recovery_requires_only_configured_storage_and_bounded_input() {
+    for command in ["inspect-import-recovery", "abandon-unpublished-import"] {
+        let args = [
+            "crab-server",
+            "--config",
+            "server.toml",
+            "repository",
+            command,
+            "--input-file",
+            "intent.json",
+        ];
+        assert!(Arguments::try_parse_from(args).is_ok());
+        assert!(Arguments::try_parse_from(&args[..5]).is_err());
+        let mut remote = args.to_vec();
+        remote.extend(["--url", "s3://another/root"]);
+        assert!(Arguments::try_parse_from(remote).is_err());
+    }
+}
+
+#[tokio::test]
+async fn repository_import_recovery_shutdown_drains_before_returning() {
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let (send, receive) = tokio::sync::oneshot::channel();
+    let drained = std::cell::Cell::new(false);
+    let operation = async {
+        let _ = send.send(());
+        cancel.cancelled().await;
+        tokio::task::yield_now().await;
+        drained.set(true);
+        Err::<(), _>(crab_server::Error::Catalog(
+            crab_server::catalog::CatalogError::RecoveryCancelled,
+        ))
+    };
+    let result = import_recovery::drain_on_shutdown(operation, &cancel, async {
+        receive.await.unwrap();
+        Ok(())
+    })
+    .await;
+    assert!(drained.get());
+    assert!(result.is_err());
 }

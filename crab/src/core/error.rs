@@ -25,6 +25,12 @@ pub enum CrabError {
         source: std::sync::Arc<CrabError>,
     },
 
+    #[error("pointer intent could not be captured: {source}")]
+    PointerIntentUnknown {
+        #[source]
+        source: std::sync::Arc<CrabError>,
+    },
+
     // Transient — retry-worthy.
     #[error("network transient error [CRAB-E0001]: {0}")]
     NetworkTransient(#[source] object_store::Error),
@@ -1985,6 +1991,7 @@ impl From<crab_remote::checkpoint::CheckpointError> for CrabError {
         use crab_remote::checkpoint::CheckpointError;
         match error {
             CheckpointError::Cancelled => Self::Cancelled,
+            CheckpointError::Coordination(source) => source.into(),
             CheckpointError::Read(source) => source.into(),
             CheckpointError::Repack(source) => source.into(),
             CheckpointError::Pack(source) => source.into(),
@@ -2083,7 +2090,10 @@ impl From<crab_metadata::error::MetadataError> for CrabError {
             crab_metadata::error::MetadataError::FileLookupLimit { resource, maximum } => {
                 Self::Protocol(format!("file lookup exceeds {resource} limit ({maximum})"))
             }
-            error @ (crab_metadata::error::MetadataError::FileLookupAdmission { .. }
+            error @ (crab_metadata::error::MetadataError::RepositoryFormatUpgradeRequired {
+                ..
+            }
+            | crab_metadata::error::MetadataError::FileLookupAdmission { .. }
             | crab_metadata::error::MetadataError::FileLookupWorker { .. }
             | crab_metadata::error::MetadataError::CapsuleDecodeAdmission { .. }
             | crab_metadata::error::MetadataError::CapsuleDecodeWorker { .. }
@@ -2355,7 +2365,9 @@ impl CrabError {
     pub fn exit_code(&self) -> u8 {
         match self {
             Self::Read(error) => error.exit_code(),
-            Self::HydrationFailed { source, .. } => source.exit_code(),
+            Self::HydrationFailed { source, .. } | Self::PointerIntentUnknown { source } => {
+                source.exit_code()
+            }
             Self::NonFastForward { .. } => 2,
 
             Self::CasConflict { .. }
@@ -2560,7 +2572,9 @@ impl CrabError {
     pub fn code(&self) -> &'static str {
         match self {
             Self::Read(error) => error.code(),
-            Self::HydrationFailed { source, .. } => source.code(),
+            Self::HydrationFailed { source, .. } | Self::PointerIntentUnknown { source } => {
+                source.code()
+            }
             Self::NetworkTransient(_) => "CRAB-E0001",
             Self::Throttled { .. } => "CRAB-E0002",
             Self::CasConflict { .. } => "CRAB-E0010",
@@ -2740,7 +2754,9 @@ impl CrabError {
     pub fn category(&self) -> ErrorCategory {
         match self {
             Self::Read(error) => error.category(),
-            Self::HydrationFailed { source, .. } => source.category(),
+            Self::HydrationFailed { source, .. } | Self::PointerIntentUnknown { source } => {
+                source.category()
+            }
             Self::ManagedRepository { diagnostic } => match diagnostic {
                 crab_auth_store::ManagedRepositoryDiagnostic::ServiceUnavailable { .. } => {
                     ErrorCategory::Transient
@@ -2967,7 +2983,7 @@ impl CrabError {
     pub fn is_retryable(&self) -> bool {
         match self {
             Self::Read(error) => error.is_retryable(),
-            Self::HydrationFailed { source, .. } => source.is_retryable(),
+            Self::HydrationFailed { source, .. } | Self::PointerIntentUnknown { source } => source.is_retryable(),
             Self::ManagedRepository { diagnostic } => matches!(
                 diagnostic,
                 crab_auth_store::ManagedRepositoryDiagnostic::ServiceUnavailable { .. }
@@ -3137,6 +3153,7 @@ impl CrabError {
     pub fn details_json(&self) -> serde_json::Value {
         match self {
             Self::Read(error) => error.details_json(),
+            Self::PointerIntentUnknown { source } => source.details_json(),
             Self::HydrationFailed { failed, source } => serde_json::json!({
                 "failed_files": failed,
                 "cause": source.details_json(),
@@ -3938,7 +3955,9 @@ impl CrabError {
     pub fn hint(&self) -> Option<&'static str> {
         match self {
             Self::Read(error) => error.hint(),
-            Self::HydrationFailed { source, .. } => source.hint(),
+            Self::HydrationFailed { source, .. } | Self::PointerIntentUnknown { source } => {
+                source.hint()
+            }
             Self::NotFound { .. } => Some(
                 "Check the requested path and remote. For a new repository, run `crab configure <REMOTE>`; otherwise run `crab doctor`.",
             ),
@@ -3969,7 +3988,9 @@ impl CrabError {
     pub fn docs_anchor(&self) -> Option<&'static str> {
         match self {
             Self::Read(error) => error.docs_anchor(),
-            Self::HydrationFailed { source, .. } => source.docs_anchor(),
+            Self::HydrationFailed { source, .. } | Self::PointerIntentUnknown { source } => {
+                source.docs_anchor()
+            }
             Self::NotFound { .. } => Some("cli/diagnostics/error-codes"),
             Self::RepositoryNotInitialized { .. } => Some("cli/getting-started/first-repository"),
             Self::Forbidden { .. }

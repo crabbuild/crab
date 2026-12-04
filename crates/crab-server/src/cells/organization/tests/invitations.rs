@@ -158,6 +158,7 @@ async fn invitation_versions_fence_cancellation_edits_retries_and_reacceptance()
         client,
         id,
         MemberChange {
+            request_id: uuid::Uuid::now_v7(),
             actor: owner,
             member: recipient,
             version: 1,
@@ -326,6 +327,7 @@ async fn rejected_and_noop_commands_do_not_append_audit_or_change_revision() {
             client,
             id,
             MemberChange {
+                request_id: uuid::Uuid::now_v7(),
                 actor: owner,
                 member: owner,
                 version: 1,

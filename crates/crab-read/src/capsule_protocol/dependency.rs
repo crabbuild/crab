@@ -80,6 +80,22 @@ impl DependencyCatalog<'_> {
         }
     }
 
+    async fn literals(
+        &self,
+        layout: &StoreLayout<Store>,
+        oids: &[String],
+    ) -> Result<BTreeMap<String, u64>> {
+        match self {
+            Self::Assembled(catalog) => Ok(oids
+                .iter()
+                .filter_map(|oid| catalog.literals().get(oid).map(|size| (oid.clone(), *size)))
+                .collect()),
+            Self::Captured { lookup, .. } | Self::Durable { lookup, .. } => {
+                Ok(lookup.literals(layout.store(), oids).await?)
+            }
+        }
+    }
+
     async fn files(
         &self,
         layout: &StoreLayout<Store>,
@@ -380,9 +396,30 @@ async fn verify_installed_pointer_bytes_from(
     };
 
     let mut verified_files = BTreeSet::new();
+    let mut crab_pointers = 0;
     for batch in scan.pointers.chunks(64) {
+        let oids = batch
+            .iter()
+            .map(|pointer| gix_hash::ObjectId::Sha1(pointer.oid).to_string())
+            .collect::<Vec<_>>();
+        let literals = catalog.literals(layout, &oids).await?;
+        for pointer in batch {
+            let oid = gix_hash::ObjectId::Sha1(pointer.oid).to_string();
+            if literals
+                .get(&oid)
+                .is_some_and(|size| *size != pointer.git_size)
+            {
+                return Err(corrupt_path(
+                    oid,
+                    "literal blob length differs from verified Git bytes",
+                ));
+            }
+        }
         let hashes = batch
             .iter()
+            .filter(|pointer| {
+                !literals.contains_key(&gix_hash::ObjectId::Sha1(pointer.oid).to_string())
+            })
             .map(|pointer| crab_xet::hash::MerkleHash::from(pointer.file_hash).hex())
             .collect::<Vec<_>>();
         // Selected bindings share the captured roots with the complete proof.
@@ -393,6 +430,10 @@ async fn verify_installed_pointer_bytes_from(
             result = catalog.files(layout, &hashes) => result?,
         };
         for pointer in batch {
+            if literals.contains_key(&gix_hash::ObjectId::Sha1(pointer.oid).to_string()) {
+                continue;
+            }
+            crab_pointers += 1;
             let hash = crab_xet::hash::MerkleHash::from(pointer.file_hash).hex();
             let Some(entry) = entries.get(&hash) else {
                 return Err(ReadError::CorruptObject {
@@ -445,7 +486,7 @@ async fn verify_installed_pointer_bytes_from(
     }
 
     Ok(PointerProof {
-        crab: scan.pointers.len() as u64,
+        crab: crab_pointers,
         lfs_objects: lfs_objects.len() as u64,
         lfs_bytes: lfs_objects.values().try_fold(0_u64, |total, size| {
             total

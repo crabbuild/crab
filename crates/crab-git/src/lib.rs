@@ -19,6 +19,7 @@ pub mod pack_locator;
 pub mod pack_stream;
 pub mod pack_writer;
 pub mod pointer_detect;
+pub mod pointer_intent;
 pub mod pointer_ref;
 pub mod pre_push;
 #[cfg(feature = "process")]

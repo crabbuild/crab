@@ -662,3 +662,141 @@ async fn captured_git_ranges_keep_physical_identity_and_support_large_complete_r
     source.close().await.unwrap();
     repo.close().await.unwrap();
 }
+
+#[tokio::test]
+#[ignore = "requires CRAB_BIN pointing to the matching native runtime"]
+async fn paired_cli_preserves_literal_report_metadata_reads_and_materialization_boundary() {
+    use crab_metadata::capsule_protocol::{
+        Capsule, CapsulePointer, CapsuleRefEdit, CapsuleRun, CapsuleSection, CapsuleSectionKind,
+        CapsuleTransaction, PointerCatalog, RepositoryRoot, RootRecord,
+    };
+    use std::collections::BTreeMap;
+    let (directory, repo) = repository().await;
+    let root = directory.path();
+    let bytes = crab_types::pointer::Pointer {
+        file_hash: [7; 32],
+        size: u64::MAX,
+        shard_hint: None,
+    }
+    .serialize();
+    let oid = crab_git::pointer_intent::blob_id(&bytes)
+        .unwrap()
+        .to_string();
+    std::fs::write(root.join("report.bin"), &bytes).unwrap();
+    git(root, &["add", "report.bin"]).await.unwrap();
+    git(root, &["commit", "-m", "ordinary Git report"])
+        .await
+        .unwrap();
+    let tip = String::from_utf8(git(root, &["rev-parse", "HEAD"]).await.unwrap())
+        .unwrap()
+        .trim()
+        .to_owned();
+    let origin = tempfile::tempdir().unwrap();
+    let store = crab_storage::Store::new(Arc::new(
+        object_store::local::LocalFileSystem::new_with_prefix(origin.path()).unwrap(),
+    ));
+    let layout = crab_storage::StoreLayout::new(store.clone(), String::new());
+    let base =
+        RootRecord::encode(RepositoryRoot::initial(&"1".repeat(64), "refs/heads/main").unwrap())
+            .unwrap();
+    crab_metadata::capsule_protocol::create_root(&layout, base.clone())
+        .await
+        .unwrap();
+    let mut catalog = PointerCatalog::new();
+    catalog
+        .insert_literal(oid.clone(), bytes.len() as u64)
+        .unwrap();
+    let transaction = CapsuleTransaction::new(
+        base.digest(),
+        vec![CapsuleRefEdit::new(
+            "refs/heads/main",
+            None,
+            Some(tip.clone()),
+            None,
+        )],
+    )
+    .unwrap();
+    // This paired-reader fixture binds the authentic catalog to the actual local
+    // Git bytes; complete remote Git import/closure is qualified by server tests.
+    let run = CapsuleRun::leaf(
+        Capsule::build(
+            &transaction,
+            vec![],
+            vec![CapsuleSection::new(
+                CapsuleSectionKind::CatalogDelta,
+                catalog.encode_delta().unwrap(),
+            )],
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    store
+        .put(&layout.capsule_path(run.hash()), run.bytes().clone())
+        .await
+        .unwrap();
+    let pointer = CapsulePointer::new(
+        run.hash(),
+        run.bytes().len() as u64,
+        run.control_offset(),
+        run.control_size(),
+        run.footer_hash(),
+        run.level(),
+        run.transaction_ids(),
+        run.newest_base_root_digest(),
+    )
+    .unwrap();
+    let next = RootRecord::encode(
+        base.root()
+            .advance(
+                base.digest(),
+                BTreeMap::from([("refs/heads/main".into(), tip)]),
+                BTreeMap::new(),
+                vec![pointer],
+                &transaction.id().unwrap(),
+            )
+            .unwrap(),
+    )
+    .unwrap();
+    store
+        .put_overwrite(&layout.capsule_root_path(), next.bytes().clone())
+        .await
+        .unwrap();
+    let url = url::Url::from_directory_path(origin.path())
+        .unwrap()
+        .to_string();
+    std::fs::write(
+        root.join("crab.toml"),
+        format!("version = 1\n[remote]\nurl = {url:?}\n"),
+    )
+    .unwrap();
+    let listed = repo.list(None, None).await.unwrap();
+    let entry = listed
+        .iter()
+        .find(|entry| entry.path == Path::new("report.bin"))
+        .unwrap();
+    assert_eq!(entry.kind, crate::repository::EntryKind::File);
+    assert_eq!(entry.size, Some(bytes.len() as u64));
+    assert!(entry.pointer_hash.is_none());
+    let metadata = repo.stat("report.bin", None).await.unwrap();
+    assert_eq!(metadata.kind, crab_sdk::remote::ContentKind::Git);
+    assert_eq!(metadata.size, bytes.len() as u64);
+    for revision in [None, Some("HEAD")] {
+        let source = FileSource::capture(&repo, "report.bin", revision, repo.read_scope())
+            .await
+            .unwrap();
+        assert_eq!(source.size, bytes.len() as u64);
+        assert_eq!(source.describe()["git_oid"], oid);
+        assert_eq!(source.read_complete(bytes.len()).await.unwrap(), bytes);
+        assert!(source.materialization(repo.read_scope()).is_err());
+        assert!(
+            Arc::new(source.query())
+                .materialize(|_| Ok(()))
+                .await
+                .is_err()
+        );
+        source.close().await.unwrap();
+    }
+    assert_eq!(std::fs::read(root.join("report.bin")).unwrap(), bytes);
+    assert!(!origin.path().join("xorbs").exists());
+    repo.readers.close().await.unwrap();
+}

@@ -4,11 +4,12 @@ use openidconnect::{ClientId, core::CoreProviderMetadata};
 use serde_json::json;
 use url::Url;
 
+mod accounts;
 mod session_reads;
 
 #[tokio::test]
 async fn expired_sessions_are_rejected_and_https_cookies_cannot_be_shadowed() {
-    let auth = shared_auth(Store::new(Arc::new(object_store::memory::InMemory::new())));
+    let auth = shared_auth(Store::new(Arc::new(object_store::memory::InMemory::new()))).await;
     let cookie = auth.cookie(false, "test-token", SESSION_LIFETIME).unwrap();
     assert_eq!(
         cookie,
@@ -20,6 +21,7 @@ async fn expired_sessions_are_rejected_and_https_cookies_cannot_be_shadowed() {
         HeaderValue::from_static("__Host-crab_session=test-token"),
     );
     let session = Arc::new(Session {
+        sign_in_id: uuid::Uuid::new_v4(),
         groups: Vec::new(),
         identity: Identity {
             issuer: "https://identity.example".into(),
@@ -31,7 +33,7 @@ async fn expired_sessions_are_rejected_and_https_cookies_cannot_be_shadowed() {
         session_key: key("test-token"),
         revoked: AtomicBool::new(false),
     });
-    auth.store_session(Arc::clone(&session)).await.unwrap();
+    assert!(auth.store_session(Arc::clone(&session)).await.is_err());
     auth.sessions
         .lock()
         .await
@@ -55,7 +57,19 @@ async fn expired_sessions_are_rejected_and_https_cookies_cannot_be_shadowed() {
     assert!(cookie_value(&headers, "__Host-crab_session").is_none());
 }
 
-fn shared_auth(store: Store) -> Authentication {
+pub(in crate::auth) async fn shared_auth(store: Store) -> Authentication {
+    let auth = unprepared_auth(store);
+    for _ in 0..100 {
+        if auth.prepare_account_audit().await.unwrap()
+            == crate::auth::accounts::audit::Preparation::Ready
+        {
+            return auth;
+        }
+    }
+    panic!("auth fixture preparation did not finish");
+}
+
+pub(in crate::auth) fn unprepared_auth(store: Store) -> Authentication {
     let config = OidcConfig {
         provider: AuthProvider::Oidc,
         issuer: openidconnect::IssuerUrl::new("https://id.example".into()).unwrap(),
@@ -79,24 +93,30 @@ fn shared_auth(store: Store) -> Authentication {
         config,
         secret: None,
         http: reqwest::Client::new(),
-        oidc: Some(DiscoveredOidc {
+        oidc: OnceCell::new_with(Some(DiscoveredOidc {
             client: Client::from_provider_metadata(metadata, ClientId::new("crab".into()), None),
             groups_scope: false,
             can_sign_up: false,
-        }),
+        })),
         sessions: Mutex::new(HashMap::new()),
-        git_tokens: Mutex::new(HashMap::new()),
+        git_tokens: Mutex::default(),
         state: AuthState {
             store,
             prefix: "root/.crab/http-server/v1/auth".into(),
             account_prefix: "root/.crab/http-server/v1/accounts".into(),
             require_provisioning: false,
+            session_preparation_scan: Arc::default(),
+            account_audit_scan: Arc::default(),
+            account_audit_preparation_scan: Arc::default(),
             pending_checks: Arc::default(),
+            credential_preparation_scan: Arc::default(),
+            flow_preparation_scan: Arc::default(),
         },
         cursor_key: [7; 32],
         webhook_key: None,
         mirror_key: None,
         s3_key: None,
+        credential_key: None,
         scim_key: None,
         scim_admission: Semaphore::new(4),
         admission: Semaphore::new(1),
@@ -104,8 +124,9 @@ fn shared_auth(store: Store) -> Authentication {
     }
 }
 
-fn active_session(session_key: Key) -> Arc<Session> {
+pub(in crate::auth) fn active_session(session_key: Key) -> Arc<Session> {
     Arc::new(Session {
+        sign_in_id: uuid::Uuid::new_v4(),
         identity: Identity {
             issuer: "https://id.example".into(),
             subject: "alice".into(),
@@ -144,7 +165,7 @@ async fn cached_session_validation_reads_all_durable_authorities_concurrently() 
         }
     }
 
-    let mut auth = shared_auth(Store::new(Arc::new(object_store::memory::InMemory::new())));
+    let mut auth = shared_auth(Store::new(Arc::new(object_store::memory::InMemory::new()))).await;
     let session = active_session(key("parallel"));
     auth.store_session(session.clone()).await.unwrap();
     auth.load_session(session.session_key).await.unwrap();
@@ -180,7 +201,7 @@ async fn cached_session_never_bypasses_missing_or_expired_durable_state() {
         ("marker", true),
     ] {
         let store = Store::new(Arc::new(object_store::memory::InMemory::new()));
-        let auth = shared_auth(store.clone());
+        let auth = shared_auth(store.clone()).await;
         let session = active_session(key("fresh-durable-state"));
         auth.store_session(session.clone()).await.unwrap();
         auth.load_session(session.session_key).await.unwrap();
@@ -213,7 +234,7 @@ async fn cached_session_never_bypasses_missing_or_expired_durable_state() {
 
 #[tokio::test]
 async fn stale_cached_identity_cannot_replace_the_current_marker_location() {
-    let auth = shared_auth(Store::new(Arc::new(object_store::memory::InMemory::new())));
+    let auth = shared_auth(Store::new(Arc::new(object_store::memory::InMemory::new()))).await;
     let session = active_session(key("current-marker"));
     auth.store_session(session.clone()).await.unwrap();
     let mut stale = active_session(session.session_key);
@@ -232,10 +253,11 @@ async fn stale_cached_identity_cannot_replace_the_current_marker_location() {
 #[tokio::test]
 async fn shared_state_crosses_replica_boundaries_and_consumes_flows_once() {
     let store = Store::new(Arc::new(object_store::memory::InMemory::new()));
-    let first = shared_auth(store.clone());
-    let second = shared_auth(store);
+    let first = shared_auth(store.clone()).await;
+    let second = shared_auth(store).await;
     let session_key = key("browser-token");
     let session = Arc::new(Session {
+        sign_in_id: uuid::Uuid::new_v4(),
         groups: Vec::new(),
         identity: Identity {
             issuer: "https://id.example".into(),
@@ -248,6 +270,7 @@ async fn shared_state_crosses_replica_boundaries_and_consumes_flows_once() {
         revoked: AtomicBool::new(false),
     });
     first.store_session(Arc::clone(&session)).await.unwrap();
+    drain_account_audit(&first).await;
     let second_session = second.load_session(session_key).await.unwrap();
     assert!(second_session.active());
 
@@ -286,7 +309,7 @@ async fn shared_state_crosses_replica_boundaries_and_consumes_flows_once() {
         .await
         .unwrap();
     assert_eq!(
-        second.take_flow(flow_key).await.unwrap().return_to,
+        second.take_flow(flow_key).await.unwrap().flow.return_to,
         "/team/private"
     );
     assert!(matches!(
@@ -298,12 +321,13 @@ async fn shared_state_crosses_replica_boundaries_and_consumes_flows_once() {
 #[tokio::test]
 async fn detached_git_token_stays_revoked_across_replicas_when_cleanup_is_interrupted() {
     let store = Store::new(Arc::new(object_store::memory::InMemory::new()));
-    let issuer = shared_auth(store.clone());
-    let replica = shared_auth(store.clone());
+    let issuer = shared_auth(store.clone()).await;
+    let replica = shared_auth(store.clone()).await;
     let session = active_session(key("browser-session"));
     let session_key = session.session_key;
     let token_key = key("git-token");
     issuer.store_session(session.clone()).await.unwrap();
+    drain_account_audit(&issuer).await;
     issuer
         .store_git_token(
             token_key,
@@ -321,22 +345,10 @@ async fn detached_git_token_stays_revoked_across_replicas_when_cleanup_is_interr
         .unwrap();
     assert!(replica.load_git_token(token_key).await.is_some());
 
-    // Capture the durable state after detachment and before token object cleanup.
-    let path = issuer.state.path("sessions", &session_key);
-    let (body, etag) = store.get_with_etag_bounded(&path, 64 * 1024).await.unwrap();
-    let mut session: StoredSession = serde_json::from_slice(&body).unwrap();
-    assert_eq!(session.git_tokens, vec![token_key]);
-    session.git_tokens.clear();
-    store
-        .update(
-            &path,
-            Bytes::from(serde_json::to_vec(&session).unwrap()),
-            etag,
-        )
-        .await
-        .unwrap();
-
-    let restarted = shared_auth(store);
+    // The marker owns detachment; retain the static child to model failed cleanup.
+    let live = issuer.load_session(session_key).await.unwrap();
+    issuer.remove_git_tokens(&live).await.unwrap();
+    let restarted = shared_auth(store).await;
     let session = restarted.load_session(session_key).await.unwrap();
     restarted.remove_git_tokens(&session).await.unwrap();
     assert!(session.active());
@@ -347,8 +359,8 @@ async fn detached_git_token_stays_revoked_across_replicas_when_cleanup_is_interr
 #[tokio::test]
 async fn reactivation_requires_new_sessions_on_every_replica() {
     let store = Store::new(Arc::new(object_store::memory::InMemory::new()));
-    let operator = shared_auth(store.clone());
-    let replica = shared_auth(store.clone());
+    let operator = shared_auth(store.clone()).await;
+    let replica = shared_auth(store.clone()).await;
     let session_key = key("before-suspension");
     operator
         .store_session(active_session(session_key))
@@ -357,7 +369,7 @@ async fn reactivation_requires_new_sessions_on_every_replica() {
     assert!(replica.load_session(session_key).await.is_some());
 
     let suspended = operator
-        .set_account_suspended("alice", 0, true)
+        .set_account_suspended([1; 32], "alice", 0, true)
         .await
         .unwrap();
     assert!(replica.load_session(session_key).await.is_none());
@@ -368,15 +380,18 @@ async fn reactivation_requires_new_sessions_on_every_replica() {
         Err(AuthError::Suspended)
     ));
     assert!(matches!(
-        replica.set_account_suspended("alice", 0, false).await,
+        replica
+            .set_account_suspended([1; 32], "alice", 0, false)
+            .await,
         Err(AuthError::AccountChanged)
     ));
 
+    drain_account_audit(&replica).await;
     replica
-        .set_account_suspended("alice", suspended.revision, false)
+        .set_account_suspended([1; 32], "alice", suspended.revision, false)
         .await
         .unwrap();
-    let restarted = shared_auth(store);
+    let restarted = shared_auth(store).await;
     assert!(restarted.load_session(session_key).await.is_none());
     let fresh_key = key("after-reactivation");
     operator
@@ -389,8 +404,8 @@ async fn reactivation_requires_new_sessions_on_every_replica() {
 #[tokio::test]
 async fn suspended_accounts_lose_mention_group_evidence() {
     let store = Store::new(Arc::new(object_store::memory::InMemory::new()));
-    let operator = shared_auth(store.clone());
-    let replica = shared_auth(store);
+    let operator = shared_auth(store.clone()).await;
+    let replica = shared_auth(store).await;
     let mut session = active_session(key("mention-group"));
     Arc::get_mut(&mut session)
         .unwrap()
@@ -410,7 +425,7 @@ async fn suspended_accounts_lose_mention_group_evidence() {
     );
 
     operator
-        .set_account_suspended("alice", 0, true)
+        .set_account_suspended([1; 32], "alice", 0, true)
         .await
         .unwrap();
     assert!(
@@ -423,75 +438,11 @@ async fn suspended_accounts_lose_mention_group_evidence() {
 }
 
 #[tokio::test]
-async fn identity_revocation_crosses_replicas_and_deletes_derived_tokens() {
-    let store = Store::new(Arc::new(object_store::memory::InMemory::new()));
-    let first = shared_auth(store.clone());
-    let second = shared_auth(store.clone());
-    for (name, issuer) in [
-        ("one", "https://id.example"),
-        ("two", "https://id.example"),
-        ("other", "https://other.example"),
-    ] {
-        let session = Arc::new(Session {
-            groups: Vec::new(),
-            identity: Identity {
-                issuer: issuer.into(),
-                subject: "alice".into(),
-                name: "Alice".into(),
-            },
-            csrf: "csrf".into(),
-            expires_at: now_epoch().unwrap() + 600,
-            session_key: key(name),
-            revoked: AtomicBool::new(false),
-        });
-        first.store_session(Arc::clone(&session)).await.unwrap();
-        first
-            .store_git_token(
-                key(&format!("git-{name}")),
-                Arc::new(GitToken {
-                    repository_id: uuid::Uuid::from_u128(1),
-                    session,
-                    owner: "team".into(),
-                    repository: "private".into(),
-                    access: RepositoryAccess::Read,
-                    close_related_issues: false,
-                    revoked: AtomicBool::new(false),
-                }),
-            )
-            .await
-            .unwrap();
-    }
-    assert_eq!(
-        second
-            .revoke_identity("https://id.example", "alice")
-            .await
-            .unwrap(),
-        2
-    );
-    assert!(first.load_session(key("one")).await.is_none());
-    assert!(first.load_session(key("two")).await.is_none());
-    assert!(first.load_session(key("other")).await.is_some());
-    for name in ["one", "two"] {
-        let path = first.state.path("git-tokens", &key(&format!("git-{name}")));
-        assert!(matches!(
-            store.get_with_etag_bounded(&path, 8192).await,
-            Err(StorageError::NotFound { .. })
-        ));
-    }
-    assert_eq!(
-        second
-            .revoke_identity("https://id.example", "alice")
-            .await
-            .unwrap(),
-        0
-    );
-}
-
-#[tokio::test]
 async fn session_without_its_identity_marker_is_rejected() {
     let store = Store::new(Arc::new(object_store::memory::InMemory::new()));
-    let auth = shared_auth(store);
+    let auth = shared_auth(store).await;
     let session = Arc::new(Session {
+        sign_in_id: uuid::Uuid::new_v4(),
         groups: Vec::new(),
         identity: Identity {
             issuer: "https://id.example".into(),
@@ -518,71 +469,37 @@ async fn session_without_its_identity_marker_is_rejected() {
 }
 
 #[tokio::test]
-async fn failed_session_creation_removes_its_marker_and_stale_markers_are_collected() {
+async fn failed_session_creation_keeps_a_denying_pending_marker() {
     let store = Store::new(Arc::new(object_store::memory::InMemory::new()));
-    let auth = shared_auth(store.clone());
-    let state = &auth.state;
-    let session = Arc::new(Session {
-        groups: Vec::new(),
-        identity: Identity {
-            issuer: "https://id.example".into(),
-            subject: "alice".into(),
-            name: "Alice".into(),
-        },
-        csrf: "csrf".into(),
-        expires_at: now_epoch().unwrap() + 600,
-        session_key: key("duplicate"),
-        revoked: AtomicBool::new(false),
-    });
-    let record = StoredSession {
-        groups: Vec::new(),
-        identity: session.identity.clone(),
-        account_revision: 0,
-        csrf: session.csrf.clone(),
-        expires_at: session.expires_at,
-        git_tokens: vec![],
-    };
+    let auth = shared_auth(store.clone()).await;
+    let session = active_session(key("duplicate"));
     store
         .create_strict(
-            &state.path("sessions", &session.session_key),
-            Bytes::from(serde_json::to_vec(&record).unwrap()),
+            &auth.state.path("sessions", &session.session_key),
+            Bytes::from_static(b"occupied"),
         )
         .await
         .unwrap();
-    assert!(auth.store_session(Arc::clone(&session)).await.is_err());
-    let marker_path = state.identity_session_path(
+    assert!(auth.store_session(session.clone()).await.is_err());
+    let path = auth.state.identity_session_path(
         &session.identity.issuer,
         &session.identity.subject,
         &session.session_key,
     );
-    assert!(matches!(
-        store.get_with_etag_bounded(&marker_path, 8192).await,
-        Err(StorageError::NotFound { .. })
-    ));
-    store
-        .delete(&state.path("sessions", &session.session_key))
-        .await
-        .unwrap();
-    auth.store_session(Arc::clone(&session)).await.unwrap();
-    store
-        .delete(&state.path("sessions", &session.session_key))
-        .await
-        .unwrap();
-    auth.revoke_identity(&session.identity.issuer, &session.identity.subject)
-        .await
-        .unwrap();
-    assert!(matches!(
-        store.get_with_etag_bounded(&marker_path, 8192).await,
-        Err(StorageError::NotFound { .. })
-    ));
+    assert_eq!(
+        auth.state.marker(&path).await.unwrap().0.phase,
+        session_state::Phase::Pending
+    );
+    assert!(auth.load_session(session.session_key).await.is_none());
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn token_attachment_racing_revocation_cannot_leave_a_usable_credential() {
     let store = Store::new(Arc::new(object_store::memory::InMemory::new()));
-    let auth = shared_auth(store.clone());
+    let auth = shared_auth(store.clone()).await;
     for index in 0..8 {
         let session = Arc::new(Session {
+            sign_in_id: uuid::Uuid::new_v4(),
             groups: Vec::new(),
             identity: Identity {
                 issuer: "https://id.example".into(),
@@ -595,6 +512,7 @@ async fn token_attachment_racing_revocation_cannot_leave_a_usable_credential() {
             revoked: AtomicBool::new(false),
         });
         auth.store_session(Arc::clone(&session)).await.unwrap();
+        drain_account_audit(&auth).await;
         let token_key = key(&format!("race-token-{index}"));
         let token = Arc::new(GitToken {
             repository_id: uuid::Uuid::from_u128(1),
@@ -611,51 +529,65 @@ async fn token_attachment_racing_revocation_cannot_leave_a_usable_credential() {
         );
         removed.unwrap();
         assert!(auth.load_git_token(token_key).await.is_none());
-        assert!(matches!(
-            store
-                .get_with_etag_bounded(&auth.state.path("git-tokens", &token_key), 8192)
-                .await,
-            Err(StorageError::NotFound { .. })
-        ));
+        // An uncertain static write may remain, but cannot authenticate without
+        // the exact live marker descriptor; audit cleanup owns retained evidence.
+        assert!(
+            shared_auth(store.clone())
+                .await
+                .load_git_token(token_key)
+                .await
+                .is_none()
+        );
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn session_creation_racing_logout_never_leaves_an_unindexed_parent() {
-    let store = Store::new(Arc::new(object_store::memory::InMemory::new()));
-    let auth = shared_auth(store.clone());
-    let state = &auth.state;
-    for index in 0..16 {
-        let session = Arc::new(Session {
-            groups: Vec::new(),
-            identity: Identity {
-                issuer: "https://id.example".into(),
-                subject: "alice".into(),
-                name: "Alice".into(),
-            },
-            csrf: "csrf".into(),
-            expires_at: now_epoch().unwrap() + 600,
-            session_key: key(&format!("login-race-{index}")),
-            revoked: AtomicBool::new(false),
-        });
-        let (_created, _revoked) = tokio::join!(
-            auth.store_session(Arc::clone(&session)),
-            auth.revoke_identity("https://id.example", "alice")
-        );
-        let parent = state
-            .store
-            .get_with_etag_bounded(&state.path("sessions", &session.session_key), 64 * 1024)
-            .await;
-        if parent.is_ok() {
-            let marker_path =
-                state.identity_session_path("https://id.example", "alice", &session.session_key);
-            let (body, _) = store
-                .get_with_etag_bounded(&marker_path, 8192)
+pub(in crate::auth) async fn drain_account_audit(auth: &Authentication) {
+    use crate::cells::{Address, directory::security_audit, runtime};
+    let temp = tempfile::tempdir().unwrap();
+    let node = runtime::test_node(temp.path(), "127.0.0.1:8788".parse().unwrap()).await;
+    let result = async {
+        node.client.initialize(Address::Directory).await?;
+        node.client
+            .command::<security_audit::Prepare>(
+                Address::Directory,
+                crate::app::mutation_identity().map_err(crate::cells::Error::sdk)?,
+                (),
+            )
+            .await?;
+        let mut acknowledged_in_sweep = 0;
+        let mut observed_boundary = false;
+        for _ in 0..100 {
+            let progress = auth
+                .reconcile_account_audit(&node.client)
                 .await
-                .unwrap();
-            let marker: IdentitySessionMarker = serde_json::from_slice(&body).unwrap();
-            assert_eq!(marker.session_key, session.session_key);
+                .map_err(crate::cells::Error::sdk)?;
+            if progress.failed != 0 {
+                return Err(crate::cells::Error::Invalid(
+                    "account audit fixture could not deliver",
+                ));
+            }
+            acknowledged_in_sweep += progress.acknowledged;
+            if progress.sweep_complete {
+                if observed_boundary && acknowledged_in_sweep == 0 {
+                    return Ok(());
+                }
+                // An existing cursor may start mid-sweep. Only a whole
+                // subsequently observed idle sweep proves this fixture drained.
+                observed_boundary = true;
+                acknowledged_in_sweep = 0;
+            }
         }
-        auth.remove_session(session.session_key).await.unwrap();
+        Err(crate::cells::Error::Invalid(
+            "account audit fixture did not drain",
+        ))
     }
+    .await;
+    runtime::finish_shutdown(
+        node.node
+            .shutdown(cellar::sdk::ShutdownMode::Preserve)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    result.unwrap();
 }

@@ -23,8 +23,12 @@ mod storage_root;
 #[cfg(test)]
 mod tests;
 mod transfer_admission;
+#[cfg(test)]
+#[path = "../build/ui_assets.rs"]
+mod ui_build_tests;
 
 pub use cells::directory::DirectoryState;
+pub use cells::organization::membership::OrganizationMembershipState;
 pub use cells::organization::teams::OrganizationTeamState;
 pub use cells::repository::collaboration::lifecycle::LifecycleStatus;
 pub use cells::repository::search::index::{
@@ -36,6 +40,7 @@ pub use config::{
     OidcConfig, RepositoryAccess, RepositoryConfig, RepositoryGroup, RepositoryMember, S3Config,
     StorageConfig, WebhookDestination,
 };
+pub use server::organization_membership::OrganizationMembershipStatus;
 pub use server::serve;
 pub use server::storage::probe_storage;
 

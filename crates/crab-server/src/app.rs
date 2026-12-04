@@ -5,7 +5,10 @@ use std::{
 
 use axum::{
     Json,
-    extract::{Request, State, rejection::JsonRejection},
+    extract::{
+        Request, State,
+        rejection::{JsonRejection, QueryRejection},
+    },
     http::StatusCode,
     middleware::Next,
     response::{IntoResponse, Response},
@@ -38,6 +41,8 @@ pub(crate) enum Error {
     Membership(#[source] Box<crate::catalog::CatalogError>),
     #[error("Account authority is temporarily unavailable")]
     IdentityAuthority(#[source] Box<crate::auth::AuthError>),
+    #[error("Provisioning is temporarily unavailable")]
+    Provisioning(#[source] Box<crate::auth::scim::Error>),
     #[error("Repository transfer publication is unavailable")]
     TransferPublication(#[source] crab_remote::publication::Error),
     #[error("The organization’s transfer policy does not allow this repository to be transferred")]
@@ -218,6 +223,14 @@ pub(crate) enum Error {
     ReleaseNotFound,
     #[error("Release asset not found")]
     ReleaseAssetNotFound,
+    #[error("Release asset request was removed")]
+    ReleaseAssetRemoved,
+    #[error("Release asset request was retired or cancelled")]
+    ReleaseAssetRetired,
+    #[error("Upload bytes differ from the declared identity")]
+    UploadIdentityMismatch,
+    #[error("Upload declarations are required")]
+    UploadQuery(#[source] QueryRejection),
     #[error("A release asset with this name already exists")]
     ReleaseAssetConflict,
     #[error("Release asset is too large")]
@@ -739,6 +752,32 @@ impl IntoResponse for Error {
                 "Git writes are busy; retry this release shortly",
             ),
             Self::ReleaseNotFound => (StatusCode::NOT_FOUND, "not_found", "Release not found"),
+            Self::UploadQuery(_) => (
+                StatusCode::BAD_REQUEST,
+                "invalid_upload_declaration",
+                "Refresh this page before uploading: the original upload ID, name, file size and lowercase SHA256 declaration are required",
+            ),
+            Self::ReleaseAssetRemoved => (
+                StatusCode::GONE,
+                "asset_removed",
+                "This exact asset was removed. Its original request cannot recreate it",
+            ),
+            Self::ReleaseAssetRetired => (
+                StatusCode::GONE,
+                "asset_request_retired",
+                "This upload request was retired or cancelled. Review before starting a new request",
+            ),
+            Self::UploadIdentityMismatch
+            | Self::AttachmentTransfer(crate::api::asset_transfer::Error::IdentityMismatch) => (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "upload_identity_mismatch",
+                "The uploaded bytes differ from the declared size or SHA256",
+            ),
+            Self::AttachmentTransfer(crate::api::asset_transfer::Error::Declaration(_)) => (
+                StatusCode::BAD_REQUEST,
+                "invalid_upload_declaration",
+                "Declare the file size and lowercase SHA256 before uploading",
+            ),
             Self::ReleaseAssetNotFound => (
                 StatusCode::NOT_FOUND,
                 "not_found",
@@ -897,6 +936,11 @@ impl IntoResponse for Error {
                 StatusCode::SERVICE_UNAVAILABLE,
                 "outcome_unknown",
                 "The write may have completed; retry the same submission to resolve it",
+            ),
+            Self::Provisioning(_) => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "provisioning_unavailable",
+                "Provisioning is temporarily unavailable; retry the saved target after checking its status",
             ),
             Self::CellUnavailable | Self::Cell(crate::cells::Error::Unavailable) => (
                 StatusCode::SERVICE_UNAVAILABLE,

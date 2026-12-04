@@ -565,7 +565,7 @@ impl Tenants {
         let edit = Edit {
             path: address.path,
             change: Change::Put {
-                content,
+                content: Box::new(content),
                 if_match: input.if_match,
                 if_none_match: input.if_none_match,
             },

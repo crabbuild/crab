@@ -325,8 +325,12 @@ impl MountPipelineBuilder {
             e
         })?);
 
+        let reader = self
+            .read_hydrator
+            .as_ref()
+            .map(|remote| crab_read::PointerReader::new(Some(remote.clone()), None, None));
         let node_count = snapshot
-            .publish_generation_from_git(&self.config.git_dir, head_oid, head_ref)
+            .publish_generation_from_git(&self.config.git_dir, head_oid, head_ref, reader.as_ref())
             .map_err(|e| {
                 error!(step = "snapshot", error = %e, "failed to build and publish snapshot");
                 e

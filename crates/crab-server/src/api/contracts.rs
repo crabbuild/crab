@@ -15,6 +15,20 @@ fn typescript() -> String {
     // integer bound. Export only types present in public HTTP payloads.
     let config = Config::default().with_large_int("number");
     let declarations = [
+        crate::auth::account_credentials::CredentialRequestState::decl(&config),
+        crate::auth::account_credentials::AccountCredentialRequestStatus::decl(&config),
+        crate::auth::personal_tokens::Scope::decl(&config),
+        crate::auth::personal_tokens::PersonalTokenCreateRequest::decl(&config),
+        crate::auth::personal_tokens::PersonalTokenSummary::decl(&config),
+        crate::auth::personal_tokens::CreatedPersonalToken::decl(&config),
+        crate::auth::personal_tokens::PersonalTokenCreation::decl(&config),
+        crate::auth::personal_tokens::PersonalTokenInventory::decl(&config),
+        crate::auth::s3_keys::Scope::decl(&config),
+        crate::auth::s3_keys::S3KeyCreateRequest::decl(&config),
+        crate::auth::s3_keys::S3KeySummary::decl(&config),
+        crate::auth::s3_keys::CreatedS3Key::decl(&config),
+        crate::auth::s3_keys::S3KeyCreation::decl(&config),
+        crate::auth::s3_keys::S3KeyInventory::decl(&config),
         SessionIdentity::decl(&config),
         SessionMode::decl(&config),
         SessionResponse::decl(&config),
@@ -99,6 +113,19 @@ fn typescript() -> String {
         organizations::teams::TeamListing::decl(&config),
         organizations::teams::TeamMember::decl(&config),
         organizations::teams::TeamRoster::decl(&config),
+        organization::membership::Enrollment::decl(&config),
+        organization::membership::OwnerChange::decl(&config),
+        organization::membership::Source::decl(&config),
+        organizations::membership_changes::Sources::decl(&config),
+        organizations::teams::IdentityGroup::decl(&config),
+        organizations::teams::IdentityGroupStatus::decl(&config),
+        crate::auth::scim::groups::Failure::decl(&config),
+        crate::auth::scim::groups::Diagnostic::decl(&config),
+        crate::auth::scim::groups::ProvisioningTarget::decl(&config),
+        crate::auth::scim::groups::ProvisioningDiagnostics::decl(&config),
+        crate::auth::scim::groups::ProvisioningRetryOutcome::decl(&config),
+        organizations::teams::LinkIdentityGroup::decl(&config),
+        crate::auth::scim::groups::ConfigureOutcome::decl(&config),
     ];
     let mut source = String::from(
         "// Generated from server HTTP types; do not edit by hand.\n\

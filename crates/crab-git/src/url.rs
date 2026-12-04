@@ -805,45 +805,26 @@ fn parse_cloud_url(input: &str, rest: &str, cloud: Cloud) -> Result<ObjectUrl> {
     })
 }
 
-/// Parse the `rest` of a `file://` URL per RFC 8089.
+/// Parse a local URL using Git's platform-specific drive-path rules.
 ///
-/// Accepts `file:///absolute/path` (three slashes) canonically and
-/// tolerates `file://host/absolute/path` by ignoring the host. Bucket is
-/// always empty; prefix carries the absolute path with a single leading `/`.
+/// Separate hosts remain ignored and percent escapes remain literal, matching
+/// the object-source contract rather than decoding filesystem names.
 fn parse_file_url(input: &str, rest: &str) -> Result<ObjectUrl> {
-    // `rest` has the scheme stripped. For `file:///abs/path` it
-    // starts with `/abs/path`; for `file://host/abs/path` it starts
-    // with `host/abs/path`.
-    let path = if let Some(stripped) = rest.strip_prefix('/') {
-        // Canonical `file:///abs/path` — `rest` was `/abs/path`;
-        // stripped is `abs/path`. Re-add the leading slash below.
-        stripped.to_owned()
-    } else if let Some((_host, after_host)) = rest.split_once('/') {
-        // `file://host/abs/path`.
-        after_host.to_owned()
-    } else {
-        // `file://` on its own or `file://host` — no path.
-        return Err(UrlError::FileMissingAbsolutePath {
-            origin: input.to_owned(),
-        });
+    let missing = || UrlError::FileMissingAbsolutePath {
+        origin: input.to_owned(),
     };
-
-    // Strip trailing slashes; keep a single leading `/` so the
-    // stored prefix is an absolute path.
-    let trimmed = path.trim_end_matches('/');
-    if trimmed.is_empty() {
-        return Err(UrlError::FileMissingAbsolutePath {
-            origin: input.to_owned(),
-        });
+    let parsed = gix_url::Url::from_bytes(format!("file://{rest}").as_bytes().into())
+        .map_err(|_| missing())?;
+    let path = std::str::from_utf8(&parsed.path).map_err(|_| missing())?;
+    let prefix = path.trim_end_matches('/');
+    if prefix.is_empty() || std::path::Path::new(path).parent().is_none() {
+        return Err(missing());
     }
-
-    let prefix = format!("/{trimmed}");
-
     Ok(ObjectUrl {
         form: UrlForm::Raw,
         cloud: Cloud::Local,
         bucket: String::new(),
-        prefix,
+        prefix: prefix.to_owned(),
     })
 }
 
@@ -1301,6 +1282,33 @@ mod tests {
         assert_eq!(url.cloud, Cloud::Local);
         assert_eq!(url.bucket, "");
         assert_eq!(url.prefix, "/tmp/path");
+    }
+
+    #[test]
+    fn object_url_file_paths_preserve_host_and_escape_policy() {
+        for input in ["file:///tmp/a%20b/", "file://host/tmp/a%20b/"] {
+            assert_eq!(ObjectUrl::parse(input).unwrap().prefix, "/tmp/a%20b");
+        }
+        for input in ["file:///", "file://host/"] {
+            assert!(matches!(
+                ObjectUrl::parse(input),
+                Err(UrlError::FileMissingAbsolutePath { .. })
+            ));
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn object_url_file_drive_paths_are_native_absolute_paths() {
+        for input in ["file:///C:/data/repository/", "file://C:/data/repository/"] {
+            let parsed = ObjectUrl::parse(input).unwrap();
+            assert_eq!(parsed.prefix, "C:/data/repository");
+            assert!(std::path::Path::new(&parsed.prefix).is_absolute());
+        }
+        assert!(matches!(
+            ObjectUrl::parse("file:///C:/"),
+            Err(UrlError::FileMissingAbsolutePath { .. })
+        ));
     }
 
     #[test]

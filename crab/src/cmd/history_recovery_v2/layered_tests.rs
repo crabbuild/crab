@@ -374,6 +374,280 @@ async fn layered_restore_preserves_sources_and_allows_new_epoch_publication() {
 }
 
 #[tokio::test]
+async fn logical_restore_refuses_current_literal_over_historical_native_intent_before_publication()
+{
+    use crab_xet::hash::{MerkleHash, compute_data_hash};
+    use crab_xet::shard::{PushShardSession, file_info_from_placements, xorb_info_from_placements};
+    use crab_xet::xorb::{
+        builder::{RunId, XorbBuilder},
+        format::Chunk,
+    };
+    let layout = empty_fixture().await;
+    let data = Bytes::from_static(b"historical managed file with a real verified recipe");
+    let file_hash = MerkleHash::from(*blake3::hash(&data).as_bytes());
+    let chunk_hash = compute_data_hash(&data);
+    let mut builder = XorbBuilder::new();
+    builder
+        .push(
+            &Chunk {
+                hash: chunk_hash,
+                data: data.clone(),
+            },
+            RunId(0),
+        )
+        .unwrap();
+    let xorb = builder.finalize().unwrap().pop().unwrap();
+    let placements = xorb
+        .placements
+        .iter()
+        .map(|placement| (placement.chunk_hash, placement.clone()))
+        .collect();
+    let file = file_info_from_placements(file_hash, &[chunk_hash], &placements).unwrap();
+    let info = Arc::new(xorb_info_from_placements(xorb.hash, &xorb.placements).unwrap());
+    let mut session = PushShardSession::new();
+    session.add_file_bundle(file, &[info]).unwrap();
+    let (shard, shard_hash) = session.finalize().unwrap().pop().unwrap();
+    layout
+        .store()
+        .put_overwrite(&layout.xorb_path(&xorb.hash), xorb.bytes.clone().into())
+        .await
+        .unwrap();
+    layout
+        .store()
+        .put_overwrite(&layout.shard_path(&shard_hash), shard.clone().into())
+        .await
+        .unwrap();
+    let mut catalog = PointerCatalog::new();
+    catalog
+        .insert_xorb(
+            xorb.hash.hex(),
+            crab_metadata::capsule_protocol::XorbCatalogEntry::new(
+                xorb.bytes.len() as u64,
+                blake3::hash(&xorb.bytes).to_hex().to_string(),
+                xorb.placements
+                    .iter()
+                    .map(|placement| {
+                        crab_metadata::capsule_protocol::XorbChunkEntry::new(
+                            placement.chunk_hash.hex(),
+                            placement.uncompressed_size,
+                        )
+                    })
+                    .collect(),
+            ),
+        )
+        .unwrap();
+    catalog
+        .insert_shard(
+            shard_hash.hex(),
+            crab_metadata::capsule_protocol::ShardCatalogEntry::new(
+                shard.len() as u64,
+                vec![xorb.hash.hex()],
+            ),
+        )
+        .unwrap();
+    catalog
+        .insert_file(
+            file_hash.hex(),
+            crab_metadata::capsule_protocol::FileCatalogEntry::new(
+                data.len() as u64,
+                shard_hash.hex(),
+            ),
+        )
+        .unwrap();
+    let pointer = crab_types::pointer::Pointer {
+        file_hash: file_hash.into(),
+        size: data.len() as u64,
+        shard_hint: None,
+    }
+    .serialize();
+    let oid = publish_blob(&layout, "refs/tags/native", &pointer, catalog).await;
+    let cancel = CancellationToken::new();
+    assert!(
+        crab_remote::checkpoint::publish_capsule_checkpoint(&layout, 1, LIMIT, &cancel)
+            .await
+            .unwrap()
+            .published
+    );
+    let native_root = crab_write::capsule_protocol::open_root(&layout)
+        .await
+        .unwrap();
+    let history = history_chain(&layout, &native_root).await.unwrap();
+    let historical = history[0].clone();
+    // Native meaning is not a permanent OID ledger: after the sole ref is
+    // deleted, a later exact literal can exist in a different captured state.
+    let transaction = CapsuleTransaction::new(
+        native_root.record().digest(),
+        vec![CapsuleRefEdit::new(
+            "refs/tags/native",
+            Some(oid.clone()),
+            None,
+            None,
+        )],
+    )
+    .unwrap();
+    let capsule = Capsule::build(&transaction, vec![], vec![]).unwrap();
+    crab_write::capsule_protocol::publish(&layout, native_root, &transaction, capsule)
+        .await
+        .unwrap();
+    let mut literal = PointerCatalog::new();
+    literal.insert_literal(oid, pointer.len() as u64).unwrap();
+    publish_blob(&layout, "refs/tags/literal", &pointer, literal).await;
+    let before = crab_write::capsule_protocol::open_root(&layout)
+        .await
+        .unwrap();
+    // The historical proof succeeds independently; refusal must be a conflict
+    // between captures rather than missing backing bytes or invalid Git.
+    verify_history(
+        &layout,
+        &before,
+        historical.checkpoint().covered_generation(),
+        Some(historical.hash()),
+        &cancel,
+    )
+    .await
+    .unwrap();
+    let objects = layout
+        .store()
+        .list_prefix(&layout.repo_path("v2"))
+        .await
+        .unwrap();
+    let store = Store::from_storage(layout.store().clone());
+    let router = StoreLayout::new(store.clone(), layout.repo_prefix().to_owned());
+    let args = HistoryRestoreArgs {
+        generation: historical.checkpoint().covered_generation(),
+        digest: Some(historical.hash().to_owned()),
+        apply: true,
+        json: false,
+    };
+    for preview in [true, false] {
+        let result = if preview {
+            restore_preview(&layout, &before, &args, &cancel).await
+        } else {
+            restore_history(&store, &router, &layout, &args, &cancel).await
+        };
+        assert!(
+            matches!(&result, Err(CrabError::CorruptObject { reason, .. }) if reason.contains("literal Git intent conflicts")),
+            "actual error: {:?}",
+            result.as_ref().err()
+        );
+        assert_eq!(
+            crab_write::capsule_protocol::open_root(&layout)
+                .await
+                .unwrap()
+                .record()
+                .digest(),
+            before.record().digest()
+        );
+        assert_eq!(
+            layout
+                .store()
+                .list_prefix(&layout.repo_path("v2"))
+                .await
+                .unwrap(),
+            objects
+        );
+    }
+}
+
+#[tokio::test]
+async fn logical_restore_retains_newer_literal_intent_for_later_exact_git_reuse() {
+    let (layout, _) = fixture().await;
+    let report = format!(
+        "version https://crab.build/spec/v1\nfile-hash {}\nsize {}\n",
+        "07".repeat(32),
+        u64::MAX
+    );
+    let oid = crab_remote::objects::object_id(gix_object::Kind::Blob, report.as_bytes())
+        .unwrap()
+        .to_string();
+    let mut catalog = PointerCatalog::new();
+    catalog
+        .insert_literal(oid.clone(), report.len() as u64)
+        .unwrap();
+    publish_blob(&layout, "refs/tags/report", report.as_bytes(), catalog).await;
+    let before = crab_write::capsule_protocol::open_root(&layout)
+        .await
+        .unwrap();
+    let chain = history_chain(&layout, &before).await.unwrap();
+    let oldest = chain.last().unwrap();
+    let store = Store::from_storage(layout.store().clone());
+    let router = StoreLayout::new(store.clone(), layout.repo_prefix().to_owned());
+    restore_history(
+        &store,
+        &router,
+        &layout,
+        &HistoryRestoreArgs {
+            generation: oldest.checkpoint().covered_generation(),
+            digest: Some(oldest.hash().to_owned()),
+            apply: true,
+            json: false,
+        },
+        &CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    let restored = crab_write::capsule_protocol::open_root(&layout)
+        .await
+        .unwrap();
+    let lookup =
+        crab_metadata::capsule_protocol::load_pointer_catalog_lookup_from_root(&layout, &restored)
+            .await
+            .unwrap();
+    assert_eq!(
+        lookup.all_literals(layout.store()).await.unwrap(),
+        BTreeMap::from([(oid.clone(), report.len() as u64)])
+    );
+    assert_eq!(restored.record().root().refs(), oldest.refs());
+    // Reusing the exact bytes after ref rollback must not turn the report into
+    // a native file or require the nonexistent payload named in its text.
+    publish_blob(
+        &layout,
+        "refs/tags/report-again",
+        report.as_bytes(),
+        PointerCatalog::new(),
+    )
+    .await;
+    let view = crab_read::capsule_protocol::open_view(
+        &layout,
+        crab_read::capsule_protocol::CapsuleReadLimits {
+            max_capsule_bytes: LIMIT,
+            max_frontier_bytes: LIMIT,
+        },
+    )
+    .await
+    .unwrap();
+    let directory = tempfile::tempdir().unwrap();
+    crab_git::initialize_bare_git_dir(directory.path()).unwrap();
+    crab_read::capsule_protocol::install_git_packs_from_store(
+        &view,
+        &layout,
+        directory.path(),
+        LIMIT,
+        None,
+        &CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    crab_read::capsule_protocol::verify_captured_installed_pointer_bytes(
+        &layout,
+        directory.path(),
+        &view,
+        crate::cmd::fsck_store::CAPSULE_GIT_SCAN_LIMITS,
+        &CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    let output = Command::new("git")
+        .arg("--git-dir")
+        .arg(directory.path())
+        .args(["cat-file", "blob", &oid])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    assert_eq!(output.stdout, report.as_bytes());
+}
+
+#[tokio::test]
 async fn corrupt_layered_history_cannot_restore_or_leak_the_sweep_lease() {
     let (layout, root) = fixture().await;
     let chain = history_chain(&layout, &root).await.unwrap();

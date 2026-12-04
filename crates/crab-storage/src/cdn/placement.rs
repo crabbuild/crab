@@ -1,6 +1,6 @@
 use reqwest::{Client, StatusCode, header};
 use serde::Deserialize;
-use std::time::Duration;
+use std::{future::Future, pin::Pin, time::Duration};
 
 use object_store::aws::{AwsAuthorizer, AwsCredentialProvider};
 use object_store::client::{HttpRequest, HttpRequestBody};
@@ -12,10 +12,14 @@ use super::CdnEdge;
 use super::publication::Placement;
 
 /// Provides a sensitive authorization header for Azure Resource Manager requests.
-#[async_trait::async_trait]
 pub trait AzureManagementAuthorization: Send + Sync {
     /// Resolve the operator's management-plane identity when a receipt is activated.
-    async fn authorization(&self) -> Result<header::HeaderValue>;
+    fn authorization<'life0, 'async_trait>(
+        &'life0 self,
+    ) -> Pin<Box<dyn Future<Output = Result<header::HeaderValue>> + Send + 'async_trait>>
+    where
+        'life0: 'async_trait,
+        Self: 'async_trait;
 }
 
 /// Canonical CDN origin and its selected native credential authority.

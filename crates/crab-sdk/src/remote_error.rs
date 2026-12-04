@@ -157,6 +157,7 @@ pub(crate) fn metadata_kind(error: &crab_metadata::error::MetadataError) -> Erro
         return kind;
     }
     match error {
+        E::RepositoryFormatUpgradeRequired { .. } => ErrorKind::UnsupportedCapability,
         #[cfg(any(feature = "files", feature = "publish"))]
         E::FileLookupLimit { .. } => ErrorKind::LimitExceeded,
         E::CapsulePlanSize { .. } => ErrorKind::LimitExceeded,

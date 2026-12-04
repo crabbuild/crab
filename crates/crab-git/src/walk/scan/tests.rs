@@ -108,6 +108,37 @@ fn lfs_pointer() -> crate::LfsPointer {
 }
 
 #[test]
+fn symlink_visibility_does_not_suppress_regular_pointer_inspection() {
+    for history in [false, true] {
+        let repo = Repo::new();
+        let blob = repo.blob(&pointer().serialize());
+        let tree = repo.git(
+            &["mktree"],
+            format!("120000 blob {blob}\ta-link\n100644 blob {blob}\tb-regular\n").as_bytes(),
+        );
+        let regular = repo.commit(&tree, None);
+        let tip = if history {
+            let links = repo.git(
+                &["mktree"],
+                format!("120000 blob {blob}\ta-link\n").as_bytes(),
+            );
+            repo.commit(&links, Some(&regular))
+        } else {
+            regular
+        };
+        let pointers = repo.scan(&[&tip], limits()).unwrap();
+        assert_eq!(
+            pointers
+                .iter()
+                .map(|pointer| gix_hash::ObjectId::Sha1(pointer.oid).to_string())
+                .collect::<Vec<_>>(),
+            vec![blob],
+            "history={history}"
+        );
+    }
+}
+
+#[test]
 fn scan_returns_distinct_crab_and_lfs_dependencies() {
     let repo = Repo::new();
     let crab = pointer();
@@ -154,6 +185,7 @@ fn scans_history_and_all_tag_target_kinds_without_peel_hints() {
     assert_eq!(
         scanned,
         vec![PointerBlob {
+            git_size: pointer.serialize().len() as u64,
             oid: super::super::oid_to_bytes(
                 &gix_hash::ObjectId::from_hex(blob.as_bytes()).unwrap()
             ),

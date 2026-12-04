@@ -181,22 +181,30 @@ async fn organization_owner_grants_and_revokes_a_team_members_repository_access_
         .run(&[
             "wait",
             "--fn",
-            "document.querySelector('[aria-label=\"Role for Release engineers\"]')?.value === 'admin'",
+            "document.querySelector('[aria-label=\"Role for Release engineers\"] [data-slot=\"select-value\"]')?.textContent.trim() === 'Admin'",
         ])
         .await;
-    owner.run(&["select", role, "write"]).await;
+    owner.choose_select(role, "write").await;
     click(&owner, "button", "Save team access").await;
     owner.run(&["wait", "--text", "Team access saved."]).await;
     teammate.run(&["open", &repository]).await;
     teammate
         .run(&["wait", "--text", "This repository is empty"])
         .await;
-    assert!(
-        !teammate
-            .run(&["snapshot"])
-            .await
-            .contains("link \"Settings\"")
-    );
+    teammate
+        .run(&[
+            "wait",
+            "nav[aria-label='Repository'] a[href='/team/private/settings/security']",
+        ])
+        .await;
+    click(&teammate, "link", "Settings").await;
+    let settings = "nav[aria-label='Repository settings']";
+    teammate.run(&["wait", settings]).await;
+    let navigation = teammate.run(&["snapshot", "-s", settings]).await;
+    assert!(navigation.contains("link \"Security\""));
+    assert!(!navigation.contains("link \"General\""));
+    assert!(!navigation.contains("link \"Members\""));
+    assert!(!navigation.contains("link \"Team access\""));
 
     click(&owner, "button", "Remove Release engineers").await;
     owner

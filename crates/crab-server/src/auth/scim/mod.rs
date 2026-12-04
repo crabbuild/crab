@@ -15,14 +15,14 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use crate::{auth::Authentication, server::Server};
+use crate::{app, auth::Authentication, server::Server};
 
 mod discovery;
 pub(crate) mod groups;
+pub(in crate::auth) mod issuer;
 mod profile;
-mod store;
+use issuer::{Issuer, User};
 use profile::{Patch, Profile, UserInput, valid_subject};
-use store::{Directory, User};
 
 const ROOT: &str = "/scim/v2";
 const USER: &str = "urn:ietf:params:scim:schemas:core:2.0:User";
@@ -76,6 +76,7 @@ async fn authenticate(State(server): State<Arc<Server>>, request: Request, next:
                 StatusCode::UNAUTHORIZED,
                 None,
                 "Valid SCIM credentials are required",
+                None,
             ),
         )
             .into_response();
@@ -86,20 +87,26 @@ async fn authenticate(State(server): State<Arc<Server>>, request: Request, next:
     next.run(request).await
 }
 
-#[derive(Debug)]
-struct Error(StatusCode, Option<&'static str>, &'static str);
+#[derive(Debug, thiserror::Error)]
+#[error("{2}")]
+pub(crate) struct Error(
+    StatusCode,
+    Option<&'static str>,
+    &'static str,
+    #[source] Option<Box<dyn std::error::Error + Send + Sync>>,
+);
 
 impl Error {
     fn not_found() -> Self {
-        Self(StatusCode::NOT_FOUND, None, "SCIM resource not found")
+        Self(StatusCode::NOT_FOUND, None, "SCIM resource not found", None)
     }
 
     fn invalid(kind: &'static str, detail: &'static str) -> Self {
-        Self(StatusCode::BAD_REQUEST, Some(kind), detail)
+        Self(StatusCode::BAD_REQUEST, Some(kind), detail, None)
     }
 
     fn conflict(detail: &'static str) -> Self {
-        Self(StatusCode::CONFLICT, Some("uniqueness"), detail)
+        Self(StatusCode::CONFLICT, Some("uniqueness"), detail, None)
     }
 
     fn busy() -> Self {
@@ -107,12 +114,14 @@ impl Error {
             StatusCode::SERVICE_UNAVAILABLE,
             None,
             "SCIM directory unavailable. Retry this request.",
+            None,
         )
     }
 
-    fn unavailable(error: impl std::fmt::Display) -> Self {
-        tracing::warn!(%error, "SCIM persistence operation failed");
-        Self::busy()
+    fn unavailable(error: impl std::error::Error + Send + Sync + 'static) -> Self {
+        let mut failure = Self::busy();
+        failure.3 = Some(Box::new(error));
+        failure
     }
 
     fn capacity() -> Self {
@@ -120,13 +129,19 @@ impl Error {
             StatusCode::INSUFFICIENT_STORAGE,
             None,
             "SCIM directory capacity reached",
+            None,
         )
     }
 }
 
 impl IntoResponse for Error {
     fn into_response(self) -> Response {
-        let Self(status, kind, detail) = self;
+        // Keep the original typed cause at the boundary; public SCIM responses
+        // contain only the fixed status/category/detail, never source messages.
+        if self.3.is_some() {
+            tracing::warn!(status = %self.0, "SCIM persistence operation failed");
+        }
+        let Self(status, kind, detail, _) = self;
         let mut value = json!({"schemas": [ERROR], "status": status.as_str(), "detail": detail});
         if let Some(kind) = kind {
             value["scimType"] = json!(kind);
@@ -281,7 +296,7 @@ async fn list(
     let filter = params.filter.as_deref().map(Filter::parse).transpose()?;
     let start = params.start_index.unwrap_or(1).max(1) as usize;
     let count = params.count.unwrap_or(100).clamp(0, 100) as usize;
-    let directory = Directory::new(&server)?;
+    let directory = Issuer::new(&server)?;
     let users = directory.users().await?;
     let eligible: Vec<_> = users
         .values()
@@ -299,7 +314,7 @@ async fn list(
 
 async fn get_user(State(server): State<Arc<Server>>, Path(id): Path<String>) -> Result<Response> {
     let id = Uuid::parse_str(&id).map_err(|_| Error::not_found())?;
-    let directory = Directory::new(&server)?;
+    let directory = Issuer::new(&server)?;
     let users = directory.users().await?;
     let user = users
         .get(&id)
@@ -314,7 +329,12 @@ fn body<T>(input: std::result::Result<Json<T>, JsonRejection>) -> Result<T> {
             StatusCode::PAYLOAD_TOO_LARGE | StatusCode::UNSUPPORTED_MEDIA_TYPE => error.status(),
             _ => StatusCode::BAD_REQUEST,
         };
-        Error(status, Some("invalidSyntax"), "Invalid SCIM request body")
+        Error(
+            status,
+            Some("invalidSyntax"),
+            "Invalid SCIM request body",
+            None,
+        )
     })
 }
 
@@ -354,9 +374,9 @@ async fn create(
             )
         })?;
     let profile = input.profile(true)?;
-    let directory = Directory::new(&server)?;
+    let directory = Issuer::new(&server)?;
     let user = directory
-        .change(|users| {
+        .change_user(|users| {
             let previous = users.values().find(|user| user.external_id == external_id);
             if previous.is_some_and(|user| !user.deleted) {
                 return Err(Error::conflict("externalId is already assigned"));
@@ -391,14 +411,14 @@ fn next_version(user: &User) -> Result<u64> {
 }
 
 async fn update(
-    directory: &Directory<'_>,
+    directory: &Issuer<'_>,
     id: &str,
     headers: &HeaderMap,
     edit: impl Fn(&User) -> Result<Option<Profile>>,
 ) -> Result<User> {
     let id = Uuid::parse_str(id).map_err(|_| Error::not_found())?;
     directory
-        .change(|users| {
+        .change_user(|users| {
             let user = users
                 .get(&id)
                 .filter(|user| !user.deleted)
@@ -411,6 +431,7 @@ async fn update(
                     StatusCode::PRECONDITION_FAILED,
                     None,
                     "SCIM resource version changed",
+                    None,
                 ));
             }
             let profile = edit(user)?;
@@ -437,7 +458,7 @@ async fn replace(
     input: std::result::Result<Json<UserInput>, JsonRejection>,
 ) -> Result<Response> {
     let input = body(input)?;
-    let directory = Directory::new(&server)?;
+    let directory = Issuer::new(&server)?;
     let user = update(&directory, &id, &headers, |user| {
         if input
             .external_id
@@ -459,7 +480,7 @@ async fn patch(
     input: std::result::Result<Json<Patch>, JsonRejection>,
 ) -> Result<Response> {
     let input = body(input)?;
-    let directory = Directory::new(&server)?;
+    let directory = Issuer::new(&server)?;
     let user = update(&directory, &id, &headers, |user| {
         input.apply(user).map(Some)
     })
@@ -472,7 +493,7 @@ async fn delete(
     Path(id): Path<String>,
     headers: HeaderMap,
 ) -> Result<Response> {
-    update(&Directory::new(&server)?, &id, &headers, |_| Ok(None)).await?;
+    update(&Issuer::new(&server)?, &id, &headers, |_| Ok(None)).await?;
     Ok((
         StatusCode::NO_CONTENT,
         [(header::CACHE_CONTROL, "no-store")],
@@ -482,3 +503,37 @@ async fn delete(
 
 #[cfg(test)]
 mod tests;
+
+pub(crate) async fn reconcile_pending(server: &Arc<Server>) {
+    if server.auth.is_none() {
+        return;
+    }
+    if let Ok(issuer) = Issuer::new(server)
+        && let Err(error) = issuer.sweep().await
+    {
+        tracing::warn!(status = %error.0, "SCIM issuer continuation will retry");
+    }
+}
+
+pub(crate) use issuer::preparation::{Prepare as PrepareIssuer, Status as IssuerPreparationStatus};
+
+pub(crate) async fn issuer_preparation_status(
+    server: &Arc<Server>,
+) -> app::Result<IssuerPreparationStatus> {
+    Issuer::new(server)
+        .map_err(|error| app::Error::Provisioning(Box::new(error)))?
+        .preparation_status()
+        .await
+        .map_err(|error| app::Error::Provisioning(Box::new(error)))
+}
+
+pub(crate) async fn prepare_issuer(
+    server: &Arc<Server>,
+    input: PrepareIssuer,
+) -> app::Result<IssuerPreparationStatus> {
+    Issuer::new(server)
+        .map_err(|error| app::Error::Provisioning(Box::new(error)))?
+        .prepare(input)
+        .await
+        .map_err(|error| app::Error::Provisioning(Box::new(error)))
+}

@@ -22,6 +22,7 @@ pub(crate) mod development;
 pub(crate) mod discovery;
 mod invitations;
 pub(crate) mod issue_types;
+pub(crate) mod membership;
 pub(crate) mod projects;
 pub(crate) mod properties;
 mod reads;
@@ -34,9 +35,9 @@ use teams::repository_access::{
 };
 pub(crate) mod teams;
 pub(crate) use commands::{
-    Bootstrap, BootstrapInput, ChangeMember, ChangeOutcome, CheckDeparture, Departure,
-    DepartureMember, DepartureMode, Edit, EditInput, FinalizeDeparture, MAX_DEPARTURE_MEMBERS,
-    MemberChange,
+    Bootstrap, BootstrapInput, ChangeMember, ChangeOutcome, CheckDeparture, CheckMemberChange,
+    Departure, DepartureMember, DepartureMode, Edit, EditInput, FinalizeDeparture,
+    MAX_DEPARTURE_MEMBERS, MemberChange, RecoverMemberChange,
 };
 #[cfg(test)]
 pub(crate) use invitations::Reinstatement;
@@ -239,6 +240,26 @@ pub(crate) enum Action {
     TeamEdited {
         team: Uuid,
     },
+    TeamGroupConsent {
+        request_id: Uuid,
+        team: Uuid,
+        group: Uuid,
+        generation: Uuid,
+        enrollment: membership::Enrollment,
+        linked: bool,
+    },
+    ManagedProjection {
+        team: Uuid,
+        group: Uuid,
+        generation: Uuid,
+        revision: u64,
+        joined: u64,
+        departed: u64,
+        updated: u64,
+        removed: u64,
+        complete: bool,
+        sources_changed: u64,
+    },
     TeamGroupSync {
         team: Uuid,
         group: Uuid,
@@ -436,8 +457,52 @@ pub(in crate::cells) fn authorize(
     if !mutation && operation == teams::GetRepositoryTeamAccess::ID {
         return Ok(());
     }
+    if !mutation && matches!(operation, CheckMemberChange::ID | RecoverMemberChange::ID) {
+        // The admission read checks current owner authority. Only trusted
+        // catalog recovery can read a receipt after a prepared edit revokes it.
+        return Ok(());
+    }
     if projects::handles(operation, mutation) {
         return projects::authorize(context, operation, mutation, input);
+    }
+    if matches!(
+        (operation, mutation),
+        (membership::Check::ID, false)
+            | (membership::InspectProjection::ID, false)
+            | (membership::OwnerRequestStatus::ID, false)
+            | (membership::CaptureOwnerConsent::ID, false)
+            | (membership::RequireReady::ID, false)
+            | (membership::Finalize::ID, true)
+            | (membership::FinishOwnerNoEffect::ID, true)
+    ) {
+        // Provisioning decisions are submitted only by trusted journal recovery.
+        // The transaction revalidates the captured generation and source state.
+        return Ok(());
+    }
+    if operation == membership::InspectSources::ID && !mutation {
+        let input: membership::SourceQuery = serde_json::from_value(input.clone())?;
+        if !member(context, input.actor)?.is_some_and(|value| {
+            value.active && (value.role == Role::Owner || input.actor == input.member)
+        }) {
+            return Err(Error::AccessDenied);
+        }
+        return Ok(());
+    }
+    if matches!(
+        (operation, mutation),
+        (membership::GetPreparation::ID, false) | (membership::Prepare::ID, true)
+    ) {
+        #[derive(Deserialize)]
+        struct Owner {
+            actor: Uuid,
+        }
+        let caller: Owner = serde_json::from_value(input.clone())?;
+        if !member(context, caller.actor)?
+            .is_some_and(|value| value.active && value.role == Role::Owner)
+        {
+            return Err(Error::AccessDenied);
+        }
+        return Ok(());
     }
     if mutation && operation == teams::sync::SyncGroup::ID {
         // Only the durable SCIM reconciler submits this native operation.
@@ -576,6 +641,11 @@ pub(in crate::cells) fn authorize(
         (
             teams::tests::WithoutTeams::ID
             | teams::tests::FailedStep::ID
+            | teams::tests::WithoutSources::ID
+            | teams::tests::FailedSourceStep::ID
+            | teams::tests::MaximumTeamVersion::ID
+            | crate::tests::organization_sources::WithoutMembershipSources::ID
+            | crate::tests::organization_sources::SetInvitationDeadline::ID
             | projects::tests::WithoutProjects::ID,
             true,
         ) => true,
@@ -630,7 +700,23 @@ pub(in crate::cells) fn dispatch_read(
         projects::GetAttachmentSources::ID => {
             invoke_read::<projects::GetAttachmentSources>(context, input)
         }
+        CheckMemberChange::ID => invoke_read::<CheckMemberChange>(context, input),
+        RecoverMemberChange::ID => invoke_read::<RecoverMemberChange>(context, input),
+        membership::RequireReady::ID => invoke_read::<membership::RequireReady>(context, input),
+        membership::GetPreparation::ID => invoke_read::<membership::GetPreparation>(context, input),
+        membership::InspectSources::ID => invoke_read::<membership::InspectSources>(context, input),
+        membership::Check::ID => invoke_read::<membership::Check>(context, input),
+        membership::InspectProjection::ID => {
+            invoke_read::<membership::InspectProjection>(context, input)
+        }
+        membership::OwnerRequestStatus::ID => {
+            invoke_read::<membership::OwnerRequestStatus>(context, input)
+        }
+        membership::CaptureOwnerConsent::ID => {
+            invoke_read::<membership::CaptureOwnerConsent>(context, input)
+        }
         teams::GetPreparation::ID => invoke_read::<teams::GetPreparation>(context, input),
+        teams::CheckChange::ID => invoke_read::<teams::CheckChange>(context, input),
         teams::List::ID => invoke_read::<teams::List>(context, input),
         teams::hierarchy_requests::List::ID => {
             invoke_read::<teams::hierarchy_requests::List>(context, input)
@@ -713,6 +799,28 @@ pub(in crate::cells) fn dispatch_mutation(
         }
         projects::ResolveIssue::ID => invoke_mutation::<projects::ResolveIssue>(context, input),
         #[cfg(test)]
+        crate::tests::organization_sources::WithoutMembershipSources::ID => {
+            invoke_mutation::<crate::tests::organization_sources::WithoutMembershipSources>(
+                context, input,
+            )
+        }
+        #[cfg(test)]
+        crate::tests::organization_sources::SetInvitationDeadline::ID => invoke_mutation::<
+            crate::tests::organization_sources::SetInvitationDeadline,
+        >(context, input),
+        #[cfg(test)]
+        teams::tests::MaximumTeamVersion::ID => {
+            invoke_mutation::<teams::tests::MaximumTeamVersion>(context, input)
+        }
+        #[cfg(test)]
+        teams::tests::WithoutSources::ID => {
+            invoke_mutation::<teams::tests::WithoutSources>(context, input)
+        }
+        #[cfg(test)]
+        teams::tests::FailedSourceStep::ID => {
+            invoke_mutation::<teams::tests::FailedSourceStep>(context, input)
+        }
+        #[cfg(test)]
         teams::tests::WithoutTeams::ID => {
             invoke_mutation::<teams::tests::WithoutTeams>(context, input)
         }
@@ -720,6 +828,11 @@ pub(in crate::cells) fn dispatch_mutation(
         teams::tests::FailedStep::ID => invoke_mutation::<teams::tests::FailedStep>(context, input),
         teams::Prepare::ID => invoke_mutation::<teams::Prepare>(context, input),
         teams::Change::ID => invoke_mutation::<teams::Change>(context, input),
+        membership::Prepare::ID => invoke_mutation::<membership::Prepare>(context, input),
+        membership::Finalize::ID => invoke_mutation::<membership::Finalize>(context, input),
+        membership::FinishOwnerNoEffect::ID => {
+            invoke_mutation::<membership::FinishOwnerNoEffect>(context, input)
+        }
         teams::sync::SyncGroup::ID => invoke_mutation::<teams::sync::SyncGroup>(context, input),
         teams::Cancel::ID => invoke_mutation::<teams::Cancel>(context, input),
         Bootstrap::ID => invoke_mutation::<Bootstrap>(context, input),

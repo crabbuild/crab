@@ -17,10 +17,16 @@ pub(crate) async fn synchronize_fork(
     server: Arc<Server>,
     principal: Principal,
     fork: Arc<Repository>,
+    upstream_repository_id: Uuid,
     update: RefUpdate,
-    request_id: Option<Uuid>,
+    request_id: Uuid,
 ) -> Result<()> {
     let source = fork.fork_source(&server).ok_or(ReceiveError::NotFound)?;
+    // Public network changes can reparent this same destination UUID. Fence the
+    // captured upstream before deriving the receipt identity or starting work.
+    if upstream_repository_id.is_nil() || source.id != upstream_repository_id {
+        return Err(ReceiveError::NotFound);
+    }
     let new = update.new.ok_or(ReceiveError::Request(
         "Fork sync requires an upstream branch tip",
     ))?;
@@ -35,10 +41,9 @@ pub(crate) async fn synchronize_fork(
         actor.subject,
     ))
     .map_err(std::io::Error::other)?;
-    if let Some(id) = request_id {
-        // An explicit later copy can recreate a branch that was deleted.
-        binding.extend_from_slice(id.as_bytes());
-    }
+    // A fresh user intent can deliberately repeat the same tips after a reset;
+    // recovery retains this nonce and resolves only its original receipt.
+    binding.extend_from_slice(request_id.as_bytes());
     let plan_id = blake3::derive_key("crab fork synchronization v1", &binding);
     let plan_id = blake3::Hash::from(plan_id).to_hex().to_string();
     if !app::membership(&server, &principal, &fork)
@@ -118,7 +123,7 @@ async fn sync_locked(
             Err(ReceiveError::BranchChanged)
         };
     }
-    let (directory, reader) =
+    let (directory, reader, source_view) =
         stage_branch_pack(server, source, &update.name, update.old, new, cancel).await?;
     publish::publish_pack(
         server,
@@ -128,6 +133,7 @@ async fn sync_locked(
         reader,
         update,
         publish::PackPublication {
+            source_view: Some((source.id, source_view)),
             visibility_base: None,
             content: None,
             kind: publish::Publication::ForkSync {
@@ -150,6 +156,7 @@ async fn stage_branch_pack(
 ) -> Result<(
     crate::local_disk::StagingDirectory,
     BufReader<std::fs::File>,
+    crab_read::capsule_protocol::CapsuleRepositoryView,
 )> {
     let (view, git) = source
         .open_capsule_repository(server, upload_pack_repository_options()?, cancel)
@@ -178,7 +185,7 @@ async fn stage_branch_pack(
     }
     let directory = server.local_staging.create(pack.size(), cancel).await?;
     let reader = BufReader::new(tokio::fs::File::open(pack.path()).await?.into_std().await);
-    Ok((directory, reader))
+    Ok((directory, reader, view))
 }
 
 pub(crate) async fn merge_fork_head(
@@ -197,7 +204,7 @@ pub(crate) async fn merge_fork_head(
     let permit = server.acquire_transfer(&cancel).await?;
     let result = async {
         let old = update.old.ok_or(ReceiveError::BranchChanged)?;
-        let (directory, reader) = stage_branch_pack(
+        let (directory, reader, source_view) = stage_branch_pack(
             server,
             &source,
             &pull.head_ref,
@@ -214,6 +221,7 @@ pub(crate) async fn merge_fork_head(
             reader,
             update,
             publish::PackPublication {
+                source_view: Some((source.id, source_view)),
                 visibility_base: None,
                 kind: publish::Publication::PullRequest(pull),
                 content: None,

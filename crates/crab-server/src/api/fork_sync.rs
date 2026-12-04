@@ -40,10 +40,11 @@ struct Preview {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Update {
+    upstream_repository_id: Uuid,
     branch: String,
     fork_oid: Option<String>,
     upstream_oid: String,
-    request_id: Option<Uuid>,
+    request_id: Uuid,
 }
 
 fn verify_branch(branch: &str) -> app::Result<()> {
@@ -99,7 +100,7 @@ async fn preview(
     };
     app::require_related_read(&server, &principal, &fork, &source).await?;
     Ok(Json(
-        json!({"state":state,"branch":input.branch,"fork_oid":fork_oid,"upstream_oid":upstream_oid}),
+        json!({"state":state,"branch":input.branch,"fork_oid":fork_oid,"upstream_oid":upstream_oid,"upstream_repository_id":source.id}),
     ))
 }
 
@@ -142,21 +143,25 @@ async fn update(
     let fork = app::repository(&server, &principal, &key)?;
     let old = input.fork_oid.as_deref().map(oid).transpose()?;
     let new = oid(&input.upstream_oid)?;
-    let request_id = match (old, input.request_id) {
-        (None, Some(id)) if !id.is_nil() => Some(id),
-        (Some(_), None) => None,
-        _ => {
-            return Err(app::Error::Invalid(
-                "A branch copy requires a request ID and no fork tip",
-            ));
-        }
-    };
+    if input.request_id.is_nil() {
+        return Err(app::Error::Invalid(
+            "A fork synchronization requires a nonnil request ID",
+        ));
+    }
     let update = RefUpdate {
         name: input.branch.clone(),
         old,
         new: Some(new),
     };
-    let result = synchronize_fork(server, principal, fork, update, request_id).await;
+    let result = synchronize_fork(
+        server,
+        principal,
+        fork,
+        input.upstream_repository_id,
+        update,
+        input.request_id,
+    )
+    .await;
     Ok(match result {
         Ok(()) => Json(json!({"branch":input.branch,"commit":new.to_string()})).into_response(),
         Err(error) => sync_error(error),

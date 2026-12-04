@@ -428,6 +428,7 @@ async fn browser_branch_creation_publishes_an_existing_commit_for_native_git() {
             json!({
                 "branch":"refs/heads/main",
                 "expected_head":commit,
+                "request_id":uuid::Uuid::new_v4(),
                 "new_branch":"feature/proposed-edit",
                 "path_hex":"50524f504f53414c2e6d64",
                 "content":"proposed from protected main\n",

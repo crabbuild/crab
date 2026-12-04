@@ -96,6 +96,7 @@ impl Entry {
         let value = &self.value;
         let valid = match self.key[0] {
             0 => value.len() == 40,
+            3 => self.key[21..] == [0; 12] && literal_size(value).is_ok(),
             1 => {
                 value.len() >= 8
                     && (value.len() - 8).is_multiple_of(32)
@@ -150,7 +151,11 @@ impl Row for Entry {
                 *self = other;
             }
         } else {
-            let kind = if self.key[0] == 1 { "shard" } else { "xorb" };
+            let kind = match self.key[0] {
+                1 => "shard",
+                2 => "xorb",
+                _ => "literal blob",
+            };
             validate_consistent(Some(&self.value), &other.value, &identity, kind)?;
         }
         Ok(())
@@ -234,6 +239,18 @@ impl Inspector {
             .ok_or_else(|| corrupt("logical spill has no workspace"))?;
         self.rows.add(space, row).await
     }
+    pub(super) async fn literal(&mut self, oid: &str, size: u64, rank: u64) -> Result<()> {
+        let mut key = [0; 33];
+        key[0] = 3;
+        key[1..21].copy_from_slice(&blob_key(oid)?);
+        let row = Entry {
+            key,
+            rank,
+            value: size.to_be_bytes().to_vec().into(),
+        };
+        row.validate()?;
+        self.add(row).await
+    }
     pub(super) async fn file(
         &mut self,
         identity: &str,
@@ -276,6 +293,9 @@ impl Inspector {
         rank: u64,
     ) -> Result<()> {
         catalog.validate(false, false)?;
+        for (oid, size) in catalog.literals {
+            self.literal(&oid, size, rank).await?;
+        }
         for (hash, entry) in catalog.files {
             self.file(&hash, entry, rank).await?;
         }
@@ -309,6 +329,9 @@ impl Inspector {
             let mut counts = PointerCatalogCounts::default();
             let mut payload_bytes = 0_u64;
             while let Some(row) = cursor.next(&space).await? {
+                if row.key[0] == 3 {
+                    continue;
+                }
                 let identity = &row.key[1..];
                 let count = match row.key[0] {
                     0 => &mut counts.files,
@@ -448,7 +471,7 @@ impl PointerCatalogInspection {
     /// Cancelling a pending call leaves the next object available on resume.
     pub async fn next_object(&mut self) -> Result<Option<PointerCatalogObject>> {
         while let Some(row) = self.next_entry().await? {
-            if row.key[0] == 0 {
+            if row.key[0] == 0 || row.key[0] == 3 {
                 continue;
             }
             return row.external_object().map(Some);

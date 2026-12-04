@@ -194,6 +194,8 @@ pub(crate) struct RemoteGitPackedEntry {
 /// set is distinct from an unspecified set.
 #[derive(Default)]
 pub struct SnapshotLookupSources {
+    pub(crate) pointer_intent_unavailable: bool,
+    pub(crate) pointer_catalog: Option<Arc<crab_metadata::capsule_protocol::PointerCatalogLookup>>,
     object_index: Option<Arc<PagedGitObjectIndex>>,
     checkpoint_admission: Option<Arc<LayeredVisibilityReader>>,
     preferred_pack_indexes: Option<Vec<GitPackInventoryEntry>>,
@@ -203,6 +205,22 @@ pub struct SnapshotLookupSources {
 }
 
 impl SnapshotLookupSources {
+    /// Restrict a fetch-only capture to raw Git transfer, without semantic native reads.
+    pub fn without_pointer_intent(mut self) -> Self {
+        self.pointer_intent_unavailable = true;
+        self
+    }
+
+    /// Bind native-pointer intent to the same authenticated capsule capture.
+    pub fn with_pointer_catalog(
+        mut self,
+        catalog: crab_metadata::capsule_protocol::PointerCatalogLookup,
+    ) -> Self {
+        self.pointer_intent_unavailable = false;
+        self.pointer_catalog = Some(Arc::new(catalog));
+        self
+    }
+
     /// Select checkpoint pack indexes through their authenticated paged member mapping.
     pub fn with_checkpoint_admission(mut self, admission: Arc<LayeredVisibilityReader>) -> Self {
         self.checkpoint_admission = Some(admission);

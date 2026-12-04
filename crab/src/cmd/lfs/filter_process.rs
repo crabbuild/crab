@@ -61,7 +61,7 @@ async fn run_lfs_filter_process_async(skip: bool) -> Result<()> {
         None,
         lfs_store_loader,
         None,
-        None,
+        Ok(None),
         #[cfg(unix)]
         Some((
             std::io::stdin().as_raw_fd(),

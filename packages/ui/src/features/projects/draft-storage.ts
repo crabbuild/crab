@@ -216,13 +216,22 @@ export function readDraft(
 ): DraftData | null {
   const raw = sessionStorage.getItem(draftKey(account, scope, kind));
   if (raw === null) return null;
+  return parseDraft(raw, account, scope.project, scope.item ?? "new", kind);
+}
+function parseDraft(
+  raw: string,
+  account: string,
+  project: string | null,
+  item: string,
+  kind: DraftData["kind"],
+): DraftData {
   const value: unknown = JSON.parse(raw);
   if (
     !object(value) ||
     value.format !== 1 ||
     value.account !== account ||
-    value.project !== scope.project ||
-    value.item !== (scope.item ?? "new") ||
+    value.project !== project ||
+    value.item !== item ||
     !valid(value.data) ||
     value.data.kind !== kind
   )
@@ -231,9 +240,8 @@ export function readDraft(
     );
   if (
     value.data.kind === "item" &&
-    scope.item &&
-    scope.item !== "new" &&
-    value.data.item.id !== scope.item
+    item !== "new" &&
+    value.data.item.id !== item
   )
     throw new Error(
       "The saved draft belongs to a different item. Its recovery record has been retained.",
@@ -269,11 +277,13 @@ export function draftContent(
 export function clearDraft(checkpoint: DraftCheckpoint) {
   // An acknowledgement may arrive after route changes. Clear only the exact
   // draft captured by that submission, never a replacement local draft.
-  if (sessionStorage.getItem(checkpoint.key) !== checkpoint.content) return;
+  if (sessionStorage.getItem(checkpoint.key) !== checkpoint.content)
+    return false;
   sessionStorage.removeItem(checkpoint.key);
   window.dispatchEvent(
     new CustomEvent(draftEvent, { detail: { removed: true, ...checkpoint } }),
   );
+  return true;
 }
 export function listDrafts(account: string, scope: DraftScope) {
   const keys = Array.from({ length: sessionStorage.length }, (_, index) =>
@@ -291,4 +301,52 @@ export function listDrafts(account: string, scope: DraftScope) {
       );
     return { kind: kind as DraftData["kind"], item, key };
   });
+}
+
+export function listAccountDrafts(account: string) {
+  const prefix = `crab.projects.draft.v1:${encodeURIComponent(account)}:`;
+  return Array.from({ length: sessionStorage.length }, (_, index) =>
+    sessionStorage.key(index),
+  )
+    .filter((key): key is string => key !== null && key.startsWith(prefix))
+    .flatMap((key) => {
+      const content = sessionStorage.getItem(key);
+      if (content === null) return [];
+      let location:
+        | {
+            target: "repository" | "organization";
+            id: string;
+            project: string | null;
+            item: string;
+            data: DraftData;
+          }
+        | undefined;
+      try {
+        const parts = key.slice(prefix.length).split(":");
+        const [target, id, project, kind, item] = parts;
+        const uuid = (value: string) =>
+          /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(value);
+        if (
+          (target === "repository" || target === "organization") &&
+          uuid(id) &&
+          (project === "new" || uuid(project)) &&
+          (item === "new" || uuid(item)) &&
+          parts.length === 5 &&
+          ["create", "settings", "properties", "item"].includes(kind)
+        ) {
+          const projectId = project === "new" ? null : project;
+          const data = parseDraft(
+            content,
+            account,
+            projectId,
+            item,
+            kind as DraftData["kind"],
+          );
+          location = { target, id, project: projectId, item, data };
+        }
+      } catch {
+        /* Keep every unsupported record available without hiding siblings. */
+      }
+      return [{ key, content, location }];
+    });
 }

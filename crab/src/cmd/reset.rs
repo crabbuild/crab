@@ -52,6 +52,7 @@ pub async fn run_reset(args: &ResetArgs, cancel: &CancellationToken) -> Result<(
         .parent()
         .ok_or_else(|| CrabError::Internal("git dir has no parent".into()))?
         .to_path_buf();
+    crate::read::require_native_only_operation(&repo_root, "reset", cancel).await?;
 
     let tracked = TrackedClassifier::open(&repo_root)?;
     if tracked.is_empty() {

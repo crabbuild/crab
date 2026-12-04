@@ -84,8 +84,7 @@ pub(super) async fn refresh_catalog(server: Arc<Server>) {
             tracing::warn!(error = ?error, "membership audit flush failed");
         }
         for &organization in document.pending_membership_changes.keys() {
-            if let Err(error) =
-                crate::api::recover_organization_membership_change(&server, organization).await
+            if let Err(error) = super::organization_membership::recover(&server, organization).await
             {
                 tracing::warn!(%organization, %error, "Organization membership recovery will retry");
             }
@@ -108,6 +107,33 @@ pub(super) async fn refresh_catalog(server: Arc<Server>) {
                 server.catalog_healthy.store(false, Ordering::Release);
                 server.metrics.record_catalog_refresh_failure();
                 tracing::warn!(error = ?error, "repository catalog installation failed");
+            }
+        }
+    }
+}
+
+pub(super) async fn sweep_provisioning(server: Arc<Server>) -> Result<()> {
+    loop {
+        tokio::select! {
+            () = server.cancellation.cancelled() => return Ok(()),
+            () = tokio::time::sleep(Duration::from_secs(1)) => {}
+        }
+        crate::auth::scim::reconcile_pending(&server).await;
+    }
+}
+
+pub(super) async fn sweep_account_audit(server: Arc<Server>) -> Result<()> {
+    loop {
+        tokio::select! {
+            () = server.cancellation.cancelled() => return Ok(()),
+            () = tokio::time::sleep(Duration::from_secs(1)) => {}
+        }
+        // Audit delivery must progress even while an unrelated provisioning
+        // target is unavailable. Its own provider stream advances after failures.
+        tokio::select! {
+            () = server.cancellation.cancelled() => return Ok(()),
+            result = super::security_audit::reconcile(&server) => if let Err(error) = result {
+                tracing::warn!(error = ?error, "account security audit sweep will retry");
             }
         }
     }

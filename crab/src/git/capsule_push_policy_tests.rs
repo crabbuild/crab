@@ -756,3 +756,246 @@ async fn local_history_replacements_cannot_forge_fast_forward() {
 
 #[path = "capsule_push_data_tests.rs"]
 mod data;
+
+fn remove_fixture_loose_object(target: &Path) {
+    #[cfg(windows)]
+    {
+        let mut permissions = std::fs::metadata(target).unwrap().permissions();
+        permissions.set_readonly(false);
+        std::fs::set_permissions(target, permissions).unwrap();
+    }
+    std::fs::remove_file(target).unwrap();
+}
+
+async fn seed_literal_history(fixture: &PolicyFixture) -> (Vec<u8>, gix_hash::ObjectId, String) {
+    use crab_metadata::capsule_protocol::{
+        Capsule, CapsuleRefEdit, CapsuleSection, CapsuleSectionKind, CapsuleTransaction,
+        PointerCatalog,
+    };
+    let bytes = crab_types::pointer::Pointer {
+        file_hash: [7; 32],
+        size: 4096,
+        shard_hint: None,
+    }
+    .serialize();
+    std::fs::create_dir(fixture.repository.path().join("nested")).unwrap();
+    std::fs::write(fixture.repository.path().join("nested/literal.txt"), &bytes).unwrap();
+    git(fixture.repository.path(), &["add", "nested/literal.txt"]);
+    git(
+        fixture.repository.path(),
+        &["commit", "-m", "literal history"],
+    );
+    let first = git(fixture.repository.path(), &["rev-parse", "HEAD"]);
+    let first = first.trim().to_owned();
+    let oid = crab_git::pointer_intent::blob_id(&bytes).unwrap();
+    let literals = BTreeMap::from([(oid.to_string(), bytes.len() as u64)]);
+    let update = RefUpdate {
+        ref_name: "refs/heads/main".to_owned(),
+        old_sha: None,
+        new_sha: first.clone(),
+        force: false,
+    };
+    let git_dir = fixture.repository.path().join(".git");
+    let prepared = prepare_git_packs(
+        &git_dir,
+        &BTreeMap::new(),
+        std::slice::from_ref(&update),
+        0,
+        false,
+        &literals,
+    )
+    .await
+    .unwrap();
+    let base = crab_write::capsule_protocol::open_root(&fixture.layout)
+        .await
+        .unwrap();
+    let edits = vec![CapsuleRefEdit::new(
+        "refs/heads/main",
+        None,
+        Some(first.clone()),
+        None,
+    )];
+    let transaction = CapsuleTransaction::new(base.record().digest(), edits.clone()).unwrap();
+    let visibility = prepare_visibility_delta(
+        &git_dir,
+        &edits,
+        &BTreeSet::new(),
+        None,
+        &CancellationToken::new(),
+    )
+    .unwrap()
+    .unwrap();
+    let mut catalog = PointerCatalog::new();
+    catalog
+        .insert_literal(oid.to_string(), bytes.len() as u64)
+        .unwrap();
+    let capsule = Capsule::build(
+        &transaction,
+        prepared.packs,
+        vec![
+            CapsuleSection::new(
+                CapsuleSectionKind::CatalogDelta,
+                catalog.encode_delta().unwrap(),
+            ),
+            CapsuleSection::new(
+                CapsuleSectionKind::VisibilityDelta,
+                visibility.encode().unwrap(),
+            ),
+        ],
+    )
+    .unwrap();
+    assert!(matches!(
+        publish_capsule(
+            &PushConfig::default(),
+            &fixture.layout,
+            base,
+            &transaction,
+            capsule,
+            &[],
+            &BTreeMap::new(),
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap(),
+        CapsulePublishAttempt::Committed(_)
+    ));
+    (bytes, oid, first)
+}
+
+#[tokio::test]
+async fn retained_literals_survive_ref_deletion_but_reused_blobs_cannot_gain_native_intent() {
+    let fixture = PolicyFixture::new("refs/heads/main").await;
+    let (bytes, oid, _) = seed_literal_history(&fixture).await;
+    let git_dir = fixture.repository.path().join(".git");
+    assert!(
+        fixture
+            .push(&[policy_spec("", "refs/heads/main")], PushConfig::default())
+            .await
+            .unwrap()
+            .all_ok()
+    );
+    assert!(fixture.refs().await.is_empty());
+
+    git(
+        fixture.repository.path(),
+        &["checkout", "--orphan", "restored"],
+    );
+    git(
+        fixture.repository.path(),
+        &["mv", "nested/literal.txt", "nested/renamed.txt"],
+    );
+    git(
+        fixture.repository.path(),
+        &["commit", "-m", "reuse literal after deletion"],
+    );
+    assert!(
+        fixture
+            .push(
+                &[policy_spec("HEAD", "refs/heads/main")],
+                PushConfig::default()
+            )
+            .await
+            .unwrap()
+            .all_ok()
+    );
+    let before = fixture.refs().await;
+    let old = before["refs/heads/main"].clone();
+    std::fs::write(
+        fixture.repository.path().join(".gitattributes"),
+        "*.txt filter=crab\n",
+    )
+    .unwrap();
+    git(fixture.repository.path(), &["add", ".gitattributes"]);
+    git(
+        fixture.repository.path(),
+        &["commit", "-m", "change only attributes"],
+    );
+    let new = git(fixture.repository.path(), &["rev-parse", "HEAD"])
+        .trim()
+        .to_owned();
+    let delta = crate::git::push::enumerate_visibility_difference(&git_dir, &new, Some(&old), 1024)
+        .unwrap()
+        .unwrap();
+    assert!(
+        !delta.contains(&oid.to_string()),
+        "reused blob is not newly packed"
+    );
+    let candidates = incoming_native_candidates(
+        &git_dir,
+        &[RefUpdate {
+            ref_name: "refs/heads/main".to_owned(),
+            old_sha: Some(old.clone()),
+            new_sha: new,
+            force: false,
+        }],
+        &CancellationToken::new(),
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        candidates.get(&oid.to_string()),
+        Some(&(bytes.len() as u64))
+    );
+    let error = fixture
+        .push(
+            &[policy_spec("HEAD", "refs/heads/main")],
+            PushConfig::default(),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("literal Git blob cannot be reused as managed native content")
+    );
+    assert_eq!(fixture.refs().await, before);
+
+    let tree_oid = git(
+        fixture.repository.path(),
+        &["rev-parse", &format!("{old}:nested")],
+    )
+    .trim()
+    .to_owned();
+    assert!(
+        !delta.contains(&tree_oid),
+        "unchanged subtree is not newly packed"
+    );
+    let forged_blob = fixture.repository.path().join("forged.bin");
+    std::fs::write(&forged_blob, vec![b'x'; 2048]).unwrap();
+    let bogus_blob = git(
+        fixture.repository.path(),
+        &["hash-object", "-w", "forged.bin"],
+    )
+    .trim()
+    .to_owned();
+    let empty_tree = git(fixture.repository.path(), &["mktree"])
+        .trim()
+        .to_owned();
+    let path = |oid: &str| git_dir.join("objects").join(&oid[..2]).join(&oid[2..]);
+    // Git creates read-only loose objects. Replace only this owned fixture's
+    // file so fault injection reaches the verifier on every supported platform.
+    let replace = |target: &std::path::Path, bytes: &[u8]| {
+        remove_fixture_loose_object(target);
+        std::fs::write(target, bytes).unwrap();
+    };
+    for (target, replacement) in [(oid.to_string(), bogus_blob), (tree_oid, empty_tree)] {
+        let target = path(&target);
+        let permissions = std::fs::metadata(&target).unwrap().permissions();
+        let original = std::fs::read(&target).unwrap();
+        replace(&target, &std::fs::read(path(&replacement)).unwrap());
+        let result = fixture
+            .push(
+                &[policy_spec("HEAD", "refs/heads/main")],
+                PushConfig::default(),
+            )
+            .await;
+        replace(&target, &original);
+        std::fs::set_permissions(&target, permissions).unwrap();
+        assert!(
+            result.is_err(),
+            "corrupt excluded object {} must not prove native absence",
+            target.display()
+        );
+        assert_eq!(fixture.refs().await, before);
+    }
+}

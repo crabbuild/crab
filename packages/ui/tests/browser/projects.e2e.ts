@@ -673,3 +673,132 @@ test("project creation modal renders distinct layout and field previews in light
   await expect(dialog).toBeVisible();
   await expectNoAccessibilityViolations(page);
 });
+
+for (const kind of ["create", "settings", "item"] as const)
+  test(`root exports an unsubmitted project ${kind} draft after repository replacement`, async ({
+    page,
+  }) => {
+    await setup(page);
+    if (kind === "create") {
+      await page.goto("/team/project/projects");
+      await page
+        .getByRole("button", { name: "New project", exact: true })
+        .click();
+      await page
+        .getByLabel("Project name", { exact: true })
+        .fill("Retained project text");
+    } else {
+      await create(page);
+      await page
+        .getByRole("button", {
+          name: kind === "settings" ? "Settings" : "Add item",
+          exact: true,
+        })
+        .click();
+      if (kind === "settings")
+        await page
+          .getByLabel("Project README", { exact: true })
+          .fill("# Retained settings");
+      else {
+        await page.getByLabel("Add", { exact: true }).click();
+        await page
+          .getByRole("option", { name: "Draft note", exact: true })
+          .click();
+        await page
+          .getByLabel("Title", { exact: true })
+          .fill("Retained item text");
+      }
+    }
+    const records = await page.evaluate(() =>
+      Object.entries(sessionStorage).filter(([key]) =>
+        key.startsWith("crab.projects.draft.v1:"),
+      ),
+    );
+    expect(records).toHaveLength(1);
+    await page.route("**/api/repos**", (route) =>
+      new URL(route.request().url()).pathname === "/api/repos"
+        ? route.fulfill({
+            json: {
+              repositories: [
+                { ...repo, id: "00000000-0000-4000-8000-000000000098" },
+              ],
+            },
+          })
+        : route.fulfill({
+            status: 403,
+            json: { error: { message: "Access removed" } },
+          }),
+    );
+    await page.reload();
+    const recovery = page.getByRole("region", { name: "Saved project drafts" });
+    await expect(
+      recovery.getByRole("link", { name: "Export saved draft" }),
+    ).toHaveAttribute(
+      "href",
+      `data:application/json;charset=utf-8,${encodeURIComponent(records[0][1])}`,
+    );
+    await expect(
+      recovery.getByRole("link", { name: "Open saved draft" }),
+    ).toHaveCount(0);
+    await page.route("**/api/session", (route) =>
+      route.fulfill({
+        json: {
+          authenticated: true,
+          mode: "oidc",
+          csrf: "csrf",
+          user: { issuer: "test", subject: "bob", name: "Bob" },
+        },
+      }),
+    );
+    await page.reload();
+    await expect(recovery).toHaveCount(0);
+    await page.unroute("**/api/session");
+    await page.reload();
+    await expect(
+      recovery.getByRole("link", { name: "Export saved draft" }),
+    ).toBeVisible();
+    await recovery.getByRole("button", { name: "Discard saved draft" }).click();
+    expect(
+      await page.evaluate((key) => sessionStorage.getItem(key), records[0][0]),
+    ).toBeNull();
+  });
+
+test("unsupported project key suffixes remain raw exports without resume links", async ({
+  page,
+}) => {
+  await setup(page);
+  await page.goto("/team/project/projects");
+  await page.getByRole("button", { name: "New project", exact: true }).click();
+  await page
+    .getByLabel("Project name", { exact: true })
+    .fill("Exact draft identity");
+  const record = await page.evaluate(
+    () =>
+      Object.entries(sessionStorage).find(([key]) =>
+        key.startsWith("crab.projects.draft.v1:"),
+      )!,
+  );
+  await page.evaluate(([key, content]) => {
+    sessionStorage.setItem(`${key}:`, content);
+    sessionStorage.setItem(`${key}::`, content);
+  }, record);
+  await page.goto("/team/project/branches");
+  const recovery = page.getByRole("region", { name: "Saved project drafts" });
+  await expect(
+    recovery.getByRole("link", { name: "Export saved draft" }),
+  ).toHaveCount(3);
+  await expect(
+    recovery.getByRole("link", { name: "Open saved draft" }),
+  ).toHaveCount(1);
+  await expect(
+    recovery.getByText("Unreadable project draft", { exact: true }),
+  ).toHaveCount(2);
+  const retained = await page.evaluate(
+    (key) => [
+      sessionStorage.getItem(`${key}:`),
+      sessionStorage.getItem(`${key}::`),
+    ],
+    record[0],
+  );
+  expect(retained).toEqual([record[1], record[1]]);
+});

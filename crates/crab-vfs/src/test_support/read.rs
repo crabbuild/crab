@@ -36,11 +36,15 @@ pub(crate) struct StoredPointer {
 }
 
 impl StoredPointer {
+    pub(crate) async fn with_catalog(self) -> Self {
+        self.with_catalog_literals(&[]).await
+    }
+
     #[expect(
         clippy::unwrap_used,
         reason = "construct encoded captured catalog fixture"
     )]
-    pub(crate) async fn with_catalog(mut self) -> Self {
+    pub(crate) async fn with_catalog_literals(mut self, literals: &[Vec<u8>]) -> Self {
         use crab_metadata::capsule_protocol::{
             CapsuleGitPack, FileCatalogEntry, LayeredCheckpoint, PackLayer, PointerCatalog,
             ShardCatalogEntry, XorbCatalogEntry, XorbChunkEntry,
@@ -65,6 +69,16 @@ impl StoredPointer {
         )
         .unwrap();
         let mut catalog = PointerCatalog::new();
+        for bytes in literals {
+            catalog
+                .insert_literal(
+                    crab_git::pointer_intent::blob_id(bytes)
+                        .unwrap()
+                        .to_string(),
+                    bytes.len() as u64,
+                )
+                .unwrap();
+        }
         catalog
             .insert_file(
                 crab_xet::hash::MerkleHash::from(self.pointer.file_hash).hex(),
@@ -129,6 +143,7 @@ impl StoredPointer {
             layout.clone(),
             lookup,
         );
+        lookup.capture_literal_blobs().await.unwrap();
         let hydrator = Arc::new(
             self.context
                 .hydrator

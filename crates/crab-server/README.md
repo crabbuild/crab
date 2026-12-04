@@ -91,7 +91,7 @@ cargo build -p crab-server --release --locked
 ```
 
 Write a configuration from the
-[development example](docs/development.md#run-the-current-development-build).
+[development example](docs/development.md#configure-one-storage-root).
 Choose one `s3://`, `gs://`, or `az://` storage root and set up ambient
 credentials. Then create a repository and start the server:
 
@@ -110,6 +110,8 @@ traffic. Run `cells rebuild-search --owner OWNER --name NAME` and
 `cells initialize-directory` against the running private mTLS listener. See
 [repository initialization](docs/development.md#understand-repository-initialization)
 and the [preparation commands](CELLAR.md#preparation-commands).
+An existing format-1 Git root requires an
+[offline upgrade](docs/development.md#upgrade-an-existing-git-root-offline).
 
 ### Sign-in
 
@@ -132,6 +134,9 @@ The [reference index](docs/README.md) lists every page. Common starting points:
 | Understand the runtime, storage, and upgrades | [CELLAR.md](CELLAR.md) |
 | Understand Git publication ownership | [DESIGN.md](DESIGN.md) |
 | Push, handle uncertain publication, and inspect limits | [Native push](docs/git.md#native-git-push) |
+| Inspect or retire an unpublished legacy Git import | [Git import recovery](docs/repository-apis.md#legacy-imports-and-offline-unpublished-retirement) |
+| Recover file writes and release asset uploads | [File command recovery](docs/repository-apis.md#browser-file-command-recovery), [release asset recovery](docs/repository-apis.md#recover-uploads-and-prepare-existing-release-asset-ledgers) |
+| Prepare existing identity and audit data | [Account security audit](docs/sign-in.md#account-security-audit-preparation), [organization membership](CELLAR.md#membership-source-preparation) |
 | Follow one request through the code | [Trace issue creation](docs/architecture.md#trace-issue-creation) |
 | Check verification evidence | [Verification and status](docs/status.md) |
 

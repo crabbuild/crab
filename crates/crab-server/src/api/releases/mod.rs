@@ -3,7 +3,10 @@ use std::{sync::Arc, time::Duration};
 use axum::{
     Extension, Json, Router,
     body::Body,
-    extract::{Path, Query, Request, State, rejection::JsonRejection},
+    extract::{
+        Path, Query, Request, State,
+        rejection::{JsonRejection, QueryRejection},
+    },
     http::{HeaderMap, StatusCode, header},
     middleware,
     response::{IntoResponse, Response},
@@ -40,6 +43,8 @@ fn transfer_error(error: crate::transfer_admission::Error) -> Error {
 
 fn upload_error(error: asset_transfer::Error) -> Error {
     match error {
+        asset_transfer::Error::IdentityMismatch => Error::UploadIdentityMismatch,
+        asset_transfer::Error::Declaration(error) => Error::Cell(error),
         asset_transfer::Error::TooLarge => Error::ReleaseAssetTooLarge,
         asset_transfer::Error::Cancelled => Error::ReleaseAssetCancelled,
         asset_transfer::Error::Staging(error) => Error::ReleaseStaging(error),
@@ -126,6 +131,8 @@ struct AssetUpload {
     request_id: String,
     name: String,
     version: u64,
+    size: u64,
+    sha256: String,
 }
 
 #[derive(Default, Deserialize)]
@@ -484,7 +491,7 @@ async fn upload_asset(
     State(server): State<Arc<Server>>,
     Extension(principal): Extension<Principal>,
     Path((owner, name, number)): Path<(String, String, u64)>,
-    Query(input): Query<AssetUpload>,
+    query: std::result::Result<Query<AssetUpload>, QueryRejection>,
     headers: HeaderMap,
     request: Request,
 ) -> Result<impl IntoResponse> {
@@ -501,6 +508,7 @@ async fn upload_asset(
     {
         return Err(Error::Archived);
     }
+    let Query(input) = query.map_err(Error::UploadQuery)?;
     let number = app::number(number)?;
     let request_id = app::submission(&input.request_id)?;
     let name = asset_name(&input.name)?;
@@ -518,9 +526,12 @@ async fn upload_asset(
             "Release asset uploads require identity content encoding",
         ));
     }
-    let staging_bytes =
-        asset_transfer::staging_bytes(&headers, crate::server::MAX_RELEASE_ASSET_BYTES)
-            .map_err(upload_error)?;
+    let sha256 = asset_transfer::declaration(
+        input.size,
+        &input.sha256,
+        crate::server::MAX_RELEASE_ASSET_BYTES,
+    )
+    .map_err(upload_error)?;
     let reservation = storage::AssetReservation {
         release: number,
         request_id,
@@ -528,6 +539,8 @@ async fn upload_asset(
         name,
         content_type,
         uploader: actor,
+        size: input.size,
+        sha256,
     };
     let reservation = match storage::reserve_asset(&server, repo, reservation).await? {
         storage::AssetReservationOutcome::Attached(release) => {
@@ -536,6 +549,11 @@ async fn upload_asset(
         storage::AssetReservationOutcome::Reserved(reservation) => reservation,
     };
 
+    // A matching completed receipt needs no body or disk admission. Only an
+    // unfinished reservation can consume this request's transfer resources.
+    let staging_bytes =
+        asset_transfer::staging_bytes(&headers, crate::server::MAX_RELEASE_ASSET_BYTES)
+            .map_err(upload_error)?;
     let cancel = server.cancellation.child_token();
     let permit = server
         .acquire_transfer(&cancel)
@@ -549,6 +567,8 @@ async fn upload_asset(
         let work = async {
             let staged = asset_transfer::stage(&worker_server, request, staging_bytes, &cancel)
                 .await
+                .map_err(upload_error)?;
+            asset_transfer::verify(&staged, reservation.size, &reservation.sha256)
                 .map_err(upload_error)?;
             let repo = app::repository(&worker_server, &principal, &key)?;
             let repo = repo.as_ref();
@@ -630,8 +650,15 @@ async fn detail(
 ) -> Result<Json<Value>> {
     let repo = app::repository(&server, &principal, &(owner, name))?;
     let repo = repo.as_ref();
-    let release = visible_release(&server, repo, &principal, number).await?;
-    Ok(Json(view(&release)))
+    Ok(Json(
+        detail_view(
+            &server,
+            repo,
+            &principal,
+            crate::cells::repository::releases::asset_state::Selector::Number(number),
+        )
+        .await?,
+    ))
 }
 
 #[derive(Deserialize)]
@@ -648,15 +675,19 @@ async fn detail_by_tag(
     let repo = app::repository(&server, &principal, &(owner, name))?;
     let (tag, _) = tag_name(&tag)?;
     app::actor(&principal)?;
-    let release = storage::release_by_tag(&server, &repo, tag).await?;
-    let release = visible_release_record(release, principal.can_write(repo.id))?;
-    if query
-        .release_number
-        .is_some_and(|number| number != release.number || release.draft)
-    {
+    let value = detail_view(
+        &server,
+        &repo,
+        &principal,
+        crate::cells::repository::releases::asset_state::Selector::Tag(tag),
+    )
+    .await?;
+    if query.release_number.is_some_and(|number| {
+        value["number"].as_u64() != Some(number) || value["draft"].as_bool() != Some(false)
+    }) {
         return Err(Error::ReleaseNotFound);
     }
-    Ok(Json(view(&release)))
+    Ok(Json(value))
 }
 
 async fn edit(
@@ -745,3 +776,37 @@ async fn list(
 
 #[cfg(test)]
 mod tests;
+
+async fn detail_view(
+    server: &Server,
+    repo: &Repository,
+    principal: &Principal,
+    selector: crate::cells::repository::releases::asset_state::Selector,
+) -> Result<Value> {
+    use crate::cells::repository::releases::asset_state::Selector;
+    app::actor(principal)?;
+    if principal.can_write(repo.id) {
+        let workspace = storage::workspace(server, repo, selector)
+            .await?
+            .ok_or(Error::ReleaseNotFound)?;
+        // The admitted principal carries a grant snapshot. Refresh the actual
+        // catalog/team authority before disclosing writer-only pending IDs.
+        let current = app::membership(server, principal, repo).await?;
+        let can_write = current.principal.can_write(repo.id);
+        let release = visible_release_record(Some(workspace.release), can_write)?;
+        let mut value = view(&release);
+        if !can_write {
+            return Ok(value);
+        }
+        value["pending_assets"] = match workspace.pending {
+            Some(items) => json!(items.into_iter().map(|item| json!({"id":uuid::Uuid::from_bytes(item.id),"name":item.name,"expected_version":item.expected_version})).collect::<Vec<_>>()),
+            None => Value::Null,
+        };
+        return Ok(value);
+    }
+    let release = match selector {
+        Selector::Number(number) => storage::release(server, repo, app::number(number)?).await?,
+        Selector::Tag(tag) => storage::release_by_tag(server, repo, tag).await?,
+    };
+    Ok(view(&visible_release_record(release, false)?))
+}

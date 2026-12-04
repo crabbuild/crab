@@ -19,6 +19,7 @@ use crate::cache::ShardHintCache;
 use crate::core::context::AppContext;
 use crate::core::error::{CrabError, Result};
 use crate::core::pattern::PatternFilter;
+use crate::read::PointerCandidate;
 use crate::storage::StoreLayout;
 use bytes::{Bytes, BytesMut};
 use crab_git::lfs_pointer::{LfsPointer, MAX_LFS_POINTER_SIZE};
@@ -155,6 +156,9 @@ pub trait FileIndexChecker: Send {
     ///
     /// Returns existence + optional shard-hint on success.
     fn head_file_index(&self, file_hash: &[u8; 32]) -> Result<FileIndexHeadResult>;
+
+    /// Resolve exact Git intent through the same captured authority as recipes.
+    fn is_literal_candidate(&self, candidate: &PointerCandidate) -> Result<bool>;
 }
 
 /// No-op checker that always reports files as unknown (disables fast path).
@@ -162,6 +166,11 @@ pub trait FileIndexChecker: Send {
 struct NoopFileIndexChecker;
 
 impl FileIndexChecker for NoopFileIndexChecker {
+    fn is_literal_candidate(&self, _candidate: &PointerCandidate) -> Result<bool> {
+        // No configured catalog has the explicit local syntax contract.
+        Ok(false)
+    }
+
     fn head_file_index(&self, _file_hash: &[u8; 32]) -> Result<FileIndexHeadResult> {
         Ok(FileIndexHeadResult {
             exists: false,
@@ -170,85 +179,78 @@ impl FileIndexChecker for NoopFileIndexChecker {
     }
 }
 
-/// File-index checker backed by a [`StoreLayout`].
-///
-/// Captures native catalog authority through
-/// [`crab_metadata::file_index_lookup::FileIndexLookupSession`].
-/// Uses `Handle::block_on` to bridge the sync [`FileIndexChecker`] trait with
-/// async reads; the filter-process loop invokes it inside `spawn_blocking`.
+/// Retain a configured capture failure without blocking ordinary offline clean.
+pub struct FailedFileIndexChecker(pub Arc<CrabError>);
+
+impl FileIndexChecker for FailedFileIndexChecker {
+    fn head_file_index(&self, _file_hash: &[u8; 32]) -> Result<FileIndexHeadResult> {
+        Ok(FileIndexHeadResult {
+            exists: false,
+            shard_hint: None,
+        })
+    }
+
+    fn is_literal_candidate(&self, _candidate: &PointerCandidate) -> Result<bool> {
+        Err(CrabError::PointerIntentUnknown {
+            source: self.0.clone(),
+        })
+    }
+}
+
+/// Captures literal and native recipe authority in one owned shared lookup.
 pub struct StoreFileIndexChecker {
     router: StoreLayout,
     handle: tokio::runtime::Handle,
-    session: std::sync::Mutex<Option<crab_metadata::file_index_lookup::FileIndexLookupSession>>,
+    lookup: crab_metadata::file_index_lookup::SharedFileIndexLookup,
 }
 
 impl StoreFileIndexChecker {
-    /// Create a checker that routes lookups via the given layout.
-    ///
-    /// `handle` must be a handle to the tokio runtime that owns the store.
+    /// Create a lazy checker on the runtime used by the blocking filter worker.
     pub fn new(router: StoreLayout, handle: tokio::runtime::Handle) -> Self {
+        let lookup = crab_metadata::file_index_lookup::SharedFileIndexLookup::new_for_storage(
+            router.store().as_storage(),
+            router.repo_prefix(),
+        );
         Self {
             router,
             handle,
-            session: std::sync::Mutex::new(None),
+            lookup,
         }
     }
 }
 
 impl Drop for StoreFileIndexChecker {
     fn drop(&mut self) {
-        let session = self
-            .session
-            .get_mut()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take();
-        if let Some(session) = session {
-            let handle = self.handle.clone();
-            let close = std::thread::Builder::new()
-                .name("crab-file-index-close".to_owned())
-                .spawn(move || handle.block_on(session.close()));
-            match close {
-                Ok(thread) => match thread.join() {
-                    Ok(Ok(())) => {}
-                    Ok(Err(error)) => {
-                        tracing::warn!(error = %error, "clean file-index reader close failed");
-                    }
-                    Err(_) => tracing::warn!("clean file-index close worker panicked"),
-                },
-                Err(error) => {
-                    tracing::warn!(error = %error, "failed to start clean file-index close worker");
+        // The synchronous filter owns this reader; drain it before the worker exits.
+        let lookup = self.lookup.clone();
+        let handle = self.handle.clone();
+        let close = std::thread::Builder::new()
+            .name("crab-file-index-close".to_owned())
+            .spawn(move || handle.block_on(lookup.close()));
+        match close {
+            Ok(thread) => match thread.join() {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => {
+                    tracing::warn!(error = %error, "clean file-index reader close failed")
                 }
+                Err(_) => tracing::warn!("clean file-index close worker panicked"),
+            },
+            Err(error) => {
+                tracing::warn!(error = %error, "failed to start clean file-index close worker")
             }
         }
     }
 }
 
-// SAFETY: StoreLayout is Send (Arc-wrapped internals), and Handle is Send+Sync.
-unsafe impl Send for StoreFileIndexChecker {}
-
 impl FileIndexChecker for StoreFileIndexChecker {
+    fn is_literal_candidate(&self, candidate: &PointerCandidate) -> Result<bool> {
+        self.handle.block_on(self.lookup.capture_literal_blobs())?;
+        candidate.is_literal(&self.lookup)
+    }
+
     fn head_file_index(&self, file_hash: &[u8; 32]) -> Result<FileIndexHeadResult> {
-        // Convert the raw 32-byte file hash to the MerkleHash the helper
-        // expects. The codec on the metadb side matches this layout.
         let merkle = MerkleHash::from(*file_hash);
-        let mut session = self
-            .session
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if session.is_none() {
-            *session = Some(self.handle.block_on(
-                crab_metadata::file_index_lookup::FileIndexLookupSession::open_for_storage(
-                    self.router.store().as_storage(),
-                    self.router.repo_prefix(),
-                ),
-            )?);
-        }
-        let shard_hash = self.handle.block_on(
-            session
-                .as_ref()
-                .ok_or_else(|| CrabError::Internal("file-index session missing".to_owned()))?
-                .lookup(&merkle),
-        )?;
+        let shard_hash = self.handle.block_on(self.lookup.lookup(&merkle))?;
 
         Ok(match shard_hash {
             Some(hash) => {
@@ -327,12 +329,7 @@ pub trait ChunkStager: Send {
     }
 
     /// Preserve a locally staged recipe already referenced by Git history.
-    fn preserve_committed_recipe(
-        &self,
-        _repo_root: &Path,
-        _path: &Path,
-        _new_file_hash: &[u8; 32],
-    ) -> Result<()> {
+    fn preserve_committed_recipe(&self, _pointer: &Pointer) -> Result<()> {
         Ok(())
     }
 
@@ -532,29 +529,11 @@ impl ChunkStager for StagingChunkStager {
         Ok(())
     }
 
-    fn preserve_committed_recipe(
-        &self,
-        repo_root: &Path,
-        path: &Path,
-        new_file_hash: &[u8; 32],
-    ) -> Result<()> {
-        let path = path.to_path_buf();
-        let pointers = crate::git::worktree::committed_pointers_for_paths(
-            repo_root,
-            std::slice::from_ref(&path),
+    fn preserve_committed_recipe(&self, pointer: &Pointer) -> Result<()> {
+        self.staging.preserve_published_history_recipe(
+            &MerkleHash::from(pointer.file_hash),
+            pointer.size,
         )?;
-        let Some(pointers) = pointers.get(&path) else {
-            return Ok(());
-        };
-        for pointer in pointers {
-            if pointer.file_hash == *new_file_hash {
-                continue;
-            }
-            self.staging.preserve_published_history_recipe(
-                &MerkleHash::from(pointer.file_hash),
-                pointer.size,
-            )?;
-        }
         Ok(())
     }
 
@@ -1747,8 +1726,21 @@ impl CleanSession {
         let Some(root) = self.repo_root.as_ref() else {
             return Ok(());
         };
-        self.chunk_stager
-            .preserve_committed_recipe(root, Path::new(pathname), new_file_hash)
+        let path = PathBuf::from(pathname);
+        let candidates =
+            crate::git::worktree::committed_pointers_for_paths(root, std::slice::from_ref(&path))?;
+        let mut hashes = std::collections::HashSet::new();
+        for candidate in candidates.get(&path).into_iter().flatten() {
+            // Exact Git intent precedes payload dedup: two encodings may share a hash.
+            if self.file_index_checker.is_literal_candidate(candidate)? {
+                continue;
+            }
+            let pointer = &candidate.pointer;
+            if pointer.file_hash != *new_file_hash && hashes.insert(pointer.file_hash) {
+                self.chunk_stager.preserve_committed_recipe(pointer)?;
+            }
+        }
+        Ok(())
     }
 
     /// Return the resolved local LFS storage directory for this session.
@@ -2028,7 +2020,7 @@ impl CleanSession {
         // path, the file is a hydrated copy — emit the committed
         // pointer verbatim, no staging needed. Works with zero
         // network traffic and regardless of bloom state.
-        if let Some(pointer_bytes) = self.try_index_pointer_match(pathname, &file_hash) {
+        if let Some(pointer_bytes) = self.try_index_pointer_match(pathname, &file_hash)? {
             return Ok(pointer_bytes);
         }
 
@@ -2125,6 +2117,11 @@ impl CleanSession {
         } else {
             PointerKind::NotAPointer
         };
+        if let Some(candidate) = PointerCandidate::from_bytes(PathBuf::from(pathname), &prefix)?
+            && self.file_index_checker.is_literal_candidate(&candidate)?
+        {
+            return Ok(prefix);
+        }
         let should_passthrough = match (resolved_filter, &ptr_kind) {
             (Some(crate::git::filter_attr_cache::FilterKind::Lfs), PointerKind::Lfs(_)) => {
                 !lfs_extensions_configured_for_clean()
@@ -2304,7 +2301,7 @@ impl CleanSession {
             // produce content whose blake3 hash equals the pointer's
             // file_hash in the index — emit the pointer verbatim with
             // zero network traffic and no staging lock needed.
-            if let Some(pointer_bytes) = self.try_index_pointer_match(pathname, &file_hash) {
+            if let Some(pointer_bytes) = self.try_index_pointer_match(pathname, &file_hash)? {
                 discard_provisional_stager(&mut provisional_stager, &mut self.chunk_stager)?;
                 return Ok(pointer_bytes);
             }
@@ -2372,7 +2369,7 @@ impl CleanSession {
         let staged = stager.stage_reader(reader, Path::new(pathname), &self.ctx)?;
         let publication = (|| -> Result<(Vec<u8>, bool)> {
             self.ctx.check_cancelled()?;
-            if let Some(pointer) = self.try_index_pointer_match(pathname, &staged.file_hash) {
+            if let Some(pointer) = self.try_index_pointer_match(pathname, &staged.file_hash)? {
                 return Ok((pointer, false));
             }
             if let Some(pointer) = self.try_fast_path(staged.size, &staged.file_hash)? {
@@ -2639,7 +2636,7 @@ impl CleanSession {
             })?;
             changed.finish(&mut self.chunk_stager, pathname, self.chunk_buffer_cap)?;
 
-            if let Some(pointer_bytes) = self.try_index_pointer_match(pathname, &file_hash) {
+            if let Some(pointer_bytes) = self.try_index_pointer_match(pathname, &file_hash)? {
                 discard_provisional_stager(&mut changed.provisional, &mut self.chunk_stager)?;
                 return Ok(pointer_bytes);
             }
@@ -2713,84 +2710,57 @@ impl CleanSession {
         }
     }
 
-    /// Attempt to resolve `pathname` to an existing pointer blob in
-    /// the git index whose file-hash matches `computed_hash`. A match
-    /// proves the working-tree content is a hydrated version of that
-    /// pointer and lets the clean filter emit the index's pointer
-    /// verbatim — no staging, no network.
-    ///
-    /// Returns `None` when:
-    ///   - the repo root is unknown,
-    ///   - the git index is missing or unreadable,
-    ///   - the path has no entry,
-    ///   - the blob isn't a parseable crab pointer, or
-    ///   - the pointer's file_hash doesn't match.
-    ///
-    /// All failures degrade to the next fallback — the index lookup is
-    /// strictly an optimization for the hydrated-file flow.
-    fn try_index_pointer_match(&self, pathname: &str, computed_hash: &[u8; 32]) -> Option<Vec<u8>> {
-        let root = self.repo_root.as_ref()?;
-        let ctx = crate::git::worktree::WorktreeContext::resolve_from_path(root).ok()?;
-        let index_path = ctx.index_path();
-        if !index_path.is_file() {
-            return None;
+    /// Reuse exact managed index bytes after content and captured intent match.
+    fn try_index_pointer_match(
+        &self,
+        pathname: &str,
+        computed_hash: &[u8; 32],
+    ) -> Result<Option<Vec<u8>>> {
+        let Some((candidate, bytes)) = self.index_pointer_candidate(pathname)? else {
+            return Ok(None);
+        };
+        if self.file_index_checker.is_literal_candidate(&candidate)?
+            || &candidate.pointer.file_hash != computed_hash
+        {
+            return Ok(None);
         }
-
-        let index = gix_index::File::at(
-            index_path,
-            gix_hash::Kind::Sha1,
-            true,
-            gix_index::decode::Options::default(),
-        )
-        .ok()?;
-
-        // Find the entry matching this pathname. The index stores
-        // paths as raw bytes; comparing against the pkt-line pathname
-        // (UTF-8 forward-slashed) matches git's normal lookup.
-        let entry = index
-            .entries()
-            .iter()
-            .find(|e| e.path(&index) == pathname.as_bytes())?;
-
-        let blob_id = entry.id;
-
-        // Read the blob from the object DB. Pointers are tiny (<1 KiB)
-        // so this is cheap.
-        let odb = gix_odb::at(ctx.objects_dir()).ok()?;
-        let mut buf = Vec::new();
-        let data = odb.try_find(&blob_id, &mut buf).ok()??;
-        if data.kind != gix_object::Kind::Blob {
-            return None;
-        }
-        let blob_bytes = data.data.to_vec();
-
-        // Parse as a crab pointer. Non-pointer blobs mean the
-        // working-tree content shouldn't be cleaned to a pointer
-        // anyway — fall through to the CDC path.
-        let pointer = Pointer::parse(&blob_bytes).ok()?;
-        if &pointer.file_hash != computed_hash {
-            // Content hash doesn't match the pointer — user has
-            // actually modified the file. Fall through so the
-            // filter produces the new pointer (requiring staging).
-            return None;
-        }
-
-        tracing::debug!(
-            path = %pathname,
-            file_hash = %hex_encode(computed_hash),
-            "clean: content matches git-index pointer, emitting pointer verbatim"
-        );
-        Some(blob_bytes)
+        Ok(Some(bytes))
     }
 
-    /// Attempt the fast path: skip staging if the file is already known.
-    ///
-    /// Eligible when:
-    /// - `file_size >= fastpath_min_size`
-    /// - Bloom filter reports a possible hit
-    /// - HEAD to file-index confirms existence (200)
-    ///
-    /// On bloom hit + HEAD miss, increments the false-positive counter.
+    fn index_pointer_candidate(
+        &self,
+        pathname: &str,
+    ) -> Result<Option<(PointerCandidate, Vec<u8>)>> {
+        let Some(root) = self.repo_root.as_ref() else {
+            return Ok(None);
+        };
+        let read = || -> Option<Vec<u8>> {
+            let ctx = crate::git::worktree::WorktreeContext::resolve_from_path(root).ok()?;
+            let index = gix_index::File::at(
+                ctx.index_path(),
+                gix_hash::Kind::Sha1,
+                true,
+                gix_index::decode::Options::default(),
+            )
+            .ok()?;
+            let entry = index
+                .entries()
+                .iter()
+                .find(|e| e.path(&index) == pathname.as_bytes())?;
+            let odb = gix_odb::at(ctx.objects_dir()).ok()?;
+            let mut buf = Vec::new();
+            let data = odb.try_find(&entry.id, &mut buf).ok()??;
+            (data.kind == gix_object::Kind::Blob).then(|| data.data.to_vec())
+        };
+        let Some(bytes) = read() else {
+            return Ok(None);
+        };
+        Ok(
+            PointerCandidate::from_bytes(PathBuf::from(pathname), &bytes)?
+                .map(|candidate| (candidate, bytes)),
+        )
+    }
+
     fn try_fast_path(&mut self, file_size: u64, file_hash: &[u8; 32]) -> Result<Option<Vec<u8>>> {
         // When staging is unavailable, the normal gates (size
         // threshold + bloom filter) are too strict: the bloom never
@@ -3419,6 +3389,10 @@ mod tests {
     }
 
     impl FileIndexChecker for MockFileIndexChecker {
+        fn is_literal_candidate(&self, _candidate: &PointerCandidate) -> Result<bool> {
+            Ok(false)
+        }
+
         fn head_file_index(&self, file_hash: &[u8; 32]) -> Result<FileIndexHeadResult> {
             Ok(FileIndexHeadResult {
                 exists: self.known_hashes.contains(file_hash),
@@ -3438,6 +3412,10 @@ mod tests {
     }
 
     impl FileIndexChecker for CountingFileIndexChecker {
+        fn is_literal_candidate(&self, _candidate: &PointerCandidate) -> Result<bool> {
+            Ok(false)
+        }
+
         fn head_file_index(&self, file_hash: &[u8; 32]) -> Result<FileIndexHeadResult> {
             self.head_calls.fetch_add(1, Ordering::Relaxed);
             let exists = self.known_hashes.contains(file_hash);
@@ -3455,6 +3433,17 @@ mod tests {
         file_hash: &MerkleHash,
         shard_hash: &MerkleHash,
     ) {
+        seed_clean_catalog(rt, store, repo_prefix, file_hash, shard_hash, &[]);
+    }
+
+    fn seed_clean_catalog(
+        rt: &tokio::runtime::Runtime,
+        store: Arc<dyn object_store::ObjectStore>,
+        repo_prefix: &str,
+        file_hash: &MerkleHash,
+        shard_hash: &MerkleHash,
+        literals: &[Vec<u8>],
+    ) {
         use crab_metadata::capsule_protocol::{
             Capsule, CapsulePointer, CapsuleRefEdit, CapsuleRun, CapsuleSection,
             CapsuleSectionKind, CapsuleTransaction, FileCatalogEntry, PointerCatalog,
@@ -3465,6 +3454,16 @@ mod tests {
             let storage = crab_storage::Store::new(store);
             let router = crab_storage::StoreLayout::new(storage.clone(), repo_prefix.to_owned());
             let mut catalog = PointerCatalog::new();
+            for bytes in literals {
+                catalog
+                    .insert_literal(
+                        crab_git::pointer_intent::blob_id(bytes)
+                            .unwrap()
+                            .to_string(),
+                        bytes.len() as u64,
+                    )
+                    .unwrap();
+            }
             catalog
                 .insert_file(file_hash.hex(), FileCatalogEntry::new(1, shard_hash.hex()))
                 .unwrap();
@@ -3519,6 +3518,73 @@ mod tests {
                 .await
                 .unwrap();
         });
+    }
+
+    #[test]
+    fn clean_catalog_keeps_exact_literal_and_native_encodings_on_one_capture() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let inner: Arc<dyn object_store::ObjectStore> =
+            Arc::new(object_store::memory::InMemory::new());
+        let store = crate::storage::store::Store::new(inner.clone());
+        let pointer = Pointer {
+            file_hash: [31; 32],
+            size: 1,
+            shard_hint: None,
+        };
+        let literal = pointer.serialize();
+        let native = pointer.with_shard_hint([32; 32]).serialize();
+        seed_clean_catalog(
+            &rt,
+            inner.clone(),
+            "clean-intent",
+            &MerkleHash::from([31; 32]),
+            &MerkleHash::from([32; 32]),
+            &[literal.clone()],
+        );
+        let checker = StoreFileIndexChecker::new(
+            StoreLayout::new(store.clone(), "clean-intent".into()),
+            rt.handle().clone(),
+        );
+        let literal = PointerCandidate::from_bytes("report.bin".into(), &literal)
+            .unwrap()
+            .unwrap();
+        let native = PointerCandidate::from_bytes("model.bin".into(), &native)
+            .unwrap()
+            .unwrap();
+        assert!(checker.is_literal_candidate(&literal).unwrap());
+        assert!(!checker.is_literal_candidate(&native).unwrap());
+        // Changing current origin cannot change either side of this operation's authority.
+        let layout =
+            crab_storage::StoreLayout::new(store.as_storage().clone(), "clean-intent".to_owned());
+        rt.block_on(store.put_overwrite(
+            &layout.capsule_root_path(),
+            Bytes::from_static(b"damaged latest root"),
+        ))
+        .unwrap();
+        assert!(checker.is_literal_candidate(&literal).unwrap());
+        assert!(checker.head_file_index(&[31; 32]).is_ok());
+    }
+
+    #[test]
+    fn configured_clean_capture_failure_is_deferred_until_a_pointer_candidate() {
+        let cause = Arc::new(CrabError::Cancelled);
+        let mut session = CleanSession::new(AppContext::default());
+        session.set_file_index_checker(Box::new(FailedFileIndexChecker(cause.clone())));
+        assert!(
+            session
+                .clean_file("notes.txt", b"ordinary offline content".to_vec())
+                .is_ok()
+        );
+        let raw = Pointer {
+            file_hash: [5; 32],
+            size: u64::MAX,
+            shard_hint: None,
+        }
+        .serialize();
+        let error = session.clean_file("report.bin", raw).unwrap_err();
+        assert!(
+            matches!(error, CrabError::PointerIntentUnknown { source } if Arc::ptr_eq(&source, &cause))
+        );
     }
 
     #[test]

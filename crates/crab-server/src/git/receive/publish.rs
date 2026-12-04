@@ -74,6 +74,7 @@ fn native_plan_id(
 
 pub(super) enum Publication {
     NativePush,
+    FileCommand(Box<super::FilePublication>),
     IssueBranch(super::IssueBranchPublication),
     PullBranch(super::PullBranchPublication),
     ReviewSuggestions(super::SuggestionPublication),
@@ -89,6 +90,7 @@ impl Publication {
     fn plan_id(&self) -> Option<String> {
         match self {
             Self::NativePush => None,
+            Self::FileCommand(file) => Some(file.intended.plan_id.clone()),
             Self::IssueBranch(branch) => Some(branch.request.plan(branch.source.id)),
             Self::PullBranch(edit) => Some(edit.plan_id.clone()),
             Self::ReviewSuggestions(batch) => Some(batch.plan_id.clone()),
@@ -104,6 +106,7 @@ impl Publication {
     ) -> &'a CancellationToken {
         match self {
             Self::NativePush
+            | Self::FileCommand(_)
             | Self::IssueBranch(_)
             | Self::PullBranch(_)
             | Self::ReviewSuggestions(_)
@@ -115,6 +118,10 @@ impl Publication {
 }
 
 pub(super) struct PackPublication {
+    pub source_view: Option<(
+        uuid::Uuid,
+        crab_read::capsule_protocol::CapsuleRepositoryView,
+    )>,
     pub visibility_base: Option<(String, gix_hash::ObjectId)>,
     pub kind: Publication,
     /// Native Crab artifacts the pack's new pointers depend on.
@@ -122,6 +129,10 @@ pub(super) struct PackPublication {
 }
 
 struct ReceiveInput {
+    source_view: Option<(
+        uuid::Uuid,
+        crab_read::capsule_protocol::CapsuleRepositoryView,
+    )>,
     pack: Option<BufReader<std::fs::File>>,
     plan_id: Option<String>,
     publication: Publication,
@@ -214,6 +225,9 @@ pub(super) async fn run(
             Arc::clone(&directory),
             request,
             ReceiveInput {
+                source_view: principal
+                    .import_grant()
+                    .and_then(|grant| grant.source_view.clone()),
                 pack: Some(input),
                 plan_id: Some(plan_id),
                 publication: Publication::NativePush,
@@ -288,6 +302,7 @@ pub(crate) async fn publish_existing_objects(
         Arc::new(directory),
         request,
         ReceiveInput {
+            source_view: None,
             pack: None,
             plan_id: publication.plan_id(),
             publication,
@@ -412,6 +427,7 @@ pub(super) async fn publish_pack(
         Arc::new(directory),
         request,
         ReceiveInput {
+            source_view: publication.source_view,
             pack: Some(pack),
             plan_id: publication.kind.plan_id(),
             publication: publication.kind,
@@ -449,6 +465,20 @@ async fn run_request(
                 || edit.source.identity.placement_generation() != entry.identity.placement_generation())
     {
         return Err(ReceiveError::NotFound);
+    }
+    // Staging can outlive a catalog change. The freshly resolved destination
+    // must still belong to the source captured by this fork command.
+    if let Publication::ForkSync { source, .. } = &input.publication
+        && !entry
+            .fork_source(server)
+            .is_some_and(|upstream| upstream.id == source.id)
+    {
+        return Err(ReceiveError::NotFound);
+    }
+    if let Publication::FileCommand(file) = &input.publication
+        && file_command_committed(server, principal, &entry, &file.binding, &file.intended).await?
+    {
+        return Ok(vec![]);
     }
     let current = crate::app::membership(server, principal, &entry).await?;
     if !current.principal.can_write(entry.id) {
@@ -536,6 +566,7 @@ async fn run_request(
         )
         .chain(match &input.publication {
             Publication::NativePush
+            | Publication::FileCommand(_)
             | Publication::IssueBranch(_)
             | Publication::PullBranch(_)
             | Publication::ReviewSuggestions(_)
@@ -907,6 +938,7 @@ async fn publish_attempt(
     let (mut view, mut repository) = entry
         .open_capsule_repository(server, repository_options(server)?, cancel)
         .await?;
+    view.root().root().require_current_format()?;
     for _ in 0..2 {
         if request.updates.iter().all(|update| {
             view.ref_capsule_count(&update.name)
@@ -1231,6 +1263,12 @@ async fn publish_attempt(
         }
         Err(error) => return Err(error),
     };
+    let prepared = match &input.publication {
+        Publication::FileCommand(file) => prepared
+            .attach_literal_blobs(&file.literal_blobs)
+            .map_err(validate::map_error)?,
+        _ => prepared,
+    };
     // Prepared Crab content uploads with this capsule, before the pointers
     // that depend on it become visible.
     let prepared = match input.content {
@@ -1248,7 +1286,6 @@ async fn publish_attempt(
     let dependency_limits = dependency_limits();
     let pointers = prepared.plan().pointers();
     let source = match &input.publication {
-        _ if pointers.is_empty() => None,
         Publication::ForkSync { source, .. } => Some(Arc::clone(source)),
         Publication::PullRequest(pull) => pull.head_repository.clone(),
         Publication::BranchUpdate(update) => update.upstream.clone(),
@@ -1257,7 +1294,10 @@ async fn publish_attempt(
             None => None,
         },
     };
-    let artifacts = if let Some(source) = source {
+    let artifacts = if let Some((source_id, source_view)) = &input.source_view {
+        let source = source
+            .filter(|source| source.id == *source_id)
+            .ok_or(ReceiveError::NotFound)?;
         super::fork_lfs::copy(
             server,
             principal,
@@ -1272,6 +1312,7 @@ async fn publish_attempt(
             .upload_capsule_from_shared_source(
                 &view,
                 source.layout.repo_prefix(),
+                source_view,
                 dependency_limits,
                 cancel,
             )
@@ -1461,6 +1502,84 @@ async fn require_fresh_native_attempt(
     })))
 }
 
+fn matches_file_update(
+    update: &crab_git::receive_plan::RefUpdate,
+    intended: &crate::cells::repository::file_commands::Intended,
+) -> bool {
+    update.name == intended.reference
+        && update.old.map(|oid| oid.to_string()) == intended.old
+        && update.new.map(|oid| oid.to_string()).as_deref() == Some(intended.new.as_str())
+}
+
+async fn authorize_file_command(
+    server: &Server,
+    principal: &Principal,
+    entry: &Repository,
+    binding: &crate::cells::repository::file_commands::Binding,
+) -> Result<()> {
+    let fresh = server
+        .repositories
+        .by_id(binding.repository)
+        .ok_or(ReceiveError::NotFound)?;
+    let actor = principal.identity().ok_or(ReceiveError::Forbidden)?;
+    let catalog = server.catalog().ok_or(ReceiveError::NotFound)?;
+    let (document, _) = catalog
+        .load_snapshot()
+        .await
+        .map_err(crate::app::repository_access_error)?;
+    let placement = document
+        .repository_by_id(binding.repository)
+        .ok_or(ReceiveError::NotFound)?;
+    if entry.id != binding.repository
+        || fresh.ownership_epoch != binding.target.ownership_epoch
+        || fresh.identity.placement_generation() != binding.target.placement_generation
+        || placement.prefix != binding.target.prefix
+        || placement.ownership_epoch != binding.target.ownership_epoch
+        || placement.placement_generation != binding.target.placement_generation
+        || entry.config.prefix != fresh.config.prefix
+        || actor.issuer != binding.actor.issuer
+        || actor.subject != binding.actor.subject
+    {
+        return Err(ReceiveError::NotFound);
+    }
+    if !crate::app::membership(server, principal, &fresh)
+        .await?
+        .principal
+        .can_write(fresh.id)
+    {
+        return Err(ReceiveError::Forbidden);
+    }
+    if settings::load_lifecycle(server, &fresh).await?.archived {
+        return Err(ReceiveError::Archived);
+    }
+    Ok(())
+}
+
+pub(crate) async fn file_command_committed(
+    server: &Server,
+    principal: &Principal,
+    entry: &Repository,
+    binding: &crate::cells::repository::file_commands::Binding,
+    intended: &crate::cells::repository::file_commands::Intended,
+) -> Result<bool> {
+    authorize_file_command(server, principal, entry, binding).await?;
+    if binding.plan().map_err(crate::app::Error::Cell)? != intended.plan_id {
+        return Err(ReceiveError::Request(
+            "File-command plan differs from its original binding",
+        ));
+    }
+    let parse = |s: &str| {
+        gix_hash::ObjectId::from_hex(s.as_bytes())
+            .map_err(|_| ReceiveError::Request("Invalid frozen file-command OID"))
+    };
+    let update = crab_git::receive_plan::RefUpdate {
+        name: intended.reference.clone(),
+        old: intended.old.as_deref().map(parse).transpose()?,
+        new: Some(parse(&intended.new)?),
+    };
+    committed_plan(entry, &[update], &intended.plan_id).await
+}
+
 pub(super) async fn committed_plan(
     entry: &Repository,
     updates: &[crab_git::receive_plan::RefUpdate],
@@ -1530,6 +1649,16 @@ async fn commit_prepared(
         || mutation.updates.iter().any(|update| {
             update.name.starts_with("refs/heads/") || update.name.starts_with("refs/tags/")
         });
+    let related = match mutation.publication {
+        Publication::ForkSync { source, .. } => Some(source.as_ref()),
+        Publication::BranchUpdate(branch) => branch.upstream.as_deref(),
+        Publication::PullRequest(pull) => pull.head_repository.as_deref(),
+        Publication::PullBranch(edit) if edit.upstream.id != entry.id => {
+            Some(edit.upstream.as_ref())
+        }
+        Publication::PullBranch(edit) => Some(edit.source.as_ref()),
+        _ => None,
+    };
     // The policy and LFS leases nest this callback. Boxing it leaves room
     // for object-store I/O on a default debug worker stack.
     let commit = |cancel| {
@@ -1540,7 +1669,18 @@ async fn commit_prepared(
             .await
         })
     };
-    if checks_ruleset_policy {
+    if checks_ruleset_policy && let Some(related) = related {
+        // Visibility, ownership and related-source authorization can change
+        // independently. Hold both actual policy owners through the final check.
+        settings::with_related_ruleset_leases(
+            server,
+            settings::RulesetScope::Repository(entry),
+            settings::RulesetScope::Repository(related),
+            cancel,
+            commit,
+        )
+        .await
+    } else if checks_ruleset_policy {
         settings::with_ruleset_lease(
             server,
             settings::RulesetScope::Repository(entry),
@@ -1563,6 +1703,16 @@ async fn commit_authorized(
     cancel: &CancellationToken,
 ) -> Result<crab_remote::prepare::CapsuleCommitOutcome> {
     check_cancelled(cancel)?;
+    if let Publication::FileCommand(file) = mutation.publication {
+        authorize_file_command(server, principal, entry, &file.binding).await?;
+        if mutation.updates.len() != 1 || !matches_file_update(&mutation.updates[0], &file.intended)
+        {
+            return Err(ReceiveError::Request(
+                "File-command publication differs from its frozen update",
+            ));
+        }
+    }
+
     // Pack preparation can outlive a grant. Revalidate while the ref lease is
     // held so a permission downgrade cannot use an earlier request snapshot.
     let current = crate::app::membership(server, principal, entry).await?;
@@ -1750,7 +1900,10 @@ async fn commit_authorized(
         }
     }
     if let Some(plan) = plan_id
-        && matches!(mutation.publication, Publication::NativePush)
+        && matches!(
+            mutation.publication,
+            Publication::NativePush | Publication::FileCommand(_)
+        )
         && principal.import_grant().is_none()
         && principal.automation_credential().is_none()
     {

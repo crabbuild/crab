@@ -21,8 +21,12 @@ format. The crate has no network, filesystem, object-store, or runtime policy.
 - `pointer_read` — native reader session messages shared by the CLI helper and
   desktop sidecar. Range/chunk/cancel/close acknowledgements follow finished work;
   `Open.dehydrate_path` requests the CLI's worktree prefetch protection for a
-  verified dehydration read. Process ownership and reconstruction policy stay
-  with consumers.
+  verified dehydration read. Protocol 2 requires an explicit version and Git,
+  Crab or LFS authority before logical-size gates. Git readiness binds the exact
+  candidate SHA-1 and byte length; the same stream serves those immutable bytes.
+  Bounded classification batches reuse one captured catalog for local listings.
+  CLI and desktop must upgrade together; mismatched protocol replies are refused.
+  Process ownership and reconstruction policy stay with consumers.
 - `storage` — provider kinds, normalized bucket identity, and auth-issued
   path scopes.
 - `replication` — read-replica and active-active configuration contracts.

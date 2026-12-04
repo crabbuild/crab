@@ -86,7 +86,7 @@ pub(crate) async fn prepare_repository(
 }
 
 async fn wait_for_initializer_lease(config: &Config, node: &str) -> Result<()> {
-    let bucket = super::runtime::bucket(config)?;
+    let bucket = super::runtime::bucket(config, "crab-server")?;
     let ownership = cellar::ownership_store::BucketOwnership::new(
         bucket.clone(),
         bucket,

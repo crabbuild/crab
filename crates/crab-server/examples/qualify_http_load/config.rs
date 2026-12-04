@@ -1,5 +1,5 @@
 use std::{
-    collections::HashSet,
+    collections::{BTreeMap, HashSet},
     fs,
     path::{Path, PathBuf},
     str::FromStr,
@@ -11,7 +11,12 @@ use reqwest::header::{
 };
 use url::{Host, Url};
 
-use super::Error;
+use futures_util::StreamExt as _;
+use reqwest::Client;
+use serde::Deserialize;
+use uuid::Uuid;
+
+use super::{BodyError, Error, LoadMethod, REPOSITORY_HEADER, ResolvedTarget};
 
 const MAX_HEADERS: usize = 64;
 const MAX_HEADER_FILE_BYTES: u64 = 64 * 1024;
@@ -196,4 +201,118 @@ pub(super) fn load_mutation_template(path: &Path) -> Result<Arc<str>, Error> {
         ));
     }
     Ok(Arc::from(body))
+}
+
+#[derive(Deserialize)]
+struct RepositoryLookup {
+    repositories: Vec<RepositoryIdentity>,
+}
+
+#[derive(Deserialize)]
+struct RepositoryIdentity {
+    id: Uuid,
+    owner: String,
+    name: String,
+}
+
+pub(super) async fn resolve_mutations(
+    client: &Client,
+    targets: &mut [ResolvedTarget],
+    headers: &reqwest::header::HeaderMap,
+    max_bytes: u64,
+) -> Result<(), Error> {
+    let mut supplied = headers.get_all(REPOSITORY_HEADER).iter();
+    let expected = supplied
+        .next()
+        .map(|value| {
+            value
+                .to_str()
+                .ok()
+                .and_then(|value| value.parse::<Uuid>().ok())
+                .filter(|id| !id.is_nil())
+                .ok_or(Error::Configuration(
+                    "repository header must be one nonnil UUID",
+                ))
+        })
+        .transpose()?;
+    if supplied.next().is_some() {
+        return Err(Error::Configuration(
+            "repository header must not be duplicated",
+        ));
+    }
+    let mut resolved = BTreeMap::new();
+    for target in targets
+        .iter_mut()
+        .filter(|target| matches!(target.method, LoadMethod::Post))
+    {
+        let segments = target
+            .url
+            .path_segments()
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>();
+        let ["api", "repos", owner, name, action, ..] = segments.as_slice() else {
+            return Err(Error::Configuration(
+                "mutation requires a canonical repository API path",
+            ));
+        };
+        if owner.is_empty() || name.is_empty() || action.is_empty() {
+            return Err(Error::Configuration(
+                "mutation repository path is incomplete",
+            ));
+        }
+        let key = ((*owner).to_owned(), (*name).to_owned());
+        let id = if let Some(id) = resolved.get(&key) {
+            *id
+        } else {
+            let mut lookup = target.url.join("/api/repos").map_err(Error::Url)?;
+            lookup
+                .query_pairs_mut()
+                .append_pair("owner", owner)
+                .append_pair("name", name);
+            let response = client
+                .get(lookup.clone())
+                .send()
+                .await
+                .map_err(Error::Http)?
+                .error_for_status()
+                .map_err(Error::Http)?;
+            if response.url() != &lookup {
+                return Err(Error::Configuration("repository lookup must not redirect"));
+            }
+            let mut bytes = Vec::new();
+            let mut chunks = response.bytes_stream();
+            while let Some(chunk) = chunks.next().await {
+                let chunk =
+                    chunk.map_err(|source| Error::RepositoryBody(BodyError::Transport(source)))?;
+                if (bytes.len() as u64).saturating_add(chunk.len() as u64) > max_bytes {
+                    return Err(Error::RepositoryBody(BodyError::Limit));
+                }
+                bytes.extend_from_slice(&chunk);
+            }
+            let lookup: RepositoryLookup =
+                serde_json::from_slice(&bytes).map_err(Error::RepositoryJson)?;
+            let [repository] = lookup.repositories.as_slice() else {
+                return Err(Error::Configuration(
+                    "mutation repository did not resolve uniquely",
+                ));
+            };
+            if repository.id.is_nil() || repository.owner != *owner || repository.name != *name {
+                return Err(Error::Configuration(
+                    "mutation repository lookup does not match its path",
+                ));
+            }
+            resolved.insert(key, repository.id);
+            repository.id
+        };
+        if expected.is_some_and(|expected| expected != id) {
+            return Err(Error::Configuration(
+                "header file repository UUID does not match mutation target",
+            ));
+        }
+        // Resolve every target before any warmup or measured write. Keep the UUID
+        // fixed so route replacement fails at the server instead of retargeting.
+        target.repository = Some(id);
+    }
+    Ok(())
 }

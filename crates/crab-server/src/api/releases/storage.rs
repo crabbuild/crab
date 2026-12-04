@@ -50,6 +50,8 @@ pub(super) struct AssetReservation {
     pub name: String,
     pub content_type: String,
     pub uploader: Identity,
+    pub size: u64,
+    pub sha256: [u8; 32],
 }
 
 pub(super) enum AssetReservationOutcome {
@@ -265,6 +267,9 @@ pub(super) async fn reserve_asset(
         ReserveReleaseAssetOutcome::Attached(value) => {
             Ok(AssetReservationOutcome::Attached(from_release(*value)))
         }
+        ReserveReleaseAssetOutcome::Removed => Err(Error::ReleaseAssetRemoved),
+        ReserveReleaseAssetOutcome::Retired => Err(Error::ReleaseAssetRetired),
+        ReserveReleaseAssetOutcome::PublicationPending => Err(Error::ReleaseConflict),
         ReserveReleaseAssetOutcome::NotFound => Err(Error::ReleaseNotFound),
         ReserveReleaseAssetOutcome::Conflict => Err(Error::Conflict),
         ReserveReleaseAssetOutcome::NameConflict => Err(Error::ReleaseAssetConflict),
@@ -298,6 +303,9 @@ pub(super) async fn attach_asset(
             .await,
     )? {
         AttachReleaseAssetOutcome::Attached(value) => Ok(from_release(*value)),
+        AttachReleaseAssetOutcome::Removed => Err(Error::ReleaseAssetRemoved),
+        AttachReleaseAssetOutcome::Retired => Err(Error::ReleaseAssetRetired),
+        AttachReleaseAssetOutcome::PublicationPending => Err(Error::ReleaseConflict),
         AttachReleaseAssetOutcome::NotFound => Err(Error::ReleaseNotFound),
         AttachReleaseAssetOutcome::Conflict => Err(Error::Conflict),
         AttachReleaseAssetOutcome::NameConflict => Err(Error::ReleaseAssetConflict),
@@ -331,6 +339,7 @@ pub(super) async fn delete_asset(
             .await,
     )? {
         DeleteReleaseAssetOutcome::Deleted(value) => Ok(from_release(*value)),
+        DeleteReleaseAssetOutcome::PublicationPending => Err(Error::ReleaseConflict),
         DeleteReleaseAssetOutcome::NotFound => Err(Error::ReleaseAssetNotFound),
         DeleteReleaseAssetOutcome::Conflict => Err(Error::Conflict),
     }
@@ -344,6 +353,8 @@ fn to_reservation(value: &AssetReservation) -> Result<ReleaseAssetReservation> {
         name: value.name.clone(),
         content_type: value.content_type.clone(),
         uploader: crate::cells::repository::RepositoryAuthor::from(&value.uploader),
+        size: value.size,
+        sha256: value.sha256,
     })
 }
 
@@ -397,4 +408,32 @@ fn submission_id(value: &str) -> Result<[u8; 16]> {
     Uuid::parse_str(value)
         .map(Uuid::into_bytes)
         .map_err(|_| Error::Invalid("Submission ID must be a UUID"))
+}
+
+pub(super) struct AssetWorkspace {
+    pub release: Release,
+    pub pending: Option<Vec<crate::cells::repository::releases::asset_state::PendingAsset>>,
+}
+pub(super) async fn workspace(
+    server: &Server,
+    repo: &Repository,
+    selector: crate::cells::repository::releases::asset_state::Selector,
+) -> Result<Option<AssetWorkspace>> {
+    let routed = crate::app::repository_cell(server, repo)?;
+    crate::app::query_output(
+        routed
+            .client
+            .query::<crate::cells::repository::releases::asset_state::GetWorkspace>(
+                &routed.target,
+                None,
+                selector,
+            )
+            .await,
+    )
+    .map(|value| {
+        value.map(|value| AssetWorkspace {
+            release: from_release(value.release),
+            pending: value.pending,
+        })
+    })
 }

@@ -24,7 +24,7 @@ use url::Url;
 use uuid::Uuid;
 
 mod provider;
-pub(crate) use provider::{KEY_ONE, KEY_TWO, Provider, start_provider};
+pub(crate) use provider::{KEY_ONE, KEY_TWO, MetadataGate, Provider, start_provider};
 
 pub(crate) const TEST_SCIM_TOKEN: &str = "crab-fixture-user-provisioning-token-only";
 
@@ -57,6 +57,7 @@ pub(crate) fn rustfs_store(fixture: &str) -> Store {
 
 #[derive(Default)]
 struct TestAuthFiles {
+    unprepared_directory: bool,
     state_key: Option<std::path::PathBuf>,
     scim_token: Option<std::path::PathBuf>,
     download_url: Option<Url>,
@@ -159,7 +160,6 @@ impl Harness {
             .initialize(record.id)
             .await
             .unwrap();
-        catalog.mark_cell_ready(primary.id).await.unwrap();
         catalog.mark_cell_ready(record.id).await.unwrap();
         let repository = Repository::new(
             record.id,
@@ -190,6 +190,38 @@ impl Harness {
                 document.version,
                 repositories,
             ));
+    }
+
+    pub(crate) async fn drain_account_audit(&self) {
+        use crate::cells::{Address, directory::security_audit};
+        let cells = self.server.cells().unwrap();
+        cells.initialize(Address::Directory).await.unwrap();
+        cells
+            .command::<security_audit::Prepare>(
+                Address::Directory,
+                crate::app::mutation_identity().unwrap(),
+                (),
+            )
+            .await
+            .unwrap();
+        let auth = self.server.auth.as_ref().unwrap();
+        let mut acknowledged_in_sweep = 0;
+        let mut observed_boundary = false;
+        for _ in 0..100 {
+            let progress = auth.reconcile_account_audit(cells.as_ref()).await.unwrap();
+            assert_eq!(progress.failed, 0);
+            acknowledged_in_sweep += progress.acknowledged;
+            if progress.sweep_complete {
+                if observed_boundary && acknowledged_in_sweep == 0 {
+                    return;
+                }
+                // An existing cursor may start mid-sweep. Only a whole
+                // subsequently observed idle sweep proves this fixture drained.
+                observed_boundary = true;
+                acknowledged_in_sweep = 0;
+            }
+        }
+        panic!("account security audit fixture did not drain");
     }
 
     pub(crate) async fn initialize_directory(&self) {
@@ -232,6 +264,7 @@ impl Harness {
         cookie: &str,
         body: Value,
     ) -> reqwest::Response {
+        let issues_git_token = method == reqwest::Method::POST && path == "/api/git-token";
         let session = self.json("/api/session", cookie).await;
         let mut request = self
             .http
@@ -250,7 +283,13 @@ impl Harness {
         {
             request = request.header("x-crab-repository-id", repository.id.to_string());
         }
-        request.json(&body).send().await.unwrap()
+        let response = request.json(&body).send().await.unwrap();
+        if issues_git_token && response.status().is_success() {
+            // These router fixtures have no production audit reconciler. Tests
+            // for credential backpressure send the raw requests themselves.
+            self.drain_account_audit().await;
+        }
+        response
     }
 
     pub(crate) async fn local() -> Self {
@@ -261,9 +300,7 @@ impl Harness {
     }
 
     pub(crate) async fn new(confidential: bool) -> Self {
-        let harness = Self::new_unprepared(confidential).await;
-        harness.initialize_directory().await;
-        harness
+        Self::new_with_auth(confidential, false).await
     }
 
     pub(crate) async fn with_downloads(viewer: Url) -> Self {
@@ -294,7 +331,21 @@ impl Harness {
     }
 
     pub(crate) async fn new_unprepared(confidential: bool) -> Self {
-        Self::new_with_auth(confidential, false).await
+        let store = Store::new(Arc::new(object_store::memory::InMemory::new()));
+        Self::configured(
+            confidential,
+            false,
+            store,
+            "",
+            Some(TestAuthFiles {
+                unprepared_directory: true,
+                ..Default::default()
+            }),
+            None,
+            None,
+            None,
+        )
+        .await
     }
 
     pub(crate) async fn new_github() -> Self {
@@ -337,9 +388,21 @@ impl Harness {
         catalog_prefix: &str,
         github_actions: Option<TestGitHubActions>,
     ) -> Self {
+        Self::with_ci_key_store(
+            catalog_prefix,
+            github_actions,
+            Store::new(Arc::new(object_store::memory::InMemory::new())),
+        )
+        .await
+    }
+
+    pub(crate) async fn with_ci_key_store(
+        catalog_prefix: &str,
+        github_actions: Option<TestGitHubActions>,
+        store: Store,
+    ) -> Self {
         let file = tempfile::NamedTempFile::new().unwrap();
         std::fs::write(file.path(), [42_u8; 32]).unwrap();
-        let store = Store::new(Arc::new(object_store::memory::InMemory::new()));
         let harness = Self::configured(
             false,
             false,
@@ -355,6 +418,26 @@ impl Harness {
         )
         .await;
         harness.initialize_directory().await;
+        for frame in 0..100 {
+            let state = serde_json::to_value(
+                harness
+                    .server
+                    .auth
+                    .as_ref()
+                    .unwrap()
+                    .prepare_credentials()
+                    .await
+                    .unwrap(),
+            )
+            .unwrap();
+            if state["state"] == "ready" {
+                break;
+            }
+            assert!(
+                frame < 99,
+                "credential source fixture preparation did not finish"
+            );
+        }
         harness
     }
 
@@ -406,9 +489,12 @@ impl Harness {
     }
 
     pub(crate) async fn scim() -> Self {
+        Self::scim_with_store(Store::new(Arc::new(object_store::memory::InMemory::new()))).await
+    }
+
+    pub(crate) async fn scim_with_store(store: Store) -> Self {
         let file = tempfile::NamedTempFile::new().unwrap();
         std::fs::write(file.path(), format!("{TEST_SCIM_TOKEN}\n")).unwrap();
-        let store = Store::new(Arc::new(object_store::memory::InMemory::new()));
         let harness = Self::configured(
             false,
             false,
@@ -459,6 +545,9 @@ impl Harness {
         let download_url = auth_files
             .as_ref()
             .and_then(|files| files.download_url.clone());
+        let unprepared_directory = auth_files
+            .as_ref()
+            .is_some_and(|files| files.unprepared_directory);
         let auth = if let Some(auth_files) = auth_files {
             let auth_config = if github {
                 crate::OidcConfig {
@@ -487,7 +576,7 @@ impl Harness {
                     github: None,
                 }
             };
-            Some(Authentication::new(auth_config, &root).await.unwrap())
+            Some(Authentication::new(auth_config, &root).unwrap())
         } else {
             None
         };
@@ -568,6 +657,34 @@ impl Harness {
             .initialize(repository.id)
             .await
             .unwrap();
+        // Match the deployed catalog boundary before exposing the ready repository.
+        catalog.mark_cell_ready(repository.id).await.unwrap();
+        if let Some(auth) = &auth {
+            use crate::cells::{Address, directory::security_audit};
+            if !unprepared_directory {
+                cells.client.initialize(Address::Directory).await.unwrap();
+                cells
+                    .client
+                    .command::<security_audit::Prepare>(
+                        Address::Directory,
+                        crate::app::mutation_identity().unwrap(),
+                        (),
+                    )
+                    .await
+                    .unwrap();
+            }
+            for frame in 0..100 {
+                if serde_json::to_value(auth.prepare_account_audit().await.unwrap()).unwrap()["state"]
+                    == "ready"
+                {
+                    break;
+                }
+                assert!(
+                    frame < 99,
+                    "fresh authentication preparation did not finish"
+                );
+            }
+        }
         let server = Arc::new({
             let mut server = Server::for_test(
                 BTreeMap::from([(("team".into(), "private".into()), repository)]).into(),
@@ -729,6 +846,12 @@ impl Harness {
     }
 
     pub(crate) async fn login(&self) -> String {
+        let session = self.login_with_pending_account_audit().await;
+        self.drain_account_audit().await;
+        session
+    }
+
+    pub(crate) async fn login_with_pending_account_audit(&self) -> String {
         let (callback, cookie) = self.start_login().await;
         let response = self
             .http

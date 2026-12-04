@@ -60,6 +60,12 @@ pub enum AuthServerError {
         source: crab_git::walk::WalkError,
     },
 
+    #[error("native pointer intent inspection failed")]
+    PointerIntent(#[source] crab_git::pointer_intent::IntentError),
+
+    #[error("literal Git intent admission failed: {0}")]
+    LiteralAdmission(#[from] crab_git::pointer_intent::LiteralAdmissionError),
+
     #[error("Git visibility traversal task failed")]
     GitVisibilityJoin {
         #[source]
@@ -166,6 +172,9 @@ impl From<crab_metadata::error::MetadataError> for AuthServerError {
             | crab_metadata::error::MetadataError::RefHeadCacheCodec { .. }
             | crab_metadata::error::MetadataError::FileLookupLimit { .. }
             | crab_metadata::error::MetadataError::PlanAlreadyAttempted { .. }
+            | crab_metadata::error::MetadataError::RepositoryFormatUpgradeRequired {
+                ..
+            }
             | crab_metadata::error::MetadataError::RefJournalCommitUncertain { .. }) => {
                 Self::Io(io::Error::other(error))
             }
@@ -241,6 +250,9 @@ impl From<crab_read::ReadError> for AuthServerError {
                 | crab_metadata::error::MetadataError::RefHeadCacheRecord { .. }
                 | crab_metadata::error::MetadataError::RefHeadCacheCodec { .. }
                 | crab_metadata::error::MetadataError::FileLookupLimit { .. }
+                | crab_metadata::error::MetadataError::RepositoryFormatUpgradeRequired {
+                    ..
+                }
                 | crab_metadata::error::MetadataError::RefJournalCommitUncertain { .. }),
             ) => Self::from(source),
             crab_read::ReadError::Io(source) => Self::Io(source),
@@ -329,6 +341,36 @@ impl From<io::Error> for AuthServerError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn format_upgrade_error_survives_direct_and_read_boundaries() {
+        for through_read in [false, true] {
+            let source = crab_metadata::error::MetadataError::RepositoryFormatUpgradeRequired {
+                found: 1,
+                supported: 2,
+            };
+            let message = source.to_string();
+            let error = if through_read {
+                AuthServerError::from(crab_read::ReadError::Metadata(source))
+            } else {
+                AuthServerError::from(source)
+            };
+            assert!(matches!(&error, AuthServerError::Io(error)
+                if matches!(error.get_ref().and_then(|source| source.downcast_ref::<crab_metadata::error::MetadataError>()),
+                    Some(crab_metadata::error::MetadataError::RepositoryFormatUpgradeRequired { found: 1, supported: 2 }))));
+            let output = crate::output::render_json_result::<()>(
+                crate::output::HelperOutputPolicy::Receive,
+                Err(error),
+            );
+            assert_eq!(output.exit_code, 1);
+            assert!(
+                output
+                    .stderr
+                    .as_deref()
+                    .is_some_and(|text| text.contains(&message))
+            );
+        }
+    }
 
     #[tokio::test]
     async fn capsule_decoder_errors_retain_sources_at_receive_boundaries() {

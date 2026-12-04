@@ -1,6 +1,6 @@
-use std::fmt;
 use std::sync::Arc;
 use std::time::Duration;
+use std::{fmt, future::Future, pin::Pin};
 
 use async_trait::async_trait;
 use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, ETAG, HeaderName, IF_MATCH, RETRY_AFTER};
@@ -1549,9 +1549,14 @@ impl<T> ApiValue<T> {
     }
 }
 
-#[async_trait]
 trait ApiTransport: Send + Sync {
-    async fn send(&self, request: ApiRequest) -> ManagedApiResult<ApiHttpResponse>;
+    fn send<'life0, 'async_trait>(
+        &'life0 self,
+        request: ApiRequest,
+    ) -> Pin<Box<dyn Future<Output = ManagedApiResult<ApiHttpResponse>> + Send + 'async_trait>>
+    where
+        'life0: 'async_trait,
+        Self: 'async_trait;
 }
 
 struct ReqwestApiTransport {

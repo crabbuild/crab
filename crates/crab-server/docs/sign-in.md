@@ -2,10 +2,21 @@
 
 Team deployments use a provider-neutral authorization-code client with Proof Key
 for Code Exchange (PKCE) and the S256 challenge method. The default `oidc`
-provider discovers metadata and signing keys; the `github` provider uses
+provider discovers metadata and signing keys on login requests; auth construction
+performs no provider network requests. A bounded single-flight initialization
+retains login redirect/capability metadata for the process. Errors and cancelled
+initialization do not poison later attempts. The `github` provider uses
 GitHub's OAuth endpoints and performs the code exchange and user lookup on the
 server. The browser only receives the Crab session cookie. Neither mode stores
 passwords or uses email as the authorization identifier.
+
+Startup and storage readiness are independent of provider availability. With
+the same storage root and state key, a restart can retain valid durable sessions
+and continue stored SCIM and audit work. A new sign-in and a provider logout
+token still require live, verified provider metadata and signing keys. The
+browser offers registration only after verified metadata is available. A direct
+registration request initializes it before checking support. Verify a normal
+sign-in separately, including on first enrollment.
 
 ## Configure the identity provider
 
@@ -323,13 +334,18 @@ After a repository has a branch, native Git cannot create, update, or delete a p
 
 The sign-in callback verifies state, PKCE, nonce, signature, issuer, audience,
 authorized party, expiry, issuance time, and an access-token hash when supplied.
-It reloads provider keys after signature failure to handle rotation. Login flow
+It fetches fresh discovery metadata and signing keys on every callback, even
+when login redirect metadata is initialized, so rotation needs no process restart.
+Back-channel logout independently verifies fresh metadata/JWKS before any replay
+or generation-fence effect. Neither path accepts stale signing keys. Login flow
 consumption uses object-store compare-and-swap, so a callback can land on any
 replica and only one replay can exchange the code.
 
 Identity requests reject redirects, time out after 10 seconds, and cap responses
 at 1 MiB. Login transactions expire after 10 minutes. Each process admits eight
-simultaneous callbacks. Sessions and Git-token records use the shared storage
+simultaneous OIDC login/callback operations. Cold login metadata, including
+waiting for another initializer, has a twenty-second total budget; failed or
+cancelled work releases its admission. Sessions and Git-token records use the shared storage
 root rather than pod memory.
 
 Session cookies use `HttpOnly` and `SameSite=Lax`. HTTPS deployments also use `Secure` and the `__Host-` prefix. OIDC sessions expire at the earlier of ID-token expiry or eight hours; GitHub sessions expire after eight hours. The server does not retain refresh tokens or GitHub access tokens.
@@ -338,24 +354,27 @@ Concurrent session checks may share a batch whose durable reads begin after
 every participant joins. Requests arriving after dispatch start fresh checks.
 The bounded pending registry releases unfinished work when its last caller leaves.
 
-Restarting or replacing a replica preserves sessions and current-format Git
-tokens. Git-token format 2 requires the immutable repository UUID. Older tokens
-are rejected and must be revoked/reissued; there is no name-only reader or
-conversion. Upgrade all serving replicas together so an older replica cannot
-continue accepting retired credentials. Browser sessions retain their existing
-format. Revoking all Git tokens remains available even when an old token cannot
-be decoded. Logout
-requires the canonical `Origin` and the session's cross-site request forgery
-(CSRF) token. It removes the durable session, invalidating subsequent browser
-and Git-token authentication on every replica, but does not sign the account
-out of the identity provider. Scope the one-day object-store lifecycle rules
-to the short-lived paths in the [operations runbook](../deploy/operations.md#manage-membership-and-sessions).
-The broader `.crab/http-server/v1/auth/` prefix also contains the persistent
-SCIM user and group directory.
-Logout Token replay records under `.crab/http-server/v1/logout-replays/` live
-outside that lifecycle prefix. Retain them through their signed expiry and clean
-them with an expiry-aware operator job. Identity-index markers and stored session
-fields are mandatory; unindexed or older session records require sign-in again.
+Restarting against the same prepared root/configuration does not depend on the
+IdP being reachable. Durable session/Git checks and SCIM offboarding continue
+without provider requests; unavailable storage or mismatched authority still
+denies credentials. This is not offline new sign-in: new enrollment/callbacks
+and unverified logout tokens require a live provider. Service/storage readiness
+is separate from provider availability; verify a real sign-in before first
+production enrollment or after changing provider configuration.
+
+Registration capability is advertised only after verified login metadata is
+initialized in this process; unknown means it is not currently offered. A direct
+registration request performs initialization before checking the provider's
+advertised create prompt. Session responses never perform provider discovery.
+
+Restarting with the prepared root preserves valid sessions and Git tokens.
+Serving expects static session format 2, identity marker format 2 and Git-token
+format 3. Coordinate writer shutdown and use the explicit preparation below.
+Log out with the canonical Origin and CSRF token. Logout fences the browser
+session and its derived Git credentials. Account credentials retain their own
+revision and revocation policy. Retain session and Git-child audit sources
+through exact acknowledgement and cleanup, following the
+[operations runbook](../deploy/operations.md#manage-membership-and-sessions).
 
 Register the provider's Back-Channel Logout URI as
 `https://git.example.com/auth/backchannel-logout` with
@@ -390,7 +409,241 @@ Verification reads the current account state alongside the durable session and
 its marker. Sessions and derived Git tokens issued before a change in account
 revision stay invalid after reactivation. See [the operations runbook](../deploy/operations.md#manage-membership-and-sessions).
 
-`GET /api/session` returns the current account and CSRF token to the same-origin frontend. Anonymous repository APIs return HTTP 401. No cloud credential reaches the browser.
+`GET /api/session` returns the current account, CSRF token and opaque `sign_in_id`
+to the authenticated browser itself. Anonymous, local and credential-only
+principals receive a null sign-in ID. Draft ownership remains account-bound. Anonymous repository APIs return HTTP 401. No cloud credential reaches the browser.
+
+## Exact PAT/S3 request recovery
+
+`PersonalTokenCreateRequest` retains `name`, `scopes`, `expires_in_days` and adds
+required `request_id` and `expected_sign_in_id`. `S3KeyCreateRequest` uses `scope`
+(`read`/`write`) instead of `scopes`. Name trimming, default30-day lifetime and
+normalized sorted PAT scopes bind the request digest. Altered canonical input
+conflicts at the same opaque credential UUID. Existing PAT/S3 credential spelling
+is unchanged; credential IDs and client request IDs are separate values.
+
+Each family exposes `POST /api/FAMILY/requests/status` and `/requests/cancel`
+with the exact original CreateRequest. They return
+`{request_id,credential_id,state}` where state is `absent`, `pending`, `active`,
+`revoked` or `cancelled`. Current browser/CSRF proof authenticates the caller; a
+later sign-in of the same account may inspect/cancel the old body. It cannot
+become its original issuer or retrieve a secret. Only an absent first issuance
+requires the frozen expected sign-in to equal the currently verified sign-in.
+Creation returns `issued` with the ephemeral credential or `existing` with
+non-secret request status. No route resumes Pending or reconstructs a lost secret.
+Status POST validates material/index bindings and can permanently retire an
+already-expired or account-fenced credential through the existing maintenance
+CAS/outbox. It returns the persisted outcome without waiting for sink delivery;
+that old credential state does not invalidate the caller's current sign-in.
+A missing/mismatched Active index membership is an integrity failure, not usable
+Active status. Missing inventory is distinct from a complete `ready` inventory.
+Read-only PAT inventory returns `{state:"ready",items,pending}`; S3 inventory
+returns `{state:"ready",enabled,endpoint,region,keys,pending}` and remains readable
+with the listener off. Pending summaries expose only the indexed credential ID,
+name, scope, real admission time and expiry. Exact-ID DELETE lets a later sign-in
+of the same account cancel or revoke a reservation after its request journal was
+lost. It never retrieves a secret or guarantees activation did not win first.
+Status POST and bounded discovery also cancel irreversibly account-fenced or
+expired Pending admissions. These never-issued terminals record the real denial
+cause without inventing a browser actor or audit event; browser logout alone does
+not retire them. Permanent browser cancellation tombstones retain their exact
+existing wire shape. Index/material cleanup may immediately release never-issued
+terminals, while Active revocations still require exact event acknowledgements.
+Listing itself makes no writes and cannot find a delayed request before index
+admission; that request consumes no slot and cannot grant before reservation.
+
+`GET/POST /internal/accounts/credentials` and private
+`accounts credential-status` / `accounts prepare-credentials` own explicit
+format2 conversion and readiness. The CID primary is sole lifecycle authority;
+its immutable material is bounded8KiB, primary128KiB and index32KiB/50 IDs.
+Issued and reserved future revoke deltas commit with source CASes, never after
+the effect. Only exact event-ID/digest/nonzero-sequence ACK permits removal.
+Terminal primary/tombstones are permanent. Index generation and monotonic
+revision fence recreation and empty-index ABA. Fresh requests check primary,
+material binding, current index membership/generation and account revision.
+These fences do not cancel already-admitted work atomically.
+
+## Private account security events
+
+`POST /internal/security-audit` explicitly prepares the version1 Directory sink;
+`GET` reports missing/ready and the highest recorded sequence. It does not change
+the base Directory format or reconstruct earlier events.
+
+`GET/POST /internal/accounts/security-audit` inspects/prepares AccountV3 plus
+MarkerV2/static session2/Git token3, provider ReplayV2 and FlowV2.
+Preparation is private, bounded and resumable after draining old writers. Only
+preparation decodes the legacy shape; opaque legacy identities remain unbound
+without an outbox until a future qualified CAS verifies the key and binds them.
+
+The account CAS stores at most four compact deltas: one pending positive change
+and reserved operator-suspension, managed-inactivity and identity-session fence
+changes. The last uses a separate private session generation, preserving PAT/S3
+account revision policy and AccountState equality.
+Same-activity SCIM version advancement preserves the existing managed proof and
+adds no lifecycle event. AccountState remains the credential authority projection;
+audit metadata does not participate in equality or credential verification.
+Operator attribution uses only the verified management client-certificate SHA256;
+provisioning attribution refers to the event target's authenticated issuer.
+
+The envelope's typed `source` is `account`, `identity_sessions`, `session`,
+`personal_token`, `s3_key`, `flow`, `scim_user` or `deploy_token`.
+Delta revisions belong respectively to account lifecycle, identity-session
+generation, sign-in marker authority, individual credential authority, or Flow
+claim transitions; each
+is independent of the sink's recorded sequence.
+JSON and CSV exports include this source. The sink permanently binds opaque event
+UUID + canonical typed-body digest to a recorded sequence. Source removal requires exact UUID/digest acknowledgement in
+an ETag CAS. Reply loss reuses the original sink sequence. Background reconciliation shares a 16-visit frame. Account, Session and SCIM
+receive up to three visits each, PAT, S3 and Flow up to two each, and one
+Repository Cell receives one pending-event attempt. Failures advance the cursor.
+`POST /internal/accounts/security-audit/reconcile` attempts a bounded frame.
+One frame does not certify that all events have been delivered.
+
+`POST /internal/security-audit/export` accepts `{filter:{target:null|{issuer,subject}},
+continuation:null|{filter,through,after}}`. Each continuation binds the exact filter
+and captured upper sequence. A native page scans at most12 rows and512KiB; selective
+filters may yield empty entries with an advancing continuation. CLI
+`cells export-security-audit [--issuer ISSUER --subject SUBJECT] [--csv]` follows all
+pages, streaming JSON or formula-protected CSV. Both routes remain private management;
+organization owners receive no global-account audit access.
+
+### Durable personal-token and S3-key preparation
+
+After the account/session preparation below, stop old authentication writers,
+back up the whole object root and external state key, then run
+`accounts prepare-credentials` through private mTLS management. Inspect with
+`accounts credential-status`. The existing `auth.state_key_file` must be durable
+and identical on every replica; preparation pins its derivation key. Key mismatch
+blocks request-based credential operations rather than creating a new namespace.
+Loopback browser sign-in without a state key remains available; durable PAT/S3
+issuance requires the key and completed preparation.
+
+Preparation preserves format1 credential IDs, PAT digests, S3 salts, scope,
+expiry and account revision without historical issue events. Already expired or
+account-fenced records retain an explicit denied baseline, with no invented
+revoker/time/event. Ambiguous unindexed material or more than50 currently valid
+legacy credentials stops with a private family/credential-ID diagnosis. Review or
+revoke those exact legacy records explicitly; preparation never repairs a grant
+from a missing index. Restart resumes admitted conversion. Rollback restores the
+whole previous root, state key and binary together; serving has no legacy reader.
+
+PAT/S3 issuance now requires a request UUID and original `expected_sign_in_id`.
+Only the acknowledged first invocation can receive its in-memory secret.
+Duplicates and exact status/cancel return non-secret state; a lost secret requires
+explicit cancellation/revocation followed by a new request UUID. The account's
+complete inventory has at most50 reserved credentials per family, enforced by one
+CAS index. Its read-only inventory separates issued credentials from indexed
+Pending admissions, including their real request time, scope and expiry. A later
+sign-in of the same account can cancel or revoke a listed credential by ID without
+its lost request checkpoint. Activation can win that race, so this fences the
+credential rather than promising it was never issued. S3 inventory and negative
+recovery remain available with its listener off; new S3 issuance remains disabled.
+A missing index is reported as `missing`, not an empty complete list.
+Permanent terminal request records fence delayed writes; they have no TTL.
+Retain credential authorities/material/indexes until their exact audit ACK and
+canonical cleanup permit release. Ordinary browser logout leaves already-issued
+PAT/S3 credentials valid; account revision changes and explicit revoke deny them.
+Status and discovery cancel Pending admissions only after actual credential expiry
+or an irreversible account fence, without fabricated issue/revoke events or browser
+attribution. Such never-issued terminals may release reservations immediately;
+Active revocations retain material/reservations until exact audit acknowledgement.
+A Pending request not yet indexed consumes no inventory slot and cannot grant;
+listing cannot cancel an unobserved delayed POST whose original request was lost.
+
+### Account security audit preparation
+
+Update all peers together and stop old authentication writers before this persistent-format upgrade. Remove
+TTL rules for sessions, identity markers and Git children first; retain them until
+exact audit acknowledgement and cleanup. Initialize/migrate
+Directory, then run `cells prepare-security-audit` and
+`accounts prepare-security-audit` through private mTLS management. The latter
+converts legacy account objects in restartable eight-record frames, preserving
+revision and independent operator/managed holds. It creates no historical events
+and cannot recover qualified identities from old hashed keys. Such records remain
+unbound until a future qualified mutation binds the same object. Serving reads
+accept only AccountV3, MarkerV2 and the new static session/Git formats; they do
+not migrate legacy records. New session/Git issuance and provider logout effects
+require completed source preparation. The same command explicitly prepares sessions, Git
+children, provider replay records and FlowV2 attempts in bounded resumable frames.
+This upgrade retires outstanding legacy login attempts without historical events;
+users start a fresh sign-in. Existing prepared sessions remain unchanged. Remove
+bucket lifecycle expiry from `flows/` before enabling the new producer. Claimed
+attempts discard their persisted nonce/verifier; terminal source/outbox records
+remain until exact acknowledgement and canonical cleanup. No state key is added
+to the existing loopback browser-login contract. Preparation
+retains valid old parent/marker authority and does not reactivate orphan children.
+
+Operator hold and managed lifecycle changes retain compact security events in the
+same account CAS as the credential fence. Background reconciliation publishes them
+to the explicitly prepared Directory sink. A negative change succeeds even during
+an audit outage; a positive change waits while earlier events remain pending.
+Private mutation replies distinguish committed `state` from `audit_delivery`.
+Run `accounts security-audit-status`, `accounts reconcile-security-audit` (one
+bounded frame), or `cells security-audit-status` to inspect preparation/delivery.
+`cells export-security-audit` streams every page as JSON; `--csv` protects formula
+cells, and paired `--issuer`/`--subject` flags filter an exact qualified target.
+The export captures a recorded-sequence bound, so later outbox deliveries belong
+to a subsequent export. The scope covers account changes, session activation/revocation, Git issuance and
+batch fences, and identity-session fences from verified provider logout.
+Git issuance records the exact repository UUID/access/close-issue scope, using
+opaque credential/sign-in IDs. PAT/S3 issue and revoke events use their own
+credential authority revisions. Admitted browser-bound login attempts record a
+single known pre-admission rejection, with configured issuer, an opaque attempt ID
+and fixed stage/outcome only. Unknown/unbound/replayed callbacks have bounded
+counter telemetry, never an invented claimed identity. Once session admission
+begins, an interrupted result is not reported as rejection. Repository deploy-token
+issue/revoke events commit with their native ledger and identify the repository
+UUID and actual browser sign-in, without an account target. Provider/process qualification of the
+new credential formats is still required. For authenticated native/team/container
+installs, run both commands before public ingress and run `team-preflight` to
+verify sink/source readiness. Container entrypoint does not migrate authentication
+state automatically; local-trust containers have no human credential preparation.
+
+Deploy-token audit uses native ledger format2. Stop old writers and retain the
+whole root before preparing each existing live or deleted Repository Cell:
+
+```sh
+crab-server --config server.toml cells deploy-audit-status --repository REPOSITORY_UUID
+crab-server --config server.toml cells prepare-deploy-audit --repository REPOSITORY_UUID
+```
+
+Prepare the shared security-audit sink first. Conversion preserves token IDs,
+digests, versions and expiry and creates no historical events. Ordinary serving
+requires prepared state; a new Repository Cell initializes the empty format.
+Issuance reserves one future revoke event/revision per grant within64 total
+outbox-plus-grant slots and128KiB. Pending delivery can backpressure issuance;
+revocation uses its reservation without waiting for the sink. Acknowledgement
+removes only the exact event ID/digest after a nonzero native sequence reply.
+
+The existing background/private reconciliation shares a16-visit frame:
+Account, Session and SCIM each receive up to three visits; PAT, S3 and Flow each
+receive up to two; one Repository Cell gets one pending-event attempt. Failures rotate too. Repository delivery stays
+active with authentication disabled and includes deleted/personal-fork tombstones;
+restore-window expiry is not physical purge. Fleet sweep latency and capacity
+remain unqualified. Focused RustFS process smoke passed. Fleet qualification remains open.
+### SCIM desired User deletion audit
+
+SCIM Snapshot format2 commits one deletion delta with the false-to-true desired
+User tombstone, including an already-inactive User. Its qualified private target,
+resource UUID and deleted resource version are attributed to provisioning; this
+adds no account activity transition. Stale If-Match and duplicate 404 behavior is
+unchanged. Every undeleted User reserves a future deletion event and version, retaining
+queued requirements and actor/proof checkpoint space until the admitted work
+finishes; recreating the same resource UUID waits for the previous exact audit ACK.
+
+Stop old provisioning writers and back up the whole root plus external keys,
+then run `provisioning status` and `provisioning prepare` through private mTLS
+management before enabling format-2 writers. `team-preflight` requires this issuer
+readiness when `auth.scim_token_file` is configured; a fresh empty issuer is Ready
+without creating source state. Preparation alone reads format 1,
+preserves captured work, consent, counters and evidence, and adds empty audit
+slots without historical events. Unreservable source bytes or resource versions
+require operator review; serving does not decode the old format.
+
+Delivery is independent of projection settlement. Exact event-ID/digest/nonzero
+sequence ACK clears only delivery metadata by Snapshot ETag CAS, without spending
+provisioning or resource revisions. The ordinary Snapshot revision counter remains
+finite; this change does not remove its existing exhaustion boundary. Focused RustFS process smoke passed. Coordinated provider acceptance remains open.
 
 ## Provision users with SCIM
 
@@ -430,8 +683,8 @@ A successful deactivation applies to the next browser or user Git
 authorization. Reactivation requires a fresh sign-in and a new Git token.
 Independent operator holds remain in effect after SCIM reactivation.
 Disabling the SCIM endpoint preserves previously recorded provider holds. A
-transient failure can happen after the change is recorded. The next User
-request reconciles any such change before answering. After an uncertain
+transient failure can happen after the change is recorded. The persisted worker
+continues captured work without another provider request. After an uncertain
 create, look up the exact `externalId` before retrying. After an uncertain
 update, read the User and use its current ETag. For the protocol contract see
 [SCIM Protocol (RFC 7644)](https://www.rfc-editor.org/rfc/rfc7644.html).
@@ -455,24 +708,69 @@ patch accepts roster replacement, additions, and removal by
 within 8 MiB, 1,000 users per group, and 32 teams linked to a group. Direct
 user members are supported. [SCIM Group schema](https://www.rfc-editor.org/rfc/rfc7643.html#section-4.2)
 
-In **Organization → Teams → Settings → Identity provider group**, an
-organization owner can enter the SCIM Group ID and link it. Linking replaces
-the team's direct roster with the group's users who already belong to the
-organization. Synced users receive the team Member role and the team's
-existing repository grants. Manual roster edits are disabled while a group
-owns the team. Use **Clear roster and unlink** to remove the synced grants
-and resume manual management.
+In **Organization → Teams → Settings → Identity provider group**, a current
+organization owner chooses a SCIM Group ID and an explicit enrollment policy.
+`existing_members` replaces the team's direct roster using current organization
+members only. `enroll_members` also admits eligible provider-managed users as
+organization Members; it never grants Owner. Manual membership and removal holds
+remain independent. Organizations and native teams are still created manually.
+Manual roster edits are disabled while the group owns the team.
 
-A successful group update or deletion commits the roster changes on each
-linked team before returning. The next repository access check uses the new
-roster, including for previously issued user Git tokens. If an update is
-interrupted, the next group request resumes the saved projection. Deleting a
-group empties its synced rosters and retains the link until the organization
-owner unlinks it. An organization invitation is still required for a new
-member. After accepting an invitation, resync the group to grant team access.
-Unlink managed teams before moving the deployment to a different OIDC issuer.
-Live provider qualification and automatic organization invitations remain
-open. [GitHub team sync](https://docs.github.com/en/enterprise-cloud@latest/admin/managing-iam/provisioning-user-accounts-with-scim/managing-team-memberships-with-identity-provider-groups)
+Link/unlink requests carry an immutable `request_id`, original team `version`,
+and `change`. An unlink captures the exact current `generation`. The permanent
+native request receipt binds the organization, actor and body; retries reuse the
+original request even after current permissions or refs change. A fresh consent
+captures the owner's verified session account revision and native incarnation.
+Generic errors retain uncertain input. Only an exact `applied` or `no_effect`
+outcome completes that intent.
+
+SCIM success acknowledges completion of the captured work, not merely a desired
+Group ETag. Large or interrupted changes return pending/error until bounded
+native frames and catalog Finish complete. A fair persisted worker resumes work
+without another IdP request and continues even when the SCIM endpoint is disabled.
+Deleting a group retires its exact linked generations; recreating a provider group
+does not revive earlier consent. Unlink managed teams before changing OIDC issuer.
+Global user deactivation immediately fences credentials; managed-source retirement
+can preserve membership supplied manually or by another source. Native Finalize
+is the authority commit for membership removal.
+
+### Membership source foundation
+
+The native and catalog foundation now distinguishes manual membership, managed
+generations, and explicit removal holds. It journals bounded projection frames,
+recovers their exact native decisions, and attributes direct-grant/fork retirement
+to the provisioning source. Current explicit outside grants survive first enrollment;
+manual members, owners and members with another source survive source retirement.
+Human removal holds block automatic re-enrollment. Eligible managed re-enrollment
+never restores archived prior-incarnation access.
+
+Explicit owner enrollment, issuer preparation and durable continuation are
+implemented in the current development path. The 72 affected native/HTTP checks
+and isolated RustFS Auth/Catalog/issuer component check passed. UI typecheck,
+8 unit tests, 9 focused browser tests and production build also passed.
+Coordinated Kubernetes and external identity-provider outage qualification remain open.
+
+Private source preparation is available through:
+
+```sh
+crab-server --config server.toml cells organization-membership-status \
+  --organization ORGANIZATION_UUID --actor CURRENT_OWNER_ACTOR_UUID
+crab-server --config server.toml cells prepare-organization-membership \
+  --organization ORGANIZATION_UUID --actor CURRENT_OWNER_ACTOR_UUID
+```
+
+Prepare teams first and coordinate peers with all old writers stopped. The returned
+`native` state describes backfill; `admitted` is true only after native Ready and
+exact pending catalog recovery both finish. Existing frozen human departures and
+accepted rejoin operations survive preparation. Prepare the issuer separately with `crab-server --config server.toml provisioning
+prepare`; `provisioning status` reports readiness and unresolved legacy review.
+The private mTLS `/internal/provisioning` owner backs up exact old directory/group
+bytes before conversion. Old peers must remain stopped throughout preparation.
+Uncommitted legacy owner intents without an original incarnation remain explicit
+review items; `provisioning seal` binds the exact group, organization, team,
+generation and digest and records no execution. It never fabricates consent or
+restores old grants. These commands alone do not qualify a release.
+See [the native preparation contract](../CELLAR.md#membership-source-preparation).
 
 ## SSO and repository access
 
@@ -528,9 +826,9 @@ its optional ID-token claim. Configure the provider to actually include the clai
 
 Missing groups grant no group access. Malformed or oversized membership lists
 fail sign-in; distributed or overage claims grant no group access, and Crab never follows their
-supplied URLs. No automatic member, organization or native-team provisioning is
-performed. Assignee/reviewer candidate lists still use the explicit individual
-repository roster. The deployment currently has one configured identity issuer.
+supplied URLs. Login group claims do not create organizations or teams. SCIM
+enrollment requires separate owner consent. Assignee and reviewer candidates
+continue to use the individual repository roster. A deployment has one issuer.
 
 ACL edits apply at the next authorization check, including existing Git tokens.
 IdP membership in an established session is a signed snapshot: sessions carrying

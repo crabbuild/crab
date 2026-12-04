@@ -417,6 +417,71 @@ impl PointerCatalogLookup {
         Ok(catalog)
     }
 
+    /// Enumerate literal intent without materializing native file or payload recipes.
+    pub async fn all_literals(&self, store: &Store) -> Result<BTreeMap<String, u64>> {
+        let mut work = self.work();
+        let mut keys = BTreeSet::new();
+        if let Some(source) = &self.checkpoint {
+            source.open(store, &mut work).await?;
+            for (key, _) in source
+                .pages
+                .scan(
+                    store,
+                    source.root(Kind::CatalogLiterals)?,
+                    Kind::CatalogLiterals,
+                    &mut work,
+                )
+                .await?
+            {
+                keys.insert(blob_hex(&key)?);
+            }
+        }
+        for (index, source) in self.runs.iter().enumerate() {
+            for key in source
+                .literal_keys(store, &self.cache, index + 1, &self.ranks, &mut work)
+                .await?
+            {
+                keys.insert(blob_hex(&key)?);
+            }
+        }
+        self.literals_with_work(store, &keys.into_iter().collect::<Vec<_>>(), &mut work)
+            .await
+    }
+
+    /// Select immutable literal-blob evidence from the captured checkpoint and deltas.
+    pub async fn literals(&self, store: &Store, oids: &[String]) -> Result<BTreeMap<String, u64>> {
+        self.literals_with_work(store, oids, &mut self.work()).await
+    }
+
+    async fn literals_with_work(
+        &self,
+        store: &Store,
+        oids: &[String],
+        work: &mut PageWork,
+    ) -> Result<BTreeMap<String, u64>> {
+        work.admit_bytes((oids.len() as u64).saturating_mul(QUERY_KEY_BYTES))?;
+        let requested = oids
+            .iter()
+            .map(|oid| Ok((oid.clone(), blob_key(oid)?.to_vec())))
+            .collect::<Result<BTreeMap<_, _>>>()?;
+        let keys = requested.values().cloned().collect::<Vec<_>>();
+        let rows = self.rows(store, Kind::CatalogLiterals, &keys, work).await?;
+        let mut output = BTreeMap::new();
+        for ((oid, _), values) in requested.into_iter().zip(rows) {
+            for value in values {
+                let size = literal_size(&value.bytes)?;
+                verify_identity(&value, Kind::CatalogLiterals, &value.bytes)?;
+                if output
+                    .insert(oid.clone(), size)
+                    .is_some_and(|previous| previous != size)
+                {
+                    return Err(corrupt("literal blob has conflicting sizes"));
+                }
+            }
+        }
+        Ok(output)
+    }
+
     /// Select the lowest-xorb placement for each requested chunk and its xorb closure.
     ///
     /// The selected xorb's ordered recipe must agree with the reverse index.

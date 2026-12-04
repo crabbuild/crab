@@ -1,4 +1,7 @@
-@import "tailwindcss";
+/* Keep generated utilities inside the inputs verified before server embedding. */
+@import "tailwindcss" source(none);
+@source "..";
+@source "../../index.html";
 @import "tw-animate-css";
 @import "@fontsource-variable/geist";
 @import "@fontsource-variable/geist-mono";
@@ -2552,73 +2555,40 @@ html:has(.change-workspace-full) {
 .pull-review-cta:hover:not(:disabled) {
   background: color-mix(in srgb, var(--success) 88%, var(--foreground));
 }
-.pull-state,
-.pull-context-state {
-  display: inline-flex;
-  align-items: center;
-  gap: --spacing(1.5);
-  padding: --spacing(1.5) --spacing(3);
-  color: var(--primary-foreground);
-  border-radius: var(--radius-full);
-  font-weight: 600;
-  flex: 0 0 auto;
-}
-.pull-context-state {
-  padding: 2px --spacing(2);
-  font-size: var(--text-xs);
-  gap: --spacing(1);
-}
-.pull-state.open,
-.pull-context-state.open {
-  background: var(--success);
-}
-.pull-state.draft,
-.pull-context-state.draft {
-  background: var(--muted-foreground);
-}
-.pull-state.closed,
-.pull-context-state.closed {
-  background: var(--destructive);
-}
-.pull-state.merged,
-.pull-context-state.merged {
-  background: var(--done);
-}
 .pull-tabs {
   display: flex;
+  flex-wrap: wrap;
   gap: --spacing(1);
   margin-bottom: --spacing(5);
-  overflow-x: auto;
-  overflow-y: hidden;
-  border-bottom: 1px solid var(--border);
+  padding: --spacing(1);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  background: var(--muted);
 }
 .pull-tabs a {
-  position: relative;
   display: inline-flex;
+  min-height: 36px;
   align-items: center;
-  gap: 7px;
-  padding: --spacing(2.5) --spacing(3.5);
+  gap: --spacing(2);
+  border: 1px solid transparent;
+  border-radius: var(--radius-md);
+  padding: --spacing(1.5) --spacing(3);
   color: var(--muted-foreground);
-  border-radius: var(--radius-sm) var(--radius-sm) 0 0;
+  font-size: var(--text-sm);
 }
-.pull-tabs a:hover {
-  background: var(--muted);
+.pull-tabs a:hover,
+.pull-tabs a.active {
+  background: var(--background);
   color: var(--foreground);
   text-decoration: none;
 }
 .pull-tabs a.active {
-  color: var(--foreground);
+  border-color: var(--border);
   font-weight: 600;
 }
-.pull-tabs a.active::after {
-  content: "";
-  position: absolute;
-  right: 6px;
-  bottom: 0;
-  left: 6px;
-  height: 2px;
-  border-radius: 2px;
-  background: var(--warning);
+.pull-tabs a:focus-visible {
+  outline: 2px solid var(--ring);
+  outline-offset: -1px;
 }
 .pull-tab-count {
   display: inline-flex;
@@ -3283,23 +3253,13 @@ html:has(.change-workspace-full) {
     display: none;
   }
   .pull-tabs {
-    flex-wrap: wrap;
-    overflow-x: visible;
-    row-gap: 0;
-    column-gap: --spacing(1);
-    margin-bottom: --spacing(4);
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
   }
   .pull-tabs a {
-    flex: 0 0 auto;
-    padding: --spacing(2) --spacing(2);
     gap: 5px;
+    padding-inline: --spacing(2);
     font-size: var(--text-caption);
-    white-space: nowrap;
-  }
-  .pull-tabs a.active::after {
-    right: 4px;
-    bottom: 0;
-    left: 4px;
   }
   .pull-review-bar {
     position: static;
@@ -9050,9 +9010,6 @@ html:has(.change-workspace-full) {
   align-items: start;
 }
 
-.pull-state.draft {
-  background: var(--muted-foreground);
-}
 .pull-status-icon.draft {
   color: var(--muted-foreground);
 }

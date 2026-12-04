@@ -1,3 +1,5 @@
+#[cfg(test)]
+use std::{future::Future, pin::Pin};
 use std::{net::SocketAddr, sync::Arc};
 
 use cellar::{
@@ -60,7 +62,7 @@ pub(crate) fn finish_shutdown(outcome: cellar::sdk::NodeOutcome) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn bucket(config: &Config) -> Result<Bucket> {
+pub(crate) fn bucket(config: &Config, app: &str) -> Result<Bucket> {
     let selection =
         crate::storage_root::StorageRoot::selection(&config.storage).map_err(Error::sdk)?;
     let prefix = format!("{}/.crab/cellar", selection.repo_prefix);
@@ -94,7 +96,7 @@ pub(crate) fn bucket(config: &Config) -> Result<Bucket> {
                 endpoint.as_deref(),
                 &region,
                 None,
-                Some("crab-server"),
+                Some(app),
             )
             .map_err(Error::sdk)
         }
@@ -118,7 +120,7 @@ pub(crate) fn bucket(config: &Config) -> Result<Bucket> {
                 None,
                 &region,
                 None,
-                Some("crab-server"),
+                Some(app),
                 cellar::bucket::CloudSources {
                     gcs: Default::default(),
                     azure: cellar::bucket::AzureEnv::from_pairs(variables),
@@ -127,6 +129,15 @@ pub(crate) fn bucket(config: &Config) -> Result<Bucket> {
             .map_err(Error::sdk)
         }
     }
+}
+
+fn fleet_buckets(config: &Config) -> Result<(Bucket, Bucket)> {
+    // A clone shares the HTTP pool. Heartbeats must not queue behind ordinary
+    // ownership and replica work while their proven lease authority expires.
+    Ok((
+        bucket(config, "crab-server")?,
+        bucket(config, "crab-server-lease")?,
+    ))
 }
 
 pub(crate) async fn start(
@@ -138,8 +149,8 @@ pub(crate) async fn start(
     stream_http: reqwest::Client,
     budget: crate::server::capacity::CellRuntimeBudget,
 ) -> Result<RunningCells> {
-    let bucket = bucket(config)?;
-    start_with_bucket(
+    let buckets = fleet_buckets(config)?;
+    start_with_buckets(
         config,
         public_address,
         internal_listener,
@@ -147,7 +158,7 @@ pub(crate) async fn start(
         peer_http,
         stream_http,
         budget,
-        bucket,
+        buckets,
         application::compiled()?,
     )
     .await
@@ -157,7 +168,7 @@ pub(crate) async fn start(
     clippy::too_many_arguments,
     reason = "native node composition receives independently owned runtime services and application"
 )]
-pub(crate) async fn start_with_bucket(
+pub(crate) async fn start_with_buckets(
     config: &Config,
     public_address: SocketAddr,
     internal_listener: TcpListener,
@@ -165,9 +176,10 @@ pub(crate) async fn start_with_bucket(
     peer_http: reqwest::Client,
     stream_http: reqwest::Client,
     budget: crate::server::capacity::CellRuntimeBudget,
-    bucket: Bucket,
+    buckets: (Bucket, Bucket),
     application: Arc<dyn cellar::sdk::Application>,
 ) -> Result<RunningCells> {
+    let (bucket, lease_bucket) = buckets;
     let bootstrap = cellar::sdk::ExecutionDomain::new(tokio::runtime::Handle::current());
     let key = bootstrap
         .run(cellar::peer_auth::load_or_create(&bucket))
@@ -254,7 +266,7 @@ pub(crate) async fn start_with_bucket(
         peer_auth,
         probe_signer: signer,
         fleet: Some(NodeFleet {
-            lease_bucket: bucket.clone(),
+            lease_bucket,
             bucket,
             replica_storage,
             // A restored database's first write captures its complete image.
@@ -384,7 +396,7 @@ pub(crate) async fn test_node_with_application(
         crate::resources::local_resources(directory, config.cells.local_disk_limit_bytes).unwrap(),
     )
     .unwrap();
-    start_with_bucket(
+    start_with_buckets(
         &config,
         public_address,
         internal,
@@ -392,7 +404,8 @@ pub(crate) async fn test_node_with_application(
         http.clone(),
         http,
         budget,
-        bucket,
+        // Local SQLite fixtures have no HTTP pool or provider queue to isolate.
+        (bucket.clone(), bucket),
         application,
     )
     .await
@@ -562,9 +575,13 @@ pub(crate) fn metrics(services: &cellar::sdk::HostServices) -> String {
 // Fixtures retain native drain without exposing the SDK node graph to every
 // handler thread-safety proof. The runtime remains the shutdown owner.
 #[cfg(test)]
-#[async_trait::async_trait]
 pub(crate) trait TestShutdown: Send + Sync {
-    async fn shutdown(&self) -> crate::Result<()>;
+    fn shutdown<'life0, 'async_trait>(
+        &'life0 self,
+    ) -> Pin<Box<dyn Future<Output = crate::Result<()>> + Send + 'async_trait>>
+    where
+        'life0: 'async_trait,
+        Self: 'async_trait;
 }
 
 #[cfg(test)]
@@ -572,5 +589,39 @@ pub(crate) trait TestShutdown: Send + Sync {
 impl TestShutdown for TestRuntime {
     async fn shutdown(&self) -> crate::Result<()> {
         TestRuntime::shutdown(self).await
+    }
+}
+
+#[cfg(test)]
+mod transport_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn heartbeat_transport_is_independent_for_the_same_storage_root() {
+        let config: Config = toml::from_str(
+            r#"
+listen = "127.0.0.1:8788"
+management_listen = "127.0.0.1:8789"
+[storage]
+url = "s3://transport-test/repositories"
+region = "us-east-1"
+[cells]
+data_dir = "unused"
+local_disk_limit_bytes = 34359738368
+peer_advertise = "https://127.0.0.1:8789"
+peer_certificate = "unused.crt"
+peer_private_key = "unused.key"
+peer_ca = "unused-ca.crt"
+"#,
+        )
+        .unwrap();
+        let (ordinary, lease) = fleet_buckets(&config).unwrap();
+        assert!(
+            ordinary.name == lease.name
+                && ordinary.prefix == lease.prefix
+                && ordinary.backend() == lease.backend()
+                && !Arc::ptr_eq(&ordinary.store, &lease.store)
+                && !Arc::ptr_eq(&ordinary.cas_store, &lease.cas_store)
+        );
     }
 }

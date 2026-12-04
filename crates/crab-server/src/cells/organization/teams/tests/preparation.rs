@@ -41,6 +41,7 @@ async fn explicit_preparation_is_bounded_atomic_and_preserves_membership_version
             Address::Organization(f.organization),
             crate::app::mutation_identity().unwrap(),
             MemberChange {
+                request_id: uuid::Uuid::now_v7(),
                 actor: f.owner,
                 member: f.bob,
                 version: 1,

@@ -46,6 +46,7 @@ use crate::git::worktree_hydration::{
     WorktreeHydrationMode, WorktreeHydrationPolicyFile, WorktreeHydrationPolicyStatus,
     WorktreeHydrationSelector,
 };
+use crate::read::PointerCandidate;
 use crab_metadata::file_index_lookup::SharedFileIndexLookup;
 use crab_types::pointer::{MAX_POINTER_SIZE, Pointer};
 use crab_xet::hash::MerkleHash;
@@ -458,6 +459,16 @@ impl HydrateProgress {
 /// writing it to the working tree. Writes must be atomic (tempfile +
 /// rename) so that cancellation never leaves a corrupt file.
 pub trait Hydrator: Send + Sync {
+    fn select_candidates<'a>(
+        &'a self,
+        candidates: Vec<PointerCandidate>,
+        cancel: &'a CancellationToken,
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<(PathBuf, Pointer)>>> + Send + 'a>>;
+
+    fn shutdown(&self) -> Pin<Box<dyn Future<Output = Result<()>> + Send + '_>> {
+        Box::pin(async { Ok(()) })
+    }
+
     fn hydrate_batch<'a>(
         &'a self,
         items: &'a [(PathBuf, Pointer)],
@@ -485,6 +496,20 @@ impl SmudgeSessionHydrator {
 }
 
 impl Hydrator for SmudgeSessionHydrator {
+    fn select_candidates<'a>(
+        &'a self,
+        candidates: Vec<PointerCandidate>,
+        cancel: &'a CancellationToken,
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<(PathBuf, Pointer)>>> + Send + 'a>> {
+        Box::pin(async move {
+            error::check_cancelled(cancel)?;
+            Ok(candidates
+                .into_iter()
+                .map(PointerCandidate::into_managed)
+                .collect())
+        })
+    }
+
     fn hydrate_batch<'a>(
         &'a self,
         items: &'a [(PathBuf, Pointer)],
@@ -586,7 +611,9 @@ impl Hydrator for SmudgeSessionHydrator {
 /// immediately available to all others.
 pub struct HydrationRuntime {
     canonical: crab_read::ShardHydrator,
+    file_index_lookup: SharedFileIndexLookup,
     store: crab_cache_store::CachingStore,
+    #[cfg(test)]
     router: HydrateStoreLayout,
     /// Optional perf counters. When set, shard-hint hit/miss events are recorded.
     metrics: Option<Arc<crate::core::metrics::Metrics>>,
@@ -639,9 +666,14 @@ impl HydrationRuntime {
         )
         .with_buffer_budget(config.hydrate.prefetch_budget)
         .build()?;
+        let storage = store.cache_aware_storage();
+        let file_index_lookup =
+            SharedFileIndexLookup::new_for_storage(&storage, router.repo_prefix());
         Ok(Self {
-            canonical,
+            canonical: canonical.with_file_index_lookup(file_index_lookup.clone()),
+            file_index_lookup,
             store,
+            #[cfg(test)]
             router,
             metrics: None,
             file_concurrency: hydrate_file_concurrency(config.hydrate.download_concurrency),
@@ -656,6 +688,29 @@ impl HydrationRuntime {
     ) -> Result<Self> {
         let router = hydrate_layout_from_cli(&store, &router);
         Self::with_config(store, router, config)
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn with_test_catalog(
+        mut self,
+        catalog: crab_metadata::capsule_protocol::PointerCatalog,
+    ) -> Result<Self> {
+        let catalog = crab_metadata::capsule_protocol::fold_checkpoint_catalog(
+            &self.router,
+            None,
+            &[catalog],
+            1024 * 1024,
+        )
+        .await?
+        .ok_or_else(|| error::CrabError::Internal("test catalog is empty".into()))?;
+        self.file_index_lookup = SharedFileIndexLookup::for_pointer_catalog(
+            self.router.clone(),
+            catalog.lookup(&self.router, 1024 * 1024)?,
+        );
+        self.canonical = self
+            .canonical
+            .with_file_index_lookup(self.file_index_lookup.clone());
+        Ok(self)
     }
 
     /// Attach shared perf counters. When present, the hydrator records
@@ -736,9 +791,6 @@ impl HydrationRuntime {
         }
         .await;
 
-        if let Err(e) = file_index_lookup.close().await {
-            warn!(err = %e, "hydrate prefetch file-index lookup session close failed");
-        }
         result
     }
 
@@ -773,9 +825,39 @@ impl HydrationRuntime {
         self
     }
 
-    fn shared_file_index_lookup(&self) -> SharedFileIndexLookup {
-        let storage = self.store.cache_aware_storage();
-        SharedFileIndexLookup::new_for_storage(&storage, self.router.repo_prefix().to_owned())
+    /// Resolve a candidate before speculation, delayed work, or native size gates.
+    pub async fn is_literal_pointer(&self, bytes: &[u8]) -> Result<bool> {
+        if !matches!(crab_git::classify(bytes), crab_git::PointerKind::Crab(_)) {
+            return Ok(false);
+        }
+        self.file_index_lookup.capture_literal_blobs().await?;
+        let oid = crab_git::pointer_intent::blob_id(bytes).map_err(std::io::Error::other)?;
+        self.file_index_lookup
+            .is_literal_blob(&oid.to_string(), bytes.len() as u64)
+            .map_err(Into::into)
+    }
+
+    pub(crate) async fn require_native_only_operation(
+        &self,
+        operation: &str,
+        cancel: &CancellationToken,
+    ) -> Result<()> {
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => return Err(error::CrabError::Cancelled),
+            captured = self.file_index_lookup.capture_literal_blobs() => captured?,
+        }
+        if self.file_index_lookup.has_literal_blobs()? {
+            return Err(error::CrabError::Configuration {
+                key: operation.to_owned(),
+                origin: "this operation does not support repositories containing authenticated literal pointer-shaped Git content".to_owned(),
+            });
+        }
+        Ok(())
+    }
+
+    pub(crate) fn shared_file_index_lookup(&self) -> SharedFileIndexLookup {
+        self.file_index_lookup.clone()
     }
 
     /// Reconstruct a single file from its pointer using xet-core's
@@ -1134,6 +1216,45 @@ enum HydrateOneResult {
 }
 
 impl Hydrator for HydrationRuntime {
+    fn select_candidates<'a>(
+        &'a self,
+        candidates: Vec<PointerCandidate>,
+        cancel: &'a CancellationToken,
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<(PathBuf, Pointer)>>> + Send + 'a>> {
+        Box::pin(async move {
+            error::check_cancelled(cancel)?;
+            if candidates.is_empty() {
+                return Ok(Vec::new());
+            }
+            tokio::select! {
+                biased;
+                () = cancel.cancelled() => return Err(error::CrabError::Cancelled),
+                captured = self.file_index_lookup.capture_literal_blobs() => captured?,
+            }
+            let mut selected = Vec::new();
+            for candidate in candidates {
+                error::check_cancelled(cancel)?;
+                if !self
+                    .file_index_lookup
+                    .is_literal_blob(&candidate.oid.to_string(), candidate.git_size)?
+                {
+                    selected.push(candidate.into_managed());
+                }
+            }
+            Ok(selected)
+        })
+    }
+
+    fn shutdown(&self) -> Pin<Box<dyn Future<Output = Result<()>> + Send + '_>> {
+        Box::pin(async {
+            self.file_index_lookup
+                .clone()
+                .close()
+                .await
+                .map_err(Into::into)
+        })
+    }
+
     fn hydrate_batch<'a>(
         &'a self,
         items: &'a [(PathBuf, Pointer)],
@@ -1180,9 +1301,6 @@ impl Hydrator for HydrationRuntime {
             }
             .await;
 
-            if let Err(e) = file_index_lookup.close().await {
-                warn!(err = %e, "hydrate file-index lookup session close failed");
-            }
             result
         })
     }
@@ -1262,6 +1380,20 @@ fn ensure_atomic_reconstruction_space(parent: &Path, needed: u64) -> Result<()> 
 pub struct StubHydrator;
 
 impl Hydrator for StubHydrator {
+    fn select_candidates<'a>(
+        &'a self,
+        candidates: Vec<PointerCandidate>,
+        cancel: &'a CancellationToken,
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<(PathBuf, Pointer)>>> + Send + 'a>> {
+        Box::pin(async move {
+            error::check_cancelled(cancel)?;
+            Ok(candidates
+                .into_iter()
+                .map(PointerCandidate::into_managed)
+                .collect())
+        })
+    }
+
     fn hydrate_batch<'a>(
         &'a self,
         items: &'a [(PathBuf, Pointer)],
@@ -2075,7 +2207,9 @@ pub async fn run_hydrate(
     cancel: &CancellationToken,
 ) -> Result<()> {
     let hydrator = ConfiguredHydrator::new(config, restore_flags, cancel)?;
-    run_hydrate_in(root, args, config, &hydrator, cancel).await
+    let result = run_hydrate_in(root, args, config, &hydrator, cancel).await;
+    let cleanup = hydrator.shutdown().await;
+    result.and(cleanup)
 }
 
 /// Hydrate as a step whose caller owns progress and the terminal result.
@@ -2087,12 +2221,15 @@ pub(crate) async fn hydrate_worktree(
 ) -> Result<()> {
     let flags = crate::cmd::hydrate_restore::RestoreFlags::default();
     let hydrator = ConfiguredHydrator::new(config, &flags, cancel)?;
-    run_hydrate_in_with_reporting(root, args, config, &hydrator, None, cancel).await
+    let result = run_hydrate_in_with_reporting(root, args, config, &hydrator, None, cancel).await;
+    let cleanup = hydrator.shutdown().await;
+    result.and(cleanup)
 }
 
 struct ConfiguredHydrator<'a> {
     config: &'a Config,
     restore_flags: &'a crate::cmd::hydrate_restore::RestoreFlags,
+    runtime: tokio::sync::OnceCell<Box<dyn Hydrator>>,
 }
 
 impl<'a> ConfiguredHydrator<'a> {
@@ -2106,11 +2243,45 @@ impl<'a> ConfiguredHydrator<'a> {
         Ok(Self {
             config,
             restore_flags,
+            runtime: tokio::sync::OnceCell::new(),
         })
+    }
+
+    async fn runtime(&self, cancel: &CancellationToken) -> Result<&dyn Hydrator> {
+        self.runtime
+            .get_or_try_init(|| configured_hydrator(self.config, self.restore_flags, cancel))
+            .await
+            .map(Box::as_ref)
     }
 }
 
 impl Hydrator for ConfiguredHydrator<'_> {
+    fn select_candidates<'a>(
+        &'a self,
+        candidates: Vec<PointerCandidate>,
+        cancel: &'a CancellationToken,
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<(PathBuf, Pointer)>>> + Send + 'a>> {
+        Box::pin(async move {
+            error::check_cancelled(cancel)?;
+            if candidates.is_empty() {
+                return Ok(Vec::new());
+            }
+            self.runtime(cancel)
+                .await?
+                .select_candidates(candidates, cancel)
+                .await
+        })
+    }
+
+    fn shutdown(&self) -> Pin<Box<dyn Future<Output = Result<()>> + Send + '_>> {
+        Box::pin(async move {
+            if let Some(runtime) = self.runtime.get() {
+                runtime.shutdown().await?;
+            }
+            Ok(())
+        })
+    }
+
     fn hydrate_batch<'a>(
         &'a self,
         items: &'a [(PathBuf, Pointer)],
@@ -2124,8 +2295,10 @@ impl Hydrator for ConfiguredHydrator<'_> {
             if items.is_empty() {
                 return Ok(HydrateSummary::default());
             }
-            let hydrator = configured_hydrator(self.config, self.restore_flags, cancel).await?;
-            hydrator.hydrate_batch(items, cancel, progress).await
+            self.runtime(cancel)
+                .await?
+                .hydrate_batch(items, cancel, progress)
+                .await
         })
     }
 }
@@ -2200,7 +2373,7 @@ async fn configured_hydrator(
 /// Uses the hydrate reporting contract and returns verified batch counts.
 pub(crate) async fn hydrate_selected(
     root: &Path,
-    selected: Vec<(PathBuf, Pointer)>,
+    selected: Vec<PointerCandidate>,
     config: &Config,
     mode: OutputMode,
     cancel: &CancellationToken,
@@ -2211,8 +2384,7 @@ pub(crate) async fn hydrate_selected(
     }
     let flags = crate::cmd::hydrate_restore::RestoreFlags::default();
     let hydrator = ConfiguredHydrator::new(config, &flags, cancel)?;
-    refresh_pointer_attributes(root, mode);
-    run_selected_hydration(
+    let result = run_selected_hydration(
         root,
         selected,
         &hydrator,
@@ -2224,12 +2396,12 @@ pub(crate) async fn hydrate_selected(
         },
         cancel,
     )
-    .await
-}
-
-fn refresh_pointer_attributes(root: &Path, mode: OutputMode) {
-    if let Err(error) = crate::cmd::clone::autotrack_pointer_extensions(root, mode) {
-        debug!(%error, "autotrack rescan failed; continuing with existing patterns");
+    .await;
+    let cleanup = hydrator.shutdown().await;
+    match (result, cleanup) {
+        (Err(error), _) => Err(error),
+        (Ok(_), Err(error)) => Err(error),
+        (Ok(summary), Ok(())) => Ok(summary),
     }
 }
 
@@ -2295,16 +2467,7 @@ async fn run_hydrate_in_with_reporting(
         return Ok(());
     };
 
-    // A `git pull` after the initial `crab clone` can land new
-    // pointer blobs for extensions that are not yet in
-    // `.gitattributes`. Rescan the working tree so extensions
-    // discovered since the last clone are picked up automatically.
-    // Best-effort: failures here must not block hydrate. Idempotent —
-    // only appends missing rules, existing ones are left alone.
-    let attribute_mode = mode.unwrap_or(OutputMode::Json);
-    refresh_pointer_attributes(root, attribute_mode);
-
-    let mut to_hydrate: Vec<(PathBuf, Pointer)> = Vec::new();
+    let mut to_hydrate: Vec<PointerCandidate> = Vec::new();
     let manifest_filter;
     let selection_filter = if let Some(ref entries) = manifest_entries {
         manifest_filter = build_manifest_filter(entries, &args.exclude)?;
@@ -2335,7 +2498,7 @@ async fn run_hydrate_in_with_reporting(
         }
     }
 
-    collect_missing_index_pointers(root, selection_filter, cancel, &mut to_hydrate)?;
+    collect_index_pointers(root, selection_filter, cancel, &mut to_hydrate)?;
 
     run_selected_hydration(
         root,
@@ -2362,11 +2525,12 @@ struct HydrateReporting<'a> {
 
 async fn run_selected_hydration(
     root: &Path,
-    to_hydrate: Vec<(PathBuf, Pointer)>,
+    candidates: Vec<PointerCandidate>,
     hydrator: &dyn Hydrator,
     reporting: HydrateReporting<'_>,
     cancel: &CancellationToken,
 ) -> Result<HydrateSummary> {
+    let to_hydrate = hydrator.select_candidates(candidates, cancel).await?;
     let HydrateReporting {
         mode,
         manifest,
@@ -2395,6 +2559,13 @@ async fn run_selected_hydration(
         })
     })?;
     let total_files = to_hydrate.len() as u64;
+    for (path, _) in &to_hydrate {
+        if !path.exists()
+            && let Some(parent) = path.parent()
+        {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
 
     // All JSONL modes consume actual completion results; failed pointers
     // cannot distinguish failed attempts from skipped files after the fact.
@@ -2691,7 +2862,7 @@ pub fn resolve_git_pointer_prefetch_candidates(
     args: &HydrateArgs,
     config: &Config,
     cancel: &CancellationToken,
-) -> Result<Vec<(PathBuf, Pointer)>> {
+) -> Result<Vec<PointerCandidate>> {
     let manifest_entries = resolve_manifest(args, root)?;
     let filter = if manifest_entries.is_some() {
         build_all_filter()?
@@ -2709,13 +2880,7 @@ pub fn resolve_git_pointer_prefetch_candidates(
         &filter
     };
     let mut candidates = Vec::new();
-    collect_git_pointer_blobs(
-        root,
-        selection_filter,
-        cancel,
-        &mut candidates,
-        GitPointerCollectionMode::All,
-    )?;
+    collect_git_pointer_blobs(root, selection_filter, cancel, &mut candidates)?;
     Ok(candidates)
 }
 
@@ -2728,7 +2893,7 @@ pub fn resolve_all_ref_pointer_prefetch_candidates(
     include: &[String],
     exclude: &[String],
     cancel: &CancellationToken,
-) -> Result<Vec<(PathBuf, Pointer)>> {
+) -> Result<Vec<PointerCandidate>> {
     let include = if include.is_empty() {
         vec!["*".to_owned()]
     } else {
@@ -2759,16 +2924,21 @@ pub fn resolve_all_ref_pointer_prefetch_candidates(
 
     let blobs = git_small_blobs(root, entries.iter().map(|entry| entry.oid.as_str()))?;
     let mut candidates = Vec::new();
-    let mut seen_files = HashSet::new();
     for entry in entries {
         error::check_cancelled(cancel)?;
         let Some(blob) = blobs.get(&entry.oid) else {
             continue;
         };
-        let Ok(pointer) = Pointer::parse(blob) else {
+        let Some(candidate) = PointerCandidate::from_bytes(root.join(&entry.path), blob)? else {
             continue;
         };
-        if seen_files.insert(pointer.file_hash) {
+        if candidate.oid.to_string() != entry.oid {
+            return Err(error::CrabError::CorruptObject {
+                path: entry.oid,
+                reason: "Git candidate checksum differs".into(),
+            });
+        }
+        {
             if candidates.len() >= MAX_PREFETCH_CANDIDATES {
                 return Err(error::CrabError::Configuration {
                     key: "fetch candidate count".to_owned(),
@@ -2777,7 +2947,7 @@ pub fn resolve_all_ref_pointer_prefetch_candidates(
                     ),
                 });
             }
-            candidates.push((root.join(entry.path), pointer));
+            candidates.push(candidate);
         }
     }
     Ok(candidates)
@@ -2887,36 +3057,23 @@ fn mark_pending_worktree_hydration_applied(
     policy.write_for_context(&ctx)
 }
 
-fn collect_missing_index_pointers(
+fn collect_index_pointers(
     root: &Path,
     filter: &PatternFilter,
     cancel: &CancellationToken,
-    out: &mut Vec<(PathBuf, Pointer)>,
+    out: &mut Vec<PointerCandidate>,
 ) -> Result<()> {
     if WorktreeContext::resolve_from_path(root).is_err() {
         return Ok(());
     }
-    collect_git_pointer_blobs(
-        root,
-        filter,
-        cancel,
-        out,
-        GitPointerCollectionMode::MissingOnly,
-    )
-}
-
-#[derive(Debug, Clone, Copy)]
-enum GitPointerCollectionMode {
-    All,
-    MissingOnly,
+    collect_git_pointer_blobs(root, filter, cancel, out)
 }
 
 fn collect_git_pointer_blobs(
     root: &Path,
     filter: &PatternFilter,
     cancel: &CancellationToken,
-    out: &mut Vec<(PathBuf, Pointer)>,
-    mode: GitPointerCollectionMode,
+    out: &mut Vec<PointerCandidate>,
 ) -> Result<()> {
     let mut entries = git_index_entries(root)?;
     if entries.is_empty() {
@@ -2936,7 +3093,8 @@ fn collect_git_pointer_blobs(
         });
     }
     let blobs = git_small_blobs(root, entries.iter().map(|entry| entry.oid.as_str()))?;
-    let mut seen_paths: HashSet<PathBuf> = out.iter().map(|(path, _)| path.clone()).collect();
+    let mut seen_paths: HashSet<PathBuf> =
+        out.iter().map(|candidate| candidate.path.clone()).collect();
     for entry in entries {
         error::check_cancelled(cancel)?;
         let rel_path = Path::new(&entry.path);
@@ -2944,19 +3102,17 @@ fn collect_git_pointer_blobs(
         if seen_paths.contains(&full_path) {
             continue;
         }
-        if matches!(mode, GitPointerCollectionMode::MissingOnly) && full_path.exists() {
-            continue;
-        }
         let Some(blob) = blobs.get(&entry.oid) else {
             continue;
         };
-        let Ok(pointer) = Pointer::parse(blob) else {
+        let Some(candidate) = PointerCandidate::from_bytes(full_path.clone(), blob)? else {
             continue;
         };
-        if matches!(mode, GitPointerCollectionMode::MissingOnly)
-            && let Some(parent) = full_path.parent()
-        {
-            std::fs::create_dir_all(parent).map_err(error::CrabError::Io)?;
+        if candidate.oid.to_string() != entry.oid {
+            return Err(error::CrabError::CorruptObject {
+                path: entry.oid,
+                reason: "Git candidate checksum differs".into(),
+            });
         }
         if out.len() >= MAX_PREFETCH_CANDIDATES {
             return Err(error::CrabError::Configuration {
@@ -2967,7 +3123,7 @@ fn collect_git_pointer_blobs(
             });
         }
         seen_paths.insert(full_path.clone());
-        out.push((full_path, pointer));
+        out.push(candidate);
     }
     Ok(())
 }
@@ -3611,7 +3767,7 @@ fn walk_and_parse_pointers(
     tracked: &TrackedClassifier,
     filter: &PatternFilter,
     cancel: &CancellationToken,
-    out: &mut Vec<(PathBuf, Pointer)>,
+    out: &mut Vec<PointerCandidate>,
 ) -> Result<()> {
     error::check_cancelled(cancel)?;
 
@@ -3667,11 +3823,9 @@ fn walk_and_parse_pointers(
             continue;
         }
         let content = std::fs::read(&path)?;
-        let Ok(ptr) = Pointer::parse(&content) else {
-            continue;
-        };
-
-        out.push((path.clone(), ptr));
+        if let Some(candidate) = PointerCandidate::from_bytes(path, &content)? {
+            out.push(candidate);
+        }
     }
 
     Ok(())
@@ -4561,7 +4715,11 @@ mod tests {
         std::fs::write(&decoy, pointer.serialize()).unwrap();
         let summary = hydrate_selected(
             root,
-            vec![(selected.clone(), pointer.clone())],
+            vec![
+                PointerCandidate::from_bytes(selected.clone(), &pointer.serialize())
+                    .unwrap()
+                    .unwrap(),
+            ],
             &Config::default(),
             OutputMode::Json,
             &CancellationToken::new(),
@@ -4586,7 +4744,14 @@ mod tests {
         config.remote_url = Some("invalid-remote".to_owned());
         let result = hydrate_selected(
             Path::new("missing-root"),
-            vec![(PathBuf::from("missing-root/data.bin"), sample_pointer(4096))],
+            vec![
+                PointerCandidate::from_bytes(
+                    PathBuf::from("missing-root/data.bin"),
+                    &sample_pointer(4096).serialize(),
+                )
+                .unwrap()
+                .unwrap(),
+            ],
             &config,
             OutputMode::Json,
             &cancel,
@@ -4639,7 +4804,14 @@ mod tests {
             Duration::from_secs(5),
             run_selected_hydration(
                 dir.path(),
-                vec![(dir.path().join("data.bin"), sample_pointer(4096))],
+                vec![
+                    PointerCandidate::from_bytes(
+                        dir.path().join("data.bin"),
+                        &sample_pointer(4096).serialize(),
+                    )
+                    .unwrap()
+                    .unwrap(),
+                ],
                 &RecordingHydrator::default(),
                 HydrateReporting {
                     mode: Some(OutputMode::Jsonl),
@@ -4660,11 +4832,18 @@ mod tests {
         let result = run_selected_hydration(
             Path::new("missing-root"),
             vec![
-                (
+                PointerCandidate::from_bytes(
                     PathBuf::from("missing-root/a.bin"),
-                    sample_pointer(u64::MAX),
-                ),
-                (PathBuf::from("missing-root/b.bin"), sample_pointer(1)),
+                    &sample_pointer(u64::MAX).serialize(),
+                )
+                .unwrap()
+                .unwrap(),
+                PointerCandidate::from_bytes(
+                    PathBuf::from("missing-root/b.bin"),
+                    &sample_pointer(1).serialize(),
+                )
+                .unwrap()
+                .unwrap(),
             ],
             &hydrator,
             HydrateReporting {
@@ -4702,6 +4881,20 @@ mod tests {
     }
 
     impl Hydrator for RecordingHydrator {
+        fn select_candidates<'a>(
+            &'a self,
+            candidates: Vec<PointerCandidate>,
+            cancel: &'a CancellationToken,
+        ) -> Pin<Box<dyn Future<Output = Result<Vec<(PathBuf, Pointer)>>> + Send + 'a>> {
+            Box::pin(async move {
+                error::check_cancelled(cancel)?;
+                Ok(candidates
+                    .into_iter()
+                    .map(PointerCandidate::into_managed)
+                    .collect())
+            })
+        }
+
         fn hydrate_batch<'a>(
             &'a self,
             items: &'a [(PathBuf, Pointer)],
@@ -4725,6 +4918,20 @@ mod tests {
     }
 
     impl Hydrator for ContentHydrator {
+        fn select_candidates<'a>(
+            &'a self,
+            candidates: Vec<PointerCandidate>,
+            cancel: &'a CancellationToken,
+        ) -> Pin<Box<dyn Future<Output = Result<Vec<(PathBuf, Pointer)>>> + Send + 'a>> {
+            Box::pin(async move {
+                error::check_cancelled(cancel)?;
+                Ok(candidates
+                    .into_iter()
+                    .map(PointerCandidate::into_managed)
+                    .collect())
+            })
+        }
+
         fn hydrate_batch<'a>(
             &'a self,
             items: &'a [(PathBuf, Pointer)],
@@ -4754,6 +4961,20 @@ mod tests {
     struct FailingHydrator;
 
     impl Hydrator for FailingHydrator {
+        fn select_candidates<'a>(
+            &'a self,
+            candidates: Vec<PointerCandidate>,
+            cancel: &'a CancellationToken,
+        ) -> Pin<Box<dyn Future<Output = Result<Vec<(PathBuf, Pointer)>>> + Send + 'a>> {
+            Box::pin(async move {
+                error::check_cancelled(cancel)?;
+                Ok(candidates
+                    .into_iter()
+                    .map(PointerCandidate::into_managed)
+                    .collect())
+            })
+        }
+
         fn hydrate_batch<'a>(
             &'a self,
             items: &'a [(PathBuf, Pointer)],
@@ -4887,7 +5108,7 @@ mod tests {
 
         assert_eq!(all.len(), 2);
         assert_eq!(main_only.len(), 1);
-        assert_eq!(main_only[0].1.file_hash, main_pointer.file_hash);
+        assert_eq!(main_only[0].pointer.file_hash, main_pointer.file_hash);
     }
 
     #[test]
@@ -5378,7 +5599,7 @@ mod tests {
         walk_and_parse_pointers(dir.path(), dir.path(), &tracked, &filter, &cancel, &mut out)
             .unwrap();
         assert_eq!(out.len(), 1);
-        assert!(out[0].0.to_string_lossy().contains("weights.bin"));
+        assert!(out[0].path.to_string_lossy().contains("weights.bin"));
     }
 
     #[test]
@@ -5411,49 +5632,6 @@ mod tests {
         run_hydrate_in(dir.path(), &args, &config, &hydrator, &cancel)
             .await
             .unwrap();
-    }
-
-    /// Regression: after `git pull` lands a pointer file whose extension
-    /// is not yet in `.gitattributes`, `crab hydrate` used to silently
-    /// report "No pointer files match" because the walker filters by
-    /// tracked globs. The autotrack rescan at the top of `run_hydrate_in`
-    /// fixes that by picking up the new extension before the walk.
-    #[tokio::test]
-    async fn hydrate_autotracks_new_pointer_extensions_after_pull() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path();
-
-        // Simulate state after `crab clone` + later `git pull`:
-        // - `.gitattributes` already tracks `*.zip` (from a prior clone),
-        // - `git pull` just dropped a `.dmg` pointer into the tree.
-        std::fs::write(
-            root.join(".gitattributes"),
-            "*.zip filter=crab diff=crab merge=crab -text\n",
-        )
-        .unwrap();
-        let ptr = sample_pointer(1_024);
-        std::fs::write(root.join("big.dmg"), ptr.serialize()).unwrap();
-
-        let args = HydrateArgs {
-            all: true,
-            ..default_args()
-        };
-        let config = Config::default();
-        let cancel = CancellationToken::new();
-        let hydrator = StubHydrator;
-
-        run_hydrate_in(root, &args, &config, &hydrator, &cancel)
-            .await
-            .unwrap();
-
-        // The rescan must have appended a `*.dmg` rule so a subsequent
-        // hydrate (or the same one, walk-wise) can pick the file up.
-        let ga = std::fs::read_to_string(root.join(".gitattributes")).unwrap();
-        assert!(ga.contains("*.zip filter=crab"), "existing rule preserved");
-        assert!(
-            ga.contains("*.dmg filter=crab"),
-            "new extension auto-tracked after pull",
-        );
     }
 
     #[test]
@@ -6009,7 +6187,120 @@ mod tests {
             .unwrap();
 
         assert_eq!(out.len(), 1);
-        assert_eq!(out[0].1, ptr);
+        assert_eq!(out[0].pointer, ptr);
+    }
+
+    #[tokio::test]
+    async fn captured_intent_precedes_payload_dedup_and_keeps_attributes_unchanged() {
+        let fixture = GitFixture::new();
+        let dir = fixture.work_tree();
+        std::fs::write(dir.join(".gitattributes"), b"*.txt -text\n").unwrap();
+        let (runtime, pointer, counted, mut catalog) =
+            crate::read::test_support::stored_file_catalog(
+                &dir.join("cache"),
+                Bytes::from_static(b"native bytes"),
+                false,
+            )
+            .await
+            .unwrap();
+        let native = pointer.serialize();
+        let literal = String::from_utf8(native.clone())
+            .unwrap()
+            .replace("https://crab.build/", "https://crab.dev/")
+            .into_bytes();
+        let literal_oid = crab_git::pointer_intent::blob_id(&literal).unwrap();
+        catalog
+            .insert_literal(literal_oid.to_string(), literal.len() as u64)
+            .unwrap();
+        let runtime = runtime.with_test_catalog(catalog).await.unwrap();
+        let attrs = std::fs::read(dir.join(".gitattributes")).unwrap();
+        let model = dir.join("model.bin");
+        let report = dir.join("report.bin");
+        std::fs::write(&model, &native).unwrap();
+        std::fs::write(&report, &literal).unwrap();
+        let candidates = vec![
+            PointerCandidate::from_bytes(report.clone(), &literal)
+                .unwrap()
+                .unwrap(),
+            PointerCandidate::from_bytes(model.clone(), &native)
+                .unwrap()
+                .unwrap(),
+        ];
+        let selected = runtime
+            .select_candidates(candidates, &CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(selected, vec![(model.clone(), pointer)]);
+        run_git(dir, &["add", ".gitattributes", "model.bin", "report.bin"]);
+        run_git(dir, &["commit", "-m", "native and literal candidates"]);
+        run_hydrate_in(
+            dir,
+            &HydrateArgs {
+                all: true,
+                ..default_args()
+            },
+            &Config::default(),
+            &runtime,
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(std::fs::read(&model).unwrap(), b"native bytes");
+        assert_eq!(std::fs::read(&report).unwrap(), literal);
+        assert_eq!(std::fs::read(dir.join(".gitattributes")).unwrap(), attrs);
+        let counts = counted.counts();
+        assert!(!runtime.is_literal_pointer(b"ordinary bytes").await.unwrap());
+        assert!(
+            runtime
+                .is_literal_pointer(&std::fs::read(report).unwrap())
+                .await
+                .unwrap()
+        );
+        assert_eq!(counted.counts(), counts);
+        runtime.shutdown().await.unwrap();
+        assert!(runtime.is_literal_pointer(&native).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn candidate_cancellation_and_corrupt_capture_never_select_native_work() {
+        let dir = tempfile::tempdir().unwrap();
+        let (runtime, pointer, counted) = crate::read::test_support::stored_file(
+            &dir.path().join("cache"),
+            Bytes::from_static(b"native bytes"),
+            false,
+        )
+        .await
+        .unwrap();
+        let candidate =
+            PointerCandidate::from_bytes(dir.path().join("data.bin"), &pointer.serialize())
+                .unwrap()
+                .unwrap();
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let counts = counted.counts();
+        assert!(matches!(
+            runtime
+                .select_candidates(vec![candidate.clone()], &cancel)
+                .await,
+            Err(error::CrabError::Cancelled)
+        ));
+        assert_eq!(counted.counts(), counts);
+        runtime
+            .router
+            .store()
+            .put_overwrite(
+                &runtime.router.capsule_root_path(),
+                Bytes::from_static(b"corrupt native authority"),
+            )
+            .await
+            .unwrap();
+        assert!(
+            runtime
+                .select_candidates(vec![candidate], &CancellationToken::new())
+                .await
+                .is_err()
+        );
+        runtime.shutdown().await.unwrap();
     }
 
     #[tokio::test]
@@ -6565,6 +6856,20 @@ mod tests {
     struct CancelAfterFirstHydrator;
 
     impl Hydrator for CancelAfterFirstHydrator {
+        fn select_candidates<'a>(
+            &'a self,
+            candidates: Vec<PointerCandidate>,
+            cancel: &'a CancellationToken,
+        ) -> Pin<Box<dyn Future<Output = Result<Vec<(PathBuf, Pointer)>>> + Send + 'a>> {
+            Box::pin(async move {
+                error::check_cancelled(cancel)?;
+                Ok(candidates
+                    .into_iter()
+                    .map(PointerCandidate::into_managed)
+                    .collect())
+            })
+        }
+
         fn hydrate_batch<'a>(
             &'a self,
             items: &'a [(PathBuf, Pointer)],

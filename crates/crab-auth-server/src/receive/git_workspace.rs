@@ -131,6 +131,7 @@ pub(super) struct MaterializedCapsuleSourcePush {
     pub transaction: CapsuleTransaction,
     pub git_packs: Vec<CapsuleGitPack>,
     pub visibility: CapsuleVisibilityDelta,
+    pub candidate_pointers: ReachablePointerScan,
     pub pointers: ReachablePointerScan,
     pub changed_paths: Vec<String>,
 }
@@ -166,7 +167,8 @@ pub(super) async fn materialize_capsule_source_push(
         compute_changed_paths_in(&git_dir, view_updates, filtered_view.refs(), true)?;
     // Prove the candidate using only filtered and incoming objects before the
     // private source ODB becomes available for source-commit synthesis.
-    let _ = verify_capsule_candidate_refs(&git_dir, filtered_view, candidate).await?;
+    let candidate_refs = verify_capsule_candidate_refs(&git_dir, filtered_view, candidate).await?;
+    let candidate_pointers = scan_reachable_pointers_from_refs(&git_dir, &candidate_refs)?;
     crab_read::capsule_protocol::install_git_packs_with_candidates_from_store(
         source_view,
         &[],
@@ -252,6 +254,7 @@ pub(super) async fn materialize_capsule_source_push(
         transaction,
         git_packs: vec![git_pack],
         visibility,
+        candidate_pointers,
         pointers,
         changed_paths,
     })

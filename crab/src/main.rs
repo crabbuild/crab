@@ -3389,7 +3389,8 @@ async fn run_cli_stub(cli: Cli, cancel: CancellationToken) -> Result<ExitCode> {
             let _span = tracing::info_span!("recover").entered();
             if let crab::cmd::recover::RecoverCmd::History { command } = &sub {
                 let config = Config::resolve_local()?;
-                if command.applies_restore() || command.applies_prune() {
+                if command.applies_restore() || command.applies_prune() || command.applies_upgrade()
+                {
                     crab::replication::ensure_active_active_maintenance_admitted(
                         &config,
                         "historical manifest maintenance",
@@ -3448,6 +3449,10 @@ async fn run_cli_stub(cli: Cli, cancel: CancellationToken) -> Result<ExitCode> {
 
             let remote_smudge =
                 build_filter_process_remote_smudge(&config, &cancel, needs_remote_smudge).await;
+            let (prefetch, hydrator) = match remote_smudge {
+                Ok(remote) => (remote.prefetch, Ok(remote.hydrator)),
+                Err(error) => (None, Err(error)),
+            };
 
             crab::git::filter_process::run_filter_process_with_lfs_loader(
                 std::io::stdin(),
@@ -3455,8 +3460,8 @@ async fn run_cli_stub(cli: Cli, cancel: CancellationToken) -> Result<ExitCode> {
                 ctx,
                 None,
                 lfs_store_loader,
-                remote_smudge.prefetch,
-                remote_smudge.hydrator,
+                prefetch,
+                hydrator,
                 #[cfg(unix)]
                 Some((
                     std::io::stdin().as_raw_fd(),
@@ -6117,70 +6122,29 @@ struct FilterProcessRemoteSmudge {
 }
 
 fn filter_process_should_wire_remote_smudge(config: &Config) -> bool {
-    !config.checkout.lazy || config.hydrate.auto
+    !config.checkout.lazy || config.hydrate.auto || config.hydrate.speculative
 }
 
 async fn build_filter_process_remote_smudge(
     config: &Config,
     cancel: &CancellationToken,
     enabled: bool,
-) -> FilterProcessRemoteSmudge {
+) -> Result<FilterProcessRemoteSmudge> {
     if !enabled {
-        tracing::debug!(
-            "filter-process: lazy checkout without auto-hydrate, skipping remote smudge setup"
-        );
-        return FilterProcessRemoteSmudge::default();
+        return Ok(FilterProcessRemoteSmudge::default());
     }
-
-    let parsed = match resolve_hydrate_remote_url(config) {
-        Ok(Some(parsed)) => parsed,
-        Ok(None) => {
-            tracing::debug!(
-                "filter-process: no Crab remote configured, smudge will defer to hydrate"
-            );
-            return FilterProcessRemoteSmudge::default();
-        }
-        Err(e) => {
-            tracing::debug!(error = %e, "filter-process: failed to read Crab remote, smudge will defer to hydrate");
-            return FilterProcessRemoteSmudge::default();
-        }
+    let Some(parsed) = resolve_hydrate_remote_url(config)? else {
+        return Ok(FilterProcessRemoteSmudge::default());
     };
-
-    let selection = match crab::replication::select_read_store(config, &parsed, "smudge", cancel)
-        .await
-    {
-        Ok(selection) => selection,
-        Err(e) => {
-            tracing::debug!(error = %e, "filter-process: failed to build read store, smudge will defer to hydrate");
-            return FilterProcessRemoteSmudge::default();
-        }
-    };
-    if let crab::replication::ReadSource::Replica { name } = &selection.source {
-        tracing::debug!(replica = %name, "selected read replica for filter-process smudge");
-    }
-
-    let caching_store = match crab_cache_store::CachingStore::new(selection.store, &config.cache) {
-        Ok(store) => store,
-        Err(e) => {
-            tracing::debug!(error = %e, "filter-process: failed to build CachingStore, smudge will defer to hydrate");
-            return FilterProcessRemoteSmudge::default();
-        }
-    };
-    let hydrator = match crab::read::build_cli_hydrator(caching_store, selection.router, config) {
-        Ok(hydrator) => hydrator,
-        Err(e) => {
-            tracing::debug!(error = %e, "filter-process: failed to build ShardHydrator, smudge will defer to hydrate");
-            return FilterProcessRemoteSmudge::default();
-        }
-    };
-
+    let selection = crab::replication::select_read_store(config, &parsed, "smudge", cancel).await?;
+    let caching_store = crab_cache_store::CachingStore::new(selection.store, &config.cache)?;
+    let hydrator = crab::read::build_cli_hydrator(caching_store, selection.router, config)?;
     let prefetch =
         Arc::new(hydrator.prefetch_queue(cancel.clone(), tokio::runtime::Handle::current()));
-    tracing::debug!("filter-process: ShardHydrator and delayed-smudge PrefetchQueue wired");
-    FilterProcessRemoteSmudge {
+    Ok(FilterProcessRemoteSmudge {
         hydrator: Some(Arc::new(hydrator)),
         prefetch: Some(prefetch),
-    }
+    })
 }
 
 #[cfg(test)]
@@ -6875,6 +6839,27 @@ mod tests {
                     }
                 )) if args.apply
             ));
+        });
+    }
+
+    #[test]
+    fn recover_history_format_upgrade_is_preview_unless_apply_is_explicit() {
+        parse_cli_on_large_stack(|| {
+            for apply in [false, true] {
+                let mut arguments = vec!["crab", "recover", "history", "upgrade-format", "--json"];
+                if apply {
+                    arguments.push("--apply");
+                }
+                let parsed = Cli::try_parse_from(arguments).unwrap();
+                let Some(Cmd::Recover(crab::cmd::recover::RecoverCmd::History { command })) =
+                    parsed.cmd
+                else {
+                    panic!("expected history format upgrade");
+                };
+                assert_eq!(command.applies_upgrade(), apply);
+                assert_eq!(command.schema_name(), "recover.history.upgrade-format");
+                assert_eq!(command.output_mode(), OutputMode::Json);
+            }
         });
     }
 

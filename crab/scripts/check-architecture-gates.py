@@ -1871,7 +1871,7 @@ WORKSPACE_DEPENDENCY_POLICY = {
         "dev": {"crab-sdk"},
     },
     "crab-remote": {
-        "normal": {"crab-auth", "crab-coordination", "crab-git", "crab-lfs", "crab-metadata", "crab-read", "crab-remote-git", "crab-storage", "crab-write", "crab-xet"},
+        "normal": {"crab-auth", "crab-coordination", "crab-git", "crab-lfs", "crab-metadata", "crab-read", "crab-remote-git", "crab-staging", "crab-storage", "crab-types", "crab-write", "crab-xet"},
         # Checkpoint cancellation fixtures need storage's test-only fault hooks.
         "dev": {"crab-cache", "crab-cache-store", "crab-storage"},
     },
@@ -1889,6 +1889,7 @@ WORKSPACE_DEPENDENCY_POLICY = {
             "crab-metadata",
             "crab-read",
             "crab-remote-git",
+            "crab-s3-gateway",
             "crab-storage",
             "crab-workflow",
             "crab-write",
@@ -2339,6 +2340,11 @@ def check_server_fixture_dependencies(metadata: dict) -> bool:
                 continue
 
             kind = dependency["kind"] or "normal"
+            # The browser server hosts the gateway's existing lifecycle. This
+            # one-way composition must not admit other server or library edges.
+            if (kind == "normal" and package_name == "crab-server"
+                    and server_name == "crab-s3-gateway"):
+                continue
             violations.append(
                 f"{package_name}: {kind}-depends on server package {server_name}"
             )
@@ -2353,7 +2359,7 @@ def check_server_fixture_dependencies(metadata: dict) -> bool:
     if not violations:
         fixture_count = sum(len(consumers) for consumers in seen_dev_fixtures.values())
         print(
-            f"ok: server packages stay production-isolated with {fixture_count} approved dev fixture edges"
+            f"ok: server packages stay isolated except the hosted S3 gateway, with {fixture_count} approved dev fixture edges"
         )
         return True
 
@@ -2576,11 +2582,13 @@ def dependency_kind(dependency: dict) -> str:
 OPTIONAL_CDN_COMPOSITION = {
     "crab-server": {
         "edges": {"crab-auth-store": [], "crab-cache": ["local-cache"], "crab-cache-store": []},
-        "enables": {"dep:crab-cache", "dep:crab-cache-store", "crab-cache-store/lfs"},
+        "enables": {"dep:crab-cache", "dep:crab-cache-store", "crab-cache-store/lfs", "crab-s3-gateway/provider-cdn"},
+        "qualification": {"crab-s3-gateway/provider-cdn-qualification"},
     },
     "crab-s3-gateway": {
         "edges": {"crab-auth-store": []},
         "enables": {"crab-cache-store/lfs"},
+        "qualification": set(),
     },
 }
 
@@ -2599,12 +2607,13 @@ def is_optional_cdn_composition(package: dict, dependency: dict) -> bool:
     adapter = {"dep:crab-auth-store", "crab-auth-store/operator-cdn"}
     if not adapter <= set(features.get("provider-cdn", [])) <= adapter | composition["enables"]:
         return False
-    qualification = {"provider-cdn", "crab-storage/provider-cdn-qualification"}
+    qualification = {"provider-cdn", "crab-storage/provider-cdn-qualification"} | composition["qualification"]
     if set(features.get("provider-cdn-qualification", [])) != qualification:
         return False
     # Any additional path into these features could activate the adapter on an
     # ordinary build, including through an intermediate feature.
     protected = {"provider-cdn", "provider-cdn-qualification"} | set(edges) | {f"dep:{edge}" for edge in edges}
+    protected |= composition["enables"] | composition["qualification"]
     scoped = tuple(f"{edge}{separator}" for edge in edges for separator in ("/", "?/"))
     return all(item not in protected and not item.startswith(scoped)
                for feature, enabled in features.items()

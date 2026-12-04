@@ -6,7 +6,7 @@ use std::{
 };
 
 use gix_object::Kind;
-use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use tokio::io::{AsyncReadExt as _, AsyncSeekExt as _, AsyncWriteExt as _};
 use tokio_util::sync::CancellationToken;
 
 use super::{
@@ -97,6 +97,7 @@ impl super::RemoteRepository {
                     &cancel,
                 )
                 .await?;
+                let literals = literal_edits(&spooled, &cancel).await?;
                 let (commit_id, pack_path) = build_pack(
                     &client,
                     &locator,
@@ -124,6 +125,9 @@ impl super::RemoteRepository {
                     None,
                 )
                 .await?;
+                prepared = prepared
+                    .attach_literal_blobs(&literals)
+                    .map_err(Failure::from)?;
                 if let Some(content) = native {
                     prepared = prepared.attach_content(content).map_err(Failure::from)?;
                 }
@@ -144,6 +148,64 @@ impl super::RemoteRepository {
             })
             .await
     }
+}
+
+async fn literal_edits(
+    edits: &[SpooledEdit],
+    cancel: &CancellationToken,
+) -> Result<BTreeMap<String, u64>> {
+    let mut literals = BTreeMap::new();
+    for edit in edits {
+        if edit.mode.is_none() {
+            continue;
+        }
+        let Some(body) = &edit.body else {
+            continue;
+        };
+        if body.pointer.is_some() || body.size > crab_types::pointer::MAX_POINTER_SIZE as u64 {
+            continue;
+        }
+        if cancel.is_cancelled() {
+            return Err(Error::new(
+                ErrorKind::Cancelled,
+                "Git intent preparation cancelled",
+            ));
+        }
+        let descriptor = body.descriptor.try_clone().map_err(|source| {
+            Error::with_source(ErrorKind::Io, "cannot inspect Git edit bytes", source)
+        })?;
+        let mut file = tokio::fs::File::from_std(descriptor);
+        file.seek(std::io::SeekFrom::Start(0))
+            .await
+            .map_err(|source| {
+                Error::with_source(ErrorKind::Io, "cannot rewind Git edit bytes", source)
+            })?;
+        let mut bytes = Vec::new();
+        file.take(body.size + 1)
+            .read_to_end(&mut bytes)
+            .await
+            .map_err(|source| {
+                Error::with_source(ErrorKind::Io, "cannot inspect Git edit bytes", source)
+            })?;
+        if !matches!(crab_git::classify(&bytes), crab_git::PointerKind::Crab(_)) {
+            continue;
+        }
+        let oid = crab_git::pointer_intent::blob_id(&bytes).map_err(|source| {
+            Error::with_source(
+                ErrorKind::Corruption,
+                "cannot verify Git edit identity",
+                source,
+            )
+        })?;
+        if body.git_oid != Some(oid) || bytes.len() as u64 != body.size {
+            return Err(Error::new(
+                ErrorKind::Corruption,
+                "Git edit bytes changed before intent admission",
+            ));
+        }
+        literals.insert(oid.to_string(), body.size);
+    }
+    Ok(literals)
 }
 
 fn validate_edits(edits: &[FileEdit], limits: crate::ReadLimits, commit_bytes: u64) -> Result<()> {

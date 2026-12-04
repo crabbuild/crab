@@ -448,6 +448,8 @@ async fn git_tokens_are_read_scoped_and_revoked_with_the_browser_session() {
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    // Issuance follows delivery/cleanup of the earlier issue and batch fence.
+    h.drain_account_audit().await;
     let response = h
         .http
         .post(format!("{}/api/git-token", h.origin))
@@ -459,6 +461,7 @@ async fn git_tokens_are_read_scoped_and_revoked_with_the_browser_session() {
         .send()
         .await
         .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
     let issued: Value = serde_json::from_slice(&response.bytes().await.unwrap()).unwrap();
     let token = issued["token"].as_str().unwrap();
     let response = h
@@ -495,6 +498,7 @@ async fn lfs_tokens_enforce_scope_and_revocation_before_upload_publication() {
     let object_path = format!("/git/team/private.git/info/lfs/objects/{OID}?size=5");
     let mut read_token = None;
     for access in ["read", "write"] {
+        h.drain_account_audit().await;
         let response = h
             .http
             .post(format!("{}/api/git-token", h.origin))
@@ -679,5 +683,117 @@ async fn tokens_without_current_repository_identity_are_rejected_and_remain_revo
     let session = auth.load_session(session_key).await.unwrap();
     auth.remove_git_tokens(&session).await.unwrap();
     assert!(!principal(&h, &token).await.authenticated());
+    h.close().await;
+}
+
+#[tokio::test]
+async fn pending_git_issue_audit_rejects_without_effect_until_explicit_directory_delivery() {
+    use crate::cells::{Address, directory::security_audit};
+    use futures_util::TryStreamExt;
+    let h = Harness::new(false).await;
+    let cookie = h.login().await;
+    let session = h.json("/api/session", &cookie).await;
+    let request = || {
+        h.http
+            .post(format!("{}/api/git-token", h.origin))
+            .header(header::COOKIE, &cookie)
+            .header(header::ORIGIN, &h.origin)
+            .header("x-csrf-token", session["csrf"].as_str().unwrap())
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(json!({"owner":"team","repository":"private","access":"read"}).to_string())
+    };
+    let first = request().send().await.unwrap();
+    assert_eq!(first.status(), StatusCode::OK);
+    let first: Value = first.json().await.unwrap();
+    let auth = h.server.auth.as_ref().unwrap();
+    let session_key = auth::key(cookie.split_once('=').unwrap().1);
+    let marker_path = auth.state.identity_session_path(
+        session["user"]["issuer"].as_str().unwrap(),
+        session["user"]["subject"].as_str().unwrap(),
+        &session_key,
+    );
+    let marker_before = auth
+        .state
+        .store
+        .get_with_etag_bounded(&marker_path, 128 * 1024)
+        .await
+        .unwrap();
+    let children = object_store::path::Path::from(format!("{}/git-tokens", auth.state.prefix));
+    let before: std::collections::BTreeMap<_, _> = auth
+        .state
+        .store
+        .list_stream(&children)
+        .map_ok(|meta| (meta.location, (meta.e_tag, meta.size)))
+        .try_collect()
+        .await
+        .unwrap();
+    assert_eq!(before.len(), 1);
+    let blocked = request().send().await.unwrap();
+    assert_eq!(blocked.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(blocked.headers()[header::RETRY_AFTER], "1");
+    assert_eq!(
+        blocked.json::<Value>().await.unwrap()["error"]["code"],
+        "security_audit_pending"
+    );
+    assert_eq!(
+        auth.state
+            .store
+            .get_with_etag_bounded(&marker_path, 128 * 1024)
+            .await
+            .unwrap(),
+        marker_before
+    );
+    let after: std::collections::BTreeMap<_, _> = auth
+        .state
+        .store
+        .list_stream(&children)
+        .map_ok(|meta| (meta.location, (meta.e_tag, meta.size)))
+        .try_collect()
+        .await
+        .unwrap();
+    assert_eq!(after, before);
+    assert!(
+        principal(&h, first["token"].as_str().unwrap())
+            .await
+            .authenticated()
+    );
+    h.drain_account_audit().await;
+    let second = request().send().await.unwrap();
+    assert_eq!(second.status(), StatusCode::OK);
+    let second: Value = second.json().await.unwrap();
+    assert_ne!(first["token"], second["token"]);
+    h.drain_account_audit().await;
+    let cells = h.server.cells().unwrap();
+    let page = cells
+        .query::<security_audit::Export>(
+            Address::Directory,
+            None,
+            security_audit::PageInput {
+                filter: security_audit::Filter::default(),
+                continuation: None,
+            },
+        )
+        .await
+        .unwrap()
+        .output;
+    assert_eq!(
+        page.entries
+            .iter()
+            .filter(|entry| matches!(
+                entry.event.delta.change,
+                security_audit::Change::GitIssued { .. }
+            ))
+            .count(),
+        2
+    );
+    assert!(page.next.is_none());
+    let final_children: Vec<_> = auth
+        .state
+        .store
+        .list_stream(&children)
+        .try_collect()
+        .await
+        .unwrap();
+    assert_eq!(final_children.len(), 2);
     h.close().await;
 }

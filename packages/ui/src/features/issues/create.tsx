@@ -1,5 +1,5 @@
 import { repoHref } from "@/lib/repository-route";
-import { useState, type ReactNode } from "react";
+import { type ReactNode } from "react";
 import { Button } from "@/components/ui/button";
 import { navigate, type Repository } from "@/lib/api";
 import { Link } from "@/components/navigation/link";
@@ -10,6 +10,7 @@ import {
 } from "@/components/discussion/create/metadata";
 import { useCreateSubmission } from "@/components/discussion/create/submission";
 import type { Issue } from "./model";
+import { CreationRecoveryNotice } from "@/components/discussion/create/recovery-notice";
 import type { IssueTemplate } from "./templates";
 import type { MilestoneChoice } from "@/features/milestones/choices";
 import {
@@ -27,7 +28,7 @@ import {
 export function NewIssue({
   repo,
   csrf,
-  template,
+  template: initialTemplate,
   chooser,
   provenance,
   initialMilestone,
@@ -39,48 +40,76 @@ export function NewIssue({
   provenance?: ReactNode;
   initialMilestone?: MilestoneChoice;
 }) {
-  const fields =
-    template?.content.format === "form" ? template.content.fields : undefined;
-  const [title, setTitle] = useState(template?.title ?? "");
-  const [body, setBody] = useState(
-    template?.content.format === "markdown" ? template.content.body : "",
-  );
-  const [answers, setAnswers] = useState(() => initialAnswers(fields ?? []));
-  const [settings, setSettings] = useState<IssueSettings>({
-    type: null,
-    projects: [],
-  });
-  const [created, setCreated] = useState<Issue>();
-  const [metadata, setMetadata] = useState<MetadataDraft>({
-    labels: template?.labels ?? [],
-    assignees: template?.assignees ?? [],
-    milestone: initialMilestone ?? null,
-  });
+  const initialFields =
+    initialTemplate?.content.format === "form"
+      ? initialTemplate.content.fields
+      : [];
   const creation = useCreateSubmission<
     Issue | { number: number; transferred: true }
   >({
     repo,
     kind: "issues",
     csrf,
+    initial: {
+      title: initialTemplate?.title ?? "",
+      body:
+        initialTemplate?.content.format === "markdown"
+          ? initialTemplate.content.body
+          : "",
+      metadata: {
+        labels: initialTemplate?.labels ?? [],
+        assignees: initialTemplate?.assignees ?? [],
+        milestone: initialMilestone ?? null,
+      },
+      issue: {
+        template: initialTemplate ?? null,
+        answers: initialAnswers(initialFields),
+        settings: { type: null, projects: [] },
+      },
+    },
     onCreated: (issue) => {
       if (
-        !("transferred" in issue) &&
-        (settings.type || settings.projects.length)
+        !creation.draft.issue?.settings.type &&
+        !creation.draft.issue?.settings.projects.length
       )
-        setCreated(issue);
-      else
         navigate(
           repoHref(repo, { view: "issues", issue: String(issue.number) }),
         );
     },
   });
-  if (created)
+  const { title, body, metadata } = creation.draft;
+  const issueDraft = creation.draft.issue!;
+  const { template, answers, settings } = issueDraft;
+  const fields =
+    template?.content.format === "form" ? template.content.fields : undefined;
+  const setTitle = (title: string) =>
+    creation.updateDraft((current) => ({ ...current, title }));
+  const setBody = (body: string) =>
+    creation.updateDraft((current) => ({ ...current, body }));
+  const setMetadata = (metadata: MetadataDraft) =>
+    creation.updateDraft((current) => ({ ...current, metadata }));
+  const setSettings = (settings: IssueSettings) =>
+    creation.updateDraft((current) => ({
+      ...current,
+      issue: { ...current.issue!, settings },
+    }));
+  if (creation.completed)
     return (
       <FinishIssueCreation
         repo={repo}
         csrf={csrf}
-        issue={created}
+        issue={{ ...creation.completed, title }}
         settings={settings}
+        recovered={creation.recoveredCompletion}
+        onDone={() => {
+          creation.clear();
+          navigate(
+            repoHref(repo, {
+              view: "issues",
+              issue: String(creation.completed!.number),
+            }),
+          );
+        }}
       />
     );
   return (
@@ -90,7 +119,9 @@ export function NewIssue({
       </Link>
       <h2 className="mt-4">{template?.name ?? "New issue"}</h2>
       {provenance}
+      <CreationRecoveryNotice recovery={creation} />
       <CreationForm
+        attachmentDraft={creation.attachments}
         repo={repo}
         title={title}
         body={body}
@@ -102,11 +133,15 @@ export function NewIssue({
               fields={fields}
               answers={answers}
               onAnswer={(index, answer) =>
-                setAnswers((current) =>
-                  current.map((value, position) =>
-                    position === index ? answer : value,
-                  ),
-                )
+                creation.updateDraft((current) => ({
+                  ...current,
+                  issue: {
+                    ...current.issue!,
+                    answers: current.issue!.answers.map((value, position) =>
+                      position === index ? answer : value,
+                    ),
+                  },
+                }))
               }
               disabled={creation.locked}
             />

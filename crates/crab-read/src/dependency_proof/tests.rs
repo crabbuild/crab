@@ -41,6 +41,7 @@ fn lfs(size: u64) -> PointerDependency {
     )
     .unwrap();
     PointerDependency {
+        git_size: 0,
         blob: ObjectId::from_bytes_or_panic(&[2; 20]),
         pointer: PointerKind::Lfs(pointer),
     }
@@ -121,6 +122,7 @@ async fn fixture(store: Store) -> (StoreLayout<Store>, RepositorySnapshot, Point
         layout,
         snapshot,
         PointerDependency {
+            git_size: 0,
             blob: ObjectId::from_bytes_or_panic(&[1; 20]),
             pointer: PointerKind::Crab(Pointer {
                 file_hash,
@@ -201,6 +203,7 @@ async fn invalid_batches_reject_before_any_origin_read() {
         (vec![lfs(1025)], limits()),
         (
             vec![PointerDependency {
+                git_size: 0,
                 blob: ObjectId::null(gix_hash::Kind::Sha1),
                 pointer: PointerKind::NotAPointer,
             }],
@@ -396,6 +399,7 @@ async fn capsule_catalog_selects_and_verifies_crab_content() {
         .unwrap();
     catalog.encode().unwrap();
     let dependency = PointerDependency {
+        git_size: 0,
         blob: ObjectId::from_bytes_or_panic(&[3; 20]),
         pointer: PointerKind::Crab(Pointer {
             file_hash,
@@ -426,6 +430,7 @@ async fn capsule_catalog_rejects_missing_content_before_origin_reads() {
         }));
     let layout = StoreLayout::new(store, "capsule-missing-test".to_owned());
     let dependency = PointerDependency {
+        git_size: 0,
         blob: ObjectId::from_bytes_or_panic(&[4; 20]),
         pointer: PointerKind::Crab(Pointer {
             file_hash: [7; 32],
@@ -445,4 +450,105 @@ async fn capsule_catalog_rejects_missing_content_before_origin_reads() {
     .await;
     assert!(matches!(result, Err(DependencyProofError::Invalid { .. })));
     assert_eq!(reads.load(Ordering::Relaxed), 0);
+}
+
+#[tokio::test]
+async fn literal_evidence_requires_exact_blob_length_and_refuses_prepared_native_binding() {
+    let reads = Arc::new(AtomicUsize::new(0));
+    let observed = Arc::clone(&reads);
+    let store =
+        Store::new(Arc::new(InMemory::new())).with_read_request_observer(Arc::new(move |_| {
+            observed.fetch_add(1, Ordering::Relaxed);
+        }));
+    let layout = StoreLayout::new(store, "literal-proof".to_owned());
+    let pointer = Pointer {
+        file_hash: [7; 32],
+        size: 100,
+        shard_hint: None,
+    };
+    let bytes = pointer.serialize();
+    let oid = crab_git::incoming_pack::GeneratedObject::new(gix_object::Kind::Blob, bytes.clone())
+        .unwrap()
+        .oid();
+    for (length, prepared, accepted) in [
+        (bytes.len() as u64, false, true),
+        (bytes.len() as u64 + 1, false, false),
+        (bytes.len() as u64, true, false),
+    ] {
+        let dependency = PointerDependency {
+            blob: oid,
+            git_size: bytes.len() as u64,
+            pointer: PointerKind::Crab(pointer.clone()),
+        };
+        let mut catalog = PointerCatalog::new();
+        catalog.insert_literal(oid.to_string(), length).unwrap();
+        let excluded = if prepared {
+            BTreeSet::from([oid])
+        } else {
+            BTreeSet::new()
+        };
+        let result = verify_capsule_dependencies_except_prepared(
+            &layout,
+            &catalog,
+            &[dependency],
+            &excluded,
+            &BTreeSet::new(),
+            limits(),
+            &CancellationToken::new(),
+        )
+        .await;
+        assert_eq!(
+            result.is_ok(),
+            accepted,
+            "length={length} prepared={prepared}: {result:?}"
+        );
+    }
+    assert_eq!(reads.load(Ordering::Relaxed), 0);
+}
+
+#[tokio::test]
+async fn prepared_native_exclusion_is_exact_blob_identity_not_payload_hash() {
+    let layout = StoreLayout::new(
+        Store::new(Arc::new(InMemory::new())),
+        "literal-and-native".into(),
+    );
+    let pointer = Pointer {
+        file_hash: [7; 32],
+        size: 100,
+        shard_hint: None,
+    };
+    let managed = pointer.serialize();
+    let literal = String::from_utf8(managed.clone())
+        .unwrap()
+        .replace("https://crab.build/", "https://crab.dev/")
+        .into_bytes();
+    let managed_oid = crab_git::pointer_intent::blob_id(&managed).unwrap();
+    let literal_oid = crab_git::pointer_intent::blob_id(&literal).unwrap();
+    let dependencies = [
+        PointerDependency {
+            blob: literal_oid,
+            git_size: literal.len() as u64,
+            pointer: PointerKind::Crab(pointer.clone()),
+        },
+        PointerDependency {
+            blob: managed_oid,
+            git_size: managed.len() as u64,
+            pointer: PointerKind::Crab(pointer),
+        },
+    ];
+    let mut catalog = PointerCatalog::new();
+    catalog
+        .insert_literal(literal_oid.to_string(), literal.len() as u64)
+        .unwrap();
+    verify_capsule_dependencies_except_prepared(
+        &layout,
+        &catalog,
+        &dependencies,
+        &BTreeSet::from([managed_oid]),
+        &BTreeSet::new(),
+        limits(),
+        &CancellationToken::new(),
+    )
+    .await
+    .unwrap();
 }

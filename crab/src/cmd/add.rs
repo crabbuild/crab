@@ -1424,8 +1424,13 @@ async fn execute_add(
     }
 
     if publish_git_index
-        && let Err(error) =
-            pin_committed_recipes_before_path_replacement(&staging, &repo_root, &staged_entries)
+        && let Err(error) = pin_committed_recipes_before_path_replacement(
+            &staging,
+            &repo_root,
+            &staged_entries,
+            cancel,
+        )
+        .await
     {
         if let Err(cleanup_error) = rollback_unpublished_open_entries(
             &staging,
@@ -2587,10 +2592,11 @@ fn should_publish_git_index(
     !args.skip_git_add && staged_entry_count > 0 && summary.files_failed == 0
 }
 
-fn pin_committed_recipes_before_path_replacement(
+async fn pin_committed_recipes_before_path_replacement(
     staging: &StagingArea,
     repo_root: &Path,
     entries: &[StagedEntry],
+    cancel: &CancellationToken,
 ) -> Result<()> {
     let paths = entries
         .iter()
@@ -2602,7 +2608,33 @@ fn pin_committed_recipes_before_path_replacement(
                 .to_path_buf()
         })
         .collect::<Vec<_>>();
-    let committed_pointers = crate::git::worktree::committed_pointers_for_paths(repo_root, &paths)?;
+    use crate::cmd::hydrate::Hydrator;
+    let candidates = crate::git::worktree::committed_pointers_for_paths(repo_root, &paths)?;
+    if candidates.is_empty() {
+        return Ok(());
+    }
+    let config = crate::core::config::Config::resolve_for_repo(repo_root)?;
+    let hydrator =
+        crate::read::build_configured_cli_hydrator(&config, "add-committed-intent", cancel).await?;
+    let candidates = candidates.into_values().flatten().collect::<Vec<_>>();
+    let selected = if let Some(hydrator) = hydrator {
+        let selected = hydrator.select_candidates(candidates, cancel).await;
+        let close = hydrator.shutdown().await;
+        match (selected, close) {
+            (Ok(selected), Ok(())) => selected,
+            (Err(error), _) | (Ok(_), Err(error)) => return Err(error),
+        }
+    } else {
+        // An unconfigured local repository retains its explicit syntax contract.
+        candidates
+            .into_iter()
+            .map(crate::read::PointerCandidate::into_managed)
+            .collect()
+    };
+    let mut committed_pointers = HashMap::<PathBuf, Vec<Pointer>>::new();
+    for (path, pointer) in selected {
+        committed_pointers.entry(path).or_default().push(pointer);
+    }
     let mut pinned_hashes = HashSet::new();
 
     for (staged, relative_path) in entries.iter().zip(paths) {
@@ -6005,7 +6037,9 @@ mod tests {
             &staging,
             &repo,
             std::slice::from_ref(&second_entry),
+            &CancellationToken::new(),
         )
+        .await
         .unwrap();
         staging.mark_batch_published(&second_batch).unwrap();
 

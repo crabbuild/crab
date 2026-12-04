@@ -1,3 +1,4 @@
+import type { AttachmentDraft } from "./attachment-draft";
 import {
   useContext,
   useImperativeHandle,
@@ -107,6 +108,7 @@ export function Editor({
   autoFocus = false,
   hint,
   attachments = true,
+  attachmentDraft,
   rows = 8,
   placeholder = "Add context, ask a question, or share an update…",
   compact = false,
@@ -124,6 +126,7 @@ export function Editor({
   autoFocus?: boolean;
   hint?: ReactNode;
   attachments?: boolean;
+  attachmentDraft?: AttachmentDraft;
   rows?: number;
   placeholder?: string;
   compact?: boolean;
@@ -151,6 +154,7 @@ export function Editor({
     csrf ?? "",
     value,
     onChange,
+    attachmentDraft,
   );
   useImperativeHandle(ref, () => textarea.current as HTMLTextAreaElement);
 

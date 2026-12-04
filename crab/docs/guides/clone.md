@@ -71,6 +71,15 @@ project, clone lazily, run `crab configure <REMOTE> --no-auto-track` in the new
 checkout, review its staged project configuration, then hydrate. Clone does
 not silently rewrite committed storage policy.
 
+Clone and hydration preserve `.gitattributes`. A pointer-shaped report imported
+as ordinary Git content keeps its exact bytes; native files are selected using
+the same captured authenticated catalog as reconstruction, even without a
+filter attribute. Earlier releases inferred extension-wide tracking rules from
+pointer-shaped file content. That convenience is removed because it could make
+an ordinary report managed merely because a model shared its extension. Use
+`crab track '<pattern>'` when deliberately defining future clean policy, or the
+existing setup/add policy commands. Review and commit those policy changes.
+
 ## Examples
 
 ### Basic lazy clone (default)

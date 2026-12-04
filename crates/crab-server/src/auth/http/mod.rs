@@ -46,14 +46,16 @@ pub(crate) async fn login(
     let auth = server.auth.as_ref().ok_or(AuthError::Invalid)?;
     let return_to = query.return_to.unwrap_or_else(|| "/".into());
     validate_return_to(auth, &return_to)?;
-    if query.sign_up && !auth.can_sign_up() {
-        return Err(AuthError::Invalid);
-    }
     match auth.config.provider {
         AuthProvider::Oidc => {
             login_oidc(auth, return_to, server.email.is_some(), query.sign_up).await
         }
-        AuthProvider::GitHub => login_github(auth, return_to, server.email.is_some()).await,
+        AuthProvider::GitHub => {
+            if query.sign_up {
+                return Err(AuthError::Invalid);
+            }
+            login_github(auth, return_to, server.email.is_some()).await
+        }
     }
 }
 
@@ -84,7 +86,11 @@ async fn login_oidc(
     notification_email: bool,
     sign_up: bool,
 ) -> Result<Response, AuthError> {
-    let oidc = auth.oidc.as_ref().ok_or(AuthError::Invalid)?;
+    let _permit = auth.admission.try_acquire().map_err(|_| AuthError::Busy)?;
+    let oidc = auth.login_metadata().await?;
+    if sign_up && !oidc.can_sign_up {
+        return Err(AuthError::Invalid);
+    }
     let (challenge, verifier) = PkceCodeChallenge::new_random_sha256();
     let request = oidc
         .client
@@ -208,15 +214,18 @@ pub(crate) async fn callback(
     headers: HeaderMap,
     Query(query): Query<CallbackQuery>,
 ) -> Response {
-    let result = match server.auth.as_ref().map(|auth| auth.config.provider) {
-        Some(AuthProvider::Oidc) => finish_login(&server, headers, query).await,
-        Some(AuthProvider::GitHub) => finish_github_login(&server, headers, query).await,
-        None => Err(AuthError::Invalid),
-    };
+    let result = finish_login(&server, headers, query).await;
     match result {
         Ok(response) => response,
         Err(_) => Redirect::to("/?auth_error=sign_in_failed").into_response(),
     }
+}
+
+struct VerifiedLogin {
+    identity: Identity,
+    groups: Vec<String>,
+    lifetime: Duration,
+    verified_email: Option<String>,
 }
 
 async fn finish_login(
@@ -224,19 +233,69 @@ async fn finish_login(
     headers: HeaderMap,
     query: CallbackQuery,
 ) -> Result<Response, AuthError> {
+    use crate::cells::directory::security_audit::SignInStage;
     let auth = server.auth.as_ref().ok_or(AuthError::Invalid)?;
     let _permit = auth.admission.try_acquire().map_err(|_| AuthError::Busy)?;
-    let state = query.state.ok_or(AuthError::Invalid)?;
-    let cookie = cookie_value(&headers, auth.cookie_name(true)).ok_or(AuthError::Invalid)?;
-    if blake3::hash(state.as_bytes()) != blake3::hash(cookie.as_bytes()) {
-        return Err(AuthError::Invalid);
+    let original = async {
+        let state = query.state.ok_or(AuthError::Invalid)?;
+        let cookie = cookie_value(&headers, auth.cookie_name(true)).ok_or(AuthError::Invalid)?;
+        if blake3::hash(state.as_bytes()) != blake3::hash(cookie.as_bytes()) {
+            return Err(AuthError::Invalid);
+        }
+        auth.take_flow(key(&state)).await
     }
-    // Consume only after binding the state to this browser. Replays cannot exchange a code.
-    let flow = auth.take_flow(key(&state)).await?;
-    if flow.provider != AuthProvider::Oidc {
-        return Err(AuthError::Invalid);
+    .await;
+    let claim = match original {
+        Ok(claim) => claim,
+        Err(error) => {
+            server.metrics.record_unclaimed_callback_failure();
+            return Err(error);
+        }
+    };
+    let mut stage = SignInStage::Request;
+    let verified = async {
+        if claim.flow.provider != auth.config.provider {
+            return Err(AuthError::Invalid);
+        }
+        let code = query.code.ok_or(AuthError::Invalid)?;
+        match auth.config.provider {
+            AuthProvider::Oidc => verify_oidc_login(server, &claim.flow, code, &mut stage).await,
+            AuthProvider::GitHub => {
+                verify_github_login(server, &claim.flow, code, &mut stage).await
+            }
+        }
     }
-    let code = query.code.ok_or(AuthError::Invalid)?;
+    .await;
+    match verified {
+        Err(error) => {
+            claim.reject(auth, stage, &error).await?;
+            Err(error)
+        }
+        Ok(verified) => {
+            let flow = claim.admit(auth).await?;
+            establish_session(
+                server,
+                &headers,
+                flow.return_to,
+                verified.identity,
+                verified.groups,
+                verified.lifetime,
+                verified.verified_email,
+            )
+            .await
+        }
+    }
+}
+
+async fn verify_oidc_login(
+    server: &Server,
+    flow: &Flow,
+    code: String,
+    stage: &mut crate::cells::directory::security_audit::SignInStage,
+) -> Result<VerifiedLogin, AuthError> {
+    use crate::cells::directory::security_audit::SignInStage;
+    let auth = server.auth.as_ref().ok_or(AuthError::Invalid)?;
+    *stage = SignInStage::Discovery;
     // Discover fresh signing keys at every callback so provider rotation does not require a restart.
     let client = discover(&auth.config, auth.secret.clone(), &auth.http)
         .await?
@@ -248,13 +307,17 @@ async fn finish_login(
             auth.config.public_url.scheme() == "http",
         )
     };
+    *stage = SignInStage::Exchange;
     let tokens = client
         .exchange_code(AuthorizationCode::new(code))
         .map_err(AuthError::provider)?
-        .set_pkce_verifier(flow.verifier)
+        .set_pkce_verifier(openidconnect::PkceCodeVerifier::new(
+            flow.verifier.secret().clone(),
+        ))
         .request_async(&transport)
         .await
         .map_err(AuthError::provider)?;
+    *stage = SignInStage::Verification;
     let id_token = tokens.id_token().ok_or(AuthError::Invalid)?;
     let verifier = client.id_token_verifier();
     let claims = id_token
@@ -317,11 +380,8 @@ async fn finish_login(
         .email()
         .filter(|_| claims.email_verified() == Some(true))
         .map(|address| address.as_str().to_owned());
-    establish_session(
-        server,
-        &headers,
-        flow.return_to,
-        Identity {
+    Ok(VerifiedLogin {
+        identity: Identity {
             issuer: auth.config.issuer.as_str().to_owned(),
             subject,
             name,
@@ -329,8 +389,7 @@ async fn finish_login(
         groups,
         lifetime,
         verified_email,
-    )
-    .await
+    })
 }
 
 async fn establish_session(
@@ -350,6 +409,7 @@ async fn establish_session(
     let token = CsrfToken::new_random_len(32);
     let session_key = key(token.secret());
     let session = Arc::new(Session {
+        sign_in_id: uuid::Uuid::new_v4(),
         groups,
         identity,
         csrf: CsrfToken::new_random_len(32).secret().clone(),
@@ -489,23 +549,15 @@ async fn github_email(
     Ok(None)
 }
 
-async fn finish_github_login(
+async fn verify_github_login(
     server: &Server,
-    headers: HeaderMap,
-    query: CallbackQuery,
-) -> Result<Response, AuthError> {
+    flow: &Flow,
+    code: String,
+    stage: &mut crate::cells::directory::security_audit::SignInStage,
+) -> Result<VerifiedLogin, AuthError> {
+    use crate::cells::directory::security_audit::SignInStage;
     let auth = server.auth.as_ref().ok_or(AuthError::Invalid)?;
-    let _permit = auth.admission.try_acquire().map_err(|_| AuthError::Busy)?;
-    let state = query.state.ok_or(AuthError::Invalid)?;
-    let cookie = cookie_value(&headers, auth.cookie_name(true)).ok_or(AuthError::Invalid)?;
-    if blake3::hash(state.as_bytes()) != blake3::hash(cookie.as_bytes()) {
-        return Err(AuthError::Invalid);
-    }
-    let flow = auth.take_flow(key(&state)).await?;
-    if flow.provider != AuthProvider::GitHub {
-        return Err(AuthError::Invalid);
-    }
-    let code = query.code.ok_or(AuthError::Invalid)?;
+    *stage = SignInStage::Exchange;
     let secret = auth.secret.as_ref().ok_or(AuthError::Invalid)?;
     let (_, token_url, api_url) = github_endpoints(auth)?;
     let redirect = auth
@@ -534,6 +586,7 @@ async fn finish_github_login(
     if token.access_token.is_empty() || token.access_token.len() > 16 * 1024 {
         return Err(AuthError::Invalid);
     }
+    *stage = SignInStage::Profile;
     let user_url = api_url.join("user").map_err(AuthError::provider)?;
     let user_response = auth
         .http
@@ -572,20 +625,16 @@ async fn finish_github_login(
         None
     };
     drop(token);
-    establish_session(
-        server,
-        &headers,
-        flow.return_to,
-        Identity {
+    Ok(VerifiedLogin {
+        identity: Identity {
             issuer: auth.config.issuer.as_str().to_owned(),
             subject: user.id.to_string(),
             name,
         },
-        Vec::new(),
-        SESSION_LIFETIME,
+        groups: Vec::new(),
+        lifetime: SESSION_LIFETIME,
         verified_email,
-    )
-    .await
+    })
 }
 
 #[derive(Serialize)]
@@ -609,6 +658,7 @@ pub(crate) struct SessionIdentity {
 #[cfg_attr(test, derive(ts_rs::TS))]
 #[cfg_attr(test, ts(rename = "Session"))]
 pub(crate) struct SessionResponse {
+    sign_in_id: Option<uuid::Uuid>,
     authenticated: bool,
     mode: SessionMode,
     user: Option<SessionIdentity>,
@@ -651,6 +701,7 @@ pub(crate) async fn session(
     };
     let value = if principal.is_local() {
         SessionResponse {
+            sign_in_id: None,
             authenticated: true,
             mode: SessionMode::Local,
             user: None,
@@ -660,6 +711,7 @@ pub(crate) async fn session(
         }
     } else if let Some(session) = principal.user_session() {
         SessionResponse {
+            sign_in_id: Some(session.sign_in_id),
             authenticated: true,
             mode,
             // Keep the HTTP projection explicit so future private identity
@@ -675,6 +727,7 @@ pub(crate) async fn session(
         }
     } else {
         SessionResponse {
+            sign_in_id: None,
             authenticated: false,
             mode,
             user: None,

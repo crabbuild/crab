@@ -20,6 +20,7 @@ use tokio::{
 use url::Url;
 use uuid::Uuid;
 
+const REPOSITORY_HEADER: &str = "x-crab-repository-id";
 const REPORT_SCHEMA: u32 = 2;
 const MAX_LATENCY_MS: u64 = 60_000;
 const MINIMUM_TARGET_PERCENT: u64 = 95;
@@ -28,7 +29,7 @@ mod config;
 
 use config::{
     MutationSpec, TargetSpec, load_authority, load_headers, load_mutation_template,
-    validate_origin, validate_path, validate_targets,
+    resolve_mutations, validate_origin, validate_path, validate_targets,
 };
 
 #[derive(Debug, thiserror::Error)]
@@ -49,6 +50,10 @@ enum Error {
     Http(#[source] reqwest::Error),
     #[error("load qualification health response body failed")]
     HealthBody(#[source] BodyError),
+    #[error("load qualification repository lookup body failed")]
+    RepositoryBody(#[source] BodyError),
+    #[error("load qualification repository lookup response is invalid")]
+    RepositoryJson(#[source] serde_json::Error),
     #[error("load qualification worker failed")]
     Worker(#[source] tokio::task::JoinError),
     #[error("failed to encode load qualification report")]
@@ -72,7 +77,8 @@ struct Arguments {
     #[arg(long = "target", value_name = "NAME=CONCURRENCY@/PATH")]
     targets: Vec<TargetSpec>,
 
-    /// Repeated NAME=CONCURRENCY@/PATH|BODY_FILE POST targets with dynamic request IDs.
+    /// Repeated NAME=CONCURRENCY@/PATH|BODY_FILE repository POST targets with dynamic request IDs.
+    /// Resolve canonical repository paths to fixed UUIDs before any load starts.
     #[arg(long = "mutation", value_name = "NAME=CONCURRENCY@/PATH|BODY_FILE")]
     mutations: Vec<MutationSpec>,
 
@@ -133,6 +139,7 @@ struct ResolvedTarget {
     url: Url,
     method: LoadMethod,
     body_template: Option<Arc<str>>,
+    repository: Option<Uuid>,
 }
 
 #[derive(Default)]
@@ -441,7 +448,7 @@ async fn main() -> Result<(), Error> {
         .map(|target| target.concurrency)
         .sum::<usize>();
     let client = Client::builder()
-        .default_headers(headers)
+        .default_headers(headers.clone())
         .pool_max_idle_per_host(total_concurrency)
         .connect_timeout(Duration::from_secs(10))
         .timeout(Duration::from_secs(60))
@@ -462,6 +469,7 @@ async fn main() -> Result<(), Error> {
                 url,
                 method: LoadMethod::Get,
                 body_template: None,
+                repository: None,
             })
         })
         .collect::<Result<Vec<_>, Error>>()?;
@@ -474,8 +482,16 @@ async fn main() -> Result<(), Error> {
                 .map_err(Error::Url)?,
             method: LoadMethod::Post,
             body_template: Some(load_mutation_template(&mutation.body_file)?),
+            repository: None,
         });
     }
+    resolve_mutations(
+        &client,
+        &mut targets,
+        &headers,
+        arguments.max_response_bytes,
+    )
+    .await?;
     let started_at_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_err(|_| Error::Clock)?
@@ -662,13 +678,18 @@ fn target_rate_qualified(
 
 async fn request(client: &Client, target: &ResolvedTarget, max_bytes: u64) -> RequestOutcome {
     let started = Instant::now();
-    let request = match (target.method, target.body_template.as_deref()) {
-        (LoadMethod::Get, _) => client.get(target.url.clone()),
-        (LoadMethod::Post, Some(template)) => client
+    let request = match (
+        target.method,
+        target.body_template.as_deref(),
+        target.repository,
+    ) {
+        (LoadMethod::Get, _, _) => client.get(target.url.clone()),
+        (LoadMethod::Post, Some(template), Some(repository)) => client
             .request(Method::POST, target.url.clone())
             .header(CONTENT_TYPE, "application/json")
+            .header(REPOSITORY_HEADER, repository.to_string())
             .body(template.replace("{{request_id}}", &Uuid::now_v7().to_string())),
-        (LoadMethod::Post, None) => return RequestOutcome::Transport,
+        (LoadMethod::Post, _, _) => return RequestOutcome::Transport,
     };
     let response = match request.send().await {
         Ok(response) => response,

@@ -8,6 +8,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use crate::core::error::{CrabError, Result};
+use crate::read::PointerCandidate;
 use crab_types::pointer::Pointer;
 
 pub use crab_git::worktree::{
@@ -35,14 +36,14 @@ pub fn worktree_identity_for_path(path: &Path) -> Result<Option<String>> {
     crab_git::worktree::worktree_identity_for_path(path).map_err(Into::into)
 }
 
-/// Read Crab pointers for selected paths from `HEAD` and every local ref tip.
+/// Retain exact native-shaped Git candidates from `HEAD` and every local ref tip.
 ///
 /// Returns an empty map outside an initialized worktree. Fails if a reachable
 /// reference, commit, tree, or blob cannot be read exactly.
 pub fn committed_pointers_for_paths(
     repo_root: &Path,
     paths: &[PathBuf],
-) -> Result<HashMap<PathBuf, Vec<Pointer>>> {
+) -> Result<HashMap<PathBuf, Vec<PointerCandidate>>> {
     let dot_git = repo_root.join(".git");
     let dot_git_metadata = match std::fs::symlink_metadata(&dot_git) {
         Ok(metadata) => metadata,
@@ -126,12 +127,18 @@ pub fn committed_pointers_for_paths(
                     path.display()
                 ))
             })?;
-            if let Ok(pointer) = Pointer::parse(&blob.data) {
+            if let Some(candidate) = PointerCandidate::from_bytes(path.clone(), &blob.data)? {
+                if candidate.oid != entry.object_id() {
+                    return Err(CrabError::Internal(
+                        "committed Git blob identity mismatch".into(),
+                    ));
+                }
                 let path_pointers = pointers.entry(path.clone()).or_insert_with(Vec::new);
-                if !path_pointers.iter().any(|existing: &Pointer| {
-                    existing.file_hash == pointer.file_hash && existing.size == pointer.size
-                }) {
-                    path_pointers.push(pointer);
+                if !path_pointers
+                    .iter()
+                    .any(|existing: &PointerCandidate| existing.oid == candidate.oid)
+                {
+                    path_pointers.push(candidate);
                 }
             }
         }

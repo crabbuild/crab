@@ -118,7 +118,7 @@ async fn member_import_preserves_destination_policy_and_creator_during_owner_rec
     let account = ImportAccount::resolve(&h.server, &principal, Some(organization))
         .await
         .unwrap();
-    let jobs = account.jobs(catalog.root());
+    let jobs = account.jobs(&catalog);
     let (_, request) = jobs
         .resume_request(id, None, &["127.0.0.1".into()])
         .await
@@ -130,9 +130,16 @@ async fn member_import_preserves_destination_policy_and_creator_during_owner_rec
     let mirror = fixture.path().join(".git");
     let cancellation = CancellationToken::new();
     let refs = mirror_refs(&mirror, &cancellation).await.unwrap();
-    let snapshot = jobs::Snapshot::new("trunk".into(), &refs);
+    let snapshot = writer
+        .capture(&crate::git_import::native::Discovered {
+            head: "trunk".into(),
+            refs: refs.clone(),
+            peeled: Default::default(),
+        })
+        .await
+        .unwrap();
     writer.pin(&snapshot).await.unwrap();
-    let repository_id = jobs.repository_id(id);
+    let repository_id = jobs.repository_id(id).unwrap();
     let record = reserve_destination(
         &h.server,
         &account,
@@ -164,15 +171,19 @@ async fn member_import_preserves_destination_policy_and_creator_during_owner_rec
     let repository = open_destination(&catalog, &record, &snapshot)
         .await
         .unwrap();
-    publish_snapshot(
-        h.server.git_import.as_ref().unwrap(),
-        &writer,
-        snapshot.clone(),
+    let receive = ReceiveGrant::new(
         repository,
-        &mirror,
-        &cancellation,
+        Arc::clone(&writer),
+        snapshot.clone(),
         Some(member),
         None,
+        None,
+    );
+    publish_snapshot(
+        h.server.git_import.as_ref().unwrap(),
+        receive,
+        &mirror,
+        &cancellation,
     )
     .await
     .unwrap();

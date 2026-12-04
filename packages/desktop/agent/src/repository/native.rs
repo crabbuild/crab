@@ -9,7 +9,7 @@ use base64::{Engine as _, engine::general_purpose::STANDARD};
 use bytes::Bytes;
 use crab_sdk::operation::ReadProgress;
 use crab_sdk::storage::DirectStoreOptions;
-use crab_types::pointer_read::{Request, Response};
+use crab_types::pointer_read::{ContentKind, Request, Response};
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, Lines},
     process::{Child, ChildStdin, ChildStdout},
@@ -54,15 +54,44 @@ impl CapturedRead {
         self.opened
             .get_or_try_init(|| async {
                 let file = self.runtime.open(self, stop).await?;
-                if file.size != self.size {
+                if let Err(error) = self.validate_ready(file.size, &file.content) {
                     file.close().await?;
-                    return Err(AgentError::Other(
-                        "native reader opened a different file size".into(),
-                    ));
+                    return Err(error);
                 }
                 Ok(file)
             })
             .await
+    }
+
+    fn validate_ready(&self, size: u64, content: &ContentKind) -> Result<()> {
+        let valid = match content {
+            ContentKind::Git { oid } => {
+                let actual = crab_git::pointer_intent::blob_id(&self.pointer)
+                    .map_err(std::io::Error::other)?
+                    .to_string();
+                size == self.pointer.len() as u64 && *oid == actual
+            }
+            ContentKind::Crab => {
+                size == self.size
+                    && matches!(
+                        crab_git::classify(&self.pointer),
+                        crab_git::PointerKind::Crab(_)
+                    )
+            }
+            ContentKind::Lfs => {
+                size == self.size
+                    && matches!(
+                        crab_git::classify(&self.pointer),
+                        crab_git::PointerKind::Lfs(_)
+                    )
+            }
+        };
+        if !valid {
+            return Err(AgentError::Other(
+                "native reader opened different content authority".into(),
+            ));
+        }
+        Ok(())
     }
 
     pub(super) async fn close(&self) -> Result<()> {
@@ -97,6 +126,77 @@ impl Default for NativeReads {
 impl NativeReads {
     pub(super) fn read_token(&self) -> CancellationToken {
         self.0.stop.child_token()
+    }
+
+    pub(super) async fn classify(
+        &self,
+        root: &Path,
+        candidates: Vec<Bytes>,
+        stop: &CancellationToken,
+    ) -> Result<Vec<crab_types::pointer_read::Classification>> {
+        if candidates.is_empty() {
+            return Ok(Vec::new());
+        }
+        let selected = crate::storage_auth::current();
+        let options = selected.as_ref().map(Connection::options).transpose()?;
+        let root = root.to_owned();
+        let id = uuid::Uuid::new_v4().to_string();
+        let source_stop = self.read_token();
+        let _guard = source_stop.clone().drop_guard();
+        let worker_stop = source_stop.clone();
+        let (reply, receive) = oneshot::channel();
+        let (finished, completion) = watch::channel(Completion::Running);
+        let mut workers = self.0.workers.lock().await;
+        if workers.closed {
+            return Err(cancelled(&id));
+        }
+        while let Some(result) = workers.jobs.try_join_next() {
+            workers.record(result);
+        }
+        workers.jobs.spawn(async move {
+            let result = async {
+                let mut process =
+                    Process::spawn(&root, options.as_ref(), ReadProgress::channel().0).await?;
+                let result = async {
+                    let mut classified = Vec::with_capacity(candidates.len());
+                    for batch in
+                        candidates.chunks(crab_types::pointer_read::MAX_CLASSIFY_CANDIDATES)
+                    {
+                        classified.extend(
+                            process
+                                .classify(batch, selected.as_ref(), &worker_stop, &id)
+                                .await?,
+                        );
+                    }
+                    Ok(classified)
+                }
+                .await;
+                let close = process.finish().await;
+                match (result, close) {
+                    (Ok(value), Ok(())) => Ok(value),
+                    (Err(operation), Err(cleanup)) => Err(AgentError::Cleanup {
+                        operation: Box::new(operation),
+                        cleanup: Box::new(cleanup),
+                    }),
+                    (Err(error), _) | (_, Err(error)) => Err(error),
+                }
+            }
+            .await
+            .map_err(Arc::new);
+            let failure = result.as_ref().err().cloned();
+            let _ = reply.send(result.map_err(AgentError::Shared));
+            let _ = finished.send(Completion::Finished(failure.clone().map_or(Ok(()), Err)));
+            failure.map_or(Ok(()), |error| Err(AgentError::Shared(error)))
+        });
+        drop(workers);
+        tokio::select! {
+            result = receive => result.map_err(|_| AgentError::Other("native catalog classifier stopped".into()))?,
+            () = stop.cancelled() => {
+                source_stop.cancel();
+                completed(completion).await?;
+                Err(AgentError::OpCancelled { op_id: "catalog classification".into() })
+            },
+        }
     }
 
     pub(super) fn capture(
@@ -183,7 +283,7 @@ impl NativeReads {
                 return Err(cancelled(&id));
             }
         };
-        let size = match opened.and_then(|result| result) {
+        let metadata = match opened.and_then(|result| result) {
             Ok(size) => size,
             Err(error) => {
                 completed(completion).await?;
@@ -195,7 +295,8 @@ impl NativeReads {
             completion,
             stop: source_stop,
             id,
-            size,
+            size: metadata.size,
+            content: metadata.content,
         })
     }
 
@@ -244,6 +345,12 @@ pub(super) struct NativeFile {
     stop: CancellationToken,
     id: String,
     pub size: u64,
+    content: ContentKind,
+}
+
+struct Opened {
+    size: u64,
+    content: ContentKind,
 }
 
 struct Query {
@@ -254,6 +361,12 @@ struct Query {
 }
 
 impl NativeFile {
+    pub(super) fn size(&self) -> u64 {
+        self.size
+    }
+    pub(super) fn content_kind(&self) -> &ContentKind {
+        &self.content
+    }
     pub(super) async fn read(
         &self,
         offset: u64,
@@ -387,7 +500,7 @@ async fn actor(
     selected: Option<Connection>,
     options: Option<DirectStoreOptions>,
     receive: mpsc::Receiver<Query>,
-    ready: oneshot::Sender<Result<u64>>,
+    ready: oneshot::Sender<Result<Opened>>,
     stop: &CancellationToken,
     id: &str,
     read_progress: ReadProgress,
@@ -400,7 +513,7 @@ async fn actor(
         }
     };
     let setup = process.open(request, selected.as_ref(), stop, id).await;
-    let size = match setup {
+    let metadata = match setup {
         Ok(size) => size,
         Err(error) => {
             let close = process.finish().await;
@@ -416,7 +529,7 @@ async fn actor(
             };
         }
     };
-    let result = if ready.send(Ok(size)).is_ok() {
+    let result = if ready.send(Ok(metadata)).is_ok() {
         process.serve(receive, stop, id).await
     } else {
         Ok(())
@@ -437,5 +550,58 @@ fn unexpected(response: Response) -> AgentError {
 fn cancelled(id: &str) -> AgentError {
     AgentError::OpCancelled {
         op_id: id.to_owned(),
+    }
+}
+
+#[cfg(test)]
+mod ready_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn literal_ready_uses_exact_git_identity_and_length_before_native_size() {
+        let runtime = NativeReads::default();
+        let pointer = crab_types::pointer::Pointer {
+            file_hash: [7; 32],
+            size: u64::MAX,
+            shard_hint: None,
+        };
+        let bytes = Bytes::from(pointer.serialize());
+        let oid = crab_git::pointer_intent::blob_id(&bytes)
+            .unwrap()
+            .to_string();
+        let capture = runtime
+            .capture(
+                Path::new("."),
+                bytes.clone(),
+                pointer.size,
+                "ready-proof".into(),
+                ReadProgress::channel().0,
+            )
+            .unwrap();
+        assert!(
+            capture
+                .validate_ready(bytes.len() as u64, &ContentKind::Git { oid: oid.clone() })
+                .is_ok()
+        );
+        assert!(
+            capture
+                .validate_ready(pointer.size, &ContentKind::Crab)
+                .is_ok()
+        );
+        for (size, kind) in [
+            (pointer.size, ContentKind::Git { oid: oid.clone() }),
+            (bytes.len() as u64 + 1, ContentKind::Git { oid }),
+            (
+                bytes.len() as u64,
+                ContentKind::Git {
+                    oid: "0".repeat(40),
+                },
+            ),
+            (bytes.len() as u64, ContentKind::Crab),
+            (pointer.size, ContentKind::Lfs),
+        ] {
+            assert!(capture.validate_ready(size, &kind).is_err());
+        }
+        runtime.close().await.unwrap();
     }
 }

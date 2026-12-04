@@ -1,3 +1,4 @@
+import { useRequestLifetime } from "@/lib/request-lifetime";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { FileTree, useFileTree } from "@pierre/trees/react";
 import { Button } from "@/components/ui/button";
@@ -52,6 +53,16 @@ export function RepositoryTree({
   const [error, setError] = useState("");
   const [attempt, setAttempt] = useState(0);
   const [pending, setPending] = useState(0);
+  const captureTree = useRequestLifetime({
+    scope: JSON.stringify([repo.id, rev]),
+    reset: () => {
+      setPending(0);
+      setError("");
+    },
+  });
+  const captureSelection = useRequestLifetime({
+    scope: JSON.stringify([repo.id, rev, activePath]),
+  });
   const ancestors = useMemo(() => {
     const paths: { path: string; pathHex: string }[] = [];
     let pathHex = parentHex(activePathHex ?? "");
@@ -126,6 +137,9 @@ export function RepositoryTree({
     truncated: false,
   });
   const normalizedQuery = query.trim();
+  const captureSearch = useRequestLifetime({
+    scope: JSON.stringify([repo.id, rev, normalizedQuery]),
+  });
   const searchResults =
     searchState.query === normalizedQuery ? searchState.items : [];
   useLayoutEffect(() => {
@@ -149,6 +163,7 @@ export function RepositoryTree({
       return;
     }
     const controller = new AbortController();
+    const operation = captureSearch(() => !controller.signal.aborted);
     setSearchState({
       query: normalizedQuery,
       loading: true,
@@ -163,9 +178,13 @@ export function RepositoryTree({
           limit: "50",
         }),
         controller.signal,
+        repo.id,
+        undefined,
+        undefined,
+        operation.current,
       )
         .then(({ data }) => {
-          if (!controller.signal.aborted)
+          if (operation.current())
             setSearchState({
               query: normalizedQuery,
               loading: false,
@@ -174,7 +193,7 @@ export function RepositoryTree({
             });
         })
         .catch((failure: unknown) => {
-          if (!controller.signal.aborted)
+          if (operation.current())
             setSearchState({
               query: normalizedQuery,
               loading: false,
@@ -191,20 +210,21 @@ export function RepositoryTree({
       window.clearTimeout(timer);
       controller.abort();
     };
-  }, [repo.owner, repo.name, rev, normalizedQuery]);
+  }, [repo.owner, repo.name, rev, normalizedQuery, captureSearch]);
   function openSearchResult(entry: Entry) {
     setQuery("");
     select.current(entry);
   }
   useEffect(() => {
     const controller = new AbortController();
+    const operation = captureTree(() => !controller.signal.aborted);
     const loads = new Map<string, Promise<void>>();
     entries.current.clear();
     model.resetPaths([]);
     setError("");
     setPending(0);
     async function load(path: string, pathHex: string) {
-      if (controller.signal.aborted) return;
+      if (!operation.current()) return;
       const existing = loads.get(path);
       if (existing) return existing;
       const pendingLoad = (async () => {
@@ -220,8 +240,12 @@ export function RepositoryTree({
                 cursor,
               }),
               controller.signal,
+              repo.id,
+              undefined,
+              undefined,
+              operation.current,
             );
-            if (controller.signal.aborted) return;
+            if (!operation.current()) return;
             const additions = result.data.items.filter(
               (entry) => !entries.current.has(entry.path),
             );
@@ -237,14 +261,14 @@ export function RepositoryTree({
             cursor = result.data.next ?? undefined;
           } while (cursor);
         } catch (error: unknown) {
-          if (!controller.signal.aborted)
+          if (operation.current())
             setError(
               error instanceof Error
                 ? error.message
                 : "Could not load directory",
             );
         } finally {
-          if (!controller.signal.aborted) setPending((value) => value - 1);
+          if (operation.current()) setPending((value) => value - 1);
         }
       })();
       loads.set(path, pendingLoad);
@@ -265,23 +289,24 @@ export function RepositoryTree({
       if (loadDirectory.current === load)
         loadDirectory.current = () => Promise.resolve();
     };
-  }, [repo.owner, repo.name, rev, model, attempt]);
+  }, [repo.owner, repo.name, rev, model, attempt, captureTree]);
   useEffect(() => {
     let frame: number | undefined;
     let cancelled = false;
+    const operation = captureSelection(() => !cancelled);
     void (async () => {
       await loadDirectory.current("", "");
       for (const ancestor of ancestors) {
-        if (cancelled) return;
+        if (!operation.current()) return;
         const item = model.getItem(`${ancestor.path}/`);
         if (item && "expand" in item) item.expand();
         await loadDirectory.current(ancestor.path, ancestor.pathHex);
       }
-      if (cancelled || !activePath) return;
+      if (!operation.current() || !activePath) return;
       const item = model.getItem(activePath);
       if (!item) return;
       frame = requestAnimationFrame(() => {
-        if (cancelled) return;
+        if (!operation.current()) return;
         syncingSelection.current = true;
         item.select();
         syncingSelection.current = false;
@@ -292,7 +317,16 @@ export function RepositoryTree({
       cancelled = true;
       if (frame !== undefined) cancelAnimationFrame(frame);
     };
-  }, [repo.owner, repo.name, rev, model, attempt, activePath, ancestors]);
+  }, [
+    repo.owner,
+    repo.name,
+    rev,
+    model,
+    attempt,
+    activePath,
+    ancestors,
+    captureSelection,
+  ]);
   return (
     <>
       <InputGroup className="tree-search">

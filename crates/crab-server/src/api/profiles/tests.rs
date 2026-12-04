@@ -10,7 +10,7 @@ fn registration(handle: &str) -> Value {
 #[tokio::test]
 async fn profiles_require_preparation_session_and_csrf_and_expose_only_public_fields() {
     let h = Harness::new_unprepared(false).await;
-    let alice = h.login().await;
+    let alice = h.login_with_pending_account_audit().await;
     let response = h
         .http
         .get(format!("{}/api/profile", h.origin))
@@ -33,6 +33,7 @@ async fn profiles_require_preparation_session_and_csrf_and_expose_only_public_fi
         h.json("/api/profile", &alice).await,
         json!({"profile":null})
     );
+    h.drain_account_audit().await;
     let input = registration("alice");
     let csrf_missing = h
         .http

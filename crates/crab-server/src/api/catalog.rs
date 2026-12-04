@@ -702,7 +702,7 @@ async fn create_organization(
         Ok((record, default_branch))
     };
     let (record, default_branch) =
-        super::organizations::with_org_policy(&server, organization, prepare).await?;
+        super::organizations::with_policy(&server, organization, prepare).await?;
     let response = publish(&server, &principal, record, default_branch, initial).await?;
     ensure_can_create(&server, organization, actor).await?;
     app::account(&principal)?;

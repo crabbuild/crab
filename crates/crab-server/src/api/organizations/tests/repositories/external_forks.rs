@@ -256,7 +256,7 @@ async fn a_foreign_private_fork_keeps_destination_ownership_and_inherits_source_
     assert_eq!(refs["refs"].as_array().unwrap().len(), 1);
     let copied: Value = repository_write(
         &h, Method::POST, &format!("/api/repos/{namespace}/library/fork-sync"), &bob, fork_id,
-        json!({"branch":"refs/heads/feature","fork_oid":null,"upstream_oid":feature,"request_id":Uuid::now_v7()}),
+        json!({"branch":"refs/heads/feature","fork_oid":null,"upstream_oid":feature,"upstream_repository_id":source_id,"request_id":Uuid::now_v7()}),
     ).await.error_for_status().unwrap().json().await.unwrap();
     assert_eq!(copied["commit"], feature);
 
@@ -316,7 +316,7 @@ async fn a_foreign_private_fork_keeps_destination_ownership_and_inherits_source_
     let member_fork_id: Uuid = serde_json::from_value(visible["id"].clone()).unwrap();
     repository_write(
         &h, Method::POST, &format!("/api/repos/{namespace}/member-library/fork-sync"), &outsider, member_fork_id,
-        json!({"branch":"refs/heads/feature","fork_oid":null,"upstream_oid":feature,"request_id":Uuid::now_v7()}),
+        json!({"branch":"refs/heads/feature","fork_oid":null,"upstream_oid":feature,"upstream_repository_id":source_id,"request_id":Uuid::now_v7()}),
     ).await.error_for_status().unwrap();
     let inspector = h
         .json(

@@ -1,7 +1,9 @@
 use crate::tests::git::{git, success};
 
 mod faults;
-pub(crate) use faults::{fault_plan_intent, fault_plan_receipt, hold_policy_lease};
+pub(crate) use faults::{
+    fault_plan_intent, fault_plan_receipt, hold_policy_lease, reject_plan_commit,
+};
 mod sdk;
 
 use crate::server::Server;
@@ -625,6 +627,7 @@ async fn exercise(server: Arc<Server>, branch: &str) {
 
     let browser_payload = serde_json::json!({
         "branch": format!("refs/heads/{branch}"),
+        "request_id": uuid::Uuid::new_v4(),
         "expected_head": second,
         "path_hex": "646f63732f62726f777365722e747874",
         "content": "created without a checkout\n",
@@ -671,6 +674,7 @@ async fn exercise(server: Arc<Server>, branch: &str) {
         .body(
             serde_json::json!({
                 "branch": format!("refs/heads/{branch}"),
+                "request_id": uuid::Uuid::new_v4(),
                 "expected_head": second,
                 "path_hex": "7374616c652e747874",
                 "content": "stale\n",
@@ -710,6 +714,7 @@ async fn exercise(server: Arc<Server>, branch: &str) {
         .body(
             serde_json::json!({
                 "branch": format!("refs/heads/{branch}"),
+                "request_id": uuid::Uuid::new_v4(),
                 "expected_head": third,
                 "expected_blob": created_blob,
                 "path_hex": browser_path,
@@ -754,6 +759,7 @@ async fn exercise(server: Arc<Server>, branch: &str) {
         .body(
             serde_json::json!({
                 "branch": format!("refs/heads/{branch}"),
+                "request_id": uuid::Uuid::new_v4(),
                 "expected_head": fourth,
                 "expected_blob": created_blob,
                 "path_hex": browser_path,
@@ -774,6 +780,7 @@ async fn exercise(server: Arc<Server>, branch: &str) {
         .body(
             serde_json::json!({
                 "branch": format!("refs/heads/{branch}"),
+                "request_id": uuid::Uuid::new_v4(),
                 "expected_head": fourth,
                 "expected_blob": edited_blob,
                 "path_hex": browser_path,
@@ -822,6 +829,7 @@ async fn exercise(server: Arc<Server>, branch: &str) {
         .body(
             serde_json::json!({
                 "branch": format!("refs/heads/{branch}"),
+                "request_id": uuid::Uuid::new_v4(),
                 "expected_head": fifth,
                 "files": [
                     {
@@ -867,6 +875,7 @@ async fn exercise(server: Arc<Server>, branch: &str) {
         .body(
             serde_json::json!({
                 "branch": format!("refs/heads/{branch}"),
+                "request_id": uuid::Uuid::new_v4(),
                 "expected_head": sixth,
                 "files": [
                     {"path_hex": "524541444d452e6d64", "content_base64": "Y29sbGlkZQ=="},
@@ -899,6 +908,7 @@ async fn exercise(server: Arc<Server>, branch: &str) {
         .body(
             serde_json::json!({
                 "branch": format!("refs/heads/{branch}"),
+                "request_id": uuid::Uuid::new_v4(),
                 "expected_head": sixth,
                 "new_branch": proposal,
                 "path_hex": "70726f706f73616c2e6d64",
@@ -953,6 +963,7 @@ async fn exercise(server: Arc<Server>, branch: &str) {
         .body(
             serde_json::json!({
                 "branch": format!("refs/heads/{branch}"),
+                "request_id": uuid::Uuid::new_v4(),
                 "expected_head": sixth,
                 "new_branch": proposal,
                 "path_hex": "6e657665722e747874",
@@ -980,6 +991,7 @@ async fn exercise(server: Arc<Server>, branch: &str) {
         .body(
             serde_json::json!({
                 "branch": format!("refs/heads/{branch}"),
+                "request_id": uuid::Uuid::new_v4(),
                 "expected_head": sixth,
                 "new_branch": upload_proposal,
                 "files": [{
@@ -1086,6 +1098,7 @@ async fn exercise(server: Arc<Server>, branch: &str) {
         .body(
             serde_json::json!({
                 "branch": reference,
+                "request_id": uuid::Uuid::new_v4(),
                 "expected_head": base.to_string(),
                 "expected_blob": file["oid"],
                 "new_branch": "mode-proof",

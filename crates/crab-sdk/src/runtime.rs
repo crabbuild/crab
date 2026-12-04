@@ -342,6 +342,7 @@ mod tests {
             .unwrap(),
             None,
             None,
+            &std::collections::BTreeMap::new(),
             None,
         )
         .unwrap();

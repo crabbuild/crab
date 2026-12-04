@@ -1,0 +1,79 @@
+{
+  "kind": "local-component-acceptance",
+  "enterprise_qualified": false,
+  "source_commit": "63e8004dddd17ddc704f97ee539c985e73bf5f84",
+  "source_tree": "39545bf8633fd2d0b1e45448ee38543198f3d8a5",
+  "cargo_lock_sha256": "b557b593197b0c0e75b29ae90793e643a181a370efeccc75e9196214f1e6c568",
+  "ui_lock_sha256": "c6545d531e395de629f246b1cf48e14216dbde2a1e2018bb4668da8edc82efea",
+  "native": {
+    "binary_sha256": "61a9c0da50849f316cce5cc4d76c6d2dab40f4f76fba2494e0c459d306e02525",
+    "receipt_sha256": "a269dcf501d4495a299f8835b8ed1fa211d1336cb6bb550db3b2d0ad2476e3c9",
+    "checks": {
+      "fresh_create_push_issue_pull_review_direct_check_run_protected_merge": true,
+      "missing_stale_checks_reviews_and_direct_push_rejected": true,
+      "small_public_import_allrefs_fsck_and_protected_collaboration": true,
+      "issue_and_pull_unsubmitted_draft_reload": true,
+      "four_exact_lost_reply_cases": true,
+      "both_issue_pull_pending_across_graceful_restart": true,
+      "access_loss_root_export_denied_retry_retains_exact_raw": true,
+      "native_authoritative_counts_no_duplicate_effect": true,
+      "checkpoint_failure_zero_posts_editable_exportable": true,
+      "stock_git_lfs_clone_fsck_64mib": true,
+      "actual_browser_lfs_download_64mib": true,
+      "genuine_curl_timeout_interrupt_resume_206_sha": true,
+      "unsatisfiable_range_416_unauthenticated_401": true,
+      "historical_imported_crab_report_visible_literal_and_124byte_download": true,
+      "postrestart_merged_pulls_closed_issues_preserved": true
+    }
+  },
+  "kubernetes": {
+    "image_id": "sha256:77e07df7acd613f2ddf2f8b1ff95dd9ec8bc8db2aa4646975b1d96367a4cd064",
+    "platform": "linux/arm64",
+    "runtime": {
+      "build": {
+        "features": "provider-cdn",
+        "profile": "release",
+        "source_revision": "63e8004dddd17ddc704f97ee539c985e73bf5f84",
+        "target": "aarch64-unknown-linux-gnu",
+        "ui_manifest_sha256": "67712e88119a646573c451ffd330d23233e637ab86506c4392448763cac822d2"
+      },
+      "runtime": "cellar",
+      "version": "0.1.2"
+    },
+    "durability": "object",
+    "replicas": 3,
+    "distinct_nodes": true,
+    "zones": "logical labels on one physical host",
+    "authenticated_repository_create": true,
+    "authenticated_stock_git_push_clone_fsck": true,
+    "authenticated_peer_reads": 3,
+    "helper_sha256": "ffa275f2582e02bb13df152300bb370a9b4e97148448d34a328d40095beaec08",
+    "chart_archive_sha256": "c222b98db1c8c6ded5f8563f67aa89072252e235639e6158e9f57baea9bb2d8b",
+    "rendered_sha256": "db67f9d4fa4a7792e05f75743013d3c76ef1b6d2a657e795806c5c806a0be7bc"
+  },
+  "kubernetes_receipt_sha256": "c25cf18bf8414723d06211a6987fbc3af11b05a9628f21d4303f766862da972e",
+  "kubernetes_cleanup_ok": true,
+  "provider_images": [
+    "sha256:bffcab0c9d647aab0055d1c69d340b202d0909966b385932d4ead1aeb7602858",
+    "sha256:a78d6b79572168cb25886b80a8b5b8d4ed4390743e3eecb810538683e209dd6b"
+  ],
+  "browser_gate": {
+    "passed": 169,
+    "failed": 1,
+    "failure": "unchanged upstream calendar fixture assumes November while configured Kiritimati date is December1"
+  },
+  "limitations": [
+    "large-file3GiB/resume",
+    "crash/partition/fencing/heldjoin",
+    "independent external-key/fullroot restore",
+    "exact prior/candidate upgrades",
+    "capacity1000rps60s",
+    "managed enrollment003",
+    "administration004",
+    "production workload identity/networkpolicy/failure domains",
+    "managed enrollment/provisioning/security audit/remaining editor recovery not implemented",
+    "human digest-only stale import preserved; pinned-import recovery not yet accepted",
+    "production S3, enterprise IdP and multiarchitecture not qualified",
+    "GitHub CI pending; no release-readiness verdict"
+  ]
+}

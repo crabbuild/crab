@@ -2,6 +2,7 @@ use axum::http::{StatusCode, header};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use reqwest::{Method, Response};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::tests::http::Harness;
@@ -21,7 +22,12 @@ async fn upload(
     let session = h.json("/api/session", cookie).await;
     h.http
         .post(format!("{}{ROOT}/discussion-attachments", h.origin))
-        .query(&[("id", id.to_string()), ("name", name.to_owned())])
+        .query(&[
+            ("id", id.to_string()),
+            ("name", name.to_owned()),
+            ("size", bytes.len().to_string()),
+            ("sha256", format!("{:x}", Sha256::digest(bytes))),
+        ])
         .header(header::COOKIE, cookie)
         .header(header::ORIGIN, &h.origin)
         .header("x-csrf-token", session["csrf"].as_str().unwrap())
@@ -606,6 +612,53 @@ async fn issue_transfer_publishes_verified_attachments_with_destination_access()
     assert_eq!(
         h.json(&format!("{path}/comments"), &bob).await["items"][0]["body"],
         comment.replace(old, &new)
+    );
+    h.close().await;
+}
+
+#[tokio::test]
+async fn old_attachment_query_is_structured_and_has_no_native_upload_effect() {
+    let h = Harness::new(false).await;
+    let cookie = h.login().await;
+    let session = h.json("/api/session", &cookie).await;
+    let repository = h.server.repositories.values()[0].clone();
+    let id = Uuid::now_v7();
+    let response = h
+        .http
+        .post(format!("{}{ROOT}/discussion-attachments", h.origin))
+        .query(&[("id", id.to_string()), ("name", "old-tab.txt".into())])
+        .header(header::COOKIE, &cookie)
+        .header(header::ORIGIN, &h.origin)
+        .header("x-csrf-token", session["csrf"].as_str().unwrap())
+        .header("x-crab-repository-id", repository.id.to_string())
+        .body("unbound old bytes")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert!(
+        response.json::<Value>().await.unwrap()["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("Refresh this page")
+    );
+    assert!(
+        repository
+            .store
+            .list_prefix(&repository.layout.repo_path("discussion-attachments/v1"))
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        download(
+            &h,
+            &cookie,
+            &format!("/api/discussion-attachments/{}/{id}", repository.id)
+        )
+        .await
+        .status(),
+        StatusCode::NOT_FOUND
     );
     h.close().await;
 }

@@ -56,7 +56,7 @@ pub use captured_visibility::{
 pub use catalog_capture::{
     PublicationCatalogLookup, inspect_pointer_catalog_from_root,
     load_current_pointer_catalog_lookup, load_current_publication_catalog,
-    load_pointer_catalog_lookup_from_root,
+    load_pointer_catalog_and_visibility_from_root, load_pointer_catalog_lookup_from_root,
 };
 pub use history::{
     HistorySegment, HistorySegmentPointer, HistorySegmentState, MAX_HISTORY_CHAIN_BYTES,
@@ -113,10 +113,11 @@ pub use source_retention::{
 };
 #[cfg(feature = "storage")]
 pub use store::{
-    RefHeadSnapshot, RootSnapshot, capture_ref_head_snapshot, capture_ref_heads, create_root,
-    load_capsule_run, load_capsule_run_control, load_capsule_run_git_control, load_history_chain,
-    load_history_segment, load_layered_checkpoint, load_layered_checkpoint_control,
-    load_pointer_catalog, load_pointer_catalog_from_root, load_ref_heads_for_push, load_root,
+    RefHeadSnapshot, RootSnapshot, capture_ref_head_snapshot, capture_ref_heads,
+    capture_ref_heads_bounded, create_root, load_capsule_run, load_capsule_run_control,
+    load_capsule_run_git_control, load_history_chain, load_history_segment,
+    load_layered_checkpoint, load_layered_checkpoint_control, load_pointer_catalog,
+    load_pointer_catalog_from_root, load_ref_heads_for_push, load_root,
     resolve_referenced_activations,
 };
 pub use transaction::{CapsuleRefEdit, CapsuleTransaction};

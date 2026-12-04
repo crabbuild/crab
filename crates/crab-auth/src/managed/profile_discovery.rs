@@ -1,6 +1,6 @@
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::{future::Future, path::PathBuf, pin::Pin};
 
 use async_trait::async_trait;
 use reqwest::header::{CACHE_CONTROL, ETAG, IF_NONE_MATCH};
@@ -278,15 +278,23 @@ struct DiscoveryResponse {
     body: Vec<u8>,
 }
 
-#[async_trait]
 trait DiscoveryTransport: Send + Sync {
-    async fn fetch(&self, request: DiscoveryRequest) -> Result<DiscoveryResponse>;
-    async fn probe_origin(
-        &self,
+    fn fetch<'life0, 'async_trait>(
+        &'life0 self,
+        request: DiscoveryRequest,
+    ) -> Pin<Box<dyn Future<Output = Result<DiscoveryResponse>> + Send + 'async_trait>>
+    where
+        'life0: 'async_trait,
+        Self: 'async_trait;
+    fn probe_origin<'life0, 'async_trait>(
+        &'life0 self,
         endpoint: Url,
         enterprise_ca: Option<PathBuf>,
         system_roots: bool,
-    ) -> bool;
+    ) -> Pin<Box<dyn Future<Output = bool> + Send + 'async_trait>>
+    where
+        'life0: 'async_trait,
+        Self: 'async_trait;
 }
 
 struct ReqwestDiscoveryTransport;

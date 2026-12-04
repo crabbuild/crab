@@ -51,7 +51,11 @@ grafts and replacement refs cannot change pack contents, visibility evidence or
 fast-forward checks. A commit with missing parents cannot become a remote root.
 A first push with unavailable ancestors fails before refs change. An incremental
 push can reuse ancestry already published at its excluded remote tip. Crab leaves
-local Git history settings unchanged. The supported shallow/deepen fetch profile
+local Git history settings unchanged. With retained literal Git evidence, a
+shallow fast-forward checks new trees and committed attributes before reusing
+only a locally checksum-verified commit boundary present in the same captured
+remote visibility. Shallow markers and retained pack entries alone grant no
+history authority. The supported shallow/deepen fetch profile
 below retains its explicit client boundary.
 
 Visibility publication reuses a prior ref closure only for a proven fast-forward.

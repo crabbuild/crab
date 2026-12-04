@@ -1,3 +1,4 @@
+import { useRequestLifetime, isStaleRequest } from "@/lib/request-lifetime";
 import { Input } from "@/components/ui/input";
 import { Button } from "@/components/ui/button";
 import { endpoint, type Repository } from "@/lib/api";
@@ -19,28 +20,39 @@ export function ArchiveSettings({
   const [error, setError] = useState<string>();
   const fullName = `${repo.owner}/${repo.name}`;
   const action = repo.archived ? "unarchive" : "archive";
+  const capture = useRequestLifetime({
+    scope: repo.id,
+    route: true,
+    reset: () => {
+      setSaving(false);
+      setError(undefined);
+    },
+  });
 
   async function updateArchive() {
+    const lifetime = capture();
     setSaving(true);
     setError(undefined);
     try {
-      const response = await fetch(endpoint(repo, "settings/archive"), {
-        method: "PUT",
-        headers: {
-          Accept: "application/json",
-          "Content-Type": "application/json",
-          "X-CSRF-Token": csrf,
-          "X-Crab-Repository-Id": repo.id,
+      const response = await lifetime.fetch(
+        endpoint(repo, "settings/archive"),
+        {
+          method: "PUT",
+          headers: {
+            Accept: "application/json",
+            "Content-Type": "application/json",
+            "X-CSRF-Token": csrf,
+            "X-Crab-Repository-Id": repo.id,
+          },
+          body: JSON.stringify({
+            expected_version: repo.archive_version,
+            archived: !repo.archived,
+            repository: confirmation,
+          }),
         },
-        body: JSON.stringify({
-          expected_version: repo.archive_version,
-          archived: !repo.archived,
-          repository: confirmation,
-        }),
-      });
-      if (response.status === 401)
-        window.dispatchEvent(new Event("crab-session-expired"));
-      const body: unknown = await response.json();
+      );
+      const body: unknown = await lifetime.read(() => response.json());
+      lifetime.check();
       if (!response.ok) {
         const failure = body as { error?: { message?: string } };
         throw new Error(
@@ -51,13 +63,14 @@ export function ArchiveSettings({
       setConfirmation("");
       onChanged();
     } catch (failure) {
+      if (isStaleRequest(failure) || !lifetime.current()) return;
       setError(
         failure instanceof Error
           ? failure.message
           : `The repository could not be ${action}d`,
       );
     } finally {
-      setSaving(false);
+      if (lifetime.current()) setSaving(false);
     }
   }
 

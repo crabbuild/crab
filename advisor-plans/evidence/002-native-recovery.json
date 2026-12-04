@@ -1,0 +1,76 @@
+{
+  "evidence_kind": "component acceptance; not final enterprise release qualification",
+  "source_commit": "70fce87dc8390b968d88dbe6ab51eb52acfaddbb",
+  "source_tree": "d68ecb1fb0d3aee81ee9bf5d3a88995613d989bd",
+  "platform": "aarch64-apple-darwin",
+  "build_profile": "debug",
+  "durability": "Object",
+  "runtime": "Cellar0.1.2",
+  "binary_sha256": "451cac75d962cf2a98345f0e495c9e87523eeb81c26c6ba2abd6c868fbd1a741",
+  "embedded_ui_manifest_sha256": "d8d6c7328be812bd0565d74636917c28746b21c30b7bffa889e049d5c1e83d71",
+  "embedded_assets_verified": 408,
+  "provider": {
+    "kind": "local RustFS",
+    "fresh_instance": true,
+    "production_S3_qualified": false
+  },
+  "checks": {
+    "ui_unit_tests": 169,
+    "typecheck": "passed",
+    "production_ui_build": "passed",
+    "native_server_build": "passed",
+    "embedded_asset_hashes": "passed",
+    "unsubmitted_issue_and_pull_reload": "passed",
+    "issue_and_pull_counts_after_first_replay": {
+      "issues": 1,
+      "pulls": 1
+    },
+    "lost_native_reply_replays": {
+      "issue-lost-reply": {
+        "native_committed_status": 201,
+        "number": 1,
+        "recovered_number": 1,
+        "identical_wire_attempts": 2,
+        "wire_sha256": "78218d6dbe97ccba6f6c771e7ed1a60b23d85f7759897f4731e030fc2a828bd9",
+        "request_id": "c1912444-ab0c-4d79-a5a3-7a4c3ef3cb68"
+      },
+      "pull-lost-reply": {
+        "native_committed_status": 201,
+        "number": 1,
+        "recovered_number": 1,
+        "identical_wire_attempts": 2,
+        "wire_sha256": "04daec479843af906429052dd2481adc7e267eefdac39cb9f56b1782626eb741",
+        "request_id": "fb70fef9-6066-451a-ac4b-18df91e38784"
+      },
+      "access-restart-exact-replay": {
+        "native_committed_status": 201,
+        "number": 2,
+        "recovered_number": 2,
+        "identical_wire_attempts": 2,
+        "wire_sha256": "ae2363ad00a47d6ecae3fc88cc1fcd8ac4eaf95313c6dd6fce823e67d3a53009",
+        "request_id": "8dd208dc-1c10-4625-8eb2-ef8a21ce6fb9"
+      }
+    },
+    "access_loss_root_export": "passed",
+    "access_denial_retains_uncertain_command": "passed",
+    "native_graceful_restart_then_exact_replay": "passed",
+    "checkpoint_storage_failure_issue_posts": 0,
+    "checkpoint_failure_editable_input_and_export": "passed",
+    "affected_browser_tests": 65,
+    "affected_browser_files": [
+      "discussion-creation.e2e.ts",
+      "discussion-recovery.e2e.ts",
+      "issue-creation-settings.e2e.ts",
+      "catalog.e2e.ts",
+      "organization-repositories.e2e.ts"
+    ]
+  },
+  "limits": [
+    "Browser recovery uses sessionStorage; tab lifetime applies.",
+    "Synthetic fixture accounts only; human login untouched.",
+    "Graceful native restart tested; crash/fencing/automatic supervision not qualified.",
+    "Kubernetes and external-provider qualification not run for this commit.",
+    "Crab import and remaining ordered enterprise slices are open.",
+    "Previous full workflow and LFS receipts are a different source; not attributed here."
+  ]
+}

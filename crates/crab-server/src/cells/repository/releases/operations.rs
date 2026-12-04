@@ -236,7 +236,10 @@ impl Mutation for CompleteReleasePublication {
                 ))
             };
         };
-        if pending.expected_version != input.expected_version {
+        if pending.expected_version != input.expected_version
+            || release.version != pending.expected_version.max(1)
+            || pending.result_version != publication_result_version(pending.expected_version)?
+        {
             return Ok(MutationResult::Rejected(
                 CompleteReleasePublicationOutcome::Conflict,
             ));
@@ -340,20 +343,7 @@ impl Read for GetReleaseByTag {
         context: &mut Transaction<'_>,
         tag: Self::Input,
     ) -> crate::cells::Result<Self::Output> {
-        validate_tag_name(&tag)?;
-        // Tag claims are unique and indexed. Resolve the record in this query's
-        // snapshot instead of scanning release pages or opening a second Cell.
-        let result = context.sql(&SqlBatch {
-            statements: vec![statement(
-                "SELECT release_number FROM repository_release_tag_claims WHERE tag_name = ?",
-                vec![SqlValue::Text(tag)],
-            )],
-        })?;
-        result[0]
-            .rows
-            .first()
-            .map(|row| result_u64_from_row(row, 0))
-            .transpose()?
+        number_by_tag(context, &tag)?
             .map(|number| load_release_query(context, number))
             .transpose()
             .map(Option::flatten)
@@ -446,4 +436,20 @@ impl Read for ListReleases {
         };
         Ok(ReleasePage { items, next })
     }
+}
+
+pub(super) fn number_by_tag(
+    context: &Transaction<'_>,
+    tag: &str,
+) -> crate::cells::Result<Option<u64>> {
+    validate_tag_name(tag)?;
+    let result = context.query(
+        "SELECT release_number FROM repository_release_tag_claims WHERE tag_name = ?",
+        &[SqlValue::Text(tag.to_owned())],
+    )?;
+    result
+        .rows
+        .first()
+        .map(|row| result_u64_from_row(row, 0))
+        .transpose()
 }

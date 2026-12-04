@@ -48,6 +48,53 @@ fn catalog(files: u32) -> PointerCatalog {
 }
 
 #[tokio::test]
+async fn literal_column_splits_materializes_and_merges_without_losing_rows() {
+    let mut expected = PointerCatalog::new();
+    for index in 0..2000 {
+        expected
+            .insert_literal(format!("{index:040x}"), 100 + index % 156)
+            .unwrap();
+    }
+    let (pages, store, _) = fixture(&expected).await;
+    assert!(pages.descriptor.literals.as_ref().unwrap().height > 0);
+    let maximum = 8 * 1024 * 1024;
+    assert_eq!(
+        pages
+            .full(&store, &mut PageWork::new(maximum, 0))
+            .await
+            .unwrap(),
+        expected
+    );
+    let mut delta = PointerCatalog::new();
+    delta.insert_literal(format!("{:040x}", 2000), 150).unwrap();
+    let descriptor = pages
+        .apply(&store, &[delta.clone()], &mut PageWork::new(maximum, 0))
+        .await
+        .unwrap();
+    let root = descriptor.encode().unwrap();
+    let identity = *blake3::hash(&root).as_bytes();
+    store
+        .put_if_absent_verified(&pages.pages.path(&identity), root.clone())
+        .await
+        .unwrap();
+    let merged = CatalogPages::new(
+        object_store::path::Path::from("catalog"),
+        descriptor,
+        identity,
+        root.len() as u64,
+    )
+    .unwrap();
+    expected.apply(&delta).unwrap();
+    assert_eq!(
+        merged
+            .full(&store, &mut PageWork::new(maximum, 0))
+            .await
+            .unwrap(),
+        expected
+    );
+}
+
+#[tokio::test]
 async fn catalog_lookup_restarts_a_corrupt_edge_descriptor_and_verifies_edge_pages() {
     use crab_storage::StoreLayout;
     use crab_storage::cdn::{CdnAccess, CdnRoute, CdnTransport};

@@ -82,6 +82,13 @@ impl PointerReader {
         }
     }
 
+    /// Query exact literal Git intent from the same captured remote reader.
+    pub fn is_literal_blob(&self, oid: &str, size: u64) -> Result<bool> {
+        self.remote
+            .as_ref()
+            .map_or(Ok(false), |remote| remote.is_literal_blob(oid, size))
+    }
+
     /// Whether this reader can reconstruct through a configured store runtime.
     #[must_use]
     pub fn has_remote(&self) -> bool {

@@ -92,6 +92,11 @@ pub fn run_convert_with_cancel(
     cancel: &CancellationToken,
 ) -> Result<()> {
     check_cancelled(cancel)?;
+    super::block_on_runtime(crate::read::require_native_only_operation(
+        repo_root,
+        "lfs convert",
+        cancel,
+    ))?;
     let _lock = if dry_run {
         None
     } else {

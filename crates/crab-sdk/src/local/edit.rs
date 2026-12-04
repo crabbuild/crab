@@ -935,7 +935,7 @@ async fn partition_stage_paths(
         ));
     }
     let mut crab = std::collections::HashSet::new();
-    for fields in fields.chunks_exact(3) {
+    for fields in fields.as_chunks::<3>().0 {
         if fields[1] != b"filter" {
             return Err(Error::new(
                 ErrorKind::Corruption,

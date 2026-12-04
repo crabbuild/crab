@@ -1,3 +1,4 @@
+import { useRequestLifetime } from "@/lib/request-lifetime";
 import { useState } from "react";
 import {
   GearIcon,
@@ -183,8 +184,13 @@ function ProfileSettings({
     window.location.origin,
   ).href;
 
+  const captureAvatar = useRequestLifetime({
+    scope: organization.id,
+    route: true,
+  });
   async function saveOrganizationAvatar(nextAvatar: AvatarConfig | null) {
-    const response = await fetch(endpoint, {
+    const lifetime = captureAvatar();
+    const response = await lifetime.fetch(endpoint, {
       method: "PATCH",
       credentials: "same-origin",
       headers: {
@@ -203,7 +209,9 @@ function ProfileSettings({
       }),
     });
     if (!response.ok) {
-      const payload = (await response.json().catch(() => null)) as {
+      const payload = (await lifetime.read(() =>
+        response.json().catch(() => null),
+      )) as {
         error?: string;
         message?: string;
       } | null;
@@ -213,7 +221,10 @@ function ProfileSettings({
           `Request failed with status ${response.status}.`,
       );
     }
-    const updated = (await response.json()) as Organization;
+    const updated = (await lifetime.read(() =>
+      response.json(),
+    )) as Organization;
+    lifetime.check();
     setVersion(updated.version);
     return updated.avatar ?? null;
   }

@@ -267,7 +267,7 @@ async fn personal_fork_is_retired_on_removal_and_restored_only_with_previous_acc
             &format!("{fork_route}/fork-sync"),
             &bob,
             fork,
-            json!({"branch":"refs/heads/main","fork_oid":main["oid"],"upstream_oid":main["oid"]}),
+            json!({"branch":"refs/heads/main","fork_oid":main["oid"],"upstream_oid":main["oid"],"upstream_repository_id":id,"request_id":Uuid::now_v7()}),
         )
         .await
         .status(),

@@ -14,7 +14,11 @@ use tracing_subscriber::{
 
 mod assignments;
 mod ecs;
+mod import_recovery;
 mod lifecycle;
+mod provisioning;
+mod repository_upgrade;
+mod security_audit;
 mod setup;
 mod teams;
 
@@ -58,8 +62,11 @@ impl Arguments {
 enum Command {
     /// Run the public application and private management listeners.
     Serve,
-    /// Check the management listener's readiness endpoint.
-    Healthcheck,
+    /// Check private readiness, or native domain liveness when selected.
+    Healthcheck {
+        #[arg(long)]
+        liveness: bool,
+    },
     /// Validate required storage reads, lists, writes, coordination, and deletes.
     StorageProbe,
     /// Check a configured team deployment after bootstrapping its first organization.
@@ -68,6 +75,11 @@ enum Command {
     Accounts {
         #[command(subcommand)]
         command: AccountCommand,
+    },
+    /// Prepare the issuer snapshot after draining old provisioning writers.
+    Provisioning {
+        #[command(subcommand)]
+        command: ProvisioningCommand,
     },
     /// Create, adopt, or list cataloged repositories.
     Repository {
@@ -93,7 +105,35 @@ enum S3GatewayCommand {
 }
 
 #[derive(Subcommand)]
+enum ProvisioningCommand {
+    Status,
+    Prepare,
+    Seal {
+        #[arg(long)]
+        group: uuid::Uuid,
+        #[arg(long)]
+        organization: uuid::Uuid,
+        #[arg(long)]
+        team: uuid::Uuid,
+        #[arg(long)]
+        generation: uuid::Uuid,
+        #[arg(long)]
+        digest: String,
+    },
+}
+
+#[derive(Subcommand)]
 enum AccountCommand {
+    /// Inspect durable PAT/S3 source preparation and state-key binding.
+    CredentialStatus,
+    /// Convert PAT/S3 sources after stopping old writers and backing up root and keys.
+    PrepareCredentials,
+    /// Inspect explicit account security-event preparation.
+    SecurityAuditStatus,
+    /// Convert legacy account records after stopping old writers.
+    PrepareSecurityAudit,
+    /// Attempt one bounded account outbox reconciliation frame.
+    ReconcileSecurityAudit,
     /// Inspect suspension state for a subject from the configured identity provider.
     Status {
         #[arg(long)]
@@ -137,6 +177,29 @@ enum CellsCommand {
     InitializeDirectory,
     /// Print the shared Directory schema and migration state.
     DirectoryStatus,
+    /// Inspect the private permanent security-event sink.
+    SecurityAuditStatus,
+    /// Prepare the private security-event sink without historical events.
+    PrepareSecurityAudit,
+    /// Prepare deploy-token audit while old writers are stopped.
+    PrepareDeployAudit {
+        #[arg(long)]
+        repository: uuid::Uuid,
+    },
+    /// Inspect deploy-token audit preparation and pending delivery.
+    DeployAuditStatus {
+        #[arg(long)]
+        repository: uuid::Uuid,
+    },
+    /// Stream a captured security-event export through private management.
+    ExportSecurityAudit {
+        #[arg(long, requires = "subject")]
+        issuer: Option<String>,
+        #[arg(long, requires = "issuer")]
+        subject: Option<String>,
+        #[arg(long)]
+        csv: bool,
+    },
     /// Explicitly migrate the shared Directory in restartable bounded batches.
     MigrateDirectory,
     /// Register stable private account identities without creating public profiles or grants.
@@ -158,6 +221,20 @@ enum CellsCommand {
         #[arg(long)]
         actor: uuid::Uuid,
     },
+    /// Inspect native membership preparation and canonical journal admission.
+    OrganizationMembershipStatus {
+        #[arg(long)]
+        organization: uuid::Uuid,
+        #[arg(long)]
+        actor: uuid::Uuid,
+    },
+    /// Prepare manual and managed source authority in bounded native frames.
+    PrepareOrganizationMembership {
+        #[arg(long)]
+        organization: uuid::Uuid,
+        #[arg(long)]
+        actor: uuid::Uuid,
+    },
     /// Prepare shared projects for an existing organization using its current owner.
     PrepareOrganizationProjects {
         #[arg(long)]
@@ -171,6 +248,13 @@ enum CellsCommand {
         organization: uuid::Uuid,
         #[arg(long)]
         actor: uuid::Uuid,
+    },
+    /// Admit UUID-bound file commands with old writers stopped and backups retained.
+    PrepareFileCommands {
+        #[arg(long)]
+        owner: String,
+        #[arg(long)]
+        name: String,
     },
     /// Prepare canonical issue closure metadata in restartable bounded frames.
     PrepareIssueState {
@@ -195,6 +279,20 @@ enum CellsCommand {
     },
     /// Rebuild derived Git projection storage with snapshot-owned collection.
     PrepareProjectionState {
+        #[arg(long)]
+        owner: String,
+        #[arg(long)]
+        name: String,
+    },
+    /// Prepare release-asset receipts after stopping old writers and backing up the root.
+    PrepareReleaseAssets {
+        #[arg(long)]
+        owner: String,
+        #[arg(long)]
+        name: String,
+    },
+    /// Inspect release-asset receipt preparation without changing data.
+    ReleaseAssetsStatus {
         #[arg(long)]
         owner: String,
         #[arg(long)]
@@ -240,6 +338,23 @@ enum RepositoryCommand {
     Create(CreateRepository),
     /// Publish an existing canonical Crab repository to the catalog.
     Adopt(AdoptRepository),
+    /// Upgrade a cataloged Git format with all serving and direct writers stopped.
+    UpgradeFormat {
+        #[arg(long)]
+        owner: String,
+        #[arg(long)]
+        name: String,
+    },
+    /// Inspect one failed import with every serving/direct/old writer stopped.
+    InspectImportRecovery {
+        #[arg(long)]
+        input_file: PathBuf,
+    },
+    /// Retire only a proved unpublished import; retain its job and physical data.
+    AbandonUnpublishedImport {
+        #[arg(long)]
+        input_file: PathBuf,
+    },
     /// Replace a cataloged repository's membership.
     SetMembers(SetRepositoryMembers),
     /// Bind a repository to an organization or replace its team grants.
@@ -394,10 +509,11 @@ pub(super) async fn run() -> crab_server::Result<()> {
             }
             crab_server::serve(config).await
         }
-        Command::Healthcheck => healthcheck(&config).await,
+        Command::Healthcheck { liveness } => healthcheck(&config, liveness).await,
         Command::StorageProbe => crab_server::probe_storage(&config).await,
         Command::TeamPreflight => team_preflight(&config).await,
         Command::Accounts { command } => accounts(&config, command).await,
+        Command::Provisioning { command } => provisioning::run(&config, command).await,
         Command::Repository { command } => repository(&config, command).await,
         Command::Cells { command } => cells(&config, command).await,
         Command::S3Gateway {
@@ -421,6 +537,20 @@ async fn cells(config: &crab_server::Config, command: CellsCommand) -> crab_serv
             name,
             mappings_file,
         } => assignments::migrate(config, &owner, &name, mappings_file.as_deref()).await?,
+        CellsCommand::PrepareDeployAudit { repository } => {
+            security_audit::post(
+                config,
+                &format!("/internal/security-audit/repositories/{repository}"),
+            )
+            .await?
+        }
+        CellsCommand::DeployAuditStatus { repository } => {
+            management_body(
+                config,
+                &format!("/internal/security-audit/repositories/{repository}"),
+            )
+            .await?
+        }
         CellsCommand::InitializeDirectory => {
             management_request(config, reqwest::Method::POST, "/internal/directory", None)
                 .await?
@@ -455,6 +585,20 @@ async fn cells(config: &crab_server::Config, command: CellsCommand) -> crab_serv
             organization,
             actor,
         } => teams::prepare(config, organization, actor).await?,
+        CellsCommand::OrganizationMembershipStatus {
+            organization,
+            actor,
+        } => {
+            management_body(
+                config,
+                &format!("/internal/organizations/{organization}/membership?actor={actor}"),
+            )
+            .await?
+        }
+        CellsCommand::PrepareOrganizationMembership {
+            organization,
+            actor,
+        } => teams::prepare_membership(config, organization, actor).await?,
         CellsCommand::PrepareOrganizationProjects {
             organization,
             actor,
@@ -469,6 +613,9 @@ async fn cells(config: &crab_server::Config, command: CellsCommand) -> crab_serv
             )
             .await?
         }
+        CellsCommand::PrepareFileCommands { owner, name } => {
+            lifecycle::prepare(config, &owner, &name, lifecycle::Scope::File).await?
+        }
         CellsCommand::PrepareIssueState { owner, name } => {
             lifecycle::prepare(config, &owner, &name, lifecycle::Scope::Issue).await?
         }
@@ -481,8 +628,31 @@ async fn cells(config: &crab_server::Config, command: CellsCommand) -> crab_serv
         CellsCommand::PrepareProjectionState { owner, name } => {
             lifecycle::prepare(config, &owner, &name, lifecycle::Scope::Projection).await?
         }
+        CellsCommand::PrepareReleaseAssets { owner, name } => {
+            lifecycle::prepare(config, &owner, &name, lifecycle::Scope::ReleaseAsset).await?
+        }
+        CellsCommand::ReleaseAssetsStatus { owner, name } => {
+            let owner = url::form_urlencoded::byte_serialize(owner.as_bytes()).collect::<String>();
+            let name = url::form_urlencoded::byte_serialize(name.as_bytes()).collect::<String>();
+            management_body(
+                config,
+                &format!("/internal/repositories/{owner}/{name}/release-asset-state"),
+            )
+            .await?
+        }
         CellsCommand::PrepareReviewState { owner, name } => {
             lifecycle::prepare(config, &owner, &name, lifecycle::Scope::Review).await?
+        }
+        CellsCommand::ExportSecurityAudit {
+            issuer,
+            subject,
+            csv,
+        } => return security_audit::export(config, issuer, subject, csv).await,
+        CellsCommand::SecurityAuditStatus => {
+            management_body(config, "/internal/security-audit").await?
+        }
+        CellsCommand::PrepareSecurityAudit => {
+            security_audit::post(config, "/internal/security-audit").await?
         }
         CellsCommand::DirectoryStatus => management_body(config, "/internal/directory").await?,
         CellsCommand::MigrateDirectory => migrate_directory(config).await?,
@@ -528,9 +698,16 @@ async fn cells(config: &crab_server::Config, command: CellsCommand) -> crab_serv
         CellsCommand::RebuildSearch { owner, name } => {
             rebuild_search(config, &owner, &name).await?
         }
-        CellsCommand::Runtime => {
-            serde_json::to_vec(&serde_json::json!({"runtime": "cellar", "version": "0.1.2"}))?
-        }
+        CellsCommand::Runtime => serde_json::to_vec(&serde_json::json!({
+            "runtime": "cellar", "version": "0.1.2",
+            "build": {
+                "source_revision": env!("CRAB_SERVICE_SOURCE_SHA"),
+                "target": env!("CRAB_SERVICE_TARGET"),
+                "profile": env!("CRAB_SERVICE_PROFILE"),
+                "features": env!("CRAB_SERVICE_FEATURES"),
+                "ui_manifest_sha256": env!("CRAB_UI_MANIFEST_SHA256"),
+            }
+        }))?,
     };
     let mut stdout = std::io::stdout().lock();
     stdout.write_all(&bytes)?;
@@ -538,8 +715,9 @@ async fn cells(config: &crab_server::Config, command: CellsCommand) -> crab_serv
     Ok(())
 }
 
-async fn healthcheck(config: &crab_server::Config) -> crab_server::Result<()> {
-    management_request(config, reqwest::Method::GET, "/readyz", None).await?;
+async fn healthcheck(config: &crab_server::Config, liveness: bool) -> crab_server::Result<()> {
+    let path = if liveness { "/healthz" } else { "/readyz" };
+    management_request(config, reqwest::Method::GET, path, None).await?;
     // The hosted gateway reports liveness, as its standalone container does;
     // repository readiness stays on its own management listener.
     if let Some(gateway) = config.s3_gateway()? {
@@ -574,7 +752,49 @@ async fn team_preflight(config: &crab_server::Config) -> crab_server::Result<()>
             ));
         }
     }
-    healthcheck(config).await?;
+    let source: serde_json::Value = serde_json::from_slice(
+        &management_body(config, "/internal/accounts/security-audit").await?,
+    )?;
+    if source["state"] != "ready" {
+        return Err(crab_server::Error::TeamPreflight(
+            "Authentication audit sources are not prepared. Stop old writers; run cells prepare-security-audit then accounts prepare-security-audit before public ingress",
+        ));
+    }
+    if config
+        .auth
+        .as_ref()
+        .is_some_and(|auth| auth.state_key_file.is_some())
+    {
+        let credentials: serde_json::Value = serde_json::from_slice(
+            &management_body(config, "/internal/accounts/credentials").await?,
+        )?;
+        if credentials["state"] != "ready" {
+            return Err(crab_server::Error::TeamPreflight(
+                "Durable PAT/S3 credential sources are not prepared. Stop old writers, back up the root and state key, then run accounts prepare-credentials",
+            ));
+        }
+    }
+    if config
+        .auth
+        .as_ref()
+        .is_some_and(|auth| auth.scim_token_file.is_some())
+    {
+        let provisioning: serde_json::Value =
+            serde_json::from_slice(&management_body(config, "/internal/provisioning").await?)?;
+        if provisioning["ready"] != true {
+            return Err(crab_server::Error::TeamPreflight(
+                "SCIM issuer source is not prepared. Stop old provisioning writers, back up the root and external keys, then run provisioning prepare before public ingress",
+            ));
+        }
+    }
+    let sink: serde_json::Value =
+        serde_json::from_slice(&management_body(config, "/internal/security-audit").await?)?;
+    if sink["state"] != "ready" {
+        return Err(crab_server::Error::TeamPreflight(
+            "Security audit sink is not prepared. Run cells prepare-security-audit",
+        ));
+    }
+    healthcheck(config, false).await?;
     crab_server::probe_storage(config).await?;
     println!("Directory, private readiness, and workload storage access passed.");
     Ok(())
@@ -585,6 +805,40 @@ async fn accounts(
     command: AccountCommand,
 ) -> crab_server::Result<()> {
     let (path, input) = match command {
+        AccountCommand::CredentialStatus => {
+            println!(
+                "{}",
+                String::from_utf8_lossy(
+                    &management_body(config, "/internal/accounts/credentials").await?
+                )
+            );
+            return Ok(());
+        }
+        AccountCommand::PrepareCredentials => {
+            return security_audit::prepare_credentials(config).await;
+        }
+        AccountCommand::SecurityAuditStatus => {
+            println!(
+                "{}",
+                String::from_utf8_lossy(
+                    &management_body(config, "/internal/accounts/security-audit").await?
+                )
+            );
+            return Ok(());
+        }
+        AccountCommand::PrepareSecurityAudit => {
+            return security_audit::prepare_accounts(config).await;
+        }
+        AccountCommand::ReconcileSecurityAudit => {
+            println!(
+                "{}",
+                String::from_utf8_lossy(
+                    &security_audit::post(config, "/internal/accounts/security-audit/reconcile")
+                        .await?
+                )
+            );
+            return Ok(());
+        }
         AccountCommand::Status { subject } => (
             "/internal/accounts/status",
             serde_json::json!({"subject": subject}),
@@ -865,6 +1119,15 @@ async fn repository(
                 )
                 .await?;
             println!("{}", serde_json::to_string_pretty(&record)?);
+        }
+        RepositoryCommand::InspectImportRecovery { input_file } => {
+            import_recovery::run(config, &input_file, import_recovery::Operation::Inspect).await?;
+        }
+        RepositoryCommand::AbandonUnpublishedImport { input_file } => {
+            import_recovery::run(config, &input_file, import_recovery::Operation::Abandon).await?;
+        }
+        RepositoryCommand::UpgradeFormat { owner, name } => {
+            repository_upgrade::run(config, &owner, &name).await?;
         }
         RepositoryCommand::SetOrganization {
             owner,

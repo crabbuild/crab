@@ -1,5 +1,5 @@
 import { GitBranchIcon, SearchIcon } from "@primer/octicons-react";
-import { useRef, useState } from "react";
+import { useState } from "react";
 
 import { Result } from "@/components/request/result";
 import { Button } from "@/components/ui/button";
@@ -18,12 +18,12 @@ import {
 } from "@/components/ui/input-group";
 import {
   endpoint,
-  updateForkBranch,
   useRequest,
   type Ref,
   type Refs,
   type Repository,
 } from "@/lib/api";
+import { useForkCommands } from "../fork-commands";
 import { short } from "@/lib/format";
 
 const branchPrefix = "refs/heads/";
@@ -33,20 +33,18 @@ export function UpstreamBranches({
   repo,
   upstream,
   refs,
-  csrf,
   onRefresh,
 }: {
   repo: Repository;
   upstream: NonNullable<Repository["forked_from"]>;
   refs: Refs;
-  csrf: string;
   onRefresh: () => void;
 }) {
+  const commands = useForkCommands();
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState("");
   const [copying, setCopying] = useState<string>();
   const [error, setError] = useState<string>();
-  const attempt = useRef<{ name: string; oid: string; id: string }>(undefined);
   const branches = useRequest<Refs>(
     open ? endpoint(upstream, "refs") : null,
     upstream.id,
@@ -55,35 +53,27 @@ export function UpstreamBranches({
   const normalizedQuery = query.trim().toLowerCase();
 
   async function copy(ref: Ref) {
-    const prior = attempt.current;
-    const requestId =
-      prior?.name === ref.name && prior.oid === ref.oid
-        ? prior.id
-        : crypto.randomUUID();
-    attempt.current = { name: ref.name, oid: ref.oid, id: requestId };
     setCopying(ref.name);
     setError(undefined);
     try {
-      await updateForkBranch(
-        repo,
-        {
-          branch: ref.name,
-          fork_oid: null,
-          upstream_oid: ref.oid,
-          request_id: requestId,
-        },
-        csrf,
-      );
+      const saved = await commands.submit(repo, {
+        branch: ref.name,
+        fork_oid: null,
+        upstream_oid: ref.oid,
+        upstream_repository_id: upstream.id,
+      });
+      if (!saved) return;
       setOpen(false);
       onRefresh();
     } catch (failure) {
+      if (!commands.current()) return;
       setError(
         failure instanceof Error
           ? failure.message
           : "Could not copy the upstream branch.",
       );
     } finally {
-      setCopying(undefined);
+      if (commands.current()) setCopying(undefined);
     }
   }
 
@@ -117,7 +107,7 @@ export function UpstreamBranches({
             placeholder="Find an upstream branch…"
             value={query}
             onChange={(event) => setQuery(event.target.value)}
-            disabled={!!copying}
+            disabled={!!copying || commands.locked}
           />
           <InputGroupAddon>
             <SearchIcon aria-hidden="true" />
@@ -170,7 +160,7 @@ export function UpstreamBranches({
                           className="h-auto w-full justify-between gap-3 py-2 text-left whitespace-normal"
                           aria-label={`Copy ${name}`}
                           onClick={() => void copy(ref)}
-                          disabled={!!copying}
+                          disabled={!!copying || commands.locked}
                         >
                           <span className="min-w-0 wrap-anywhere">{name}</span>
                           <span className="shrink-0 font-mono text-xs text-muted-foreground">
@@ -190,20 +180,37 @@ export function UpstreamBranches({
             );
           }}
         </Result>
-        {error && (
+        {(error || commands.error) && (
           <div className="grid justify-items-start gap-2">
-            <p role="alert">{error}</p>
-            <Button
-              type="button"
-              variant="outline"
-              size="sm"
-              onClick={() => {
-                setOpen(false);
-                onRefresh();
-              }}
-            >
-              Refresh branches
-            </Button>
+            <p role="alert">{error ?? commands.error}</p>
+            {commands.intent ? (
+              <>
+                <p>
+                  The original submission is saved. Close this dialog to retry
+                  or export it from Saved fork submission.
+                </p>
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  onClick={() => setOpen(false)}
+                >
+                  Close to recover submission
+                </Button>
+              </>
+            ) : (
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                onClick={() => {
+                  setOpen(false);
+                  onRefresh();
+                }}
+              >
+                Refresh branches
+              </Button>
+            )}
           </div>
         )}
       </DialogContent>

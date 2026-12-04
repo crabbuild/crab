@@ -139,17 +139,24 @@ async fn mentions_include_group_only_profiles_with_live_signed_grants() {
     .await;
     assert_eq!(h.json(&by_handle, &alice).await, expected);
     let auth = h.server.auth.as_ref().unwrap();
-    let suspended = auth.set_account_suspended("bob-id", 0, true).await.unwrap();
-    assert_eq!(h.json(&by_handle, &alice).await, json!({"items":[]}));
-    auth.set_account_suspended("bob-id", suspended.revision, false)
+    let suspended = auth
+        .set_account_suspended([1; 32], "bob-id", 0, true)
         .await
         .unwrap();
     assert_eq!(h.json(&by_handle, &alice).await, json!({"items":[]}));
-    h.login().await;
+    h.drain_account_audit().await;
+    auth.set_account_suspended([1; 32], "bob-id", suspended.revision, false)
+        .await
+        .unwrap();
+    assert_eq!(h.json(&by_handle, &alice).await, json!({"items":[]}));
+    let restored_bob = h.login().await;
     assert_eq!(h.json(&by_handle, &alice).await, expected);
-    auth.revoke_identity(&h.provider.issuer, "bob-id")
-        .await
-        .unwrap();
+    assert_eq!(
+        h.write(Method::POST, "/auth/logout", &restored_bob, Value::Null)
+            .await
+            .status(),
+        StatusCode::NO_CONTENT
+    );
     assert_eq!(h.json(&by_handle, &alice).await, json!({"items":[]}));
     h.close().await;
 }

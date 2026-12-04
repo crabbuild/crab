@@ -93,6 +93,9 @@ impl PointerCatalogInspection {
             let mut rows = rows.restart();
             let mut grouped = Reducer::<Grouped>::new();
             while let Some(entry) = rows.next(&space).await? {
+                if entry.key[0] == 3 {
+                    continue;
+                }
                 grouped.add(&space, Grouped::new(entry)?).await?;
             }
             let run = grouped.finish(&space).await?;

@@ -8,7 +8,7 @@ use std::{
 
 use axum::http::{StatusCode, header};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use reqwest::Client;
+use reqwest::{Client, RequestBuilder, Response};
 use serde_json::{Value, json};
 use tokio::process::{Child, Command};
 use tokio_util::task::AbortOnDropHandle;
@@ -28,6 +28,7 @@ pub(super) struct Replica {
 
 pub(super) struct ProcessFixture {
     binary: PathBuf,
+    storage_endpoint: String,
     pub(super) local: tempfile::TempDir,
     pub(super) provider: Arc<Provider>,
     pub(super) client: Client,
@@ -39,11 +40,15 @@ pub(super) struct ProcessFixture {
 
 impl ProcessFixture {
     pub(super) async fn new(scenario: &str) -> Self {
+        Self::with_endpoint(scenario, &std::env::var("AWS_ENDPOINT_URL_S3").unwrap()).await
+    }
+
+    pub(super) async fn with_endpoint(scenario: &str, storage_endpoint: &str) -> Self {
         let required = |name| std::env::var(name).unwrap_or_else(|_| panic!("missing {name}"));
         let binary = std::path::PathBuf::from(required("CRAB_HTTP_CELL_TEST_BINARY"));
         let bucket = required("CRAB_HTTP_CELL_TEST_BUCKET");
         let prefix = required("CRAB_HTTP_CELL_TEST_PREFIX");
-        let endpoint = url::Url::parse(&required("AWS_ENDPOINT_URL_S3")).unwrap();
+        let endpoint = url::Url::parse(storage_endpoint).unwrap();
         assert!(endpoint.host_str() == Some("127.0.0.1") && endpoint.scheme() == "http");
         assert!(!prefix.trim_matches('/').is_empty());
         let storage = format!("s3://{bucket}/{prefix}/{scenario}-{}", Uuid::now_v7());
@@ -123,6 +128,7 @@ scim_token_file = {scim_key:?}
         drop(listeners);
 
         run(server_command(&binary, &first.config)
+            .env("AWS_ENDPOINT_URL_S3", storage_endpoint)
             .args([
                 "repository",
                 "create",
@@ -144,6 +150,7 @@ scim_token_file = {scim_key:?}
             .unwrap();
         Self {
             binary,
+            storage_endpoint: storage_endpoint.to_owned(),
             local,
             provider,
             client,
@@ -155,11 +162,31 @@ scim_token_file = {scim_key:?}
     }
 
     pub(super) fn command(&self, replica: &Replica) -> Command {
-        server_command(&self.binary, &replica.config)
+        let mut command = server_command(&self.binary, &replica.config);
+        command.env("AWS_ENDPOINT_URL_S3", &self.storage_endpoint);
+        command
     }
 
     pub(super) async fn start(&self, replica: &Replica) -> Child {
-        start(&self.binary, &replica.config, &self.client, &replica.origin).await
+        start(
+            &self.binary,
+            &replica.config,
+            &self.client,
+            &replica.origin,
+            &self.storage_endpoint,
+        )
+        .await
+    }
+
+    pub(super) async fn prepare_account_audit(&self, replica: &Replica) {
+        run(self
+            .command(replica)
+            .args(["cells", "prepare-security-audit"]))
+        .await;
+        run(self
+            .command(replica)
+            .args(["accounts", "prepare-security-audit"]))
+        .await;
     }
 
     pub(super) async fn handoff(&self, replica: &Replica, process: Child) {
@@ -217,10 +244,17 @@ pub(super) async fn run(command: &mut Command) -> String {
         .to_owned()
 }
 
-async fn start(binary: &Path, config: &Path, client: &Client, origin: &str) -> Child {
+async fn start(
+    binary: &Path,
+    config: &Path,
+    client: &Client,
+    origin: &str,
+    storage_endpoint: &str,
+) -> Child {
     let log_path = config.with_extension("log");
     let log = std::fs::File::create(&log_path).unwrap();
     let mut process = server_command(binary, config)
+        .env("AWS_ENDPOINT_URL_S3", storage_endpoint)
         .arg("serve")
         .stdout(Stdio::from(log.try_clone().unwrap()))
         .stderr(Stdio::from(log))
@@ -267,18 +301,71 @@ async fn wait(mut process: Child) {
     );
 }
 
+pub(super) async fn issue_git_token(request: RequestBuilder) -> Value {
+    // This rejection occurs before static child creation. Do not retry a lost
+    // reply, transport error, or any other status: issuance is not idempotent.
+    tokio::time::timeout(Duration::from_secs(30), async {
+        for _ in 0..30 {
+            let response = request.try_clone().unwrap().send().await.unwrap();
+            if response.status() != StatusCode::SERVICE_UNAVAILABLE {
+                assert_eq!(response.status(), StatusCode::OK);
+                return response.json().await.unwrap();
+            }
+            let seconds = response
+                .headers()
+                .get(header::RETRY_AFTER)
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .parse::<u64>()
+                .unwrap();
+            let rejection: Value = response.json().await.unwrap();
+            assert_eq!(rejection["error"]["code"], "security_audit_pending");
+            assert!((1..=30).contains(&seconds));
+            tokio::time::sleep(Duration::from_secs(seconds)).await;
+        }
+        panic!("Git credential audit backpressure did not clear");
+    })
+    .await
+    .expect("Git credential audit delivery exceeded its fixture deadline")
+}
+
+pub(super) async fn scim_response(request: RequestBuilder) -> Response {
+    // Positive provisioning can wait for an earlier audit delta to drain. Retry
+    // the same frozen HTTP body only on SCIM's explicit unavailable response.
+    tokio::time::timeout(Duration::from_secs(60), async {
+        for attempt in 0..8 {
+            let response = request.try_clone().unwrap().send().await.unwrap();
+            if response.status() != StatusCode::SERVICE_UNAVAILABLE || attempt == 7 {
+                return response;
+            }
+            let seconds = response
+                .headers()
+                .get(header::RETRY_AFTER)
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .parse::<u64>()
+                .unwrap();
+            tokio::time::sleep(Duration::from_secs(seconds)).await;
+        }
+        unreachable!("bounded SCIM retry returned its final response")
+    })
+    .await
+    .unwrap()
+}
+
 pub(super) async fn provision(client: &Client, origin: &str, subject: &str) -> String {
-    let user: Value = client
+    let request = client
         .post(format!("{origin}/scim/v2/Users"))
         .bearer_auth(TEST_SCIM_TOKEN)
         .header(header::CONTENT_TYPE, "application/scim+json")
         .json(&json!({
             "schemas": ["urn:ietf:params:scim:schemas:core:2.0:User"],
             "externalId": subject, "userName": format!("{subject}@example.test"),
-        }))
-        .send()
+        }));
+    let user: Value = scim_response(request)
         .await
-        .unwrap()
         .error_for_status()
         .unwrap()
         .json()

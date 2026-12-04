@@ -65,12 +65,16 @@ One line per owner. Rules that span owners are in [Invariants](#invariants).
 | `auth/oidc/` | Verified signed group claims and their bounds. Group-backed sessions have a fifteen-minute ceiling. |
 | `auth/personal_tokens/` | Account-bound personal access tokens for GitHub clients: issue, list, revoke, and verification. |
 | `auth/s3_keys/` | Account-bound S3 access keys with the same lifecycle as personal tokens. |
-| `auth/account_credentials.rs` | Record, account index, issuance, and revocation shared by personal tokens and S3 keys. |
+| `auth/account_credentials/` | PAT/S3 per-credential authority, generation-bound discovery, exact non-secret request recovery, and explicit preparation. |
+| `auth/accounts/audit.rs` | AccountV3 preparation, bounded source discovery, and exact event acknowledgement. |
+| `auth/session_state/` | Identity markers, browser/Git child inventory, and generation-bound session and credential fences. |
+| `auth/flows/` | Browser-bound sign-in claims, one-way admission, legacy retirement, and exact audit acknowledgement. |
+| `server/security_audit/` | Shared bounded source delivery, including deleted Repository Cells when authentication is disabled. |
 | `auth/deploy_tokens/` | Administrator issue and revoke, plus Git-only authentication of read-only repository credentials. |
 | `auth/automation.rs` | Binds Git-only credentials to an Organization Cell, repository UUID, and current ownership epoch. |
 | `auth/accounts.rs` | Durable suspension revisions. Mutations go through private `server/management/accounts.rs` and the `accounts` CLI. |
-| `auth/scim/` | Bearer-only user directory and its durable pending change. |
-| `auth/scim/groups/` | Durable group roster and link intent. |
+| `auth/scim/` | Bearer-only provisioning endpoints, group-link consent, and actor-bound request recovery. |
+| `auth/scim/issuer/` | Prepared issuer snapshot, desired state, captured work, fair continuation, and exact User deletion audit acknowledgement. |
 
 ### Git, receive, imports, and forks
 
@@ -81,7 +85,7 @@ One line per owner. Rules that span owners are in [Invariants](#invariants).
 | `git/receive/recent_pushes.rs` | Records recent-push candidates before Git publication. |
 | `api/fork_sync.rs`, `git/receive/fork_sync.rs` | Copy a missing upstream branch or fast-forward an existing one. |
 | `git_import/authority.rs` | Applies current creation visibility policy to the acting member of an organization Git import. |
-| `git_import/jobs.rs` | Actor-scoped durable import status and worker heartbeats. |
+| `git_import/jobs/` | Actor-scoped durable import status and worker heartbeats. |
 | `git_import/workflow.rs` | Publishes the selected visibility at catalog readiness, after snapshot verification. |
 | `repository/commit_closures.rs` | Reconciles live and interrupted commit-closure writes. |
 | `repository::ref_oid` | Selected-ref data plane lookup without opening packs. |
@@ -96,6 +100,8 @@ One line per owner. Rules that span owners are in [Invariants](#invariants).
 | `src/cells/address.rs` | Identifies Repository, Directory and Organization targets. Commands and reads declare their native class. |
 | `src/cells/repository/schema.rs` | Repository initialization, using the canonical `src/cells/schema.sql`. |
 | `src/cells/repository/mod.rs` | Repository Cell facade that exposes typed operations. |
+| `cells/repository/deploy_tokens/` | Deploy-token ledger and atomic issue/revoke security outbox. |
+| `cells/repository/file_commands/` | Compact UUID-bound file reservations and frozen author, time, and ref metadata. `api/contents/` hashes bytes and builds Git. `git/receive/` owns publication proof. |
 
 ### Repository Cell: issues
 
@@ -266,6 +272,7 @@ submissions before HTTP effects.
 | `cells/directory/issue_views.rs` | Account-private issue searches keyed by account and repository UUID. Collection versions are retained after deletion. |
 | `cells/directory/saved_replies.rs` | Account-private versioned snippets. Its HTTP handlers derive the account from the browser session. |
 | `cells/directory/organizations.rs` | Account-to-organization candidates, stored before bootstrap or invitation commits. |
+| `cells/directory/security_audit/` | Explicitly prepared permanent event sink and filter/upper-sequence-bound export. `server/management/security_audit.rs` and `cli/security_audit.rs` expose private preparation, reconciliation, and export. |
 | `cells/directory/notifications.rs` | Directory inbox that receives the durable mention outbox. |
 | `cells/directory/notifications/email.rs` | Verified address binding, versioned opt-in, and the transactional email queue. |
 | `api/members/roster.rs` | Binds current member UUIDs to qualified private accounts and public candidate profiles for assignments and reviewer selection. |
@@ -278,7 +285,9 @@ submissions before HTTP effects.
 | --- | --- |
 | `cells/organization/` | Native organization metadata, membership tombstones, versioned invitation decisions, indexed roster pages, and transactional audit. |
 | `cells/organization/teams/` | Team hierarchy, current-incarnation direct memberships, visibility/creation policy, bounded explicit preparation, and permanent applied/cancelled submissions. Native team membership and grant-name reads stay in `teams/`. |
-| `cells/organization/teams/sync.rs` | Versions SCIM group membership and projects it into the ordinary roster. |
+| `cells/organization/teams/sync.rs` | Typed group projection input and native applied status. |
+| `cells/organization/membership/` | Prepared manual and managed membership sources, human holds, and permanent projection receipts. |
+| `server/organization_membership/` | Serializes readiness, pending recovery, and human and managed membership edits through the same catalog journal. |
 | `api/organizations/teams/` | Team browser contract and revision-checked profile enrichment. |
 | `api/members/team_access.rs` | Authorizes team grant management for current organization owners. |
 | `packages/ui/src/features/settings/team-access.tsx` | Owner editor for team access. |
@@ -299,7 +308,7 @@ submissions before HTTP effects.
 | `catalog/mod.rs` | Applies the reserved visibility at the catalog write that makes the repository ready. |
 | `catalog/audit.rs` | Records event-time scope and chain links in the catalog CAS outbox. |
 | `catalog/outside_removal.rs` | Commits outside-collaborator revocations across live and deleted repositories with their audit receipt. |
-| `catalog/membership_changes.rs` | Commits departure grant edits and their recovery record together. |
+| `catalog/membership_changes/` | Commits departure and managed projection grant/fork edits and their recovery record together. |
 | `catalog/transfer.rs` | Commits transfer consent, the complete address and grant change, and the membership audit together. |
 | `catalog/rename.rs` | Historical addresses and the versioned name and redirect transaction. |
 | `api/catalog.rs` | Personal and organization repository creation, using the durable catalog reservation and the shared Git and Cell initializer. |
@@ -403,7 +412,7 @@ These are the cross-path rules. Read them before changing any owner above.
 - Handlers recheck durable membership after Directory reads. Assignment and reviewer owners refresh grants after Directory reads.
 - `api/discussion_search/people/` composes public choices with final membership checks.
 - Read membership permits saving a private issue view.
-- No previous-runtime readers or catalog and session migration paths are supported.
+- Serving requires the current runtime and record formats. Private preparation owns any supported conversion.
 
 ### Credentials
 
@@ -416,12 +425,15 @@ These are the cross-path rules. Read them before changing any owner above.
 - SCIM reconciliation applies managed state through the same account revision authority. It preserves independent operator holds.
 - `cells/organization/teams/sync.rs` checks the current owner on link changes. It fences delayed refreshes by link generation and group revision.
 - Identity provider sync owns managed rosters. It clears dormant edges before unlinking a team.
+- Security-event deltas commit at their own authority boundary. Negative fences do not wait for delivery. Clear pending delivery only on exact event ID, digest, and nonzero sequence acknowledgement. Terminal credential authority survives material/index cleanup.
+- See [account security event persistence](CELLAR.md#account-security-event-persistence) for source preparation, exact export bounds, and the shared sweep budget.
 
 ### Git receive and publication
 
 - Git receive validation, publication outcome, and protocol acknowledgement are distinct steps. Trace validate/publish and fault tests before changing error mapping. Source: `crates/crab-server/src/git/receive/mod.rs`.
 - Public Git ref writes from HTTP Git and the browser reserve webhook work before publication. They recover through the immutable plan receipt.
 - Branch/tag `create` and `delete` webhook events share that reservation. Each ref is verified against the committed plan.
+- Browser file reservations contain metadata only. Resolve uncertain publication from the original Git plan and committed transaction proof retained through GC. See [browser file command persistence](CELLAR.md#browser-file-command-persistence).
 - Recent-push intent recording is advisory for Git receive. `api/pulls/recent_pushes.rs` checks committed receipts and live ref transactions before offering comparison links.
 - Fork sync runs under the upstream ref lease. Copy receipts bind the requested tip and expected absence to a submission UUID.
 - Review suggestion commits: the actor and exact batch bind the Capsule plan. Retry reads its durable branch receipt before checking live tips.
@@ -561,6 +573,9 @@ These are the cross-path rules. Read them before changing any owner above.
 - Rejoining consumes the archived grants after exact invitation consent. Compare repository ownership epochs and preserve newer direct grants.
 - Only recipient acceptance may reactivate eligible manual team edges.
 - Member removal moves their personal forks into catalog tombstones. Reinstatement checks source ownership and restores the same UUID.
+- Membership work holds the organization policy lease from source readiness and exact pending recovery through catalog Prepare, native Finalize, and catalog Finish. Only actual active-to-inactive transitions retire grants or forks. A completed native replay cannot edit newer grants.
+- Record Directory candidates before enrollment. Managed access events and fork tombstones keep the typed provisioning initiator. Owner consent and automated projection are separate events.
+- See [membership-source preparation](CELLAR.md#membership-source-preparation) for the admission gate and frozen human journal recovery.
 - Member grant inspection shares the same team-epoch predicate as repository authorization. The public view omits provider identity and claims.
 
 ### Forks
@@ -636,7 +651,7 @@ These are the cross-path rules. Read them before changing any owner above.
 | Task | Start here | Also inspect |
 | --- | --- | --- |
 | HTTP receive | `crates/crab-server/src/git/receive/mod.rs` | `crates/crab-write/src/journal.rs` |
-| Content reads | `crates/crab-server/src/api/contents.rs` | `crates/crab-remote-git/src/snapshot/mod.rs` |
+| Content reads | `crates/crab-server/src/api/contents/mod.rs` | `crates/crab-remote-git/src/snapshot/mod.rs` |
 | Auth or routing | `crates/crab-server/src/server/http/mod.rs` | `crates/crab-server/src/server/http/boundary.rs`, `src/auth/mod.rs` |
 | Read readiness | `crates/crab-server/src/repository/mod.rs` | `src/server/background.rs`, `src/repository/maintenance.rs`, `crates/crab-write/src/generation.rs` |
 | Management and capacity | `crates/crab-server/src/server/management/mod.rs` | `src/server/capacity.rs`, `src/metrics/mod.rs` |

@@ -83,7 +83,8 @@ fn error_status(policy: HelperOutputPolicy, error: &AuthServerError) -> (&'stati
             HelperOutputPolicy::Receive,
             AuthServerError::CorruptObject { .. }
             | AuthServerError::NotFound { .. }
-            | AuthServerError::Configuration { .. },
+            | AuthServerError::Configuration { .. }
+            | AuthServerError::LiteralAdmission(_),
         ) => ("invalid", 1),
         _ => ("error", 1),
     }

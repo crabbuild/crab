@@ -3,10 +3,12 @@ use crab_server::{Config, LifecycleStatus, Result};
 
 pub(super) enum Scope {
     Issue,
+    File,
     Pull,
     Review,
     Project,
     Projection,
+    ReleaseAsset,
 }
 
 pub(super) async fn prepare(
@@ -18,11 +20,13 @@ pub(super) async fn prepare(
     let owner = url::form_urlencoded::byte_serialize(owner.as_bytes()).collect::<String>();
     let name = url::form_urlencoded::byte_serialize(name.as_bytes()).collect::<String>();
     let (state, submissions): (&str, &[&str]) = match scope {
+        Scope::File => ("file-command-state", &[]),
         Scope::Issue => ("issue-state", &["issue", "bulk", "pins"]),
         Scope::Pull => ("pull-state", &["pull", "bulk"]),
         Scope::Review => ("review-state", &[]),
         Scope::Project => ("project-state", &[]),
         Scope::Projection => ("projection-state", &[]),
+        Scope::ReleaseAsset => ("release-asset-state", &[]),
     };
     let path = format!("/internal/repositories/{owner}/{name}/{state}");
     let mut body = frames(config, &path, None).await?;

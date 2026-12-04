@@ -79,7 +79,7 @@ pub(super) async fn copy(
     pointers: &[PointerDependency],
     cancel: &CancellationToken,
 ) -> Result<(), ImportError> {
-    let wanted = wanted(pointers.iter().map(|dependency| &dependency.pointer))?;
+    let wanted = wanted(pointers)?;
     if wanted.is_empty() {
         return Ok(());
     }
@@ -97,17 +97,12 @@ pub(super) async fn copy(
     .map_err(|error| ImportError::Publication(Box::new(error)))
 }
 
-fn wanted<'a>(
-    pointers: impl Iterator<Item = &'a PointerKind>,
-) -> Result<BTreeMap<[u8; 32], u64>, ImportError> {
+fn wanted(pointers: &[PointerDependency]) -> Result<BTreeMap<[u8; 32], u64>, ImportError> {
     let mut wanted = BTreeMap::new();
-    for pointer in pointers {
-        match pointer {
+    for dependency in pointers {
+        match &dependency.pointer {
             PointerKind::Crab(_) => {
-                return Err(ImportError::Git(
-                    "The Git source contains Crab pointer files, which another host cannot supply"
-                        .into(),
-                ));
+                return Err(ImportError::NativePointer(dependency.blob));
             }
             PointerKind::Lfs(pointer) => {
                 if wanted

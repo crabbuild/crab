@@ -19,14 +19,21 @@ pub(in crate::cells) fn dispatch_mutation(
     id: u32,
     input: serde_json::Value,
 ) -> crate::cells::Result<MutationResult<serde_json::Value>> {
-    let maintenance = id == projects::preparation::Prepare::ID
+    let maintenance = id == releases::asset_state::Prepare::ID
+        || id == projects::preparation::Prepare::ID
         || id == projection::preparation::Prepare::ID
         || id == <search::index::RebuildIndex as Mutation>::ID
         || id == <assignments::MigrateAssignments as Mutation>::ID
         || id == issues::lifecycle::PrepareIssueLifecycle::ID
         || id == PreparePullLifecycle::ID
         || id == review_dismissals::PrepareReviewState::ID
-        || id == collaboration::submissions::preparation::Prepare::ID;
+        || id == collaboration::submissions::preparation::Prepare::ID
+        // Audit delivery/preparation touches its own ledger, never projections.
+        || id == deploy_tokens::PrepareAudit::ID
+        || id == deploy_tokens::Acknowledge::ID
+        || id == file_commands::Prepare::ID
+        || id == file_commands::Reserve::ID
+        || id == file_commands::Freeze::ID;
     // Check reports and Git push attribution have independent storage. They
     // can commit while the discussion index is being prepared.
     let maintenance = maintenance
@@ -40,6 +47,7 @@ pub(in crate::cells) fn dispatch_mutation(
         );
     #[cfg(test)]
     let maintenance = maintenance
+        || id == releases::asset_state::Historical::ID
         || id == projects::tests::Historical::ID
         || id == assignments::migration::tests::SeedSubjects::ID
         || id == reviewers::tests::PreviousIndex::ID
@@ -56,7 +64,8 @@ pub(in crate::cells) fn dispatch_mutation(
     #[cfg(test)]
     let maintenance = maintenance
         || id == projection::tests::Historical::ID
-        || id == search::index::tests::IndexFixture::ID;
+        || id == search::index::tests::IndexFixture::ID
+        || id == file_commands::tests::Unprepare::ID;
     if !maintenance {
         search::index::ensure_ready(context)?;
     }
@@ -295,6 +304,23 @@ pub(in crate::cells) fn dispatch_mutation(
         viewed::SetViewedFile::ID => invoke_mutation::<viewed::SetViewedFile>(context, input),
         pending_reviews::Change::ID => invoke_mutation::<pending_reviews::Change>(context, input),
         pending_reviews::Submit::ID => invoke_mutation::<pending_reviews::Submit>(context, input),
+        #[cfg(test)]
+        file_commands::tests::Unprepare::ID => {
+            invoke_mutation::<file_commands::tests::Unprepare>(context, input)
+        }
+        file_commands::Prepare::ID => invoke_mutation::<file_commands::Prepare>(context, input),
+        file_commands::Reserve::ID => invoke_mutation::<file_commands::Reserve>(context, input),
+        file_commands::Freeze::ID => invoke_mutation::<file_commands::Freeze>(context, input),
+        deploy_tokens::PrepareAudit::ID => {
+            invoke_mutation::<deploy_tokens::PrepareAudit>(context, input)
+        }
+        deploy_tokens::Acknowledge::ID => {
+            invoke_mutation::<deploy_tokens::Acknowledge>(context, input)
+        }
+        #[cfg(test)]
+        deploy_tokens::tests::Seed::ID => {
+            invoke_mutation::<deploy_tokens::tests::Seed>(context, input)
+        }
         deploy_tokens::Change::ID => invoke_mutation::<deploy_tokens::Change>(context, input),
         webhooks::QueuePublication::ID => {
             invoke_mutation::<webhooks::QueuePublication>(context, input)
@@ -352,6 +378,13 @@ pub(in crate::cells) fn dispatch_mutation(
             invoke_mutation::<CompleteReleasePublication>(context, input)
         }
         <DeleteRelease as Mutation>::ID => invoke_mutation::<DeleteRelease>(context, input),
+        #[cfg(test)]
+        releases::asset_state::Historical::ID => {
+            invoke_mutation::<releases::asset_state::Historical>(context, input)
+        }
+        releases::asset_state::Prepare::ID => {
+            invoke_mutation::<releases::asset_state::Prepare>(context, input)
+        }
         <ReserveReleaseAsset as Mutation>::ID => {
             invoke_mutation::<ReserveReleaseAsset>(context, input)
         }
@@ -609,6 +642,14 @@ pub(in crate::cells) fn dispatch_read(
         }
         viewed::GetViewedFiles::ID => invoke_read::<viewed::GetViewedFiles>(context, input),
         pending_reviews::Get::ID => invoke_read::<pending_reviews::Get>(context, input),
+        file_commands::GetState::ID => invoke_read::<file_commands::GetState>(context, input),
+        file_commands::Get::ID => invoke_read::<file_commands::Get>(context, input),
+        deploy_tokens::GetAuditStatus::ID => {
+            invoke_read::<deploy_tokens::GetAuditStatus>(context, input)
+        }
+        deploy_tokens::PendingAudit::ID => {
+            invoke_read::<deploy_tokens::PendingAudit>(context, input)
+        }
         deploy_tokens::List::ID => invoke_read::<deploy_tokens::List>(context, input),
         deploy_tokens::Verify::ID => invoke_read::<deploy_tokens::Verify>(context, input),
         webhooks::View::ID => invoke_read::<webhooks::View>(context, input),
@@ -676,6 +717,12 @@ pub(in crate::cells) fn dispatch_read(
         }
         <GetPullMergeSubmission as Read>::ID => {
             invoke_read::<GetPullMergeSubmission>(context, input)
+        }
+        releases::asset_state::GetState::ID => {
+            invoke_read::<releases::asset_state::GetState>(context, input)
+        }
+        releases::asset_state::GetWorkspace::ID => {
+            invoke_read::<releases::asset_state::GetWorkspace>(context, input)
         }
         <GetRelease as Read>::ID => invoke_read::<GetRelease>(context, input),
         <GetReleaseByTag as Read>::ID => invoke_read::<GetReleaseByTag>(context, input),

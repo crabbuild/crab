@@ -143,27 +143,59 @@ class WorkspaceDependencyTests(unittest.TestCase):
         features = {"provider-cdn": ["dep:crab-auth-store", "crab-auth-store/operator-cdn"],
                     "provider-cdn-qualification": ["provider-cdn", "crab-storage/provider-cdn-qualification"]}
         for owner in ("crab-server", "crab-s3-gateway"):
+            owner_features = features
+            if owner == "crab-server":
+                owner_features = {
+                    "provider-cdn": features["provider-cdn"] + ["crab-s3-gateway/provider-cdn"],
+                    "provider-cdn-qualification": features["provider-cdn-qualification"] + ["crab-s3-gateway/provider-cdn-qualification"],
+                }
             with self.subTest(owner=owner):
-                self.assertTrue(self.workspace_policy(owner, [edge], features))
-                self.assertFalse(self.workspace_policy(owner, [edge | {"optional": False}], features))
-                self.assertFalse(self.workspace_policy(owner, [edge | {"features": ["operator-cdn"]}], features))
-                self.assertFalse(self.workspace_policy(owner, [edge], features | {"default": ["provider-cdn"]}))
-                self.assertFalse(self.workspace_policy(owner, [edge], features | {"internal": ["provider-cdn-qualification"]}))
-                self.assertFalse(self.workspace_policy(owner, [edge], features | {"internal": ["crab-auth-store?/operator-cdn"]}))
+                self.assertTrue(self.workspace_policy(owner, [edge], owner_features))
+                self.assertFalse(self.workspace_policy(owner, [edge | {"optional": False}], owner_features))
+                self.assertFalse(self.workspace_policy(owner, [edge | {"features": ["operator-cdn"]}], owner_features))
+                self.assertFalse(self.workspace_policy(owner, [edge], owner_features | {"default": ["provider-cdn"]}))
+                self.assertFalse(self.workspace_policy(owner, [edge], owner_features | {"internal": ["provider-cdn-qualification"]}))
+                self.assertFalse(self.workspace_policy(owner, [edge], owner_features | {"internal": ["crab-auth-store?/operator-cdn"]}))
         self.assertFalse(self.workspace_policy("crab-read", [edge], features))
 
     def test_server_cdn_cache_stays_behind_the_provider_cdn_feature(self):
         edge = {"name": "crab-cache", "kind": None, "optional": True,
                 "uses_default_features": False, "features": ["local-cache"]}
         features = {"provider-cdn": ["dep:crab-auth-store", "crab-auth-store/operator-cdn",
-                                     "dep:crab-cache", "dep:crab-cache-store", "crab-cache-store/lfs"],
-                    "provider-cdn-qualification": ["provider-cdn", "crab-storage/provider-cdn-qualification"]}
+                                     "dep:crab-cache", "dep:crab-cache-store", "crab-cache-store/lfs",
+                                     "crab-s3-gateway/provider-cdn"],
+                    "provider-cdn-qualification": ["provider-cdn", "crab-storage/provider-cdn-qualification",
+                                                   "crab-s3-gateway/provider-cdn-qualification"]}
         self.assertTrue(self.workspace_policy("crab-server", [edge], features))
         self.assertFalse(self.workspace_policy("crab-server", [edge | {"optional": False}], features))
         self.assertFalse(self.workspace_policy("crab-server", [edge | {"features": []}], features))
         self.assertFalse(self.workspace_policy("crab-server", [edge], features | {"default": ["dep:crab-cache"]}))
         self.assertFalse(self.workspace_policy(
             "crab-server", [edge], features | {"provider-cdn": features["provider-cdn"] + ["dep:crab-vfs"]}))
+        for forwarded in ("crab-s3-gateway/provider-cdn", "crab-s3-gateway/provider-cdn-qualification"):
+            with self.subTest(forwarded=forwarded):
+                self.assertFalse(self.workspace_policy(
+                    "crab-server", [edge], features | {"default": [forwarded]}))
+                self.assertFalse(self.workspace_policy(
+                    "crab-server", [edge], features | {"internal": [forwarded]}))
+
+    def test_hosted_gateway_is_the_only_production_server_composition(self):
+        owners = GATES.SERVER_PACKAGES | {"crab-read", "crab-sdk"}
+        for owner in owners:
+            for dependency in GATES.SERVER_PACKAGES:
+                for kind in (None, "build", "dev"):
+                    packages = {name: {"name": name, "dependencies": []}
+                                for name in owners | {"crab", "crab-cache-store"}}
+                    for server, fixtures in GATES.ALLOWED_SERVER_DEV_FIXTURES.items():
+                        for fixture in fixtures:
+                            packages[fixture]["dependencies"].append({"name": server, "kind": "dev"})
+                    packages[owner]["dependencies"].append({"name": dependency, "kind": kind})
+                    expected = owner == "crab-server" and dependency == "crab-s3-gateway" and kind is None
+                    with self.subTest(owner=owner, dependency=dependency, kind=kind):
+                        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                            result = GATES.check_server_fixture_dependencies({"packages": list(packages.values())})
+                        self.assertEqual(result, expected)
+                        self.assertEqual(self.workspace_policy(owner, [{"name": dependency, "kind": kind}]), expected)
 
     def test_package_dependencies_cannot_require_private_crates_even_when_optional(self):
         classified = (GATES.PRIVATE_INTERNAL_PACKAGES | GATES.PUBLISHED_LIBRARY_PACKAGES
@@ -213,6 +245,10 @@ class WorkspaceDependencyTests(unittest.TestCase):
             ("crab-storage", None, True),
             ("crab-cache", None, False),
             ("crab-auth", "dev", False),
+            ("crab-staging", None, True),
+            ("crab-types", None, True),
+            ("crab-staging", "dev", False),
+            ("crab-types", "build", False),
         ):
             with self.subTest(dependency=name, kind=kind):
                 packages = [

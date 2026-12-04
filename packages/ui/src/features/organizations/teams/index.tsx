@@ -20,6 +20,7 @@ import { useTeamRead } from "./read";
 import type { TeamListing, TeamPolicy } from "@/lib/contracts";
 import { teamHref, type Draft } from "./model";
 import type { Commands } from "./commands";
+import { useTeamDraft } from "./draft";
 
 export function Teams({
   id,
@@ -85,14 +86,19 @@ function TeamList({
   const [query, setQuery] = useState("");
   const [search, setSearch] = useState("");
   const [after, setAfter] = useState<string>();
-  const [creating, setCreating] = useState(false);
-  const [parent, setParent] = useState<TeamChoice | null>(null);
-  const [draft, setDraft] = useState<Draft>({
+  const recovery = useTeamDraft(commands.account, id, null, commands.locked);
+  const [creating, setCreating] = useState(!!recovery.value);
+  const parent = recovery.value?.parent ?? null;
+  const draft: Draft = recovery.value?.draft ?? {
     name: "",
     description: "",
     visibility: "secret",
     version: 0,
-  });
+  };
+  const setDraft = (draft: Draft) => recovery.save({ draft, parent });
+  const setParent = (parent: TeamChoice | null) =>
+    recovery.save({ draft, parent });
+  const locked = commands.locked || !!recovery.error;
   const root = `/api/organizations/${id}/teams`;
   const params = new URLSearchParams({ search });
   if (after) params.set("after", after);
@@ -107,6 +113,7 @@ function TeamList({
   return (
     <div className="flex flex-col gap-4">
       <h2 className="sr-only">Organization teams</h2>
+      {recovery.feedback}
       <div className="flex flex-wrap items-center gap-2">
         <form
           role="search"
@@ -167,7 +174,7 @@ function TeamList({
         </Button>
         {listing.data?.can_create && (
           <Button
-            disabled={commands.locked}
+            disabled={commands.locked || (!!recovery.error && !recovery.value)}
             onClick={() => setCreating((value) => !value)}
             aria-expanded={creating}
             aria-controls={creating ? "new-team" : undefined}
@@ -182,6 +189,8 @@ function TeamList({
           className="flex max-w-2xl flex-col gap-5 rounded-lg border p-5"
           onSubmit={(event) => {
             event.preventDefault();
+            const checkpoint = recovery.checkpoint();
+            if (!checkpoint) return;
             const { name, description, visibility } = draft;
             void commands
               .submit(
@@ -195,17 +204,11 @@ function TeamList({
                   parent: visibility === "closed" ? parent?.id : undefined,
                 },
                 "Create team",
+                checkpoint,
               )
               .then((value) => {
                 if (value?.outcome === "applied") {
                   setCreating(false);
-                  setParent(null);
-                  setDraft({
-                    name: "",
-                    description: "",
-                    visibility: "secret",
-                    version: 0,
-                  });
                 }
               });
           }}
@@ -214,21 +217,23 @@ function TeamList({
           <TeamFields
             draft={draft}
             onChange={setDraft}
-            disabled={commands.locked}
+            disabled={commands.locked || (!!recovery.error && !recovery.value)}
           />
           {draft.visibility === "closed" && (
             <HierarchyPicker
               organization={id}
               value={parent}
               generation={commands.generation}
-              disabled={commands.locked}
+              disabled={
+                commands.locked || (!!recovery.error && !recovery.value)
+              }
               onChange={setParent}
             />
           )}
           <Button
             className="w-fit"
             type="submit"
-            disabled={commands.locked || !listing.data?.can_create}
+            disabled={locked || !listing.data?.can_create}
           >
             Create team
           </Button>

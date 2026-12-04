@@ -380,8 +380,15 @@ async fn direct_push_publishes_staged_pointer_dependencies_first() {
         shard_hint: None,
     }
     .serialize();
-    std::fs::write(&path, pointer).unwrap();
-    git(checkout.path(), &["add", "large.bin"]);
+    std::fs::write(&path, &pointer).unwrap();
+    let hinted = crab_types::pointer::Pointer {
+        file_hash: staged.file_hash,
+        size: staged.size,
+        shard_hint: Some([0x57; 32]),
+    }
+    .serialize();
+    std::fs::write(checkout.path().join("old-hint.bin"), &hinted).unwrap();
+    git(checkout.path(), &["add", "large.bin", "old-hint.bin"]);
     git(checkout.path(), &["commit", "-m", "large"]);
     staging.close().await.unwrap();
 
@@ -446,14 +453,24 @@ async fn direct_push_publishes_staged_pointer_dependencies_first() {
         .snapshot(crate::Revision::branch("main").unwrap())
         .await
         .unwrap();
-    let mut stream = snapshot
-        .open_file(crate::GitPath::new("large.bin").unwrap())
-        .await
-        .unwrap();
-    let mut hydrated = Vec::new();
-    while let Some(chunk) = stream.next().await.unwrap() {
-        hydrated.extend_from_slice(&chunk);
+    for (path, raw) in [("large.bin", pointer), ("old-hint.bin", hinted)] {
+        assert_eq!(
+            snapshot
+                .read_blob(crate::GitPath::new(path).unwrap())
+                .await
+                .unwrap()
+                .as_ref(),
+            raw
+        );
+        let mut stream = snapshot
+            .open_file(crate::GitPath::new(path).unwrap())
+            .await
+            .unwrap();
+        let mut hydrated = Vec::new();
+        while let Some(chunk) = stream.next().await.unwrap() {
+            hydrated.extend_from_slice(&chunk);
+        }
+        assert_eq!(hydrated, content);
     }
-    assert_eq!(hydrated, content);
     client.close().await.unwrap();
 }

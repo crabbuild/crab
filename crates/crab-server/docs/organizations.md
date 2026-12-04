@@ -4,12 +4,14 @@ The `Organization` native class uses schema 3 under `cells/organization/` and
 shares the Cellar transaction, receipt and output gate. Explicit private
 `cells bootstrap-organization --organization UUID --input-file JSON` resolves the
 first owner's exact `{issuer, subject}` through Directory without profile
-enrollment. It returns `/-/organizations/UUID`. Use fresh Organization Cell
-UUIDs for schema 3.
+enrollment. An optional `handle` selects its public address; otherwise bootstrap
+derives one from the name. The returned `url` is `/<handle>`, while API calls
+retain the captured organization UUID. Use fresh Organization Cell UUIDs for
+schema 3.
 
 Signed-in accounts with a public profile can also create an organization from
 **New organization** at `/-/organizations/new`, or from the **+** menu.
-`POST /api/organizations` accepts `{id, name, description}` and returns the
+`POST /api/organizations` accepts `{id, handle, name, description}` and returns the
 organization. The browser generates the fresh `id`, and the caller becomes the
 first owner. Retrying with the same `id` and details returns the same
 organization. Different details for that `id` conflict, and another account
@@ -18,7 +20,9 @@ Signed-out sessions, repository Git tokens and automation identities cannot
 create organizations. After creation, the browser offers **Add organization
 members**, which sends ordinary invitations.
 
-`/api/organizations/{id}` reads/edits metadata; `/members` lists bounded current
+`/api/organizations/{id}` reads/edits metadata. Metadata edits include the current
+`handle` alongside `version`, `name`, and `description`; changing the display name
+alone preserves that handle. `/members` lists bounded current
 members, and `/members/{actor}` changes/removes active grants with expected
 membership versions. `/invitations` lists bounded pending/expired offers;
 `/invitations/candidates` searches public usernames;
@@ -186,10 +190,12 @@ names reflect the event's own organization at the time it was recorded.
 Filter by **Identity provider group sync** to see committed SCIM team links,
 roster synchronizations, and unlinks. Events identify the team, Crab SCIM group
 ID, group revision, and counts of roster entries added or updated and removed.
-Link and unlink events identify the organization owner. Automatic roster
-synchronization is attributed to SCIM. Replaying an already committed group
-revision does not append another event. Upgrade all serving replicas before
-recording the new event type.
+Owner consent events identify the human who links or completes unlinking.
+Automatic projection events have no human actor and `operator:false`; their
+JSON/export details identify group, generation, revision and actual changes.
+Catalog access-retirement events separately report direct grants and personal
+forks with provisioning attribution. Replaying an already committed frame does not append another event.
+Upgrade all serving replicas before recording the new event type.
 
 `GET /api/organizations/{id}/audit-log` accepts an exact `action` (for
 example `team_group_sync`), actor and affected `account` UUIDs,
@@ -262,3 +268,91 @@ audit outbox. The Members settings page edits both sources. Group-backed session
 have a fifteen-minute ceiling; IdP synchronization and native organization/team
 authority remain separate. See `README.md` for provider setup and `CELLAR.md` for
 fleet deployment, proof and limits.
+
+
+### Provisioning recovery status
+
+The team identity-group view reads native applied binding, revision, and completion
+time independently of desired SCIM diagnostics. Completion time is informational:
+only a matching native generation/revision supplies it, and older history may
+have no recorded time. Owner-only diagnostics distinguish available desired work,
+unavailable storage, and required preparation. Unavailable diagnostics do not
+prove that provisioning is idle. Ordinary team viewers receive no desired-source
+diagnostics.
+
+An Owner may retry only the displayed saved group/generation/projection revision.
+The retry resumes its frozen roster, original consent, and cursor under the same
+organization policy and catalog journal as background continuation. It cannot
+create a new link or replace provider membership. A pending result retains the
+same retry target. Applied requires native completion plus catalog Finish and the
+source checkpoint. Superseded ends only that captured reconciliation attempt; it
+does not prove the original business change applied or had no effect. Inspect
+current state before explicitly choosing a different target.
+
+
+Session authority uses one immutable parent plus MarkerV2. Pending or Revoked
+markers cannot authenticate; exact parent digest, account revision, session
+generation and expiry must match. The marker alone owns Git child inventory;
+static child bytes must match its exact descriptor. Git attachment freezes the
+marker revision before child creation and cannot recapture after a batch fence.
+An empty batch revoke still records an attachment-admission fence and advances
+revision, without claiming an existing token was revoked. Repetition is covered
+only while that negative blocks new positive admission.
+
+SessionIssued and GitIssued include the marker’s frozen account revision and
+identity-session generation, independent of their marker delta revisions. Later
+Git issuance from a prepared sign-in carries these values without inventing a
+historical SessionIssued event.
+
+Each marker reserves one positive, one Git-batch negative and one session
+negative. New issuance returns explicit503/Retry-After while delivery/cleanup is
+pending; clients may retry a proved rejection but must retain uncertain requests.
+Completed sessions-v2 preparation is checked at new sign-in, Git attachment and
+provider-effect admission, without adding a global preparation GET to every read.
+Expiry, sign-out and cleanup retain pending evidence until exact sink ACK. See
+`deploy/operations.md` before changing bucket lifecycle rules.
+
+Provider ReplayV2 freezes a verified opaque delivery and event identity plus the
+exact generation intent before the account CAS. That CAS commits the generation,
+event and bounded receipt together. Durable Replay Fenced precedes exact receipt
+clear; no stale worker can select a newer generation. A pending fence blocks new
+sign-ins, allowing repeated deliveries to record terminal Covered proof without
+an unbounded pending transition queue. Legacy incomplete deliveries remain
+uncertain and effect-free; verified redelivery cannot reconstruct their original
+selection boundary. Admitted Flow failures are separate from these actual authority transitions.
+FlowV2 claims a browser-bound attempt once, strips durable nonce/verifier data,
+and records at most one known rejection before credential/session admission.
+The event has `target:null`, configured issuer, opaque attempt UUID and fixed
+stage/outcome; it contains no unverified subject or provider/query/error payload.
+A callback must commit its original claim's one-way `admitting` transition before
+email/session effects. Unknown outcomes beyond that boundary remain uncertain;
+no callback exchange is retried or rejection fabricated. Existing Browser session
+revocation attribution, including replacement sign-in, is unchanged.
+Private unfiltered JSON/CSV exports include anonymous Flow events. Exact identity
+filters exclude them while advancing every scanned sequence; CSV leaves identity
+columns blank. Existing identity event bytes/digests and the BLOB sink schema are
+unchanged. Six authentication source families share at most15 visits per fair
+delivery frame: Account/Session/SCIM three each, PAT/S3/Flow two each. One native
+repository visit keeps the combined bound at16. Explicit stopped-writer preparation retires legacy login attempts
+without inventing historical failures and requires fresh sign-in; actual existing
+sessions remain intact. Remove lifecycle expiry from `flows/`; source/outbox state
+cannot be collected before exact acknowledgement. Provider delivery-attempt audit
+remains separate from the actual provider generation fence.
+
+SCIM User deletion commits its own provisioning-attributed event in Snapshot
+format2, even if the User was already inactive. The event identifies the qualified
+issuer/externalId, resource UUID and deleted resource version; account managed
+activation/deactivation events retain their existing meaning. DELETE keeps its
+optional If-Match and repeated404 semantics. An undeleted User reserves one future
+delete event/version before admission; positive recreation retains its UUID and
+waits until the earlier deletion event is acknowledged.
+
+Explicit `provisioning prepare`, with old writers stopped and whole-root/external
+key backups retained, converts format1 without losing pending work, consent or
+evidence and without historical audit. Unreservable bytes/versions stop preparation.
+Serving requires format2. Deletion delivery does not wait for group projection;
+exact sink acknowledgement clears only the captured slot with a conditional
+Snapshot write, changing no resource, projection or scheduler revision. Even at
+the Snapshot counter maximum ACK can finish; ordinary provisioning saves retain
+their existing finite-counter limit. No global revision quota is imposed on
+already-admitted worker continuation.

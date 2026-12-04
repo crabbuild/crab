@@ -141,6 +141,12 @@ jobs:
           mkdir -p "$RUNNER_TEMP/crab-ssh-runtime"
           CRAB_AGENT_LIVE_ROOT="$RUNNER_TEMP/crab-ssh-runtime" npx vitest run tests/ssh-deployer.spec.ts --maxWorkers 1
       - uses: actions/upload-artifact@v4
+        if: always() && runner.os != 'Windows'
+        with:
+          name: Crab-ssh-runtime-proof-${{ matrix.target }}
+          path: ${{ runner.temp }}/crab-ssh-runtime/*.json
+          if-no-files-found: warn
+      - uses: actions/upload-artifact@v4
         with:
           name: Crab-native-${{ matrix.target }}
           path: packages/desktop/resources/native/${{ matrix.target }}/

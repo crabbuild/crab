@@ -7,6 +7,9 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
+#[path = "native/root_format.rs"]
+mod root_format;
+
 use super::wait_for_state;
 use crate::tests::{git::success as git, git_host::GitHost, http::Harness};
 
@@ -175,6 +178,179 @@ async fn imports_exactly_the_sources_branches_and_tags_over_smart_http() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn imports_pointer_shaped_git_reports_from_non_default_history_without_hydration() {
+    let h = harness("native-import-literal-history").await;
+    let cookie = h.login().await;
+    let sources = tempfile::tempdir().unwrap();
+    let source = sources.path().join("source");
+    std::fs::create_dir(&source).unwrap();
+    git(&source, &["init", "--initial-branch=main", "."]).await;
+    commit(&source, "README", "ordinary repository\n", "Initial").await;
+    git(&source, &["checkout", "-b", "reports"]).await;
+    let report = format!(
+        "version https://crab.build/spec/v1\nfile-hash {}\nsize 1024\n",
+        "07".repeat(32)
+    );
+    commit(&source, "report.txt", &report, "Record command output").await;
+    let report_commit = git(&source, &["rev-parse", "HEAD"]).await;
+    let report_oid = git(&source, &["rev-parse", "HEAD:report.txt"]).await;
+    git(&source, &["tag", "report", "HEAD"]).await;
+    commit(&source, "report.txt", "new report\n", "Replace report").await;
+    git(&source, &["checkout", "main"]).await;
+    let expected = branches_and_tags(&source).await;
+    let host = GitHost::serve(sources.path()).await;
+    let status = start(&h, &cookie, &host.url("source")).await;
+    wait_for_state(&h, &cookie, &status, "succeeded").await;
+    let repository = h
+        .server
+        .repositories
+        .get(&("team".into(), "imported".into()))
+        .unwrap();
+    assert_eq!(repository.open_ref_view().await.unwrap().refs(), &expected);
+    let clone = tempfile::tempdir().unwrap();
+    git(
+        clone.path(),
+        &["clone", "--mirror", &clone_url(&h, &cookie).await, "."],
+    )
+    .await;
+    assert_eq!(branches_and_tags(clone.path()).await, expected);
+    let blob = tokio::process::Command::new("git")
+        .arg("-C")
+        .arg(clone.path())
+        .args(["cat-file", "blob", &report_oid])
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .output()
+        .await
+        .unwrap();
+    assert!(blob.status.success());
+    assert_eq!(blob.stdout, report.as_bytes());
+    git(clone.path(), &["fsck", "--strict", "--no-dangling"]).await;
+    // The historical path must remain an ordinary Git representation in UI reads.
+    let response = h.http.get(format!("{}/api/repos/team/imported/file-preview?rev={report_commit}&path_hex=7265706f72742e747874", h.origin))
+        .header("cookie", &cookie).send().await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()["cache-control"], "private, no-cache");
+    let preview: serde_json::Value = response.json().await.unwrap();
+    assert_eq!(preview["classification"], "OrdinaryGit");
+    let view = crab_read::capsule_protocol::open_view(
+        &repository.layout,
+        crab_read::capsule_protocol::CapsuleReadLimits {
+            max_capsule_bytes: 16 * 1024 * 1024,
+            max_frontier_bytes: 16 * 1024 * 1024,
+        },
+    )
+    .await
+    .unwrap();
+    crab_read::capsule_protocol::verify_captured_installed_pointer_bytes(
+        &repository.layout,
+        clone.path(),
+        &view,
+        crab_git::walk::PointerScanLimits {
+            objects: 1000,
+            lookups: 10000,
+            allocation_bytes: 16 * 1024 * 1024,
+        },
+        &tokio_util::sync::CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+
+    let token: serde_json::Value = h
+        .write(
+            Method::POST,
+            "/api/git-token",
+            &cookie,
+            json!({"owner":"team","repository":"imported","access":"write"}),
+        )
+        .await
+        .json()
+        .await
+        .unwrap();
+    let mut push_url = url::Url::parse(&format!("{}/git/team/imported.git", h.origin)).unwrap();
+    push_url.set_username("crab").unwrap();
+    push_url
+        .set_password(Some(token["token"].as_str().unwrap()))
+        .unwrap();
+    commit(&source, "copied.txt", &report, "Reuse literal Git blob").await;
+    let copied_tip = git(&source, &["rev-parse", "HEAD"]).await;
+    git(&source, &["push", push_url.as_str(), "HEAD:main"]).await;
+    let response = h.http.get(format!("{}/api/repos/team/imported/file-preview?rev={copied_tip}&path_hex=636f706965642e747874", h.origin))
+        .header("cookie", &cookie).send().await.unwrap();
+    let copied: serde_json::Value = response.json().await.unwrap();
+    assert_eq!(copied["classification"], "OrdinaryGit");
+    commit(
+        &source,
+        ".gitattributes",
+        "copied.txt filter=crab\n",
+        "Attempt managed reuse",
+    )
+    .await;
+    let rejected = crate::tests::git::git(&source, &["push", push_url.as_str(), "HEAD:main"]).await;
+    assert!(
+        !rejected.status.success(),
+        "literal identity cannot bypass managed payload proof"
+    );
+    assert_eq!(
+        repository.open_ref_view().await.unwrap().refs()["refs/heads/main"],
+        copied_tip
+    );
+    h.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn external_import_rejects_managed_native_pointers_without_publishing_refs() {
+    let h = harness("native-import-managed-pointer").await;
+    let cookie = h.login().await;
+    let sources = tempfile::tempdir().unwrap();
+    let source = sources.path().join("source");
+    std::fs::create_dir(&source).unwrap();
+    git(&source, &["init", "--initial-branch=main", "."]).await;
+    commit(
+        &source,
+        ".gitattributes",
+        "pointer-report.txt filter=crab\n",
+        "Manage native content",
+    )
+    .await;
+    let body = format!(
+        "version https://crab.build/spec/v1\nfile-hash {}\nsize 1024\n",
+        "07".repeat(32)
+    );
+    commit(
+        &source,
+        "ordinary-report.txt",
+        &body,
+        "Literal occurrence of the same blob",
+    )
+    .await;
+    commit(
+        &source,
+        "pointer-report.txt",
+        &body,
+        "Record pointer output",
+    )
+    .await;
+    let host = GitHost::serve(sources.path()).await;
+    let status = start(&h, &cookie, &host.url("source")).await;
+    wait_for_state(&h, &cookie, &status, "failed").await;
+    let failed = h.json(&status, &cookie).await;
+    assert_eq!(
+        failed["message"],
+        "The source history contains managed Crab pointer files. External Git imports cannot copy their backing content; use a Crab-native fork with verified backing content."
+    );
+    assert!(
+        !h.json("/api/repos", &cookie).await["repositories"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|repository| repository["name"] == "imported"),
+        "managed native content must not bypass payload verification"
+    );
+    h.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn import_resumes_from_its_staged_pack_once_lfs_payloads_are_available() {
     let h = harness("native-import-lfs").await;
     let cookie = h.login().await;
@@ -230,6 +406,200 @@ async fn import_resumes_from_its_staged_pack_once_lfs_payloads_are_available() {
     assert!(copied.exists(&pointer.oid).await.unwrap());
     let view = repository.open_ref_view().await.unwrap();
     assert_eq!(view.refs(), &branches_and_tags(&source).await);
+    h.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cached_import_keeps_original_refs_and_peeled_tags_after_source_drift() {
+    let h = harness("native-import-source-drift").await;
+    let cookie = h.login().await;
+    let sources = tempfile::tempdir().unwrap();
+    let source = sources.path().join("source");
+    std::fs::create_dir(&source).unwrap();
+    git(&source, &["init", "--initial-branch=trunk", "."]).await;
+    let payload = b"pinned import backing object".repeat(1024);
+    let pointer = crab_git::LfsPointer {
+        oid: Sha256::digest(&payload).into(),
+        size: payload.len() as u64,
+        extensions: Vec::new(),
+    };
+    std::fs::write(source.join("asset.bin"), pointer.serialize()).unwrap();
+    git(&source, &["add", "asset.bin"]).await;
+    git(&source, &["commit", "-m", "Original snapshot"]).await;
+    git(&source, &["branch", "saved"]).await;
+    git(&source, &["tag", "-a", "v1", "-m", "Original tag"]).await;
+    let original = branches_and_tags(&source).await;
+    let peeled = git(&source, &["rev-parse", "v1^{}"]).await;
+    let host = GitHost::serve(sources.path()).await;
+    let status = start(&h, &cookie, &host.url("source")).await;
+    wait_for_state(&h, &cookie, &status, "failed").await;
+    assert_eq!(host.fetches(), 1);
+
+    // The complete original pack survives; today's names and HEAD have no
+    // authority to replace the already captured import intent.
+    commit(&source, "new.txt", "new upstream body\n", "Advance source").await;
+    git(&source, &["branch", "-D", "saved"]).await;
+    git(&source, &["tag", "-d", "v1"]).await;
+    git(&source, &["tag", "-a", "v1", "-m", "Moved tag"]).await;
+    git(&source, &["checkout", "-b", "next"]).await;
+    host.deny_advertisement();
+    host.offer_lfs(&payload);
+    let resumed = h
+        .write(
+            Method::POST,
+            &format!("{status}/resume"),
+            &cookie,
+            json!({}),
+        )
+        .await;
+    assert_eq!(resumed.status(), StatusCode::ACCEPTED);
+    wait_for_state(&h, &cookie, &status, "succeeded").await;
+    assert_eq!(
+        host.fetches(),
+        1,
+        "cached recovery must not fetch a new snapshot"
+    );
+    let repository = h
+        .server
+        .repositories
+        .get(&("team".into(), "imported".into()))
+        .unwrap();
+    let view = repository.open_ref_view().await.unwrap();
+    assert_eq!(view.head(), "refs/heads/trunk");
+    assert_eq!(view.refs(), &original);
+    let clone = tempfile::tempdir().unwrap();
+    git(
+        clone.path(),
+        &["clone", "--mirror", &clone_url(&h, &cookie).await, "."],
+    )
+    .await;
+    assert_eq!(branches_and_tags(clone.path()).await, original);
+    assert_eq!(git(clone.path(), &["rev-parse", "v1^{}"]).await, peeled);
+    git(clone.path(), &["fsck", "--strict", "--no-dangling"]).await;
+    h.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn missing_staged_pack_fetches_only_saved_oids_and_provider_refusal_keeps_the_pin() {
+    let h = harness("native-import-exact-refetch").await;
+    let cookie = h.login().await;
+    let sources = tempfile::tempdir().unwrap();
+    let source = sources.path().join("source");
+    std::fs::create_dir(&source).unwrap();
+    git(&source, &["init", "--initial-branch=trunk", "."]).await;
+    // This provider explicitly serves old OIDs reachable from its current refs.
+    git(
+        &source,
+        &["config", "uploadpack.allowReachableSHA1InWant", "true"],
+    )
+    .await;
+    let payload = b"saved-object provider retention fixture".repeat(1024);
+    let pointer = crab_git::LfsPointer {
+        oid: Sha256::digest(&payload).into(),
+        size: payload.len() as u64,
+        extensions: Vec::new(),
+    };
+    std::fs::write(source.join("asset.bin"), pointer.serialize()).unwrap();
+    git(&source, &["add", "asset.bin"]).await;
+    git(&source, &["commit", "-m", "Original import"]).await;
+    git(&source, &["branch", "saved"]).await;
+    git(&source, &["tag", "-a", "v1", "-m", "Retained original tag"]).await;
+    let expected = branches_and_tags(&source).await;
+    let host = GitHost::serve(sources.path()).await;
+    let status = start(&h, &cookie, &host.url("source")).await;
+    wait_for_state(&h, &cookie, &status, "failed").await;
+    let id = Uuid::parse_str(status.rsplit('/').next().unwrap()).unwrap();
+    let session = h.json("/api/session", &cookie).await;
+    let actor = crate::auth::Identity {
+        issuer: session["user"]["issuer"].as_str().unwrap().into(),
+        subject: session["user"]["subject"].as_str().unwrap().into(),
+        name: "Fixture".into(),
+    };
+    let catalog = h.server.catalog().unwrap();
+    let jobs = crate::git_import::jobs::Jobs::new(&catalog, &actor);
+    let key = jobs.key(id);
+    let job_before: serde_json::Value = serde_json::from_slice(
+        &catalog
+            .root()
+            .store
+            .get_with_etag_bounded(&key.path(catalog.root()), 144 * 1024)
+            .await
+            .unwrap()
+            .0,
+    )
+    .unwrap();
+    let destination = jobs.repository_id(id).unwrap();
+    let record = catalog
+        .load()
+        .await
+        .unwrap()
+        .0
+        .repositories
+        .into_iter()
+        .find(|record| record.id == destination)
+        .unwrap();
+    let layout = catalog.root().repository_layout(
+        record
+            .runtime_config(catalog.root(), "trunk")
+            .unwrap()
+            .prefix,
+    );
+    catalog
+        .root()
+        .store
+        .delete(&catalog.root().path(&format!(
+            ".crab/http-server/v1/git-imports/staging/{destination}.pack"
+        )))
+        .await
+        .unwrap();
+    commit(
+        &source,
+        "new.txt",
+        "new visible upstream\n",
+        "Advance source",
+    )
+    .await;
+    git(&source, &["branch", "-D", "saved"]).await;
+    git(&source, &["checkout", "-b", "next"]).await;
+    host.deny_advertisement();
+    host.allow_fetch(false);
+    host.offer_lfs(&payload);
+    let resume_path = format!("{status}/resume");
+    let resume = || h.write(Method::POST, &resume_path, &cookie, json!({}));
+    assert_eq!(resume().await.status(), StatusCode::ACCEPTED);
+    wait_for_state(&h, &cookie, &status, "failed").await;
+    let failed = h.json(&status, &cookie).await;
+    assert_eq!(failed["resumable"], true);
+    let current = crab_read::capsule_protocol::read_visible_refs(&layout)
+        .await
+        .unwrap();
+    assert!(
+        current.is_empty(),
+        "provider refusal must not publish replacement refs"
+    );
+    let job_after: serde_json::Value = serde_json::from_slice(
+        &catalog
+            .root()
+            .store
+            .get_with_etag_bounded(&key.path(catalog.root()), 144 * 1024)
+            .await
+            .unwrap()
+            .0,
+    )
+    .unwrap();
+    assert_eq!(job_after["snapshot"], job_before["snapshot"]);
+    host.allow_fetch(true);
+    assert_eq!(resume().await.status(), StatusCode::ACCEPTED);
+    wait_for_state(&h, &cookie, &status, "succeeded").await;
+    assert_eq!(
+        host.fetches(),
+        3,
+        "only original pack, refused saved wants, then saved wants"
+    );
+    let repository = h.server.repositories.by_id(destination).unwrap();
+    let view = repository.open_ref_view().await.unwrap();
+    assert_eq!(view.head(), "refs/heads/trunk");
+    assert_eq!(view.refs(), &expected);
     h.close().await;
 }
 

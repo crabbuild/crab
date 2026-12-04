@@ -1,3 +1,4 @@
+import { useRequestLifetime, isStaleRequest } from "@/lib/request-lifetime";
 import { FieldSelect } from "@/components/ui/field-select";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -139,6 +140,14 @@ function DefaultBranchSettings({
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string>();
   const selected = choices.find((ref) => ref.name === selectedName);
+  const capture = useRequestLifetime({
+    scope: repo.id,
+    route: true,
+    reset: () => {
+      setSaving(false);
+      setError(undefined);
+    },
+  });
 
   function cancel() {
     setEditing(false);
@@ -148,27 +157,30 @@ function DefaultBranchSettings({
   }
 
   async function updateDefaultBranch() {
+    const lifetime = capture();
     if (!refs.head || !selected) return;
     setSaving(true);
     setError(undefined);
     try {
-      const response = await fetch(endpoint(repo, "settings/default-branch"), {
-        method: "PATCH",
-        headers: {
-          Accept: "application/json",
-          "Content-Type": "application/json",
-          "X-CSRF-Token": csrf,
-          "X-Crab-Repository-Id": repo.id,
+      const response = await lifetime.fetch(
+        endpoint(repo, "settings/default-branch"),
+        {
+          method: "PATCH",
+          headers: {
+            Accept: "application/json",
+            "Content-Type": "application/json",
+            "X-CSRF-Token": csrf,
+            "X-Crab-Repository-Id": repo.id,
+          },
+          body: JSON.stringify({
+            name: branchName(selected),
+            expected_head: refs.head.name,
+            expected_oid: selected.oid,
+          }),
         },
-        body: JSON.stringify({
-          name: branchName(selected),
-          expected_head: refs.head.name,
-          expected_oid: selected.oid,
-        }),
-      });
-      if (response.status === 401)
-        window.dispatchEvent(new Event("crab-session-expired"));
-      const body: unknown = await response.json();
+      );
+      const body: unknown = await lifetime.read(() => response.json());
+      lifetime.check();
       if (!response.ok) {
         const failure = body as { error?: { message?: string } };
         throw new Error(
@@ -179,13 +191,14 @@ function DefaultBranchSettings({
       setConfirming(false);
       onChanged();
     } catch (failure) {
+      if (isStaleRequest(failure) || !lifetime.current()) return;
       setError(
         failure instanceof Error
           ? failure.message
           : "The default branch could not be updated",
       );
     } finally {
-      setSaving(false);
+      if (lifetime.current()) setSaving(false);
     }
   }
 

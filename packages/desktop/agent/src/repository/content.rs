@@ -155,6 +155,10 @@ enum Source {
         identity: Identity,
         target: Option<MaterializationTarget>,
     },
+    Literal {
+        reader: super::native::CapturedRead,
+        oid: String,
+    },
     Remote {
         snapshot: Snapshot,
         path: GitPath,
@@ -184,7 +188,7 @@ impl FileSource {
         Ok(source)
     }
 
-    async fn capture_metadata(
+    pub(super) async fn capture_metadata(
         repo: &BrowseSession,
         path: &str,
         rev: Option<&str>,
@@ -268,7 +272,7 @@ impl FileSource {
                 } else {
                     None
                 };
-                return Self::pointer(repo, root, bytes, size, identity, target, scope);
+                return Self::pointer(repo, root, bytes, size, identity, target, scope).await;
             }
         }
         Ok(Self {
@@ -315,7 +319,7 @@ impl FileSource {
         if size < crab_git::MAX_LFS_POINTER_SIZE as u64 {
             let bytes = command::blob(root, &oid, 0, size as usize, size, &scope).await?;
             if let Some((size, identity)) = pointer_metadata(&bytes) {
-                return Self::pointer(repo, root, bytes, size, identity, None, scope);
+                return Self::pointer(repo, root, bytes, size, identity, None, scope).await;
             }
         }
         Ok(Self {
@@ -327,7 +331,7 @@ impl FileSource {
         })
     }
 
-    fn pointer(
+    async fn pointer(
         repo: &BrowseSession,
         root: &Path,
         bytes: Bytes,
@@ -343,14 +347,25 @@ impl FileSource {
             scope.id.clone(),
             scope.read_progress.clone(),
         )?;
-        Ok(Self {
-            scope,
-            size,
-            source: Arc::new(Source::Pointer {
+        let opened = source.open(&scope.stop).await?;
+        let content = opened.content_kind().clone();
+        let size = opened.size();
+        let source = match content {
+            crab_types::pointer_read::ContentKind::Git { oid } => Source::Literal {
+                reader: source,
+                oid,
+            },
+            crab_types::pointer_read::ContentKind::Crab
+            | crab_types::pointer_read::ContentKind::Lfs => Source::Pointer {
                 reader: source,
                 identity,
                 target,
-            }),
+            },
+        };
+        Ok(Self {
+            scope,
+            size,
+            source: Arc::new(source),
         })
     }
 
@@ -358,6 +373,7 @@ impl FileSource {
         let (kind, representation, hash, oid) = match self.source.as_ref() {
             Source::Local { .. } => ("git", "working_file", None, None),
             Source::Git { capture } => ("git", "git_blob", None, Some(capture.oid.as_str())),
+            Source::Literal { oid, .. } => ("git", "git_blob", None, Some(oid.as_str())),
             Source::Pointer { identity, .. } => {
                 let (kind, hash) = match identity {
                     Identity::Blake3(hash) => ("crab", hash),
@@ -392,7 +408,9 @@ impl FileSource {
 
     async fn prepare_content(&self) -> Result<()> {
         self.scope.check()?;
-        if let Source::Pointer { reader, .. } = self.source.as_ref() {
+        if let Source::Pointer { reader, .. } | Source::Literal { reader, .. } =
+            self.source.as_ref()
+        {
             reader.open(&self.scope.stop).await?;
         }
         Ok(())
@@ -439,7 +457,9 @@ impl FileSource {
     }
 
     pub(crate) async fn release_reader(&self) -> Result<()> {
-        if let Source::Pointer { reader, .. } = self.source.as_ref() {
+        if let Source::Pointer { reader, .. } | Source::Literal { reader, .. } =
+            self.source.as_ref()
+        {
             reader.close().await?;
         }
         if let Source::Git { capture } = self.source.as_ref() {
@@ -562,7 +582,7 @@ impl FileSource {
                 bytes.into()
             }
             Source::Git { capture } => capture.range(start, length, &self.scope).await?,
-            Source::Pointer { reader, .. } => {
+            Source::Pointer { reader, .. } | Source::Literal { reader, .. } => {
                 reader
                     .open(&self.scope.stop)
                     .await?

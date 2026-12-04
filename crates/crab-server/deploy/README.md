@@ -333,6 +333,31 @@ crab-server --config server.toml repository set-members \
 crab-server --config server.toml repository list
 ```
 
+Git root format 1 upgrades are offline operator work:
+
+```sh
+crab-server --config server.toml repository upgrade-format \
+  --owner my-team --name my-project
+```
+
+Before running it, drain and stop every server replica and every other writer
+of that repository: direct CLI/SDK processes, gateways, mirrors and maintenance,
+including older versions. Preserve the complete configured root and its matching
+external keys using the [replacement procedure](operations.md#replace-a-version-or-restore-a-deployment).
+Keep storage available. Run this binary once with the same configuration,
+provider credentials and scratch access; do not invoke a live management HTTP
+route or run it through a serving pod. It selects the existing catalog placement,
+preserves adopted Git identity, and prints the exact resulting format/root
+digest/ref epoch. Its authenticated metadata/frontier bound is 2 GiB. Current
+format is a no-op; repeat the identical command after a lost reply while writers
+remain stopped. A signal requests cancellation and waits for cleanup. Resume
+only compatible writers after successful receipts for all selected repositories;
+this command does not migrate Cellar/application state or make mixed-version
+rollback safe. Existing roots for pending creation/import entries can be upgraded
+without changing catalog/application or job state. Reserved import identity is
+checked before effect; a missing root is an error, never an initialization request.
+After restarting compatible servers, resume the original failed import normally.
+
 Pass `--members-file -` to read the TOML membership document from standard
 input, which is useful with `kubectl exec --stdin`. Authenticated deployments
 require at least one `admin` member when creating or adopting a repository;

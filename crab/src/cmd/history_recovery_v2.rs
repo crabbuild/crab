@@ -25,6 +25,9 @@ const UNRECORDED_TIME: &str = "not-recorded";
 const HISTORY_FENCE_TTL: Duration = Duration::from_hours(1);
 const RESTORE_CHECKPOINT_BYTES: u64 = 8 * 1024 * 1024 * 1024;
 
+#[path = "history_recovery_v2/format_upgrade.rs"]
+mod format_upgrade;
+
 struct VerifiedCapsuleHistory {
     segment: HistorySegment,
     checkpoint: LayeredCheckpoint,
@@ -77,6 +80,10 @@ pub(super) async fn run(
                 restore_preview(&layout, &root, args, cancel).await?
             };
             emit_restore(&payload, command.output_mode())
+        }
+        HistoryCmd::UpgradeFormat(args) => {
+            let payload = format_upgrade::upgrade(store, &layout, root, args, cancel).await?;
+            format_upgrade::emit(&payload, command.output_mode())
         }
     }
 }
@@ -585,6 +592,7 @@ async fn restore_preview(
         },
     )
     .await?;
+    verify_restore_literal_intent(layout, &current, &verified).await?;
     let (refs_added, refs_updated, refs_deleted) =
         ref_change_counts(current.refs(), verified.segment.refs());
     Ok(HistoryRestorePayload {
@@ -599,6 +607,54 @@ async fn restore_preview(
         acceleration_rebuilt: false,
         verification: verified.verification,
     })
+}
+
+async fn verify_restore_literal_intent(
+    layout: &CapsuleStoreLayout<crab_storage::Store>,
+    current: &crab_read::capsule_protocol::CapsuleRepositoryView,
+    historical: &VerifiedCapsuleHistory,
+) -> Result<()> {
+    let literals = current
+        .pointer_catalog_lookup(layout, RESTORE_CHECKPOINT_BYTES)?
+        .all_literals(layout.store())
+        .await?;
+    if literals.is_empty() {
+        return Ok(());
+    }
+    let old_literals = match historical.checkpoint.catalog() {
+        Some(catalog) => {
+            catalog
+                .lookup(layout, RESTORE_CHECKPOINT_BYTES)?
+                .all_literals(layout.store())
+                .await?
+        }
+        None => BTreeMap::new(),
+    };
+    let visibility = historical
+        .checkpoint
+        .visibility_index(0, &"0".repeat(64), &"0".repeat(64))?
+        .ok_or_else(|| CrabError::CorruptObject {
+            path: historical.checkpoint.hash().to_owned(),
+            reason: "historical checkpoint has no complete Git visibility snapshot".to_owned(),
+        })?;
+    let visible = literals
+        .keys()
+        .filter(|oid| visibility.contains_hex_in_any_ref(oid))
+        .map(|oid| {
+            gix_hash::ObjectId::from_hex(oid.as_bytes()).map_err(|_| CrabError::CorruptObject {
+                path: historical.checkpoint.hash().to_owned(),
+                reason: "literal Git identity is invalid".to_owned(),
+            })
+        })
+        .collect::<Result<std::collections::BTreeSet<_>>>()?;
+    // Unioning catalogs cannot turn historical native or ambiguous bytes into
+    // literal content. Check the two captures before writing replacement pages.
+    crab_git::pointer_intent::verify_literal_overlap(&literals, &old_literals, &visible).map_err(
+        |error| CrabError::CorruptObject {
+            path: historical.checkpoint.hash().to_owned(),
+            reason: error.to_string(),
+        },
+    )
 }
 
 async fn restore_history(
@@ -630,6 +686,8 @@ async fn restore_history(
             },
         )
         .await?;
+        view.root().root().require_current_format()?;
+        verify_restore_literal_intent(layout, &view, &verified).await?;
         let previous_generation = view.root().root().generation();
         let (refs_added, refs_updated, refs_deleted) =
             ref_change_counts(view.refs(), verified.segment.refs());

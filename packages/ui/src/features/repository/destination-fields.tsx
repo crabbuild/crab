@@ -91,7 +91,8 @@ export function OwnerPicker({
           type="button"
           variant="outline"
           disabled={disabled}
-          className="h-8 max-w-64 justify-start gap-2 px-2.5"
+          aria-describedby={`${id}-value`}
+          className="h-8 max-w-[min(100%,16rem)] justify-start gap-2 px-2.5"
         >
           {selected ? (
             <OrganizationAvatar
@@ -102,15 +103,20 @@ export function OwnerPicker({
           ) : (
             <UserAvatar name={personal} avatar={avatar} size={18} />
           )}
-          <span className="truncate">{label}</span>
+          <span id={`${id}-value`} className="min-w-0 truncate">
+            {label}
+          </span>
           <TriangleDownIcon aria-hidden="true" />
         </Button>
       </DropdownMenuTrigger>
-      <DropdownMenuContent align="start" className="w-64">
+      <DropdownMenuContent
+        align="start"
+        className="w-64 max-w-(--radix-dropdown-menu-content-available-width)"
+      >
         <DropdownMenuLabel>Choose an owner</DropdownMenuLabel>
         <DropdownMenuItem onSelect={() => onSelect(undefined)}>
           <UserAvatar name={personal} avatar={avatar} size={20} />
-          <span className="min-w-0 flex-1 truncate">{personal}</span>
+          <span className="min-w-0 flex-1 wrap-anywhere">{personal}</span>
           {!selected && <CheckIcon aria-label="Selected" />}
         </DropdownMenuItem>
         {organizations.length > 0 && (
@@ -127,7 +133,7 @@ export function OwnerPicker({
                   avatar={entry.organization.avatar}
                   size={20}
                 />
-                <span className="min-w-0 flex-1 truncate">
+                <span className="min-w-0 flex-1 wrap-anywhere">
                   {entry.organization.name}
                 </span>
                 {selected?.organization.id === entry.organization.id && (
@@ -150,7 +156,7 @@ export function OwnerField({
   children: ReactNode;
 }) {
   return (
-    <Field className="w-auto">
+    <Field className="w-auto min-w-0 [&>button]:w-fit">
       <FieldLabel htmlFor={htmlFor}>
         Owner <span aria-hidden="true">*</span>
       </FieldLabel>

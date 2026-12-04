@@ -151,6 +151,13 @@ async fn check_paged_replacement_reads(shared: bool) {
     )
     .await
     .unwrap();
+    assert_eq!(
+        visibility
+            .contains_any(&[object(1), object(2), object(255)])
+            .await
+            .unwrap(),
+        [true, true, false]
+    );
     let bytes = reads.0.load(Ordering::Relaxed);
     let VisibilityReconciliation::Paged(captured) = visibility else {
         unreachable!()
@@ -273,6 +280,13 @@ async fn layered_closures_match_complete_edits_and_preserve_captured_bases() {
         })
         .collect::<BTreeMap<_, _>>();
     assert_eq!(actual, expected);
+    let complete = VisibilityReconciliation::Complete(full);
+    let paged = VisibilityReconciliation::Paged(Box::new(lazy));
+    assert_eq!(
+        paged.contains_any(&requested).await.unwrap(),
+        complete.contains_any(&requested).await.unwrap()
+    );
+    assert!(paged.contains_any(&[]).await.unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -298,6 +312,12 @@ async fn removed_invisible_objects_do_not_supply_new_ref_bases() {
     )
     .await;
     lazy.apply(&remove).await.unwrap();
+    assert_eq!(
+        lazy.contains_any(&[object(1), object(2), object(3)])
+            .await
+            .unwrap(),
+        [true, true, false]
+    );
     let branch = control(
         &layout,
         "refs/heads/feature",

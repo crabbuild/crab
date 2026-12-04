@@ -822,6 +822,58 @@ impl OperationContext {
             .await
     }
 
+    /// Enumerate captured literal intent for immutable Git write validation.
+    pub async fn literal_blobs(&self) -> Result<std::collections::BTreeMap<String, u64>> {
+        if self.state.pointer_intent_unavailable {
+            return Err(Error::RepositoryState {
+                reason: crate::RepositoryStateError::IncompletePointerCatalog,
+            });
+        }
+        let Some(catalog) = &self.state.pointer_catalog else {
+            return Ok(Default::default());
+        };
+        self.read_metadata(catalog.all_literals(&self.metadata_store()))
+            .await
+    }
+
+    pub(crate) async fn parse_blob(
+        &self,
+        object: GitObject,
+        mode: crate::EntryMode,
+    ) -> Result<crate::Blob> {
+        let mut blob = crate::objects::parse_blob(object, mode)?;
+        if blob.metadata.classification == crate::ContentClassification::CrabPointer
+            && self.state.pointer_intent_unavailable
+        {
+            return Err(Error::RepositoryState {
+                reason: crate::RepositoryStateError::IncompletePointerCatalog,
+            });
+        }
+        if blob.metadata.classification == crate::ContentClassification::CrabPointer
+            && let Some(catalog) = &self.state.pointer_catalog
+        {
+            let oid = blob.metadata.oid.to_string();
+            let store = self
+                .state
+                .store
+                .clone()
+                .with_read_admission(self.read_admission());
+            let literals = self
+                .read_metadata(catalog.literals(&store, std::slice::from_ref(&oid)))
+                .await?;
+            if let Some(size) = literals.get(&oid) {
+                if *size != blob.metadata.git_size {
+                    return Err(Error::Corrupt {
+                        stage: crate::CorruptionStage::PointerCatalog,
+                    });
+                }
+                blob.metadata.classification = crate::ContentClassification::OrdinaryGit;
+                blob.metadata.logical_size = Some(*size);
+            }
+        }
+        Ok(blob)
+    }
+
     /// Read one verified Git object from the pinned repository generation.
     pub async fn read_object(&self, oid: gix_hash::ObjectId) -> Result<crate::RemoteGitObject> {
         check_cancelled(&self.cancellation)?;
@@ -1771,6 +1823,8 @@ mod tests {
         let store = Store::new(Arc::new(InMemory::new()));
         let runtime = Arc::new(crate::RemoteGitRuntime::default());
         let state = Arc::new(crate::state::RepositoryState {
+            pointer_catalog: None,
+            pointer_intent_unavailable: false,
             store: store.clone(),
             layout: StoreLayout::new(store, "cancel-finish".to_owned()),
             runtime: runtime.clone(),
@@ -1816,6 +1870,8 @@ mod tests {
         let object_store: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
         let store = Store::new(object_store);
         let state = Arc::new(crate::state::RepositoryState {
+            pointer_catalog: None,
+            pointer_intent_unavailable: false,
             store: store.clone(),
             layout: StoreLayout::new(store, "org/repo".to_owned()),
             runtime: Arc::new(crate::RemoteGitRuntime::default()),
@@ -1858,6 +1914,55 @@ mod tests {
         .await;
         assert!(regular.is_err());
 
+        let mut raw = (*state).clone();
+        raw.pointer_intent_unavailable = true;
+        let raw = OperationContext::open_pack_transfer(
+            Arc::new(raw),
+            &cancellation,
+            crate::OperationLimits::default(),
+        )
+        .await
+        .unwrap();
+        let pointer = format!(
+            "version https://crab.build/spec/v1\nfile-hash {}\nsize 100\n",
+            "07".repeat(32)
+        )
+        .into_bytes();
+        let oid = crab_git::pointer_intent::blob_id(&pointer).unwrap();
+        let native = raw
+            .parse_blob(
+                GitObject {
+                    oid,
+                    kind: gix_object::Kind::Blob,
+                    data: pointer.into(),
+                },
+                crate::EntryMode::Regular,
+            )
+            .await;
+        assert!(matches!(
+            native,
+            Err(Error::RepositoryState {
+                reason: crate::RepositoryStateError::IncompletePointerCatalog
+            })
+        ));
+        let bytes = b"ordinary Git bytes";
+        let oid = crab_git::pointer_intent::blob_id(bytes).unwrap();
+        let ordinary = raw
+            .parse_blob(
+                GitObject {
+                    oid,
+                    kind: gix_object::Kind::Blob,
+                    data: bytes::Bytes::from_static(bytes),
+                },
+                crate::EntryMode::Regular,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            ordinary.metadata.classification,
+            crate::ContentClassification::OrdinaryGit
+        );
+        raw.finish(Ok(())).await.unwrap();
         let concurrent_cancellation = cancellation.child_token();
         let transfer = OperationContext::open_pack_transfer(
             state,
@@ -1880,6 +1985,8 @@ mod tests {
         let store = Store::new(object_store);
         let runtime = Arc::new(crate::RemoteGitRuntime::default());
         let state = Arc::new(crate::state::RepositoryState {
+            pointer_catalog: None,
+            pointer_intent_unavailable: false,
             store: store.clone(),
             layout: StoreLayout::new(store, "org/repo".to_owned()),
             runtime: Arc::clone(&runtime),

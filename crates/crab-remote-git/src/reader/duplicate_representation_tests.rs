@@ -197,6 +197,8 @@ pub(crate) async fn fixture(
     let repository = crate::RemoteGitRepository {
         generated_pack_lease_provider: None,
         state: Arc::new(crate::state::RepositoryState {
+            pointer_catalog: None,
+            pointer_intent_unavailable: false,
             store: reader.store.clone(),
             layout: crab_storage::StoreLayout::new(reader.store.clone(), "repository".to_owned()),
             runtime: reader.runtime.clone(),

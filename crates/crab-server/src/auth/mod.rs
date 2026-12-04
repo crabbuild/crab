@@ -1,19 +1,23 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-mod account_credentials;
+pub(crate) mod account_credentials;
 mod accounts;
 pub(crate) mod automation;
 mod backchannel_logout;
 pub(crate) mod deploy_tokens;
+mod flows;
 mod git_tokens;
 mod http;
 pub(crate) mod personal_tokens;
 pub(crate) mod s3_keys;
 pub(crate) mod scim;
+mod session_state;
 mod state;
+use session_state::IdentitySessionMarker;
 mod transport;
 pub(crate) use accounts::AccountState;
+pub(crate) use accounts::audit::ReconcileProgress;
 use backchannel_logout::backchannel_logout;
 use git_tokens::{issue_git_token, revoke_git_tokens};
 #[cfg(test)]
@@ -32,8 +36,8 @@ use crab_storage::{StorageError, Store};
 use openidconnect::{ClientSecret, Nonce, PkceCodeVerifier};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use tokio::sync::{Mutex, Semaphore};
-use transport::{DiscoveredOidc, discover};
+use tokio::sync::{Mutex, OnceCell, Semaphore};
+use transport::DiscoveredOidc;
 
 mod oidc;
 use oidc::Client;
@@ -58,6 +62,24 @@ pub(crate) enum AuthError {
     Verification(#[source] Box<dyn std::error::Error + Send + Sync>),
     #[error("sign-in capacity exceeded")]
     Busy,
+    #[error("security audit delivery is pending")]
+    AuditPending,
+    #[error("legacy provider logout outcome is uncertain")]
+    LegacyLogoutUncertain,
+    #[error("credential request conflicts with its captured input")]
+    CredentialConflict,
+    #[error("credential inventory is at capacity")]
+    CredentialCapacity,
+    #[error("credential authority or inventory is inconsistent")]
+    CredentialIntegrity,
+    #[error("credential state encoding is invalid")]
+    CredentialEncoding(#[source] serde_json::Error),
+    #[error("credential preparation and a matching persistent state key are required")]
+    CredentialPreparation,
+    #[error("credential preparation requires operator review")]
+    CredentialPreparationIssue(#[source] Box<account_credentials::preparation::Problem>),
+    #[error("credential mutation outcome is uncertain")]
+    CredentialUncertain(#[source] Box<AuthError>),
     #[error("feature not enabled")]
     Disabled,
     #[error("repository authorization unavailable")]
@@ -82,6 +104,7 @@ impl AuthError {
 
 impl IntoResponse for AuthError {
     fn into_response(self) -> Response {
+        let retry = matches!(self, Self::AuditPending);
         let (status, code, message) = match self {
             Self::Suspended => (
                 StatusCode::FORBIDDEN,
@@ -108,6 +131,41 @@ impl IntoResponse for AuthError {
                 "sign_in_busy",
                 "Sign-in is busy. Try again shortly.",
             ),
+            Self::AuditPending => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "security_audit_pending",
+                "Security-event delivery is pending. Retry after it becomes available.",
+            ),
+            Self::LegacyLogoutUncertain => (
+                StatusCode::CONFLICT,
+                "logout_outcome_uncertain",
+                "This historical logout requires operator review; it cannot be resumed.",
+            ),
+            Self::CredentialConflict => (
+                StatusCode::CONFLICT,
+                "credential_request_conflict",
+                "This credential request differs from its original input or sign-in.",
+            ),
+            Self::CredentialCapacity => (
+                StatusCode::TOO_MANY_REQUESTS,
+                "credential_capacity",
+                "Resolve pending requests or wait for acknowledged revocation cleanup before issuing another.",
+            ),
+            Self::CredentialIntegrity | Self::CredentialEncoding(_) => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "credential_inventory_unavailable",
+                "Credential inventory requires operator review.",
+            ),
+            Self::CredentialPreparation | Self::CredentialPreparationIssue(_) => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "credential_preparation_required",
+                "Credential issuance requires operator preparation.",
+            ),
+            Self::CredentialUncertain(_) => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "credential_outcome_uncertain",
+                "Inspect or cancel this exact credential request before creating a new one.",
+            ),
             Self::Disabled => (
                 StatusCode::NOT_FOUND,
                 "not_enabled",
@@ -125,11 +183,17 @@ impl IntoResponse for AuthError {
             ),
         };
         // Provider errors can contain token endpoint bodies. Only fixed messages cross HTTP.
-        (
+        let mut response = (
             status,
             Json(json!({"error":{"code":code,"message":message}})),
         )
-            .into_response()
+            .into_response();
+        if retry {
+            response
+                .headers_mut()
+                .insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
+        }
+        response
     }
 }
 
@@ -141,6 +205,7 @@ pub(crate) struct Identity {
 }
 
 pub(crate) struct Session {
+    sign_in_id: uuid::Uuid,
     identity: Identity,
     groups: Vec<String>,
     csrf: String,
@@ -188,85 +253,75 @@ struct AuthState {
     prefix: String,
     account_prefix: String,
     require_provisioning: bool,
+    session_preparation_scan: Arc<Mutex<session_state::preparation::Scan>>,
+    account_audit_scan: Arc<Mutex<accounts::AccountAuditScan>>,
+    account_audit_preparation_scan: Arc<Mutex<accounts::AccountAuditScan>>,
+    credential_preparation_scan: Arc<Mutex<account_credentials::preparation::Scan>>,
+    flow_preparation_scan: Arc<Mutex<flows::Scan>>,
     pending_checks: Arc<Mutex<HashMap<Key, futures_util::future::WeakShared<SessionCheck>>>>,
 }
 
 // Shared verification must not publish a mutable cache entry. A newer check
 // can revoke a cached session while an earlier batch still has waiting callers.
 struct VerifiedSession {
+    sign_in_id: uuid::Uuid,
     identity: Identity,
+    account_revision: u64,
     groups: Vec<String>,
     csrf: String,
     expires_at: u64,
-    git_tokens: Vec<Key>,
+    git_tokens: Vec<(Key, [u8; 32])>,
 }
 
 type SessionCheck = futures_util::future::BoxFuture<'static, Option<Arc<VerifiedSession>>>;
 
-#[derive(Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-struct StoredFlow {
-    provider: AuthProvider,
-    nonce: String,
-    verifier: String,
-    return_to: String,
-    expires_at: u64,
-    consumed: bool,
-}
-
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct StoredSession {
+    format: u32,
+    sign_in_id: uuid::Uuid,
     identity: Identity,
-    // Sessions issued before account lifecycle was added belong to revision zero.
-    #[serde(default)]
     account_revision: u64,
-    // No group claim is a valid credential. Existing sessions gain no group
-    // authority until a new login verifies that membership with the provider.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    session_generation: u64,
     groups: Vec<String>,
     csrf: String,
     expires_at: u64,
-    git_tokens: Vec<Key>,
 }
 
-#[derive(Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-struct IdentitySessionMarker {
-    schema_version: u32,
-    issuer: String,
-    subject: String,
-    session_key: Key,
-    expires_at: u64,
-    git_tokens: Vec<Key>,
-}
-
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct StoredGitToken {
     format: u8,
+    audit_id: uuid::Uuid,
+    sign_in_id: uuid::Uuid,
     repository_id: uuid::Uuid,
     session_key: Key,
     owner: String,
     repository: String,
     access: RepositoryAccess,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     close_related_issues: bool,
     expires_at: u64,
+}
+
+#[derive(Default)]
+struct GitTokenCache {
+    entries: HashMap<Key, Arc<GitToken>>,
+    capture: Arc<()>,
 }
 
 pub(crate) struct Authentication {
     config: OidcConfig,
     secret: Option<ClientSecret>,
     http: reqwest::Client,
-    oidc: Option<DiscoveredOidc>,
+    oidc: OnceCell<DiscoveredOidc>,
     sessions: Mutex<HashMap<Key, Arc<Session>>>,
-    git_tokens: Mutex<HashMap<Key, Arc<GitToken>>>,
+    git_tokens: Mutex<GitTokenCache>,
     state: AuthState,
     cursor_key: [u8; 32],
     webhook_key: Option<[u8; 32]>,
     mirror_key: Option<[u8; 32]>,
     s3_key: Option<[u8; 32]>,
+    credential_key: Option<[u8; 32]>,
     scim_key: Option<blake3::Hash>,
     scim_admission: Semaphore,
     admission: Semaphore,
@@ -274,7 +329,7 @@ pub(crate) struct Authentication {
 }
 
 impl Authentication {
-    pub(crate) async fn new(
+    pub(crate) fn new(
         config: OidcConfig,
         root: &crate::storage_root::StorageRoot,
     ) -> Result<Self, AuthError> {
@@ -300,7 +355,12 @@ impl Authentication {
             prefix: root.path(".crab/http-server/v1/auth").to_string(),
             account_prefix: root.path(".crab/http-server/v1/accounts").to_string(),
             require_provisioning: scim_key.is_some(),
+            session_preparation_scan: Arc::default(),
+            account_audit_scan: Arc::default(),
+            account_audit_preparation_scan: Arc::default(),
             pending_checks: Arc::default(),
+            credential_preparation_scan: Arc::default(),
+            flow_preparation_scan: Arc::default(),
         };
         let secret = config
             .client_secret_file
@@ -317,48 +377,50 @@ impl Authentication {
                 Ok(ClientSecret::new(text.to_owned()))
             })
             .transpose()?;
-        let (cursor_key, webhook_key, mirror_key, s3_key) = match &config.state_key_file {
-            Some(path) => {
-                let secret = std::fs::read(path).map_err(AuthError::provider)?;
-                if secret.len() < 32 {
-                    return Err(AuthError::Invalid);
+        let (cursor_key, webhook_key, mirror_key, s3_key, credential_key) =
+            match &config.state_key_file {
+                Some(path) => {
+                    let secret = std::fs::read(path).map_err(AuthError::provider)?;
+                    if secret.len() < 32 {
+                        return Err(AuthError::Invalid);
+                    }
+                    (
+                        blake3::derive_key("crab http server state key v1", &secret),
+                        Some(blake3::derive_key(
+                            "crab github actions webhook key v1",
+                            &secret,
+                        )),
+                        Some(blake3::derive_key(
+                            "crab git mirror credential key v1",
+                            &secret,
+                        )),
+                        Some(blake3::derive_key("crab s3 access key secret v1", &secret)),
+                        Some(blake3::derive_key(
+                            "crab account credential identifiers v2",
+                            &secret,
+                        )),
+                    )
                 }
-                (
-                    blake3::derive_key("crab http server state key v1", &secret),
-                    Some(blake3::derive_key(
-                        "crab github actions webhook key v1",
-                        &secret,
-                    )),
-                    Some(blake3::derive_key(
-                        "crab git mirror credential key v1",
-                        &secret,
-                    )),
-                    Some(blake3::derive_key("crab s3 access key secret v1", &secret)),
-                )
-            }
-            None => (rand::random(), None, None, None),
-        };
+                None => (rand::random(), None, None, None, None),
+            };
         let http = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(10))
             .build()
             .map_err(AuthError::provider)?;
-        let oidc = match config.provider {
-            AuthProvider::Oidc => Some(discover(&config, secret.clone(), &http).await?),
-            AuthProvider::GitHub => None,
-        };
         Ok(Self {
             config,
             secret,
             http,
-            oidc,
+            oidc: OnceCell::new(),
             sessions: Mutex::new(HashMap::new()),
-            git_tokens: Mutex::new(HashMap::new()),
+            git_tokens: Mutex::default(),
             state,
             cursor_key,
             webhook_key,
             mirror_key,
             s3_key,
+            credential_key,
             scim_key,
             scim_admission: Semaphore::new(4),
             admission: Semaphore::new(8),
@@ -367,7 +429,7 @@ impl Authentication {
     }
 
     fn can_sign_up(&self) -> bool {
-        self.oidc.as_ref().is_some_and(|oidc| oidc.can_sign_up)
+        self.oidc.get().is_some_and(|oidc| oidc.can_sign_up)
     }
 
     pub(crate) fn is_oidc(&self) -> bool {

@@ -1,3 +1,4 @@
+import { useRequestLifetime, isStaleRequest } from "@/lib/request-lifetime";
 import { Disclosure } from "@/components/ui/collapsible";
 import { Badge } from "@/components/ui/badge";
 import {
@@ -26,7 +27,8 @@ import {
   type Repository,
 } from "@/lib/api";
 import { DiscussionMarkdown } from "@/components/discussion/markdown";
-import { EditRelease, NewRelease } from "./form";
+import { EditRelease } from "./form";
+import { NewRelease } from "./create";
 import { mutateRelease, type Release, type ReleasePage } from "./api";
 import { Link } from "@/components/navigation/link";
 import { Result } from "@/components/request/result";
@@ -166,6 +168,14 @@ function ReleaseCard({
   const [confirming, setConfirming] = useState(false);
   const [deleting, setDeleting] = useState(false);
   const [error, setError] = useState<string>();
+  const capture = useRequestLifetime({
+    scope: `${repo.id}:${release.number}`,
+    route: true,
+    reset: () => {
+      setDeleting(false);
+      setError(undefined);
+    },
+  });
   return (
     <article className="panel release-card">
       <div className="release-content">
@@ -265,11 +275,13 @@ function ReleaseCard({
                 variant="destructive"
                 disabled={deleting}
                 onClick={async () => {
+                  const lifetime = capture();
                   setDeleting(true);
                   setError(undefined);
                   try {
-                    await manage.remove();
+                    await lifetime.read(() => manage.remove());
                   } catch (failure) {
+                    if (isStaleRequest(failure) || !lifetime.current()) return;
                     setError(
                       failure instanceof Error
                         ? failure.message
@@ -308,6 +320,7 @@ function ReleaseList({
   canManage: boolean;
   query: string;
 }) {
+  const capture = useRequestLifetime({ scope: repo.id, route: true });
   const releases = useRequest<ReleasePage>(
     endpoint(repo, "releases", { before, limit: "20", query }),
   );
@@ -350,13 +363,16 @@ function ReleaseList({
                                 }),
                               ),
                             remove: async () => {
+                              const lifetime = capture();
                               await mutateRelease(
                                 repo,
                                 csrf,
                                 release,
                                 "DELETE",
                                 { version: release.version },
+                                lifetime,
                               );
+                              lifetime.check();
                               releases.retry();
                             },
                           }
@@ -410,6 +426,7 @@ function ReleaseDetail({
   csrf: string;
   canManage: boolean;
 }) {
+  const capture = useRequestLifetime({ scope: repo.id, route: true });
   const release = useRequest<Release>(
     endpoint(repo, `releases/tag/${encodeURIComponent(tag)}`, {
       release_number: number,
@@ -440,9 +457,18 @@ function ReleaseDetail({
                         }),
                       ),
                     remove: async () => {
-                      await mutateRelease(repo, csrf, current, "DELETE", {
-                        version: current.version,
-                      });
+                      const lifetime = capture();
+                      await mutateRelease(
+                        repo,
+                        csrf,
+                        current,
+                        "DELETE",
+                        {
+                          version: current.version,
+                        },
+                        lifetime,
+                      );
+                      lifetime.check();
                       navigate(repoHref(repo, { view: "releases" }));
                     },
                   }
@@ -472,14 +498,7 @@ export function Releases({
   const selected = route?.release;
   const canManage = repo.access === "write" && !repo.archived;
   if (route?.action === "new")
-    return (
-      <NewRelease
-        repo={repo}
-        refs={refs}
-        csrf={csrf}
-        onPublished={onPublished}
-      />
-    );
+    return <NewRelease repo={repo} refs={refs} onPublished={onPublished} />;
   return (
     <section className="releases-page">
       <div className="releases-heading">

@@ -2390,6 +2390,12 @@ impl crate::vfs::MountCatalogCapture for CrabMountCatalogCapture {
             self.layout.clone(),
             catalog,
         );
+        if let Err(error) = lookup.capture_literal_blobs().await {
+            if let Err(cleanup) = lookup.close().await {
+                tracing::warn!(%cleanup, "failed mount literal capture cleanup");
+            }
+            return Err(crab_read::ReadError::from(error).into());
+        }
         Ok(std::sync::Arc::new(
             self.base
                 .clone()
@@ -4035,14 +4041,25 @@ pub async fn run_mount_commit(path: &Path, message: &str, push: bool, json: bool
                     origin: "crab mount commit".into(),
                 })?;
 
+            let source = context
+                .source
+                .as_deref()
+                .ok_or_else(|| CrabError::Configuration {
+                    key: "offline mount source unavailable".into(),
+                    origin: "crab mount commit".into(),
+                })?;
             flush_mount_writes(&context.mountpoint_path).await?;
-            crate::vfs::publish::commit_overlay(&crate::vfs::publish::OverlayCommitOptions {
-                cache_dir: context.overlay_paths.cache_dir.clone(),
-                git_dir,
-                ref_name,
-                message: message.to_owned(),
-                push,
-            })?
+            commit_offline_overlay(
+                crate::vfs::publish::OverlayCommitOptions {
+                    cache_dir: context.overlay_paths.cache_dir.clone(),
+                    git_dir,
+                    ref_name,
+                    message: message.to_owned(),
+                    push,
+                },
+                source,
+            )
+            .await?
         };
 
     if json {
@@ -4090,7 +4107,52 @@ async fn flush_mount_writes(mountpoint: &Path) -> Result<()> {
 }
 
 #[cfg(any(feature = "fuse", feature = "nfs"))]
+async fn commit_offline_overlay(
+    options: crate::vfs::publish::OverlayCommitOptions,
+    source: &str,
+) -> Result<crate::vfs::publish::OverlayCommitResult> {
+    let context = match crate::vfs::source::MountSource::parse(source)? {
+        crate::vfs::source::MountSource::Remote { url } => {
+            Some(resolve_mount_read_context_from_remote_url(&url).await?)
+        }
+        crate::vfs::source::MountSource::Local { path } => {
+            resolve_mount_read_context_from_local_repo(&path.join(".crab")).await?
+        }
+    };
+    let result = (|| {
+        if let Some(context) = &context {
+            let path = options.cache_dir.join("snapshot.sqlite");
+            let head = if path.exists() {
+                crate::vfs::snapshot::SnapshotStore::open_existing(&path)?.head_oid()?
+            } else {
+                None
+            };
+            context.catalog.validate_git_head(
+                &options.ref_name,
+                head.as_deref().unwrap_or(""),
+                false,
+            )?;
+        }
+        let reader = context.as_ref().map(|context| {
+            crab_read::PointerReader::new(Some(context.hydrator.clone()), None, None)
+        });
+        crate::vfs::publish::commit_overlay(&options, reader.as_ref()).map_err(Into::into)
+    })();
+    // Keep the captured source and its retention until the synchronous commit,
+    // optional push and snapshot installation all finish, including failures.
+    let closed = match context {
+        Some(context) => context.catalog.shutdown().await.map_err(Into::into),
+        None => Ok(()),
+    };
+    match (result, closed) {
+        (Ok(result), Ok(())) => Ok(result),
+        (Err(error), _) | (Ok(_), Err(error)) => Err(error),
+    }
+}
+
+#[cfg(any(feature = "fuse", feature = "nfs"))]
 struct MountOverlayContext {
+    source: Option<String>,
     mountpoint: String,
     mountpoint_path: PathBuf,
     overlay_paths: crate::vfs::publish::OverlayPaths,
@@ -4138,6 +4200,7 @@ async fn resolve_mount_overlay_context(path: &Path) -> Result<MountOverlayContex
 
     let cache_dir = resolve_status_cache_dir(None, &mountpoint);
     Ok(MountOverlayContext {
+        source: None,
         mountpoint: mountpoint_str,
         mountpoint_path: mountpoint,
         overlay_paths: crate::vfs::publish::OverlayPaths::from_cache_dir(&cache_dir),
@@ -4169,6 +4232,7 @@ fn mount_context_from_entry(
     };
 
     Ok(MountOverlayContext {
+        source: Some(entry.source),
         mountpoint: display_mountpoint,
         mountpoint_path,
         overlay_paths: crate::vfs::publish::OverlayPaths::from_cache_dir(&cache_dir),
@@ -4192,6 +4256,7 @@ fn mount_context_from_control_status(
     let cache_dir = cache_dir_for_mount_source(&source)?;
     let git_dir = git_dir_for_mount_source(&source, &cache_dir)?;
     Ok(MountOverlayContext {
+        source: Some(source),
         mountpoint: status.mountpoint.display().to_string(),
         mountpoint_path: status.mountpoint,
         overlay_paths: crate::vfs::publish::OverlayPaths::from_cache_dir(&cache_dir),
@@ -5547,13 +5612,19 @@ async fn run_daemon_commit(
 
     let result = match live_nfs_result {
         Some(result) => result,
-        None => crate::vfs::publish::commit_overlay(&crate::vfs::publish::OverlayCommitOptions {
-            cache_dir: paths.repo_dir.clone(),
-            git_dir: paths.git_dir,
-            ref_name: daemon_branch_ref(&config.branch),
-            message: message.to_owned(),
-            push,
-        })?,
+        None => {
+            commit_offline_overlay(
+                crate::vfs::publish::OverlayCommitOptions {
+                    cache_dir: paths.repo_dir.clone(),
+                    git_dir: paths.git_dir,
+                    ref_name: daemon_branch_ref(&config.branch),
+                    message: message.to_owned(),
+                    push,
+                },
+                &config.remote,
+            )
+            .await?
+        }
     };
 
     if mode == OutputMode::Json {

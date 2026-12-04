@@ -65,10 +65,10 @@ export function OrganizationRepositories({
               <GitImport
                 key={`${id}:${actor}:${requestedImport}`}
                 account={actor}
+                requestedJob={requestedImport}
                 organization={{
                   id,
                   name,
-                  requestedJob: requestedImport,
                   canStart: canCreate,
                 }}
                 csrf={csrf}

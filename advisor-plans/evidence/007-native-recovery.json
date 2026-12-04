@@ -1,0 +1,58 @@
+{
+  "source_commit": "c9601d0ed16de1e6e911e4871c31a170e38a70be",
+  "source_tree": "a3e35fd91b8c998262035ca0c61804521e65a705",
+  "native_binary_sha256": "1d2b4c65132387c2c47b20f549087e809556626653671d0133129b89d4f483c1",
+  "ui_manifest_sha256": "635c8b643fa7c821ff326b147bb410d461ba9fbdc25e3692c72cea15875b5c1b",
+  "provider": "owned local RustFS / S3-compatible",
+  "mode": "Object",
+  "native_platform": "aarch64-apple-darwin",
+  "checks": {
+    "unit_tests": 178,
+    "focused_browser_tests": 74,
+    "native_behavior_tests": 8,
+    "embedded_assets_verified": 408,
+    "fork_copy_lost_reply_exact_replay": true,
+    "fork_update_lost_reply_reload_restart_exact_replay": true,
+    "historical_replay_after_force_reset_no_effect": true,
+    "fresh_same_tips_ui_command_new_nonce_applies": true,
+    "team_project_drafts_membership_loss_reload_exact_export": true
+  },
+  "limitations": [
+    "Component acceptance only; combined final source requires rerun",
+    "No Kubernetes fault/restore/capacity qualification",
+    "No production S3 or enterprise IdP qualification",
+    "Drafts remain scoped to the current browser tab session",
+    "Public Crab import correction remains in a separate unfinished implementation"
+  ],
+  "human_login_untouched": true,
+  "raw_receipts": [
+    {
+      "file": "007-native-build.json",
+      "sha256": "4a4285f4f4f5c9ef6aebf13e5d4ca8307ac01a52cfb582903a818ba2b0a7d4e0"
+    },
+    {
+      "file": "007-native-assets.json",
+      "sha256": "0ff3723fb0fc8339d225bb84ebf8b954ae2bda384be93ce0ffcf8269c21f6920"
+    },
+    {
+      "file": "007-fork-copy-replay.json",
+      "sha256": "a7f60b12c4f37612bd8c87047191106abefeb261d0615dc15f0e243503e824e3"
+    },
+    {
+      "file": "007-fork-update-replay.json",
+      "sha256": "b61027d85ce861dac919ca838ca5b70532d49b8d0cd1a3850675537fd333870a"
+    },
+    {
+      "file": "007-historical-fork-replay.json",
+      "sha256": "3915f662197a44aabf66e202b1ac974dc8e8155077b57b3faa94ca931e3f2d07"
+    },
+    {
+      "file": "007-fresh-fork-intent.json",
+      "sha256": "c33b7aa97420ec1b6ae0c608296497b56be3994372ae91537c47452a12922d2a"
+    },
+    {
+      "file": "007-drafts-access-loss.json",
+      "sha256": "d073af4b8a5fdd39adb3b9dd0ccee823d3740578d7fe5b2978c43eaab129c92f"
+    }
+  ]
+}

@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
 use std::future::Future;
 use std::io::{BufRead, BufReader, BufWriter, Read, Seek, Write};
@@ -145,99 +145,193 @@ fn repack_verified_file(
     Ok((builder, hashes))
 }
 
+#[derive(Clone, Copy, Default)]
+struct BlobModes {
+    regular: bool,
+    symlink: bool,
+}
+
+// Only stock fast-export's marked blob grammar is accepted. A first pass over
+// the local stream sees later mode changes without a second pack/provider read.
+fn exported_blob_modes(input: &Path) -> Result<BTreeMap<u64, BlobModes>> {
+    let mut reader = BufReader::new(File::open(input)?);
+    let mut modes = BTreeMap::new();
+    let mut blob = false;
+    let mut marked = false;
+    loop {
+        let line = export_line(&mut reader)?;
+        if line.is_empty() {
+            break;
+        }
+        if line == b"blob\n" {
+            blob = true;
+            marked = false;
+            continue;
+        }
+        if let Some(mark) = line.strip_prefix(b"mark ") {
+            if blob {
+                let mark = parse_mark(mark.strip_suffix(b"\n").unwrap_or(mark))?;
+                if modes.insert(mark, BlobModes::default()).is_some()
+                    || modes.len() as u64
+                        > crab_metadata::git_visibility::MAX_GIT_VISIBILITY_OBJECTS
+                {
+                    return Err(export_error("duplicate or excessive blob marks"));
+                }
+                marked = true;
+            }
+        }
+        if let Some(size) = parse_fast_export_data_line(&line)? {
+            if blob && !marked {
+                return Err(export_error("unmarked blob data"));
+            }
+            copy_fast_export_data_block(&mut reader, &mut std::io::sink(), size)?;
+            blob = false;
+        }
+        if let Some(change) = line.strip_prefix(b"M ") {
+            let mut fields = change.splitn(3, |byte| *byte == b' ');
+            let mode = fields
+                .next()
+                .ok_or_else(|| export_error("missing file mode"))?;
+            let reference = fields
+                .next()
+                .ok_or_else(|| export_error("missing blob reference"))?;
+            if fields.next().is_none() {
+                return Err(export_error("missing file path"));
+            }
+            if mode == b"160000" {
+                // Gitlinks refer to commits, never blob bodies.
+                if gix_hash::ObjectId::from_hex(reference).is_err() {
+                    return Err(export_error("unsupported gitlink reference"));
+                }
+                continue;
+            }
+            let entry = modes
+                .get_mut(&parse_mark(reference)?)
+                .ok_or_else(|| export_error("file references an unknown blob mark"))?;
+            match mode {
+                b"100644" | b"100755" => entry.regular = true,
+                b"120000" => entry.symlink = true,
+                _ => return Err(export_error("unsupported file mode")),
+            }
+        }
+    }
+    Ok(modes)
+}
+
+fn export_error(message: &str) -> AuthServerError {
+    AuthServerError::invalid(format!("invalid fast-export stream: {message}"))
+}
+
+fn parse_mark(bytes: &[u8]) -> Result<u64> {
+    let digits = bytes
+        .strip_prefix(b":")
+        .ok_or_else(|| export_error("expected a marked blob reference"))?;
+    let text = std::str::from_utf8(digits).map_err(|_| export_error("invalid mark"))?;
+    let mark = text
+        .parse::<u64>()
+        .map_err(|_| export_error("invalid mark"))?;
+    if mark == 0 {
+        return Err(export_error("zero mark"));
+    }
+    Ok(mark)
+}
+
+fn export_line(reader: &mut impl BufRead) -> Result<Vec<u8>> {
+    let mut line = Vec::new();
+    // Paths and metadata are bounded independently from streamed blob payloads.
+    reader.take(1024 * 1024 + 1).read_until(b'\n', &mut line)?;
+    if line.len() > 1024 * 1024 || (!line.is_empty() && !line.ends_with(b"\n")) {
+        return Err(export_error("truncated or excessive metadata line"));
+    }
+    Ok(line)
+}
+
 pub(super) async fn materialize_crab_pointers_in_fast_export(
     input: &Path,
     output: &Path,
     rewriter: &mut dyn CrabPointerRewriter,
-) -> Result<usize> {
-    let input_file = File::open(input)?;
-    let output_file = File::create(output)?;
-    let mut reader = BufReader::new(input_file);
-    let mut writer = BufWriter::new(output_file);
-    let mut rewritten = 0usize;
-
+    is_literal: &dyn Fn(&str, u64) -> Result<bool>,
+) -> Result<(usize, BTreeMap<String, u64>)> {
+    let modes = exported_blob_modes(input)?;
+    let mut reader = BufReader::new(File::open(input)?);
+    let mut writer = BufWriter::new(File::create(output)?);
+    let mut rewritten = 0;
+    let mut literals = BTreeMap::new();
+    let mut blob = false;
+    let mut mark = None;
     loop {
-        let mut line = Vec::new();
-        let read = reader
-            .read_until(b'\n', &mut line)
-            .map_err(AuthServerError::Io)?;
-        if read == 0 {
+        let line = export_line(&mut reader)?;
+        if line.is_empty() {
             break;
         }
-
         if line == b"blob\n" {
-            writer.write_all(&line).map_err(AuthServerError::Io)?;
-            rewritten += rewrite_blob_data_block(&mut reader, &mut writer, rewriter).await?;
-            continue;
+            blob = true;
+            mark = None;
         }
-
-        writer.write_all(&line).map_err(AuthServerError::Io)?;
-        if let Some(size) = parse_fast_export_data_line(&line)? {
-            copy_fast_export_data_block(&mut reader, &mut writer, size)?;
+        if blob && let Some(value) = line.strip_prefix(b"mark ") {
+            mark = Some(parse_mark(value.strip_suffix(b"\n").unwrap_or(value))?);
         }
-    }
-
-    writer.flush().map_err(AuthServerError::Io)?;
-    Ok(rewritten)
-}
-
-async fn rewrite_blob_data_block<R, W>(
-    reader: &mut R,
-    writer: &mut W,
-    rewriter: &mut dyn CrabPointerRewriter,
-) -> Result<usize>
-where
-    R: BufRead,
-    W: Write,
-{
-    loop {
-        let mut line = Vec::new();
-        let read = reader
-            .read_until(b'\n', &mut line)
-            .map_err(AuthServerError::Io)?;
-        if read == 0 {
-            return Err(AuthServerError::AuthFailed {
-                path: "fast-export blob ended before data block".into(),
-            });
-        }
-
         let Some(size) = parse_fast_export_data_line(&line)? else {
-            writer.write_all(&line).map_err(AuthServerError::Io)?;
+            writer.write_all(&line)?;
             continue;
         };
-
-        let mut data = vec![0u8; size];
-        reader.read_exact(&mut data).map_err(AuthServerError::Io)?;
-        let had_lf = consume_optional_lf(reader)?;
-
+        if !blob || size >= crab_git::MAX_LFS_POINTER_SIZE {
+            writer.write_all(&line)?;
+            copy_fast_export_data_block(&mut reader, &mut writer, size)?;
+            blob = false;
+            continue;
+        }
+        let mut data = vec![0; size];
+        reader.read_exact(&mut data)?;
+        let had_lf = consume_optional_lf(&mut reader)?;
+        let mut replacement = None;
         if matches!(classify(&data), PointerKind::Crab(_)) {
-            let rewritten = rewriter.rewrite(&data).await?;
-            writeln!(writer, "data {}", rewritten.len()).map_err(AuthServerError::Io)?;
-            writer.write_all(&rewritten).map_err(AuthServerError::Io)?;
-            writer.write_all(b"\n").map_err(AuthServerError::Io)?;
-            return Ok(1);
+            let oid = crab_git::pointer_intent::blob_id(&data)
+                .map_err(|source| AuthServerError::Io(std::io::Error::other(source)))?
+                .to_string();
+            let mode = modes
+                .get(&mark.ok_or_else(|| export_error("blob has no mark"))?)
+                .ok_or_else(|| export_error("blob mark absent from prepass"))?;
+            if is_literal(&oid, size as u64)? || (mode.symlink && !mode.regular) {
+                literals.insert(oid, size as u64);
+            } else {
+                if !mode.regular || mode.symlink {
+                    return Err(export_error(
+                        "native blob has ambiguous regular/symlink use",
+                    ));
+                }
+                replacement = Some(rewriter.rewrite(&data).await?);
+                rewritten += 1;
+            }
         }
-
-        writer.write_all(&line).map_err(AuthServerError::Io)?;
-        writer.write_all(&data).map_err(AuthServerError::Io)?;
-        if had_lf {
-            writer.write_all(b"\n").map_err(AuthServerError::Io)?;
+        if let Some(bytes) = replacement {
+            writeln!(writer, "data {}", bytes.len())?;
+            writer.write_all(&bytes)?;
+            writer.write_all(b"\n")?;
+        } else {
+            writer.write_all(&line)?;
+            writer.write_all(&data)?;
+            if had_lf {
+                writer.write_all(b"\n")?;
+            }
         }
-        return Ok(0);
+        blob = false;
     }
+    writer.flush()?;
+    Ok((rewritten, literals))
 }
 
-fn copy_fast_export_data_block<R, W>(reader: &mut R, writer: &mut W, size: usize) -> Result<()>
-where
-    R: BufRead,
-    W: Write,
-{
-    let mut data = vec![0u8; size];
-    reader.read_exact(&mut data).map_err(AuthServerError::Io)?;
-    let had_lf = consume_optional_lf(reader)?;
-    writer.write_all(&data).map_err(AuthServerError::Io)?;
-    if had_lf {
-        writer.write_all(b"\n").map_err(AuthServerError::Io)?;
+fn copy_fast_export_data_block(
+    reader: &mut impl BufRead,
+    writer: &mut impl Write,
+    size: usize,
+) -> Result<()> {
+    let copied = std::io::copy(&mut reader.take(size as u64), writer)?;
+    if copied != size as u64 {
+        return Err(export_error("truncated data block"));
+    }
+    if consume_optional_lf(reader)? {
+        writer.write_all(b"\n")?;
     }
     Ok(())
 }
@@ -357,13 +451,16 @@ mod tests {
         fs::write(&input, stream).unwrap();
 
         let mut rewriter = FakeRewriter;
-        let rewritten = materialize_crab_pointers_in_fast_export(&input, &output, &mut rewriter)
+        let rewritten =
+            materialize_crab_pointers_in_fast_export(&input, &output, &mut rewriter, &|_, _| {
+                Ok(false)
+            })
             .await
             .unwrap();
         let out = fs::read(&output).unwrap();
         let text = String::from_utf8_lossy(&out);
 
-        assert_eq!(rewritten, 1);
+        assert_eq!(rewritten.0, 1);
         assert!(text.contains("https://crab.build/spec/v1"));
         assert!(text.contains(&format!(
             "blob\nmark :1\ndata {}\n{}",
@@ -371,5 +468,176 @@ mod tests {
             pointer
         )));
         assert!(text.contains("commit refs/heads/main\nmark :2\ndata 5\nblob\n\nM 100644"));
+    }
+    fn git(repo: &Path, args: &[&str], input: &[u8]) -> Vec<u8> {
+        use std::process::{Command, Stdio};
+        let mut child = Command::new("git")
+            .arg("-C")
+            .arg(repo)
+            .args(args)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(input).unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        output.stdout
+    }
+
+    fn export_modes(mixed: bool) -> (tempfile::TempDir, Vec<u8>, String) {
+        let temp = tempfile::tempdir().unwrap();
+        git(temp.path(), &["init", "--initial-branch=main"], b"");
+        git(temp.path(), &["config", "user.name", "View fixture"], b"");
+        git(
+            temp.path(),
+            &["config", "user.email", "view@example.invalid"],
+            b"",
+        );
+        let pointer = Pointer {
+            file_hash: [7; 32],
+            size: 13,
+            shard_hint: Some([9; 32]),
+        }
+        .serialize();
+        let oid = String::from_utf8(git(
+            temp.path(),
+            &["hash-object", "-w", "--stdin"],
+            &pointer,
+        ))
+        .unwrap()
+        .trim()
+        .to_owned();
+        let mode = if mixed { "100644" } else { "120000" };
+        // Raw paths are arguments, not parsed/re-encoded by the export prepass.
+        git(
+            temp.path(),
+            &[
+                "update-index",
+                "--add",
+                "--cacheinfo",
+                &format!("{mode},{oid},odd \"path\nname"),
+            ],
+            b"",
+        );
+        git(temp.path(), &["commit", "-m", "first"], b"");
+        if mixed {
+            git(
+                temp.path(),
+                &[
+                    "update-index",
+                    "--add",
+                    "--cacheinfo",
+                    &format!("120000,{oid},link"),
+                ],
+                b"",
+            );
+        } else {
+            fs::write(temp.path().join("ordinary"), b"delta history\n").unwrap();
+            git(temp.path(), &["add", "ordinary"], b"");
+        }
+        git(
+            temp.path(),
+            &["commit", "-m", "inherited tree and mode use"],
+            b"",
+        );
+        let export = git(temp.path(), &["fast-export", "--all"], b"");
+        fs::write(temp.path().join("input.export"), export).unwrap();
+        (temp, pointer, oid)
+    }
+
+    #[tokio::test]
+    async fn stock_export_symlink_only_pointer_bytes_survive_delta_history_and_raw_paths() {
+        let (temp, pointer, oid) = export_modes(false);
+        let output = temp.path().join("output.export");
+        let (count, literals) = materialize_crab_pointers_in_fast_export(
+            &temp.path().join("input.export"),
+            &output,
+            &mut FakeRewriter,
+            &|_, _| Ok(false),
+        )
+        .await
+        .unwrap();
+        assert_eq!(count, 0);
+        assert_eq!(literals, BTreeMap::from([(oid, pointer.len() as u64)]));
+        let destination = tempfile::tempdir().unwrap();
+        git(destination.path(), &["init", "--bare"], b"");
+        git(
+            destination.path(),
+            &["fast-import"],
+            &fs::read(output).unwrap(),
+        );
+        let restored = git(
+            destination.path(),
+            &["show", "refs/heads/main:odd \"path\nname"],
+            b"",
+        );
+        assert_eq!(restored, pointer);
+    }
+
+    #[tokio::test]
+    async fn stock_export_mixed_mode_native_blob_needs_exact_captured_literal_authority() {
+        let (temp, pointer, oid) = export_modes(true);
+        let input = temp.path().join("input.export");
+        let output = temp.path().join("output.export");
+        assert!(
+            materialize_crab_pointers_in_fast_export(
+                &input,
+                &output,
+                &mut FakeRewriter,
+                &|_, _| Ok(false)
+            )
+            .await
+            .is_err()
+        );
+        let (count, literals) = materialize_crab_pointers_in_fast_export(
+            &input,
+            &output,
+            &mut FakeRewriter,
+            &|actual, size| Ok(actual == oid && size == pointer.len() as u64),
+        )
+        .await
+        .unwrap();
+        assert_eq!(count, 0);
+        assert_eq!(literals.get(&oid), Some(&(pointer.len() as u64)));
+        let destination = tempfile::tempdir().unwrap();
+        git(destination.path(), &["init", "--bare"], b"");
+        git(
+            destination.path(),
+            &["fast-import"],
+            &fs::read(output).unwrap(),
+        );
+        assert_eq!(
+            git(destination.path(), &["show", "refs/heads/main:link"], b""),
+            pointer
+        );
+    }
+
+    #[tokio::test]
+    async fn export_rejects_unmarked_blob_references_and_does_not_parse_payload_as_commands() {
+        let temp = tempfile::tempdir().unwrap();
+        let input = temp.path().join("input.export");
+        fs::write(
+            &input,
+            b"blob\nmark :1\ndata 8\nM fake!\n\nM 100644 deadbeef file\n",
+        )
+        .unwrap();
+        assert!(
+            materialize_crab_pointers_in_fast_export(
+                &input,
+                &temp.path().join("out"),
+                &mut FakeRewriter,
+                &|_, _| Ok(false)
+            )
+            .await
+            .is_err()
+        );
     }
 }

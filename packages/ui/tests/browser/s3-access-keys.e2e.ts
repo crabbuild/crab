@@ -21,6 +21,7 @@ async function routeApi(page: Page, keys: (route: Route) => Promise<void>) {
           authenticated: true,
           mode: "oidc",
           csrf: "test-csrf",
+          sign_in_id: "01900000-0000-7000-8000-000000000090",
           user: { issuer: "test", subject: "alice", name: "Alice" },
         },
       });
@@ -41,6 +42,9 @@ test("S3 access keys show their secret once and revoke from the list", async ({
       expect(path).toBe("/api/s3-access-keys");
       return route.fulfill({
         json: {
+          state: "ready",
+          enabled: true,
+          pending: [],
           endpoint: "https://s3.crab.example.com",
           region: "us-east-1",
           keys,
@@ -62,7 +66,10 @@ test("S3 access keys show their secret once and revoke from the list", async ({
       keys.push(summary);
       return route.fulfill({
         status: 201,
-        json: { ...summary, secret_access_key: "f".repeat(40) },
+        json: {
+          state: "issued",
+          credential: { ...summary, secret_access_key: "f".repeat(40) },
+        },
       });
     }
     expect(request.method()).toBe("DELETE");
@@ -86,6 +93,10 @@ test("S3 access keys show their secret once and revoke from the list", async ({
     page.getByRole("combobox", { name: "Access", exact: true }),
     "write",
   );
+  await chooseSelectOption(
+    page.getByRole("combobox", { name: "Expiration", exact: true }),
+    "60",
+  );
   await page.getByRole("button", { name: "Generate key", exact: true }).click();
   const secret = page.getByLabel("Secret access key", { exact: true });
   await expect(secret).toHaveValue("f".repeat(40));
@@ -96,7 +107,9 @@ test("S3 access keys show their secret once and revoke from the list", async ({
   expect(created).toEqual({
     name: "Notebook",
     scope: "write",
-    expires_in_days: 30,
+    expires_in_days: 60,
+    request_id: expect.any(String),
+    expected_sign_in_id: "01900000-0000-7000-8000-000000000090",
   });
   await expect(
     page.getByText("endpoint_url = https://s3.crab.example.com", {
@@ -122,23 +135,18 @@ test("S3 access keys explain when the server does not serve S3", async ({
   page,
 }) => {
   await routeApi(page, (route) =>
-    route.fulfill({
-      status: 404,
-      json: {
-        error: {
-          code: "not_enabled",
-          message: "This feature is not enabled on this server.",
-        },
-      },
-    }),
+    route.fulfill({ json: { state: "missing", enabled: false } }),
   );
   await page.goto("/-/settings/s3-keys");
   await expect(
-    page.getByText("S3 access is not enabled on this server.", {
-      exact: true,
-    }),
+    page.getByText(
+      "S3 access is not enabled on this server. You can still inspect, cancel or revoke existing requests and credentials.",
+      {
+        exact: true,
+      },
+    ),
   ).toBeVisible();
   await expect(
     page.getByRole("button", { name: "Generate key", exact: true }),
-  ).toHaveCount(0);
+  ).toBeDisabled();
 });

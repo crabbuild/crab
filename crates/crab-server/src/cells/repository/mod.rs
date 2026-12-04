@@ -27,6 +27,7 @@ pub(crate) use checks::{
     ListCheckRuns, ListCheckRunsInput, UpdateCheckRun, UpdateCheckRunInput, UpdateCheckRunOutcome,
 };
 pub(crate) mod deploy_tokens;
+pub(crate) mod file_commands;
 pub(crate) mod integrations;
 pub(crate) mod webhooks;
 pub(crate) use issues::{ListComments, UpdateComment, UpdateIssue};
@@ -119,7 +120,7 @@ pub(crate) mod projects;
 mod pulls;
 pub(crate) mod push_attribution;
 pub(crate) mod recent_pushes;
-mod releases;
+pub(crate) mod releases;
 mod schema;
 pub(crate) mod search;
 mod settings;

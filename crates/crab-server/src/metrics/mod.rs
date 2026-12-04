@@ -72,6 +72,7 @@ struct MetricsInner {
     draining: Gauge,
     receive_workers: Gauge,
     catalog_refresh_failures: Counter,
+    unclaimed_callbacks: Counter,
     transfer_admission_rejections: [Counter; TRANSFER_REJECTION_COUNT],
     projection_probes: [Counter; PROJECTION_PROBE_RESULT_COUNT],
     projection_probe_seconds: [Histogram; PROJECTION_PROBE_RESULT_COUNT],
@@ -137,6 +138,10 @@ impl Metrics {
                     .register_gauge(&Key::from_static_name("crab_server_draining"), &METADATA),
                 receive_workers: recorder.register_gauge(
                     &Key::from_static_name("crab_server_receive_workers"),
+                    &METADATA,
+                ),
+                unclaimed_callbacks: recorder.register_counter(
+                    &Key::from_static_name("crab_auth_unclaimed_callback_failures_total"),
                     &METADATA,
                 ),
                 catalog_refresh_failures: recorder.register_counter(
@@ -231,6 +236,10 @@ impl Metrics {
             finished: false,
             body_bytes: 0,
         }
+    }
+
+    pub(crate) fn record_unclaimed_callback_failure(&self) {
+        self.inner.unclaimed_callbacks.increment(1);
     }
 
     pub(crate) fn record_catalog_refresh_failure(&self) {
@@ -572,6 +581,11 @@ impl Drop for ObservedBody {
 }
 
 fn describe_metrics(recorder: &impl Recorder) {
+    describe_counter(
+        recorder,
+        "crab_auth_unclaimed_callback_failures_total",
+        "Callbacks that failed to obtain an original browser-bound Flow claim; no identity labels.",
+    );
     describe_counter(
         recorder,
         "crab_server_requests_total",

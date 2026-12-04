@@ -1,7 +1,7 @@
 use super::ImportError;
 use std::{collections::BTreeMap, io, path::Path, process::Stdio, time::Duration};
 use tokio::{
-    io::{AsyncRead, AsyncReadExt},
+    io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
     process::Command,
 };
 use tokio_util::sync::CancellationToken;
@@ -58,7 +58,7 @@ pub(super) async fn push_mirror(
             .arg(destination)
             .arg("refs/*:refs/*");
         configure_git(&mut push, None, Some(internal_key));
-        match run_git(push, cancellation, Some(internal_key)).await {
+        match run_git(push, cancellation, Some(internal_key), None).await {
             Ok(_) => return Ok(()),
             Err(error)
                 if matches!(&error, ImportError::Git(_)) && attempt + 1 < MAX_PUSH_ATTEMPTS =>
@@ -91,7 +91,7 @@ pub(super) async fn mirror_refs(
     refs.current_dir(path)
         .args(["for-each-ref", "--format=%(refname)%09%(objectname)"]);
     configure_git(&mut refs, None, None);
-    let output = run_git(refs, cancellation, None).await?;
+    let output = run_git(refs, cancellation, None, None).await?;
     let mut refs = BTreeMap::new();
     for line in output.lines() {
         let (name, oid) = line
@@ -112,6 +112,91 @@ pub(super) async fn mirror_refs(
     Ok(refs)
 }
 
+pub(super) async fn mirror_peeled(
+    path: &Path,
+    cancel: &CancellationToken,
+) -> Result<BTreeMap<String, gix_hash::ObjectId>, ImportError> {
+    let mut command = Command::new("git");
+    command
+        .current_dir(path)
+        .args(["show-ref", "--dereference"]);
+    configure_git(&mut command, None, None);
+    let output = run_git(command, cancel, None, None).await?;
+    let mut peeled = BTreeMap::new();
+    for line in output.lines() {
+        let (oid, name) = line
+            .split_once(' ')
+            .ok_or_else(|| ImportError::Git("Invalid tag metadata".into()))?;
+        if let Some(name) = name.strip_suffix("^{}") {
+            let oid = gix_hash::ObjectId::from_hex(oid.as_bytes())
+                .map_err(|_| ImportError::Git("Invalid peeled tag target".into()))?;
+            peeled.insert(name.to_owned(), oid);
+        }
+    }
+    Ok(peeled)
+}
+
+pub(super) async fn fetch_snapshot(
+    path: &Path,
+    source: &str,
+    snapshot: &super::native::Discovered,
+    token: Option<&str>,
+    key: Option<&str>,
+    cancel: &CancellationToken,
+) -> Result<(), ImportError> {
+    let mut init = Command::new("git");
+    init.args(["init", "--bare", "--quiet"]).arg(path);
+    configure_git(&mut init, None, None);
+    run_git(init, cancel, None, None).await?;
+    // --stdin keeps the bounded snapshot independent of OS argv limits.
+    // Saved OIDs still pass the current source capture's visibility admission.
+    let mut fetch = Command::new("git");
+    fetch
+        .current_dir(path)
+        .args([
+            "fetch",
+            "--quiet",
+            "--no-tags",
+            "--no-write-fetch-head",
+            "--stdin",
+            "--",
+        ])
+        .arg(source);
+    configure_git(&mut fetch, token, key);
+    let wants = snapshot
+        .refs
+        .values()
+        .cloned()
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .map(|oid| format!("{oid}\n"))
+        .collect::<String>();
+    run_git(fetch, cancel, key.or(token), Some(wants.into_bytes())).await?;
+    let mut update = Command::new("git");
+    update.current_dir(path).args(["update-ref", "--stdin"]);
+    configure_git(&mut update, None, None);
+    let edits = snapshot
+        .refs
+        .iter()
+        .map(|(name, oid)| format!("create {name} {oid}\n"))
+        .collect::<String>();
+    run_git(update, cancel, None, Some(edits.into_bytes())).await?;
+    let mut head = Command::new("git");
+    head.current_dir(path).args([
+        "symbolic-ref",
+        "HEAD",
+        &format!("refs/heads/{}", snapshot.head),
+    ]);
+    configure_git(&mut head, None, None);
+    run_git(head, cancel, None, None).await?;
+    if mirror_refs(path, cancel).await? != snapshot.refs
+        || mirror_peeled(path, cancel).await? != snapshot.peeled
+    {
+        return Err(ImportError::SourceChanged);
+    }
+    Ok(())
+}
+
 pub(super) async fn default_branch(
     path: &Path,
     refs: &BTreeMap<String, String>,
@@ -120,7 +205,7 @@ pub(super) async fn default_branch(
     let mut symbolic = Command::new("git");
     symbolic.current_dir(path).args(["symbolic-ref", "HEAD"]);
     configure_git(&mut symbolic, None, None);
-    match run_git(symbolic, cancellation, None).await {
+    match run_git(symbolic, cancellation, None, None).await {
         Ok(head) => {
             let head = head.trim_end_matches('\n');
             if let Some(branch) = head.strip_prefix("refs/heads/")
@@ -191,6 +276,7 @@ pub(super) async fn run_git(
     mut command: Command,
     cancellation: &CancellationToken,
     secret: Option<&str>,
+    input: Option<Vec<u8>>,
 ) -> Result<String, ImportError> {
     command
         .kill_on_drop(true)
@@ -201,7 +287,11 @@ pub(super) async fn run_git(
         .env("LC_ALL", "C")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    if input.is_some() {
+        command.stdin(Stdio::piped());
+    }
     let mut child = command.spawn().map_err(ImportError::Io)?;
+    let stdin = child.stdin.take();
     let stdout = child
         .stdout
         .take()
@@ -210,27 +300,46 @@ pub(super) async fn run_git(
         .stderr
         .take()
         .ok_or_else(|| ImportError::Io(io::Error::other("git stderr was not piped for import")))?;
-    let (status, stdout, stderr) = tokio::select! {
+    let outcome = tokio::select! {
         result = tokio::time::timeout(GIT_COMMAND_TIMEOUT, async {
-            let (stdout, stderr) = tokio::try_join!(
-                read_git_output(stdout),
-                read_git_output(stderr),
+            let write_input = async {
+                if let Some(input) = input {
+                    let mut stdin = stdin.ok_or_else(|| GitOutputError::Io(io::Error::other("git stdin was not piped for import")))?;
+                    stdin.write_all(&input).await.map_err(GitOutputError::Io)?;
+                    stdin.shutdown().await.map_err(GitOutputError::Io)?;
+                }
+                Ok::<_, GitOutputError>(())
+            };
+            let (stdout, stderr, ()) = tokio::try_join!(
+                read_git_output(stdout), read_git_output(stderr), write_input,
             )?;
             let status = child.wait().await.map_err(GitOutputError::Io)?;
             Ok::<_, GitOutputError>((status, stdout, stderr))
         }) => {
             match result {
-                Ok(Ok(output)) => output,
+                Ok(Ok(output)) => Ok(output),
                 Ok(Err(GitOutputError::Limit)) => {
-                    return Err(ImportError::Git(
-                        "Git command output exceeded the import limit".into(),
-                    ));
+                    Err(ImportError::Git("Git command output exceeded the import limit".into()))
                 }
-                Ok(Err(GitOutputError::Io(error))) => return Err(ImportError::Io(error)),
-                Err(_) => return Err(ImportError::Timeout),
+                Ok(Err(GitOutputError::Io(error))) => Err(ImportError::Io(error)),
+                Err(_) => Err(ImportError::Timeout),
             }
         }
-        () = cancellation.cancelled() => return Err(ImportError::Cancelled),
+        () = cancellation.cancelled() => Err(ImportError::Cancelled),
+    };
+    let (status, stdout, stderr) = match outcome {
+        Ok(output) => output,
+        Err(error) => {
+            // Cancellation and bounded I/O failures still own the child. Drain
+            // its exit before the source grant and staging directory can retire.
+            if let Err(cleanup) = child.kill().await {
+                tracing::warn!(%cleanup, "import Git child cleanup failed");
+            }
+            if let Err(cleanup) = child.wait().await {
+                tracing::warn!(%cleanup, "import Git child drain failed");
+            }
+            return Err(error);
+        }
     };
     if !status.success() {
         let mut detail = String::from_utf8_lossy(&stderr).trim().to_owned();
@@ -275,4 +384,85 @@ fn valid_branch(value: &str) -> bool {
     !value.is_empty()
         && !value.starts_with("refs/")
         && crab_git::validate_push_refname(&format!("refs/heads/{value}")).is_ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tests::git::success;
+
+    #[tokio::test]
+    async fn exact_snapshot_fetch_restores_saved_full_and_default_only_names_after_ref_drift() {
+        let owned = tempfile::tempdir().unwrap();
+        let source = owned.path().join("source");
+        std::fs::create_dir(&source).unwrap();
+        success(&source, &["init", "--initial-branch=main", "."]).await;
+        std::fs::write(source.join("one"), "Original bytes\n").unwrap();
+        success(&source, &["add", "one"]).await;
+        success(&source, &["commit", "-m", "Original snapshot"]).await;
+        success(&source, &["branch", "deleted-later"]).await;
+        success(&source, &["update-ref", "refs/notes/commits", "HEAD"]).await;
+        success(&source, &["tag", "-a", "release", "-m", "Original tag"]).await;
+        let cancel = CancellationToken::new();
+        let git = source.join(".git");
+        let full = super::super::native::Discovered {
+            head: "main".into(),
+            refs: mirror_refs(&git, &cancel).await.unwrap(),
+            peeled: mirror_peeled(&git, &cancel).await.unwrap(),
+        };
+        std::fs::write(source.join("one"), "Later source state\n").unwrap();
+        success(&source, &["add", "one"]).await;
+        success(&source, &["commit", "-m", "Advance upstream"]).await;
+        success(&source, &["branch", "-D", "deleted-later"]).await;
+        success(&source, &["tag", "-f", "-a", "release", "-m", "Moved tag"]).await;
+        success(&source, &["checkout", "-b", "new-default"]).await;
+        for default_only in [false, true] {
+            let snapshot = super::super::native::Discovered {
+                head: full.head.clone(),
+                refs: full
+                    .refs
+                    .iter()
+                    .filter(|(name, _)| !default_only || *name == "refs/heads/main")
+                    .map(|(name, oid)| (name.clone(), oid.clone()))
+                    .collect(),
+                peeled: if default_only {
+                    BTreeMap::new()
+                } else {
+                    full.peeled.clone()
+                },
+            };
+            let destination = owned.path().join(if default_only {
+                "default.git"
+            } else {
+                "full.git"
+            });
+            // Local stock Git isolates exact-fetch/ref installation semantics;
+            // the HTTP fork fixture separately proves current capture authority.
+            fetch_snapshot(
+                &destination,
+                source.to_str().unwrap(),
+                &snapshot,
+                None,
+                None,
+                &cancel,
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                mirror_refs(&destination, &cancel).await.unwrap(),
+                snapshot.refs
+            );
+            assert_eq!(
+                mirror_peeled(&destination, &cancel).await.unwrap(),
+                snapshot.peeled
+            );
+            assert_eq!(
+                default_branch(&destination, &snapshot.refs, &cancel)
+                    .await
+                    .unwrap(),
+                "main"
+            );
+            success(&destination, &["fsck", "--full", "--strict"]).await;
+        }
+    }
 }

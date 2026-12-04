@@ -120,6 +120,7 @@ async fn rustfs_automation_revocation_blocks_admitted_push_and_survives_restart(
         .arg(bootstrap))
     .await;
     let org = format!("/api/organizations/{organization}");
+    fixture.prepare_account_audit(first).await;
     provision(client, &first.origin, "alice-id").await;
     let cookie = login(
         client,

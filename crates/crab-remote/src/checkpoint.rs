@@ -19,6 +19,8 @@ use crab_storage::{Store, StoreLayout};
 use tokio_util::sync::CancellationToken;
 
 mod base_verification;
+mod format_upgrade;
+pub use format_upgrade::upgrade_repository_format;
 mod scratch;
 pub use scratch::{
     repack_capsule_checkpoint_from_receipt_with_scratch_limit,
@@ -132,6 +134,8 @@ pub enum CheckpointError {
     Metadata(#[from] crab_metadata::error::MetadataError),
     #[error("checkpoint source inventory encoding failed")]
     SourceInventoryRecord(#[from] serde_json::Error),
+    #[error("checkpoint writer admission failed")]
+    Coordination(#[from] crab_coordination::CoordinationError),
     #[error("checkpoint storage failed")]
     Storage(#[from] crab_storage::StorageError),
     #[error("checkpoint publication failed")]
@@ -343,6 +347,7 @@ pub async fn repack_capsule_repository_from_view(
         };
 
         if let Some(selected_start) = selected_start {
+            view.root().root().require_current_format()?;
             let consolidation = consolidate_layered_suffix(
                 layout,
                 view,
@@ -453,6 +458,8 @@ async fn checkpoint_publication_from_view(
 /// verify its complete dependency closure before calling. The view must retain
 /// complete pack-member admission from the metadata entry point. Publication
 /// retains the captured ref frontier and succeeds only against its exact root.
+/// Replacement catalogs must retain every exact literal OID/length from the
+/// captured view; native recipe rewrites do not change ordinary Git intent.
 pub async fn publish_capsule_checkpoint_with_catalog_from_view(
     layout: &StoreLayout<Store>,
     view: &crab_read::capsule_protocol::CapsuleRepositoryView,
@@ -476,6 +483,7 @@ pub async fn publish_capsule_checkpoint_with_catalog_from_view(
 /// The caller verifies the catalog's complete dependency closure and retains GC
 /// admission through visibility. Reusing prepared pages avoids folding captured
 /// deltas a second time; publication still compares the exact root and ref heads.
+/// The replacement must retain all captured literal OID/length evidence.
 pub async fn publish_capsule_checkpoint_with_catalog_root_from_view(
     layout: &StoreLayout<Store>,
     view: &crab_read::capsule_protocol::CapsuleRepositoryView,
@@ -499,6 +507,15 @@ pub async fn publish_capsule_checkpoint_with_catalog_root_from_view(
 /// The caller retains the view's sources under GC admission until publication.
 /// New pages are verified before returning; a ref-only capture reuses its root.
 pub async fn prepare_capsule_catalog_from_view(
+    layout: &StoreLayout<Store>,
+    view: &crab_read::capsule_protocol::CapsuleRepositoryView,
+    maximum_bytes: u64,
+) -> Result<Option<crab_metadata::capsule_protocol::CheckpointCatalog>, CheckpointError> {
+    view.root().root().require_current_format()?;
+    prepare_catalog_from_view(layout, view, maximum_bytes).await
+}
+
+async fn prepare_catalog_from_view(
     layout: &StoreLayout<Store>,
     view: &crab_read::capsule_protocol::CapsuleRepositoryView,
     maximum_bytes: u64,
@@ -536,6 +553,7 @@ async fn publish_checkpoint(
     maximum_bytes: u64,
     cancel: &CancellationToken,
 ) -> Result<CheckpointPublication, CheckpointError> {
+    view.root().root().require_current_format()?;
     check_cancelled(cancel)?;
     let started = Instant::now();
     let mut sources = checkpoint_sources(view);
@@ -647,6 +665,7 @@ async fn repack_checkpoint_from_view(
     let Some(selected_start) = layered_suffix_start(checkpoint.sources())? else {
         return Ok(CheckpointPublication::default());
     };
+    view.root().root().require_current_format()?;
     let catalog = CatalogInput::Durable(checkpoint.catalog().cloned().map(Box::new));
     let consolidation = consolidate_layered_suffix(
         layout,
@@ -690,6 +709,7 @@ async fn publish_layered_sources(
             maximum_bytes,
             cancel,
             allow_footer_consolidation: true,
+            upgrade_epoch: None,
         },
     )
     .await
@@ -699,6 +719,7 @@ struct PublicationPolicy<'a> {
     maximum_bytes: u64,
     cancel: &'a CancellationToken,
     allow_footer_consolidation: bool,
+    upgrade_epoch: Option<&'a str>,
 }
 
 async fn publish_layered_sources_with_policy(
@@ -713,7 +734,11 @@ async fn publish_layered_sources_with_policy(
         maximum_bytes,
         cancel,
         allow_footer_consolidation,
+        upgrade_epoch,
     } = policy;
+    if upgrade_epoch.is_none() {
+        view.root().root().require_current_format()?;
+    }
     let started = Instant::now();
     let visibility_index = view.git_visibility_index().await?;
     checkpoint_phase("visibility_index", started);
@@ -783,7 +808,19 @@ async fn publish_layered_sources_with_policy(
     }
     check_cancelled(cancel)?;
     let started = Instant::now();
-    let result = if view.visible_ref_transactions().is_empty() {
+    let result = if let Some(epoch) = upgrade_epoch {
+        crab_write::capsule_protocol::publish_format_upgrade_checkpoint(
+            layout,
+            view.root_snapshot().clone(),
+            &checkpoint,
+            view.refs().clone(),
+            view.peeled_refs().clone(),
+            view.visible_ref_transactions().clone(),
+            view.capsule_run_pointers().to_vec(),
+            epoch.to_owned(),
+        )
+        .await
+    } else if view.visible_ref_transactions().is_empty() {
         crab_write::capsule_protocol::publish_layered_checkpoint(
             layout,
             view.root_snapshot().clone(),

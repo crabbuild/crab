@@ -108,7 +108,14 @@ pub async fn verify_dependencies_except_crab(
     let cancellation = cancellation.child_token();
     let _guard = cancellation.clone().drop_guard();
     let proof = async {
-        let unique = normalize(dependencies, excluded_crab, &BTreeSet::new(), limits)?;
+        let unique = normalize(
+            dependencies,
+            None,
+            excluded_crab,
+            &BTreeSet::new(),
+            &BTreeSet::new(),
+            limits,
+        )?;
         let hashes: Vec<_> = unique
             .values()
             .filter_map(|dependency| match &dependency.pointer {
@@ -178,7 +185,7 @@ pub async fn verify_capsule_dependencies_except_prepared(
     layout: &StoreLayout<Store>,
     catalog: &PointerCatalog,
     dependencies: &[PointerDependency],
-    excluded_crab: &BTreeSet<[u8; 32]>,
+    excluded_crab: &BTreeSet<gix_hash::ObjectId>,
     excluded_lfs: &BTreeSet<[u8; 32]>,
     limits: DependencyProofLimits,
     cancellation: &CancellationToken,
@@ -187,7 +194,14 @@ pub async fn verify_capsule_dependencies_except_prepared(
     let _guard = cancellation.clone().drop_guard();
     let proof =
         async {
-            let unique = normalize(dependencies, excluded_crab, excluded_lfs, limits)?;
+            let unique = normalize(
+                dependencies,
+                Some(catalog),
+                &BTreeSet::new(),
+                excluded_crab,
+                excluded_lfs,
+                limits,
+            )?;
             let lfs = crab_lfs::LfsObjectStore::new(layout.store().clone(), layout.repo_prefix());
             for dependency in unique.values() {
                 if cancellation.is_cancelled() {
@@ -250,7 +264,9 @@ enum ContentId {
 
 fn normalize<'a>(
     dependencies: &'a [PointerDependency],
+    catalog: Option<&PointerCatalog>,
     excluded_crab: &BTreeSet<[u8; 32]>,
+    excluded_blobs: &BTreeSet<gix_hash::ObjectId>,
     excluded_lfs: &BTreeSet<[u8; 32]>,
     limits: DependencyProofLimits,
 ) -> Result<BTreeMap<ContentId, &'a PointerDependency>> {
@@ -261,7 +277,26 @@ fn normalize<'a>(
     let mut total = 0u64;
     for dependency in dependencies {
         let (id, size) = identity(dependency)?;
-        if matches!(id, ContentId::Crab(hash) if excluded_crab.contains(&hash))
+        if let Some(length) =
+            catalog.and_then(|catalog| catalog.literals().get(&dependency.blob.to_string()))
+        {
+            if !matches!(id, ContentId::Crab(_)) || *length != dependency.git_size {
+                return Err(DependencyProofError::Invalid {
+                    blob: dependency.blob,
+                    reason: "literal evidence differs from the verified Git representation",
+                });
+            }
+            if excluded_blobs.contains(&dependency.blob) {
+                // Prepared content explicitly binds this dependency as managed.
+                // Literal precedence here would silently discard that intent.
+                return Err(DependencyProofError::Invalid {
+                    blob: dependency.blob,
+                    reason: "literal Git blob cannot bind prepared native content",
+                });
+            }
+            continue;
+        }
+        if matches!(id, ContentId::Crab(hash) if excluded_crab.contains(&hash) || excluded_blobs.contains(&dependency.blob))
             || matches!(id, ContentId::Lfs(oid) if excluded_lfs.contains(&oid))
         {
             continue;

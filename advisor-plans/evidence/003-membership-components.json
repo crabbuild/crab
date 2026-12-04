@@ -1,0 +1,342 @@
+{
+  "schema": 1,
+  "scope": "Local native/catalog/HTTP fixture component evidence; not RustFS, Kubernetes, image or enterprise qualification",
+  "source": {
+    "parent_commit": "28da0926ce6d32e9ca016b8918753c0e754b5744",
+    "upstream_base_commit": "4cdc4618d6cf2457a7ab4b61106770037e205ede",
+    "manifest_sha256": "f17bdef3b9c7bedfd9473e561f1f80aa8620dbd1f2affce25e60a71c2bd5fff2",
+    "code_files": {
+      "crates/crab-server/src/api/catalog.rs": "855a515d7e30ac3c838f26f0a0bf2db617f34f343259044b0842d02195d363fb",
+      "crates/crab-server/src/api/mod.rs": "ad53f2d40a109f648b91df9856209169c0141f8bc1148fe8dda257e41f75495a",
+      "crates/crab-server/src/api/organizations/audit/event.rs": "59037cf44b1dde54ab73bae7346beceb2991a1ac59acb43e5476adfe2bcd2b4f",
+      "crates/crab-server/src/api/organizations/collaborators/removal.rs": "a260b2f98ecc2214a790dc1735c61e71bcaf3a3ba11b354d688dbcc4c94fc2cd",
+      "crates/crab-server/src/api/organizations/discovery.rs": "57c46a952ca5619cfd87383c7ecb1ecd8fad249af433867786756054e8efe79a",
+      "crates/crab-server/src/api/organizations/invitations.rs": "b37759c58f8669b1bc737379cde4236d798c3b33981543b1f2628d1d8b61660c",
+      "crates/crab-server/src/api/organizations/membership_changes.rs": "bb70fc04c351147bd47de056892816b2f64c3eac6d0a0ae8034243297c507dc8",
+      "crates/crab-server/src/api/organizations/mod.rs": "62f8e7391141c3c7cc176e7de7ba8273df494ac2f2f84148fa75fd54c30beb37",
+      "crates/crab-server/src/api/organizations/teams/mod.rs": "ade619bfc9600ca6f964019efb830d21924134612fbca8e577c78b8f0dbe4d9b",
+      "crates/crab-server/src/api/organizations/tests/audit.rs": "b6287b311c21072c12a5390267ee40b39fe437001d5e12d8688e80cdabe8f418",
+      "crates/crab-server/src/api/organizations/tests/managed_projection.rs": "f6fa3ebce71bd2281fd79846d01f5dd71193106c297be2f60c996bbf3f47bd22",
+      "crates/crab-server/src/api/organizations/tests/mod.rs": "00c0df361f5af745d949484fb51a5de1e5bf56d025d1c7c6461a31d20e10083e",
+      "crates/crab-server/src/api/organizations/tests/repository_access/conversion.rs": "10c49c7030f91152c1a05ffda0bdc75a70c8a3e3afca080f7a7618b7775b1b78",
+      "crates/crab-server/src/api/organizations/tests/repository_access/reinstatement.rs": "8146049a3d7a548577085a930acbf12ab61c656d82e79b24cca48cf96463c505",
+      "crates/crab-server/src/auth/scim/groups/store.rs": "655787ab485538e560f72970c2ea7fd93b6b8c82ce9e7b3069ba3875c7811ba4",
+      "crates/crab-server/src/auth/scim/groups/store_tests.rs": "f7f70462d459117b04d393bc62ce7dee3186c46dab87186ba278c1d99aed3d87",
+      "crates/crab-server/src/catalog/audit.rs": "86f0b3ec8215502d830df2458d2c89eaec20627b469e47a009584bac2bc0ea99",
+      "crates/crab-server/src/catalog/deletion.rs": "c7a2de28375d292e99c804e26b971401179f2b4877db0edaabf86dbba44a7c5a",
+      "crates/crab-server/src/catalog/membership_changes/grants.rs": "534874db254d063dba911622785367bfc174d1043dea83176ae0fb85320d8d48",
+      "crates/crab-server/src/catalog/membership_changes/managed.rs": "c8f9a279cdaa0aa64c20a95a1100f603f14d9272ecfb7242efe778716bd862f2",
+      "crates/crab-server/src/catalog/membership_changes/mod.rs": "0592601c872aef391c21a36f7957d70de87257952ffe6b38e04b55ed568abfae",
+      "crates/crab-server/src/catalog/mod.rs": "956ed159e22ca9b0bcbc7edf0f400392d2989273eb5b97a3f025afecad48b89b",
+      "crates/crab-server/src/catalog/tests.rs": "0e392397ac860c50aade76a9cb629bde5337b16201707ca51009f5b4be4f9b0f",
+      "crates/crab-server/src/catalog/tests/import_recovery/mod.rs": "0f4e119784255d137631522da29265f04bbc7ac74e91d28fbdda3ae3141fba3c",
+      "crates/crab-server/src/catalog/tests/managed_projection/mod.rs": "2ad3bd5e381d191eab98d480b0b2c86c361c1b4e1c461fff58074629ef5d6af3",
+      "crates/crab-server/src/cells/application.rs": "58e947eee7c2ec5062bcc5ab9b6daa8ff8f187b14cf011a18136dd9969b9e194",
+      "crates/crab-server/src/cells/organization/commands.rs": "793da6b145c1e06e970e217a96ca0f670ad479872ffbe35404b0d38ba6b5ca4b",
+      "crates/crab-server/src/cells/organization/invitations.rs": "57e775ef8c8478df05f9a51d80a20e3440c49a6029aae1e469a1649f65f5ce26",
+      "crates/crab-server/src/cells/organization/membership/mod.rs": "199379915f03bc55d59ba97cf52caa74b3880872408f5d85d2bb7cee5f746178",
+      "crates/crab-server/src/cells/organization/membership/preparation.rs": "d064d86a5fedb7df91251d7e9e2ab91b0f837bd16b1998731a549ebe857553b2",
+      "crates/crab-server/src/cells/organization/membership/projection.rs": "880474bb1ca660da1b36d86a9fb6ed64a6cd6e71f96cb23458ff32de4548736e",
+      "crates/crab-server/src/cells/organization/membership/schema.sql": "ffba40632eec7a12ecd83a33bb7a832c8668152a86d15cdbe2cecf6453955046",
+      "crates/crab-server/src/cells/organization/mod.rs": "b2a3a25f4c27dd0926668284ebd2db29809064a52a94f223bc0770254c21c9d2",
+      "crates/crab-server/src/cells/organization/teams/commands.rs": "c107702e2914de1cdbea753ad3d405f35b7968cb5d449fc96ee92e19553e9c39",
+      "crates/crab-server/src/cells/organization/teams/sync.rs": "12869d66377226f6c6e76d37314f3301a90faf97112a7806b50188422021b30e",
+      "crates/crab-server/src/cells/organization/teams/tests/managed/authority.rs": "18b2b0ada99e9a2dbf9147da201bd6143e7f092b9fd5308c43fabe5236807649",
+      "crates/crab-server/src/cells/organization/teams/tests/managed/mod.rs": "6eeb6bc27c1b7e00d19f5fe9a27c55c5aada19eb5cb420e37eca36d337aa5cfb",
+      "crates/crab-server/src/cells/organization/teams/tests/managed/preparation.rs": "72ad260ac430f03cde12d21b60a5ac630b0fe81409dae8c24b4608394f6fbd35",
+      "crates/crab-server/src/cells/organization/teams/tests/mod.rs": "8545a4883f5985c3565d0c962bb843a9688d655e540fcbda3fdf19e28d032538",
+      "crates/crab-server/src/cli/mod.rs": "85cfa688f55d843323280c1043057102a97a179952665b5ac8657d9a9b223da9",
+      "crates/crab-server/src/cli/teams.rs": "9bb95aaa87e51fa26ddeb7df9995860498e8ce9857737bf3950871afe7e3919c",
+      "crates/crab-server/src/lib.rs": "99f65dbf16e7581a5d29110963ab117b767dc089fd7f89377c39a7f626c4b6ba",
+      "crates/crab-server/src/server/background.rs": "8a28e763693c693bbd8a8c1857eaab52ab051eff8c166106954722f50800b39e",
+      "crates/crab-server/src/server/management/organizations.rs": "b48f096070050bc2c7b65b5856a2a47346888faf68d301de6cb21cbfffa3f083",
+      "crates/crab-server/src/server/mod.rs": "21e0fd32c44930753ddecc2c953a30b7dfd1738d39e2c6b5f1becf458cfda250",
+      "crates/crab-server/src/server/organization_membership/mod.rs": "d482ee031edfc41bf545a25a61954d0cdd5329fb360056399d616dc6568736b5",
+      "crates/crab-server/src/server/organization_membership/projection.rs": "65dc7c48976001a9b7fffabd9e2e72eb4198d7d10914267fcebbee16ed67a2e9",
+      "crates/crab-server/src/server/organization_membership/tests/mod.rs": "d7645a8bc08a163c200e9c294c97771e45af5afef91427c7c98ddab980491311",
+      "crates/crab-server/src/server/organization_membership/tests/projection.rs": "620de10ff1bce6b2d350850bd21bf315059b4e717a61970055181fb32be06557",
+      "crates/crab-server/src/tests/mod.rs": "9bda34e2504ae7b29bb561b75082770ae1f78d229272f13a9baabad168038136",
+      "crates/crab-server/src/tests/organization_sources.rs": "2e0e50a7f63b3c5ad6e51d3de0132aed456f4a0885abb5f28f6ac8a90c8f9eb3",
+      "crates/crab-write/src/capsule_protocol/format_upgrade.rs": "c0b2aba639192461d8b7110efff001f650b56388a9d8c5da900d818729d5173a"
+    },
+    "deleted_code_files": [
+      "crates/crab-server/src/catalog/membership_changes.rs"
+    ],
+    "cargo_lock_sha256": "b557b593197b0c0e75b29ae90793e643a181a370efeccc75e9196214f1e6c568"
+  },
+  "toolchain": {
+    "rustc": "rustc 1.99.1 (58cf8f9c3 2026-10-13)",
+    "target": "aarch64-apple-darwin",
+    "server_default_features": [],
+    "locked_versions": {
+      "cellar-main": "0.1.2",
+      "object_store": "0.14.1",
+      "tokio": "1.53.1"
+    }
+  },
+  "test_executable_sha256": "2f7bbd5cbd84bf52ab4d503d6907d5b8c48195a53637cad9a9c4cc72d8e4bcf3",
+  "affected_regressions": {
+    "counts": {
+      "passed": 51,
+      "failed": 0,
+      "ignored": 4
+    },
+    "runs": [
+      {
+        "log": "003-B-final-009-retirement.log",
+        "sha256": "03558cc453d5edc1a8fc5c281ba2d33f8c3dc91ed592e323a44f0b9cc9bee8d6",
+        "passed": 1,
+        "failed": 0,
+        "ignored": 0
+      },
+      {
+        "log": "003-B-final-audit-mapper.log",
+        "sha256": "b42f42d47f286f3b037456dc00dad9194bd754412fa81e469a0fd91032754b50",
+        "passed": 2,
+        "failed": 0,
+        "ignored": 0
+      },
+      {
+        "log": "003-B-final-audit-outbox.log",
+        "sha256": "17852f1084ac5eca41c7fdef91cd71941d51e65c322ffefc31654d193d425590",
+        "passed": 1,
+        "failed": 0,
+        "ignored": 0
+      },
+      {
+        "log": "003-B-final-audit-relocation.log",
+        "sha256": "6aa79231f8bd0dbce63b8bc8107807ebcf50e61c3f802d99aca66b21ed3c3a1f",
+        "passed": 1,
+        "failed": 0,
+        "ignored": 0
+      },
+      {
+        "log": "003-B-final-audit-transfer.log",
+        "sha256": "6dc4e800b61a05d89e410e15226866dccd50b9c021d7e206e7196a19dbcd57a3",
+        "passed": 1,
+        "failed": 0,
+        "ignored": 0
+      },
+      {
+        "log": "003-B-final-catalog-managed.log",
+        "sha256": "7870d96c4fd5d9f0a93dd6f8a3fcbcc615718afd556a8f4f99fef8a0b874e602",
+        "passed": 7,
+        "failed": 0,
+        "ignored": 0
+      },
+      {
+        "log": "003-B-final-foreign-fork.log",
+        "sha256": "b3584a2d633ba040300a746fdd0bdcedaa2b680ad3b6e67dabb5a50d32967e6f",
+        "passed": 1,
+        "failed": 0,
+        "ignored": 0
+      },
+      {
+        "log": "003-B-final-http-access.log",
+        "sha256": "69d579dd252f91cdd6c0227012605b9afe174abf8847c8044a2513c911902157",
+        "passed": 9,
+        "failed": 0,
+        "ignored": 2
+      },
+      {
+        "log": "003-B-final-http-audit.log",
+        "sha256": "a40b2a462a7e3e961855fdfbb7d08e736dab035a1c41e2aed9603f87ce403b6d",
+        "passed": 2,
+        "failed": 0,
+        "ignored": 1
+      },
+      {
+        "log": "003-B-final-http-managed.log",
+        "sha256": "907d67b9213860668e9b9769e7be5a0a407a16cb2ffd6b754f207896686d19d0",
+        "passed": 1,
+        "failed": 0,
+        "ignored": 0
+      },
+      {
+        "log": "003-B-final-http-offboarding.log",
+        "sha256": "84591d24750b0c872482c9c2a7d3a946544f239be8b5d82b311a0e98e09d3a51",
+        "passed": 2,
+        "failed": 0,
+        "ignored": 0
+      },
+      {
+        "log": "003-B-final-native-managed.log",
+        "sha256": "4e855c5288120c45b0c8f106930d614f1fa43e2e16f2a07d96086832f02f5d2d",
+        "passed": 13,
+        "failed": 0,
+        "ignored": 0
+      },
+      {
+        "log": "003-B-final-personal-fork.log",
+        "sha256": "f4bc3b5ccdcbc9222cee834ff3e6494c3988e861baec93c18c7a552e968aeab8",
+        "passed": 1,
+        "failed": 0,
+        "ignored": 0
+      },
+      {
+        "log": "003-B-final-prep-departure.log",
+        "sha256": "89be94e37a4cd02982afaffb9e511d183814c6f47968fed295b99c045e7c69e3",
+        "passed": 1,
+        "failed": 0,
+        "ignored": 0
+      },
+      {
+        "log": "003-B-final-prep-rejoin.log",
+        "sha256": "145754a061281eb91760fce9fe278cdacde2337172ca3645e1fdbdbd5465a993",
+        "passed": 1,
+        "failed": 0,
+        "ignored": 0
+      },
+      {
+        "log": "003-B-final-scim.log",
+        "sha256": "b5a25fd28fa468b1350df67257efcec73fa1a5609e36d585c5e26f92d7aafdf7",
+        "passed": 4,
+        "failed": 0,
+        "ignored": 1
+      },
+      {
+        "log": "003-B-final-server-projection.log",
+        "sha256": "2e6eb29c627e04c8705efa0ef0379385597a803f2d8d7b857a5f70671352fd0a",
+        "passed": 3,
+        "failed": 0,
+        "ignored": 0
+      }
+    ]
+  },
+  "independent_review": {
+    "receipt_sha256": "24c1d56551854f1fbacb5f362fa679acb685ad2e78d1d1e76dc0e896d8a06732",
+    "source_and_executable_unchanged": true,
+    "passed": 29,
+    "failed": 0,
+    "runs": [
+      {
+        "filter": "catalog::tests::managed_projection",
+        "counts": {
+          "passed": 7,
+          "failed": 0,
+          "ignored": 0
+        },
+        "exit_code": 0,
+        "log": "003-final-root-catalog.log",
+        "log_sha256": "f7b86511b5e53e5ed1a9d71dc1a65695a0a172afb68b2923fd65c44175a59f19"
+      },
+      {
+        "filter": "server::organization_membership::tests::projection",
+        "counts": {
+          "passed": 3,
+          "failed": 0,
+          "ignored": 0
+        },
+        "exit_code": 0,
+        "log": "003-final-root-projection.log",
+        "log_sha256": "6255dae87fa6618fdc943a00e99d292ba7b9ce48e47920c7e9c8a9fc12456c32"
+      },
+      {
+        "filter": "api::organizations::tests::managed_projection",
+        "counts": {
+          "passed": 1,
+          "failed": 0,
+          "ignored": 0
+        },
+        "exit_code": 0,
+        "log": "003-final-root-http.log",
+        "log_sha256": "907d67b9213860668e9b9769e7be5a0a407a16cb2ffd6b754f207896686d19d0"
+      },
+      {
+        "filter": "api::organizations::audit::event::tests",
+        "counts": {
+          "passed": 2,
+          "failed": 0,
+          "ignored": 0
+        },
+        "exit_code": 0,
+        "log": "003-final-root-mapper.log",
+        "log_sha256": "b42f42d47f286f3b037456dc00dad9194bd754412fa81e469a0fd91032754b50"
+      },
+      {
+        "filter": "catalog::tests::import_recovery::managed_membership_journal_preserves_permanent_import_retirement",
+        "counts": {
+          "passed": 1,
+          "failed": 0,
+          "ignored": 0
+        },
+        "exit_code": 0,
+        "log": "003-final-root-retirement.log",
+        "log_sha256": "fa5f2fc8450902cae5dba12895e1c76dd1fce5d9587b6a4001c21a72a9d184c0"
+      },
+      {
+        "filter": "cells::organization::teams::tests::managed",
+        "counts": {
+          "passed": 13,
+          "failed": 0,
+          "ignored": 0
+        },
+        "exit_code": 0,
+        "log": "003-final-root-native.log",
+        "log_sha256": "cbf6ad31d126b817d1099187d3d4e9059fa0a0d4ea63138340131dee56e0b26a"
+      },
+      {
+        "filter": "server::organization_membership::tests::source_preparation_recovers_old_human_departures_across_backfill_restart",
+        "counts": {
+          "passed": 1,
+          "failed": 0,
+          "ignored": 0
+        },
+        "exit_code": 0,
+        "log": "003-final-root-departure.log",
+        "log_sha256": "1f320c313b650665cd60aae1664f5ef35ed55636a831f8af7142d0e0a53653ce"
+      },
+      {
+        "filter": "server::organization_membership::tests::native_ready_is_not_admission_until_exact_old_rejoin_and_catalog_finish_settle",
+        "counts": {
+          "passed": 1,
+          "failed": 0,
+          "ignored": 0
+        },
+        "exit_code": 0,
+        "log": "003-final-root-rejoin.log",
+        "log_sha256": "2bd6c2253581e7de825969d56f652989c6c861d408bd90b208c2bd4139bd3c36"
+      }
+    ]
+  },
+  "lint": {
+    "strict_pass": false,
+    "diagnostic_result": "passed with three baseline lint classes allowed; not a strict pass",
+    "diagnostic_log_sha256": "8d4a3189d226b778e6eed22a85709f3f56f8b982f85a15fef9f8ead6bb43845b",
+    "allowed_lints": [
+      "clippy::double_must_use",
+      "clippy::large_enum_variant",
+      "clippy::needless_borrows_for_generic_args"
+    ],
+    "source_fixes": "Five new membership lint errors fixed; obsolete earlier-PR format-upgrade lint expectation removed; no source suppressions or dependency overrides"
+  },
+  "qualification_not_run": [
+    "updated-source RustFS/OIDC/SCIM managed enrollment",
+    "updated-source three-replica Kubernetes",
+    "full-root restore/fault/upgrade/capacity objectives",
+    "versioned server/UI image and chart acceptance"
+  ],
+  "remaining": [
+    "003C issuer continuation and permanent owner requests",
+    "003D owner UI/contracts and provider acceptance",
+    "004 administration and source-coupled security audit",
+    "008 remaining write recovery",
+    "005 operations qualification",
+    "006 release packaging/evidence"
+  ],
+  "format_upgrade_regression": {
+    "command": "cargo test -p crab-remote --locked -j2 --features publication --test format_upgrade",
+    "passed": 2,
+    "failed": 0,
+    "ignored": 0,
+    "log_sha256": "c433d7a68b45724f2f89b912e41d3ccb17589923be5eed14c03a5e5cca2ded5b"
+  },
+  "executor_receipt_sha256": "15baf5aa8dad087c4fe244b8447fc14ad8c103f9e47c383a1da72608fa3e2d61",
+  "workspace_format": "cargo fmt --all -- --check passed; git diff --check passed",
+  "source_growth": {
+    "net_rust_sql_lines": 4612,
+    "dedicated_test_file_lines": 2634,
+    "remaining_lines_including_inline_tests": 1978,
+    "reason": "New native source authority, bounded preparation and frame receipts; human recovery and grant removal moved into shared canonical owners"
+  }
+}

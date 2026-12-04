@@ -6,6 +6,11 @@ pub type Result<T> = std::result::Result<T, MetadataError>;
 /// Errors raised by metadata schema and local index helpers.
 #[derive(thiserror::Error, Debug)]
 pub enum MetadataError {
+    /// A readable tagged repository requires an explicit offline writer upgrade.
+    #[error(
+        "repository format {found} is read-only for this writer; explicitly upgrade to format {supported} with all writers stopped"
+    )]
+    RepositoryFormatUpgradeRequired { found: u32, supported: u32 },
     /// Required checkpoint control metadata exceeds the format's footer bound.
     #[error("checkpoint footer uses {bytes} encoded bytes, exceeding its {maximum}-byte limit")]
     CheckpointFooterSize { bytes: usize, maximum: usize },

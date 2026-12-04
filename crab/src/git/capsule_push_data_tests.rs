@@ -448,3 +448,242 @@ async fn aggregate_over_pack_limit_publishes_one_complete_capsule() {
         assert_eq!(output.stdout, expected);
     }
 }
+
+async fn push_shallow(fixture: &PolicyFixture, repository: &Path) -> Result<PushResult> {
+    run(
+        &PushConfig {
+            git_dir: Some(repository.join(".git")),
+            ..Default::default()
+        },
+        &[policy_spec("HEAD", "refs/heads/main")],
+        &fixture.store,
+        &fixture.router,
+        None,
+        &[],
+        None,
+        None,
+        None,
+        &CancellationToken::new(),
+    )
+    .await
+    .map(|(result, _)| result)
+}
+
+#[tokio::test]
+async fn shallow_incremental_push_preserves_retained_literal_history() {
+    let fixture = PolicyFixture::new("refs/heads/main").await;
+    let (bytes, literal, first) = seed_literal_history(&fixture).await;
+    commit(fixture.repository.path(), "complete remote boundary");
+    assert!(
+        fixture
+            .push(
+                &[policy_spec("HEAD", "refs/heads/main")],
+                PushConfig::default()
+            )
+            .await
+            .unwrap()
+            .all_ok()
+    );
+    let clone_root = tempfile::tempdir().unwrap();
+    git(
+        clone_root.path(),
+        &[
+            "clone",
+            "--depth=1",
+            &format!("file://{}", fixture.repository.path().display()),
+            "shallow",
+        ],
+    );
+    let shallow = clone_root.path().join("shallow");
+    git(&shallow, &["config", "user.name", "Crab Test"]);
+    git(&shallow, &["config", "user.email", "crab@example.invalid"]);
+    git(&shallow, &["config", "commit.gpgsign", "false"]);
+    let git_dir = shallow.join(".git");
+    let boundary = std::fs::read(git_dir.join("shallow")).unwrap();
+    let database = gix_odb::at(git_dir.join("objects")).unwrap();
+    assert!(
+        !database.exists(&gix_hash::ObjectId::from_hex(first.as_bytes()).unwrap()),
+        "the clone really lacks older history"
+    );
+    std::fs::write(shallow.join("README.md"), "Ordinary README update\n").unwrap();
+    git(&shallow, &["add", "README.md"]);
+    git(&shallow, &["commit", "-m", "update README"]);
+    let tip = git(&shallow, &["rev-parse", "HEAD"]);
+    assert!(push_shallow(&fixture, &shallow).await.unwrap().all_ok());
+    verify_complete_remote_history(&fixture, &tip, &first).await;
+    let view = crab_read::capsule_protocol::open_view(
+        &fixture.layout,
+        crab_read::capsule_protocol::CapsuleReadLimits {
+            max_capsule_bytes: 16 * 1024 * 1024,
+            max_frontier_bytes: 16 * 1024 * 1024,
+        },
+    )
+    .await
+    .unwrap();
+    let catalog = view.pointer_catalog().await.unwrap();
+    assert_eq!(
+        catalog.literals(),
+        &BTreeMap::from([(literal.to_string(), bytes.len() as u64)])
+    );
+    let installed = tempfile::tempdir().unwrap();
+    git(installed.path(), &["init", "--bare"]);
+    crab_read::capsule_protocol::install_git_packs_from_store(
+        &view,
+        &fixture.layout,
+        installed.path(),
+        16 * 1024 * 1024,
+        None,
+        &CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    let raw = std::process::Command::new("git")
+        .arg("--git-dir")
+        .arg(installed.path())
+        .args(["cat-file", "blob", &literal.to_string()])
+        .output()
+        .unwrap();
+    assert!(raw.status.success());
+    assert_eq!(raw.stdout, bytes);
+    assert_eq!(std::fs::read(git_dir.join("shallow")).unwrap(), boundary);
+
+    let before = fixture.refs().await;
+    let catalog_before = catalog.encode_delta().unwrap();
+    let root_before = crab_write::capsule_protocol::open_root(&fixture.layout)
+        .await
+        .unwrap();
+    std::fs::write(shallow.join(".gitattributes"), "nested/** filter=crab\n").unwrap();
+    git(&shallow, &["add", ".gitattributes"]);
+    git(
+        &shallow,
+        &["commit", "-m", "reuse literal through new attributes"],
+    );
+    let error = push_shallow(&fixture, &shallow).await.unwrap_err();
+    assert!(
+        matches!(error, CrabError::Protocol(ref reason) if reason == "literal Git blob cannot be reused as managed native content")
+    );
+    assert_eq!(fixture.refs().await, before);
+    let root_after = crab_write::capsule_protocol::open_root(&fixture.layout)
+        .await
+        .unwrap();
+    assert_eq!(root_after.record().bytes(), root_before.record().bytes());
+    assert_eq!(
+        crab_metadata::capsule_protocol::load_pointer_catalog_from_root(
+            &fixture.layout,
+            &root_after
+        )
+        .await
+        .unwrap()
+        .encode_delta()
+        .unwrap(),
+        catalog_before
+    );
+}
+
+#[test]
+fn shallow_intent_boundaries_require_visible_verified_commits() {
+    use crab_git::pointer_intent::IntentError;
+    for scenario in [
+        "valid",
+        "unadmitted",
+        "missing",
+        "corrupt",
+        "wrong_kind",
+        "cancelled",
+    ] {
+        let repository = tempfile::tempdir().unwrap();
+        git(repository.path(), &["init", "-b", "main"]);
+        git(repository.path(), &["config", "user.name", "Crab Test"]);
+        git(
+            repository.path(),
+            &["config", "user.email", "crab@example.invalid"],
+        );
+        git(repository.path(), &["config", "commit.gpgsign", "false"]);
+        let first = commit(repository.path(), "unavailable ancestor");
+        let bytes = Pointer {
+            file_hash: [7; 32],
+            size: 4096,
+            shard_hint: None,
+        }
+        .serialize();
+        let literal = crab_git::pointer_intent::blob_id(&bytes).unwrap();
+        std::fs::write(repository.path().join("literal.txt"), &bytes).unwrap();
+        git(repository.path(), &["add", "literal.txt"]);
+        let boundary = commit(repository.path(), "published boundary");
+        let mut tip = commit(repository.path(), "ordinary child");
+        let directory = repository.path().join(".git");
+        let path = |oid: &str| directory.join("objects").join(&oid[..2]).join(&oid[2..]);
+        remove_fixture_loose_object(&path(&first));
+        std::fs::write(directory.join("shallow"), format!("{boundary}\n")).unwrap();
+        let mut admitted =
+            BTreeSet::from([gix_hash::ObjectId::from_hex(boundary.as_bytes()).unwrap()]);
+        match scenario {
+            "unadmitted" => admitted.clear(),
+            "missing" => remove_fixture_loose_object(&path(&boundary)),
+            "corrupt" => {
+                remove_fixture_loose_object(&path(&boundary));
+                std::fs::copy(path(&tip), path(&boundary)).unwrap();
+            }
+            "wrong_kind" => {
+                let tree = git(repository.path(), &["rev-parse", "HEAD^{tree}"]);
+                let raw = repository.path().join("raw-commit");
+                std::fs::write(&raw, format!("tree {tree}\nparent {literal}\nauthor Crab <crab@example.invalid> 1700000000 +0000\ncommitter Crab <crab@example.invalid> 1700000000 +0000\n\nwrong parent kind\n")).unwrap();
+                tip = git(
+                    repository.path(),
+                    &[
+                        "hash-object",
+                        "--literally",
+                        "-t",
+                        "commit",
+                        "-w",
+                        raw.to_str().unwrap(),
+                    ],
+                );
+                admitted = BTreeSet::from([literal]);
+            }
+            _ => {}
+        }
+        let cancel = CancellationToken::new();
+        if scenario == "cancelled" {
+            cancel.cancel();
+        }
+        let result = verify_literal_intent(
+            &directory,
+            &[RefUpdate {
+                ref_name: "refs/heads/main".into(),
+                old_sha: Some(boundary.clone()),
+                new_sha: tip,
+                force: false,
+            }],
+            &BTreeMap::from([(literal.to_string(), bytes.len() as u64)]),
+            &admitted,
+            0,
+            &cancel,
+        );
+        if scenario == "valid" {
+            result.unwrap();
+            continue;
+        }
+        let error = result.unwrap_err();
+        let CrabError::Io(source) = &error else {
+            panic!("{scenario}: {error}")
+        };
+        let cause = source
+            .get_ref()
+            .unwrap()
+            .downcast_ref::<IntentError>()
+            .unwrap();
+        match scenario {
+            "unadmitted" => {
+                assert!(matches!(cause, IntentError::Missing(oid) if oid.to_string() == first))
+            }
+            "missing" => {
+                assert!(matches!(cause, IntentError::Missing(oid) if oid.to_string() == boundary))
+            }
+            "corrupt" => assert!(matches!(cause, IntentError::Source { .. })),
+            "wrong_kind" => assert!(matches!(cause, IntentError::Kind(oid) if *oid == literal)),
+            "cancelled" => assert!(matches!(cause, IntentError::Cancelled)),
+            _ => unreachable!(),
+        }
+    }
+}

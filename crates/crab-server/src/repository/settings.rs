@@ -140,25 +140,17 @@ where
     Fut: std::future::Future<Output = std::result::Result<T, E>>,
 {
     if let RulesetScope::Repository(repo) = &scope
-        && let Some(destination) = repo.owning_organization()
         && repo.forked_from.is_some()
-        && !repo.public_fork
     {
-        let upstream = repo
-            .fork_source(server)
-            .and_then(|source| source.organization)
-            .ok_or(Error::NotFound)?;
-        if upstream != destination {
-            // Source lifecycle writes must serialize with foreign fork publication.
-            return with_destination_ruleset_leases(
-                server,
-                RulesetScope::Organization(upstream),
-                Some(destination),
-                cancel,
-                work,
-            )
-            .await;
-        }
+        let upstream = repo.fork_source(server).ok_or(Error::NotFound)?;
+        return with_related_ruleset_leases(
+            server,
+            scope,
+            RulesetScope::Repository(&upstream),
+            cancel,
+            work,
+        )
+        .await;
     }
     with_single_ruleset_lease(server, scope, cancel, work).await
 }
@@ -295,17 +287,47 @@ where
     F: FnOnce(CancellationToken) -> Fut,
     Fut: std::future::Future<Output = std::result::Result<T, E>>,
 {
-    let source_organization = match &source {
-        RulesetScope::Organization(id) => Some(*id),
-        RulesetScope::Repository(repo) => repo.organization,
+    match destination {
+        Some(id) => {
+            with_related_ruleset_leases(
+                server,
+                source,
+                RulesetScope::Organization(id),
+                cancel,
+                work,
+            )
+            .await
+        }
+        None => with_single_ruleset_lease(server, source, cancel, work).await,
+    }
+}
+
+pub(crate) async fn with_related_ruleset_leases<T, E, F, Fut>(
+    server: &Server,
+    source: RulesetScope<'_>,
+    target: RulesetScope<'_>,
+    cancel: &CancellationToken,
+    work: F,
+) -> std::result::Result<T, E>
+where
+    E: From<Error> + From<crab_remote::publication::Error>,
+    F: FnOnce(CancellationToken) -> Fut,
+    Fut: std::future::Future<Output = std::result::Result<T, E>>,
+{
+    let key = |scope: &RulesetScope<'_>| match scope {
+        RulesetScope::Organization(id) => (false, *id),
+        RulesetScope::Repository(repo) => {
+            repo.organization.map_or((true, repo.id), |id| (false, id))
+        }
     };
-    let Some(destination) = destination.filter(|id| source_organization != Some(*id)) else {
+    let source_key = key(&source);
+    let target_key = key(&target);
+    if source_key == target_key {
         return with_single_ruleset_lease(server, source, cancel, work).await;
-    };
-    let target = RulesetScope::Organization(destination);
-    // Distinct organization scopes are acquired in UUID order even for
-    // opposing operations. A personal repository scope always comes last.
-    let (first, second) = if source_organization.is_some_and(|id| id < destination) {
+    }
+    // Organization policy owners precede personal repositories, each in UUID
+    // order. Deduplication prevents reacquiring one organization's own lease.
+    let (first, second) = if source_key < target_key {
         (source, target)
     } else {
         (target, source)
@@ -923,4 +945,62 @@ fn repository_lifecycle(record: RepositoryLifecycleRecord) -> Result<RepositoryL
         version: record.version,
         archived: record.archived,
     })
+}
+
+#[cfg(test)]
+#[tokio::test(flavor = "multi_thread")]
+async fn related_policy_scopes_deduplicate_and_release_after_callback_failure() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let server = crate::tests::server::fixture_without_cells().await;
+    let first = server.repositories.values()[0].clone();
+    let prefix = "related-policy-secondary";
+    let second = Repository::new(
+        uuid::Uuid::from_bytes([2; 16]),
+        crate::RepositoryConfig {
+            prefix: prefix.into(),
+            ..first.config.clone()
+        },
+        crab_storage::StoreLayout::new(first.store.clone(), prefix.into()),
+        crab_remote_git::RepositoryIdentity::new("memory", prefix, 1).unwrap(),
+    );
+    for (source, target) in [
+        (first.as_ref(), &second),
+        (&second, first.as_ref()),
+        (first.as_ref(), first.as_ref()),
+    ] {
+        let calls = AtomicUsize::new(0);
+        let failed: std::result::Result<(), OwnershipLeaseError> = with_related_ruleset_leases(
+            &server,
+            RulesetScope::Repository(source),
+            RulesetScope::Repository(target),
+            &server.cancellation,
+            |_| async {
+                calls.fetch_add(1, Ordering::SeqCst);
+                Err(OwnershipLeaseError::Application(Error::Invalid(
+                    "callback failed",
+                )))
+            },
+        )
+        .await;
+        assert!(matches!(
+            failed,
+            Err(OwnershipLeaseError::Application(Error::Invalid(
+                "callback failed"
+            )))
+        ));
+        let recovered: std::result::Result<(), OwnershipLeaseError> = with_related_ruleset_leases(
+            &server,
+            RulesetScope::Repository(target),
+            RulesetScope::Repository(source),
+            &server.cancellation,
+            |_| async {
+                calls.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            },
+        )
+        .await;
+        recovered.unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+    crate::tests::server::close(&server).await;
 }

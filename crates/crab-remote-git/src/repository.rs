@@ -463,6 +463,8 @@ impl RemoteGitRepository {
         }
         let refs = RepositoryRefs::try_from(&manifest)?;
         let inventory = parse_inventory(&snapshot.journal.packs)?;
+        let pointer_catalog = lookup_sources.pointer_catalog.clone();
+        let pointer_intent_unavailable = lookup_sources.pointer_intent_unavailable;
         let reader = Arc::new(RemoteGitReader::from_pinned_with_preferred_pack_indexes(
             layout.store().clone(),
             layout.repo_prefix(),
@@ -475,6 +477,8 @@ impl RemoteGitRepository {
         )?);
         Self {
             state: Arc::new(RepositoryState {
+                pointer_intent_unavailable,
+                pointer_catalog,
                 store: layout.store().clone(),
                 layout,
                 runtime,

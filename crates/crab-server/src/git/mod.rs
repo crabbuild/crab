@@ -260,6 +260,14 @@ pub(crate) async fn upload_pack_read(
     let cancel = server.cancellation.child_token();
     let guard = cancel.clone().drop_guard();
     let permit = server.acquire_transfer(&cancel).await?;
+    let pinned_import = server
+        .git_import
+        .as_ref()
+        .and_then(|context| context.authorizes_git(&request))
+        .and_then(|grant| match grant {
+            crate::git_import::InternalGit::Fetch(grant) => Some(grant.capture()),
+            crate::git_import::InternalGit::Receive(_) => None,
+        });
     let body = tokio::select! {
         () = cancel.cancelled() => return Err(wire::WireError::Cancelled.into()),
         result = tokio::time::timeout(Duration::from_secs(30), Bytes::from_request(request, &server)) => {
@@ -286,9 +294,14 @@ pub(crate) async fn upload_pack_read(
             "Only one command is allowed per HTTP request",
         ));
     }
-    let (view, repository) = entry
-        .open_capsule_read_repository(&server, upload_pack_repository_options()?, &cancel)
-        .await?;
+    let (view, repository) = match pinned_import {
+        Some(capture) => capture,
+        None => {
+            entry
+                .open_capsule_read_repository(&server, upload_pack_repository_options()?, &cancel)
+                .await?
+        }
+    };
     let scoped_refs = if let Some((name, target)) = scope {
         let reference = repository
             .refs()

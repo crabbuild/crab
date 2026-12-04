@@ -20,6 +20,85 @@ their existing settings commands before opening the issue. If a setting fails,
 the page identifies the created issue and retries only the remaining settings;
 Project response recovery uses the saved Project submission.
 
+The header's **Create new → New issue** modal shares the account- and
+repository-bound recovery record with the full form. Drafts, selections and
+uncertain submissions survive reloads in the same tab; export stays available
+when access or storage fails. **Create more** starts a fresh draft only after
+creation is confirmed and remaining type/project selections finish or are
+explicitly discarded. Reopening a confirmed result requires review before
+retrying its remaining settings and never creates another issue automatically.
+
+Issue and pull-request creation drafts are saved in session storage for the
+current account and repository UUID. The saved record includes template answers,
+metadata, issue type/project selections, and the PR's original comparison.
+Unsubmitted PR drafts require explicit review before adopting changed commits;
+fork drafts reopen their original fork context. Captured issue templates and
+milestones restore before current initialization reads, while POST retains
+server authorization. A
+submission checkpoints its exact prepared wire body and request ID before HTTP;
+reloading after a missing reply keeps those fields locked for manual recovery.
+An interrupted preparation without saved wire bytes restores an editable draft;
+no HTTP could have begun. Prepared commands stay locked until recovery, and
+only a canonical rejection allows explicit input review and a new submission.
+Storage failure prevents sending a new write and keeps the current input
+copyable/exportable. Unknown formats remain intact for export and explicit discard.
+
+**Saved discussion drafts and submissions** remains available above repository
+content after navigation or access loss. It exports local records and retries
+uncertain submissions with their original repository identity. No automatic
+replay occurs. Created issues retain their identity and unfinished settings;
+a reload asks the user to finish those settings, checking current type and
+project membership first. A transferred issue retains incomplete selections for
+export or explicit discard; recovery never applies them to a moved target.
+Closing the browser tab ends these saved drafts.
+
+Repository creation and Git import/fork also require a recovery checkpoint before
+sending. Unknown outcomes retain the original request ID and fields. Import
+checkpoints exclude source tokens; recovery may require re-entering a token.
+An unavailable status does not authorize starting a different import.
+
+Legacy digest-only imports expose a typed blocked recovery reason and keep the
+original request export and status link. They require offline operator inspection;
+a Git-format upgrade cannot recreate a missing original ref map. Only an
+authoritative `abandoned` job permits **Review a new import**. That explicit action
+preserves one abandoned nonsecret submission in the existing recovery envelope,
+then opens an editable fresh form. Submit allocates a distinct UUID. A timeout,
+denial or unknown status never replaces the original intent.
+
+The format-2 local envelope has one current slot and one abandoned slot, bounded
+together at 288 KiB. The exact format-1 request value from existing preview user
+data is decoded read-only and wrapped only by an explicit save/archive action;
+its body/account/organization/source UUID stay unchanged. Unknown or malformed
+raw data remains exportable and blocks writes. Exact acknowledgements clear only
+the matching current UUID, preserving the abandoned original and any newer
+request. A second archive requires explicit export or discard of the existing
+LOCAL copy; neither action deletes its server job, root or payloads. Source tokens
+are never persisted/exported and must be re-entered. Organization links use the
+existing import-status deep link; personal archived links expose authenticated
+JSON status evidence, not a separate UI job page.
+
+**Saved team drafts** and **Saved project drafts** remain available above route
+content when organization, repository, or project reads are denied. They export
+each original record independently, including unreadable formats, and discard
+only the exact displayed bytes. Saved revisions stay unchanged. Repository
+resume links resolve the original UUID from the current catalog; a replacement
+with the same name cannot receive the draft. Local drafts grant no access.
+
+Fork branch copy/update checkpoints the exact destination UUID, upstream UUID,
+branch, tips, and request ID before HTTP. Both copy and update generate one
+UUID per new intent; manual recovery reuses it. A deliberate later update after
+a branch reset receives a fresh UUID even when the captured tips match. **Saved fork submission** offers
+manual retry/export after reload, changed refs, or access loss. The server requires
+the captured upstream UUID, so fork-network reparenting cannot retarget a retry.
+A denial retains uncertain intent; it does not prove an earlier write failed.
+No credentials are saved. Storage failure prevents a new request, while failed
+acknowledgement cleanup keeps recovery available. The Copy dialog links explicitly
+to root recovery. Unreadable fork records can be exported and deliberately
+discarded only if their raw bytes still match; an earlier command may already
+have committed. Valid uncertain commands retain their original retry identity.
+These records last only in the
+current tab; closing it ends local recovery.
+
 Repository headers group Watch, Star, and Fork actions across repository pages,
 including local mode. Stars persist per account in the Repository Cell; counts
 and the current choice survive reloads. Starring does not subscribe to activity.
@@ -37,6 +116,82 @@ and pull request comments, submitted reviews, inline review comments and replies
 Hidden bodies require Show comment before copying Markdown or editing. Editors retain their existing version-conflict review. Keyboard users can
 dismiss menus with Escape and return from moderation dialogs to the menu or
 the hidden-comment disclosure.
+
+Team identity-group settings require an explicit choice between syncing existing
+organization members and managed enrollment. Unsubmitted consent drafts use the
+same account-, organization-, and team-bound draft owner, independently of team
+name edits. A submitted change freezes its request ID, version, consent or unlink
+generation and exact wire bytes. Reloads and access changes retain manual retry
+and export; no automatic replay or cancellation is offered. Only the exact
+permanent `applied` or `no_effect` response settles an identity submission.
+
+Group settings keep the native applied binding, revision and time visible when
+issuer diagnostics are unavailable. Desired revisions, pending work and bounded
+failure details are owner-scoped; unavailable diagnostics never imply that work
+is complete. **Retry saved projection** checkpoints only the original group,
+generation and projection revision in the same Team recovery owner. Pending or
+lost replies retain that exact target for manual recovery after reload or access
+loss. A superseded result settles only this reconciliation attempt, without
+adopting a newer target or changing consent.
+
+The People menu exposes native membership sources. Owners can explicitly retain
+a member manually through the existing versioned member update; provider group
+removal then leaves that independent manual source intact. Source pages report
+pending/errors rather than infer success from provider configuration.
+
+Release creation keeps an account- and repository-UUID-bound draft in this tab,
+including the selected ref and captured target commit. A moved ref requires an
+explicit target choice; reloading never silently adopts its new commit. Before
+**Save draft** or **Publish release**, the original request ID and exact wire
+bytes are checkpointed. **Saved release work** remains above repository routes
+for manual retry, export and explicit discard after access loss. A missing reply
+or conflict does not prove rejection; retry retains the original command and
+cannot create a new request automatically. Confirmed replies clear only their
+matching draft and submission, preserving newer local edits. Closing the tab
+ends local recovery; server receipts do not rediscover a discarded local UUID.
+Release edits save a separate account/repository/release-number draft with its
+original version. Reload restores editable text only at that same version;
+changed versions keep the original proposal for comparison and export. Before
+PATCH, the same release journal captures the exact CAS body. A directly received
+matching success clears only its original local records. A missing reply,
+conflict or denial retains the proposal: **Compare current release** performs a
+read, never replays PATCH and never treats matching values as historical proof.
+Export or keep the original before explicitly discarding local recovery and
+reviewing a new edit. Discard cannot cancel a late PATCH. Autosave claims the
+exact original local bytes; another editor's newer draft is retained. A failed
+save keeps the latest proposal in memory above route gates for export after
+access loss. That unsaved copy is lost on reload or tab close. Durable records
+last in this tab only; asset uploads use their distinct receipt/reselection
+controls below.
+
+Personal-token and S3-key issuance share an account-bound recovery owner, with one unresolved slot per family in
+this tab. Each new request saves its exact public input, request UUID and original
+browser sign-in before HTTP; storage failure prevents issuance. The root
+**Saved credential request** controls remain available outside profile settings,
+including unreadable-record export and explicit local discard. Recovery never
+replays issuance or retrieves a secret. A new sign-in of the same account can
+inspect or cancel/revoke the original request with its saved body. An absent
+status does not fence a delayed POST; cancellation does. Lost replies and even
+successful secret decoding retain the checkpoint until explicit Done/discard,
+so navigation or sign-in changes cannot silently lose the credential identity.
+Secrets remain only in the current form's memory and disappear on view/sign-in
+changes. Missing inventory is reported as uninitialized, never as a verified
+empty credential list. Local discard does not revoke a credential.
+
+Credential inventories also expose indexed unfinished issuance separately from
+active credentials, even when this tab has lost its local request checkpoint.
+These rows show requested facts and the exact credential ID, never a secret.
+**Cancel or revoke** uses that ID directly and reports **Cancelled or revoked**:
+activation can race the displayed pending snapshot. No creation request or lost
+request body is reconstructed. With the S3 listener disabled, new key issuance
+stays disabled while inventory inspection, cancellation and revocation remain available.
+
+Request lifetimes track the current browser sign-in separately from saved draft
+ownership. A response from an earlier account, sign-in, target or disposed editor
+cannot refresh the new session, navigate the current page or display a credential.
+Saved drafts and uncertain commands remain bound to the original account; a new
+sign-in does not rename or automatically replay them. Ignoring an old response
+does not cancel a server-side effect or prove that its command was rejected.
 
 ## Design system
 
@@ -449,6 +604,10 @@ members can choose when they create repositories. The standalone **Import a
 repository** page at `/-/repositories/import` (also at `/-/import`) saves
 destination visibility and repository property choices with the job. Another
 organization owner can view those choices and resume from a shared import link.
+The page uses the same frozen submission checkpoint and manual recovery as the
+other import controls. A lost reply retains the original request UUID; changing
+the organization or job URL never retargets that saved submission. Unverified
+organization ownership blocks new imports instead of choosing a personal owner.
 Signed-out visitors can find public repositories through **Browse public
 repositories** and open their code, issues, and pull requests. Public
 organization repositories also show their effective values in **Properties**.
@@ -627,3 +786,50 @@ owns lists, heading levels, tables, footnotes, and code layout. The renderer san
 keeps the supported collapsible-details and alert forms, preserves scoped issue
 references and repository-relative paths, and displays external images as links.
 The merge queue shares the centered 1136px content limit used by Issues.
+
+Release binary uploads share the existing per-account, per-tab release journal.
+An ordered manifest freezes each UUID, expected version, name, effective type,
+size and SHA256 before HTTP; Files and bytes remain in memory only. Reload never
+replays uploads automatically. Reselect the original files and explicitly retry;
+a mismatch sends nothing and a newer release version never replaces a saved
+positive predicate. Current writer detail exposes complete unfinished ID/name/
+version summaries after native preparation, so losing the tab checkpoint does
+not hide all occupied slots. Explicit cancellation/removal uses those exact IDs
+and freshly reviewed negative versions, including requests whose POST has not
+arrived. Discarding browser storage does not cancel server work.
+
+Issue/PR creation pages and the issue creation modal save attachment manifests
+with their exact pending Markdown placeholders in the existing creation record.
+A Ready response may replace only that still-present placeholder owned by the
+exact current immutable manifest. Resetting a creation draft retires its old
+in-memory transfers even when text is copied into the same mounted editor. An
+ephemeral creation owner also binds initial hashing: typing and upload ACKs keep
+it; only a successful durable reset rotates it. That owner is never serialized.
+New creation commands wait for owned uploads before freezing an attempt; existing
+uncertain commands remain immutable. Restored drafts
+require the original file before manual retry; expired/collected native UUIDs do
+not resurrect. Comment/edit/review drafts still have their existing in-memory
+lifetime; this addition does not claim reload recovery for those editors.
+
+Branch protection edits retain their original repository UUID, rule set and
+version in same-tab storage. A saved proposal can be exported after repository
+access changes. Before sending a replacement, the editor checkpoints the exact
+rules and expected version. An uncertain response keeps that proposal locked.
+Refreshing displays current rules and their version while the original stays
+available for export or explicit local discard. Repository team access saves the
+original organization and catalog revision with the proposed grants. Reloading
+current grants leaves a pending proposal intact for comparison. A user must
+explicitly discard it before opening a new edit against the current revision.
+Direct member and OIDC group grants share an account- and repository-bound
+proposal with the original catalog revision. The editor keeps a saved proposal
+locked after a conflict or missing confirmation and displays current membership
+on request. The same account can export the proposal after losing access.
+
+Both upload owners use a bundled same-origin module worker and native WebCrypto
+SHA256, serially. A worker keeps hashing off the UI thread; digest is not streaming
+and may hold multiple full buffers for a 512 MiB release asset. Owner cancellation
+terminates its worker and late results cannot publish a stale owner. No binary,
+CSRF, credentials or grant URLs enter the new manifests or their exports. The
+512 MiB peak-memory/cancellation and production-CSP gates require the actual paired
+candidate; a mocked UI run alone is not that qualification. Closing the tab ends
+local recovery; fresh tabs/browser sessions do not inherit these journals.

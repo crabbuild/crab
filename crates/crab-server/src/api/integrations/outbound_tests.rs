@@ -566,27 +566,37 @@ async fn browser_writes_emit_exact_public_refs_even_when_a_branch_address_is_reu
     enable_push(&h, &alice).await;
     let root = "/api/repos/team/private";
     let branches = format!("{root}/branches");
-    let file = json!({"branch":"refs/heads/feature","expected_head":head,"path_hex":"63692e747874","content":"Run browser CI\n","message":"Trigger browser CI"});
+    let file = json!({"request_id":Uuid::new_v4(),"branch":"refs/heads/feature","expected_head":head,"path_hex":"63692e747874","content":"Run browser CI\n","message":"Trigger browser CI"});
+    let contents = format!("{root}/contents");
+    let (first, second) = tokio::join!(
+        h.write(Method::POST, &contents, &alice, file.clone()),
+        h.write(Method::POST, &contents, &alice, file.clone()),
+    );
+    let mut committed = Vec::new();
+    for response in [first, second] {
+        if response.status() == StatusCode::CREATED {
+            committed.push(response.json::<Value>().await.unwrap());
+        } else {
+            // A concurrent attempted plan may still have unproven outcome;
+            // it must never tell a client that this command was rejected.
+            assert!(!response.headers().contains_key("x-crab-write-outcome"));
+            assert!(matches!(
+                response.status(),
+                StatusCode::CONFLICT | StatusCode::SERVICE_UNAVAILABLE
+            ));
+        }
+    }
+    assert!(!committed.is_empty());
     let edited: Value = h
-        .write(
-            Method::POST,
-            &format!("{root}/contents"),
-            &alice,
-            file.clone(),
-        )
+        .write(Method::POST, &contents, &alice, file)
         .await
         .error_for_status()
         .unwrap()
         .json()
         .await
         .unwrap();
+    assert!(committed.iter().all(|result| result == &edited));
     let commit = &edited["commit"];
-    assert_eq!(
-        h.write(Method::POST, &format!("{root}/contents"), &alice, file)
-            .await
-            .status(),
-        StatusCode::CONFLICT
-    );
     let create = json!({"name":"browser-ci","source_oid":commit});
     h.write(Method::POST, &branches, &alice, create.clone())
         .await

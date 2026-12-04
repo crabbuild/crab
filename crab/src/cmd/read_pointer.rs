@@ -32,6 +32,9 @@ pub async fn run(cancel: &CancellationToken) -> Result<()> {
         () = cancel.cancelled() => return Err(CrabError::Cancelled),
         first = input.next() => first?,
     };
+    if let Some(Request::Classify { candidates_b64 }) = first {
+        return classify_catalog(candidates_b64, &mut input, cancel).await;
+    }
     let Some(Request::Open {
         pointer_b64,
         dehydrate_path,
@@ -96,6 +99,8 @@ pub async fn run(cancel: &CancellationToken) -> Result<()> {
         emit(
             &mut output,
             Response::Ready {
+                protocol_version: crab_types::pointer_read::VERSION,
+                content: session.content_kind(),
                 size: session.size(),
                 remote_url: session.config.remote_url.clone(),
             },
@@ -127,6 +132,139 @@ pub async fn run(cancel: &CancellationToken) -> Result<()> {
     }
 }
 
+async fn classify_catalog<R: AsyncBufRead + Unpin>(
+    first: Vec<String>,
+    input: &mut Input<R>,
+    cancel: &CancellationToken,
+) -> Result<()> {
+    let first = decode_classification_batch(first)?;
+    let config = Config::resolve_local()?;
+    let mut output = tokio::io::stdout();
+    let (progress, _) = ReadProgress::channel();
+    let opening_cancel = cancel.child_token();
+    let capture = async {
+        if config.remote_url.is_none() {
+            return Ok(None);
+        }
+        remote_capture(&config, &opening_cancel, &progress, cancel)
+            .await
+            .map(Some)
+    };
+    tokio::pin!(capture);
+    let mut interruption = None;
+    let captured = tokio::select! {
+        biased;
+        result = &mut capture => result,
+        () = cancel.cancelled() => { opening_cancel.cancel(); interruption = Some(Ok(None)); capture.await },
+        command = input.next() => { opening_cancel.cancel(); interruption = Some(command); capture.await },
+    };
+    if let Some(command) = interruption {
+        match captured {
+            Ok(Some((_, lookup))) => lookup.close().await?,
+            Ok(None) => {}
+            Err(error) if cancelled(&error, &opening_cancel) => {}
+            Err(error) => return Err(error),
+        }
+        match command? {
+            None | Some(Request::Close | Request::Cancel) => {
+                return emit(&mut output, Response::Closed).await;
+            }
+            _ => {
+                return Err(invalid(
+                    "only cancel or close may interrupt catalog opening",
+                ));
+            }
+        }
+    }
+    let captured = captured?;
+    let authority = captured
+        .as_ref()
+        .map(|(hydrator, _)| PointerReader::new(Some(hydrator.clone()), None, None));
+    let result = async {
+        let mut batch = first;
+        loop {
+            check_cancelled(cancel)?;
+            if let Some(reader) = &authority {
+                reader.check_read_authority(cancel).await?;
+            }
+            let mut blobs = Vec::with_capacity(batch.len());
+            for (oid, bytes) in batch {
+                let literal = captured.as_ref().map_or(Ok(false), |(_, lookup)| {
+                    lookup.is_literal_blob(&oid, bytes.len() as u64)
+                })?;
+                let content = if literal {
+                    crab_types::pointer_read::ContentKind::Git { oid: oid.clone() }
+                } else {
+                    crab_types::pointer_read::ContentKind::Crab
+                };
+                blobs.push(crab_types::pointer_read::Classification {
+                    oid,
+                    git_size: bytes.len() as u64,
+                    content,
+                });
+            }
+            emit(
+                &mut output,
+                Response::ReadProgress {
+                    query: None,
+                    received_bytes: progress.received_bytes(),
+                },
+            )
+            .await?;
+            emit(
+                &mut output,
+                Response::Classified {
+                    protocol_version: crab_types::pointer_read::VERSION,
+                    remote_url: config.remote_url.clone(),
+                    blobs,
+                },
+            )
+            .await?;
+            batch = match tokio::select! {
+                () = cancel.cancelled() => return Err(CrabError::Cancelled),
+                command = input.next() => command?,
+            } {
+                None | Some(Request::Close | Request::Cancel) => break,
+                Some(Request::Classify { candidates_b64 }) => {
+                    decode_classification_batch(candidates_b64)?
+                }
+                _ => return Err(invalid("catalog classification cannot serve file reads")),
+            };
+        }
+        Ok(())
+    }
+    .await;
+    let close = match captured {
+        Some((_, lookup)) => lookup.close().await.map_err(Into::into),
+        None => Ok(()),
+    };
+    match result.and(close) {
+        Ok(()) => emit(&mut output, Response::Closed).await,
+        Err(error) => emit(&mut output, failure(&error)).await,
+    }
+}
+
+fn decode_classification_batch(batch: Vec<String>) -> Result<Vec<(String, Vec<u8>)>> {
+    if batch.is_empty() || batch.len() > crab_types::pointer_read::MAX_CLASSIFY_CANDIDATES {
+        return Err(invalid("invalid native classification batch size"));
+    }
+    batch
+        .into_iter()
+        .map(|encoded| {
+            let bytes = STANDARD.decode(encoded).map_err(std::io::Error::other)?;
+            if !matches!(crab_git::classify(&bytes), crab_git::PointerKind::Crab(_)) {
+                return Err(invalid(
+                    "catalog classification requires native pointer candidates",
+                ));
+            }
+            let oid = crab_git::pointer_intent::blob_id(&bytes)
+                .map_err(std::io::Error::other)?
+                .to_string();
+            Ok((oid, bytes))
+        })
+        .collect()
+}
+
 async fn serve<R: AsyncBufRead + Unpin, W: AsyncWrite + Unpin>(
     session: &mut Session,
     input: &mut Input<R>,
@@ -150,7 +288,9 @@ async fn serve<R: AsyncBufRead + Unpin, W: AsyncWrite + Unpin>(
             break;
         };
         match command {
-            Request::Open { .. } => return Err(invalid("the reader already owns a pointer")),
+            Request::Open { .. } | Request::Classify { .. } => {
+                return Err(invalid("the reader already owns a pointer"));
+            }
             Request::Close => break,
             // A completed range can race its cancellation command. Its data or
             // failure already acknowledges completion; do not enqueue another reply.
@@ -246,6 +386,7 @@ async fn report_reads(
 }
 
 enum Pointer {
+    Git { oid: String, bytes: Vec<u8> },
     Crab(crab_types::pointer::Pointer),
     Lfs(crab_git::LfsPointer),
 }
@@ -270,19 +411,12 @@ impl Session {
         cancel: &CancellationToken,
         read_progress: ReadProgress,
     ) -> Result<Self> {
-        if bytes.len() > crab_git::MAX_LFS_POINTER_SIZE {
-            return Err(invalid("pointer exceeds its size limit"));
-        }
-        let first = bytes
-            .split(|&byte| byte == b'\n')
-            .next()
-            .unwrap_or_default();
-        let crab =
-            std::str::from_utf8(first).is_ok_and(crab_types::pointer::is_supported_version_line);
-        let pointer = if crab {
-            Pointer::Crab(crab_types::pointer::Pointer::parse(bytes)?)
-        } else {
-            Pointer::Lfs(crab_git::LfsPointer::parse(bytes)?)
+        let pointer = match crab_git::classify(bytes) {
+            crab_git::PointerKind::Crab(pointer) => Pointer::Crab(pointer),
+            crab_git::PointerKind::Lfs(pointer) => Pointer::Lfs(pointer),
+            crab_git::PointerKind::NotAPointer => {
+                return Err(invalid("reader open requires a complete pointer candidate"));
+            }
         };
         if matches!(&pointer, Pointer::Lfs(pointer) if !pointer.extensions.is_empty()) {
             return Err(invalid("LFS extensions require a smudge implementation"));
@@ -296,27 +430,65 @@ impl Session {
                 .await
                 .map_err(std::io::Error::other)??;
         let local = PointerReader::new(None, Some(staging.clone()), Some(storage.clone()));
-        let pin = match &pointer {
-            Pointer::Crab(pointer) => local.pin_file_with_cancel(pointer, cancel).await?,
-            _ => None,
-        };
-        Ok(Self {
+        let mut session = Self {
             pointer,
             config,
             local,
             staging,
             storage,
-            pin,
+            pin: None,
             proofs: LfsReadCache::default(),
             remote: None,
             lookup: None,
             read_progress,
             origin_stop: cancel.clone(),
-        })
+        };
+        // A native-looking Git report must be classified before exposing its
+        // declared payload size or consulting a coincidentally matching recipe.
+        let result = async {
+            if matches!(session.pointer, Pointer::Crab(_)) && session.config.remote_url.is_some() {
+                session.ensure_remote(cancel).await?;
+                let oid = crab_git::pointer_intent::blob_id(bytes)
+                    .map_err(std::io::Error::other)?
+                    .to_string();
+                let reader = session
+                    .remote
+                    .as_ref()
+                    .ok_or_else(|| invalid("missing captured reader"))?;
+                if reader.is_literal_blob(&oid, bytes.len() as u64)? {
+                    session.pointer = Pointer::Git {
+                        oid,
+                        bytes: bytes.to_vec(),
+                    };
+                }
+            }
+            if let Pointer::Crab(pointer) = &session.pointer {
+                session.pin = session.local.pin_file_with_cancel(pointer, cancel).await?;
+            }
+            Ok(())
+        }
+        .await;
+        if let Err(error) = result {
+            if let Err(cleanup) = session.close().await {
+                tracing::warn!(%cleanup, "failed pointer classification capture cleanup");
+            }
+            return Err(error);
+        }
+        Ok(session)
+    }
+
+    fn content_kind(&self) -> crab_types::pointer_read::ContentKind {
+        use crab_types::pointer_read::ContentKind;
+        match &self.pointer {
+            Pointer::Git { oid, .. } => ContentKind::Git { oid: oid.clone() },
+            Pointer::Crab(_) => ContentKind::Crab,
+            Pointer::Lfs(_) => ContentKind::Lfs,
+        }
     }
 
     fn size(&self) -> u64 {
         match &self.pointer {
+            Pointer::Git { bytes, .. } => bytes.len() as u64,
             Pointer::Crab(pointer) => pointer.size,
             Pointer::Lfs(pointer) => pointer.size,
         }
@@ -351,8 +523,10 @@ impl Session {
                 }
                 let pointer = match &self.pointer {
                     Pointer::Crab(pointer) => pointer.clone(),
-                    Pointer::Lfs(_) => {
-                        return Err(invalid("Git LFS objects do not have Crab chunk recipes"));
+                    Pointer::Lfs(_) | Pointer::Git { .. } => {
+                        return Err(invalid(
+                            "ordinary Git and Git LFS objects do not have Crab chunk recipes",
+                        ));
                     }
                 };
                 let page = if self.pin.is_some() {
@@ -370,7 +544,7 @@ impl Session {
                 check_cancelled(cancel)?;
                 Ok(Response::Chunks { page: page.into() })
             }
-            Request::Open { .. } | Request::Cancel | Request::Close => {
+            Request::Open { .. } | Request::Classify { .. } | Request::Cancel | Request::Close => {
                 Err(invalid("reader control command cannot be queried"))
             }
         }
@@ -422,6 +596,12 @@ impl Session {
         session: &LfsReadSession,
     ) -> Result<Vec<u8>> {
         match &self.pointer {
+            Pointer::Git { bytes, .. } => {
+                if let Some(reader) = &self.remote {
+                    reader.check_read_authority(cancel).await?;
+                }
+                return Ok(bytes[range.start as usize..range.end as usize].to_vec());
+            }
             Pointer::Crab(pointer) if self.pin.is_some() => {
                 return Ok(self
                     .local
@@ -452,6 +632,12 @@ impl Session {
             .as_ref()
             .ok_or_else(|| invalid("missing captured reader"))?;
         let bytes = match &self.pointer {
+            Pointer::Git { bytes, .. } => {
+                if let Some(reader) = &self.remote {
+                    reader.check_read_authority(cancel).await?;
+                }
+                return Ok(bytes[range.start as usize..range.end as usize].to_vec());
+            }
             Pointer::Crab(pointer) => reader.read_range(pointer, range, cancel).await?,
             Pointer::Lfs(pointer) => {
                 reader
@@ -618,6 +804,12 @@ async fn remote_capture(
     .await?;
     let catalog = view.pointer_catalog_lookup(&shared, maximum)?;
     let lookup = SharedFileIndexLookup::for_pointer_catalog(shared, catalog);
+    if let Err(error) = lookup.capture_literal_blobs().await {
+        if let Err(cleanup) = lookup.close().await {
+            tracing::warn!(%cleanup, "failed native literal capture cleanup");
+        }
+        return Err(error.into());
+    }
     Ok((
         Arc::new(hydrator.with_file_index_lookup(lookup.clone())),
         lookup,
@@ -628,5 +820,32 @@ fn invalid(message: &str) -> CrabError {
     CrabError::Configuration {
         key: message.into(),
         origin: "desktop pointer read".into(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn classification_request_is_bounded_before_opening_a_provider() {
+        let bytes = crab_types::pointer::Pointer {
+            file_hash: [5; 32],
+            size: u64::MAX,
+            shard_hint: None,
+        }
+        .serialize();
+        assert!(decode_classification_batch(vec![STANDARD.encode(&bytes)]).is_ok());
+        assert!(decode_classification_batch(Vec::new()).is_err());
+        assert!(
+            decode_classification_batch(vec![
+                STANDARD.encode(&bytes);
+                crab_types::pointer_read::MAX_CLASSIFY_CANDIDATES + 1
+            ])
+            .is_err()
+        );
+        let mut oversized = bytes;
+        oversized.resize(crab_git::MAX_LFS_POINTER_SIZE, b'\n');
+        assert!(decode_classification_batch(vec![STANDARD.encode(oversized)]).is_err());
     }
 }

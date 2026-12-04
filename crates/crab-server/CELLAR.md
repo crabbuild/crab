@@ -138,6 +138,12 @@ configuration.
 - Azure authentication is limited to Cellar 0.1.2's supported credential
   families and public-cloud restrictions.
 
+Production startup opens separate native storage transports for ordinary work
+and node heartbeats. Cloning a `Bucket` shares its HTTP pool; it does not isolate
+lease renewals from ownership and replica traffic. Both clients bind to the same
+provider, region and root, with a distinct heartbeat application tag. This does
+not extend the lease TTL or relax fencing when storage is unavailable.
+
 ### Replication and paged replicas
 
 Replication uses 32 MiB multipart parts. The pinned LTX client uploads parts
@@ -247,12 +253,16 @@ Current repository grants still belong to the catalog.
 - HTTP admission resolves those grants before repository access. It checks the
   configured issuer and the stable repository UUID.
 - Authority never comes from the routing snapshot.
-- Git publication and LFS upload refresh grants at their late authorization
-  checkpoints.
-- This is not a native membership migration or atomic authority fencing.
-- Git-token format 2 adds the stable UUID. Previous tokens need revocation and
-  reissue, plus coordinated replica deployment.
-- Sessions and canonical Cell schemas are unchanged.
+- Git publication and LFS upload refresh catalog grants at their late
+  authorization checkpoints while reusing the admitted credential.
+- Fresh requests check the active Git child and identity marker. Acknowledged
+  local Git revocation invalidates retained principals. This boundary leaves
+  already-admitted work, atomic cross-replica fencing, and uncertain or cancelled
+  revocations outside the local acknowledgement guarantee.
+- Static session format 2, identity marker format 2 and Git-token format 3
+  require coordinated writer shutdown and explicit
+  [source preparation](docs/sign-in.md#account-security-audit-preparation).
+  Serving requires current formats.
 
 `cells register-accounts --identities-file` creates stable IDs for explicit
 qualified private accounts. It does not require or invent a public profile.
@@ -261,6 +271,49 @@ permissions. It is an identity foundation for assignment, participant and owner
 models. Existing assignments convert through
 [assignment preparation](#assignment-preparation). It is not a native grant
 cutover.
+
+### Account security event persistence
+
+Private Directory preparation installs the independent security-audit module;
+ordinary reads/appends never install schema. Permanent event IDs and canonical
+body digests deduplicate append independently of expiring transport receipts.
+Sequence allocation and event/receipt persistence share the native transaction.
+The envelope identifies account, identity-session, session, personal-token or
+S3-key, Flow, SCIM User or repository deploy-token authority. Each source owns
+its delta revisions independently of recording order. Exports bind filters and a captured recorded-sequence bound.
+AccountV3, MarkerV2 and per-credential primary CASes retain bounded deltas until
+exact event-ID/digest/nonzero-sequence acknowledgement is conditionally cleared.
+SCIM snapshot format 2 similarly owns one pending desired-deletion delta per User;
+its metadata-only ACK leaves provisioning/resource counters and work unchanged.
+Every undeleted User reserves the future deletion bytes/version, including inactive
+Users. Explicit stopped-writer `provisioning prepare` converts format 1 preserving
+all captured consent/work/evidence with empty audit slots; no serving fallback or
+historical event is synthesized. Same-UUID recreation waits for exact prior ACK.
+Reserved negative capacity lets account/session/credential fences commit without
+a live Directory. PAT/S3 primaries own lifecycle; their generation-bound 50-entry
+indexes own only reservations/discovery, and terminal primaries remain permanent.
+
+After stopping old writers and backing up the whole root plus external keys,
+run `cells prepare-security-audit`, `accounts prepare-security-audit`, then
+`accounts prepare-credentials` for durable PAT/S3 features. Bounded preparation
+alone decodes legacy records, preserves authority and creates no historical
+events. Credential preparation pins the persistent state key and stops on
+ambiguous unindexed material or valid inventory overflow. Serving has no legacy
+fallback. These owners cover account operator/managed changes, session/Git
+issuance and fences, verified provider logout and PAT/S3 issue/revoke. Fresh
+PAT/S3 provider, process and restore qualification remains open. See
+[account security audit preparation](docs/sign-in.md#account-security-audit-preparation).
+
+Repository deploy-token ledger format 2 owns its issue/revoke outbox in the same
+native transaction. Its 64 outbox-plus-grant slots, source-revision headroom and
+128 KiB serialized reservation protect every retained grant's future revoke.
+Native event-ID/digest acknowledgement changes delivery only. Explicit private
+`cells prepare-deploy-audit --repository UUID` preserves old ledger authority
+without historical events; ordinary reads/mutations require the prepared format.
+The server's shared audit coordinator reserves one of 16 source visits for native
+repository delivery, includes catalog-deleted/personal-fork tombstones, and runs
+with authentication disabled. Physical Cell purge and fleet sweep latency remain
+unqualified; restore-window expiry alone does not authorize source deletion.
 
 ## Organization authority
 
@@ -306,6 +359,9 @@ profile settings.
 - Team commands also permit recovery of actor-bound terminal decisions after
   revocation. Such a recovery returns only an already-known target UUID or a
   rejection code. Privileged content and grants cannot use that exception.
+- A trusted catalog worker can settle a prepared membership edit from its exact
+  durable receipt after the edit has revoked the original owner's authority.
+  The ordinary member command checks current owner authority before replay.
 - Member and invitation pages seek indexed UUIDs with limits 1–50. Their
   cursors bind the organization and revision.
 - Public profile enrichment is bounded. A current organization permission check
@@ -317,7 +373,8 @@ Owners edit and remove active memberships.
 
 - The final owner cannot be removed or demoted.
 - Removed memberships keep their versions.
-- A new membership is created only by accepting a versioned invitation.
+- Manual enrollment requires accepting a versioned invitation. Managed enrollment
+  requires an explicit enrollment policy for a linked SCIM group.
 
 Invitation rules:
 
@@ -332,7 +389,8 @@ Invitation rules:
 - A role change while the sender remains a member leaves their pending offers
   active.
 - Acceptance commits the offer state, membership version and audit event
-  atomically.
+  atomically. The member can recover the exact acceptance reply while they
+  remain a current member.
 - Reads do not mutate expired offers.
 - A closed offer cannot regrant access after removal. It cannot show current
   organization metadata to a former member. Its recipient can still see the
@@ -375,7 +433,10 @@ submission outcomes.
 
 Fresh private organization bootstrap installs teams atomically. An unprepared
 Cell on the current organization schema needs `cells prepare-organization-teams`.
-See [Preparation](#preparation).
+Fresh member changes and invitation acceptance require team readiness. Then
+[membership-source preparation](#membership-source-preparation) gates new
+membership, invitation and team effects. Organization and member metadata
+reads remain available.
 
 Visibility and management:
 
@@ -442,6 +503,78 @@ Mentions: repository administrators and organization owners can bind explicit
 aliases for closed teams. The private Organization mention read checks sender
 access, team visibility and current membership epochs.
 
+### Membership source preparation
+
+The native source owner is `cells/organization/membership/`. It records manual
+membership at the current incarnation, managed group generations, and explicit
+human removal holds. Projection decisions cover at most 50 actors from bounded
+source and raw-roster pages; a provider roster contains at most 1,000 accounts.
+Permanent receipts bind the captured input and entire frozen decision. Managed
+retirement removes organization membership only after its last effective source
+ends; manual members and owners survive. Explicit human removal holds block
+automatic re-enrollment, including through a new group generation. Eligible
+re-enrollment creates a fresh incarnation without restoring archived grants,
+forks or old team edges.
+
+Fresh bootstrap prepares sources. Existing schema-3 organizations keep their UUID
+and require explicit preparation after team preparation. Stop old writers and
+coordinate all peers; native preparation alone does not prepare the issuer's old
+SCIM pending intents or authorize a managed-enrollment rollout.
+
+```sh
+crab-server --config server.toml cells organization-membership-status \
+  --organization ORGANIZATION_UUID --actor CURRENT_OWNER_ACTOR_UUID
+crab-server --config server.toml cells prepare-organization-membership \
+  --organization ORGANIZATION_UUID --actor CURRENT_OWNER_ACTOR_UUID
+```
+
+The private mTLS `GET /internal/organizations/{id}/membership?actor=OWNER_UUID`
+returns `{native, admitted}`. `native.state` is `missing`, `building` or `ready`.
+The corresponding POST takes `{actor, step:{action:"begin"}}` or
+`{actor, step:{action:"step", version}}`. The CLI resumes versioned frames of eight.
+Backfill preserves active manual incarnations, inactive human removal versions,
+and old sync-only bindings, including terminal history for deleted bound teams.
+Serving never installs these relations implicitly.
+
+`server/organization_membership/` holds the organization policy lease through
+readiness, exact pending recovery and new work. Preparation alone may backfill
+beside an existing frozen human departure/rejoin. Its last frame keeps that lease
+through native Ready, canonical human recovery and catalog Finish. `admitted:true`
+requires both native Ready and no pending journal; Ready alone is not success.
+
+`catalog/membership_changes/` atomically checkpoints each managed decision with
+only its actual active-to-inactive direct-grant and personal-fork edits. Native
+Finalize is the membership authority commit; prepared, unacknowledged work can
+retain old read access. After Finalize, current membership/epoch checks deny
+membership-derived access even if Finish stalls. Exact completed replay returns native progress without
+editing newer grants or producing another audit. Provisioning access events and
+fork tombstones retain a typed source, never a fabricated human or operator.
+
+The canonical issuer state is `auth/scim/issuer/`: one strict snapshot contains
+users, groups, immutable captured work, negative demands and fair scheduler
+cursors. Group desired ETags remain distinct from applied projection revisions.
+Account deactivation fences credentials before slow target reconciliation; user
+completion waits for every captured target's native/catalog terminal proof.
+The worker uses stored evidence without provider reads. Discovery is lazy;
+restart with an unavailable IdP remains an operations qualification gate.
+
+Stop old peers before `crab-server --config server.toml provisioning prepare`.
+The private mTLS `/internal/provisioning` path alone decodes old issuer documents,
+retains immutable original-byte references, and advances bounded preparation.
+Unprovable old consent remains manual review; explicit exact-digest sealing records
+no execution. Serving never fills missing original owner stamps from current state.
+
+Member-role, Team and invitation-acceptance edits use the same catalog journal
+before native authority changes and Finish afterward. Permanent native request
+receipts (or the exact versioned invitation) recover lost responses; a transport
+receipt's expiry is not recovery authority. Deciding an expired pending invitation
+closes its stored version as cancelled and records one system expiry event before
+Finish; a clock rollback cannot reopen the original acceptance. Captured catalog versions prevent an
+older source Prepare from committing across these authority edits.
+
+The 72 affected native/HTTP checks and isolated RustFS Auth/Catalog/issuer
+component check passed. Coordinated Kubernetes and IdP-outage qualification remain open.
+
 ### Repository team grants
 
 Repository team grants are catalog-owned, next to the organization binding.
@@ -464,9 +597,8 @@ Repository grants stay catalog-owned. The access list now includes exact OIDC
 
 - The existing CAS and immutable audit outbox cover both kinds of grant.
 - Empty groups add no terms to existing membership digests.
-- Directory, Organization and Repository Cell schemas are unchanged.
-- There is no group-to-organization membership synchronization and no grant
-  cutover.
+- OIDC claim grants and [SCIM group enrollment](#membership-source-preparation)
+  use separate authority. OIDC claims only affect repository access.
 
 Sessions and claims:
 
@@ -492,10 +624,26 @@ Upgrade rules:
 - No Rust dependency or lockfile change, and no new auth environment or config
   option, was introduced.
 
-See README's SSO setup and its explicit revocation and authority limits.
+See [SSO and repository access](docs/sign-in.md#sso-and-repository-access)
+for setup and revocation limits.
 Evidence for this feature is in [Verification](#verification).
 
 ## Repository collaboration
+
+### Browser file command persistence
+
+`cells/repository/file_commands/` retains compact permanent reservations in the
+existing native KV owner. Operations 487–489 provide explicit readiness/preparation,
+reserve/read and one-way intended-ref freezing; discussion-index preparation is
+independent. Canonical input digests bind qualified actors and catalog-relative
+placement, with first sanitized Git author/time. Metadata stays below 128 KiB;
+content bytes never enter Cell envelopes. No application Applied flag exists:
+`v2/plans` intent/terminal records and committed transaction markers remain the
+only publication proof, retained through the existing repository-GC boundary.
+An attempted plan with absent/unreadable commitment stays uncertain, not rejected.
+New Cells initialize ready; existing Cells require stopped-writer private
+`cells prepare-file-commands`, full-root/external backups and coordinated UI refresh.
+See [browser file command recovery](docs/repository-apis.md#browser-file-command-recovery).
 
 ### Notification outbox and inbox
 
@@ -1562,6 +1710,11 @@ domain data.
 | `cells prepare-projection-state` | Git browse projection | Format 2, batches of 256 keys | Discards and repopulates the derived projection. |
 | `cells assignment-inventory`, `cells migrate-assignments`, then `cells rebuild-search` | Repository assignments | Assignment format 2 | Needs an operator mapping file. See [Assignment preparation](#assignment-preparation). |
 | `cells rebuild-search --owner OWNER --name REPO` | Derived discussion index | Formats 2 to 18 | See the next table. |
+| `cells prepare-file-commands` | Browser file command ledger | | See [Browser file command persistence](#browser-file-command-persistence). |
+| `cells prepare-release-assets` | Release asset request ledger | | See [Release asset recovery](docs/repository-apis.md#recover-uploads-and-prepare-existing-release-asset-ledgers). |
+| `cells prepare-organization-membership` | Organization membership sources | Frames of eight | Prepare teams first. See [Membership source preparation](#membership-source-preparation). |
+| `cells prepare-security-audit` | Directory security audit sink | | See [Account security event persistence](#account-security-event-persistence). |
+| `cells prepare-deploy-audit` | Repository deploy-token ledger with security event delivery | Format 2 | Scope to the repository UUID. |
 
 Discussion index formats prepared by `cells rebuild-search`:
 
@@ -2164,6 +2317,22 @@ Cellar owns routing, leases, activation, replication, recovery and eviction.
 
 A node verifies every repository Cell before it serves public traffic. See
 [Startup verification](#startup-verification).
+
+### Native domain liveness
+
+Private `/healthz` uses captured Cellar `HostServices::is_closed`, shared with the
+native metrics owner. It performs no storage/readiness probes. Admission closure
+can be temporary and does not establish domain failure. An unexpected closed
+domain or generic error cancellation is unhealthy; accepted Preserve/Handoff
+requests remain live only while the actual domain stays open. Signal-registration
+errors propagate instead of claiming a graceful stop.
+
+`healthcheck --liveness` and the chart's exec liveness probe observe this state.
+Startup/readiness and termination grace remain unchanged. Public SDK-domain tests
+can demonstrate health failure while entered blocking work delays join; this does
+not establish exact-candidate held-work, partition/fencing, or a 120-second recovery bound.
+Cellar driver cleanup before domain closure and process runtime drop with entered
+blocking work remain outside that domain-only observation.
 
 ### Stop: Preserve or Handoff
 

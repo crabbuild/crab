@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 #[tokio::test]
 async fn authors_use_current_public_profiles_without_exposing_private_keys_or_changing_source() {
     let h = Harness::new_unprepared(false).await;
-    let alice = h.login().await;
+    let alice = h.login_with_pending_account_audit().await;
     let root = "/api/repos/team/private/issues";
     // Seed historical canonical data independently of the response enrichment.
     use crate::cells::repository::{CreateIssue, CreateIssueInput, GetIssue, RepositoryAuthor};
@@ -47,6 +47,7 @@ async fn authors_use_current_public_profiles_without_exposing_private_keys_or_ch
         );
     }
     h.initialize_directory().await;
+    h.drain_account_audit().await;
     assert_eq!(
         h.json(&format!("{root}/1"), &alice).await["author"],
         json!({"name":"Alice","profile":null})

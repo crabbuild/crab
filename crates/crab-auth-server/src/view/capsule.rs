@@ -73,6 +73,7 @@ pub(super) async fn publish(
     store: &Store,
     filtered_git: &Path,
     crab_objects: ViewCrabObjects,
+    literals: BTreeMap<String, u64>,
 ) -> Result<()> {
     let router = view_store_layout(store, repo_prefix);
     let refs = list_view_refs(filtered_git)?;
@@ -81,7 +82,21 @@ pub(super) async fn publish(
     let base = crab_write::capsule_protocol::initialize(&router, &repository_id, &head).await?;
 
     let uploaded_crab = upload_view_crab_objects(store, &router, crab_objects).await?;
-    let scan = scan_reachable_pointers(filtered_git)?;
+    let mut scan = scan_reachable_pointers(filtered_git)?;
+    // Only exact, actually exported bodies may become view-local literal rows.
+    if literals
+        .iter()
+        .any(|(oid, size)| scan.native_blobs.get(oid).map(|(actual, _)| actual) != Some(size))
+    {
+        return Err(AuthServerError::invalid(
+            "view literal is absent from verified filtered Git",
+        ));
+    }
+    scan.select_literals(&literals)?;
+    let mut catalog = uploaded_crab.catalog().clone();
+    for (oid, size) in literals {
+        catalog.insert_literal(oid, size)?;
+    }
     copy_lfs_objects(store.clone(), source_repo, repo_prefix, &scan.lfs_pointers).await?;
     verify_crab_pointers_backed_by_uploaded_view(
         store,
@@ -185,10 +200,10 @@ pub(super) async fn publish(
                 CapsuleSectionKind::VisibilityDelta,
                 visibility.encode()?,
             )];
-            if !uploaded_crab.catalog().is_empty() {
+            if !catalog.is_empty() {
                 sections.push(CapsuleSection::new(
                     CapsuleSectionKind::CatalogDelta,
-                    uploaded_crab.catalog().encode_delta()?,
+                    catalog.encode_delta()?,
                 ));
             }
             let capsule = Capsule::build(&transaction, packs, sections)?;

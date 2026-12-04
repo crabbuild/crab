@@ -311,6 +311,7 @@ test.beforeEach(async ({ page }) => {
     }
     if (url.pathname.endsWith("/uploads")) {
       const body = route.request().postDataJSON() as {
+        request_id: string;
         branch: string;
         expected_head: string;
         files: { path_hex: string; content_base64: string }[];
@@ -318,6 +319,7 @@ test.beforeEach(async ({ page }) => {
       };
       expect(route.request().method()).toBe("POST");
       expect(body).toEqual({
+        request_id: expect.any(String),
         branch: "refs/heads/main",
         expected_head: oid,
         files: [
@@ -337,6 +339,8 @@ test.beforeEach(async ({ page }) => {
       return route.fulfill({
         status: 201,
         json: {
+          request_id: body.request_id,
+          repository_id: "00000000-0000-4000-8000-000000000099",
           branch: "refs/heads/main",
           commit: currentHead,
           paths_hex: body.files.map((file) => file.path_hex),
@@ -345,6 +349,7 @@ test.beforeEach(async ({ page }) => {
     }
     if (url.pathname.endsWith("/contents")) {
       const body = route.request().postDataJSON() as {
+        request_id: string;
         branch: string;
         expected_head: string;
         new_branch?: string;
@@ -357,6 +362,7 @@ test.beforeEach(async ({ page }) => {
       if (body.new_branch) {
         expect(method).toBe("PATCH");
         expect(body).toEqual({
+          request_id: expect.any(String),
           branch: "refs/heads/main",
           expected_head: oid,
           new_branch: "docs/readme-review",
@@ -370,6 +376,8 @@ test.beforeEach(async ({ page }) => {
         return route.fulfill({
           status: 200,
           json: {
+            request_id: body.request_id,
+            repository_id: "00000000-0000-4000-8000-000000000099",
             branch: createdBranch,
             commit: createdBranchHead,
             path_hex: body.path_hex,
@@ -378,6 +386,7 @@ test.beforeEach(async ({ page }) => {
       }
       if (method === "POST") {
         expect(body).toEqual({
+          request_id: expect.any(String),
           branch: "refs/heads/main",
           expected_head: oid,
           path_hex: pathHex("NEW.md"),
@@ -387,6 +396,7 @@ test.beforeEach(async ({ page }) => {
         created = true;
       } else if (method === "PATCH") {
         expect(body).toEqual({
+          request_id: expect.any(String),
           branch: "refs/heads/main",
           expected_head: oid,
           expected_blob: oid,
@@ -400,6 +410,7 @@ test.beforeEach(async ({ page }) => {
       } else {
         expect(method).toBe("DELETE");
         expect(body).toEqual({
+          request_id: expect.any(String),
           branch: "refs/heads/main",
           expected_head: "e".repeat(40),
           expected_blob: "f".repeat(40),
@@ -412,6 +423,8 @@ test.beforeEach(async ({ page }) => {
       return route.fulfill({
         status: method === "POST" ? 201 : 200,
         json: {
+          request_id: body.request_id,
+          repository_id: "00000000-0000-4000-8000-000000000099",
           branch: "refs/heads/main",
           commit: currentHead,
           path_hex: body.path_hex,
@@ -842,7 +855,6 @@ test("GitHub paths retain file context, pin permalinks, and restore browser hist
     "Pull requests",
     "Projects",
     "Activity",
-    "Security",
     "Settings",
   ]);
   await expect(
@@ -3666,6 +3678,7 @@ test("inline file creation keeps editor settings and drafts through preview and 
     async (route) => {
       if (route.request().method() !== "POST") return route.fallback();
       expect(route.request().postDataJSON()).toEqual({
+        request_id: expect.any(String),
         branch: "refs/heads/main",
         expected_head: oid,
         path_hex: pathHex("src/guide.md"),
@@ -4657,11 +4670,127 @@ test("repository settings create, edit, and delete branch protection rules", asy
   await expectNoAccessibilityViolations(page);
 });
 
+test("branch protection retains an edited proposal and never rebases an uncertain replacement", async ({
+  page,
+}) => {
+  let writes = 0;
+  await page.route(
+    (url) => url.pathname.endsWith("/settings/branch-protections"),
+    async (route) => {
+      writes += 1;
+      expect(route.request().postDataJSON()).toEqual({
+        expected_version: 0,
+        rules: [
+          { branch: "main", required_approvals: 0, required_checks: ["build"] },
+        ],
+      });
+      await route.abort("failed");
+    },
+  );
+
+  await page.goto("/team/project/settings/branches");
+  await page
+    .getByRole("button", { name: "Add branch protection rule" })
+    .click();
+  await page.getByLabel("Branch name").fill("main");
+  await page.getByLabel("Required status checks").fill("build");
+  await page.reload();
+  await expect(page.getByLabel("Branch name")).toHaveValue("main");
+  await expect(page.getByLabel("Required status checks")).toHaveValue("build");
+  expect(writes).toBe(0);
+
+  await page.getByRole("button", { name: "Save changes", exact: true }).click();
+  await expect(
+    page.getByText("Branch protection outcome unknown"),
+  ).toBeVisible();
+  await page.reload();
+  await expect(
+    page.getByText("Branch protection outcome unknown"),
+  ).toBeVisible();
+  await expect(page.getByLabel("Branch name")).toHaveValue("main");
+  await expect(
+    page.getByRole("button", { name: "Save changes", exact: true }),
+  ).toBeDisabled();
+  expect(writes).toBe(1);
+
+  await page.route(
+    (url) => url.pathname === "/api/repos",
+    (route) => route.fulfill({ json: { repositories: [] } }),
+  );
+  await page.reload();
+  const recovery = page.getByRole("region", {
+    name: "Saved branch protection proposals",
+  });
+  const exportLink = recovery.getByRole("link", { name: "Export proposal" });
+  const exported = await exportLink.getAttribute("href");
+  expect(
+    JSON.parse(decodeURIComponent(exported!.split(",", 2)[1])).submitted,
+  ).toEqual({
+    expected_version: 0,
+    rules: [
+      { branch: "main", required_approvals: 0, required_checks: ["build"] },
+    ],
+  });
+  expect(writes).toBe(1);
+});
+
+test("branch protection refuses a saved edit after ownership changes at the same version", async ({
+  page,
+}) => {
+  let organization = "00000000-0000-4000-8000-000000000001";
+  let writes = 0;
+  await page.route(
+    (url) => url.pathname === "/api/repos",
+    (route) =>
+      route.fulfill({
+        json: {
+          repositories: [
+            {
+              id: "00000000-0000-4000-8000-000000000099",
+              owner: "team",
+              name: "project",
+              organization_id: organization,
+              can_admin: true,
+              access: "write",
+              protection_version: 0,
+              protected_branches: [
+                { branch: "main", required_approvals: 0, required_checks: [] },
+              ],
+            },
+          ],
+        },
+      }),
+  );
+  page.on("request", (request) => {
+    if (
+      new URL(request.url()).pathname.endsWith("/settings/branch-protections")
+    )
+      writes += 1;
+  });
+
+  await page.goto("/team/project/settings/branches");
+  await page.getByRole("button", { name: "Edit main" }).click();
+  await page.getByLabel("Required status checks").fill("original/team-check");
+  organization = "00000000-0000-4000-8000-000000000002";
+  await page.reload();
+  await expect(
+    page.getByText("Branch protection target changed"),
+  ).toBeVisible();
+  await expect(page.getByLabel("Required status checks")).toHaveValue(
+    "original/team-check",
+  );
+  await expect(
+    page.getByRole("button", { name: "Save changes", exact: true }),
+  ).toBeDisabled();
+  expect(writes).toBe(0);
+});
+
 test("repository settings manage members with a revisioned CSRF-protected replacement", async ({
   page,
 }) => {
   let revision = 42;
   let conflictNext = false;
+  let loseReply = false;
   let members = [
     { subject: "alice-id", name: "Alice", access: "admin" },
     { subject: "bob-id", name: "Bob", access: "read" },
@@ -4735,6 +4864,7 @@ test("repository settings manage members with a revisioned CSRF-protected replac
       expect(update.expected_revision).toBe(revision);
       revision += 1;
       members = update.members;
+      if (loseReply) return route.abort("failed");
       return route.fulfill({
         json: {
           revision,
@@ -4804,6 +4934,8 @@ test("repository settings manage members with a revisioned CSRF-protected replac
   form = page.locator(".member-form");
   await form.getByLabel("Display name").fill("Charles draft");
   await form.getByRole("button", { name: "Save member" }).click();
+  await page.reload();
+  await expect(page.getByText("Charles draft", { exact: true })).toBeVisible();
   conflictNext = true;
   await page.getByRole("button", { name: "Save access" }).click();
   await expect(page.getByRole("alert")).toContainText(
@@ -4812,6 +4944,16 @@ test("repository settings manage members with a revisioned CSRF-protected replac
   await expect(page.getByText("Charles draft", { exact: true })).toBeVisible();
 
   await page.getByRole("button", { name: "Reload members" }).click();
+  await expect(
+    page.getByText("Original revision 44 · current revision 45."),
+  ).toBeVisible();
+  await expect(page.getByText("Charles draft", { exact: true })).toBeVisible();
+  await expect(
+    page.getByRole("button", { name: "Save access" }),
+  ).toBeDisabled();
+  await page
+    .getByRole("button", { name: "Discard membership proposal" })
+    .click();
   await expect(page.getByText("Remote change", { exact: true })).toBeVisible();
   await expect(page.getByText("Charles draft", { exact: true })).toHaveCount(0);
 
@@ -4824,6 +4966,31 @@ test("repository settings manage members with a revisioned CSRF-protected replac
   await expect(page.getByRole("alert")).toContainText(
     "At least one administrator is required.",
   );
+  await page
+    .getByRole("button", { name: "Discard membership proposal" })
+    .click();
+  await page.getByRole("button", { name: "Edit Remote change" }).click();
+  form = page.locator(".member-form");
+  await form.getByLabel("Display name").fill("Committed without reply");
+  await form.getByRole("button", { name: "Save member" }).click();
+  loseReply = true;
+  await page.getByRole("button", { name: "Save access" }).click();
+  await expect(page.getByRole("alert")).toBeVisible();
+  await page.reload();
+  await expect(
+    page.getByText("Original revision 45 · current revision 46."),
+  ).toBeVisible();
+  await expect(
+    page.getByRole("button", { name: "Save access" }),
+  ).toBeDisabled();
+  const href = await page
+    .getByRole("region", { name: "Saved membership proposals" })
+    .getByRole("link", { name: "Export proposal" })
+    .getAttribute("href");
+  const proposal = JSON.parse(decodeURIComponent(href!.split(",")[1]));
+  expect(proposal.update).toEqual(updates[4]);
+  expect(proposal.submitted).toBe(true);
+  expect(updates).toHaveLength(5);
 
   await selectTheme(page, "dark");
   await page.setViewportSize({ width: 390, height: 800 });
@@ -5480,3 +5647,556 @@ test("directory downloads show logical sizes and storage badges at the displayed
   expect(await readFile((await download.path())!, "utf8")).toBe(payload);
   expect(reads).toBe(1);
 });
+
+test("repository reads discard the previous account's permissions when the session changes", async ({
+  page,
+}) => {
+  let subject = "alice";
+  let catalogReads = 0;
+  await page.route("**/api/session", (route) =>
+    route.fulfill({
+      json: {
+        authenticated: true,
+        mode: "oidc",
+        csrf: "account-csrf",
+        user: { issuer: "https://identity.example", subject, name: subject },
+      },
+    }),
+  );
+  await page.route(
+    (url) => url.pathname === "/api/repos",
+    (route) => {
+      catalogReads += 1;
+      return route.fulfill({
+        json: {
+          repositories: [
+            {
+              id: "00000000-0000-4000-8000-000000000099",
+              owner: "team",
+              name: "project",
+              description:
+                subject === "alice"
+                  ? "Alice private repository view"
+                  : "Bob repository view",
+              access: subject === "alice" ? "write" : "read",
+              can_admin: subject === "alice",
+              archive_version: 0,
+              archived: false,
+              protection_version: 0,
+              protected_branches: [],
+            },
+          ],
+        },
+      });
+    },
+  );
+  await page.goto("/team/project");
+  await expect(
+    page.getByText("Alice private repository view", { exact: true }),
+  ).toBeVisible();
+  await expect(
+    page.getByRole("button", { name: "Edit repository details", exact: true }),
+  ).toBeVisible();
+  const before = catalogReads;
+  subject = "bob";
+  await page.evaluate(() =>
+    window.dispatchEvent(new Event("crab-session-expired")),
+  );
+  await expect(
+    page.getByText("Bob repository view", { exact: true }),
+  ).toBeVisible();
+  await expect(
+    page.getByText("Alice private repository view", { exact: true }),
+  ).toHaveCount(0);
+  expect(catalogReads).toBeGreaterThan(before);
+  await expect(
+    page.getByRole("button", { name: "Edit repository details", exact: true }),
+  ).toHaveCount(0);
+});
+
+test("a delayed branch creation cannot navigate a surviving repository view after leaving and returning", async ({
+  page,
+}) => {
+  let finish = () => {};
+  let effects = 0;
+  let completed = false;
+  await page.route("**/api/repos/team/project/branches?", async (route) => {
+    if (route.request().method() !== "POST") return route.fallback();
+    const body = route.request().postDataJSON();
+    effects += 1;
+    await new Promise<void>((resolve) => {
+      finish = resolve;
+    });
+    await route.fulfill({
+      json: { branch: `refs/heads/${body.name}`, commit: oid },
+    });
+    completed = true;
+  });
+  await page.goto("/team/project");
+  await page.getByRole("button", { name: /^Switch branches or tags/ }).click();
+  const dialog = page.getByRole("dialog", {
+    name: "Switch branches/tags",
+    exact: true,
+  });
+  await dialog
+    .getByRole("textbox", { name: "Filter branches", exact: true })
+    .fill("held-browser");
+  await dialog
+    .getByRole("button", {
+      name: "Create branch: held-browser from 'main'",
+      exact: true,
+    })
+    .click();
+  await expect.poll(() => effects).toBe(1);
+  await page.keyboard.press("Escape");
+  const navigation = page.getByRole("navigation", {
+    name: "Repository",
+    exact: true,
+  });
+  await navigation.getByRole("link", { name: "Issues", exact: true }).click();
+  await expect(page).toHaveURL(/\/issues$/);
+  await navigation.getByRole("link", { name: "Code", exact: true }).click();
+  await expect(page).toHaveURL("/team/project");
+  finish();
+  await expect.poll(() => completed).toBe(true);
+  await expect(page).toHaveURL("/team/project");
+  await expect(
+    page.getByRole("button", { name: /^Switch branches or tags/ }),
+  ).toHaveText("main");
+  expect(effects).toBe(1);
+});
+
+test("file command retains original bytes after lost reply and reload without automatic replay", async ({
+  page,
+}) => {
+  const requests: string[] = [];
+  const result = "7".repeat(40);
+  await page.route(
+    (url) => url.pathname.endsWith("/contents"),
+    async (route) => {
+      if (route.request().method() !== "POST") return route.fallback();
+      requests.push(route.request().postData()!);
+      if (requests.length === 1) return route.abort("failed");
+      if (requests.length === 2)
+        return route.fulfill({
+          status: 404,
+          json: { error: { message: "Repository not found" } },
+        });
+      const body = route.request().postDataJSON();
+      await route.fulfill({
+        status: 201,
+        json: {
+          request_id: body.request_id,
+          repository_id: "00000000-0000-4000-8000-000000000099",
+          branch: body.branch,
+          commit: result,
+          path_hex: body.path_hex,
+        },
+      });
+    },
+  );
+  await page.goto("/team/project/new/main");
+  await page.getByLabel("File name", { exact: true }).fill("retained.md");
+  await page
+    .getByLabel("File content", { exact: true })
+    .fill("Exact original content\n");
+  await page
+    .getByRole("button", { name: "Commit changes…", exact: true })
+    .click();
+  await page
+    .getByRole("dialog")
+    .getByRole("button", { name: "Commit changes", exact: true })
+    .click();
+  const recovery = page.getByRole("region", {
+    name: "Saved file command",
+    exact: true,
+  });
+  await expect(
+    recovery.getByRole("button", { name: "Retry original file command" }),
+  ).toBeEnabled();
+  expect(requests).toHaveLength(1);
+  await page.reload();
+  await expect(recovery).toBeVisible();
+  expect(requests).toHaveLength(1);
+  await recovery
+    .getByRole("button", { name: "Retry original file command" })
+    .click();
+  await expect(recovery.getByRole("alert")).toContainText(
+    "Repository not found",
+  );
+  const exported = await recovery
+    .getByRole("link", { name: "Export file command" })
+    .getAttribute("href");
+  expect(decodeURIComponent(exported!)).toContain("Exact original content");
+  await expect(
+    recovery.getByRole("button", { name: "Retry original file command" }),
+  ).toBeEnabled();
+  await recovery
+    .getByRole("button", { name: "Retry original file command" })
+    .click();
+  await expect(recovery.getByRole("status")).toContainText(result);
+  expect(requests).toEqual([requests[0], requests[0], requests[0]]);
+});
+
+test("file checkpoint failure prevents HTTP and preserves exportable input", async ({
+  page,
+}) => {
+  let writes = 0;
+  await page.addInitScript(() => {
+    const original = Storage.prototype.setItem;
+    Storage.prototype.setItem = function (key, value) {
+      if (key.startsWith("crab.files.submission"))
+        throw new DOMException("full", "QuotaExceededError");
+      return original.call(this, key, value);
+    };
+  });
+  await page.route(
+    (url) => url.pathname.endsWith("/contents"),
+    async (route) => {
+      if (route.request().method() === "POST") writes++;
+      await route.abort();
+    },
+  );
+  await page.goto("/team/project/new/main");
+  await page.getByLabel("File name", { exact: true }).fill("retained.md");
+  await page
+    .getByLabel("File content", { exact: true })
+    .fill("Keep unsent input");
+  await page
+    .getByRole("button", { name: "Commit changes…", exact: true })
+    .click();
+  await page
+    .getByRole("dialog")
+    .getByRole("button", { name: "Commit changes", exact: true })
+    .click();
+  const recovery = page.getByRole("region", {
+    name: "Saved file command",
+    exact: true,
+  });
+  await expect(recovery).toContainText("No file request was sent");
+  const href = await recovery
+    .getByRole("link", { name: "Export file command" })
+    .getAttribute("href");
+  expect(decodeURIComponent(href!)).toContain("Keep unsent input");
+  expect(writes).toBe(0);
+});
+
+test("file upload recovery verifies original bytes before exact resend", async ({
+  page,
+}) => {
+  const requests: string[] = [];
+  await page.route(
+    (url) => url.pathname.endsWith("/uploads"),
+    async (route) => {
+      requests.push(route.request().postData()!);
+      if (requests.length === 1) return route.abort("failed");
+      const body = route.request().postDataJSON();
+      await route.fulfill({
+        status: 201,
+        json: {
+          request_id: body.request_id,
+          repository_id: "00000000-0000-4000-8000-000000000099",
+          branch: body.branch,
+          commit: "8".repeat(40),
+          paths_hex: body.files.map((f: { path_hex: string }) => f.path_hex),
+        },
+      });
+    },
+  );
+  await page.goto("/team/project/upload/main");
+  const original = {
+    name: "notes.txt",
+    mimeType: "text/plain",
+    buffer: Buffer.from("original\n"),
+  };
+  await page.getByLabel("Choose files to upload").setInputFiles(original);
+  await page.getByLabel("Commit message").fill("Retain upload");
+  await page
+    .getByRole("button", { name: "Commit changes", exact: true })
+    .click();
+  const recovery = page.getByRole("region", {
+    name: "Saved file command",
+    exact: true,
+  });
+  await expect(
+    recovery.getByRole("button", { name: "Retry original file command" }),
+  ).toBeEnabled();
+  const stored = await page.evaluate(
+    () =>
+      Object.entries(sessionStorage).find(([k]) =>
+        k.startsWith("crab.files.submission"),
+      )?.[1],
+  );
+  expect(stored).not.toContain("content_base64");
+  expect(stored).not.toContain("original\\n");
+  await page.reload();
+  await expect(recovery).toBeVisible();
+  expect(requests).toHaveLength(1);
+  await recovery
+    .getByLabel("Reselect original upload files")
+    .setInputFiles({ ...original, buffer: Buffer.from("different") });
+  await recovery
+    .getByRole("button", { name: "Retry original file command" })
+    .click();
+  await expect(recovery.getByRole("alert")).toContainText("differ");
+  expect(requests).toHaveLength(1);
+  await recovery
+    .getByLabel("Reselect original upload files")
+    .setInputFiles(original);
+  await recovery
+    .getByRole("button", { name: "Retry original file command" })
+    .click();
+  await expect(recovery.getByRole("status")).toContainText("8".repeat(40));
+  expect(requests).toEqual([requests[0], requests[0]]);
+});
+
+test("pre-Commit create draft restores text, name, message and proposed branch", async ({
+  page,
+}) => {
+  let subject = "alice";
+  await page.route("**/api/session", (route) =>
+    route.fulfill({
+      json: {
+        authenticated: true,
+        mode: "oidc",
+        csrf: "account-csrf",
+        user: { issuer: "https://identity.example", subject, name: subject },
+      },
+    }),
+  );
+  await page.goto("/team/project/new/main/src");
+  expect(
+    await page.evaluate(() =>
+      Object.keys(sessionStorage).filter((k) =>
+        k.startsWith("crab.files.draft"),
+      ),
+    ),
+  ).toHaveLength(0);
+  await page.getByLabel("File name", { exact: true }).fill("kept.md");
+  await page
+    .getByLabel("File content", { exact: true })
+    .fill("Before Commit survives\n");
+  await page
+    .getByRole("button", { name: "Commit changes…", exact: true })
+    .click();
+  await page.getByLabel("Commit message").fill("My retained message");
+  await page
+    .getByRole("radio", { name: /Create a new branch for this commit/ })
+    .check();
+  await page.getByLabel("New branch name").fill("retained/topic");
+  await page.reload();
+  await expect(page.getByLabel("File name", { exact: true })).toHaveValue(
+    "kept.md",
+  );
+  await expect(page.getByLabel("File content", { exact: true })).toContainText(
+    "Before Commit survives",
+  );
+  await page
+    .getByRole("button", { name: "Commit changes…", exact: true })
+    .click();
+  await expect(page.getByLabel("Commit message")).toHaveValue(
+    "My retained message",
+  );
+  await expect(
+    page.getByRole("radio", { name: /Create a new branch for this commit/ }),
+  ).toBeChecked();
+  await expect(page.getByLabel("New branch name")).toHaveValue(
+    "retained/topic",
+  );
+  subject = "bob";
+  await page.reload();
+  await expect(page.getByLabel("File name", { exact: true })).toHaveValue("");
+  await expect(
+    page.getByRole("region", { name: "Saved file drafts" }),
+  ).toHaveCount(0);
+  subject = "alice";
+  await page.reload();
+  await expect(page.getByLabel("File name", { exact: true })).toHaveValue(
+    "kept.md",
+  );
+  await expect(page.getByLabel("File content", { exact: true })).toContainText(
+    "Before Commit survives",
+  );
+});
+
+test("pre-Commit edit draft restores exact source but never retargets to a newer head", async ({
+  page,
+}) => {
+  await page.goto("/team/project/edit/main/README.md");
+  await page
+    .getByLabel("File content", { exact: true })
+    .fill("Retained old-head edit\n");
+  await page.getByLabel("Commit message").fill("Keep original source");
+  await page.reload();
+  await expect(page.getByLabel("File content", { exact: true })).toContainText(
+    "Retained old-head edit",
+  );
+  await expect(page.getByLabel("Commit message")).toHaveValue(
+    "Keep original source",
+  );
+  await page.route(
+    (url) => url.pathname.endsWith("/refs"),
+    async (route) =>
+      route.fulfill({
+        json: {
+          head: { name: "refs/heads/main", oid: "9".repeat(40) },
+          refs: [{ name: "refs/heads/main", oid: "9".repeat(40) }],
+        },
+      }),
+  );
+  await page.reload();
+  await expect(page.getByLabel("File content", { exact: true })).toContainText(
+    "Team project",
+  );
+  await expect(
+    page.getByLabel("File content", { exact: true }),
+  ).not.toContainText("Retained old-head edit");
+  const saved = page.getByRole("region", { name: "Saved file drafts" });
+  await expect(saved).toContainText(oid);
+  const href = await saved
+    .getByRole("link", { name: "Export file draft" })
+    .getAttribute("href");
+  expect(decodeURIComponent(href!)).toContain("Retained old-head edit");
+  await saved
+    .getByRole("button", { name: "Discard file draft", exact: true })
+    .click();
+  await saved
+    .getByRole("button", { name: "Confirm discard file draft", exact: true })
+    .click();
+  await expect(saved).toHaveCount(0);
+});
+
+test("failed draft write blocks Commit and root export survives leaving the form", async ({
+  page,
+}) => {
+  let writes = 0;
+  await page.addInitScript(() => {
+    const original = Storage.prototype.setItem;
+    Storage.prototype.setItem = function (key, value) {
+      if (key.startsWith("crab.files.draft"))
+        throw new DOMException("full", "QuotaExceededError");
+      return original.call(this, key, value);
+    };
+  });
+  await page.route(
+    (url) => url.pathname.endsWith("/contents"),
+    async (route) => {
+      if (route.request().method() === "POST") writes++;
+      await route.abort();
+    },
+  );
+  await page.goto("/team/project/new/main");
+  await page.getByLabel("File name", { exact: true }).fill("unsaved.txt");
+  await page
+    .getByLabel("File content", { exact: true })
+    .fill("Cannot lose this draft");
+  await page
+    .getByRole("button", { name: "Commit changes…", exact: true })
+    .click();
+  await page
+    .getByRole("dialog")
+    .getByRole("button", { name: "Commit changes", exact: true })
+    .click();
+  expect(writes).toBe(0);
+  await page
+    .getByRole("dialog")
+    .getByRole("button", { name: "Cancel changes", exact: true })
+    .click();
+  await page
+    .locator(".inline-file-header")
+    .getByRole("button", { name: "Cancel changes", exact: true })
+    .click();
+  await expect(page.getByLabel("File content", { exact: true })).toHaveCount(0);
+  const saved = page.getByRole("region", { name: "Saved file drafts" });
+  await expect(saved).toContainText("Unsaved");
+  const links = saved.getByRole("link", { name: "Export file draft" });
+  const hrefs = await links.evaluateAll((nodes) =>
+    nodes.map((node) => (node as HTMLAnchorElement).href),
+  );
+  expect(
+    hrefs.some((href) =>
+      decodeURIComponent(href).includes("Cannot lose this draft"),
+    ),
+  ).toBe(true);
+  expect(writes).toBe(0);
+});
+
+for (const unsaved of [false, true])
+  test(`global file acknowledgement preserves a newer ${unsaved ? "unsaved" : "durable"} draft`, async ({
+    page,
+  }) => {
+    const requests: string[] = [];
+    await page.route(
+      (url) => url.pathname.endsWith("/contents"),
+      async (route) => {
+        if (route.request().method() !== "POST") return route.fallback();
+        requests.push(route.request().postData()!);
+        if (requests.length === 1) return route.abort("failed");
+        const body = route.request().postDataJSON();
+        await route.fulfill({
+          status: 201,
+          json: {
+            request_id: body.request_id,
+            repository_id: "00000000-0000-4000-8000-000000000099",
+            branch: body.branch,
+            commit: "7".repeat(40),
+            path_hex: body.path_hex,
+          },
+        });
+      },
+    );
+    await page.goto("/team/project/new/main");
+    await page.getByLabel("File name", { exact: true }).fill("original.txt");
+    await page
+      .getByLabel("File content", { exact: true })
+      .fill("Original input");
+    await page
+      .getByRole("button", { name: "Commit changes…", exact: true })
+      .click();
+    await page
+      .getByRole("dialog")
+      .getByRole("button", { name: "Commit changes", exact: true })
+      .click();
+    const command = page.getByRole("region", {
+      name: "Saved file command",
+      exact: true,
+    });
+    await expect(
+      command.getByRole("button", { name: "Retry original file command" }),
+    ).toBeEnabled();
+    await page
+      .getByRole("dialog")
+      .getByRole("button", { name: "Cancel changes", exact: true })
+      .click();
+    if (unsaved)
+      await page.evaluate(() => {
+        const original = Storage.prototype.setItem;
+        Storage.prototype.setItem = function (key, value) {
+          if (key.startsWith("crab.files.draft"))
+            throw new DOMException("full", "QuotaExceededError");
+          return original.call(this, key, value);
+        };
+      });
+    await page
+      .getByLabel("File content", { exact: true })
+      .fill("Newer authored draft");
+    if (!unsaved)
+      await page
+        .locator(".inline-file-header")
+        .getByRole("button", { name: "Cancel changes", exact: true })
+        .click();
+    await command
+      .getByRole("button", { name: "Retry original file command" })
+      .click();
+    await expect(command.getByRole("status")).toContainText("7".repeat(40));
+    const saved = page.getByRole("region", { name: "Saved file drafts" });
+    const href = await saved
+      .getByRole("link", { name: "Export file draft" })
+      .getAttribute("href");
+    expect(decodeURIComponent(href!)).toContain("Newer authored draft");
+    expect(requests).toEqual([requests[0], requests[0]]);
+    if (unsaved)
+      await expect(
+        page.getByLabel("File content", { exact: true }),
+      ).toContainText("Newer authored draft");
+  });

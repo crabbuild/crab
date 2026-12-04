@@ -9,7 +9,7 @@ use std::{
     process::Stdio,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
 };
 
@@ -29,6 +29,8 @@ pub(crate) struct GitHost {
     pub(crate) origin: String,
     lfs: Arc<Mutex<BTreeMap<String, Vec<u8>>>>,
     fetches: Arc<AtomicUsize>,
+    deny_advertisement: Arc<AtomicBool>,
+    deny_fetch: Arc<AtomicBool>,
     token: Arc<Mutex<Option<String>>>,
     task: tokio::task::JoinHandle<()>,
 }
@@ -45,6 +47,8 @@ struct Served {
     origin: Arc<String>,
     lfs: Arc<Mutex<BTreeMap<String, Vec<u8>>>>,
     fetches: Arc<AtomicUsize>,
+    deny_advertisement: Arc<AtomicBool>,
+    deny_fetch: Arc<AtomicBool>,
     token: Arc<Mutex<Option<String>>>,
 }
 
@@ -55,12 +59,16 @@ impl GitHost {
         let origin = format!("http://{}", listener.local_addr().unwrap());
         let lfs = Arc::new(Mutex::new(BTreeMap::new()));
         let fetches = Arc::new(AtomicUsize::new(0));
+        let deny_advertisement = Arc::new(AtomicBool::new(false));
+        let deny_fetch = Arc::new(AtomicBool::new(false));
         let token = Arc::new(Mutex::new(None));
         let state = Served {
             root: Arc::new(root.to_owned()),
             origin: Arc::new(origin.clone()),
             lfs: Arc::clone(&lfs),
             fetches: Arc::clone(&fetches),
+            deny_advertisement: Arc::clone(&deny_advertisement),
+            deny_fetch: Arc::clone(&deny_fetch),
             token: Arc::clone(&token),
         };
         let app = Router::new()
@@ -76,6 +84,8 @@ impl GitHost {
             origin,
             lfs,
             fetches,
+            deny_advertisement,
+            deny_fetch,
             token,
             task,
         }
@@ -100,6 +110,16 @@ impl GitHost {
             .unwrap()
             .insert(oid.clone(), payload.to_vec());
         oid
+    }
+
+    /// Refuse Git discovery while retaining fetch and LFS availability.
+    pub(crate) fn deny_advertisement(&self) {
+        self.deny_advertisement.store(true, Ordering::SeqCst);
+    }
+
+    /// Model provider refusal or later availability of the original objects.
+    pub(crate) fn allow_fetch(&self, allowed: bool) {
+        self.deny_fetch.store(!allowed, Ordering::SeqCst);
     }
 
     /// Number of protocol-v2 `fetch` commands served.
@@ -131,6 +151,10 @@ async fn advertise(
     if !authorized(&state, &headers) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
+    if state.deny_advertisement.load(Ordering::SeqCst) {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    }
+
     let Some(directory) = repository(&state, &name) else {
         return StatusCode::NOT_FOUND.into_response();
     };
@@ -152,11 +176,20 @@ async fn upload_pack(
     if !authorized(&state, &headers) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
+    if state.deny_advertisement.load(Ordering::SeqCst)
+        && body.windows(15).any(|window| window == b"command=ls-refs")
+    {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    }
+
     let Some(directory) = repository(&state, &name) else {
         return StatusCode::NOT_FOUND.into_response();
     };
     if body.windows(13).any(|window| window == b"command=fetch") {
         state.fetches.fetch_add(1, Ordering::SeqCst);
+        if state.deny_fetch.load(Ordering::SeqCst) {
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        }
     }
     let body = run(&directory, &headers, false, body).await;
     (

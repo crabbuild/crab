@@ -451,16 +451,22 @@ test("a rejected stale comparison reloads before submitting a fresh pull request
   fixture.lifecycle.head = "e".repeat(40);
   await submit.click();
   await expect(page.getByRole("alert")).toContainText("A branch moved");
-  await expect(page.getByRole("alert")).toContainText(
-    "accept the comparison before submitting again",
-  );
   await expect(submit).toBeDisabled();
   await page
-    .getByRole("button", { name: "Accept updated comparison", exact: true })
+    .getByRole("button", { name: "Review inputs", exact: true })
     .click();
   await expect(title).toHaveValue("Keep this draft");
   await expect(description).toHaveValue("Discuss the current branch.");
-  await expect(submit).toBeEnabled();
+  const reviewedComparison = page.getByRole("button", {
+    name: "Use reviewed comparison",
+    exact: true,
+  });
+  await expect(reviewedComparison).toBeVisible();
+  await expect(submit).toBeDisabled();
+  await expect(
+    page.getByText("The head branch has no commits to propose."),
+  ).toHaveCount(0);
+  await reviewedComparison.click();
   await submit.click();
 
   await expect(page).toHaveURL(/\/pull\/2$/);
@@ -548,6 +554,9 @@ test("viewed files survive reload and clear when the file changes", async ({
   await viewed.click();
   await expect(viewed).toBeChecked();
   await expect(page.getByText("1 of 1 files viewed")).toBeVisible();
+  await expect(
+    page.getByRole("progressbar", { name: "Files viewed" }),
+  ).toHaveAttribute("aria-valuenow", "1");
   const filter = page.getByRole("searchbox", { name: "Filter changed files" });
   await filter.fill("README");
   await page
@@ -591,6 +600,9 @@ test("viewed files survive reload and clear when the file changes", async ({
   await page.reload();
   await expect(viewed).not.toBeChecked();
   await expect(page.getByText("0 of 1 files viewed")).toBeVisible();
+  await expect(
+    page.getByRole("progressbar", { name: "Files viewed" }),
+  ).toHaveAttribute("aria-valuenow", "0");
 });
 
 test("pending review comments survive reload and retry the same submission", async ({
@@ -1093,4 +1105,94 @@ test("review conversations and ambiguous merge recovery preserve the pull workfl
   expect(
     await page.evaluate(() => document.documentElement.scrollWidth),
   ).toBeLessThanOrEqual(360);
+});
+
+test("a paginated viewed-files read cannot expire a newer sign-in", async ({
+  page,
+}) => {
+  const fixture = await mockPullRequest(page);
+  const path = "1".repeat(64),
+    revision = "2".repeat(64);
+  let signIn = "01900000-0000-7000-8000-000000000090";
+  let sessions = 0,
+    continuations = 0;
+  let finish = () => {};
+  let completed = false;
+  await page.route("**/api/session", (route) => {
+    sessions += 1;
+    return route.fulfill({
+      json: {
+        authenticated: true,
+        mode: "oidc",
+        csrf: "csrf",
+        sign_in_id: signIn,
+        can_sign_up: false,
+        user: { issuer: "fixture", subject: "alice", name: "Alice" },
+      },
+    });
+  });
+  await page.route("**/api/repos/team/project/changes?**", (route) =>
+    route.fulfill({
+      json: {
+        base: fixture.mergeBase,
+        base_tip: fixture.pull().base_oid,
+        commit: fixture.pull().head_oid,
+        changes: [
+          {
+            path: "README.md",
+            path_hex: "524541444d452e6d64",
+            kind: "Modified",
+            old: null,
+            new: null,
+            view_id: path + revision,
+          },
+        ],
+      },
+    }),
+  );
+  await page.route(
+    (url) => url.pathname === "/api/repos/team/project/pulls/1/viewed",
+    async (route) => {
+      const query = new URL(route.request().url()).searchParams;
+      if (!query.has("after"))
+        return route.fulfill({ json: { version: 1, files: {}, next: "page" } });
+      expect(query.get("version")).toBe("1");
+      continuations += 1;
+      if (continuations === 1) {
+        await new Promise<void>((resolve) => {
+          finish = resolve;
+        });
+        await route.fulfill({
+          status: 401,
+          json: { error: { message: "Old sign-in" } },
+        });
+        completed = true;
+        return;
+      }
+      return route.fulfill({
+        json: { version: 1, files: { [path]: revision }, next: null },
+      });
+    },
+  );
+  await page.goto("/team/project/pull/1/files");
+  await expect.poll(() => continuations).toBe(1);
+  signIn = "01900000-0000-7000-8000-000000000091";
+  await page.evaluate(() =>
+    window.dispatchEvent(new Event("crab-session-expired")),
+  );
+  const viewed = page.getByRole("checkbox", {
+    name: "Viewed README.md",
+    exact: true,
+  });
+  await expect(viewed).toBeChecked();
+  expect(continuations).toBe(2);
+  const currentSessions = sessions;
+  finish();
+  await expect.poll(() => completed).toBe(true);
+  await page.evaluate(
+    () =>
+      new Promise<void>((resolve) => requestAnimationFrame(() => resolve())),
+  );
+  expect(sessions).toBe(currentSessions);
+  await expect(viewed).toBeChecked();
 });

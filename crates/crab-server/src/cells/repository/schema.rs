@@ -22,6 +22,9 @@ pub(in crate::cells) fn initialize(
         }
         context.install_schema(include_str!("../schema.sql"))?;
         labels::initialize(context)?;
+        deploy_tokens::initialize(context)?;
+        file_commands::initialize(context)?;
+        releases::asset_state::initialize(context)?;
         projection::preparation::initialize(context)?;
         super::issues::lifecycle::initialize(context)?;
         super::pulls::lifecycle::initialize(context)?;
@@ -64,6 +67,17 @@ pub(in crate::cells) fn initialize(
             | (projects::preparation::Prepare::ID, true)
             | (projection::preparation::GetState::ID, false)
             | (projection::preparation::Prepare::ID, true)
+            | (file_commands::GetState::ID, false)
+            | (file_commands::Get::ID, false)
+            | (file_commands::Prepare::ID, true)
+            | (file_commands::Reserve::ID, true)
+            | (file_commands::Freeze::ID, true)
+            | (releases::asset_state::GetState::ID, false)
+            | (releases::asset_state::Prepare::ID, true)
+            | (deploy_tokens::GetAuditStatus::ID, false)
+            | (deploy_tokens::PendingAudit::ID, false)
+            | (deploy_tokens::PrepareAudit::ID, true)
+            | (deploy_tokens::Acknowledge::ID, true)
             | (GetRepositoryLifecycle::ID, false)
             | (GetBranchProtections::ID, false)
             | (rulesets::GetRefPolicy::ID, false)

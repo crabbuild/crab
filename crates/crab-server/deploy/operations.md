@@ -27,6 +27,20 @@ bounds Crab staging admission. Put the Cellar cache on a filesystem with an
 appropriate quota; the SDK does not share Crab's staging reservation budget.
 Keep recovery files until the native node has completed shutdown.
 
+## Build one candidate
+
+The Dockerfile serializes Rust compiler processes to avoid overlapping the
+large Cellar and server compilation heaps. Registry and architecture-specific
+target caches persist on the builder, with private mounts for concurrent
+writers. A missing cache rebuilds the same locked source; it does not change
+the release profile or runtime features. The final image copies the completed
+binary out of the cache before packaging it with its embedded UI.
+
+These cache mounts are local to the builder and are not included in Docker's
+exported layer cache. A fresh CI runner still performs a cold compilation;
+the image job allows three hours for that work. Size builder memory and swap
+separately from the service's runtime resource limits.
+
 ## Run preflight checks
 
 Before starting a deployment:
@@ -37,6 +51,10 @@ Before starting a deployment:
    the intended network policy.
 3. Configure the same storage root, identity provider, public URL, and state key
    on every server. Register the exact sign-in and back-channel logout URLs.
+   Service/storage readiness and `team-preflight` do not probe the external IdP;
+   verify a normal sign-in separately before first enrollment or provider changes.
+   Same-root restart can serve valid durable credentials during an IdP outage;
+   new sign-ins and provider logout tokens still require fresh verification.
 4. Check filesystem quota, staging capacity, descriptors, and memory against the
    deployment's resource limits.
 5. Render the Helm chart and review the image digest, workload identity,
@@ -108,8 +126,12 @@ The identity-session index is mandatory. Sessions without a matching marker are
 rejected; the server neither repairs old records nor scans the entire session
 namespace during revocation.
 
-Scope one-day expiration to `flows/`, `git-tokens/`, `identity-sessions/`,
-`preflight/`, and `sessions/` beneath `.crab/http-server/v1/auth/`. Users
+Scope one-day expiration only to `preflight/` beneath
+`.crab/http-server/v1/auth/`. Remove lifecycle expiration from `flows/`, `git-tokens/`,
+`identity-sessions/` and `sessions/` before admitting credentials: these objects
+retain source events and cleanup inventory until exact sink acknowledgement.
+The explicit accounts audit preparation retires legacy in-flight login attempts;
+start a fresh sign-in after upgrade. It preserves actual existing sessions. Users
 and groups under `auth/scim/` and suspension records under
 `.crab/http-server/v1/accounts/` are persistent.
 
@@ -122,8 +144,48 @@ present. If a directory was expired, verify a version-selected recovery in an
 isolated root. After restoring an older root, reconcile account state and
 group membership with the IdP and verify revoked credentials fail before
 reopening public ingress.
+Account and identity-session security events in AccountV3 and preparation state under
+`auth/security-audit/` are persistent: exclude them from auth-prefix TTL rules.
+Retain the Directory security-event rows and permanent receipts in full-root
+backups. Source deltas may be cleared only after the same event ID and digest are
+acknowledged; never purge account objects to clear a delivery backlog. Stop all
+old writers, prepare Directory and AccountV3/session formats explicitly with
+`cells prepare-security-audit` then `accounts prepare-security-audit` before reopening ingress,
+and verify sink export plus credential denial before resuming ordinary operation.
+The account upgrade preserves revision0 and independent holds without creating
+historical events; already-written AccountV3, MarkerV2, static session2 and Git token3 are not
+readable by old binaries. Preparation preserves valid tagged session pairs and
+only the old parent’s authorizing Git inventory, without historical issue events.
+Missing/mismatched/expired pairs remain denied. Strict serving reads never decode
+legacy credentials. This explicit upgrade applies to native, container and
+Kubernetes installations; bootstrap/health readiness alone is not preparation.
+New human session/Git issuance and provider logout effects require completed
+source preparation. `team-preflight` checks source and sink readiness, including
+the issuer Snapshot when `auth.scim_token_file` is configured. Stop old
+provisioning writers and run `provisioning prepare` for the format2 upgrade; a
+never-written issuer needs no initialization. Keep public
+ingress closed until these explicit private commands finish. Local-trust containers
+have no human authentication to prepare; entrypoint does not migrate existing
+authentication state automatically.
+
 Logout replay records live separately under `.crab/http-server/v1/logout-replays/`;
-retain them through their signed expiry and collect them with an expiry-aware job.
+retain incomplete and uncertain attempts for operator review. Terminal records
+may be collected after signed expiry only when their source event is acknowledged
+and their exact account receipt is cleared. Legacy incomplete deliveries remain
+explicitly uncertain and cannot resume against later sign-ins. New deliveries
+freeze their session-generation fence before mutation; completed or covered
+replays never select a newer session generation. Provider logout leaves PAT/S3
+account-revision policy unchanged.
+For durable PAT/S3 features, run `accounts prepare-credentials` only after
+account/session preparation, stopped old writers and full-root/external-key
+backup. `accounts credential-status` reports readiness. Unknown/unindexed legacy
+material and valid inventory overflow require explicit operator review; do not
+clear evidence to force readiness. Credential authorities, material and account
+indexes must also be excluded from expiry rules. Terminal primaries are permanent;
+material/index cleanup follows exact source ACK. A key mismatch fails closed for
+request-based operations; it never initializes a replacement request namespace.
+Known credential-ID DELETE can still fence an existing format2 primary.
+
 Keep the state key stable across replicas and process replacement. Rotate peer
 certificates with valid overlap under the configured CA and verify mTLS before
 withdrawing the previous certificate.
@@ -194,8 +256,13 @@ proof, but is not an independent failure-domain backup. Online consistent backup
 zero-downtime version transitions and cross-provider restore require their own
 qualified protocols; this procedure does not promise them.
 
-The isolated process harness exercises SIGKILL, complete-root SHA-256/metadata
-copy verification and restoration into an empty cache. Install its pinned tools
+The isolated process harness exercises SIGKILL, an object-store outage with
+native lease-expiry fencing, complete-root SHA-256/metadata copy verification
+and restoration into an empty cache. It selects object durability explicitly;
+a mutation during the outage must not acknowledge success. After storage returns,
+the exact uncertain submission must recover without duplication. This is a
+single-process storage partition, not a peer/zone partition or cloud-provider proof.
+Install its pinned tools
 in a disposable virtual environment, then run:
 
 ```sh
@@ -208,7 +275,15 @@ python crates/crab-server/tests/qualify_cellar_process.py \
 
 This creates and destroys only its own local RustFS resources. The receipt
 records actual copied bytes/objects, application/ref comparisons and elapsed
-offline copy/restore time. It qualifies the tested image's recovery mechanics,
+offline copy/restore time. It separately records termination-to-verified-read,
+partition process-stop and application recovery times so large-file verification
+is not mistaken for service recovery time. Those observations do not establish
+an RTO/RPO until accepted against the declared workload and deployment objectives.
+The receipt includes the compiled UI manifest hash, source/runtime build identity,
+pinned RustFS image, harness hash and selected binary/image identity. All container
+commands use the resolved image ID; changing a temporary tag cannot switch the
+tested image between restarts. A binary changing during qualification fails the run.
+It qualifies the tested image's recovery mechanics,
 not compatibility with a different runtime or application version. Production
 upgrade qualification must exercise the exact previous/candidate version pair.
 
@@ -262,6 +337,41 @@ ID/manifest, platform, runtime and harness hash to actual cross-pod submission
 replay, container SIGKILL, large-file clones/ranges and full-root restoration
 into replacement pods with empty caches. CI consumes the process-qualified
 image artifact and runs this drill with a 3 GiB file unless a size is selected.
+Each initial/restored peer must report the same compiled runtime and UI identity.
+The receipt also records the complete chart source hash and the observed
+crash/restore intervals through a verified application read. Chart source identity
+does not replace an OCI chart digest or exact previous/candidate upgrade evidence.
+
+The default durability profile remains Fleet. Pass `--durability object` to
+also pause only this fixture's captured RustFS container, while all three native
+pods run against that provider. The phase requires no successful acknowledgement
+of its new immutable issue submission, native lease-expiry fencing in each old
+container's logs, and an ordinary nonzero process exit before the 140-second
+observation deadline. Signal exits (including 137/143), OOM, kubelet termination,
+lost container identity or timeout fail the phase; the harness does not relabel those as native
+supervision. It resumes the captured provider task in `finally`, then measures
+kubelet restart and verifies exact submission replay, the earlier acknowledged
+issue, Git refs, and the unchanged large-file clone/range workload. Failed phase
+data stays in `storage-outage.json`. The deadline is an observation bound, not a
+qualified recovery objective.
+
+This is a whole-provider outage, not an owner-only storage partition or a held
+native blocking-task process test. After all application Pods drain, the restore
+phase captures its actual ConfigMap, state/peer Secrets, CA signing key and
+fixture storage authentication alongside the object-root backup. The external
+backup directory is mode0700 and its files mode0600; keep it private and never
+upload it with public qualification artifacts. The harness deletes the original
+ConfigMap/Secrets, recreates fresh-named resources from that capture, and changes
+only the copied storage-root URL. Restored credential injection reads the backup,
+not the original renderer environment. New resource/Pod identities, empty caches,
+private mTLS readiness, submission replay and unchanged Git/LFS/range checks must
+all pass. The CA signing key is preserved for recovery, not rotated in this drill.
+
+This harness uses local authentication: OIDC registration, client secrets and
+SCIM tokens are absent, so its mounted state key does not prove authenticated
+session recovery. The result explicitly leaves OIDC/SCIM unexercised. Independent
+IdP/registration recovery and a previous-to-candidate version upgrade remain open;
+a baseline version needs its own matching archived chart.
 
 All three local nodes share one machine and the zone labels are synthetic.
 The object-store fixture uses its own namespaced directory in the Kind worker's
@@ -272,7 +382,7 @@ updates and correctly fence a native node. The receipt records both filesystem
 IDs so the tested layout is visible; it does not weaken lease fencing.
 This qualifies local Kubernetes wiring and recovery, not independent failure
 domains, production ingress/OIDC, NetworkPolicy enforcement, cloud workload
-identity, provider faults or TB/PB scale. The harness deletes only its own
+identity, other provider faults or TB/PB scale. The harness deletes only its own
 namespace/registry; its caller owns cluster creation and removal.
 
 Run the isolated native process smoke described in
@@ -286,3 +396,35 @@ proof, complete-root restore, provider identity and fault behavior, measured
 scale/resource envelopes, and upgrade/rollback proof. Preserve raw evidence and
 bind it to source, image, SDK version, provider, and configuration. A smoke
 receipt alone cannot open the release publication gate.
+
+
+## Retire a proved unpublished import offline
+
+Follow the complete writer-drain and full-root backup procedure above before
+using `repository inspect-import-recovery` or `repository
+abandon-unpublished-import`. The candidate's delivered server binary contains
+both commands; they use the same configured root and require no separate CLI
+artifact or private HTTP mutation. Their bounded input/output contract is in
+[Git imports](../docs/repository-apis.md#legacy-imports-and-offline-unpublished-retirement).
+
+Keep a legacy pending Git root unupgraded until inspection. A successor root
+whose predecessor/control history cannot be proved is unsupported; a copied
+backup JSON manifest does not change that result. Never delete/reset a job,
+staging object, root or reservation manually to release the name. Refusal keeps
+all original evidence for a separately reviewed recovery.
+
+Preserve the inspection, exact execution input/receipt, executable/source identity
+and pre-operation backup. The mutation may initialize/renew/release canonical
+coordination state; its only product authority is one catalog retirement CAS.
+It preserves the original job/root/ref epoch/payload bytes. Keep compatible
+readers only when restarting; older deny-unknown readers cannot consume a
+nonempty retirement catalog. Tombstones and original job/data belong in the
+same full-root retention and capacity accounting, without automatic expiry.
+A physical restore to an earlier recovery point can discard later retirement
+facts just as it can discard other later writes; record that RPO decision.
+
+After restart, verify the original job reports terminal `abandoned`, cannot
+resume or reclaim its UUID/prefix, and remains exportable in the browser. A
+human then explicitly reviews/submits a new import; matching the old name does
+not reuse its physical identity. This procedure does not promise online
+cancellation of an arbitrary paused physical write or an old executable.

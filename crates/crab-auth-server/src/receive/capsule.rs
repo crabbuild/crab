@@ -338,6 +338,7 @@ async fn open_candidate_view(
     ctx: &ReceiveContext,
 ) -> Result<crab_read::capsule_protocol::CapsuleRefView> {
     let root = crab_metadata::capsule_protocol::load_root(ctx.router()).await?;
+    root.record().root().require_current_format()?;
     crab_read::capsule_protocol::open_ref_view_from_root(ctx.router(), root)
         .await
         .map_err(Into::into)
@@ -376,6 +377,7 @@ pub(super) async fn verify_capsule_candidate(
         .as_deref()
         .ok_or_else(|| invalid("capsule prepare record is missing its root digest"))?;
     let source_root = crab_metadata::capsule_protocol::load_root(ctx.router()).await?;
+    source_root.record().root().require_current_format()?;
     let source_view = crab_read::capsule_protocol::open_git_view_from_root(
         ctx.router(),
         source_root,
@@ -407,7 +409,7 @@ pub(super) async fn verify_capsule_candidate(
                 if prepared_root != plan.base_root_digest {
                     return Err(conflict("capsule base root differs from prepare record"));
                 }
-                let (changed_paths, pointers) = verify_capsule_git_candidate(
+                let (changed_paths, mut pointers) = verify_capsule_git_candidate(
                     ctx.router(),
                     &source_view,
                     candidate,
@@ -418,7 +420,7 @@ pub(super) async fn verify_capsule_candidate(
                 let mut catalog = select_pointer_catalog(
                     &source_view,
                     ctx.router(),
-                    &pointers,
+                    &mut pointers,
                     &candidate_delta,
                     MAX_PROTECTED_CAPSULE_BYTES,
                 )
@@ -449,7 +451,7 @@ pub(super) async fn verify_capsule_candidate(
                     return Err(conflict("filtered capsule root changed since prepare"));
                 }
                 validate_ref_heads(&prepare.view_ref_updates, filtered_view.refs())?;
-                let materialized = materialize_capsule_source_push(
+                let mut materialized = materialize_capsule_source_push(
                     ctx.router(),
                     &source_view,
                     &filtered_view,
@@ -462,10 +464,15 @@ pub(super) async fn verify_capsule_candidate(
                 .await?;
                 // Source and filtered captures have different authority and namespaces.
                 // Select each independently; source-first file policy is applied below.
+                let candidate_oids = materialized
+                    .candidate_pointers
+                    .verified_native()?
+                    .into_keys()
+                    .collect();
                 let mut candidate_catalog = select_pointer_catalog(
                     &filtered_view,
                     &filtered_router,
-                    &materialized.pointers,
+                    &mut materialized.candidate_pointers,
                     &candidate_delta,
                     MAX_PROTECTED_CAPSULE_BYTES,
                 )
@@ -474,11 +481,19 @@ pub(super) async fn verify_capsule_candidate(
                 let source_catalog = select_pointer_catalog(
                     &source_view,
                     ctx.router(),
-                    &materialized.pointers,
+                    &mut materialized.pointers,
                     &candidate_catalog,
                     MAX_PROTECTED_CAPSULE_BYTES,
                 )
                 .await?;
+                // Private literal evidence cannot erase native or ambiguous intent
+                // verified under the filtered capture. Hidden private objects are
+                // deliberately absent from the candidate's counterpart OID set.
+                crab_git::pointer_intent::verify_literal_overlap(
+                    source_catalog.literals(),
+                    candidate_catalog.literals(),
+                    &candidate_oids,
+                )?;
                 let delta = source_pointer_delta(
                     &source_catalog,
                     &candidate_catalog,
@@ -782,20 +797,14 @@ mod tests {
                 FileCatalogEntry::new(7, shard_hash.clone()),
             )
             .unwrap();
-        let delta = source_pointer_delta(
-            &PointerCatalog::new(),
-            &candidate,
-            &candidate,
-            &ReachablePointerScan {
-                crab_pointers: vec![Pointer {
-                    file_hash: MerkleHash::from_hex(&file_hash).unwrap().into(),
-                    size: 7,
-                    shard_hint: None,
-                }],
-                lfs_pointers: Vec::new(),
-            },
-        )
-        .unwrap();
+        let mut pointers = ReachablePointerScan::default();
+        pointers.crab_pointers.push(Pointer {
+            file_hash: MerkleHash::from_hex(&file_hash).unwrap().into(),
+            size: 7,
+            shard_hint: None,
+        });
+        let delta = source_pointer_delta(&PointerCatalog::new(), &candidate, &candidate, &pointers)
+            .unwrap();
 
         assert!(delta.files().contains_key(&file_hash));
         assert!(delta.shards().contains_key(&shard_hash));

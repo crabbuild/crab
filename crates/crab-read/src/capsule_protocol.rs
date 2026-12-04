@@ -1253,8 +1253,28 @@ impl CapsuleRepositoryView {
         }
 
         let snapshot = self.git_snapshot()?;
-        let lookup_sources =
+        let mut lookup_sources =
             crab_remote_git::SnapshotLookupSources::default().with_inline_locators(inline_locators);
+        if self.catalog_sources.is_some() {
+            let catalog = self.pointer_catalog().await?;
+            let root = crab_metadata::capsule_protocol::fold_checkpoint_catalog(
+                &layout,
+                None,
+                &[catalog],
+                max_input_bytes,
+            )
+            .await?;
+            let lookup = root
+                .as_ref()
+                .map(|root| root.lookup(&layout, max_input_bytes))
+                .transpose()?
+                .unwrap_or_else(|| {
+                    crab_metadata::capsule_protocol::PointerCatalogLookup::empty(max_input_bytes)
+                });
+            lookup_sources = lookup_sources.with_pointer_catalog(lookup);
+        } else if self.root().root().format() == 2 {
+            lookup_sources = lookup_sources.without_pointer_intent();
+        }
         crab_remote_git::RemoteGitRepository::from_snapshot_with_lookup_sources(
             layout,
             &snapshot,
@@ -1615,6 +1635,12 @@ impl CapsuleRepositoryView {
             .with_inline_locators(inline_locators)
             .with_pack_sources(pack_sources)
             .with_preferred_pack_indexes(preferred_pack_indexes);
+        if self.catalog_sources.is_some() {
+            lookup_sources = lookup_sources
+                .with_pointer_catalog(self.pointer_catalog_lookup(&layout, max_input_bytes)?);
+        } else if self.root().root().format() == 2 {
+            lookup_sources = lookup_sources.without_pointer_intent();
+        }
         if let Some(index) = object_index {
             lookup_sources = lookup_sources.with_object_index(index);
         }
@@ -6269,6 +6295,34 @@ mod tests {
                     .await
                     .unwrap();
             observer.observations.lock().unwrap().clear();
+            if !frontier {
+                let runtime = Arc::new(crab_remote_git::RemoteGitRuntime::default());
+                let cancel = CancellationToken::new();
+                let repository = fetch
+                    .git_repository_from_store(
+                        router.clone(),
+                        crab_remote_git::RepositoryIdentity::new("memory", "raw-fetch", 1).unwrap(),
+                        runtime.clone(),
+                        crab_remote_git::RepositoryOptions::default(),
+                        1024 * 1024,
+                        &cancel,
+                        None,
+                    )
+                    .await
+                    .unwrap();
+                let operation = repository
+                    .operation(crab_remote_git::OperationKind::UploadPack, &cancel)
+                    .await
+                    .unwrap();
+                assert!(matches!(
+                    operation.literal_blobs().await,
+                    Err(crab_remote_git::Error::RepositoryState {
+                        reason: crab_remote_git::RepositoryStateError::IncompletePointerCatalog
+                    })
+                ));
+                operation.finish(Ok(())).await.unwrap();
+                runtime.shutdown().await;
+            }
             assert!(matches!(
                 fetch.pointer_catalog_lookup(&router, 1024 * 1024),
                 Err(ReadError::IncompleteCatalogView)

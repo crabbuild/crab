@@ -215,6 +215,8 @@ impl BrowseSession {
                 }
                 blobs.push((path, oid.to_owned()));
             }
+            let mut native_candidates = Vec::new();
+            let mut candidate_bytes = 0usize;
             // Batch sizes and small pointer bodies; large repositories must not spawn per-file Git processes.
             for chunk in blobs.chunks(1000) {
                 let oids: Vec<_> = chunk.iter().map(|(_, oid)| oid.as_str()).collect();
@@ -252,9 +254,46 @@ impl BrowseSession {
                             let at = small[index].0;
                             let (name, _) = &chunk[at - start];
                             entries[at] = entry(name.clone(), bytes.len() as u64, bytes);
+                            if matches!(crab_git::classify(bytes), crab_git::PointerKind::Crab(_)) {
+                                candidate_bytes =
+                                    candidate_bytes.checked_add(bytes.len()).ok_or_else(|| {
+                                        std::io::Error::other(
+                                            "native classification byte count overflow",
+                                        )
+                                    })?;
+                                if candidate_bytes > 16 * 1024 * 1024 {
+                                    return Err(std::io::Error::other("native classification exceeds 16 MiB; select a narrower directory").into());
+                                }
+                                native_candidates.push((at, bytes::Bytes::copy_from_slice(bytes)));
+                            }
                             Ok(())
                         },
                     )?;
+                }
+            }
+            let positions = native_candidates
+                .iter()
+                .map(|(at, _)| *at)
+                .collect::<Vec<_>>();
+            let classified = self
+                .readers
+                .classify(
+                    root,
+                    native_candidates
+                        .into_iter()
+                        .map(|(_, bytes)| bytes)
+                        .collect(),
+                    &self.readers.read_token(),
+                )
+                .await?;
+            for (at, blob) in positions.into_iter().zip(classified) {
+                if matches!(
+                    blob.content,
+                    crab_types::pointer_read::ContentKind::Git { .. }
+                ) {
+                    entries[at].kind = EntryKind::File;
+                    entries[at].size = Some(blob.git_size);
+                    entries[at].pointer_hash = None;
                 }
             }
         } else {

@@ -20,6 +20,7 @@ import { repoHref, repositoryRoute } from "@/lib/repository-route";
 import { Link } from "@/components/navigation/link";
 import { Result, RequestWidget } from "@/components/request/result";
 import { Alert, AlertDescription } from "@/components/ui/alert";
+import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
   ChangeComparison,
@@ -70,6 +71,13 @@ const mergeJumpIcons: Record<MergeStatusIcon, typeof CheckCircleFillIcon> = {
   blocked: ShieldLockIcon,
 };
 
+const pullBadgeVariants = {
+  open: "success",
+  closed: "destructive",
+  merged: "info",
+  draft: "secondary",
+} as const;
+
 function PullBadge({
   pull,
   compact = false,
@@ -80,15 +88,14 @@ function PullBadge({
   const status = pullStatus(pull);
   const Icon = pullIcons[status];
   return (
-    <span
-      className={
-        compact ? `pull-context-state ${status}` : `pull-state ${status}`
-      }
+    <Badge
+      variant={pullBadgeVariants[status]}
       aria-live={compact ? undefined : "polite"}
+      className={compact ? "h-5 px-2" : "pull-state h-6 px-2.5"}
     >
-      <Icon />
+      <Icon aria-hidden="true" />
       {status[0].toUpperCase() + status.slice(1)}
-    </span>
+    </Badge>
   );
 }
 
@@ -336,7 +343,11 @@ export function PullDetail({
               {!publicReader && (
                 <Link
                   className={`pull-merge-jump ${mergeStatus.tone}`}
-                  aria-label={`${mergeStatus.label} — jump to merge requirements`}
+                  aria-label={
+                    tab === "conversation"
+                      ? "Merge status"
+                      : `${mergeStatus.label} — jump to merge requirements`
+                  }
                   href={mergeHref}
                   onClick={() => setMergeJumpTick((value) => value + 1)}
                 >
@@ -366,7 +377,7 @@ export function PullDetail({
             </div>
           </div>
           <div className="pull-header-shell">
-            <div className="pull-title">
+            <header className="pull-title">
               <div className="pull-title-row">
                 <h2>
                   {data.title} <span className="muted">#{data.number}</span>
@@ -401,24 +412,29 @@ export function PullDetail({
                       "from an unavailable source branch"
                     ) : data.head_repository ? (
                       <>
-                        <code>{short(data.head_oid)}</code> from{" "}
                         <Link
                           href={repoHref(data.head_repository, {
                             rev: data.head_ref,
                           })}
                         >
                           <code>
+                            {data.head_repository.owner}/
                             {data.head_repository.name}:{branch(data.head_ref)}
                           </code>
                         </Link>
                       </>
                     ) : (
-                      <>
-                        <code>{short(data.head_oid)}</code> from{" "}
-                        <code>{branch(data.head_ref)}</code>
-                      </>
+                      <code>{branch(data.head_ref)}</code>
                     )}{" "}
                     into <code>{branch(data.base_ref)}</code>
+                    {data.head_ref && (
+                      <span className="ms-2 inline-flex items-center gap-1 text-xs">
+                        <GitCommitIcon aria-hidden="true" />
+                        <code title={data.head_oid}>
+                          {short(data.head_oid)}
+                        </code>
+                      </span>
+                    )}
                   </span>
                 )}
                 {data.head_ref && (
@@ -455,7 +471,7 @@ export function PullDetail({
                   />
                 )}
               </div>
-            </div>
+            </header>
             <ConversationLockStatus />
             <nav className="pull-tabs" aria-label="Pull request">
               <Link
@@ -466,7 +482,7 @@ export function PullDetail({
                   pull: String(number),
                 })}
               >
-                <CommentIcon /> Conversation
+                <CommentIcon aria-hidden="true" /> Conversation
               </Link>
               <Link
                 className={tab === "commits" ? "active" : ""}
@@ -477,7 +493,7 @@ export function PullDetail({
                   pull_tab: "commits",
                 })}
               >
-                <GitCommitIcon /> Commits
+                <GitCommitIcon aria-hidden="true" /> Commits
                 {commitsCount !== undefined && (
                   <span className="pull-tab-count" aria-hidden="true">
                     {commitsCount}
@@ -494,7 +510,7 @@ export function PullDetail({
                     pull_tab: "checks",
                   })}
                 >
-                  <ChecklistIcon /> Checks
+                  <ChecklistIcon aria-hidden="true" /> Checks
                   {checksCount > 0 && (
                     <span className="pull-tab-count" aria-hidden="true">
                       {checksCount}
@@ -511,7 +527,7 @@ export function PullDetail({
                   pull_tab: "files",
                 })}
               >
-                <FileDiffIcon /> Files changed
+                <FileDiffIcon aria-hidden="true" /> Files changed
                 {filesCount !== undefined && (
                   <span className="pull-tab-count" aria-hidden="true">
                     {filesCount}

@@ -4,10 +4,17 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 mod automation;
+mod credential_recovery;
+mod deploy_audit;
+mod file_recovery;
+mod flow_audit;
+mod pending_credentials;
 mod process;
 mod protected_pull;
+mod release_recovery;
 mod repository_grants;
 mod scim;
+mod scim_deletion;
 
 use crate::cells::{application::MutationIdentity, repository::*};
 use cellar::{
@@ -29,7 +36,7 @@ impl Host {
         directory: &std::path::Path,
         name: &str,
         files: &crate::tests::tls::IdentityFiles,
-        bucket: Bucket,
+        buckets: (Bucket, Bucket),
         durability: crate::CellDurabilityMode,
     ) -> Self {
         let public = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -78,7 +85,7 @@ impl Host {
                 .unwrap(),
         )
         .unwrap();
-        let cells = crate::cells::runtime::start_with_bucket(
+        let cells = crate::cells::runtime::start_with_buckets(
             &config,
             public.local_addr().unwrap(),
             internal,
@@ -86,7 +93,7 @@ impl Host {
             transport.http.clone(),
             transport.stream_http.clone(),
             budget,
-            bucket,
+            buckets,
             crate::cells::application::compiled().unwrap(),
         )
         .await
@@ -118,7 +125,12 @@ impl Host {
 async fn cellar_routes_repository_commands_over_mutual_tls_and_restores_after_owner_stop() {
     let local = tempfile::TempDir::new().unwrap();
     let bucket = Bucket::open_dev(&local.path().join("objects.sqlite")).unwrap();
-    qualify_handoff(local.path(), bucket, crate::CellDurabilityMode::Object).await;
+    qualify_handoff(
+        local.path(),
+        (bucket.clone(), bucket),
+        crate::CellDurabilityMode::Object,
+    )
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -129,28 +141,36 @@ async fn rustfs_cellar_routes_over_mutual_tls_and_recovers_after_handoff() {
     let prefix = std::env::var("CRAB_HTTP_CELL_TEST_PREFIX").unwrap();
     assert!(!prefix.trim_matches('/').is_empty());
     let specification = format!("s3://{bucket}/{prefix}/cellar-{}", Uuid::now_v7());
-    let bucket = Bucket::open(
-        &specification,
-        Some(&endpoint),
-        "us-east-1",
-        None,
-        Some("crab-server-test"),
-    )
-    .unwrap();
+    let open = || {
+        Bucket::open(
+            &specification,
+            Some(&endpoint),
+            "us-east-1",
+            None,
+            Some("crab-server-test"),
+        )
+        .unwrap()
+    };
+    let buckets = (open(), open());
     let local = tempfile::TempDir::new().unwrap();
-    qualify_handoff(local.path(), bucket, crate::CellDurabilityMode::Fleet).await;
+    qualify_handoff(local.path(), buckets, crate::CellDurabilityMode::Fleet).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn cellar_default_fleet_durability_supports_peer_routing_and_handoff() {
     let local = tempfile::TempDir::new().unwrap();
     let bucket = Bucket::open_dev(&local.path().join("objects.sqlite")).unwrap();
-    qualify_handoff(local.path(), bucket, crate::CellDurabilityMode::Fleet).await;
+    qualify_handoff(
+        local.path(),
+        (bucket.clone(), bucket),
+        crate::CellDurabilityMode::Fleet,
+    )
+    .await;
 }
 
 async fn qualify_handoff(
     local: &std::path::Path,
-    bucket: Bucket,
+    buckets: (Bucket, Bucket),
     durability: crate::CellDurabilityMode,
 ) {
     let _ = tracing_subscriber::fmt()
@@ -158,10 +178,10 @@ async fn qualify_handoff(
         .with_test_writer()
         .try_init();
     let files = crate::tests::tls::IdentityFiles::generate();
-    let first = Host::start(local, "crab-peer-one", &files, bucket.clone(), durability).await;
-    let second = Host::start(local, "crab-peer-two", &files, bucket.clone(), durability).await;
+    let first = Host::start(local, "crab-peer-one", &files, buckets.clone(), durability).await;
+    let second = Host::start(local, "crab-peer-two", &files, buckets.clone(), durability).await;
     let third = if durability == crate::CellDurabilityMode::Fleet {
-        Some(Host::start(local, "crab-peer-three", &files, bucket, durability).await)
+        Some(Host::start(local, "crab-peer-three", &files, buckets, durability).await)
     } else {
         None
     };

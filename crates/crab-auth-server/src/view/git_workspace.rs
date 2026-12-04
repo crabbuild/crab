@@ -237,7 +237,7 @@ pub(super) fn generate_view_pack(filtered_git: &Path) -> Result<GeneratedViewPac
     })
 }
 
-pub(super) fn list_view_refs(filtered_git: &Path) -> Result<BTreeMap<String, String>> {
+pub(crate) fn list_view_refs(filtered_git: &Path) -> Result<BTreeMap<String, String>> {
     let output = Command::new("git")
         .args(["--git-dir", path_str(filtered_git)?, "show-ref"])
         .stdout(Stdio::piped())

@@ -22,9 +22,15 @@ This sequence installs the locked frontend dependencies, builds the React bundle
 ```sh
 npm ci --prefix packages/ui
 npm run build --prefix packages/ui
-CARGO_TARGET_DIR="$HOME/Workspace/crabbuild-target/crab-server-dev" \
-  cargo build -p crab-server --release --locked
+export CARGO_TARGET_DIR="$HOME/Workspace/crabbuild-target/crab-server-dev"
+cargo build -p crab-server --release --locked
 ```
+
+Qualification builds require a clean committed checkout and `GIT_SHA` set to its
+full commit ID; an unset value reports `unknown`. Build the UI first, freeze build
+inputs through Cargo, use the default toolchain with `--locked -j2` and the
+checkout's unique volume target, then verify the actual binary's runtime revision,
+UI and SDK metadata. A compile or fixture test is not provider qualification.
 
 ## Configure one storage root
 
@@ -145,6 +151,44 @@ does not supply equivalent APIs. Keep the old deployment and complete storage
 root until an explicit data migration has been verified. A new storage prefix
 is a separate deployment, not an import of collaboration data.
 
+## Upgrade an existing Git root offline
+
+Existing Git root format 1 requires an explicit offline upgrade before this
+release can write it. Stop and drain **all** serving replicas, mirrors, gateways,
+maintenance, direct CLI/SDK and coordinated writers using that repository,
+including older binaries. Keep object storage available and preserve the complete
+storage root and matching external secrets before the transition. From a process
+with the deployment's configuration and workload credentials, run:
+
+```sh
+"$CARGO_TARGET_DIR/release/crab-server" --config /path/to/server.toml \
+  repository upgrade-format --owner team --name project
+```
+
+The command resolves one existing catalog placement; no prefix override is accepted.
+It preserves the repository's existing identity, Git history and native content,
+upgrades through exclusive writer admission and the conditional root publisher,
+and prints JSON containing the resulting `format`, `root_digest` and `ref_epoch`.
+Retain that receipt with the exact binary/source version. SIGINT/SIGTERM requests
+cancellation and awaits owned cleanup; after a lost reply, repeat the same command
+while writers remain stopped. A current-format repository is an idempotent no-op.
+Pending creation/import entries with an existing root are supported; their
+application and job state remain unchanged. A reserved import root must match its
+existing repository UUID identity contract. Missing roots fail actionably and
+are never initialized by this command. A format upgrade alone cannot restore an
+older import's missing full ref snapshot. Unpublished legacy jobs do not execute
+Git; keep their pending root unupgraded and use the offline inspection procedure
+in [Git imports](repository-apis.md#legacy-imports-and-offline-unpublished-retirement).
+A matching already-ready catalog outcome can still reconcile read-only. New
+full-snapshot jobs may resume through their original UI after any separately
+required format upgrade.
+
+The metadata/frontier bound is 2 GiB, matching repository adoption. This operation
+does not prepare collaboration schemas, start Cellar/listeners, or provide a
+rollback. Reopen traffic only with compatible binaries after every selected
+repository has a successful receipt; see the
+[coordinated replacement procedure](../deploy/operations.md#replace-a-version-or-restore-a-deployment).
+
 ## Understand local trust mode
 
 Without browser authentication, the server accepts loopback listeners only. This mode trusts one
@@ -156,6 +200,14 @@ tasks directly, returns no runtime state, and never substitutes for readiness.
 The private management listener owns `GET /healthz`, `GET /readyz`,
 `GET /integrityz`, and `GET /metrics`. The public listener does not expose management routes. Use
 `healthcheck` to call readiness on the configured management address.
+
+`healthcheck --liveness` instead checks private `/healthz`, using the same verified
+mTLS identity and stable TLS name. Default readiness and the hosted gateway's
+existing liveness check remain unchanged. Private liveness observes the captured
+Cellar execution domain; catalog/storage readiness and reversible admission gates
+are separate. Explicit graceful drain remains live while its domain is open;
+actual closure always returns unavailable, including after a later stop request.
+Unexpected cancellation cannot be relabeled as a graceful drain.
 
 ## Choose a durability profile
 

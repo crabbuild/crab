@@ -1,5 +1,9 @@
+import {
+  useRequestLifetime,
+  type RequestSessionOwner,
+} from "@/lib/request-lifetime";
 import { Disclosure } from "@/components/ui/collapsible";
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { useMutation } from "@/components/discussion/mutations";
 import { Link } from "@/components/navigation/link";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
@@ -7,104 +11,337 @@ import { Button } from "@/components/ui/button";
 import type {
   TeamAcknowledgement,
   TeamCommand,
-  TeamSubmission,
+  TeamIdentityGroupChange,
+  TeamIdentityGroupOutcome,
+  TeamProvisioningTarget,
+  TeamProvisioningRetryOutcome,
 } from "@/lib/contracts";
 import { teamHref } from "./model";
-
-interface Intent {
-  account: string;
-  organization: string;
-  actor: string;
-  body: TeamSubmission;
-  label: string;
-}
-interface Resolution {
-  intent: Intent;
-  acknowledgement: TeamAcknowledgement;
-}
-export function useTeamCommands(csrf: string, account: string | null) {
-  const mutation = useMutation(csrf, null);
-  const current = useRef<Intent | null>(null);
-  const busy = useRef(false);
-  const [intent, setIntent] = useState<Intent | null>(null);
+import {
+  teamJournal,
+  isIdentityGroupIntent,
+  isNativeTeamIntent,
+  isProvisioningRetryIntent,
+  type TeamIntent,
+  type NativeTeamIntent,
+  type IdentityGroupIntent,
+  type ProvisioningRetryIntent,
+} from "./journal";
+import { clearTeamDraft, type TeamDraftCheckpoint } from "./draft";
+type Resolution =
+  | {
+      kind: "native";
+      intent: NativeTeamIntent;
+      acknowledgement: TeamAcknowledgement;
+    }
+  | {
+      kind: "identity_group";
+      intent: IdentityGroupIntent;
+      acknowledgement: TeamIdentityGroupOutcome;
+    }
+  | {
+      kind: "provisioning_retry";
+      intent: ProvisioningRetryIntent;
+      acknowledgement: TeamProvisioningRetryOutcome;
+    };
+export function useTeamCommands(
+  csrf: string,
+  account: string | null,
+  session?: RequestSessionOwner,
+) {
+  const mutation = useMutation(csrf, null, session);
+  const capture = useRequestLifetime({ session });
+  const current = useRef<TeamIntent | null>(null);
+  const busy = useRef<ReturnType<typeof capture> | null>(null);
+  const [intent, setIntent] = useState<TeamIntent | null>(null);
   const [resolved, setResolved] = useState<Resolution>();
-  const [failure, setFailure] = useState<Intent>();
+  const [failure, setFailure] = useState<TeamIntent>();
   const [invalid, setInvalid] = useState(false);
+  const [reconciling, setReconciling] = useState(false);
   const [generation, setGeneration] = useState(0);
+  const [storageError, setStorageError] = useState<string>();
+  const activeAccount = useRef(account);
+  activeAccount.current = account;
+  const retryStorage = useCallback(() => {
+    if (!account || (current.current && current.current.account !== account))
+      return;
+    try {
+      const saved = current.current;
+      if (saved) teamJournal.save(saved);
+      else {
+        const restored = teamJournal.read(account);
+        if (restored) {
+          current.current = restored;
+          setIntent(restored);
+        }
+      }
+      setStorageError(undefined);
+    } catch (error) {
+      setStorageError(
+        error instanceof Error
+          ? error.message
+          : "Team recovery storage is unavailable.",
+      );
+    }
+  }, [account]);
+  useEffect(retryStorage, [retryStorage]);
   // Only a canonical rejection proves that the command made no change. An
   // access denial, conflict of submission IDs, or missing response retains it.
   useEffect(() => {
-    if (!mutation.pending && mutation.rejected && current.current) {
+    // Cross-store provisioning settles only through its exact permanent result.
+    // A generic rejection marker cannot discard an admitted identity request.
+    if (
+      !mutation.pending &&
+      mutation.rejected &&
+      current.current &&
+      isNativeTeamIntent(current.current) &&
+      current.current.account === account
+    ) {
+      try {
+        teamJournal.remove(current.current);
+      } catch (error) {
+        setStorageError(
+          error instanceof Error
+            ? error.message
+            : "Team recovery storage is unavailable.",
+        );
+        return;
+      }
       setFailure(current.current);
       current.current = null;
       setIntent(null);
       setGeneration((value) => value + 1);
     }
-  }, [mutation.pending, mutation.rejected]);
+  }, [mutation.pending, mutation.rejected, account]);
   useEffect(() => {
     if (!intent) return;
     const preserve = (event: BeforeUnloadEvent) => event.preventDefault();
     window.addEventListener("beforeunload", preserve);
     return () => window.removeEventListener("beforeunload", preserve);
   }, [intent]);
-  async function send(captured: Intent, cancel: boolean) {
-    if (busy.current || captured.account !== account) return;
-    busy.current = true;
+  async function send(captured: TeamIntent, cancel: boolean) {
+    if (
+      busy.current?.current() ||
+      captured.account !== activeAccount.current ||
+      (cancel && !isNativeTeamIntent(captured))
+    )
+      return;
+    const lifetime = capture();
+    busy.current = lifetime;
     setInvalid(false);
+    setReconciling(false);
     try {
-      const value = await mutation.run<TeamAcknowledgement>(
-        `/api/organizations/${captured.organization}/teams/${cancel ? "cancel" : "commands"}`,
-        "POST",
-        captured.body,
-      );
-      if (!value) return;
-      const { command, request_id } = captured.body;
-      const target =
-        command.kind === "create"
-          ? request_id
-          : command.kind === "policy"
-            ? captured.organization
-            : command.team;
-      if (
-        value.id !== target ||
-        !["applied", "cancelled"].includes(value.outcome)
-      ) {
-        setInvalid(true);
-        return;
+      teamJournal.save(captured);
+      setStorageError(undefined);
+      let resolution: Resolution;
+      if (isProvisioningRetryIntent(captured)) {
+        const value = await mutation.run<TeamProvisioningRetryOutcome>(
+          `/api/organizations/${captured.organization}/teams/${captured.team}/identity-group/retry`,
+          "POST",
+          captured.body,
+          null,
+          {
+            prepared: captured.prepared,
+            save: () => teamJournal.save(captured),
+            current: () => captured.account === activeAccount.current,
+          },
+        );
+        if (
+          !value ||
+          !lifetime.current() ||
+          captured.account !== activeAccount.current
+        )
+          return;
+        if (
+          !["applied", "pending", "superseded"].includes(value.state) ||
+          value.target?.group !== captured.body.group ||
+          value.target?.generation !== captured.body.generation ||
+          value.target?.projection_revision !==
+            captured.body.projection_revision
+        ) {
+          setInvalid(true);
+          return;
+        }
+        if (value.state === "pending") {
+          setReconciling(true);
+          return;
+        }
+        resolution = {
+          kind: "provisioning_retry",
+          intent: captured,
+          acknowledgement: value,
+        };
+      } else if (isIdentityGroupIntent(captured)) {
+        const value = await mutation.run<TeamIdentityGroupOutcome>(
+          `/api/organizations/${captured.organization}/teams/${captured.team}/identity-group`,
+          "PUT",
+          captured.body,
+          null,
+          {
+            prepared: captured.prepared,
+            save: () => teamJournal.save(captured),
+            current: () => captured.account === activeAccount.current,
+          },
+        );
+        if (
+          !value ||
+          !lifetime.current() ||
+          captured.account !== activeAccount.current
+        )
+          return;
+        if (!["applied", "no_effect"].includes(value.state)) {
+          setInvalid(true);
+          return;
+        }
+        resolution = {
+          kind: "identity_group",
+          intent: captured,
+          acknowledgement: value,
+        };
+      } else {
+        const value = await mutation.run<TeamAcknowledgement>(
+          `/api/organizations/${captured.organization}/teams/${cancel ? "cancel" : "commands"}`,
+          "POST",
+          captured.body,
+        );
+        if (
+          !value ||
+          !lifetime.current() ||
+          captured.account !== activeAccount.current
+        )
+          return;
+        const { command, request_id } = captured.body;
+        const target =
+          command.kind === "create"
+            ? request_id
+            : command.kind === "policy"
+              ? captured.organization
+              : command.team;
+        if (
+          value.id !== target ||
+          !["applied", "cancelled"].includes(value.outcome)
+        ) {
+          setInvalid(true);
+          return;
+        }
+        resolution = {
+          kind: "native",
+          intent: captured,
+          acknowledgement: value,
+        };
       }
+      if (
+        captured.draft &&
+        (resolution.kind === "native"
+          ? resolution.acknowledgement.outcome === "applied"
+          : resolution.kind === "identity_group" &&
+            resolution.acknowledgement.state === "applied")
+      )
+        clearTeamDraft(captured.draft);
+      teamJournal.remove(captured);
       current.current = null;
       setIntent(null);
       setFailure(undefined);
-      setResolved({ intent: captured, acknowledgement: value });
+      setResolved(resolution);
       setGeneration((previous) => previous + 1);
-      return value;
+      return resolution;
+    } catch (error) {
+      setStorageError(
+        error instanceof Error
+          ? error.message
+          : "Team recovery storage is unavailable.",
+      );
     } finally {
-      busy.current = false;
+      if (busy.current === lifetime) busy.current = null;
     }
   }
-  function submit(
-    organization: string,
-    actor: string,
-    command: TeamCommand,
-    label: string,
-  ) {
-    if (!account || current.current || busy.current)
-      return Promise.resolve(undefined);
-    const captured: Intent = {
-      account,
-      organization,
-      actor,
-      body: { request_id: crypto.randomUUID(), command },
-      label,
-    };
+  async function start(captured: TeamIntent) {
+    if (!account || current.current || busy.current?.current() || storageError)
+      return;
+    // Keep inputs exportable if checkpoint storage fails; send still saves
+    // the immutable record before any HTTP can begin.
     current.current = captured;
     setIntent(captured);
     setResolved(undefined);
     setFailure(undefined);
     return send(captured, false);
   }
+  function submit(
+    organization: string,
+    actor: string,
+    command: TeamCommand,
+    label: string,
+    draft?: TeamDraftCheckpoint,
+  ) {
+    if (!account || current.current || busy.current?.current() || storageError)
+      return Promise.resolve(undefined);
+    const captured: NativeTeamIntent = {
+      account,
+      organization,
+      actor,
+      body: { request_id: crypto.randomUUID(), command },
+      label,
+      ...(draft ? { draft } : {}),
+    };
+    return start(captured).then((result) =>
+      result?.kind === "native" ? result.acknowledgement : undefined,
+    );
+  }
+  function submitIdentityGroup(
+    organization: string,
+    actor: string,
+    team: string,
+    version: number,
+    change: TeamIdentityGroupChange,
+    label: string,
+    draft?: TeamDraftCheckpoint,
+  ) {
+    if (!account) return Promise.resolve(undefined);
+    const body = {
+      request_id: crypto.randomUUID(),
+      version,
+      change: { ...change },
+    };
+    return start({
+      account,
+      organization,
+      actor,
+      team,
+      body,
+      prepared: JSON.stringify(body),
+      label,
+      ...(draft ? { draft } : {}),
+    }).then((result) =>
+      result?.kind === "identity_group" ? result.acknowledgement : undefined,
+    );
+  }
+  function retryProvisioning(
+    organization: string,
+    actor: string,
+    team: string,
+    target: TeamProvisioningTarget,
+  ) {
+    if (!account) return Promise.resolve(undefined);
+    const body = { ...target };
+    return start({
+      account,
+      organization,
+      actor,
+      team,
+      body,
+      prepared: JSON.stringify(body),
+      label: "Retry saved projection",
+    }).then((result) =>
+      result?.kind === "provisioning_retry"
+        ? result.acknowledgement
+        : undefined,
+    );
+  }
   return {
     submit,
+    submitIdentityGroup,
+    retryProvisioning,
+    reconciling,
     dismiss: () => {
       setFailure(undefined);
       setResolved(undefined);
@@ -117,13 +354,23 @@ export function useTeamCommands(csrf: string, account: string | null) {
     invalid,
     generation,
     pending: mutation.pending,
-    locked: !!intent,
+    locked: !!intent || !!storageError,
+    storageError,
+    retryStorage,
     error: mutation.error,
     conflict: mutation.conflict,
     recover: (cancel: boolean) =>
       current.current
         ? send(current.current, cancel)
         : Promise.resolve(undefined),
+    raw: () => {
+      if (!account) return;
+      try {
+        return teamJournal.raw(account) ?? undefined;
+      } catch {
+        return;
+      }
+    },
   };
 }
 export type Commands = ReturnType<typeof useTeamCommands>;
@@ -142,6 +389,33 @@ export function TeamFeedback({ commands }: { commands: Commands }) {
         </AlertDescription>
       </Alert>
     );
+  if (commands.storageError)
+    return (
+      <Alert className="mb-5" variant="destructive">
+        <AlertTitle>Team recovery is blocked</AlertTitle>
+        <AlertDescription>
+          <p>{commands.storageError}</p>
+          {intent && <OriginalIntent intent={intent} />}
+          {commands.raw() && (
+            <Button asChild variant="outline">
+              <a
+                download="crab-team-submission.json"
+                href={`data:application/json;charset=utf-8,${encodeURIComponent(commands.raw() ?? "")}`}
+              >
+                Export saved submission
+              </a>
+            </Button>
+          )}
+          <Button
+            variant="outline"
+            disabled={commands.pending}
+            onClick={commands.retryStorage}
+          >
+            Retry recovery storage
+          </Button>
+        </AlertDescription>
+      </Alert>
+    );
   if (intent)
     return (
       <Alert className="mb-5">
@@ -156,12 +430,22 @@ export function TeamFeedback({ commands }: { commands: Commands }) {
               <p>
                 {commands.invalid
                   ? "The server returned an invalid acknowledgement."
-                  : commands.error}
+                  : commands.reconciling
+                    ? "The saved projection is still pending. No completion has been confirmed."
+                    : commands.error}
               </p>
               <p>
-                Retry the original submission, or cancel it. Cancellation
-                confirms a completed change or prevents an unapplied change from
-                running later.
+                {isIdentityGroupIntent(intent) ? (
+                  "Retry the original identity group submission. Its group, consent, version and request ID stay unchanged; it cannot be cancelled here."
+                ) : isProvisioningRetryIntent(intent) ? (
+                  "Retry only this saved provisioning target. Its group, generation and revision stay unchanged; this does not change consent or retry a newer target."
+                ) : (
+                  <>
+                    Retry the original submission, or cancel it. Cancellation
+                    confirms a completed change or prevents an unapplied change
+                    from running later.
+                  </>
+                )}
               </p>
               <OriginalIntent intent={intent} />
               <div className="flex flex-wrap gap-2">
@@ -171,12 +455,14 @@ export function TeamFeedback({ commands }: { commands: Commands }) {
                 >
                   Retry original submission
                 </Button>
-                <Button
-                  variant="outline"
-                  onClick={() => void commands.recover(true)}
-                >
-                  Cancel or recover submission
-                </Button>
+                {isNativeTeamIntent(intent) && (
+                  <Button
+                    variant="outline"
+                    onClick={() => void commands.recover(true)}
+                  >
+                    Cancel or recover submission
+                  </Button>
+                )}
               </div>
             </>
           )}
@@ -201,6 +487,32 @@ export function TeamFeedback({ commands }: { commands: Commands }) {
       </Alert>
     );
   if (!resolved) return null;
+  if (resolved.kind === "identity_group")
+    return (
+      <Alert className="mb-5" role="status" aria-label="Team submission result">
+        <AlertDescription>
+          {resolved.acknowledgement.state === "no_effect"
+            ? "The original identity group request completed without changes."
+            : `${resolved.intent.label} completed.`}
+          <Button variant="ghost" onClick={commands.dismiss}>
+            Dismiss team notification
+          </Button>
+        </AlertDescription>
+      </Alert>
+    );
+  if (resolved.kind === "provisioning_retry")
+    return (
+      <Alert className="mb-5" role="status" aria-label="Team submission result">
+        <AlertDescription>
+          {resolved.acknowledgement.state === "applied"
+            ? "The saved projection target is applied."
+            : "The saved projection target is no longer pending. This retry did not adopt a newer target or settle an original consent change."}
+          <Button variant="ghost" onClick={commands.dismiss}>
+            Dismiss team notification
+          </Button>
+        </AlertDescription>
+      </Alert>
+    );
   const cancelled = resolved.acknowledgement.outcome === "cancelled";
   const command = resolved.intent.body.command;
   const decisionMessages = {
@@ -255,7 +567,7 @@ export function TeamFeedback({ commands }: { commands: Commands }) {
   );
 }
 
-function OriginalIntent({ intent }: { intent: Intent }) {
+function OriginalIntent({ intent }: { intent: TeamIntent }) {
   return (
     <Disclosure className="my-2" summary={<>Original submission</>}>
       <p className="break-all">
@@ -264,6 +576,14 @@ function OriginalIntent({ intent }: { intent: Intent }) {
       <pre className="max-h-56 overflow-auto whitespace-pre-wrap break-all text-xs">
         {JSON.stringify(intent.body, null, 2)}
       </pre>
+      <Button asChild variant="outline" size="sm">
+        <a
+          download="crab-team-submission.json"
+          href={`data:application/json;charset=utf-8,${encodeURIComponent(JSON.stringify({ format: 1, intent }))}`}
+        >
+          Export original submission
+        </a>
+      </Button>
     </Disclosure>
   );
 }

@@ -1,14 +1,13 @@
+use serde::Serialize;
 use std::collections::BTreeSet;
 
 use super::*;
 use crate::{app, cells::organization::teams::sync::MAX_GROUP_MEMBERS};
 
-mod store;
-
-use store::{Group, Groups, TeamTarget};
+use super::issuer::{Group, Issuer};
 
 pub(super) const GROUP: &str = "urn:ietf:params:scim:schemas:core:2.0:Group";
-const PATCH: &str = "urn:ietf:params:scim:api:messages:2.0:PatchOp";
+pub(super) const PATCH: &str = "urn:ietf:params:scim:api:messages:2.0:PatchOp";
 
 pub(super) fn routes() -> Router<Arc<Server>> {
     Router::new()
@@ -27,25 +26,125 @@ pub(crate) fn enabled(server: &Server) -> bool {
         .is_some_and(|auth| auth.scim_key.is_some())
 }
 
+#[derive(Clone, Debug, Serialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, ts(rename = "TeamIdentityGroupOutcome"))]
+pub(crate) enum ConfigureOutcome {
+    Applied,
+    NoEffect,
+}
+
 pub(crate) async fn configure_team(
     server: &Arc<Server>,
     organization: Uuid,
-    team: Uuid,
-    actor: Uuid,
-    version: u64,
-    group: Option<Uuid>,
-) -> app::Result<()> {
-    if group.is_some() && !enabled(server) {
+    request: crate::cells::organization::membership::OwnerRequest,
+    principal: &crate::auth::Principal,
+) -> app::Result<ConfigureOutcome> {
+    use crate::cells::{Address, organization::membership};
+    crate::server::organization_membership::recover(server, organization).await?;
+    let cells = server.cells().ok_or(app::Error::CellUnavailable)?;
+    let target = Address::Organization(organization);
+    let saved = app::query_output(
+        cells
+            .query::<membership::OwnerRequestStatus>(target, None, request.clone())
+            .await,
+    )?;
+    if let Some(outcome) = historical(&saved)? {
+        return Ok(outcome);
+    }
+    if matches!(request.change, membership::OwnerChange::Link { .. }) && !enabled(server) {
         return Err(app::Error::Invalid(
             "Enable SCIM provisioning before linking an identity provider group",
         ));
     }
-    let target = TeamTarget { organization, team };
-    let directory = Groups::new(server).map_err(link_error)?;
-    directory
-        .link(target, actor, version, group)
+    let issuer = Issuer::new(server).map_err(link_error)?;
+    let consent = match issuer
+        .original_consent(organization, &request)
         .await
-        .map_err(link_error)
+        .map_err(link_error)?
+    {
+        Some(original) => original,
+        None => {
+            if !matches!(saved, membership::OwnerRequestState::Missing) {
+                return Err(app::Error::CellUnavailable);
+            }
+            let auth = server.auth.as_ref().ok_or(app::Error::NotFound)?;
+            let (identity, account_revision) = auth
+                .verified_owner_account(principal)
+                .await
+                .ok_or(app::Error::NotFound)?;
+            let incarnation = app::query_output(
+                cells
+                    .query::<membership::CaptureOwnerConsent>(target, None, request.clone())
+                    .await,
+            )?;
+            let Some(incarnation) = incarnation else {
+                let server = Arc::clone(server);
+                let captured = request.clone();
+                let worker = Arc::clone(&server);
+                crate::server::organization_membership::retire_unadmitted(
+                    &server,
+                    organization,
+                    move || async move {
+                        let issuer =
+                            Issuer::new(&worker).map_err(|_| app::Error::CellUnavailable)?;
+                        if issuer
+                            .original_consent(organization, &captured)
+                            .await
+                            .map_err(|_| app::Error::CellUnavailable)?
+                            .is_some()
+                        {
+                            return Err(app::Error::Conflict);
+                        }
+                        Ok(Some(membership::NoEffect::Uncaptured { request: captured }))
+                    },
+                )
+                .await?;
+                let saved = app::query_output(
+                    cells
+                        .query::<membership::OwnerRequestStatus>(target, None, request)
+                        .await,
+                )?;
+                return historical(&saved)?.ok_or(app::Error::CellUnavailable);
+            };
+            membership::OwnerConsent {
+                request_id: request.request_id,
+                actor: request.actor,
+                identity,
+                member_version: incarnation.member_version,
+                membership_epoch: incarnation.membership_epoch,
+                account_revision,
+            }
+        }
+    };
+    issuer
+        .configure(organization, request.clone(), consent)
+        .await
+        .map_err(link_error)?;
+    let saved = app::query_output(
+        cells
+            .query::<membership::OwnerRequestStatus>(target, None, request)
+            .await,
+    )?;
+    historical(&saved)?.ok_or(app::Error::CellUnavailable)
+}
+
+fn historical(
+    saved: &crate::cells::organization::membership::OwnerRequestState,
+) -> app::Result<Option<ConfigureOutcome>> {
+    use crate::cells::organization::membership::{OwnerOutcome, OwnerRequestState};
+    match saved {
+        OwnerRequestState::SubmissionConflict => Err(app::Error::Conflict),
+        OwnerRequestState::Saved(value) => match value.as_ref() {
+            OwnerOutcome::Admitted { complete: true, .. } => Ok(Some(ConfigureOutcome::Applied)),
+            OwnerOutcome::NoEffect { .. } | OwnerOutcome::NoConsent { .. } => {
+                Ok(Some(ConfigureOutcome::NoEffect))
+            }
+            _ => Ok(None),
+        },
+        OwnerRequestState::Missing => Ok(None),
+    }
 }
 
 fn link_error(error: Error) -> app::Error {
@@ -55,7 +154,7 @@ fn link_error(error: Error) -> app::Error {
         StatusCode::INSUFFICIENT_STORAGE => {
             app::Error::Invalid("The SCIM directory has reached its group binding limit")
         }
-        _ => app::Error::CellUnavailable,
+        _ => app::Error::Provisioning(Box::new(error)),
     }
 }
 
@@ -218,8 +317,8 @@ async fn list(
     let filter = params.filter.as_deref().map(Filter::parse).transpose()?;
     let start = params.start_index.unwrap_or(1).max(1) as usize;
     let count = params.count.unwrap_or(100).clamp(0, 100) as usize;
-    let groups = Groups::new(&server)?;
-    let values = groups.list().await?;
+    let groups = Issuer::new(&server)?;
+    let values = groups.groups().await?;
     let mut eligible = values.values().filter(|group| {
         !group.deleted && filter.as_ref().is_none_or(|filter| filter.matches(group))
     });
@@ -235,8 +334,8 @@ async fn list(
 }
 
 async fn read(State(server): State<Arc<Server>>, Path(id): Path<Uuid>) -> Result<Response> {
-    let groups = Groups::new(&server)?;
-    let values = groups.list().await?;
+    let groups = Issuer::new(&server)?;
+    let values = groups.groups().await?;
     let group = values
         .get(&id)
         .filter(|group| !group.deleted)
@@ -265,9 +364,9 @@ async fn create(
 ) -> Result<Response> {
     let input = body(input)?;
     let members = input.validate()?;
-    let groups = Groups::new(&server)?;
+    let groups = Issuer::new(&server)?;
     let entry = groups
-        .update(|values| {
+        .change_group(|values| {
             let previous = input.external_id.as_ref().and_then(|id| {
                 values
                     .values()
@@ -288,7 +387,6 @@ async fn create(
                 created: previous.map_or_else(|| updated.clone(), |group| group.created.clone()),
                 updated,
                 deleted: false,
-                links: previous.map_or_else(Vec::new, |old| old.links.clone()),
             };
             values.insert(id, group);
             Ok(id)
@@ -302,13 +400,13 @@ fn next(revision: u64) -> Result<u64> {
 }
 
 async fn update_group(
-    groups: &Groups<'_>,
+    groups: &Issuer<'_>,
     id: Uuid,
     headers: &HeaderMap,
     change: impl Fn(&mut Group) -> Result<()>,
 ) -> Result<Group> {
     groups
-        .update(|values| {
+        .change_group(|values| {
             let mut group = values
                 .remove(&id)
                 .filter(|group| !group.deleted)
@@ -321,6 +419,7 @@ async fn update_group(
                     StatusCode::PRECONDITION_FAILED,
                     None,
                     "SCIM resource version changed",
+                    None,
                 ));
             }
             change(&mut group)?;
@@ -347,7 +446,7 @@ async fn replace(
 ) -> Result<Response> {
     let input = body(input)?;
     let members = input.validate()?;
-    let groups = Groups::new(&server)?;
+    let groups = Issuer::new(&server)?;
     let group = update_group(&groups, id, &headers, |group| {
         if input.external_id.is_some() && input.external_id != group.external_id {
             return Err(Error::invalid(
@@ -368,7 +467,7 @@ async fn delete(
     Path(id): Path<Uuid>,
     headers: HeaderMap,
 ) -> Result<Response> {
-    let groups = Groups::new(&server)?;
+    let groups = Issuer::new(&server)?;
     update_group(&groups, id, &headers, |group| {
         group.members.clear();
         group.deleted = true;
@@ -491,7 +590,42 @@ async fn patch(
     input: std::result::Result<Json<GroupPatch>, JsonRejection>,
 ) -> Result<Response> {
     let input = body(input)?;
-    let groups = Groups::new(&server)?;
+    let groups = Issuer::new(&server)?;
     let group = update_group(&groups, id, &headers, |group| input.apply(group)).await?;
     Ok(group_response(StatusCode::OK, groups.auth, &group))
+}
+
+pub(crate) use super::issuer::status::{
+    ProvisioningDiagnostics, ProvisioningRetryOutcome, ProvisioningTarget,
+};
+#[cfg(test)]
+pub(crate) use super::issuer::{Diagnostic, Failure};
+
+pub(crate) async fn provisioning_status(
+    server: &Arc<Server>,
+    organization: Uuid,
+    team: Uuid,
+    generation: Option<Uuid>,
+) -> ProvisioningDiagnostics {
+    let result = match Issuer::new(server) {
+        Ok(issuer) => issuer.diagnostics(organization, team, generation).await,
+        Err(error) => Err(error),
+    };
+    match result {
+        Ok(value) => value,
+        Err(error) => {
+            tracing::warn!(status = %error.0, "Provisioning diagnostics are unavailable");
+            ProvisioningDiagnostics::Unavailable
+        }
+    }
+}
+
+pub(crate) async fn retry_provisioning(
+    server: &Arc<Server>,
+    principal: crate::auth::Principal,
+    organization: Uuid,
+    team: Uuid,
+    expected: ProvisioningTarget,
+) -> app::Result<ProvisioningRetryOutcome> {
+    super::issuer::status::retry(server, principal, organization, team, expected).await
 }

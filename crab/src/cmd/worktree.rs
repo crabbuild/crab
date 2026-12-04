@@ -844,7 +844,15 @@ async fn run_post_create_prefetch(
     let caching_store = crab_cache_store::CachingStore::new(selection.store, &config.cache)?;
     let hydrator = crate::read::build_cli_hydrator(caching_store, selection.router, &config)?;
 
-    let summary = hydrator.prefetch_batch(&candidates, cancel).await?;
+    let result = async {
+        let candidates =
+            crate::cmd::hydrate::Hydrator::select_candidates(&hydrator, candidates, cancel).await?;
+        hydrator.prefetch_batch(&candidates, cancel).await
+    }
+    .await;
+    let cleanup = crate::cmd::hydrate::Hydrator::shutdown(&hydrator).await;
+    let summary = result?;
+    cleanup?;
     if summary.failed > 0 {
         return Err(CrabError::Protocol(format!(
             "crab worktree add: post-create prefetch failed for {} file(s) after creating worktree at {}; run `crab hydrate` from that worktree to materialize selected Crab pointer files",

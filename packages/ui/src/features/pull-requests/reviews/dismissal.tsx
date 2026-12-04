@@ -1,4 +1,5 @@
 import { useId, useRef, useState } from "react";
+import { ShieldIcon } from "@primer/octicons-react";
 import type { Repository } from "@/lib/api";
 import { endpoint, useRequest } from "@/lib/api";
 import { Button } from "@/components/ui/button";
@@ -74,13 +75,18 @@ export function ReviewDismissal({
   // A rejected attempt may be revised. An uncertain reply retains its exact
   // version, UUID and reason, even if write permission disappears afterward.
   const recovering = Boolean(intent && mutation.error && !mutation.rejected);
+  const action = intent
+    ? `Recover dismissal of review #${review.number}`
+    : `Dismiss review #${review.number}`;
   return (
     <>
       <Button
         ref={trigger}
-        type="button"
-        variant="outline"
-        size="sm"
+        variant="ghost"
+        size="icon-sm"
+        aria-haspopup="dialog"
+        aria-label={action}
+        title={action}
         disabled={mutation.pending}
         onClick={() => {
           if (!intent) {
@@ -92,7 +98,7 @@ export function ReviewDismissal({
           setOpen(true);
         }}
       >
-        {intent ? "Recover review dismissal" : "Dismiss review"}
+        <ShieldIcon aria-hidden="true" />
       </Button>
       <Dialog
         open={open}

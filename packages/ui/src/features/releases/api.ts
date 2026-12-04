@@ -1,4 +1,20 @@
+import type {
+  ReleaseAssetFile,
+  ReleaseAssetIntent,
+  ReleaseRepository,
+} from "./recovery-storage";
+import type { RequestLifetime } from "@/lib/request-lifetime";
 import { endpoint, type Ref, type Repository } from "@/lib/api";
+
+export interface ReleaseCreate {
+  request_id: string;
+  tag_name: string;
+  target_oid: string;
+  title: string;
+  body: string;
+  prerelease: boolean;
+  draft: boolean;
+}
 
 export interface Release {
   number: number;
@@ -15,6 +31,9 @@ export interface Release {
   published_at: number | null;
   updated_at: number;
   assets: ReleaseAsset[];
+  pending_assets?:
+    | { id: string; name: string; expected_version: number }[]
+    | null;
 }
 
 export interface ReleaseAsset {
@@ -41,21 +60,23 @@ export async function mutateRelease<T>(
   release: Release,
   method: "PATCH" | "DELETE",
   body: object,
+  lifetime: RequestLifetime,
 ) {
-  const response = await fetch(endpoint(repo, `releases/${release.number}`), {
-    method,
-    headers: {
-      Accept: "application/json",
-      "Content-Type": "application/json",
-      "X-CSRF-Token": csrf,
-      "X-Crab-Repository-Id": repo.id,
+  const response = await lifetime.fetch(
+    endpoint(repo, `releases/${release.number}`),
+    {
+      method,
+      headers: {
+        Accept: "application/json",
+        "Content-Type": "application/json",
+        "X-CSRF-Token": csrf,
+        "X-Crab-Repository-Id": repo.id,
+      },
+      body: JSON.stringify(body),
     },
-    body: JSON.stringify(body),
-  });
-  if (response.status === 401)
-    window.dispatchEvent(new Event("crab-session-expired"));
+  );
   if (response.status === 204) return undefined;
-  const result = (await response.json()) as T & {
+  const result = (await lifetime.read(() => response.json())) as T & {
     error?: { message?: string };
   };
   if (!response.ok)
@@ -66,32 +87,34 @@ export async function mutateRelease<T>(
 }
 
 export async function uploadReleaseAsset(
-  repo: Repository,
+  repo: ReleaseRepository,
   csrf: string,
-  release: Release,
+  intent: ReleaseAssetIntent,
+  declaration: ReleaseAssetFile,
   file: File,
+  lifetime: RequestLifetime,
 ) {
   const params = new URLSearchParams({
-    request_id: crypto.randomUUID(),
-    name: file.name,
-    version: String(release.version),
+    request_id: declaration.request_id,
+    name: declaration.name,
+    version: String(declaration.version),
+    size: String(declaration.size),
+    sha256: declaration.sha256,
   });
-  const response = await fetch(
-    `${endpoint(repo, `releases/${release.number}/assets`)}${params}`,
+  const response = await lifetime.fetch(
+    `${endpoint(repo, `releases/${intent.release}/assets`)}${params}`,
     {
       method: "POST",
       headers: {
         Accept: "application/json",
-        "Content-Type": file.type || "application/octet-stream",
+        "Content-Type": declaration.content_type,
         "X-CSRF-Token": csrf,
         "X-Crab-Repository-Id": repo.id,
       },
       body: file,
     },
   );
-  if (response.status === 401)
-    window.dispatchEvent(new Event("crab-session-expired"));
-  const result = (await response.json()) as Release & {
+  const result = (await lifetime.read(() => response.json())) as Release & {
     error?: { message?: string };
   };
   if (!response.ok)
@@ -102,12 +125,13 @@ export async function uploadReleaseAsset(
 }
 
 export async function removeReleaseAsset(
-  repo: Repository,
+  repo: ReleaseRepository,
   csrf: string,
   release: Release,
   assetId: string,
+  lifetime: RequestLifetime,
 ) {
-  const response = await fetch(
+  const response = await lifetime.fetch(
     endpoint(
       repo,
       `releases/${release.number}/assets/${encodeURIComponent(assetId)}`,
@@ -123,9 +147,7 @@ export async function removeReleaseAsset(
       body: JSON.stringify({ version: release.version }),
     },
   );
-  if (response.status === 401)
-    window.dispatchEvent(new Event("crab-session-expired"));
-  const result = (await response.json()) as Release & {
+  const result = (await lifetime.read(() => response.json())) as Release & {
     error?: { message?: string };
   };
   if (!response.ok)

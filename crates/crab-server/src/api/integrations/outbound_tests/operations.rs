@@ -230,7 +230,7 @@ async fn releases_assets_statuses_and_checks_deliver_committed_operations() {
     for _ in 0..2 {
         h.http
             .post(format!(
-                "{}{release_path}/assets?request_id={asset_id}&name=delivery.txt&version=2",
+                "{}{release_path}/assets?request_id={asset_id}&name=delivery.txt&version=2&size=17&sha256=b9326a10a05449bdd600da96041f0cd9003f96c8c721a34d31417542aa6cc0a0",
                 h.origin
             ))
             .header(axum::http::header::COOKIE, &alice)

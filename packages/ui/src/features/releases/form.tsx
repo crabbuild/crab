@@ -1,9 +1,24 @@
+import { useRequestLifetime, isStaleRequest } from "@/lib/request-lifetime";
 import { Checkbox } from "@/components/ui/checkbox";
-import { FieldSelect } from "@/components/ui/field-select";
 import { Input } from "@/components/ui/input";
 import { Button } from "@/components/ui/button";
 import { repoHref } from "@/lib/repository-route";
-import { useMemo, useState, type ReactNode } from "react";
+import { useContext, useEffect, useRef, useState, type ReactNode } from "react";
+import { RequestIdentity } from "@/lib/request-lifetime";
+import { hashFile } from "@/lib/file-identity";
+import { useReleaseCommands } from "./recovery";
+import {
+  validAssetFile,
+  readReleaseEditDraft,
+  saveReleaseEditDraft,
+  releaseDraftEvent,
+  releaseEditDraftKey,
+  releaseEditDraftCheckpoint,
+  type ReleaseEditDraftChange,
+  type ReleaseEditDraftRecord,
+  type ReleaseEditBody,
+  type ReleaseAssetIntent,
+} from "./recovery-storage";
 
 import {
   DownloadIcon,
@@ -21,20 +36,12 @@ import {
 } from "@/lib/api";
 import { Editor } from "@/components/discussion/editor";
 import { Failure } from "@/components/discussion/failure";
-import { useSubmission } from "@/components/discussion/hooks";
-import {
-  mutateRelease,
-  removeReleaseAsset,
-  refName,
-  type Release,
-  type ReleaseAsset,
-  uploadReleaseAsset,
-} from "./api";
+import { removeReleaseAsset, type Release, type ReleaseAsset } from "./api";
 import { Result } from "@/components/request/result";
 import { short } from "@/lib/format";
 import { ReleaseNotesGenerator } from "./generate-notes";
 
-function ReleaseNotesFields({
+export function ReleaseNotesFields({
   title,
   body,
   prerelease,
@@ -120,9 +127,71 @@ function ReleaseAssetsEditor({
   setVersion: (version: number) => void;
   setError: (message: string | undefined) => void;
 }) {
+  const account = useContext(RequestIdentity);
+  const commands = useReleaseCommands();
   const [uploading, setUploading] = useState(false);
   const [removing, setRemoving] = useState<string>();
+  const [unfinished, setUnfinished] = useState(release.pending_assets);
+  const hashing = useRef<AbortController | null>(null);
+  const capture = useRequestLifetime({
+    scope: `${repo.id}:${release.number}`,
+    route: true,
+    reset: () => {
+      hashing.current?.abort();
+      setUploading(false);
+      setRemoving(undefined);
+      setError(undefined);
+    },
+  });
+  useEffect(() => () => hashing.current?.abort(), []);
   const current = { ...release, version, assets };
+  const busy = pending || uploading || Boolean(removing) || commands.pending;
+  async function remove(id: string, name: string, negative: boolean) {
+    const lifetime = capture();
+    setRemoving(id);
+    setError(undefined);
+    try {
+      let reviewed = current;
+      if (negative) {
+        const response = await lifetime.fetch(
+          endpoint(repo, `releases/${release.number}`),
+          { headers: { "X-Crab-Repository-Id": repo.id } },
+        );
+        reviewed = await lifetime.read(() => response.json());
+        lifetime.check();
+        if (!response.ok || reviewed.number !== release.number)
+          throw new Error(
+            "Current release access is required to cancel this exact request.",
+          );
+        if (
+          !window.confirm(
+            `Cancel or remove ${name} at release version ${reviewed.version}? The upload may have completed.`,
+          )
+        )
+          return;
+      }
+      const updated = await removeReleaseAsset(
+        repo,
+        csrf,
+        reviewed,
+        id,
+        lifetime,
+      );
+      lifetime.check();
+      setAssets(updated.assets);
+      setVersion(updated.version);
+      setUnfinished((items) => items?.filter((item) => item.id !== id));
+    } catch (failure) {
+      if (isStaleRequest(failure) || !lifetime.current()) return;
+      setError(
+        failure instanceof Error
+          ? failure.message
+          : "Cancellation or removal may have completed. Inspect the exact request before starting another.",
+      );
+    } finally {
+      if (lifetime.current()) setRemoving(undefined);
+    }
+  }
   return (
     <section
       className="release-assets-editor"
@@ -132,8 +201,8 @@ function ReleaseAssetsEditor({
         <div>
           <h3 id="release-assets-heading">Attach binaries</h3>
           <p>
-            Upload files people can download from this release. Draft releases
-            keep attachments private.
+            Upload downloadable files. The original byte manifest is saved in
+            this tab; reload recovery requires the same files.
           </p>
         </div>
         <label className="button-link">
@@ -142,40 +211,116 @@ function ReleaseAssetsEditor({
             type="file"
             multiple
             hidden
-            disabled={pending || uploading}
+            disabled={busy || commands.locked || !Array.isArray(unfinished)}
             onChange={async (event) => {
               const files = Array.from(event.target.files ?? []);
               event.target.value = "";
-              if (!files.length) return;
+              if (!files.length || !account) return;
+              const lifetime = capture();
+              const controller = new AbortController();
+              hashing.current?.abort();
+              hashing.current = controller;
               setUploading(true);
               setError(undefined);
               try {
-                for (const file of files) {
-                  const updated = await uploadReleaseAsset(
-                    repo,
-                    csrf,
-                    current,
-                    file,
+                if (
+                  files.length + assets.length + (unfinished?.length ?? 0) >
+                  96
+                )
+                  throw new Error(
+                    "A release supports at most 96 attached or unfinished files. Cancel unfinished requests before adding more.",
                   );
-                  setAssets(updated.assets ?? []);
+                const manifest: ReleaseAssetIntent = {
+                  kind: "assets",
+                  account,
+                  repo: { id: repo.id, owner: repo.owner, name: repo.name },
+                  release: release.number,
+                  files: [],
+                };
+                for (let index = 0; index < files.length; index++) {
+                  const file = files[index];
+                  if (file.size > 512 * 1024 * 1024)
+                    throw new Error(
+                      "Release assets must be no larger than 512 MiB.",
+                    );
+                  const entry = {
+                    request_id: crypto.randomUUID(),
+                    version: version + index,
+                    name: file.name,
+                    content_type: file.type || "application/octet-stream",
+                    size: file.size,
+                    sha256: await hashFile(file, controller.signal),
+                  };
+                  lifetime.check();
+                  if (!validAssetFile(entry))
+                    throw new Error(
+                      "Choose a valid asset filename and type before uploading.",
+                    );
+                  manifest.files.push(entry);
+                }
+                if (
+                  new Set(manifest.files.map((file) => file.name)).size !==
+                  files.length
+                )
+                  throw new Error("Choose distinct asset names.");
+                lifetime.check();
+                const updated = await commands.submitAssets(manifest, files);
+                lifetime.check();
+                if (updated) {
+                  setAssets(updated.assets);
                   setVersion(updated.version);
-                  current.version = updated.version;
-                  current.assets = updated.assets ?? [];
                 }
               } catch (failure) {
-                setError(
-                  failure instanceof Error
-                    ? failure.message
-                    : "The release asset could not be uploaded",
-                );
+                if (lifetime.current())
+                  setError(
+                    failure instanceof Error
+                      ? failure.message
+                      : "The file could not be hashed. No upload was sent.",
+                  );
               } finally {
-                setUploading(false);
+                if (hashing.current === controller) hashing.current = null;
+                if (lifetime.current()) setUploading(false);
               }
             }}
           />
         </label>
       </div>
-      {uploading && <p className="muted">Uploading files…</p>}
+      {uploading && (
+        <p role="status">Verifying and uploading original files…</p>
+      )}
+      {!Array.isArray(unfinished) && (
+        <p role="alert">
+          Release asset recovery requires operator preparation. Existing
+          downloads remain available.
+        </p>
+      )}
+      {unfinished && unfinished.length > 0 && (
+        <div>
+          <h4>Unfinished upload requests</h4>
+          <p>
+            These requests may not have attached. Cancel or remove an exact
+            request before choosing a replacement; cancelling also stops a
+            delayed upload.
+          </p>
+          <ul>
+            {unfinished.map((item) => (
+              <li key={item.id}>
+                <span>
+                  {item.name} · requested at version {item.expected_version}
+                </span>
+                <Button
+                  type="button"
+                  variant="outline"
+                  disabled={busy}
+                  onClick={() => void remove(item.id, item.name, true)}
+                >
+                  Cancel or remove {item.name}
+                </Button>
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
       {assets.length ? (
         <ul className="release-asset-list">
           {assets.map((asset) => (
@@ -192,31 +337,8 @@ function ReleaseAssetsEditor({
                 size="sm"
                 variant="ghost"
                 aria-label={`Remove ${asset.name}`}
-                disabled={pending || uploading || Boolean(removing)}
-                onClick={async () => {
-                  setRemoving(asset.id);
-                  setError(undefined);
-                  try {
-                    const updated = await removeReleaseAsset(
-                      repo,
-                      csrf,
-                      current,
-                      asset.id,
-                    );
-                    setAssets(updated.assets ?? []);
-                    setVersion(updated.version);
-                    current.version = updated.version;
-                    current.assets = updated.assets ?? [];
-                  } catch (failure) {
-                    setError(
-                      failure instanceof Error
-                        ? failure.message
-                        : "The release asset could not be removed",
-                    );
-                  } finally {
-                    setRemoving(undefined);
-                  }
-                }}
+                disabled={busy}
+                onClick={() => void remove(asset.id, asset.name, false)}
               >
                 <TrashIcon data-icon="inline-start" />
               </Button>
@@ -243,42 +365,181 @@ function EditReleaseForm({
   csrf: string;
   onPublished: () => void;
 }) {
-  const [title, setTitle] = useState(release.title);
-  const [body, setBody] = useState(release.body);
-  const [prerelease, setPrerelease] = useState(release.prerelease);
+  const account = useContext(RequestIdentity);
+  const commands = useReleaseCommands();
+  const [initial] = useState(() => {
+    let raw: string | null = null;
+    try {
+      raw = account
+        ? sessionStorage.getItem(
+            releaseEditDraftKey(account, repo.id, release.number),
+          )
+        : null;
+      const saved = account
+        ? readReleaseEditDraft(account, repo.id, release.number)
+        : null;
+      return { saved, raw, error: undefined as string | undefined };
+    } catch (cause) {
+      return {
+        saved: null,
+        raw,
+        error:
+          cause instanceof Error
+            ? cause.message
+            : "Release edit storage is unavailable.",
+      };
+    }
+  });
+  const restored =
+    initial.saved?.data.version === release.version &&
+    initial.saved.tag === release.tag_name
+      ? initial.saved.data
+      : null;
+  const [proposal, setProposal] = useState<ReleaseEditBody>(
+    () =>
+      restored ?? {
+        version: release.version,
+        title: release.title,
+        body: release.body,
+        prerelease: release.prerelease,
+        draft: release.draft,
+      },
+  );
+  const expected = useRef(initial.raw);
+  const owner = useRef({});
   const [assets, setAssets] = useState(release.assets ?? []);
   const [version, setVersion] = useState(release.version);
   const [pendingAction, setPendingAction] = useState<"draft" | "publish">();
-  const [error, setError] = useState<string>();
-  const pending = Boolean(pendingAction);
+  const [error, setError] = useState(initial.error);
+  const [, refresh] = useState(0);
+  useEffect(() => {
+    const changed = (event: Event) => {
+      const detail = (event as CustomEvent<ReleaseEditDraftChange>).detail;
+      if (
+        detail?.removed &&
+        account &&
+        detail.key === releaseEditDraftKey(account, repo.id, release.number) &&
+        detail.content === expected.current
+      )
+        // An ACK/discard can clear the old durable baseline while unsaved text
+        // belongs to this editor. Release its raw claim without erasing that text.
+        expected.current = null;
+      refresh((value) => value + 1);
+    };
+    window.addEventListener(releaseDraftEvent, changed);
+    return () => window.removeEventListener(releaseDraftEvent, changed);
+  }, []);
+  let stale = version !== proposal.version;
+  let storageError: string | undefined;
+  try {
+    const saved = account
+      ? readReleaseEditDraft(account, repo.id, release.number)
+      : null;
+    stale ||=
+      !!saved &&
+      (saved.data.version !== release.version ||
+        saved.tag !== release.tag_name);
+  } catch (cause) {
+    storageError =
+      cause instanceof Error
+        ? cause.message
+        : "Release edit storage is unavailable.";
+  }
+  const pending = commands.locked || Boolean(pendingAction);
+  const capture = useRequestLifetime({
+    scope: repo.id,
+    route: true,
+    reset: () => {
+      setPendingAction(undefined);
+      setError(undefined);
+    },
+  });
   const detailHref = repoHref(repo, {
     view: "releases",
     release: release.tag_name,
   });
-  const update = async (draft: boolean) => {
-    setPendingAction(draft ? "draft" : "publish");
+  function save(data: ReleaseEditBody) {
+    if (!account) return;
+    const record: ReleaseEditDraftRecord = {
+      format: 1,
+      kind: "edit",
+      account,
+      repo: { id: repo.id, owner: repo.owner, name: repo.name },
+      release: release.number,
+      tag: release.tag_name,
+      data,
+    };
+    try {
+      const checkpoint = saveReleaseEditDraft(record, expected.current);
+      expected.current = checkpoint.content;
+      window.dispatchEvent(
+        new CustomEvent<ReleaseEditDraftChange>(releaseDraftEvent, {
+          detail: { ...checkpoint, owner: owner.current },
+        }),
+      );
+      return checkpoint;
+    } catch (cause) {
+      // Keep one latest volatile proposal for this mounted owner above route
+      // gates; storage failure must not hide its only export after access loss.
+      window.dispatchEvent(
+        new CustomEvent<ReleaseEditDraftChange>(releaseDraftEvent, {
+          detail: {
+            ...releaseEditDraftCheckpoint(record),
+            record,
+            owner: owner.current,
+            volatile: true,
+          },
+        }),
+      );
+      throw cause;
+    }
+  }
+  function change(update: Partial<ReleaseEditBody>) {
+    const next = { ...proposal, ...update };
+    setProposal(next);
     setError(undefined);
     try {
-      await mutateRelease(repo, csrf, release, "PATCH", {
-        version,
-        title,
+      save(next);
+    } catch (cause) {
+      setError(
+        cause instanceof Error
+          ? cause.message
+          : "Release edit storage is unavailable. Keep your text before leaving.",
+      );
+    }
+  }
+  const update = async (draft: boolean) => {
+    if (!account || pending || stale || storageError) return;
+    const lifetime = capture();
+    setPendingAction(draft ? "draft" : "publish");
+    setError(undefined);
+    const body = { ...proposal, draft };
+    try {
+      const checkpoint = save(body);
+      if (!checkpoint) return;
+      lifetime.check();
+      const result = await commands.submitEdit({
+        kind: "edit",
+        account,
+        repo: { id: repo.id, owner: repo.owner, name: repo.name },
+        release: release.number,
+        tag: release.tag_name,
         body,
-        prerelease,
-        draft,
+        prepared: JSON.stringify(body),
+        draft: checkpoint,
       });
+      if (!lifetime.current() || !result) return;
       if (release.draft && !draft) onPublished();
       navigate(detailHref);
     } catch (failure) {
+      if (!lifetime.current() || isStaleRequest(failure)) return;
       setError(
         failure instanceof Error
           ? failure.message
-          : !release.draft
-            ? "The release could not be updated"
-            : draft
-              ? "The draft could not be saved"
-              : "The release could not be published",
+          : "The release edit could not be saved. Keep the original proposal.",
       );
-      setPendingAction(undefined);
+    } finally {
+      if (lifetime.current()) setPendingAction(undefined);
     }
   };
   return (
@@ -306,13 +567,13 @@ function EditReleaseForm({
         <code>{short(release.target_oid)}</code>
       </div>
       <ReleaseNotesFields
-        title={title}
-        body={body}
-        prerelease={prerelease}
-        pending={pending}
-        setTitle={setTitle}
-        setBody={setBody}
-        setPrerelease={setPrerelease}
+        title={proposal.title}
+        body={proposal.body}
+        prerelease={proposal.prerelease}
+        pending={pending || stale || !!storageError}
+        setTitle={(title) => change({ title })}
+        setBody={(body) => change({ body })}
+        setPrerelease={(prerelease) => change({ prerelease })}
         generator={
           release.draft && (
             <ReleaseNotesGenerator
@@ -320,9 +581,9 @@ function EditReleaseForm({
               tag={release.tag_name}
               tags={tags}
               target={release.target_oid}
-              pending={pending}
+              pending={pending || stale || !!storageError}
               append={(notes) =>
-                setBody((current) => appendNotes(current, notes))
+                change({ body: appendNotes(proposal.body, notes) })
               }
             />
           )
@@ -339,7 +600,15 @@ function EditReleaseForm({
         setVersion={setVersion}
         setError={setError}
       />
-      <Failure message={error} />
+      {stale && (
+        <p role="alert">
+          The saved edit targets an older release version. Its original text
+          remains available in Saved release work for export. Compare current
+          state and explicitly discard local work before reloading to review a
+          new edit; the proposal is never rebased automatically.
+        </p>
+      )}
+      <Failure message={storageError || error} />
       <div className="release-form-actions">
         <Button
           variant="outline"
@@ -351,14 +620,18 @@ function EditReleaseForm({
         </Button>
         <div className="release-form-submit">
           {release.draft && (
-            <Button variant="outline" type="submit" disabled={pending}>
+            <Button
+              variant="outline"
+              type="submit"
+              disabled={pending || stale || !!storageError}
+            >
               {pendingAction === "draft" ? "Saving…" : "Save draft"}
             </Button>
           )}
           <Button
             type={release.draft ? "button" : "submit"}
             variant="default"
-            disabled={pending}
+            disabled={pending || stale || !!storageError}
             onClick={release.draft ? () => void update(false) : undefined}
           >
             {release.draft
@@ -388,6 +661,7 @@ export function EditRelease({
   csrf: string;
   onPublished: () => void;
 }) {
+  const account = useContext(RequestIdentity);
   const release = useRequest<Release>(
     endpoint(repo, `releases/tag/${encodeURIComponent(tag)}`),
   );
@@ -395,7 +669,7 @@ export function EditRelease({
     <Result state={release}>
       {(current) => (
         <EditReleaseForm
-          key={`${current.number}:${current.version}`}
+          key={`${account}:${repo.id}:${current.number}:${current.version}`}
           repo={repo}
           release={current}
           tags={refs.refs.filter((ref) => ref.name.startsWith("refs/tags/"))}
@@ -407,217 +681,6 @@ export function EditRelease({
   );
 }
 
-function appendNotes(current: string, notes: string) {
+export function appendNotes(current: string, notes: string) {
   return current.trim() ? `${current.trimEnd()}\n\n${notes}` : notes;
-}
-
-export function NewRelease({
-  repo,
-  refs,
-  csrf,
-  onPublished,
-}: {
-  repo: Repository;
-  refs: Refs;
-  csrf: string;
-  onPublished: () => void;
-}) {
-  const branches = useMemo(
-    () => refs.refs.filter((ref) => ref.name.startsWith("refs/heads/")),
-    [refs.refs],
-  );
-  const tags = useMemo(
-    () => refs.refs.filter((ref) => ref.name.startsWith("refs/tags/")),
-    [refs.refs],
-  );
-  const [tag, setTag] = useState("");
-  const [branch, setBranch] = useState(
-    refs.head?.name ?? branches[0]?.name ?? "",
-  );
-  const [title, setTitle] = useState("");
-  const [body, setBody] = useState("");
-  const [prerelease, setPrerelease] = useState(false);
-  const [pendingAction, setPendingAction] = useState<"draft" | "publish">();
-  const [error, setError] = useState<string>();
-  const submission = useSubmission();
-  const existingTag = tags.find((ref) => refName(ref) === tag.trim());
-  const selectedBranch = branches.find((ref) => ref.name === branch);
-  const target = existingTag?.peeled ?? existingTag?.oid ?? selectedBranch?.oid;
-  const pending = Boolean(pendingAction);
-
-  const submit = async (draft: boolean) => {
-    if (!target) return;
-    const input = {
-      tag_name: tag.trim(),
-      target_oid: target,
-      title,
-      body,
-      prerelease,
-      draft,
-    };
-    setPendingAction(draft ? "draft" : "publish");
-    setError(undefined);
-    try {
-      const response = await fetch(endpoint(repo, "releases"), {
-        method: "POST",
-        headers: {
-          Accept: "application/json",
-          "Content-Type": "application/json",
-          "X-CSRF-Token": csrf,
-          "X-Crab-Repository-Id": repo.id,
-        },
-        body: JSON.stringify({ request_id: submission(input), ...input }),
-      });
-      if (response.status === 401)
-        window.dispatchEvent(new Event("crab-session-expired"));
-      const result = (await response.json()) as Release & {
-        error?: { message?: string };
-      };
-      if (!response.ok)
-        throw new Error(
-          result.error?.message ?? `Request failed (${response.status})`,
-        );
-      if (!draft) onPublished();
-      navigate(
-        repoHref(repo, {
-          view: "releases",
-          release: result.tag_name,
-        }),
-      );
-    } catch (failure) {
-      setError(
-        failure instanceof Error
-          ? failure.message
-          : draft
-            ? "The draft could not be saved"
-            : "The release could not be published",
-      );
-      setPendingAction(undefined);
-    }
-  };
-
-  if (repo.archived || repo.access !== "write")
-    return (
-      <div className="notice error" role="alert">
-        Write access to an active repository is required to publish a release.
-      </div>
-    );
-
-  return (
-    <form
-      className="new-release"
-      onSubmit={async (event) => {
-        event.preventDefault();
-        await submit(false);
-      }}
-    >
-      <div className="new-release-heading">
-        <div>
-          <h2>New release</h2>
-          <p>
-            Publish a Git tag with release notes, source archives, and binaries.
-          </p>
-        </div>
-        <TagIcon size={24} />
-      </div>
-      <fieldset className="release-target-picker">
-        <legend>Choose a tag</legend>
-        <label htmlFor="release-tag">Tag name</label>
-        <Input
-          id="release-tag"
-          value={tag}
-          onChange={(event) => setTag(event.target.value)}
-          placeholder="v1.0.0"
-          maxLength={255}
-          required
-          disabled={pending}
-          autoFocus
-        />
-        <label htmlFor="release-target">Target</label>
-        <FieldSelect
-          id="release-target"
-          value={existingTag ? "existing-tag" : branch}
-          onValueChange={(nextValue) => setBranch(nextValue)}
-          disabled={pending || Boolean(existingTag)}
-          required
-          options={[
-            ...(existingTag
-              ? [
-                  {
-                    value: "existing-tag",
-                    label: (
-                      <>
-                        {refName(existingTag)}({short(target ?? "")})
-                      </>
-                    ),
-                  },
-                ]
-              : []),
-            ...branches.map((ref) => ({
-              value: ref.name,
-              label: (
-                <>
-                  {refName(ref)}({short(ref.oid)})
-                </>
-              ),
-            })),
-          ]}
-        />
-        {existingTag && (
-          <p className="muted release-existing-tag">
-            Existing tag <strong>{refName(existingTag)}</strong> targets{" "}
-            <code>{short(target ?? "")}</code>.
-          </p>
-        )}
-      </fieldset>
-      <ReleaseNotesFields
-        title={title}
-        body={body}
-        prerelease={prerelease}
-        pending={pending}
-        setTitle={setTitle}
-        setBody={setBody}
-        setPrerelease={setPrerelease}
-        generator={
-          target && (
-            <ReleaseNotesGenerator
-              key={`${repo.id}:${target}:${existingTag?.name ?? ""}`}
-              repo={repo}
-              tag={tag.trim()}
-              tags={tags}
-              target={target}
-              pending={pending}
-              append={(notes) =>
-                setBody((current) => appendNotes(current, notes))
-              }
-            />
-          )
-        }
-      />
-      <Failure message={error} />
-      <div className="release-form-actions">
-        <Button
-          variant="outline"
-          type="button"
-          onClick={() => navigate(repoHref(repo, { view: "releases" }))}
-          disabled={pending}
-        >
-          Cancel
-        </Button>
-        <div className="release-form-submit">
-          <Button
-            variant="outline"
-            type="button"
-            disabled={pending || !target}
-            onClick={() => void submit(true)}
-          >
-            {pendingAction === "draft" ? "Saving…" : "Save draft"}
-          </Button>
-          <Button type="submit" variant="default" disabled={pending || !target}>
-            {pendingAction === "publish" ? "Publishing…" : "Publish release"}
-          </Button>
-        </div>
-      </div>
-    </form>
-  );
 }

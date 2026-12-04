@@ -438,6 +438,7 @@ async fn load_credential(
 /// A user-facing reason that never contains credentials or internal detail.
 fn summary(error: &ImportError) -> String {
     match error {
+        ImportError::NativePointer(_) => super::NATIVE_POINTER_MESSAGE.into(),
         ImportError::Git(message) => message.clone(),
         ImportError::Invalid(message) => (*message).into(),
         ImportError::Ruleset => "Organization rules restrict the mirrored refs".into(),

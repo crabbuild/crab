@@ -231,7 +231,7 @@ impl ViewRetention {
             .timeout(REQUEST_TIMEOUT)
             .send()
             .await
-            .map_err(&request_error)?;
+            .map_err(request_error)?;
         if response.status() != reqwest::StatusCode::OK {
             return Err(AuthError::CrabAuthRejected {
                 status: response.status().as_u16(),
@@ -241,7 +241,7 @@ impl ViewRetention {
             });
         }
         let mut reply = Vec::new();
-        while let Some(chunk) = response.chunk().await.map_err(&request_error)? {
+        while let Some(chunk) = response.chunk().await.map_err(request_error)? {
             if reply.len().saturating_add(chunk.len()) > MAX_REPLY_BYTES {
                 return Err(invalid_reply());
             }

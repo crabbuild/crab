@@ -6,7 +6,7 @@ use uuid::Uuid;
 
 use super::{
     FetchGrant, ForkSource, ImportAccount, ImportContext, ImportError, InternalGit,
-    OrganizationDestination,
+    OrganizationDestination, ReceiveGrant,
     git::{configure_git, default_branch, mirror_refs, mirror_size, push_mirror, run_git},
     jobs, native,
     remote::Remote,
@@ -46,7 +46,7 @@ pub(super) async fn run_import(
             job.update(jobs::State::Running, "Checking import progress")
                 .await?;
             let catalog = server.catalog().ok_or(ImportError::Unavailable)?;
-            let repository_id = account.jobs(catalog.root()).repository_id(id);
+            let repository_id = account.jobs(&catalog).repository_id(id)?;
             import_repository(
                 &server,
                 &context,
@@ -89,6 +89,10 @@ pub(super) async fn run_import(
         ),
         Err(error) => {
             let message = match &error {
+                ImportError::NativePointer(_) => super::NATIVE_POINTER_MESSAGE,
+                ImportError::RepositoryFormat(_) => {
+                    "An operator must upgrade repository storage before this import can resume"
+                }
                 ImportError::Git(_) if request.fork_source.is_some() => {
                     "The fork could not copy Git history or large-file payloads. Check the source and resume this job."
                 }
@@ -99,6 +103,9 @@ pub(super) async fn run_import(
                     "The import did not finish. Resume this job to continue."
                 }
                 ImportError::Busy => "Import storage is busy; retry shortly",
+                ImportError::LegacySnapshotUnavailable => {
+                    "The original ref snapshot is unavailable. Ask an operator to inspect offline recovery; the original job is retained."
+                }
                 ImportError::SourceChanged => {
                     "The source refs changed. Restore the original source snapshot before resuming."
                 }
@@ -137,7 +144,7 @@ pub(super) async fn run_import(
     }
 }
 
-async fn import_repository(
+pub(super) async fn import_repository(
     server: &Arc<Server>,
     context: &ImportContext,
     job: &Arc<jobs::Writer>,
@@ -181,8 +188,9 @@ async fn import_repository(
         }
         let snapshot = job
             .snapshot()
-            .await
+            .await?
             .ok_or(ImportError::DestinationChanged)?;
+        job.require_full_capture().await?;
         if let Some(owner) = organization {
             owner
                 .initialize_properties(server, job, record.id, &request.properties)
@@ -208,9 +216,38 @@ async fn import_repository(
             .await;
         }
         if !view.refs().is_empty()
-            || view.head().strip_prefix("refs/heads/") != Some(&snapshot.default_branch)
+            || view.head().strip_prefix("refs/heads/") != Some(snapshot.default_branch())
         {
             return Err(ImportError::DestinationChanged);
+        }
+    }
+    job.require_full_capture().await?;
+    if job.snapshot().await?.is_none() {
+        // A new-format pre-pin crash may capture once only if no durable
+        // destination or Git staging exists. A partial prior attempt is not a new intent.
+        let root = catalog.root();
+        let prefix = root
+            .repository_prefix(&format!("git-imports/{id}"))
+            .map_err(ImportError::Setup)?;
+        if document
+            .repositories
+            .iter()
+            .any(|record| record.id == id || record.prefix == format!("git-imports/{id}"))
+            || root
+                .store
+                .list_prefix_bounded(&object_store::path::Path::from(format!("{prefix}/")), 1)
+                .await?
+                .is_none_or(|keys| !keys.is_empty())
+        {
+            return Err(ImportError::DestinationChanged);
+        }
+        let staging = root.path(&format!(
+            ".crab/http-server/v1/git-imports/staging/{id}.pack"
+        ));
+        match root.store.head(&staging).await {
+            Ok(_) => return Err(ImportError::DestinationChanged),
+            Err(crab_storage::StorageError::NotFound { .. }) => {}
+            Err(error) => return Err(error.into()),
         }
     }
     if request.fork_source.is_none() {
@@ -227,148 +264,204 @@ async fn import_repository(
         .await;
     }
 
-    job.update(jobs::State::Running, "Cloning from Git").await?;
-    // Leave the receiver's initial pack reservation available while cloning.
-    // A fixed 8 GiB reservation rejects small imports on a constrained node
-    // before the mirror size is known, even though the mirror would fit.
-    let clone_reservation = MAX_IMPORT_MIRROR_BYTES.min(
-        server
-            .local_staging
-            .available_bytes()
-            .saturating_sub(crate::git::receive::IMPORT_RECEIVE_INITIAL_RESERVATION),
-    );
-    if clone_reservation == 0 {
-        return Err(ImportError::Busy);
-    }
-    let directory = match server
-        .local_staging
-        .create(clone_reservation, cancellation)
-        .await
-    {
-        Ok(directory) => directory,
-        Err(error) => return Err(ImportError::Staging(error)),
-    };
-    let mirror = directory.path().join("repository.git");
-    let fork_source = match &fork {
-        None => None,
-        Some(fork) => {
-            account.check(server).await?;
-            let (source, _) = fork.current(server).await?;
-            let grant = context.register(InternalGit::Fetch(Arc::new(FetchGrant {
-                route: repository_route(&source),
-                writer: Arc::clone(job),
-                fork: Arc::clone(fork),
-                destination: organization,
-            })));
-            Some((
-                context.destination_url(&source.config.owner, &source.config.name),
-                grant,
-            ))
-        }
-    };
-    let (source, key) = match &fork_source {
-        Some((url, grant)) => (url.as_str(), Some(grant.key.to_hex())),
-        None => (request.source.as_str(), None),
-    };
-    let key = key.as_ref().map(|value| value.as_str());
-    let mut clone = Command::new("git");
-    clone.args(["clone", "--quiet"]);
-    if request.default_branch_only {
-        clone.args(["--bare", "--single-branch", "--no-tags"]);
-    } else {
-        clone.arg("--mirror");
-    }
-    clone.arg("--").arg(source).arg(&mirror);
-    configure_git(&mut clone, request.token.as_deref(), key);
-    run_git(clone, cancellation, key.or(request.token.as_deref())).await?;
-    drop(fork_source);
-
-    // The upper bound protects the clone while it is being created, but keeping
-    // that reservation during publication double-counts the local mirror and
-    // incoming receive pack. Shrink it to the measured mirror plus a small
-    // command margin before the first internal push so normal-sized imports can
-    // share the node's bounded staging budget with the receiver.
-    let mirror_bytes = mirror_size(&mirror).await?;
-    let mirror_reservation = mirror_bytes
-        .checked_add(IMPORT_MIRROR_RESERVE_MARGIN)
-        .filter(|reservation| *reservation <= MAX_IMPORT_MIRROR_BYTES)
-        .ok_or_else(|| ImportError::Git("Git source exceeds the import storage limit".into()))?;
-    server
-        .local_staging
-        .resize(&directory, mirror_reservation)
-        .map_err(ImportError::Staging)?;
-
-    job.update(jobs::State::Running, "Validating Git history")
+    let (source, _) = fork
+        .as_ref()
+        .ok_or(ImportError::NotFound)?
+        .current(server)
         .await?;
-    let refs = mirror_refs(&mirror, cancellation).await?;
-    if refs.len() > MAX_IMPORT_REFS {
-        return Err(ImportError::Git(format!(
-            "Git source has too many refs (maximum {MAX_IMPORT_REFS})"
-        )));
-    }
-    let branch = default_branch(&mirror, &refs, cancellation).await?;
-    if request.default_branch_only && refs.len() != 1 {
-        return Err(ImportError::Git(
-            "The default-branch clone contains extra refs".into(),
-        ));
-    }
-    let snapshot = jobs::Snapshot::new(branch, &refs);
-    job.pin(&snapshot).await?;
-    job.update(jobs::State::Running, "Preparing Crab repository")
-        .await?;
-    let record = reserve_destination(
-        server,
-        account,
-        job,
-        &catalog,
-        namespace,
-        GitImportReservation {
-            id,
-            name: request.name.clone(),
-            description: request.description.clone(),
-            visibility: request.visibility,
-            forked_from: request.fork_source,
-            mirror: None,
-        },
-    )
-    .await?;
-    if record.application == RepositoryApplicationState::GitImportPending
-        && let Some(owner) = organization
-    {
-        owner
-            .initialize_properties(server, job, record.id, &request.properties)
-            .await?;
-    }
-    let repository = open_destination(&catalog, &record, &snapshot).await?;
-    let publication = if request.fork_source.is_some() {
-        "Publishing Git history and large files"
-    } else {
-        "Publishing Git history"
-    };
-    job.update(
-        jobs::State::Running,
-        &format!("{publication} ({} refs)", refs.len()),
-    )
-    .await?;
-    publish_snapshot(
-        context,
-        job,
-        snapshot.clone(),
-        repository,
-        &mirror,
+    // The pinned source pack and its catalog must survive clone and publication.
+    // Reusing publication admission drains renewals on every error/cancellation exit.
+    crab_remote::publication::with_leases(
+        &source.store,
+        &source.layout,
+        Vec::<String>::new(),
+        std::time::Duration::from_secs(300),
         cancellation,
-        organization,
-        fork.clone(),
-    )
-    .await?;
-    finish_destination(
-        server,
-        &catalog,
-        job,
-        id,
-        organization,
-        fork.as_deref(),
-        &snapshot,
+        |_holders, scoped| async move {
+            let cancellation = &scoped;
+            job.update(jobs::State::Running, "Cloning from Git").await?;
+            // Leave the receiver's initial pack reservation available while cloning.
+            // A fixed 8 GiB reservation rejects small imports on a constrained node
+            // before the mirror size is known, even though the mirror would fit.
+            let clone_reservation = MAX_IMPORT_MIRROR_BYTES.min(
+                server
+                    .local_staging
+                    .available_bytes()
+                    .saturating_sub(crate::git::receive::IMPORT_RECEIVE_INITIAL_RESERVATION),
+            );
+            if clone_reservation == 0 {
+                return Err(ImportError::Busy);
+            }
+            let directory = match server
+                .local_staging
+                .create(clone_reservation, cancellation)
+                .await
+            {
+                Ok(directory) => directory,
+                Err(error) => return Err(ImportError::Staging(error)),
+            };
+            let mirror = directory.path().join("repository.git");
+            let fork_source = match &fork {
+                None => None,
+                Some(fork) => {
+                    account.check(server).await?;
+                    let (source, _) = fork.current(server).await?;
+                    let capture = source
+                        .open_capsule_repository(
+                            server,
+                            crab_read::upload_pack_repository_options()
+                                .map_err(|error| ImportError::Setup(error.into()))?,
+                            cancellation,
+                        )
+                        .await
+                        .map_err(ImportError::Setup)?;
+                    let source_view = (source.id, capture.0.clone());
+                    let grant = context.register(InternalGit::Fetch(Arc::new(FetchGrant {
+                        capture: Arc::new(capture),
+                        route: repository_route(&source),
+                        writer: Arc::clone(job),
+                        fork: Arc::clone(fork),
+                        destination: organization,
+                    })));
+                    Some((
+                        context.destination_url(&source.config.owner, &source.config.name),
+                        grant,
+                        source_view,
+                    ))
+                }
+            };
+            let (source, key) = match &fork_source {
+                Some((url, grant, _)) => (url.as_str(), Some(grant.key.to_hex())),
+                None => (request.source.as_str(), None),
+            };
+            let key = key.as_ref().map(|value| value.as_str());
+            let saved = job.snapshot().await?;
+            if let Some(snapshot) = &saved {
+                super::git::fetch_snapshot(
+                    &mirror,
+                    source,
+                    &snapshot.discovered()?,
+                    request.token.as_deref(),
+                    key,
+                    cancellation,
+                )
+                .await?;
+            } else {
+                let mut clone = Command::new("git");
+                clone.args(["clone", "--quiet"]);
+                if request.default_branch_only {
+                    clone.args(["--bare", "--single-branch", "--no-tags"]);
+                } else {
+                    clone.arg("--mirror");
+                }
+                clone.arg("--").arg(source).arg(&mirror);
+                configure_git(&mut clone, request.token.as_deref(), key);
+                run_git(clone, cancellation, key.or(request.token.as_deref()), None).await?;
+            }
+            let source_view = fork_source.as_ref().map(|(_, _, view)| view.clone());
+            drop(fork_source);
+
+            // The upper bound protects the clone while it is being created, but keeping
+            // that reservation during publication double-counts the local mirror and
+            // incoming receive pack. Shrink it to the measured mirror plus a small
+            // command margin before the first internal push so normal-sized imports can
+            // share the node's bounded staging budget with the receiver.
+            let mirror_bytes = mirror_size(&mirror).await?;
+            let mirror_reservation = mirror_bytes
+                .checked_add(IMPORT_MIRROR_RESERVE_MARGIN)
+                .filter(|reservation| *reservation <= MAX_IMPORT_MIRROR_BYTES)
+                .ok_or_else(|| {
+                    ImportError::Git("Git source exceeds the import storage limit".into())
+                })?;
+            server
+                .local_staging
+                .resize(&directory, mirror_reservation)
+                .map_err(ImportError::Staging)?;
+
+            job.update(jobs::State::Running, "Validating Git history")
+                .await?;
+            let refs = mirror_refs(&mirror, cancellation).await?;
+            if refs.len() > MAX_IMPORT_REFS {
+                return Err(ImportError::Git(format!(
+                    "Git source has too many refs (maximum {MAX_IMPORT_REFS})"
+                )));
+            }
+            let branch = default_branch(&mirror, &refs, cancellation).await?;
+            if request.default_branch_only && refs.len() != 1 {
+                return Err(ImportError::Git(
+                    "The default-branch clone contains extra refs".into(),
+                ));
+            }
+            let discovered = native::Discovered {
+                head: branch,
+                refs,
+                peeled: super::git::mirror_peeled(&mirror, cancellation).await?,
+            };
+            let snapshot = match saved {
+                Some(snapshot) => snapshot,
+                None => {
+                    let snapshot = job.capture(&discovered).await?;
+                    job.pin(&snapshot).await?;
+                    snapshot
+                }
+            };
+            let refs = &discovered.refs;
+            job.update(jobs::State::Running, "Preparing Crab repository")
+                .await?;
+            let record = reserve_destination(
+                server,
+                account,
+                job,
+                &catalog,
+                namespace,
+                GitImportReservation {
+                    id,
+                    name: request.name.clone(),
+                    description: request.description.clone(),
+                    visibility: request.visibility,
+                    forked_from: request.fork_source,
+                    mirror: None,
+                },
+            )
+            .await?;
+            if record.application == RepositoryApplicationState::GitImportPending
+                && let Some(owner) = organization
+            {
+                owner
+                    .initialize_properties(server, job, record.id, &request.properties)
+                    .await?;
+            }
+            let repository = open_destination(&catalog, &record, &snapshot).await?;
+            let publication = if request.fork_source.is_some() {
+                "Publishing Git history and large files"
+            } else {
+                "Publishing Git history"
+            };
+            job.update(
+                jobs::State::Running,
+                &format!("{publication} ({} refs)", refs.len()),
+            )
+            .await?;
+            let receive = ReceiveGrant::new(
+                repository,
+                Arc::clone(job),
+                snapshot.clone(),
+                organization,
+                fork.clone(),
+                source_view,
+            );
+            publish_snapshot(context, receive, &mirror, cancellation).await?;
+            finish_destination(
+                server,
+                &catalog,
+                job,
+                id,
+                organization,
+                fork.as_deref(),
+                &snapshot,
+            )
+            .await
+        },
     )
     .await
 }
@@ -390,9 +483,16 @@ async fn import_source(
     let organization = account.organization;
     job.update(jobs::State::Running, "Reading Git refs").await?;
     let remote = Remote::new(&request.source, request.token.as_deref())?;
-    let discovered = native::discover(&remote).await?;
-    let snapshot = jobs::Snapshot::new(discovered.head.clone(), &discovered.refs);
-    job.pin(&snapshot).await?;
+    let snapshot = match job.snapshot().await? {
+        Some(snapshot) => snapshot,
+        None => {
+            let discovered = native::discover(&remote).await?;
+            let snapshot = job.capture(&discovered).await?;
+            job.pin(&snapshot).await?;
+            snapshot
+        }
+    };
+    let discovered = snapshot.discovered()?;
     job.update(jobs::State::Running, "Preparing Crab repository")
         .await?;
     let record = reserve_destination(
@@ -421,6 +521,10 @@ async fn import_source(
             .await?;
     }
     let repository = open_destination(catalog, &record, &snapshot).await?;
+    // Published-snapshot reconciliation above remains read-only on tagged roots.
+    // New import bytes and saved mirror credentials require explicit upgrade.
+    let destination = crab_write::capsule_protocol::open_root(&repository.layout).await?;
+    destination.record().root().require_current_format()?;
     if request.mirror
         && let Some(token) = request.token.as_deref()
     {
@@ -454,6 +558,7 @@ async fn import_source(
         .await?;
     let rules = ImportRules::load(server, &repository, organization, None).await?;
     native::publish(
+        job,
         &repository,
         &staged,
         &staging,
@@ -481,7 +586,7 @@ pub(super) async fn open_destination(
         return Err(ImportError::DestinationChanged);
     }
     catalog
-        .initialize_git(record, &snapshot.default_branch, true)
+        .initialize_git(record, snapshot.default_branch(), true)
         .await
         .map_err(ImportError::Catalog)?;
     crate::repository::catalog::materialize_record(catalog, record)
@@ -492,22 +597,14 @@ pub(super) async fn open_destination(
 
 pub(super) async fn publish_snapshot(
     context: &ImportContext,
-    job: &Arc<jobs::Writer>,
-    snapshot: jobs::Snapshot,
-    repository: Arc<Repository>,
+    receive: ReceiveGrant,
     mirror: &Path,
     cancellation: &CancellationToken,
-    organization: Option<OrganizationDestination>,
-    fork: Option<Arc<ForkSource>>,
 ) -> Result<(), ImportError> {
-    job.verify().await?;
-    let grant = context.begin_repository(
-        Arc::clone(&repository),
-        Arc::clone(job),
-        snapshot.clone(),
-        organization,
-        fork,
-    );
+    receive.writer.verify().await?;
+    let repository = Arc::clone(&receive.repository);
+    let snapshot = receive.snapshot.clone();
+    let grant = context.register(InternalGit::Receive(Arc::new(receive)));
     let destination = context.destination_url(&repository.config.owner, &repository.config.name);
     let pushed = push_mirror(
         mirror,

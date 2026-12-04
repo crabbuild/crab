@@ -43,6 +43,7 @@ impl RootSnapshot {
 
     /// Bind a successful root CAS result to its exact predecessor snapshot.
     pub fn committed_successor(&self, record: RootRecord, etag: ETag) -> Result<Self> {
+        self.record.root().require_current_format()?;
         let generation = self
             .record
             .root()
@@ -62,6 +63,7 @@ impl RootSnapshot {
 
     /// Bind a checkpoint-only root replacement to its exact CAS predecessor.
     pub fn committed_checkpoint(&self, record: RootRecord, etag: ETag) -> Result<Self> {
+        self.record.root().require_current_format()?;
         if record.root().generation() != self.record.root().generation()
             || record.root().parent_root_digest() != Some(self.record.digest())
             || record.root().repository_id() != self.record.root().repository_id()
@@ -81,6 +83,7 @@ impl RootSnapshot {
 
     /// Bind a checkpoint that folds visible per-ref heads into a new root generation.
     pub fn committed_ref_checkpoint(&self, record: RootRecord, etag: ETag) -> Result<Self> {
+        self.record.root().require_current_format()?;
         let generation = self
             .record
             .root()
@@ -102,8 +105,38 @@ impl RootSnapshot {
         Ok(Self { record, etag })
     }
 
+    /// Bind an explicit epoch-rotating format upgrade to its exact CAS predecessor.
+    pub fn committed_format_upgrade(&self, record: RootRecord, etag: ETag) -> Result<Self> {
+        let before = self.record.root();
+        let after = record.root();
+        let generation = if after.checkpoint().is_some() {
+            before
+                .generation()
+                .checked_add(1)
+                .ok_or_else(|| contract_error("root generation overflowed"))?
+        } else {
+            before.generation()
+        };
+        if before.format() != 1
+            || after.format() != 2
+            || after.generation() != generation
+            || after.parent_root_digest() != Some(self.record.digest())
+            || after.repository_id() != before.repository_id()
+            || after.ref_epoch() == before.ref_epoch()
+            || after.head() != before.head()
+            || !after.capsule_frontier().is_empty()
+            || after.gc_fence().is_some()
+        {
+            return Err(contract_error(
+                "committed format upgrade does not replace its exact legacy snapshot",
+            ));
+        }
+        Ok(Self { record, etag })
+    }
+
     /// Bind a HEAD-only root replacement to its exact CAS predecessor.
     pub fn committed_head(&self, record: RootRecord, etag: ETag) -> Result<Self> {
+        self.record.root().require_current_format()?;
         if record.root().generation() != self.record.root().generation()
             || record.root().parent_root_digest() != Some(self.record.digest())
             || record.root().repository_id() != self.record.root().repository_id()
@@ -126,6 +159,7 @@ impl RootSnapshot {
 
     /// Bind a GC fence transition that preserves all logical repository state.
     pub fn committed_maintenance(&self, record: RootRecord, etag: ETag) -> Result<Self> {
+        self.record.root().require_current_format()?;
         if record.root().generation() != self.record.root().generation()
             || record.root().parent_root_digest() != Some(self.record.digest())
             || record.root().repository_id() != self.record.root().repository_id()
@@ -148,6 +182,7 @@ impl RootSnapshot {
 
     /// Bind a fenced history-frontier replacement to its exact CAS predecessor.
     pub fn committed_history(&self, record: RootRecord, etag: ETag) -> Result<Self> {
+        self.record.root().require_current_format()?;
         if self.record.root().gc_fence().is_none()
             || record.root().generation() != self.record.root().generation()
             || record.root().parent_root_digest() != Some(self.record.digest())
@@ -172,6 +207,7 @@ impl RootSnapshot {
 
     /// Bind a restore fence that preserves state while retiring old ref heads.
     pub fn committed_restore_fence(&self, record: RootRecord, etag: ETag) -> Result<Self> {
+        self.record.root().require_current_format()?;
         if record.root().generation() != self.record.root().generation()
             || record.root().parent_root_digest() != Some(self.record.digest())
             || record.root().repository_id() != self.record.root().repository_id()
@@ -194,6 +230,7 @@ impl RootSnapshot {
 
     /// Bind an atomic historical restore to its fenced CAS predecessor.
     pub fn committed_restore(&self, record: RootRecord, etag: ETag) -> Result<Self> {
+        self.record.root().require_current_format()?;
         let generation = self
             .record
             .root()
@@ -221,6 +258,7 @@ impl RootSnapshot {
 
 /// Create the first root at an empty v2 publication key.
 pub async fn create_root(router: &StoreLayout<Store>, record: RootRecord) -> Result<RootSnapshot> {
+    record.root().require_current_format()?;
     if record.root().generation() != 0 {
         return Err(contract_error(
             "initial stored root must be generation zero",
@@ -626,7 +664,7 @@ pub async fn load_ref_heads_for_push(
     let origin = super::ref_head::cache::origin(router);
     let cached = load_checkpoint_ref_heads(router, root, origin.as_deref()).await?;
     let objects = list_ref_head_objects(router).await?;
-    Ok(load_ref_head_bodies(router, &objects, &cached)
+    Ok(load_ref_head_bodies(router, &objects, &cached, None)
         .await?
         .into_iter()
         .map(|(_, head, _)| head)
@@ -680,13 +718,64 @@ pub async fn capture_ref_head_snapshot(
     router: &StoreLayout<Store>,
     root: &super::RepositoryRoot,
 ) -> Result<RefHeadSnapshot> {
+    capture_ref_head_snapshot_inner(router, root, None).await
+}
+
+/// Capture refs with a cumulative body-read budget and no checkpoint-cache reads.
+///
+/// Limits cover physical heads and referenced activation records across all retries.
+/// This observational read performs no admission, repair, or immutable payload reads.
+pub async fn capture_ref_heads_bounded(
+    router: &StoreLayout<Store>,
+    root: &super::RepositoryRoot,
+    max_heads: usize,
+    max_body_bytes: u64,
+) -> Result<(Vec<CapsuleRefHead>, BTreeSet<String>)> {
+    let budget = RefCaptureBudget {
+        max_heads,
+        remaining: std::sync::atomic::AtomicU64::new(max_body_bytes),
+    };
+    let snapshot = capture_ref_head_snapshot_inner(router, root, Some(&budget)).await?;
+    Ok((snapshot.heads, snapshot.active))
+}
+
+struct RefCaptureBudget {
+    max_heads: usize,
+    remaining: std::sync::atomic::AtomicU64,
+}
+impl RefCaptureBudget {
+    fn remaining(&self) -> u64 {
+        self.remaining.load(std::sync::atomic::Ordering::Relaxed)
+    }
+    fn consume(&self, bytes: u64) -> Result<()> {
+        self.remaining
+            .try_update(
+                std::sync::atomic::Ordering::Relaxed,
+                std::sync::atomic::Ordering::Relaxed,
+                |remaining| remaining.checked_sub(bytes),
+            )
+            .map(|_| ())
+            .map_err(|_| contract_error("capsule ref capture body budget exceeded"))
+    }
+}
+
+async fn capture_ref_head_snapshot_inner(
+    router: &StoreLayout<Store>,
+    root: &super::RepositoryRoot,
+    budget: Option<&RefCaptureBudget>,
+) -> Result<RefHeadSnapshot> {
     // Retain only the preceding attempt's bodies. A provider identity from the
     // next listing must still match before a body can be reused. Empty tokens
     // and S3's mutable null version do not identify content; always GET those
     // bodies again unless an ETag identifies them. Activations are never cached.
     let origin = super::ref_head::cache::origin(router);
-    let mut previous = load_checkpoint_ref_heads(router, root, origin.as_deref()).await?;
-    let mut before = list_ref_head_objects(router).await?;
+    // Diagnostics deliberately use physical heads; the derived checkpoint cache
+    // would consume an immutable payload outside their explicit control budget.
+    let mut previous = match budget {
+        Some(_) => BTreeMap::new(),
+        None => load_checkpoint_ref_heads(router, root, origin.as_deref()).await?,
+    };
+    let mut before = list_ref_head_objects_bounded(router, budget).await?;
     for attempt in 0_u32..32 {
         // Independent writers need not settle within eight short probes. Keep
         // a finite retry bound and reuse the preceding final inventory; success
@@ -695,7 +784,7 @@ pub async fn capture_ref_head_snapshot(
             let delay = std::time::Duration::from_millis(10_u64 << (attempt - 1).min(4));
             tokio::time::sleep(delay).await;
         }
-        let loaded = load_ref_head_bodies(router, &before, &previous).await?;
+        let loaded = load_ref_head_bodies(router, &before, &previous, budget).await?;
         let matched = loaded
             .iter()
             .all(|(object, _, etag)| listed_version_matches(object, etag));
@@ -704,7 +793,7 @@ pub async fn capture_ref_head_snapshot(
             .map(|(object, head, etag)| (object.location, (head, etag)))
             .collect();
         if !matched {
-            before = list_ref_head_objects(router).await?;
+            before = list_ref_head_objects_bounded(router, budget).await?;
             continue;
         }
         // Restore retires old ref heads without deleting them. Filter before
@@ -717,8 +806,8 @@ pub async fn capture_ref_head_snapshot(
             .cloned()
             .collect::<Vec<_>>();
         heads.sort_unstable_by(|left, right| left.ref_name().cmp(right.ref_name()));
-        let active = resolve_referenced_activations(router, &heads).await?;
-        let after = list_ref_head_objects(router).await?;
+        let active = resolve_referenced_activations_inner(router, &heads, budget).await?;
+        let after = list_ref_head_objects_bounded(router, budget).await?;
         if before != after {
             before = after;
             continue;
@@ -792,6 +881,7 @@ async fn load_ref_head_bodies(
     router: &StoreLayout<Store>,
     objects: &[ObjectMeta],
     cached: &RefHeadBodies,
+    budget: Option<&RefCaptureBudget>,
 ) -> Result<Vec<(ObjectMeta, CapsuleRefHead, ETag)>> {
     futures_util::stream::iter(objects.iter().cloned().map(|object| {
         let cached = cached
@@ -807,7 +897,16 @@ async fn load_ref_head_bodies(
             let (head, etag) = match cached {
                 Some(cached) => cached,
                 None => {
-                    let (bytes, etag) = router.store().get_with_etag(&object.location).await?;
+                    let (bytes, etag) = match budget {
+                        Some(budget) => {
+                            budget.consume(object.size)?;
+                            router
+                                .store()
+                                .get_with_etag_bounded(&object.location, object.size)
+                                .await?
+                        }
+                        None => router.store().get_with_etag(&object.location).await?,
+                    };
                     let head = CapsuleRefHead::decode(&bytes)?;
                     if router.capsule_ref_head_path(&capsule_ref_name_key(head.ref_name()))
                         != object.location
@@ -829,9 +928,21 @@ async fn load_ref_head_bodies(
 }
 
 async fn list_ref_head_objects(router: &StoreLayout<Store>) -> Result<Vec<ObjectMeta>> {
+    list_ref_head_objects_bounded(router, None).await
+}
+
+async fn list_ref_head_objects_bounded(
+    router: &StoreLayout<Store>,
+    budget: Option<&RefCaptureBudget>,
+) -> Result<Vec<ObjectMeta>> {
     let mut objects = router
         .store()
-        .list_prefix_bounded(&router.capsule_ref_heads_prefix(), MAX_CAPSULE_REF_HEADS)
+        .list_prefix_bounded(
+            &router.capsule_ref_heads_prefix(),
+            budget.map_or(MAX_CAPSULE_REF_HEADS, |budget| {
+                budget.max_heads.min(MAX_CAPSULE_REF_HEADS)
+            }),
+        )
         .await?
         .ok_or_else(|| contract_error("capsule ref-head limit exceeded"))?;
     objects.sort_unstable_by(|left, right| left.location.cmp(&right.location));
@@ -857,6 +968,14 @@ pub async fn resolve_referenced_activations(
     router: &StoreLayout<Store>,
     heads: &[CapsuleRefHead],
 ) -> Result<BTreeSet<String>> {
+    resolve_referenced_activations_inner(router, heads, None).await
+}
+
+async fn resolve_referenced_activations_inner(
+    router: &StoreLayout<Store>,
+    heads: &[CapsuleRefHead],
+    budget: Option<&RefCaptureBudget>,
+) -> Result<BTreeSet<String>> {
     let referenced = heads
         .iter()
         .filter_map(CapsuleRefHead::prepared_activation_id)
@@ -866,8 +985,18 @@ pub async fn resolve_referenced_activations(
         let path = router.capsule_transaction_path(&activation_id);
         let (body, _) = router
             .store()
-            .get_with_etag_bounded(&path, super::MAX_CAPSULE_TRANSACTION_RECORD_BYTES)
+            .get_with_etag_bounded(
+                &path,
+                budget.map_or(super::MAX_CAPSULE_TRANSACTION_RECORD_BYTES, |budget| {
+                    budget
+                        .remaining()
+                        .min(super::MAX_CAPSULE_TRANSACTION_RECORD_BYTES)
+                }),
+            )
             .await?;
+        if let Some(budget) = budget {
+            budget.consume(body.len() as u64)?;
+        }
         let record = super::CapsuleTransactionRecord::decode(&body)?;
         if record.activation_id() != activation_id {
             return Err(corrupt(
@@ -892,7 +1021,7 @@ pub async fn resolve_referenced_activations(
             record.status() == super::CapsuleTransactionStatus::Committed,
         ))
     }))
-    .buffer_unordered(32)
+    .buffer_unordered(if budget.is_some() { 1 } else { 32 })
     .try_filter_map(
         |(activation_id, committed)| async move { Ok(committed.then_some(activation_id)) },
     )
