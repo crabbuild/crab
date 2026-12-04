@@ -163,7 +163,11 @@ export function S3AccessKeysSettingsPanel({ session }: { session: Session }) {
     try {
       await send(lifetime, `/api/s3-access-keys/${key.access_key_id}`);
       lifetime.check();
-      if (created?.access_key_id === key.access_key_id) setCreated(undefined);
+      if (created?.access_key_id === key.access_key_id) {
+        if (createdCheckpoint) recovery.discard(createdCheckpoint);
+        setCreated(undefined);
+        setCreatedCheckpoint(undefined);
+      }
       setMessage(
         unfinished
           ? `Cancelled or revoked “${key.name}”.`

@@ -125,6 +125,13 @@ test("S3 access keys show their secret once and revoke from the list", async ({
   await page.getByRole("button", { name: "Revoke", exact: true }).click();
   await expect(page.getByRole("status")).toHaveText("Revoked “Notebook”.");
   await expect(secret).toHaveCount(0);
+  expect(
+    await page.evaluate(() =>
+      Object.keys(sessionStorage).some((key) =>
+        key.startsWith("crab.s3-keys.submission."),
+      ),
+    ),
+  ).toBe(false);
   await expect(
     page.getByText("You have no S3 access keys.", { exact: true }),
   ).toBeVisible();
