@@ -60,6 +60,39 @@ fn inputs(count: u32) -> Inputs {
 }
 
 #[tokio::test]
+async fn complete_verification_accepts_existing_uncompressed_indexes() {
+    let (manifest, inventory, entries) = inputs(400);
+    let state = "c".repeat(64);
+    let compressed =
+        PagedGitObjectIndexWrite::build(&state, &manifest, &inventory, &entries).unwrap();
+    let rows = PagedGitObjectIndexWrite::rows(&state, &manifest, &inventory, &entries).unwrap();
+    let mut writer = Writer::default();
+    let [objects, offsets, packs, slots] = rows;
+    let mut descriptor = compressed.descriptor;
+    descriptor.objects = writer.tree(Kind::ObjectLocators, objects).unwrap();
+    descriptor.offsets = writer.tree(Kind::PackOffsets, offsets).unwrap();
+    descriptor.packs = writer.tree(Kind::PackInventory, packs).unwrap();
+    descriptor.slots = writer.tree(Kind::PackSlots, slots).unwrap();
+    descriptor.body_hash = blake3::hash(&writer.bytes).to_hex().to_string();
+    descriptor.body_bytes = writer.bytes.len() as u64;
+    assert!(descriptor.body_bytes > compressed.body.len() as u64);
+    let legacy = PagedGitObjectIndexWrite {
+        descriptor,
+        body: writer.bytes.into(),
+    };
+    let store = Store::new(Arc::new(InMemory::new()));
+    let layout = StoreLayout::new(store.clone(), "legacy-browse-index".into());
+    let hash = legacy.upload(&store, &layout).await.unwrap();
+    let reader = PagedGitObjectIndex::load(&store, &layout, &hash, &state, &manifest, 1024 * 1024)
+        .await
+        .unwrap();
+    reader
+        .verify_complete(&store, &manifest, 1024 * 1024)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
 async fn point_lookup_and_delta_offsets_are_bounded_and_preserve_duplicate_positions() {
     let (manifest, inventory, entries) = inputs(10_000);
     let write =
@@ -120,8 +153,17 @@ async fn point_lookup_and_delta_offsets_are_bounded_and_preserve_duplicate_posit
             None
         ]
     );
+    let stored_limit = write.body.len() as u64;
+    let error = reader
+        .verify_complete(&store, &manifest, stored_limit)
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        error, crate::error::MetadataError::CorruptObject { reason, .. }
+        if reason == "metadata scan exceeds its decoded byte limit"
+    ));
     reader
-        .verify_complete(&store, &manifest, write.body.len() as u64)
+        .verify_complete(&store, &manifest, 2 * 1024 * 1024)
         .await
         .unwrap();
 }
@@ -466,7 +508,7 @@ async fn resigned_oid_locations_must_agree_with_the_physical_offset_directory() 
         (
             reader.lookup(&store, &[oid(0)], &inventory).await.is_err(),
             reader
-                .verify_complete(&store, &manifest, write.body.len() as u64)
+                .verify_complete(&store, &manifest, 128 * 1024)
                 .await
                 .is_err()
         ),

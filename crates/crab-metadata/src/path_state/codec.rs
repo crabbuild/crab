@@ -15,6 +15,7 @@ use crate::pages::{self as paged, Kind, Writer};
 pub(super) struct EncodedLayer {
     pub(super) bytes: Vec<u8>,
     pub(super) pages: PathStateLayerPages,
+    pub(super) decoded_bytes: u64,
 }
 
 pub(super) fn encode_layer(layer: &PathStateLayer) -> Result<EncodedLayer> {
@@ -37,7 +38,7 @@ pub(super) fn encode_layer(layer: &PathStateLayer) -> Result<EncodedLayer> {
             return Err(corruption("component identities collide"));
         }
     }
-    let mut writer = Writer::default();
+    let mut writer = Writer::for_browse()?;
     let names_root = if name_rows.is_empty() {
         None
     } else {
@@ -99,6 +100,7 @@ pub(super) fn encode_layer(layer: &PathStateLayer) -> Result<EncodedLayer> {
         .collect::<Result<Vec<_>>>()?;
     let records_root = writer.tree(Kind::Records, records)?;
     Ok(EncodedLayer {
+        decoded_bytes: writer.decoded_bytes(),
         bytes: writer.bytes,
         pages: PathStateLayerPages {
             records: records_root,
@@ -120,6 +122,7 @@ pub(super) fn decode_layer(
     bytes: &[u8],
     reference: &PathStateLayerRef,
     path: &str,
+    audit: &mut paged::PageAudit,
 ) -> Result<PathStateLayer> {
     if bytes.len() as u64 != reference.bytes
         || blake3::hash(bytes).to_hex().as_str() != reference.hash
@@ -127,9 +130,8 @@ pub(super) fn decode_layer(
         return corrupt_at(path, "layer content identity mismatch");
     }
     let mut names = Vec::new();
-    let mut visited = BTreeMap::new();
     if let Some(root) = &reference.pages.names {
-        let rows = paged::scan(bytes, root, Kind::Names, path, &mut visited)?;
+        let rows = audit.scan(bytes, root, Kind::Names, path)?;
         let mut ordered = BTreeMap::new();
         for (key, value) in rows {
             let (ordinal, name) = decode_name(&key, &value, path)?;
@@ -148,29 +150,18 @@ pub(super) fn decode_layer(
             names.push(name);
         }
     }
-    let records = paged::scan(
-        bytes,
-        &reference.pages.records,
-        Kind::Records,
-        path,
-        &mut visited,
-    )?
-    .into_iter()
-    .map(|(_, value)| decode_record(&value, path))
-    .collect::<Result<Vec<_>>>()?;
+    let records = audit
+        .scan(bytes, &reference.pages.records, Kind::Records, path)?
+        .into_iter()
+        .map(|(_, value)| decode_record(&value, path))
+        .collect::<Result<Vec<_>>>()?;
     let mut used = vec![false; names.len()];
     let mut nodes = Vec::new();
-    for (_, value) in paged::scan(
-        bytes,
-        &reference.pages.nodes,
-        Kind::Nodes,
-        path,
-        &mut visited,
-    )? {
+    for (_, value) in audit.scan(bytes, &reference.pages.nodes, Kind::Nodes, path)? {
         let (value, reset, children) = decode_node(&value, reference.bytes, path)?;
         let mut entries = BTreeMap::new();
         if let Some(root) = children {
-            for (key, value) in paged::scan(bytes, &root, Kind::Children, path, &mut visited)? {
+            for (key, value) in audit.scan(bytes, &root, Kind::Children, path)? {
                 let ordinal = u32::from_be_bytes(
                     key.as_slice()
                         .try_into()
@@ -198,18 +189,7 @@ pub(super) fn decode_layer(
     {
         return corrupt_at(path, "layer count does not match its descriptor");
     }
-    let mut offset = 0u64;
-    for (start, (_, page)) in visited {
-        if start != offset {
-            return corrupt_at(path, "layer pages overlap or leave unused bytes");
-        }
-        offset = offset
-            .checked_add(u64::from(page.bytes))
-            .ok_or_else(|| corruption("layer coverage overflows"))?;
-    }
-    if offset != reference.bytes {
-        return corrupt_at(path, "layer contains trailing unreferenced bytes");
-    }
+    audit.finish_layer(reference.bytes, path)?;
     Ok(PathStateLayer {
         base_ordinal: reference.base_ordinal,
         records,
@@ -339,6 +319,8 @@ mod tests {
             commit_count: layer.records.len() as u32,
             node_count: layer.nodes.len() as u32,
             bytes: encoded.bytes.len() as u64,
+            decoded_bytes: (encoded.decoded_bytes > encoded.bytes.len() as u64)
+                .then_some(encoded.decoded_bytes),
             pages: encoded.pages.clone(),
         }
     }
@@ -347,7 +329,13 @@ mod tests {
     fn repeated_raw_components_remain_shared_and_encoded_once() {
         let layer = fixture();
         let encoded = encode_layer(&layer).unwrap();
-        let decoded = decode_layer(&encoded.bytes, &reference(&encoded, &layer), "layer").unwrap();
+        let decoded = decode_layer(
+            &encoded.bytes,
+            &reference(&encoded, &layer),
+            "layer",
+            &mut paged::PageAudit::new(u64::MAX),
+        )
+        .unwrap();
         let name = layer.nodes[1].children.keys().next().unwrap();
         assert_eq!(
             (
@@ -372,7 +360,15 @@ mod tests {
         let mut encoded = encode_layer(&layer).unwrap();
         encoded.bytes.extend_from_slice(b"unreferenced");
         let reference = reference(&encoded, &layer);
-        assert!(decode_layer(&encoded.bytes, &reference, "layer").is_err());
+        assert!(
+            decode_layer(
+                &encoded.bytes,
+                &reference,
+                "layer",
+                &mut paged::PageAudit::new(u64::MAX)
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -381,10 +377,26 @@ mod tests {
         let encoded = encode_layer(&layer).unwrap();
         let reference = reference(&encoded, &layer);
         for cut in [0, 13, encoded.bytes.len() - 1] {
-            assert!(decode_layer(&encoded.bytes[..cut], &reference, "layer").is_err());
+            assert!(
+                decode_layer(
+                    &encoded.bytes[..cut],
+                    &reference,
+                    "layer",
+                    &mut paged::PageAudit::new(u64::MAX)
+                )
+                .is_err()
+            );
         }
         let mut damaged = encoded.bytes;
         damaged[20] ^= 1;
-        assert!(decode_layer(&damaged, &reference, "layer").is_err());
+        assert!(
+            decode_layer(
+                &damaged,
+                &reference,
+                "layer",
+                &mut paged::PageAudit::new(u64::MAX)
+            )
+            .is_err()
+        );
     }
 }

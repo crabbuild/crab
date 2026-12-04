@@ -29,7 +29,7 @@ pub struct PathStateScan<'a> {
     phase: Phase,
     names: Vec<Arc<[u8]>>,
     used: Vec<bool>,
-    audit: BTreeMap<u64, (Kind, PageRef)>,
+    audit: paged::PageAudit,
     nodes: Cursor,
     records: Cursor,
     children: Option<(PathStateNodeRef, Cursor)>,
@@ -68,7 +68,7 @@ impl PathStateReader {
                 .iter()
                 .try_fold(self.descriptor_bytes, |bytes, layer| {
                     bytes
-                        .checked_add(layer.bytes)
+                        .checked_add(layer.decoded_bytes())
                         .ok_or_else(|| corruption("scan byte count overflows"))
                 })?;
         if bytes > self.max_bytes {
@@ -82,7 +82,7 @@ impl PathStateReader {
             phase: Phase::Begin,
             names: Vec::new(),
             used: Vec::new(),
-            audit: BTreeMap::new(),
+            audit: paged::PageAudit::new(self.max_bytes.saturating_sub(self.descriptor_bytes)),
             nodes: Cursor::default(),
             records: Cursor::default(),
             children: None,
@@ -257,22 +257,10 @@ impl PathStateScan<'_> {
                     if self.used.contains(&false) {
                         return corrupt("unused path-state component");
                     }
-                    let mut offset = 0u64;
-                    for (start, (_, page)) in &self.audit {
-                        if *start != offset {
-                            return corrupt("layer pages overlap or leave unused bytes");
-                        }
-                        offset = offset
-                            .checked_add(u64::from(page.bytes))
-                            .ok_or_else(|| corruption("layer coverage overflows"))?;
-                    }
-                    if offset != reference.bytes {
-                        return corrupt("layer contains trailing unreferenced bytes");
-                    }
+                    self.audit.finish_layer(reference.bytes, path.as_ref())?;
                     self.layer += 1;
                     self.names.clear();
                     self.used.clear();
-                    self.audit.clear();
                     self.phase = Phase::Begin;
                 }
                 Phase::Failed => return corrupt("path-state scan previously failed"),
@@ -296,7 +284,7 @@ impl Cursor {
         store: &Store,
         layer: usize,
         kind: Kind,
-        audit: &mut BTreeMap<u64, (Kind, PageRef)>,
+        audit: &mut paged::PageAudit,
     ) -> Result<Option<(Vec<u8>, Vec<u8>)>> {
         loop {
             if let Some(page) = &self.leaf {
@@ -313,16 +301,11 @@ impl Cursor {
                 return Ok(None);
             };
             reference.validate(kind, reader.descriptor.layers[layer].bytes)?;
-            if let Some((previous_kind, previous)) = audit.get(&reference.offset)
-                && (*previous_kind != kind || *previous != reference)
-            {
-                return corrupt("page has conflicting references");
-            }
+            audit.record(kind, &reference, reader.paths[layer].as_ref())?;
             let page = reader.page(store, layer, &reference, kind).await?;
             // Keep the cursor unchanged across I/O. A dropped next() future
             // must not skip a page and later claim complete scan coverage.
             self.pending.pop();
-            audit.insert(reference.offset, (kind, reference));
             match page.as_ref() {
                 Page::Leaf(_) => {
                     self.leaf = Some(page);
@@ -368,7 +351,7 @@ mod tests {
         ));
         let slow = Store::new(throttled.clone());
         let mut cursor = Cursor::new(reader.descriptor.layers[0].pages.records.clone());
-        let mut audit = BTreeMap::new();
+        let mut audit = paged::PageAudit::new(DEFAULT_MAX_PATH_STATE_BYTES);
         {
             let pending = cursor.row(&reader, &slow, 0, Kind::Records, &mut audit);
             tokio::pin!(pending);

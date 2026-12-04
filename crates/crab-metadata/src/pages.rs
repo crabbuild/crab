@@ -1,7 +1,14 @@
 //! Authenticated bounded pages shared by immutable metadata indexes.
 use serde::{Deserialize, Serialize};
 
+#[cfg(any(feature = "storage", test))]
+mod audit;
 pub(crate) mod object;
+#[cfg(any(feature = "storage", test))]
+pub(crate) use audit::PageAudit;
+
+#[cfg(test)]
+mod compression_tests;
 
 #[cfg(feature = "storage")]
 mod cache;
@@ -20,7 +27,11 @@ fn corrupt_at<T>(path: &str, reason: &str) -> Result<T> {
 }
 
 const MAGIC: &[u8; 8] = b"CRABPP01";
+const ZSTD_MAGIC: &[u8; 8] = b"CRABPZ01";
 const HEADER: usize = 14;
+// Stored lengths fit in 22 bits. Bit 31 signals an extra decoded-length field
+// in a binary reference; legacy references keep their exact encoding.
+const HAS_DECODED_BYTES: u32 = 1 << 31;
 pub(crate) const TARGET_BYTES: usize = 32 * 1024;
 pub(crate) const MAX_BYTES: usize = 2 * 1024 * 1024;
 const MAX_HEIGHT: u8 = 16;
@@ -31,6 +42,8 @@ const MAX_HEIGHT: u8 = 16;
 pub struct PageRef {
     pub offset: u64,
     pub bytes: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    decoded_bytes: Option<u32>,
     pub hash: [u8; 32],
     pub height: u8,
     pub count: u32,
@@ -90,6 +103,24 @@ pub(crate) enum Kind {
 }
 
 impl Kind {
+    fn supports_compression(self) -> bool {
+        match self {
+            Self::Records
+            | Self::Nodes
+            | Self::Children
+            | Self::Names
+            | Self::CommitRecords
+            | Self::CommitOids
+            | Self::CommitAncestryRoots
+            | Self::CommitAncestryNodes => true,
+            #[cfg(feature = "remote-index")]
+            Self::ObjectLocators | Self::PackOffsets | Self::PackInventory | Self::PackSlots => {
+                true
+            }
+            _ => false,
+        }
+    }
+
     fn is_positional(self) -> bool {
         match self {
             #[cfg(feature = "storage")]
@@ -155,6 +186,10 @@ pub(crate) enum Page {
 }
 
 impl PageRef {
+    pub(crate) fn decoded_bytes(&self) -> u32 {
+        self.decoded_bytes.unwrap_or(self.bytes)
+    }
+
     pub(crate) fn validate(&self, kind: Kind, source_bytes: u64) -> Result<()> {
         if self.first.len() != kind.key_bytes()
             || self.last.len() != kind.key_bytes()
@@ -163,6 +198,11 @@ impl PageRef {
             || self.height > MAX_HEIGHT
             || self.bytes as usize > MAX_BYTES
             || (self.bytes as usize) < HEADER
+            || self.decoded_bytes.is_some_and(|decoded| {
+                !kind.supports_compression()
+                    || decoded <= self.bytes
+                    || decoded as usize > MAX_BYTES
+            })
             || self
                 .offset
                 .checked_add(u64::from(self.bytes))
@@ -186,6 +226,8 @@ pub(crate) struct Writer {
     pages: std::collections::BTreeMap<[u8; 32], PageRef>,
     leaf_target_bytes: usize,
     directory_target_bytes: usize,
+    compressor: Option<zstd::bulk::Compressor<'static>>,
+    decoded_bytes: u64,
 }
 
 impl Default for Writer {
@@ -195,11 +237,26 @@ impl Default for Writer {
             pages: std::collections::BTreeMap::new(),
             leaf_target_bytes: TARGET_BYTES,
             directory_target_bytes: TARGET_BYTES,
+            compressor: None,
+            decoded_bytes: 0,
         }
     }
 }
 
 impl Writer {
+    pub(crate) fn for_browse() -> Result<Self> {
+        let compressor =
+            zstd::bulk::Compressor::new(1).map_err(|source| MetadataError::Io { source })?;
+        Ok(Self {
+            compressor: Some(compressor),
+            ..Self::default()
+        })
+    }
+
+    pub(crate) fn decoded_bytes(&self) -> u64 {
+        self.decoded_bytes
+    }
+
     pub(crate) fn with_targets(leaf_target_bytes: usize, directory_target_bytes: usize) -> Self {
         Self {
             leaf_target_bytes,
@@ -267,7 +324,8 @@ impl Writer {
             pending[10..HEADER].copy_from_slice(&count.to_le_bytes());
             level.push(self.append(pending, 0, count, first, previous)?);
         }
-        let fanout = (self.directory_target_bytes - HEADER) / ref_bytes(kind);
+        let reference_bytes = ref_bytes(kind) + usize::from(self.compressor.is_some()) * 4;
+        let fanout = (self.directory_target_bytes - HEADER) / reference_bytes;
         while level.len() > 1 {
             let mut parents = Vec::new();
             for children in level.chunks(fanout) {
@@ -319,13 +377,31 @@ impl Writer {
         if bytes.len() > MAX_BYTES {
             return Err(corruption("page exceeds its byte bound"));
         }
-        let hash = *blake3::hash(&bytes).as_bytes();
-        if let Some(reference) = self.pages.get(&hash) {
+        let raw_hash = *blake3::hash(&bytes).as_bytes();
+        if let Some(reference) = self.pages.get(&raw_hash) {
             return Ok(reference.clone());
+        }
+        let mut bytes = bytes;
+        let mut hash = raw_hash;
+        let mut decoded_bytes = None;
+        if let Some(compressor) = &mut self.compressor {
+            let compressed = compressor
+                .compress(&bytes[HEADER..])
+                .map_err(|source| MetadataError::Io { source })?;
+            // A compressed reference costs four extra bytes. Keep the raw
+            // representation when the saving would be spent on routing.
+            if HEADER + compressed.len() + 4 < bytes.len() {
+                decoded_bytes = Some(bytes.len() as u32);
+                bytes.truncate(HEADER);
+                bytes[..8].copy_from_slice(ZSTD_MAGIC);
+                bytes.extend_from_slice(&compressed);
+                hash = *blake3::hash(&bytes).as_bytes();
+            }
         }
         let reference = PageRef {
             offset: self.bytes.len() as u64,
             bytes: bytes.len() as u32,
+            decoded_bytes,
             hash,
             height,
             count,
@@ -333,7 +409,8 @@ impl Writer {
             last,
         };
         self.bytes.extend_from_slice(&bytes);
-        self.pages.insert(hash, reference.clone());
+        self.decoded_bytes += u64::from(reference.decoded_bytes());
+        self.pages.insert(raw_hash, reference.clone());
         Ok(reference)
     }
 }
@@ -355,14 +432,28 @@ pub(crate) fn decode(
     reference.validate(kind, source_bytes)?;
     if bytes.len() != reference.bytes as usize
         || *blake3::hash(bytes).as_bytes() != reference.hash
-        || bytes.get(..8) != Some(MAGIC.as_slice())
         || bytes.get(8) != Some(&(kind as u8))
         || bytes.get(9) != Some(&reference.height)
     {
         return corrupt_at(path, "metadata page identity or header mismatch");
     }
-    let mut input = Input::new(&bytes[10..], path);
-    let count = input.u32()? as usize;
+    let mut header = Input::new(&bytes[10..HEADER], path);
+    let count = header.u32()? as usize;
+    let decoded;
+    let payload = match (&bytes[..8], reference.decoded_bytes) {
+        (magic, None) if magic == MAGIC => &bytes[HEADER..],
+        (magic, Some(length)) if magic == ZSTD_MAGIC => {
+            let length = length as usize - HEADER;
+            decoded = zstd::bulk::decompress(&bytes[HEADER..], length)
+                .map_err(|source| corrupt_object(path, format!("invalid Zstd page: {source}")))?;
+            if decoded.len() != length {
+                return corrupt_at(path, "metadata page has a different decoded length");
+            }
+            decoded.as_slice()
+        }
+        _ => return corrupt_at(path, "metadata page encoding does not match its reference"),
+    };
+    let mut input = Input::new(payload, path);
     if count == 0 {
         return corrupt_at(path, "empty metadata page");
     }
@@ -439,8 +530,23 @@ pub(crate) fn decode(
         Kind::CatalogLiterals | Kind::RunCatalogLiterals | Kind::CatalogFiles | Kind::CatalogShards | Kind::CatalogXorbs | Kind::CatalogChunks | Kind::CatalogXorbChunks | Kind::CatalogShardXorbs | Kind::RunCatalogFiles | Kind::RunCatalogShards | Kind::RunCatalogXorbs | Kind::RunCatalogChunks => "pointer_catalog_pages",
         _ => "path_state",
     },
-        decoded_bytes=bytes.len() as u64, "index page decoded");
+        decoded_bytes=u64::from(reference.decoded_bytes()), "index page decoded");
     Ok(page)
+}
+
+type VisitedPages = std::collections::BTreeMap<u64, (Kind, PageRef)>;
+
+fn check_reference(
+    kind: Kind,
+    reference: &PageRef,
+    previous_kind: Kind,
+    previous: &PageRef,
+    path: &str,
+) -> Result<()> {
+    if previous_kind != kind || previous != reference {
+        return corrupt_at(path, "page has conflicting references");
+    }
+    Ok(())
 }
 
 pub(crate) fn scan(
@@ -448,17 +554,29 @@ pub(crate) fn scan(
     root: &PageRef,
     kind: Kind,
     path: &str,
-    visited: &mut std::collections::BTreeMap<u64, (Kind, PageRef)>,
+    visited: &mut VisitedPages,
+) -> Result<Rows> {
+    scan_pages(source, root, kind, path, |reference| {
+        if let Some((previous_kind, previous)) =
+            visited.insert(reference.offset, (kind, reference.clone()))
+        {
+            check_reference(kind, reference, previous_kind, &previous, path)?;
+        }
+        Ok(())
+    })
+}
+
+fn scan_pages(
+    source: &[u8],
+    root: &PageRef,
+    kind: Kind,
+    path: &str,
+    mut visit: impl FnMut(&PageRef) -> Result<()>,
 ) -> Result<Rows> {
     let mut pending = vec![root.clone()];
     let mut rows = Vec::new();
     while let Some(reference) = pending.pop() {
-        if let Some((previous_kind, previous)) =
-            visited.insert(reference.offset, (kind, reference.clone()))
-            && (previous_kind != kind || previous != reference)
-        {
-            return corrupt_at(path, "page has conflicting references");
-        }
+        visit(&reference)?;
         let page = page_bytes(source, &reference, path)?;
         match decode(page, &reference, kind, source.len() as u64, path)? {
             Page::Leaf(items) => rows.extend(items),
@@ -519,7 +637,12 @@ fn ref_bytes(kind: Kind) -> usize {
 
 pub(crate) fn encode_ref(bytes: &mut Vec<u8>, reference: &PageRef) {
     bytes.extend_from_slice(&reference.offset.to_le_bytes());
-    bytes.extend_from_slice(&reference.bytes.to_le_bytes());
+    if let Some(decoded_bytes) = reference.decoded_bytes {
+        bytes.extend_from_slice(&(reference.bytes | HAS_DECODED_BYTES).to_le_bytes());
+        bytes.extend_from_slice(&decoded_bytes.to_le_bytes());
+    } else {
+        bytes.extend_from_slice(&reference.bytes.to_le_bytes());
+    }
     bytes.extend_from_slice(&reference.hash);
     bytes.push(reference.height);
     bytes.extend_from_slice(&reference.count.to_le_bytes());
@@ -528,9 +651,15 @@ pub(crate) fn encode_ref(bytes: &mut Vec<u8>, reference: &PageRef) {
 }
 
 pub(crate) fn decode_ref(input: &mut Input<'_, '_>, kind: Kind) -> Result<PageRef> {
+    let offset = u64::from_le_bytes(input.array()?);
+    let length = input.u32()?;
+    let decoded_bytes = (length & HAS_DECODED_BYTES != 0)
+        .then(|| input.u32())
+        .transpose()?;
     Ok(PageRef {
-        offset: u64::from_le_bytes(input.array()?),
-        bytes: input.u32()?,
+        offset,
+        bytes: length & !HAS_DECODED_BYTES,
+        decoded_bytes,
         hash: input.array()?,
         height: input.array::<1>()?[0],
         count: input.u32()?,

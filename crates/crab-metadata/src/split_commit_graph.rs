@@ -855,6 +855,7 @@ pub async fn load_split_commit_graph(
     let mut layers = Vec::with_capacity(descriptor.layers.len());
     let mut ancestry_roots = Vec::new();
     let mut ancestry_nodes = BTreeMap::new();
+    let mut audit = crate::pages::PageAudit::new(max_bytes.saturating_sub(fetched_bytes));
     for reference in &descriptor.layers {
         fetched_bytes = fetched_bytes.checked_add(reference.bytes).ok_or_else(|| {
             MetadataError::CorruptObject {
@@ -881,7 +882,8 @@ pub async fn load_split_commit_graph(
         }
         layers.push(match &reference.pages {
             Some(pages) => {
-                let decoded = paged::decode_layer(&bytes, reference, pages, path.as_ref())?;
+                let decoded =
+                    paged::decode_layer(&bytes, reference, pages, path.as_ref(), &mut audit)?;
                 ancestry_roots.extend(decoded.roots);
                 for (hash, node) in decoded.nodes {
                     if ancestry_nodes

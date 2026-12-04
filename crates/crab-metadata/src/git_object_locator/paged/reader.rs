@@ -362,7 +362,8 @@ impl PagedGitObjectIndex {
         }))
     }
 
-    /// Verify complete coverage and canonical bytes before publishing readiness.
+    /// Verify complete coverage and canonical rows before publishing readiness.
+    /// The maximum bounds both the stored body and the decoded pages.
     pub async fn verify_complete(
         &self,
         store: &Store,
@@ -379,47 +380,24 @@ impl PagedGitObjectIndex {
         if bytes.len() as u64 != self.descriptor.body_bytes {
             return bad("object index body length mismatch");
         }
-        let mut audit = BTreeMap::new();
-        crate::pages::scan(
-            &bytes,
-            &self.descriptor.objects,
-            Kind::ObjectLocators,
-            self.path.as_ref(),
-            &mut audit,
-        )?;
-        crate::pages::scan(
-            &bytes,
-            &self.descriptor.packs,
-            Kind::PackInventory,
-            self.path.as_ref(),
-            &mut audit,
-        )?;
-        let slots = crate::pages::scan(
-            &bytes,
-            &self.descriptor.slots,
-            Kind::PackSlots,
-            self.path.as_ref(),
-            &mut audit,
-        )?;
+        let mut audit = crate::pages::PageAudit::new(maximum);
+        let path = self.path.as_ref();
+        let objects = audit.scan(&bytes, &self.descriptor.objects, Kind::ObjectLocators, path)?;
+        let packs = audit.scan(&bytes, &self.descriptor.packs, Kind::PackInventory, path)?;
+        let slots = audit.scan(&bytes, &self.descriptor.slots, Kind::PackSlots, path)?;
         let inventory = slots
-            .into_iter()
-            .map(|(_, value)| decode_pack(&value))
+            .iter()
+            .map(|(_, value)| decode_pack(value))
             .collect::<Result<Vec<_>>>()?;
-        let offsets = crate::pages::scan(
-            &bytes,
-            &self.descriptor.offsets,
-            Kind::PackOffsets,
-            self.path.as_ref(),
-            &mut audit,
-        )?;
+        let offsets = audit.scan(&bytes, &self.descriptor.offsets, Kind::PackOffsets, path)?;
         let entries = offsets
-            .into_iter()
+            .iter()
             .map(|(key, value)| {
-                let slot = u32::from_be_bytes(array(&key, 0)?);
+                let slot = u32::from_be_bytes(array(key, 0)?);
                 let pack = inventory
                     .get(slot as usize)
                     .ok_or_else(|| corruption("physical pack slot is absent"))?;
-                let offset = u64::from_be_bytes(array(&key, 4)?);
+                let offset = u64::from_be_bytes(array(key, 4)?);
                 let (location, metadata) = decode_location(
                     offset,
                     value
@@ -427,7 +405,7 @@ impl PagedGitObjectIndex {
                         .ok_or_else(|| corruption("truncated offset row"))?,
                 )?;
                 Ok((
-                    array(&value, 0)?,
+                    array(value, 0)?,
                     GitObjectLocator {
                         ordinal: 0,
                         pack_id: pack.pack_id,
@@ -437,13 +415,15 @@ impl PagedGitObjectIndex {
                 ))
             })
             .collect::<Result<Vec<_>>>()?;
-        let rebuilt = PagedGitObjectIndexWrite::build(
+        let expected = PagedGitObjectIndexWrite::rows(
             &self.descriptor.state_digest,
             manifest,
             &inventory,
             &entries,
         )?;
-        if rebuilt.descriptor != self.descriptor || rebuilt.body.as_ref() != bytes.as_ref() {
+        audit.finish_layer(self.descriptor.body_bytes, path)?;
+        // The same canonical rows can have different valid page encodings.
+        if expected != [objects, offsets, packs, slots] {
             return bad("object index coverage or canonical placement mismatch");
         }
         Ok(())

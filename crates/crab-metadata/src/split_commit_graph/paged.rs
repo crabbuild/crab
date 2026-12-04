@@ -22,7 +22,7 @@ pub(super) fn encode_layer(
     layer: &CommitGraphLayer,
     ancestry: &ancestry::Index,
 ) -> Result<(Vec<u8>, CommitGraphLayerPages)> {
-    let mut writer = Writer::default();
+    let mut writer = Writer::for_browse()?;
     let mut records = Vec::with_capacity(layer.records.len());
     let mut oids = BTreeMap::new();
     for (index, record) in layer.records.iter().enumerate() {
@@ -166,16 +166,10 @@ pub(super) fn decode_layer(
     reference: &CommitGraphLayerRef,
     roots: &CommitGraphLayerPages,
     path: &str,
+    audit: &mut pages::PageAudit,
 ) -> Result<DecodedLayer> {
     validate_roots(reference, roots, path)?;
-    let mut visited = BTreeMap::new();
-    let rows = pages::scan(
-        bytes,
-        &roots.records,
-        Kind::CommitRecords,
-        path,
-        &mut visited,
-    )?;
+    let rows = audit.scan(bytes, &roots.records, Kind::CommitRecords, path)?;
     let mut expected_oids = BTreeMap::new();
     let mut records = Vec::with_capacity(rows.len());
     for (key, value) in rows {
@@ -192,30 +186,29 @@ pub(super) fn decode_layer(
         }
         records.push(record);
     }
-    let actual_oids = pages::scan(bytes, &roots.oids, Kind::CommitOids, path, &mut visited)?;
+    let actual_oids = audit.scan(bytes, &roots.oids, Kind::CommitOids, path)?;
     if actual_oids != expected_oids.into_iter().collect::<Vec<_>>() {
         return corrupt_at(
             path,
             "graph OID directory disagrees with positional records",
         );
     }
-    let ancestry_roots = pages::scan(
-        bytes,
-        &roots.ancestry_roots,
-        Kind::CommitAncestryRoots,
-        path,
-        &mut visited,
-    )?
-    .into_iter()
-    .map(|(_, value)| ancestry::Reference::decode(&value, path))
-    .collect::<Result<Vec<_>>>()?;
+    let ancestry_roots = audit
+        .scan(
+            bytes,
+            &roots.ancestry_roots,
+            Kind::CommitAncestryRoots,
+            path,
+        )?
+        .into_iter()
+        .map(|(_, value)| ancestry::Reference::decode(&value, path))
+        .collect::<Result<Vec<_>>>()?;
     let mut ancestry_nodes = BTreeMap::new();
-    for (key, value) in pages::scan(
+    for (key, value) in audit.scan(
         bytes,
         &roots.ancestry_nodes,
         Kind::CommitAncestryNodes,
         path,
-        &mut visited,
     )? {
         let hash = key.as_slice().try_into().map_err(|_| {
             crate::validation::corrupt_object(path, "invalid ancestry node hash key")
@@ -225,18 +218,7 @@ pub(super) fn decode_layer(
         }
         ancestry_nodes.insert(hash, value);
     }
-    let mut offset = 0u64;
-    for (start, (_, page)) in visited {
-        if start != offset {
-            return corrupt_at(path, "graph pages overlap or leave unreferenced bytes");
-        }
-        offset = offset.checked_add(u64::from(page.bytes)).ok_or_else(|| {
-            crate::validation::corrupt_object(path, "graph page coverage overflow")
-        })?;
-    }
-    if offset != bytes.len() as u64 {
-        return corrupt_at(path, "graph has trailing unreferenced bytes");
-    }
+    audit.finish_layer(bytes.len() as u64, path)?;
     Ok(DecodedLayer {
         graph: CommitGraphLayer {
             base_ordinal: reference.base_ordinal,
