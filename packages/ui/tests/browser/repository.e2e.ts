@@ -2476,6 +2476,8 @@ test("Explain preserves query plans and the compact SQL header across engines", 
       await route.fallback();
     },
   );
+  const join =
+    "SELECT a.name, b.score FROM data a JOIN data b ON a.score = b.score";
   for (const extension of ["csv", "sqlite"]) {
     await page.goto(`/team/project/blob/main/plan.${extension}`);
     const workbench = page.getByRole("region", {
@@ -2488,15 +2490,16 @@ test("Explain preserves query plans and the compact SQL header across engines", 
     });
     try {
       if (extension === "csv") await expect(explain).toBeDisabled();
-      await editor.fill(
-        "SELECT a.name, b.score FROM data a JOIN data b ON a.score = b.score",
-      );
+      await editor.press("ControlOrMeta+a");
+      await page.keyboard.insertText(join);
+      await expect(editor).toHaveText(join);
     } finally {
       releaseCsv();
     }
     await expect(
       workbench.getByRole("cell", { name: "alpha", exact: true }),
     ).toBeVisible();
+    await expect(editor).toHaveText(join);
     await explain.click();
     const plan = workbench.getByRole("region", {
       name: "Query plan",
@@ -2538,7 +2541,8 @@ test("Explain preserves query plans and the compact SQL header across engines", 
       ).toBeLessThanOrEqual(width);
       await expectNoAccessibilityViolations(page);
     }
-    await editor.fill("SELECT missing_column FROM data");
+    await editor.press("ControlOrMeta+a");
+    await page.keyboard.insertText("SELECT missing_column FROM data");
     await workbench
       .getByRole("button", { name: "Run query", exact: true })
       .click();
