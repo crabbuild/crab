@@ -33,7 +33,7 @@ impl IndexStore {
         );
 
         let db = slatedb::Db::builder(ObjectPath::from("/"), store)
-            .with_db_cache(crab_metadata::default_slatedb_cache())
+            .with_db_cache(crab_metadata::default_slatedb_cache(), 0)
             .build()
             .await
             .map_err(|e| IndexStoreError::Open(e.to_string()))?;
@@ -57,21 +57,29 @@ impl IndexStore {
             .map_err(|e| IndexStoreError::Read(e.to_string()))
     }
 
-    /// Write a value to the cache.
+    /// Write a value to the cache and wait for durability.
     pub async fn put(&self, key: &[u8], value: &[u8]) -> Result<(), IndexStoreError> {
-        self.db
+        let write = self
+            .db
             .put(key, value)
             .await
-            .map(|_| ())
+            .map_err(|e| IndexStoreError::Write(e.to_string()))?;
+        write
+            .await_durable()
+            .await
             .map_err(|e| IndexStoreError::Write(e.to_string()))
     }
 
     /// Remove a cached value.
     pub async fn delete(&self, key: &[u8]) -> Result<(), IndexStoreError> {
-        self.db
+        let write = self
+            .db
             .delete(key)
             .await
-            .map(|_| ())
+            .map_err(|e| IndexStoreError::Write(e.to_string()))?;
+        write
+            .await_durable()
+            .await
             .map_err(|e| IndexStoreError::Write(e.to_string()))
     }
 

@@ -2046,10 +2046,10 @@ WORKSPACE_DEPENDENCY_PATHS = {
     "crab-xet": "crates/crab-xet",
 }
 WORKSPACE_XET_DEPENDENCY_VERSIONS = {
-    "xet-client": "=1.6.0",
-    "xet-core-structures": "=1.6.0",
-    "xet-data": "=1.6.0",
-    "xet-runtime": "=1.6.0",
+    "xet-client": "=1.8.1",
+    "xet-core-structures": "=1.8.1",
+    "xet-data": "=1.8.1",
+    "xet-runtime": "=1.8.1",
 }
 WORKSPACE_GITOXIDE_DEPENDENCIES = {
     "gix": "0.83.0",
@@ -2089,12 +2089,12 @@ WORKSPACE_GITOXIDE_DEPENDENCIES = {
     "gix-worktree-state": "0.30.0",
 }
 WORKSPACE_PROVIDER_SDK_DEPENDENCIES = {
-    "aws-config": "1",
-    "aws-sdk-dynamodb": "1",
-    "aws-sdk-iam": "1",
-    "aws-sdk-s3": "1",
-    "aws-sdk-s3control": "1",
-    "aws-sdk-sts": "1",
+    "aws-config": "1.13.4",
+    "aws-sdk-dynamodb": "1.141.0",
+    "aws-sdk-iam": "1.141.0",
+    "aws-sdk-s3": "1.163.0",
+    "aws-sdk-s3control": "1.143.0",
+    "aws-sdk-sts": "1.130.0",
     "azure_core": "0.21",
     "azure_identity": {
         "version": "0.21", "default-features": False,
@@ -2120,10 +2120,10 @@ WORKSPACE_PROVIDER_SDK_DEPENDENCIES = {
 }
 WORKSPACE_THIRD_PARTY_DEPENDENCIES = {
     "async-trait": "0.1",
-    "blake3": "1.8",
-    "bytes": "1.11",
+    "blake3": "1.8.9",
+    "bytes": "1.12.2",
     "futures-util": "0.3",
-    "object_store": {"version": "0.14.1", "default-features": False},
+    "object_store": {"version": "0.14.2", "default-features": False},
     "reqwest": {
         "version": "0.12", "default-features": False,
         "features": ["rustls-tls-native-roots"],
@@ -2139,8 +2139,8 @@ WORKSPACE_THIRD_PARTY_DEPENDENCIES = {
     "serde_yaml": "0.9",
     "tempfile": "3",
     "thiserror": "2.0",
-    "tokio": "1.49",
-    "tokio-util": "0.7",
+    "tokio": "1.54.1",
+    "tokio-util": "0.7.20",
     "toml": "0.8",
     "tracing": "0.1",
 }

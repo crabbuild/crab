@@ -301,19 +301,13 @@ async fn write_opened_entries(
                 encode_committed_file_record(record).as_slice(),
             );
         }
-        db.write_with_options(
-            batch,
-            &slatedb::config::WriteOptions {
-                await_durable: false,
-                ..slatedb::config::WriteOptions::default()
-            },
-        )
-        .await
-        .map(|_| ())
-        .map_err(|source| MetadataError::SlateDbWrite {
-            db: FILE_INDEX_DB_LABEL.to_owned(),
-            source,
-        })?;
+        db.write(batch)
+            .await
+            .map(|_| ())
+            .map_err(|source| MetadataError::SlateDbWrite {
+                db: FILE_INDEX_DB_LABEL.to_owned(),
+                source,
+            })?;
     }
 
     if let Some(db) = chunk_db
@@ -375,19 +369,13 @@ async fn write_opened_entries(
                 value.as_slice(),
             );
         }
-        db.write_with_options(
-            batch,
-            &slatedb::config::WriteOptions {
-                await_durable: false,
-                ..slatedb::config::WriteOptions::default()
-            },
-        )
-        .await
-        .map(|_| ())
-        .map_err(|source| MetadataError::SlateDbWrite {
-            db: CHUNK_INDEX_DB_LABEL.to_owned(),
-            source,
-        })?;
+        db.write(batch)
+            .await
+            .map(|_| ())
+            .map_err(|source| MetadataError::SlateDbWrite {
+                db: CHUNK_INDEX_DB_LABEL.to_owned(),
+                source,
+            })?;
     }
 
     Ok(())
@@ -514,7 +502,7 @@ async fn open_writer(
     };
     let writer = slatedb::Db::builder(ObjectPath::from(path), store)
         .with_settings(settings)
-        .with_db_cache(crate::default_slatedb_cache())
+        .with_db_cache(crate::default_slatedb_cache(), 0)
         .build()
         .await
         .map_err(|source| MetadataError::SlateDbOpen {
@@ -538,13 +526,7 @@ async fn open_writer(
             let mut batch = slatedb::WriteBatch::new();
             batch.put(key, crate::key_codec::METADB_FORMAT_VERSION.to_le_bytes());
             writer
-                .write_with_options(
-                    batch,
-                    &slatedb::config::WriteOptions {
-                        await_durable: false,
-                        ..Default::default()
-                    },
-                )
+                .write(batch)
                 .await
                 .map(|_| ())
                 .map_err(|source| MetadataError::SlateDbWrite {
@@ -584,7 +566,7 @@ async fn open_reader(
     db: &'static str,
 ) -> Result<Option<slatedb::DbReader>> {
     match slatedb::DbReader::builder(ObjectPath::from(path), store)
-        .with_db_cache(crate::default_slatedb_cache())
+        .with_db_cache(crate::default_slatedb_cache(), 0)
         .build()
         .await
     {
@@ -810,15 +792,9 @@ mod tests {
                 )
                 .await
                 .expect("open head deletion writer");
-                db.delete_with_options(
-                    encode_committed_chunk_head_key(&chunk_hash),
-                    &slatedb::config::WriteOptions {
-                        await_durable: false,
-                        ..slatedb::config::WriteOptions::default()
-                    },
-                )
-                .await
-                .expect("buffer head deletion");
+                db.delete(encode_committed_chunk_head_key(&chunk_hash))
+                    .await
+                    .expect("buffer head deletion");
                 db.close().await.expect("persist head deletion");
                 let without_head = read_chunk_index_entry(store, &config, &chunk_hash)
                     .await

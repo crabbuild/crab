@@ -724,7 +724,7 @@ async fn provider_contracts() {
         source_sha,
         workflow_run_id,
         workflow_run_attempt,
-        object_store_version: "0.14.1",
+        object_store_version: "0.14.2",
         started_unix_ms,
         finished_unix_ms: unix_millis(),
         commands,

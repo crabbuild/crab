@@ -289,6 +289,7 @@ impl Db {
             path,
             label,
             new_db_cache(),
+            0,
             &MetaDbEngineConfig::default(),
         )
         .await
@@ -299,6 +300,7 @@ impl Db {
         path: ObjectPath,
         label: &'static str,
         cache: Arc<dyn DbCache>,
+        cache_id: u64,
         config: &MetaDbEngineConfig,
     ) -> Result<Self> {
         let span = tracing::debug_span!("metadb.open", db = label, path = %path, mode = "rw");
@@ -307,7 +309,7 @@ impl Db {
         match slatedb::Db::builder(path.clone(), store)
             .with_settings(settings)
             .with_filter_policies(filter_policies(config)?)
-            .with_db_cache(Arc::clone(&cache))
+            .with_db_cache(Arc::clone(&cache), cache_id)
             .build()
             .instrument(span.clone())
             .await
@@ -367,6 +369,7 @@ impl Db {
             path,
             label,
             new_db_cache(),
+            0,
             &MetaDbEngineConfig::default(),
         )
         .await
@@ -377,6 +380,7 @@ impl Db {
         path: ObjectPath,
         label: &'static str,
         cache: Arc<dyn DbCache>,
+        cache_id: u64,
         config: &MetaDbEngineConfig,
     ) -> Result<Self> {
         let span = tracing::debug_span!("metadb.open", db = label, path = %path, mode = "ro");
@@ -386,7 +390,7 @@ impl Db {
         // slatedb uses. Clone the path so the error path below still
         // has the original to surface.
         match slatedb::DbReader::builder(path.clone(), store)
-            .with_db_cache(Arc::clone(&cache))
+            .with_db_cache(Arc::clone(&cache), cache_id)
             .with_filter_policies(filter_policies(config)?)
             .build()
             .instrument(span.clone())
@@ -673,21 +677,15 @@ impl Db {
         if let Some(m) = self.metrics.as_ref() {
             m.inc_metadb_batch_write_count();
         }
-        db.write_with_options(
-            batch,
-            &slatedb::config::WriteOptions {
-                await_durable: false,
-                ..slatedb::config::WriteOptions::default()
-            },
-        )
-        .instrument(span.clone())
-        .await
-        .map_err(|source| {
-            CrabError::from(MetaDbError::Write {
-                db: String::from(self.label),
-                source,
-            })
-        })?;
+        db.write(batch)
+            .instrument(span.clone())
+            .await
+            .map_err(|source| {
+                CrabError::from(MetaDbError::Write {
+                    db: String::from(self.label),
+                    source,
+                })
+            })?;
         let res = db.flush().await.map_err(|source| {
             CrabError::from(MetaDbError::Write {
                 db: String::from(self.label),

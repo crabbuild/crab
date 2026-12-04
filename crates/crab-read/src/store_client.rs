@@ -863,7 +863,7 @@ impl Client for StoreClient {
         _shard_data: Bytes,
         _upload_permit: ConnectionPermit,
         _progress_callback: Option<ShardUploadProgressCallback>,
-    ) -> ClientResult<()> {
+    ) -> ClientResult<Option<MerkleHash>> {
         Err(ClientError::Other(
             "StoreClient is read-only; shard uploads go through the crab push pipeline".into(),
         ))

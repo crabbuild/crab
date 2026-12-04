@@ -28,7 +28,7 @@ tokio::task_local! {
 }
 
 pub(crate) fn condition_completion(request: &mut HttpRequest) {
-    // object_store 0.14.1 adds this header after signing in its conditional-copy
+    // object_store adds this header after signing in its conditional-copy
     // implementation too. Scope only completion: parts and ordinary overwrite
     // uploads must retain their own semantics, even in concurrent tasks.
     if CREATE_COMPLETION.try_with(|()| ()).is_ok()
