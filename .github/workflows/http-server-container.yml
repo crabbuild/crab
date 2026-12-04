@@ -768,6 +768,38 @@ jobs:
             | jq --exit-status '. == {profile: null}'
           curl --fail --silent --show-error http://127.0.0.1:8788/api/repos \
             | jq --exit-status '[.repositories[] | {owner, name}] == [{owner: "crab", name: "hello"}]'
+      - name: Smoke-test guided HTTPS after a server restart
+        env:
+          CRAB_SERVER_IMAGE: crab-server:test
+        run: |
+          set -euo pipefail
+          deployment="$(mktemp -d "$RUNNER_TEMP/crab-guided.XXXXXXXX")/deployment"
+          setup=(python3 crates/crab-server/deploy/setup.py --directory "$deployment")
+          origin=https://crab.localhost:8443
+          python3 - "$deployment" "$origin" <<'PY'
+          from pathlib import Path
+          import runpy
+          import sys
+          from unittest.mock import patch
+
+          setup = runpy.run_path("crates/crab-server/deploy/setup.py")
+          answers = ["", "", "", sys.argv[2], "github", "test-client", "123456", "Restart smoke test"]
+          with patch("builtins.input", side_effect=answers), patch("getpass.getpass", return_value="test-only"):
+              setup["write_deployment"](Path(sys.argv[1]), setup["collect"]())
+          PY
+          trap '"${setup[@]}" compose down --timeout 30 --volumes' EXIT
+          "${setup[@]}" --no-build
+          server_id="$("${setup[@]}" compose ps --quiet server)"
+          proxy_id="$("${setup[@]}" compose ps --quiet proxy)"
+          proxy_started="$(docker inspect --format '{{.State.StartedAt}}' "$proxy_id")"
+          https=(curl --fail --silent --show-error --noproxy '*' --max-time 5
+            --resolve crab.localhost:8443:127.0.0.1 --cacert "$deployment/local-ca.crt")
+          "${https[@]}" "$origin/livez" | jq -e '. == {status: "ok"}'
+          docker restart --timeout 30 "$server_id"
+          "${https[@]}" --retry 60 --retry-delay 1 --retry-connrefused "$origin/livez" \
+            | jq -e '. == {status: "ok"}'
+          test "$(docker inspect --format '{{.State.StartedAt}}' "$proxy_id")" = "$proxy_started"
+          "${https[@]}" "$origin/api/session" | jq -e '.mode == "github" and (.authenticated | not)'
       - name: Install process qualification dependencies
         run: |
           git --version

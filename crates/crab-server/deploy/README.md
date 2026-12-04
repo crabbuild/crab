@@ -322,6 +322,13 @@ python3 crates/crab-server/deploy/setup.py compose logs --follow server director
 python3 crates/crab-server/deploy/setup.py compose down
 ```
 
+The guided stack keeps the published port and shared loopback network alive
+while the Crab server restarts. Caddy resumes serving requests once Crab is
+ready. When upgrading an older guided stack whose `server` service publishes
+the port, run `setup.py compose down` once before starting the updated stack
+with the same deployment directory and overrides. The saved data and local CA
+are retained by a normal `down`.
+
 The guided profile provisions an empty organization and uses the existing
 [storage and upgrade contracts](operations.md#replace-a-version-or-restore-a-deployment).
 

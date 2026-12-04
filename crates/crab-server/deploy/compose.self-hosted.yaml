@@ -15,6 +15,7 @@ x-storage: &storage
 x-server: &server
   <<: *server-image
   working_dir: /etc/crab/setup/${CRAB_SETUP_REVISION:?}
+  network_mode: service:ingress-network
   environment: *storage
   volumes:
     - settings:/etc/crab/setup:ro
@@ -83,14 +84,28 @@ services:
     security_opt: [no-new-privileges:true]
     restart: "no"
 
+  # The published port and loopback namespace must outlive a server restart,
+  # or Caddy keeps listening in the server's former namespace.
+  ingress-network:
+    <<: *server-image
+    entrypoint: ["/usr/bin/sleep"]
+    command: ["infinity"]
+    init: true
+    ports:
+      - 127.0.0.1:${CRAB_SETUP_PORT:?}:8080
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    healthcheck:
+      disable: true
+    restart: unless-stopped
+
   server:
     <<: *server
     build:
       context: ../../..
       dockerfile: crates/crab-server/deploy/Dockerfile
     command: ["--config", "server.toml"]
-    ports:
-      - 127.0.0.1:${CRAB_SETUP_PORT:?}:8080
     depends_on:
       peer-init:
         condition: service_completed_successfully
@@ -110,7 +125,6 @@ services:
 
   directory-init:
     <<: *server
-    network_mode: service:server
     entrypoint: ["/bin/sh", "-ec"]
     command:
       - |
@@ -137,6 +151,7 @@ services:
     extends:
       file: compose.yaml
       service: proxy
+    network_mode: service:ingress-network
 
 volumes:
   settings:
