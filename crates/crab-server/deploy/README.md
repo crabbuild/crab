@@ -19,6 +19,7 @@ flowchart LR
 | Target | Deployment asset | Workload identity | Status |
 | --- | --- | --- | --- |
 | Local Docker | `compose.yaml` | Synthetic local credentials | Native process smoke passed; container qualification pending |
+| Guided single-host Docker | `setup.py` | Bundled RustFS or operator-owned S3 credentials and OIDC/GitHub sign-in | Single-node Compose |
 | EKS | `helm/crab-server` | EKS Pod Identity association | Recommended team profile; live qualification required |
 | GKE | `helm/crab-server` | GKE Workload Identity Federation | Recommended team profile; live qualification required |
 | AKS | `helm/crab-server` | AKS Workload ID | Recommended team profile; live qualification required |
@@ -256,6 +257,55 @@ script covers HTTP, Git publication, and restart recovery against RustFS.
 
 Native multi-process crash, partition, restore, scale, and provider matrices
 remain release gates.
+
+## Set up your own server on one host
+
+Run the terminal setup from the checkout with Python 3.11 or newer and Docker
+Compose:
+
+```sh
+python3 crates/crab-server/deploy/setup.py
+```
+
+Choose private RustFS or an existing S3 bucket and prefix, then enter your
+browser origin, sign-in provider, and the first organization owner's account
+identifier. For GitHub, use the numeric user ID. For OIDC, use the exact issuer
+and the account's `sub` claim for this client. Register the callback URL the setup
+prints. Sign-in accounts and passwords are managed by your identity provider.
+
+For a shared deployment, use an HTTPS origin and route it to the indicated
+loopback port through a reverse proxy on the same host. Preserve the original
+Host header.
+For a local trial, the wizard also accepts loopback HTTP. The server provisions
+the selected RustFS bucket or verifies access to the existing bucket. It
+prepares the first organization and account Directory, then opens the UI and
+Git endpoint. The owner can create repositories and manage membership from
+the organization page after signing in.
+
+The first build needs 16 GiB of memory available to Docker. With a compatible
+prebuilt image, set `CRAB_SERVER_IMAGE` and pass `--no-build`.
+
+Setup saves `server.toml`, the initial organization input, and secrets in a
+private directory at `~/.config/crab-server`. Use `--directory` for another
+installation. Keep that directory and the Compose volumes with the deployment's
+backup. Rerunning setup uses the saved configuration and state key, and checks
+readiness and storage access again. Pass
+`--configure-only` to write the files and review or edit `server.toml` before
+starting. The [server configuration reference](server.example.toml) describes
+optional settings such as SCIM and S3 client access. Supply matching ports and
+mounts with `--compose-file` when a setting needs additional Docker wiring.
+Use a separate deployment directory for a different storage root.
+
+Use the same directory and Compose overrides when operating the stack:
+
+```sh
+python3 crates/crab-server/deploy/setup.py compose ps
+python3 crates/crab-server/deploy/setup.py compose logs --follow server directory-init proxy
+python3 crates/crab-server/deploy/setup.py compose down
+```
+
+The guided profile provisions an empty organization and uses the existing
+[storage and upgrade contracts](operations.md#replace-a-version-or-restore-a-deployment).
 
 ## Deploy for a team
 
