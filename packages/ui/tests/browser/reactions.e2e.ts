@@ -142,6 +142,15 @@ test("reactions persist on refresh, stay scoped, and ignore older snapshots", as
     name: "Confused",
     exact: true,
   });
+  // The opening animation moves every box while separate queries measure them.
+  await thumbsUp.evaluate((item) =>
+    Promise.allSettled(
+      item
+        .closest('[role="menu"]')!
+        .getAnimations()
+        .map((animation) => animation.finished),
+    ),
+  );
   const upBox = (await thumbsUp.boundingBox())!;
   const downBox = (await thumbsDown.boundingBox())!;
   const confusedBox = (await confused.boundingBox())!;
