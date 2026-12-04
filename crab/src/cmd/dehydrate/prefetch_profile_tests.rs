@@ -1,14 +1,8 @@
-//! Integration test: prefetch profile parsing + dehydrate protection.
+//! Prefetch profile parsing and dehydrate protection.
 //!
 //! Validates that the `always` prefetch profile controls which files
 //! survive a `dehydrate --all` and that `--ignore-profiles` overrides
 //! the protection.
-//!
-//! Covers:
-//! - R-B2: After clone, `always` profile is auto-hydrated.
-//! - R-B4: `dehydrate --all` respects the `always` profile.
-//! - R-S3: Profile: clone auto-hydrates `always` profile; dehydrate
-//!   respects it.
 
 #![allow(
     clippy::unwrap_used,
@@ -19,16 +13,13 @@
 
 use std::path::Path;
 
+use bytes::Bytes;
 use tokio_util::sync::CancellationToken;
 
-use crab::cmd::dehydrate::{DehydrateArgs, run_dehydrate_in};
-use crab::core::output::OutputMode;
-use crab::engine::pointer::is_working_tree_pointer;
-use crab::hydrate::profile::load_prefetch;
-
-// ---------------------------------------------------------------------------
-// Helpers
-// ---------------------------------------------------------------------------
+use super::{DehydrateArgs, dehydrate_captured};
+use crate::core::output::OutputMode;
+use crate::engine::pointer::is_working_tree_pointer;
+use crate::hydrate::profile::load_prefetch;
 
 /// Write `.gitattributes` with `filter=crab` for the given patterns.
 fn write_gitattributes(root: &Path, patterns: &[&str]) {
@@ -62,10 +53,6 @@ fn default_args() -> DehydrateArgs {
         mode: OutputMode::Text,
     }
 }
-
-// ---------------------------------------------------------------------------
-// Fixture builder
-// ---------------------------------------------------------------------------
 
 /// Set up a temp directory that simulates a fresh clone with:
 ///
@@ -103,9 +90,20 @@ paths = [
     dir
 }
 
-// ---------------------------------------------------------------------------
-// Tests
-// ---------------------------------------------------------------------------
+async fn dehydrate_fixture(root: &Path, args: &DehydrateArgs) {
+    // Use the same captured-view safety check as the CLI without contacting S3.
+    let (runtime, _, _, catalog) = crate::read::test_support::stored_file_catalog(
+        root,
+        Bytes::from_static(b"native repository fixture"),
+        false,
+    )
+    .await
+    .unwrap();
+    let runtime = runtime.with_test_catalog(catalog).await.unwrap();
+    dehydrate_captured(root, args, &CancellationToken::new(), Some(runtime))
+        .await
+        .unwrap();
+}
 
 /// The prefetch config parser correctly loads the `always` profile and
 /// its glob patterns from `crab.toml`.
@@ -130,8 +128,8 @@ fn prefetch_config_parses_always_profile_globs() {
 /// `dehydrate --all` protects files matching the `always` profile:
 /// `README.md` and `docs/guide.md` remain hydrated while `model.bin`
 /// and `data/large.bin` are dehydrated to pointers.
-#[test]
-fn dehydrate_all_protects_always_profile_files() {
+#[tokio::test]
+async fn dehydrate_all_protects_always_profile_files() {
     let dir = build_fixture();
     let root = dir.path();
 
@@ -139,8 +137,7 @@ fn dehydrate_all_protects_always_profile_files() {
         all: true,
         ..default_args()
     };
-    let cancel = CancellationToken::new();
-    run_dehydrate_in(root, &args, &cancel).unwrap();
+    dehydrate_fixture(root, &args).await;
 
     // Protected by the always profile — must remain hydrated.
     assert!(
@@ -165,8 +162,8 @@ fn dehydrate_all_protects_always_profile_files() {
 
 /// `dehydrate --all --ignore-profiles` dehydrates everything, including
 /// files that would normally be protected by the `always` profile.
-#[test]
-fn dehydrate_all_ignore_profiles_dehydrates_everything() {
+#[tokio::test]
+async fn dehydrate_all_ignore_profiles_dehydrates_everything() {
     let dir = build_fixture();
     let root = dir.path();
 
@@ -175,8 +172,7 @@ fn dehydrate_all_ignore_profiles_dehydrates_everything() {
         ignore_profiles: true,
         ..default_args()
     };
-    let cancel = CancellationToken::new();
-    run_dehydrate_in(root, &args, &cancel).unwrap();
+    dehydrate_fixture(root, &args).await;
 
     // All files should be dehydrated — profile protection is overridden.
     assert!(
@@ -199,8 +195,8 @@ fn dehydrate_all_ignore_profiles_dehydrates_everything() {
 
 /// Dehydrated pointer files contain valid blake3 hashes and correct
 /// sizes matching the original content.
-#[test]
-fn dehydrated_pointers_have_correct_hashes_and_sizes() {
+#[tokio::test]
+async fn dehydrated_pointers_have_correct_hashes_and_sizes() {
     let dir = build_fixture();
     let root = dir.path();
 
@@ -208,8 +204,7 @@ fn dehydrated_pointers_have_correct_hashes_and_sizes() {
         all: true,
         ..default_args()
     };
-    let cancel = CancellationToken::new();
-    run_dehydrate_in(root, &args, &cancel).unwrap();
+    dehydrate_fixture(root, &args).await;
 
     // model.bin was 4096 bytes of 0xCC.
     let ptr_bytes = std::fs::read(root.join("model.bin")).unwrap();

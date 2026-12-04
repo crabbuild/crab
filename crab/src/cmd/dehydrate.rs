@@ -1226,6 +1226,9 @@ fn format_elapsed(elapsed: std::time::Duration) -> String {
 }
 
 #[cfg(test)]
+mod prefetch_profile_tests;
+
+#[cfg(test)]
 #[allow(clippy::unwrap_used, reason = "test assertions")]
 mod tests {
     use super::*;
