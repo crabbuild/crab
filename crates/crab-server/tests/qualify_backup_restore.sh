@@ -47,7 +47,7 @@ cleanup() {
 trap cleanup EXIT
 
 source_dir="${work_dir}/source-repository"
-GIT_TERMINAL_PROMPT=0 git clone "${source_origin}/git/demo/hello.git" "$source_dir"
+GIT_TERMINAL_PROMPT=0 git clone "${source_origin}/git/crab/hello.git" "$source_dir"
 git -C "$source_dir" config user.name "Crab qualification"
 git -C "$source_dir" config user.email "qualification@example.invalid"
 if ! git -C "$source_dir" rev-parse --verify HEAD >/dev/null 2>&1; then
@@ -73,14 +73,14 @@ issue_title='Restore qualification'
 issue_body='This issue must survive a complete-root restore.'
 curl --fail --silent --show-error \
   --output "${work_dir}/source-catalog.json" \
-  "${source_origin}/api/repos?owner=demo&name=hello"
+  "${source_origin}/api/repos?owner=crab&name=hello"
 source_repository_id="$(jq --exit-status --raw-output '.repositories[0].id' "${work_dir}/source-catalog.json")"
 curl --fail --silent --show-error \
   --header 'content-type: application/json' \
   --header "x-crab-repository-id: ${source_repository_id}" \
   --data "{\"request_id\":\"${issue_request}\",\"title\":\"${issue_title}\",\"body\":\"${issue_body}\"}" \
   --output "${work_dir}/source-issue.json" \
-  "${source_origin}/api/repos/demo/hello/issues"
+  "${source_origin}/api/repos/crab/hello/issues"
 jq --exit-status \
   --arg title "$issue_title" --arg body "$issue_body" \
   '.number == 1 and .title == $title and .body == $body' \
@@ -89,8 +89,8 @@ jq --exit-status \
 printf 'LFS bytes must survive a complete-root restore.\n' > "${work_dir}/lfs-source"
 lfs_oid="$(shasum -a 256 "${work_dir}/lfs-source" | awk '{print $1}')"
 lfs_size="$(wc -c < "${work_dir}/lfs-source" | tr -d '[:space:]')"
-lfs_path="/git/demo/hello.git/info/lfs/objects/${lfs_oid}?size=${lfs_size}"
-lfs_key="repositories/demo/hello/lfs/objects/${lfs_oid:0:2}/${lfs_oid:2:2}/${lfs_oid}"
+lfs_path="/git/crab/hello.git/info/lfs/objects/${lfs_oid}?size=${lfs_size}"
+lfs_key="repositories/crab/hello/lfs/objects/${lfs_oid:0:2}/${lfs_oid:2:2}/${lfs_oid}"
 curl --fail --silent --show-error --request PUT \
   --data-binary "@${work_dir}/lfs-source" \
   --output /dev/null \
@@ -136,14 +136,14 @@ jq --exit-status \
   'any(.[]; .key == "repositories/.crab/http-server/v1/catalog.json")' \
   "${work_dir}/source-manifest.json" >/dev/null
 jq --exit-status --arg lfs_key "$lfs_key" \
-  'any(.[]; .key == "repositories/demo/hello/v2/root") and
-   ([.[] | select(.key | startswith("repositories/demo/hello/v2/refs/heads/"))] | length) >= 2 and
-   any(.[]; .key | startswith("repositories/demo/hello/v2/capsules/")) and
-   any(.[]; .key | startswith("repositories/demo/hello/v2/transactions/records/")) and
-   any(.[]; .key | startswith("repositories/demo/hello/v2/transactions/committed/")) and
+  'any(.[]; .key == "repositories/crab/hello/v2/root") and
+   ([.[] | select(.key | startswith("repositories/crab/hello/v2/refs/heads/"))] | length) >= 2 and
+   any(.[]; .key | startswith("repositories/crab/hello/v2/capsules/")) and
+   any(.[]; .key | startswith("repositories/crab/hello/v2/transactions/records/")) and
+   any(.[]; .key | startswith("repositories/crab/hello/v2/transactions/committed/")) and
    any(.[]; .key == $lfs_key) and
-   all(.[]; .key != "repositories/demo/hello/manifest" and
-            .key != "repositories/demo/hello/layout")' \
+   all(.[]; .key != "repositories/crab/hello/manifest" and
+            .key != "repositories/crab/hello/layout")' \
   "${work_dir}/source-manifest.json" >/dev/null
 jq --exit-status \
   'any(.[]; .key == "repositories/cells/v1/identity.json") and
@@ -288,21 +288,21 @@ if ! $restore_ready; then
 fi
 
 jq --exit-status \
-  '.repositories | map(select(.owner == "demo" and .name == "hello")) | length == 1' \
+  '.repositories | map(select(.owner == "crab" and .name == "hello")) | length == 1' \
   "${work_dir}/restored-repositories.json" >/dev/null
 docker exec "$restore_server" crab-server \
   --config /etc/crab/server.toml healthcheck
 docker exec "$restore_server" crab-server \
   --config /etc/crab/server.toml repository list \
   | jq --exit-status \
-    '.repositories | map(select(.owner == "demo" and .name == "hello")) | length == 1' \
+    '.repositories | map(select(.owner == "crab" and .name == "hello")) | length == 1' \
     >/dev/null
 
 restored_repository=""
 for clone_attempt in $(seq 1 12); do
   candidate="${work_dir}/restored-repository-${clone_attempt}"
   if GIT_TERMINAL_PROMPT=0 git clone \
-    "${restore_origin}/git/demo/hello.git" "$candidate"; then
+    "${restore_origin}/git/crab/hello.git" "$candidate"; then
     restored_repository="$candidate"
     break
   fi
@@ -320,7 +320,7 @@ test "$(git -C "$restored_repository" rev-parse "refs/tags/${qualification_tag}"
 git -C "$restored_repository" fsck --strict
 curl --fail --silent --show-error \
   --output "${work_dir}/restored-issue.json" \
-  "${restore_origin}/api/repos/demo/hello/issues/1"
+  "${restore_origin}/api/repos/crab/hello/issues/1"
 jq --exit-status \
   --arg title "$issue_title" --arg body "$issue_body" \
   '.number == 1 and .title == $title and .body == $body' \

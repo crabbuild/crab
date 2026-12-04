@@ -113,7 +113,7 @@ export type ActorProfile = { id: string, handle: string, name: string, version: 
 export type ActorSummary = { id: string, handle: string, name: string, avatar?: AvatarConfig, };
 
 // prettier-ignore
-export type OwnProfile = { profile: ActorProfile | null, avatar?: AvatarConfig, };
+export type OwnProfile = { profile: ActorProfile | null, avatar?: AvatarConfig, suggested_handle?: string, };
 
 // prettier-ignore
 export type AvatarResponse = { avatar: AvatarConfig | null, };

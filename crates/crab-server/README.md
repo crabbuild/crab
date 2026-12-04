@@ -50,6 +50,7 @@ Pick the start that fits:
 | Goal | Path |
 | --- | --- |
 | Try it locally in one command | Docker Compose, below |
+| Set up your own single-host Git server and first organization | [Guided Docker setup](deploy/README.md#set-up-your-own-server-on-one-host) |
 | Run one private container with your S3 bucket | [Single-container quick start](deploy/README.md#run-one-container-with-your-aws-bucket) |
 | Deploy for a team on EKS, GKE, AKS, or ECS | [Deployment profiles](deploy/README.md) |
 | Build and run from source | From source, below |
@@ -63,7 +64,7 @@ docker compose --file crates/crab-server/deploy/compose.yaml \
   up --detach --build --wait
 ```
 
-Open <http://127.0.0.1:8788/demo/hello>. The stack creates a persistent local
+Open <http://127.0.0.1:8788/crab/hello>. The stack creates a persistent local
 object store and a demo repository. The
 [Compose guide](deploy/README.md#start-locally-with-docker-compose) covers
 repository commands, overrides, and teardown.

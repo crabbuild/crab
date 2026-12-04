@@ -1,0 +1,160 @@
+x-server-image: &server-image
+  image: ${CRAB_SERVER_IMAGE:-crab-server:local}
+
+x-storage: &storage
+  AWS_ACCESS_KEY_ID: ${AWS_ACCESS_KEY_ID:?}
+  AWS_SECRET_ACCESS_KEY: ${AWS_SECRET_ACCESS_KEY:?}
+  AWS_SESSION_TOKEN:
+  AWS_DEFAULT_REGION: ${AWS_DEFAULT_REGION:?}
+  AWS_ENDPOINT_URL_S3:
+  AWS_ALLOW_HTTP: ${AWS_ALLOW_HTTP:-false}
+  AWS_VIRTUAL_HOSTED_STYLE_REQUEST: "false"
+  AWS_EC2_METADATA_DISABLED: "true"
+  AWS_PAGER: ""
+
+x-server: &server
+  <<: *server-image
+  working_dir: /etc/crab/setup/${CRAB_SETUP_REVISION:?}
+  network_mode: service:ingress-network
+  environment: *storage
+  volumes:
+    - settings:/etc/crab/setup:ro
+    - peer-state:/var/lib/crab/server:ro
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: [no-new-privileges:true]
+
+services:
+  settings-init:
+    <<: *server-image
+    profiles: [setup]
+    entrypoint: ["/bin/sh", "-ec"]
+    command:
+      - |
+        umask 077
+        destination=/var/lib/crab/server/${CRAB_SETUP_REVISION:?}
+        if [ -d "$$destination" ]; then
+          cat >/dev/null
+          exit 0
+        fi
+        staging=$$(mktemp -d /var/lib/crab/server/.settings.XXXXXXXX)
+        trap 'rm -rf "$$staging"' EXIT
+        tar --no-same-permissions -xf - -C "$$staging"
+        test -s "$$staging/server.toml"
+        test -s "$$staging/organization.json"
+        test -s "$$staging/state-key"
+        mv -T "$$staging" "$$destination"
+    volumes: [settings:/var/lib/crab/server]
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+
+  rustfs:
+    extends:
+      file: compose.yaml
+      service: rustfs
+    profiles: [rustfs]
+    environment:
+      RUSTFS_ACCESS_KEY: ${AWS_ACCESS_KEY_ID:?}
+      RUSTFS_SECRET_KEY: ${AWS_SECRET_ACCESS_KEY:?}
+      RUSTFS_OBS_LOG_DIRECTORY: /tmp/rustfs-logs
+
+  bucket-init:
+    extends:
+      file: compose.yaml
+      service: bucket-init
+    profiles: [rustfs]
+    environment: *storage
+    command:
+      - |
+        if aws s3api head-bucket --bucket "${CRAB_SETUP_BUCKET:?}" 2>/dev/null; then
+          exit 0
+        fi
+        aws s3api create-bucket --bucket "${CRAB_SETUP_BUCKET:?}"
+
+  peer-init:
+    <<: *server-image
+    command: ["--container-setup"]
+    environment:
+      AWS_BUCKET: ${CRAB_SETUP_BUCKET:?}
+      AWS_REGION: ${AWS_DEFAULT_REGION:?}
+    volumes: [peer-state:/var/lib/crab/server]
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    restart: "no"
+
+  # The published port and loopback namespace must outlive a server restart,
+  # or Caddy keeps listening in the server's former namespace.
+  ingress-network:
+    <<: *server-image
+    entrypoint: ["/usr/bin/sleep"]
+    command: ["infinity"]
+    init: true
+    ports:
+      - 127.0.0.1:${CRAB_SETUP_PORT:?}:8080
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    healthcheck:
+      disable: true
+    restart: unless-stopped
+
+  server:
+    <<: *server
+    build:
+      context: ../../..
+      dockerfile: crates/crab-server/deploy/Dockerfile
+    command: ["--config", "server.toml"]
+    depends_on:
+      peer-init:
+        condition: service_completed_successfully
+      bucket-init:
+        condition: service_completed_successfully
+        required: false
+    tmpfs:
+      - /var/lib/crab/tmp:rw,noexec,nosuid,nodev,size=2g,uid=10001,gid=10001,mode=0700
+      - /var/lib/crab/cells:rw,noexec,nosuid,nodev,size=32g,uid=10001,gid=10001,mode=0700
+    stop_grace_period: 10m
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/crab-server", "--config", "server.toml", "healthcheck"]
+      interval: 5s
+      timeout: 12s
+      retries: 12
+
+  directory-init:
+    <<: *server
+    entrypoint: ["/bin/sh", "-ec"]
+    command:
+      - |
+        # An existing organization may have changed its handle or ownership.
+        # Keep its first-owner bootstrap separate from recurring preflight.
+        marker=/var/lib/crab/tmp/organization-${CRAB_SETUP_ORGANIZATION:?}
+        if [ ! -f "$$marker" ]; then
+          umask 077
+          crab-server --config server.toml cells bootstrap-organization \
+            --organization "${CRAB_SETUP_ORGANIZATION:?}" --input-file organization.json
+          touch "$$marker"
+        fi
+        exec crab-server --config server.toml team-preflight
+    volumes:
+      - settings:/etc/crab/setup:ro
+      - peer-state:/var/lib/crab/server:ro
+      - bootstrap-state:/var/lib/crab/tmp
+    depends_on:
+      server:
+        condition: service_healthy
+    restart: "no"
+
+  proxy:
+    extends:
+      file: compose.yaml
+      service: proxy
+    network_mode: service:ingress-network
+
+volumes:
+  settings:
+  peer-state:
+  bootstrap-state:
+  repository-data:

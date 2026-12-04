@@ -8,6 +8,48 @@ fn registration(handle: &str) -> Value {
 }
 
 #[tokio::test]
+async fn github_profile_can_choose_and_later_rename_its_suggested_handle() {
+    let h = Harness::new_github().await;
+    h.initialize_directory().await;
+    let cookie = h.login().await;
+    assert_eq!(
+        h.json("/api/profile", &cookie).await,
+        json!({"profile":null,"suggested_handle":"octocat"})
+    );
+    let created = h
+        .write(
+            Method::POST,
+            "/api/profile",
+            &cookie,
+            registration("crab-cat"),
+        )
+        .await;
+    assert_eq!(created.status(), StatusCode::CREATED);
+    let saved: Value = created.json().await.unwrap();
+    assert_eq!(
+        h.json("/api/profile", &cookie).await,
+        json!({"profile":saved})
+    );
+    let updated = h
+        .write(
+            Method::PATCH,
+            "/api/profile",
+            &cookie,
+            json!({"version":saved["version"],"handle":"renamed-cat","name":saved["name"]}),
+        )
+        .await;
+    assert_eq!(updated.status(), StatusCode::OK);
+    let changed: Value = updated.json().await.unwrap();
+    assert_eq!(changed["id"], saved["id"]);
+    assert_eq!(changed["handle"], "renamed-cat");
+    assert_eq!(
+        h.json("/api/profile", &cookie).await,
+        json!({"profile":changed})
+    );
+    h.close().await;
+}
+
+#[tokio::test]
 async fn profiles_require_preparation_session_and_csrf_and_expose_only_public_fields() {
     let h = Harness::new_unprepared(false).await;
     let alice = h.login_with_pending_account_audit().await;

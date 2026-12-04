@@ -126,6 +126,7 @@ impl Authentication {
         let session = Arc::new(Session {
             sign_in_id: checked.sign_in_id,
             identity: checked.identity.clone(),
+            github_login: checked.github_login.clone(),
             groups: checked.groups.clone(),
             csrf: checked.csrf.clone(),
             expires_at: checked.expires_at,
@@ -138,6 +139,7 @@ impl Authentication {
             if let Some(cached) = sessions.get(&session_key) {
                 if cached.sign_in_id == session.sign_in_id
                     && cached.identity == session.identity
+                    && cached.github_login == session.github_login
                     && cached.groups == session.groups
                     && cached.csrf == session.csrf
                     && cached.expires_at == session.expires_at
@@ -230,6 +232,7 @@ impl AuthState {
         Some(Arc::new(VerifiedSession {
             sign_in_id: record.sign_in_id,
             identity: record.identity,
+            github_login: record.github_login,
             account_revision: record.account_revision,
             groups: super::oidc::groups(record.groups).ok()?,
             csrf: record.csrf,

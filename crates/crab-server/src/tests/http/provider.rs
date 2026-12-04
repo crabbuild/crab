@@ -231,7 +231,7 @@ async fn github_token(State(provider): State<Arc<Provider>>, body: String) -> Js
 
 async fn github_user(headers: axum::http::HeaderMap) -> Json<Value> {
     assert_eq!(headers[header::AUTHORIZATION], "Bearer github-access-token");
-    Json(json!({"id":4242,"login":"octocat","name":"Octo Cat"}))
+    Json(json!({"id":4242,"login":"OctoCat","name":"Octo Cat"}))
 }
 
 async fn github_emails(

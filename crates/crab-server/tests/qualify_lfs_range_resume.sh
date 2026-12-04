@@ -15,7 +15,7 @@ mkdir -p "${work_root}"
 dd if=/dev/zero of="${source_file}" bs=1024 count=1024 status=none
 size=$(wc -c < "${source_file}" | tr -d '[:space:]')
 oid=$(openssl dgst -sha256 < "${source_file}" | awk '{ print $NF }')
-object_url="${base_url}/git/demo/hello.git/info/lfs/objects/${oid}?size=${size}"
+object_url="${base_url}/git/crab/hello.git/info/lfs/objects/${oid}?size=${size}"
 first_end=393215
 
 curl --fail --silent --show-error \

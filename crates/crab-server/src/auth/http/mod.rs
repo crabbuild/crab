@@ -223,6 +223,7 @@ pub(crate) async fn callback(
 
 struct VerifiedLogin {
     identity: Identity,
+    github_login: Option<String>,
     groups: Vec<String>,
     lifetime: Duration,
     verified_email: Option<String>,
@@ -273,16 +274,7 @@ async fn finish_login(
         }
         Ok(verified) => {
             let flow = claim.admit(auth).await?;
-            establish_session(
-                server,
-                &headers,
-                flow.return_to,
-                verified.identity,
-                verified.groups,
-                verified.lifetime,
-                verified.verified_email,
-            )
-            .await
+            establish_session(server, &headers, flow.return_to, verified).await
         }
     }
 }
@@ -386,6 +378,7 @@ async fn verify_oidc_login(
             subject,
             name,
         },
+        github_login: None,
         groups,
         lifetime,
         verified_email,
@@ -396,11 +389,15 @@ async fn establish_session(
     server: &Server,
     headers: &HeaderMap,
     return_to: String,
-    identity: Identity,
-    groups: Vec<String>,
-    lifetime: Duration,
-    verified_email: Option<String>,
+    verified: VerifiedLogin,
 ) -> Result<Response, AuthError> {
+    let VerifiedLogin {
+        identity,
+        github_login,
+        groups,
+        lifetime,
+        verified_email,
+    } = verified;
     let auth = server.auth.as_ref().ok_or(AuthError::Invalid)?;
     if server.email.is_some() {
         bind_email(server, auth, &identity, verified_email).await?;
@@ -412,6 +409,7 @@ async fn establish_session(
         sign_in_id: uuid::Uuid::new_v4(),
         groups,
         identity,
+        github_login,
         csrf: CsrfToken::new_random_len(32).secret().clone(),
         expires_at: now
             .checked_add(lifetime.as_secs())
@@ -609,7 +607,7 @@ async fn verify_github_login(
     let name = user
         .name
         .filter(|name| !name.trim().is_empty())
-        .unwrap_or(user.login);
+        .unwrap_or_else(|| user.login.clone());
     if name.chars().any(char::is_control) || name.chars().count() > 160 {
         return Err(AuthError::Invalid);
     }
@@ -631,6 +629,7 @@ async fn verify_github_login(
             subject: user.id.to_string(),
             name,
         },
+        github_login: Some(user.login),
         groups: Vec::new(),
         lifetime: SESSION_LIFETIME,
         verified_email,

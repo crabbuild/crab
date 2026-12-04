@@ -16,7 +16,7 @@ interface Profile {
   created_at_ms: number;
   updated_at_ms: number;
 }
-async function fixture(page: Page) {
+async function fixture(page: Page, suggestedHandle?: string) {
   const state: {
     profile: Profile | null;
     ready: boolean;
@@ -40,7 +40,7 @@ async function fixture(page: Page) {
       return route.fulfill({
         json: {
           authenticated: true,
-          mode: "oidc",
+          mode: suggestedHandle ? "github" : "oidc",
           csrf: "csrf",
           user: { issuer: "fixture", subject: "alice", name: "Alice" },
         },
@@ -66,7 +66,10 @@ async function fixture(page: Page) {
     if (request.method() === "GET")
       return route.fulfill({
         headers: { "Server-Timing": "directory;dur=2" },
-        json: { profile: state.profile },
+        json: {
+          profile: state.profile,
+          suggested_handle: state.profile ? undefined : suggestedHandle,
+        },
       });
     expect(request.headers()["x-csrf-token"]).toBe("csrf");
     const input = request.postDataJSON() as {
@@ -119,6 +122,26 @@ async function fixture(page: Page) {
   });
   return state;
 }
+
+test("the suggested GitHub username is editable and the saved username can be changed later", async ({
+  page,
+}) => {
+  const state = await fixture(page, "octocat");
+  await page.goto("/-/profile");
+  const username = page.getByLabel("Username", { exact: true });
+  await expect(username).toHaveValue("octocat");
+  expect(state.writes).toEqual([]);
+  await username.fill("crab-cat");
+  await page.getByRole("button", { name: "Create profile" }).click();
+  await expect(page.getByRole("status")).toHaveText("Profile created.");
+  await page.reload();
+  await expect(username).toHaveValue("crab-cat");
+  await username.fill("renamed-cat");
+  await page.getByRole("button", { name: "Update profile" }).click();
+  await expect(page.getByRole("status")).toHaveText("Profile updated.");
+  await page.reload();
+  await expect(username).toHaveValue("renamed-cat");
+});
 
 test("review availability is reachable from account settings and persists on mobile", async ({
   page,

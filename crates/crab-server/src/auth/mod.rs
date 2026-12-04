@@ -207,6 +207,7 @@ pub(crate) struct Identity {
 pub(crate) struct Session {
     sign_in_id: uuid::Uuid,
     identity: Identity,
+    github_login: Option<String>,
     groups: Vec<String>,
     csrf: String,
     expires_at: u64,
@@ -266,6 +267,7 @@ struct AuthState {
 struct VerifiedSession {
     sign_in_id: uuid::Uuid,
     identity: Identity,
+    github_login: Option<String>,
     account_revision: u64,
     groups: Vec<String>,
     csrf: String,
@@ -281,6 +283,9 @@ struct StoredSession {
     format: u32,
     sign_in_id: uuid::Uuid,
     identity: Identity,
+    // Omit the field for earlier sessions to preserve their parent digest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    github_login: Option<String>,
     account_revision: u64,
     session_generation: u64,
     groups: Vec<String>,

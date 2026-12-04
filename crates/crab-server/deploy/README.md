@@ -19,6 +19,7 @@ flowchart LR
 | Target | Deployment asset | Workload identity | Status |
 | --- | --- | --- | --- |
 | Local Docker | `compose.yaml` | Synthetic local credentials | Native process smoke passed; container qualification pending |
+| Guided single-host Docker | `setup.py` | Bundled RustFS or operator-owned S3 credentials and OIDC/GitHub sign-in | Single-node Compose |
 | EKS | `helm/crab-server` | EKS Pod Identity association | Recommended team profile; live qualification required |
 | GKE | `helm/crab-server` | GKE Workload Identity Federation | Recommended team profile; live qualification required |
 | AKS | `helm/crab-server` | AKS Workload ID | Recommended team profile; live qualification required |
@@ -138,18 +139,25 @@ Native provider, restore, fault and scale qualification gates still apply.
 
 ## Start locally with Docker Compose
 
-Docker Engine with Compose v2 is the only prerequisite. From the repository
-root, run:
+Use this Compose stack as the standard local deployment. Run it from the
+repository root with a reachable Docker Engine and the Compose plugin. Allocate
+16 GiB of memory to Docker for the first image build.
 
 ```sh
 docker compose --file crates/crab-server/deploy/compose.yaml \
   up --detach --build --wait
 ```
 
-Open <http://127.0.0.1:8788/demo/hello>. The first start builds the locked
+Open <http://127.0.0.1:8788/crab/hello>. The first start builds the locked
 server image, starts a private RustFS object store, creates its bucket, creates
-the `demo/hello` Crab repository, and waits until the complete stack is ready.
-Later starts are idempotent.
+the `crab/hello` Crab repository, and prepares the account Directory over
+private mTLS before Caddy starts. Later starts are idempotent.
+
+Port `8788` serves the embedded UI, API, and Git endpoint. The
+[Vite development server](../../../packages/ui/README.md#development) is
+optional for frontend changes and proxies API and sign-in requests to `8788`.
+If `8788` is already in use, set `CRAB_SERVER_PORT` to a free port when running
+Compose and use that port to open the embedded UI.
 
 ```mermaid
 flowchart LR
@@ -249,6 +257,80 @@ script covers HTTP, Git publication, and restart recovery against RustFS.
 
 Native multi-process crash, partition, restore, scale, and provider matrices
 remain release gates.
+
+## Set up your own server on one host
+
+Run the terminal setup from the checkout with Python 3.11 or newer and Docker
+Compose:
+
+```sh
+python3 crates/crab-server/deploy/setup.py
+```
+
+Choose private RustFS or an existing S3 bucket and prefix, then enter your
+browser origin, sign-in provider, and the first organization owner's account
+identifier. For GitHub, use the numeric user ID. For OIDC, use the exact issuer
+and the account's `sub` claim for this client. Register the callback URL the setup
+prints. Sign-in accounts and passwords are managed by your identity provider.
+
+For a shared deployment, use an HTTPS origin and route it to the indicated
+loopback port through a reverse proxy on the same host. Preserve the original
+Host header. The wizard also accepts loopback HTTP and managed local HTTPS.
+The server provisions the selected RustFS bucket or verifies access to the
+existing bucket. It prepares the first organization and account Directory,
+then opens the UI and Git endpoint. The owner can create repositories and
+manage membership from the organization page after signing in.
+
+The first build needs 16 GiB of memory available to Docker. With a compatible
+prebuilt image, set `CRAB_SERVER_IMAGE` and pass `--no-build`.
+
+### Use a local HTTPS name
+
+Enter `crab.localhost` at the browser origin prompt. The wizard uses
+`https://crab.localhost:8443` and starts the HTTPS proxy in Compose. You can also
+enter another `.localhost` name or a full local HTTPS URL to select the port.
+This profile requires Docker Compose 2.24.4 or newer.
+
+Register the exact callback the wizard prints, including the port. If you use
+OIDC, supply an HTTPS issuer. After startup, the wizard exports the public CA
+certificate as `local-ca.crt` in the deployment directory. On macOS, an
+interactive run offers to trust it for SSL in your login keychain if macOS
+can't already verify the connection. Approve the macOS prompt if it appears.
+You can rerun setup to accept later. Unattended runs and other platforms
+export the certificate for you to import into your browser and Git client.
+Clients with a separate trust store may also need to import it. The Compose
+volume retains the CA across container recreation.
+
+### Operate the installation
+
+Setup saves `server.toml`, the initial organization input, and secrets in a
+private directory at `~/.config/crab-server`. Use `--directory` for another
+installation. Keep that directory and the Compose volumes with the deployment's
+backup. Rerunning setup uses the saved configuration and state key, and checks
+readiness and storage access again. Pass
+`--configure-only` to write the files and review or edit `server.toml` before
+starting. The [server configuration reference](server.example.toml) describes
+optional settings such as SCIM and S3 client access. Supply matching ports and
+mounts with `--compose-file` when a setting needs additional Docker wiring.
+Use a separate deployment directory for a different storage root.
+
+Use the same directory and Compose overrides when operating the stack:
+
+```sh
+python3 crates/crab-server/deploy/setup.py compose ps
+python3 crates/crab-server/deploy/setup.py compose logs --follow server directory-init proxy
+python3 crates/crab-server/deploy/setup.py compose down
+```
+
+The guided stack keeps the published port and shared loopback network alive
+while the Crab server restarts. Caddy resumes serving requests once Crab is
+ready. When upgrading an older guided stack whose `server` service publishes
+the port, run `setup.py compose down` once before starting the updated stack
+with the same deployment directory and overrides. The saved data and local CA
+are retained by a normal `down`.
+
+The guided profile provisions an empty organization and uses the existing
+[storage and upgrade contracts](operations.md#replace-a-version-or-restore-a-deployment).
 
 ## Deploy for a team
 

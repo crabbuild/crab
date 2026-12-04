@@ -1,0 +1,32 @@
+services:
+  settings-init:
+    # Initialize the volume from a directory owned by the proxy's UID.
+    volumes:
+      - local-https-data:/var/lib/crab/tmp
+
+  proxy:
+    user: "10001:10001"
+    environment:
+      CRAB_LOCAL_HTTPS_HOST: ${CRAB_LOCAL_HTTPS_HOST:?}
+      CRAB_LOCAL_HTTPS_ORIGIN: ${CRAB_LOCAL_HTTPS_ORIGIN:?}
+      CRAB_SETUP_PORT: ${CRAB_SETUP_PORT:?}
+    volumes:
+      - ./compose.local-https.Caddyfile:/etc/caddy/Caddyfile:ro
+      - type: volume
+        source: local-https-data
+        target: /data
+        volume:
+          nocopy: true
+    tmpfs: !override
+      - /config:rw,noexec,nosuid,nodev,size=8m,uid=10001,gid=10001,mode=0700
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - >-
+          curl --fail --silent --show-error
+          --cacert /data/caddy/pki/authorities/local/root.crt
+          --connect-to "$$CRAB_LOCAL_HTTPS_HOST:$$CRAB_SETUP_PORT:127.0.0.1:8080"
+          "$$CRAB_LOCAL_HTTPS_ORIGIN/livez"
+
+volumes:
+  local-https-data:

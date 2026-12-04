@@ -70,6 +70,9 @@ services:
       cluster-network:
         condition: service_started
 
+  directory-init:
+    network_mode: service:cluster-network
+
   server-b:
     <<: *cluster-server
     volumes:
@@ -121,6 +124,8 @@ services:
     depends_on:
       cluster-network:
         condition: service_started
+      directory-init:
+        condition: service_completed_successfully
       server:
         condition: service_healthy
       server-b:

@@ -30,8 +30,8 @@ docker compose --file crates/crab-server/deploy/compose.yaml \
 ```
 
 The stack provisions its own private RustFS bucket and durable catalog, then
-idempotently creates `demo/hello`. Open
-<http://127.0.0.1:8788/demo/hello> or inspect discovery directly:
+idempotently creates `crab/hello`. Open
+<http://127.0.0.1:8788/crab/hello> or inspect discovery directly:
 
 ```sh
 curl --fail http://127.0.0.1:8788/api/repos
@@ -87,11 +87,13 @@ Keep these inputs separate:
 Use the [deployment profiles](../deploy/README.md) to mount configuration, private
 TLS identity, and writable native cache directories. The binary inside the image
 uses the same `repository create`, `repository adopt`, and `serve` commands as the
-local build. No release-bootstrap command or init container runs before serving.
+local build.
 
 The Compose `repository-init` service initializes application schema before its
-server starts. Team deployments must initialize cataloged repositories explicitly
-and provide a stable, node-specific advertised peer endpoint.
+server starts. `directory-init` prepares the shared account Directory over
+private mTLS before the proxy admits browser traffic. Team deployments must
+initialize cataloged repositories explicitly and provide a stable, node-specific
+advertised peer endpoint.
 
 ## Probe health and scrape metrics
 

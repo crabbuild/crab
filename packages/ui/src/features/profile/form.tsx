@@ -20,14 +20,18 @@ export function ProfileForm({
   profile,
   csrf,
   suggestedName,
+  suggestedHandle,
   onSaved,
 }: {
   profile: ActorProfile | null;
   csrf: string;
   suggestedName: string;
+  suggestedHandle?: string;
   onSaved: (value: ActorProfile) => void;
 }) {
-  const [handle, setHandle] = useState(profile?.handle ?? "");
+  const [handle, setHandle] = useState(
+    profile?.handle ?? suggestedHandle ?? "",
+  );
   const [name, setName] = useState(profile?.name ?? suggestedName);
   const [version, setVersion] = useState(profile?.version ?? 0);
   const [notice, setNotice] = useState("");
@@ -83,6 +87,9 @@ export function ProfileForm({
               aria-describedby="profile-handle-help"
             />
             <FieldDescription id="profile-handle-help">
+              {!version &&
+                suggestedHandle &&
+                "Use your GitHub username or choose another. "}
               Use 1–39 lowercase letters, digits, or single hyphens.
             </FieldDescription>
           </Field>
