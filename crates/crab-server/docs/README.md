@@ -12,7 +12,8 @@ limitations. Only native Cellar application storage is supported.
 | Build and operate the container | [Run the container](container.md) |
 | Read and write catalog repositories with S3 clients | [Serve S3 to accounts](s3.md#serve-s3-to-accounts) |
 | Serve gateway buckets from the same process | [Host the S3 gateway](s3.md#host-the-s3-gateway) |
-| Understand the process and storage boundaries | [Architecture and ownership](architecture.md) |
+| Understand the process, storage boundaries, and source layout | [Architecture and ownership](architecture.md) |
+| Understand browse indexing, navigation, and stars | [Repository browser behavior](browser.md) |
 | Call repository browser APIs | [Repository browser and application APIs](repository-apis.md) |
 | Configure browser sign-in (OIDC or GitHub OAuth) | [Team sign-in](sign-in.md) |
 | Import a repository from Git | [Git imports](repository-apis.md#git-imports) |
@@ -21,6 +22,8 @@ limitations. Only native Cellar application storage is supported.
 | Transfer LFS objects | [Git LFS transfers](git.md#git-lfs-transfers) |
 | Push branches and tags | [Native Git push](git.md#native-git-push) |
 | Use issues, pulls, reviews, labels, or assignees | [Issues, pull requests and reviews](collaboration.md) |
+| Plan work in repository or organization projects | [Projects](projects.md) |
+| Serve large downloads or qualify CDN delivery | [Downloads and CDN delivery](downloads.md) |
 | Report continuous integration (CI) results | [Commit statuses and required checks](checks.md) |
 | Use the GitHub CLI or GitHub API clients | [GitHub API and the GitHub CLI](github-api.md) |
 | Manage organizations, teams, and owners | [Organization authority foundation](organizations.md) |

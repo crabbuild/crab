@@ -87,3 +87,153 @@ The interface follows these upstream contracts:
 - [GitHub repository archive behavior](https://docs.github.com/en/repositories/archiving-a-github-repository/archiving-repositories)
 
 The OIDC dependency includes `rsa` for public-key signature verification. [RUSTSEC-2023-0071](https://rustsec.org/advisories/RUSTSEC-2023-0071.html) concerns private-key timing leakage. This relying party holds no RSA signing keys and decrypts no RSA ciphertext. The test issuer uses Ed25519 only in the test harness. No advisory suppression or dependency override is present; a complete dependency audit remains part of production qualification.
+
+## Process notes
+
+The Cargo package and executable are `crab-server`; Rust callers import
+`crab_server`. Object-store keys, including `.crab/http-server/v1/`, and
+authentication key derivation remain unchanged by the crate rename.
+
+The server executable uses jemalloc so Cellar's allocator pressure accounting
+and page reclamation observe the application's Rust heap. The SDK's Linux
+allocator feature enables background purging. Applications embedding the library
+must install that allocator at their own executable entry point.
+
+The executable gives Tokio workers 8 MiB stacks so native Git publication can
+run safely in unoptimized builds.
+
+## Native Cells and product policy
+
+The server embeds the published [Cellar 0.1.2](https://github.com/crabbuild/cellar)
+native SDK. Crab owns HTTP authorization and product policy; Cellar owns Cell
+execution, leases, routing, SQLite/LTX persistence, and output durability.
+
+The [server/UI enterprise contract](../../../crab/docs/architecture/enterprise-server-ui.md)
+maps common models, infrastructure, qualification, and remaining enterprise gaps.
+The UI's common identity/access/organization/team types are generated from the
+server's real Serde records; `api/contracts.rs` checks their freshness. HTTP
+presentation uses typed records while native owners retain authorization and
+durability. Keep UI and server changes in the same product change.
+
+Issues, comments, labels, checks, branch protections, pull requests, reviews, releases,
+and browse projections use one native Cell per repository. Git objects and the
+catalog retain their existing Crab storage paths. Private peer traffic crosses
+the existing mTLS boundary. See [CELLAR.md](../CELLAR.md) for initialization,
+shutdown, provider configuration, and the native storage boundary.
+
+Authenticated repository administrators manage the complete member list in
+**Settings → Members** or through the conditional CLI replacement command.
+Both paths commit the same catalog revision and durable membership audit event.
+
+OIDC providers can also revoke an identity's Crab browser sessions and derived
+Git tokens through the documented back-channel logout endpoint. GitHub OAuth
+uses the same server-side browser session contract but does not provide signed
+OIDC logout tokens. The exact API, catalog, and identity contracts are in
+[Team sign-in](sign-in.md#team-sign-in).
+
+## Trace issue creation
+
+Use `POST /api/repos/{owner}/{name}/issues` to follow a collaboration request.
+Read these sources in order:
+
+| Source | Responsibility |
+| --- | --- |
+| [server/http/mod.rs](../src/server/http/mod.rs) | Route composition |
+| [server/http/boundary.rs](../src/server/http/boundary.rs) | Host/session checks and mutation protection |
+| [api/issues/mod.rs](../src/api/issues/mod.rs) | Route body limit, request extraction, HTTP contract, and typed command/query invocation |
+| [app.rs](../src/app.rs) | Admission timeout, repository access, input validation, and HTTP error mapping |
+| [cells/client.rs](../src/cells/client.rs) | Typed requests through native ingress |
+| [cells/application.rs](../src/cells/application.rs) | Transaction, replay receipts, and native output gate |
+| [cells/repository/issues/](../src/cells/repository/issues/mod.rs) | SQLite transaction, submission reservation, number allocation, and typed outcome |
+| [Cellar SDK](https://github.com/crabbuild/cellar) | Native ownership, persistence, recovery, and output durability |
+
+Example JSON body, subject to the server's authentication and mutation checks:
+
+```json
+{
+  "request_id": "01931b9e-4b3c-7b2a-b9f0-0123456789ab",
+  "title": "Document the repository setup",
+  "body": "Include prerequisites and a minimal configuration."
+}
+```
+
+Issue and PR create bodies optionally accept `metadata` with `label_ids`,
+`assignee_ids` (stable actor UUIDs), and `milestone` (number or null). Setting any
+initial metadata requires triage access. The targets must be available when the
+native creation runs; selected metadata and milestone progress commit atomically
+with the discussion at version one.
+
+Generate a fresh submission ID for a new issue. If the response is lost, retry
+with the same ID and entire original payload, including metadata: the reservation
+preserves the issue number. Reusing that ID with different content or another
+author is a conflict. A replay returns the current record and preserves later
+metadata edits.
+
+The Cell command commits and publishes before the handler loads label and
+assignee presentation data. A lost or failed HTTP response therefore does not
+prove that the write failed. Retry with the same submission ID and payload; a
+new ID represents a new mutation. Unknown Cell outcomes remain distinguishable
+from unavailable routing and contract failures in the HTTP error mapping.
+
+## Admission ownership
+
+A handler returning a response and a client finishing its response body are
+different lifecycle events:
+
+| Surface | Ownership |
+| --- | --- |
+| Collaboration middleware in [app.rs](../src/app.rs) | Holds an application slot while producing the response; applies a 30-second handler timeout |
+| Release download in [releases.rs](../src/api/releases/mod.rs) | Moves a separate transfer permit and cancellation guard into the response stream |
+
+Keep body-stream resources with the stream. The middleware timeout cannot stand
+in for transfer deadlines or worker cleanup after a response has been returned.
+The production server initializes eight process-local application slots and
+four deployment-wide Git/LFS/archive/release transfer slots in
+[server/mod.rs](../src/server/mod.rs); test fixtures use smaller limits.
+
+Archive downloads in [archive.rs](../src/api/archive.rs) use a channel-backed ZIP body.
+Traversal cancellation must fail that body: finalizing ZIP state for cleanup
+must not turn an incomplete archive into a successful download.
+
+## Source layout
+
+API, Git, and authentication owners assemble their own routes;
+`server/http/mod.rs` applies the common security boundary after merging them.
+
+Components with children use a single `<component>/mod.rs` entry point. Tests
+live with their owner, including the HTTP authorization suites under
+`api/<feature>/tests.rs` and `auth/<feature>/tests.rs`. Shared setup lives in
+`src/tests/`; HTTP fixtures and their deterministic identity provider are
+under `src/tests/http/`. Tests never import another feature's test suite.
+
+The internal owners are:
+
+| Owner | Responsibility |
+| --- | --- |
+| `cli/` | Command parsing/dispatch, management client, and ECS address discovery |
+| `server/mod.rs` | Startup, shared application state, and ordered shutdown |
+| `server/background.rs` | Catalog refresh and fair projection scheduling |
+| `server/management/mod.rs`, `server/capacity.rs`, `server/storage.rs` | Private management, resource policy, and storage preflight |
+| `repository/` | Pinned Git snapshots, maintenance, browse projections, and atomic catalog installation |
+| `catalog/` | Durable catalog records and membership audit |
+| `auth/` | Identity, durable sessions, UUID-bound current grants in `principal/`, login endpoints, and bounded provider transport |
+| `git_import/` | Durable import leases and recovery, source validation, and isolated Git processes |
+| `api/` | Browse HTTP orchestration, feature handlers, Git queries, and wire encoding |
+| `git/` | Native Git protocol, object, receive, and LFS endpoints |
+| `peer/`, `peer/tls/` | Private transport and mutual TLS |
+| `app.rs` | Collaboration admission, authorization, mutation identity, and error mapping |
+| `cells/` | Native ingress and durable transaction/replay boundary |
+| `cells/repository/` | Typed domain facade and shared repository invariants |
+| `cells/repository/pulls/` | Pull records, comments, reviews, merge commands, and review threads |
+| `cells/repository/search/` | Query grammar, completion, transactional search projection, sorting/counts, and explicit index preparation |
+| `cells/repository/{checks,settings,releases,labels,statuses,projection}/` | Feature commands, local persistence/validation, and tests |
+
+Authentication always uses shared durable state, including in-memory object-store
+test fixtures. A cached session supplies the marker and account addresses so all
+three durable reads can overlap. The current session selects and validates its
+marker and account revision. Git tokens also require attachment to the current
+session. See [account suspension](../deploy/operations.md#manage-membership-and-sessions).
+Repository construction initializes private cache and maintenance state. Settings
+policy stays in `repository/settings.rs`; repository reads do not forward HTTP
+settings operations. HTTP mutation families share one request identity policy in
+`app.rs`; projection retains its own non-HTTP error contract.

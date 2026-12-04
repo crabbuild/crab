@@ -156,3 +156,39 @@ tasks directly, returns no runtime state, and never substitutes for readiness.
 The private management listener owns `GET /healthz`, `GET /readyz`,
 `GET /integrityz`, and `GET /metrics`. The public listener does not expose management routes. Use
 `healthcheck` to call readiness on the configured management address.
+
+## Choose a durability profile
+
+For a new S3-backed Cell deployment that requires every acknowledged mutation
+to have an exact object root, set `durability = "object"` in `[cells]` on every
+node. This uses the existing object publication proof and does not recruit
+durability-log followers. The default `fleet` profile can acknowledge a
+follower-fsynced cut before the object root is published.
+
+Switching a running fleet requires draining its old owner sessions, proving object coverage of
+their accepted cuts, and retiring their logs before relying on the all-node-loss
+contract.
+
+Reads use the authoritative owner; configurable replicas and explicit replica
+reads are retired in the Cellar migration.
+
+## Understand repository initialization
+
+`repository create` publishes the initial native Cell before marking its catalog
+entry ready. `repository adopt` initializes an empty collaboration Cell for an
+existing Git repository; it does not import application data from another runtime.
+`cells capacity --json` reports admission limits. `cells runtime` reports the
+native runtime version. Existing native repositories require
+`cells rebuild-search --owner OWNER --name NAME` against the running private
+mTLS listener before admitting traffic with the indexed discussion lists. The
+command resumes an interrupted rebuild without changing domain records.
+Before serving account profiles or nonempty issue/PR lists, run
+`cells initialize-directory` against that same running listener. It initializes
+a separate native Directory and leaves
+repository records unchanged; users enroll their own profiles afterward.
+The supported management surface and retired commands
+are listed in [CELLAR.md](../CELLAR.md).
+
+The bucket or container must already exist. `repository adopt` can publish an
+existing canonical repository; it does not convert arbitrary objects into a
+Crab repository. Every replica discovers catalog changes without a restart.
