@@ -134,7 +134,7 @@ In Crab, choose **Continue to sign in**, then **Sign in with GitHub**. After
 authorization, Keycloak may ask you to complete your profile. It returns you to
 Crab with your Keycloak account. You can create or import a repository there.
 Private repositories on either service require access on that service. For
-GitHub-only deployments, see [Crab’s direct GitHub OAuth configuration](../../REFERENCE.md#team-sign-in).
+GitHub-only deployments, see [Crab’s direct GitHub OAuth configuration](../../docs/sign-in.md#team-sign-in).
 
 ## Exercise permissions
 

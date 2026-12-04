@@ -17,7 +17,7 @@ storage, deployment, ownership, cancellation, and recovery boundaries.
 > write-process crash boundaries and index-receipt reconstruction remain
 > incomplete.
 
-Use [the HTTP server reference](REFERENCE.md#native-git-push) for operator commands and route limits. Use this document when changing receive, publication, coordination, or recovery code.
+Use [the HTTP server reference](docs/git.md#native-git-push) for operator commands and route limits. Use this document when changing receive, publication, coordination, or recovery code.
 
 The [native runtime contract](CELLAR.md) describes repository SQLite ownership,
 Cellar persistence, and shutdown. Git publication remains owned by Crab's shared
@@ -1048,7 +1048,7 @@ CARGO_TARGET_DIR="$HOME/Workspace/crabbuild-target/crab-server-dev" \
   cargo test -p crab-server --locked --lib git::receive::tests::faults
 ```
 
-The ignored RustFS commands and fresh-prefix requirements live in [Native Git push](REFERENCE.md#native-git-push).
+The ignored RustFS commands and fresh-prefix requirements live in [Native Git push](docs/git.md#native-git-push).
 
 ## Track remaining recovery and coexistence work
 

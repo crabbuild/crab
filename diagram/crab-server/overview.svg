@@ -1,0 +1,127 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 530" role="img" aria-labelledby="title description">
+  <title id="title">crab-server overview</title>
+  <desc id="description">Browsers, Git and LFS clients, GitHub API clients and S3 clients reach one crab-server process. Its web UI and API, Git and LFS, GitHub API and S3 interfaces pass through one admission step that checks sign-in, repository membership and rules. Sign-in uses an OIDC provider or GitHub OAuth. Admitted work runs in an embedded Cellar node that hosts Repository, Organization and Directory Cells, or publishes Git data directly. Everything is stored in the operator's object storage. Peer servers connect to the Cellar node over private mutual TLS.</desc>
+  <defs>
+    <style>
+      text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
+      .title { fill: #f8fafc; font-size: 23px; font-weight: 700; }
+      .subtitle { fill: #94a3b8; font-size: 13px; }
+      .region { font-size: 13px; font-weight: 700; letter-spacing: 1px; }
+      .name { fill: #f8fafc; font-size: 16px; font-weight: 650; text-anchor: middle; }
+      .detail { fill: #cbd5e1; font-size: 12px; text-anchor: middle; }
+      .edge { fill: #94a3b8; font-size: 11px; text-anchor: middle; }
+      .note { fill: #94a3b8; font-size: 12px; }
+    </style>
+    <marker id="arrow" markerWidth="9" markerHeight="7" refX="8" refY="3.5" orient="auto">
+      <path d="M0 0 9 3.5 0 7Z" fill="#94a3b8"/>
+    </marker>
+    <marker id="arrow-start" markerWidth="9" markerHeight="7" refX="1" refY="3.5" orient="auto">
+      <path d="M9 0 0 3.5 9 7Z" fill="#94a3b8"/>
+    </marker>
+    <marker id="cyan" markerWidth="9" markerHeight="7" refX="8" refY="3.5" orient="auto">
+      <path d="M0 0 9 3.5 0 7Z" fill="#22d3ee"/>
+    </marker>
+    <marker id="green" markerWidth="9" markerHeight="7" refX="8" refY="3.5" orient="auto">
+      <path d="M0 0 9 3.5 0 7Z" fill="#34d399"/>
+    </marker>
+    <marker id="violet" markerWidth="9" markerHeight="7" refX="8" refY="3.5" orient="auto">
+      <path d="M0 0 9 3.5 0 7Z" fill="#a78bfa"/>
+    </marker>
+  </defs>
+
+  <rect width="1200" height="530" rx="18" fill="#0f172a"/>
+  <text x="34" y="42" class="title">crab-server at a glance</text>
+  <text x="34" y="65" class="subtitle">One process serves every client. Every request is admitted before it touches a Cell or Git data.</text>
+
+  <!-- crab-server region -->
+  <rect x="290" y="88" width="610" height="372" rx="14" fill="#10243a" stroke="#22d3ee" stroke-width="1.5"/>
+  <text x="312" y="112" class="region" fill="#22d3ee">CRAB-SERVER · ONE PROCESS</text>
+
+  <!-- clients to interfaces -->
+  <path d="M230 162 H312" fill="none" stroke="#94a3b8" stroke-width="2" marker-end="url(#arrow)"/>
+  <path d="M230 247 H312" fill="none" stroke="#94a3b8" stroke-width="2" marker-end="url(#arrow)"/>
+  <path d="M230 332 H312" fill="none" stroke="#94a3b8" stroke-width="2" marker-end="url(#arrow)"/>
+  <path d="M230 417 H312" fill="none" stroke="#94a3b8" stroke-width="2" marker-end="url(#arrow)"/>
+
+  <!-- interfaces to admission bus -->
+  <path d="M550 162 H578 M550 247 H578 M550 332 H578 M550 417 H578 M578 162 V417" fill="none" stroke="#22d3ee" stroke-width="2"/>
+  <path d="M578 205 H602" fill="none" stroke="#22d3ee" stroke-width="2" marker-end="url(#cyan)"/>
+
+  <!-- admission to Cellar and storage -->
+  <path d="M740 270 V300" fill="none" stroke="#22d3ee" stroke-width="2" marker-end="url(#cyan)"/>
+  <path d="M880 230 H960 V282" fill="none" stroke="#a78bfa" stroke-width="2" marker-end="url(#violet)"/>
+  <text x="968" y="262" class="edge" style="text-anchor: start">Git publish</text>
+  <path d="M880 360 H958" fill="none" stroke="#34d399" stroke-width="2" marker-end="url(#green)"/>
+
+  <!-- identity provider and peers -->
+  <path d="M960 150 H882" fill="none" stroke="#94a3b8" stroke-width="2" stroke-dasharray="5 4" marker-end="url(#arrow)"/>
+  <text x="922" y="142" class="edge">sign-in</text>
+  <path d="M1030 455 V430 H882" fill="none" stroke="#94a3b8" stroke-width="2" marker-end="url(#arrow)" marker-start="url(#arrow-start)"/>
+  <text x="960" y="422" class="edge">private mTLS</text>
+
+  <!-- clients -->
+  <rect x="40" y="130" width="190" height="65" rx="10" fill="#1e293b" stroke="#94a3b8"/>
+  <text x="135" y="157" class="name">Browser</text>
+  <text x="135" y="178" class="detail">web UI</text>
+
+  <rect x="40" y="215" width="190" height="65" rx="10" fill="#1e293b" stroke="#94a3b8"/>
+  <text x="135" y="242" class="name">Git and LFS</text>
+  <text x="135" y="263" class="detail">clone · fetch · push</text>
+
+  <rect x="40" y="300" width="190" height="65" rx="10" fill="#1e293b" stroke="#94a3b8"/>
+  <text x="135" y="327" class="name">GitHub clients</text>
+  <text x="135" y="348" class="detail">gh CLI · API clients</text>
+
+  <rect x="40" y="385" width="190" height="65" rx="10" fill="#1e293b" stroke="#94a3b8"/>
+  <text x="135" y="412" class="name">S3 clients</text>
+  <text x="135" y="433" class="detail">aws CLI · SDKs</text>
+
+  <!-- interfaces -->
+  <rect x="315" y="130" width="235" height="65" rx="10" fill="#164255" stroke="#22d3ee"/>
+  <text x="432" y="157" class="name">Web UI + HTTP API</text>
+  <text x="432" y="178" class="detail">embedded React app</text>
+
+  <rect x="315" y="215" width="235" height="65" rx="10" fill="#164255" stroke="#22d3ee"/>
+  <text x="432" y="242" class="name">Git + LFS</text>
+  <text x="432" y="263" class="detail">native Git over HTTP</text>
+
+  <rect x="315" y="300" width="235" height="65" rx="10" fill="#164255" stroke="#22d3ee"/>
+  <text x="432" y="327" class="name">GitHub API</text>
+  <text x="432" y="348" class="detail">compatible REST routes</text>
+
+  <rect x="315" y="385" width="235" height="65" rx="10" fill="#164255" stroke="#22d3ee"/>
+  <text x="432" y="412" class="name">S3 interface</text>
+  <text x="432" y="433" class="detail">repositories · gateway</text>
+
+  <!-- admission and Cellar -->
+  <rect x="605" y="130" width="275" height="140" rx="10" fill="#164255" stroke="#22d3ee"/>
+  <text x="742" y="180" class="name">Admission</text>
+  <text x="742" y="204" class="detail">sign-in session or token</text>
+  <text x="742" y="224" class="detail">repository membership</text>
+  <text x="742" y="244" class="detail">rules and protections</text>
+
+  <rect x="605" y="303" width="275" height="140" rx="10" fill="#175045" stroke="#34d399"/>
+  <text x="742" y="350" class="name">Embedded Cellar node</text>
+  <text x="742" y="374" class="detail">Repository Cells</text>
+  <text x="742" y="394" class="detail">Organization Cells</text>
+  <text x="742" y="414" class="detail">Directory Cell</text>
+
+  <!-- identity provider -->
+  <rect x="960" y="118" width="200" height="65" rx="10" fill="#1e293b" stroke="#94a3b8"/>
+  <text x="1060" y="145" class="name">Identity provider</text>
+  <text x="1060" y="166" class="detail">OIDC · GitHub OAuth</text>
+
+  <!-- object storage -->
+  <rect x="960" y="285" width="200" height="120" rx="11" fill="#312448" stroke="#a78bfa"/>
+  <text x="1060" y="322" class="name">Object storage</text>
+  <text x="1060" y="344" class="detail">S3 · GCS · Azure Blob</text>
+  <text x="1060" y="364" class="detail">catalog · Git · LFS</text>
+  <text x="1060" y="384" class="detail">Cell state</text>
+
+  <!-- peers -->
+  <rect x="960" y="455" width="200" height="50" rx="10" fill="#1e293b" stroke="#94a3b8"/>
+  <text x="1060" y="486" class="name">Peer servers</text>
+
+  <text x="34" y="490" class="note">Repository grants live in the Crab catalog. Without sign-in configured,</text>
+  <text x="34" y="508" class="note">the server listens only on loopback and trusts the local operator.</text>
+</svg>

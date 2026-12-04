@@ -1,0 +1,93 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 570" role="img" aria-labelledby="title description">
+  <title id="title">Native Cellar runtime inside crab-server</title>
+  <desc id="description">Clients call crab-server, which owns HTTP authorization, policy, the catalog and Git publication. crab-server sends typed requests to its embedded native Cellar node. The node handles routing, leases, activation, replication, recovery and eviction for Repository Cells (one per catalog UUID), Organization Cells (one per organization) and one shared Directory Cell. Cells keep SQLite and LTX state on local disk and publish it to object storage below storage.url/.crab/cellar/. Peer nodes reach the Cellar node through crab-server's private mTLS listener and loopback adapters.</desc>
+  <defs>
+    <style>
+      text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
+      .title { fill: #f8fafc; font-size: 23px; font-weight: 700; }
+      .subtitle { fill: #94a3b8; font-size: 13px; }
+      .region { font-size: 13px; font-weight: 700; letter-spacing: 1px; }
+      .name { fill: #f8fafc; font-size: 16px; font-weight: 650; text-anchor: middle; }
+      .detail { fill: #cbd5e1; font-size: 12px; text-anchor: middle; }
+      .note { fill: #94a3b8; font-size: 12px; }
+    </style>
+    <marker id="arrow" markerWidth="9" markerHeight="7" refX="8" refY="3.5" orient="auto">
+      <path d="M0 0 9 3.5 0 7Z" fill="#94a3b8"/>
+    </marker>
+    <marker id="arrow-start" markerWidth="9" markerHeight="7" refX="1" refY="3.5" orient="auto">
+      <path d="M9 0 0 3.5 9 7Z" fill="#94a3b8"/>
+    </marker>
+    <marker id="cyan" markerWidth="9" markerHeight="7" refX="8" refY="3.5" orient="auto">
+      <path d="M0 0 9 3.5 0 7Z" fill="#22d3ee"/>
+    </marker>
+    <marker id="green" markerWidth="9" markerHeight="7" refX="8" refY="3.5" orient="auto">
+      <path d="M0 0 9 3.5 0 7Z" fill="#34d399"/>
+    </marker>
+  </defs>
+  <rect width="1200" height="570" rx="18" fill="#0f172a"/>
+  <text x="34" y="42" class="title">Cellar inside crab-server</text>
+  <text x="34" y="65" class="subtitle">Crab owns product policy and the catalog; the embedded Cellar node owns Cell execution and persistence.</text>
+
+  <rect x="210" y="95" width="250" height="420" rx="15" fill="#102535" stroke="#22d3ee" stroke-width="1.5"/>
+  <text x="230" y="122" class="region" fill="#22d3ee">CRAB · PRODUCT</text>
+  <rect x="490" y="95" width="420" height="420" rx="15" fill="#12302d" stroke="#34d399" stroke-width="1.5"/>
+  <text x="510" y="122" class="region" fill="#34d399">CELLAR · EMBEDDED SDK</text>
+
+  <path d="M180 200 H227" fill="none" stroke="#94a3b8" stroke-width="2" marker-end="url(#arrow)"/>
+  <path d="M188 435 H227" fill="none" stroke="#94a3b8" stroke-width="2" marker-start="url(#arrow-start)" marker-end="url(#arrow)"/>
+  <path d="M435 200 H507" fill="none" stroke="#22d3ee" stroke-width="2" marker-end="url(#cyan)"/>
+  <path d="M435 435 H507" fill="none" stroke="#22d3ee" stroke-width="2" marker-end="url(#cyan)"/>
+  <path d="M680 180 H702" fill="none" stroke="#34d399" stroke-width="2" marker-end="url(#green)"/>
+  <path d="M680 265 H702" fill="none" stroke="#34d399" stroke-width="2" marker-end="url(#green)"/>
+  <path d="M680 350 H702" fill="none" stroke="#34d399" stroke-width="2" marker-end="url(#green)"/>
+  <path d="M797 385 V402" fill="none" stroke="#34d399" stroke-width="2" marker-end="url(#green)"/>
+  <path d="M885 450 H932" fill="none" stroke="#34d399" stroke-width="2" marker-end="url(#green)"/>
+
+  <rect x="30" y="160" width="150" height="80" rx="10" fill="#1e293b" stroke="#94a3b8"/>
+  <text x="105" y="193" class="name">Clients</text>
+  <text x="105" y="215" class="detail">browser · Git · API</text>
+
+  <rect x="30" y="395" width="150" height="80" rx="10" fill="#1e293b" stroke="#94a3b8"/>
+  <text x="105" y="428" class="name">Peer nodes</text>
+  <text x="105" y="450" class="detail">over private mTLS</text>
+
+  <rect x="235" y="155" width="200" height="90" rx="10" fill="#164255" stroke="#22d3ee"/>
+  <text x="335" y="186" class="name">crab-server</text>
+  <text x="335" y="209" class="detail">HTTP auth · policy</text>
+  <text x="335" y="227" class="detail">catalog · Git publication</text>
+
+  <rect x="235" y="390" width="200" height="90" rx="10" fill="#164255" stroke="#22d3ee"/>
+  <text x="335" y="421" class="name">Private mTLS listener</text>
+  <text x="335" y="444" class="detail">peer streams via loopback</text>
+  <text x="335" y="462" class="detail">management commands</text>
+
+  <rect x="515" y="145" width="165" height="345" rx="10" fill="#175045" stroke="#34d399"/>
+  <text x="597" y="280" class="name">Cellar node</text>
+  <text x="597" y="304" class="detail">routing · leases</text>
+  <text x="597" y="322" class="detail">activation</text>
+  <text x="597" y="340" class="detail">replication</text>
+  <text x="597" y="358" class="detail">recovery · eviction</text>
+
+  <rect x="710" y="145" width="175" height="70" rx="10" fill="#175045" stroke="#34d399"/>
+  <text x="797" y="174" class="name">Repository Cells</text>
+  <text x="797" y="196" class="detail">one per catalog UUID</text>
+
+  <rect x="710" y="230" width="175" height="70" rx="10" fill="#175045" stroke="#34d399"/>
+  <text x="797" y="259" class="name">Organization Cells</text>
+  <text x="797" y="281" class="detail">one per organization</text>
+
+  <rect x="710" y="315" width="175" height="70" rx="10" fill="#175045" stroke="#34d399"/>
+  <text x="797" y="344" class="name">Directory Cell</text>
+  <text x="797" y="366" class="detail">one shared Cell</text>
+
+  <rect x="710" y="410" width="175" height="80" rx="10" fill="#1e3a33" stroke="#34d399"/>
+  <text x="797" y="443" class="name">SQLite + LTX</text>
+  <text x="797" y="465" class="detail">local Cell cache</text>
+
+  <rect x="940" y="330" width="230" height="160" rx="11" fill="#312448" stroke="#a78bfa"/>
+  <text x="1055" y="388" class="name">Object storage</text>
+  <text x="1055" y="413" class="detail">storage.url/.crab/cellar/</text>
+  <text x="1055" y="434" class="detail">published Cell state</text>
+
+  <text x="34" y="548" class="note">Repository grants stay in the Crab catalog. Peers never talk to raw native listeners; those bind only to loopback.</text>
+</svg>

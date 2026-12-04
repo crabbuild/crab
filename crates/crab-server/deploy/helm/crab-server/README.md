@@ -440,7 +440,7 @@ bearer token, and an `externalId` mapping that yields the exact OIDC `sub`
 for the same user. Validate the mapping with a pilot user before enrolling
 the organization. For Entra ID, the OIDC subject is app-specific, so verify
 it explicitly against the SCIM payload before enabling managed sign-in.
-See the [SCIM provisioning reference](../../../REFERENCE.md#provision-users-with-scim).
+See the [SCIM provisioning reference](../../../docs/sign-in.md#provision-users-with-scim).
 
 When the setting is enabled, the provider must provision the initial owner
 before the owner's next sign-in. During the pilot, provision an owner and a

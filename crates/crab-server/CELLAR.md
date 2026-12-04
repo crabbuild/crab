@@ -1,192 +1,266 @@
 # Native Cellar runtime
 
-`crab-server` embeds the published [`cellar-main = 0.1.2`](https://github.com/crabbuild/cellar/releases/tag/v0.1.2)
-SDK, imported as `cellar`. Product HTTP authorization, Git publication,
-repository policy, and the catalog remain Crab responsibilities. The workspace
-matches Cellar's exact `rusqlite = 0.40.2` dependency, disables its default
-features, and retains bundled SQLite, statement caching and checked unsigned
-integer conversions. Cache inspection propagates progress-handler setup errors.
+Cellar is the Cell runtime embedded in `crab-server`. The server uses the
+published [`cellar-main = 0.1.2`](https://github.com/crabbuild/cellar/releases/tag/v0.1.2)
+SDK, imported as `cellar`.
 
-The linked libsqlite3-sys 0.38.2 bundles SQLite 3.53.2, which includes the upstream
-[WAL-reset fix](https://www.sqlite.org/wal.html#walreset) for concurrent
-write/checkpoint connections. This removes the old SQLite dependency blocker;
-provider, fault, resource and cross-platform qualification gates remain. The
-upgrade uses published crates without dependency patches or vendored changes.
-Cellar 0.1.2 serializes reload capture with checkpoint work so reload retains
-only the database position already uploaded to object storage.
-Update and drain all peers together; mixed Cellar runtime versions and rollback
-against state written by 0.1.2 are not qualified.
+Cellar owns Cell execution. It routes requests to the node that owns a Cell. It
+manages leases, activation, replication, recovery and eviction. It keeps each
+Cell's SQLite database and LTX log on local disk and publishes them to object
+storage.
 
-## Execution and persistence
+Crab keeps the product rules. Crab owns HTTP authorization, Git publication,
+repository policy and the catalog. Repository grants stay in the catalog, not in
+a Cell.
 
-SARIF fingerprint evidence, its latest-report pointer, and its commit index
-are written with the check submission in the Repository Cell. Check output
-encoding stays compatible and needs no preparation. Upgrade serving peers
-together before publishing scans with comparison evidence.
+This page covers the runtime and its storage, the data each Cell class owns,
+the explicit preparation each upgrade needs, fleet lifecycle, operator changes
+and verification evidence.
 
-The private single-container profile uses `cells.durability = "object"`, requiring
-bucket proof before native mutation acknowledgement. It generates and preserves
-its peer CA/key in the named data volume and prepares Directory through the
-explicit private command before admitting browser traffic. Its persisted
-`storage.region` is shared by repository storage and Cellar, including fresh
-`docker exec` administration processes. The managed profiles retain their
-explicit identity, preparation and durability configuration.
+![crab-server runs one native Cellar node. The node hosts Repository, Organization and Directory Cells, keeps local SQLite and LTX state, publishes to object storage and talks to peer nodes over private mTLS.](../../diagram/crab-server/cellar-runtime.svg)
 
-The compiled application binds `REPOSITORIES` to one native `Repository` Cell
-per catalog UUID, `DIRECTORY` to a shared native `Directory` Cell, and
-`ORGANIZATIONS` to independent native `Organization` Cells. Directory stores
-private qualified account keys and chosen public actor profiles. Organization
-stores explicit membership, invitation and team authority. Repository grants
-remain in the catalog. Team grants resolve against current Organization membership.
-`cells/client.rs` sends bounded typed requests through native ingress and checks
-the operation's class and read receipt's target before routing. Its private
-admission interface keeps the SDK execution graph outside handler thread-safety
-proofs. Runtime metrics use a sampled callback at the same composition boundary;
-request cancellation, native drain, and metric values retain SDK ownership.
-`cells/application.rs` shares transaction, replay and output handling; each
-native class owns its schema and operation dispatch. The bounded envelope
-is buffered before owner dispatch so Cellar can safely retry stale routes; it is
-not forwarded as a non-replayable upload stream. Successful HTTP output
-uses the SDK output gate, including its ownership and durability checks.
+## Runtime and persistence
 
-Repository assignment format 2 and discussion index format 18 require the explicit
-preparation described below. Issue lifecycle metadata also requires explicit
-`cells prepare-issue-state` on existing repositories. Pull lifecycle metadata
-requires `cells prepare-pull-state`. Other canonical records
-retain their formats.
-Transport requests and replies use bounded JSON. Mutation receipts store
-the payload digest and outcome in the same transaction as application writes.
-Rejections roll application writes back in a nested SDK transaction while keeping
-their receipt. Identical retries recover the original decision; conflicting
-payloads fail. Receipts expire after the request expiry plus a 24-hour retention
-window, with bounded pruning on subsequent mutations.
+### Dependency pins
 
-The typed client retries one unavailable mutation response with the identical
-serialized request and receipt identity, within the original 30-second deadline.
-This recovers an ambiguous peer disconnect during handoff without duplicating
-application writes. A second failure remains pending; admission closure and
-terminal request errors do not trigger replay. Reads retain Cellar's native
-routing policy.
+- The workspace matches Cellar's exact `rusqlite = 0.40.2` dependency. It
+  disables the default features. It keeps bundled SQLite, statement caching and
+  checked unsigned integer conversions.
+- Cache inspection propagates progress-handler setup errors.
+- The linked libsqlite3-sys 0.38.2 bundles SQLite 3.53.2. That release includes
+  the upstream [WAL-reset fix](https://www.sqlite.org/wal.html#walreset) for
+  concurrent write/checkpoint connections. This removes the old SQLite
+  dependency blocker. Provider, fault, resource and cross-platform
+  qualification gates remain.
+- The upgrade uses published crates. It has no dependency patches or vendored
+  changes.
+- Cellar 0.1.2 serializes reload capture with checkpoint work. Reload therefore
+  keeps only the database position already uploaded to object storage.
+- Update and drain all peers together. Mixed Cellar runtime versions are not
+  qualified. Rollback against state written by 0.1.2 is not qualified.
 
-Ordinary typed calls retain a 30-second client budget. Repository recovery
-verification uses the SDK's five-minute worker budget: replica restore is a
-sequence of individually bounded storage operations whose total scales with its
-history. The stateless worker waits for that namespace fetch, so it retains the
-SDK default rather than imposing the ordinary request budget on cold recovery.
-Operation/lease budgets remain SDK-enforced. Durability proof uses the same
-30-second budget as ordinary typed calls: a restored database's first mutation
-can capture a complete image, so the SDK's shorter ten-second default could
-retire a healthy Cell while Crab was still awaiting its reply. A client timeout
-still leaves a mutation unconfirmed; only the native proof permits an applied
-acknowledgement.
+### Cell classes
 
-Cellar handoff has a 90-second total budget within the server's 110-second
-shutdown deadline. Its 25-second no-progress limit remains unchanged. The SDK's
-40-second total default cut a progressing ten-repository drain while its last
-large snapshot was still being published.
+The compiled application binds three Cell classes:
 
-A successful process exit requires completed ingress, application, Cell, log,
-and local-durability phases with no pending work or elapsed deadline. Repository
-initialization uses the same proof before publishing readiness or deleting its
-temporary local evidence. A clean-reload certificate remains optional: a complete
-stop without it uses normal recovery, and explicit handoff never prepares one.
+| Binding | Cell | Owns |
+|---|---|---|
+| `REPOSITORIES` | One native `Repository` Cell per catalog UUID | Repository collaboration records |
+| `DIRECTORY` | One shared native `Directory` Cell | Private qualified account keys and chosen public actor profiles |
+| `ORGANIZATIONS` | Independent native `Organization` Cells | Explicit membership, invitation and team authority |
 
-Paged replicas use foreground faulting with background prefetch disabled through
-the SDK's supported `hydrate_bytes_per_second = 0` policy. A native shutdown
-capture proved `Hydrator::step` dereferenced a null `sqlite3_vfs_find` result after
-the registration was removed. Stored-state preparation cannot repair that live
-lifetime race. Foreground VFS reads retain their own reader/hydration references;
-paged handoff keeps the complete L0 chain and epoch GC pins that chain while the
-fill is disabled. The 0.1.2 hydrator still looks up the VFS inside its page loop.
-Re-enable background hydration only after an SDK lifetime fix is released and
-the ten-repository process qualification passes with it.
+Repository grants remain in the catalog. Team grants resolve against current
+Organization membership.
+
+`cells/schema.sql` owns the canonical repository domain tables.
+`cells/repository/search/index/schema.sql` owns the derived discussion index.
+
+- Explicit repository initialization creates both schemas for an empty cell.
+  Initialization creates the index directly, including replay receipts.
+- No historical DDL upgrade chain or lazy table creation runs during serving.
+- Existing native cells prepare the derived index through the private
+  management command. See [Preparation](#preparation).
+- Serving a catalog-ready repository without that schema fails. It does not
+  recreate an empty collaboration database.
+- The initializer requires object durability. It drains its native node and
+  waits for its temporary node lease to expire before marking the catalog
+  ready.
+
+### Request path
+
+- `cells/client.rs` sends bounded typed requests through native ingress. It
+  checks the operation's class and the read receipt's target before routing.
+- Its private admission interface keeps the SDK execution graph outside handler
+  thread-safety proofs.
+- Runtime metrics use a sampled callback at the same composition boundary.
+  Request cancellation, native drain and metric values stay owned by the SDK.
+- `cells/application.rs` shares transaction, replay and output handling. Each
+  native class owns its schema and operation dispatch.
+- The bounded envelope is buffered before owner dispatch, so Cellar can safely
+  retry stale routes. It is not forwarded as a non-replayable upload stream.
+- Successful HTTP output uses the SDK output gate, including its ownership and
+  durability checks.
+- Transport requests and replies use bounded JSON.
+
+### Receipts and retries
+
+- A mutation receipt stores the payload digest and the outcome. It commits in
+  the same transaction as the application writes.
+- A rejection rolls the application writes back in a nested SDK transaction.
+  The receipt is kept.
+- An identical retry recovers the original decision. A conflicting payload
+  fails.
+- Receipts expire after the request expiry plus a 24-hour retention window.
+  Later mutations prune them in bounded steps.
+- The typed client retries one unavailable mutation response. The retry uses
+  the identical serialized request and receipt identity, within the original
+  30-second deadline. This recovers an ambiguous peer disconnect during handoff
+  without duplicating application writes.
+- A second failure stays pending. Admission closure and terminal request errors
+  do not trigger replay.
+- Reads keep Cellar's native routing policy.
+
+### Time budgets
+
+| Budget | Value | Reason |
+|---|---|---|
+| Ordinary typed call | 30-second client budget | Default for typed calls. |
+| Repository recovery verification | The SDK's five-minute worker budget | Replica restore is a sequence of individually bounded storage operations. Its total scales with the Cell's history. The stateless worker waits for that namespace fetch, so it keeps the SDK default instead of the ordinary request budget. |
+| Operation and lease budgets | SDK-enforced | Unchanged. |
+| Durability proof | 30 seconds, the same as ordinary typed calls | A restored database's first mutation can capture a complete image. The SDK's shorter ten-second default could retire a healthy Cell while Crab was still awaiting its reply. |
+| Cellar handoff | 90-second total, inside the server's 110-second shutdown deadline | The 25-second no-progress limit is unchanged. The SDK's 40-second total default cut a progressing ten-repository drain while its last large snapshot was still being published. |
+
+A client timeout still leaves a mutation unconfirmed. Only the native proof
+permits an applied acknowledgement.
+
+### Durability and the single-container profile
+
+The private single-container profile uses `cells.durability = "object"`. Native
+mutations need bucket proof before they are acknowledged.
+
+The profile generates its peer CA and key and keeps them in the named data
+volume. It prepares Directory through the explicit private command before it
+admits browser traffic. Its persisted `storage.region` is shared by repository
+storage and Cellar, including fresh `docker exec` administration processes.
+
+The managed profiles keep their explicit identity, preparation and durability
+configuration.
+
+### Object storage layout
+
+- Cellar objects live below `storage.url/.crab/cellar/`.
+- Crab's Azure URL shape is `az://ACCOUNT/CONTAINER/PREFIX`. The adapter passes
+  the account to Cellar separately.
+- S3 endpoint precedence follows `crab-storage`.
+- Cellar 0.1.2 requires path-style S3 for explicit endpoints and
+  virtual-hosted S3 otherwise. Contradictory addressing settings fail
+  configuration.
+- Azure authentication is limited to Cellar 0.1.2's supported credential
+  families and public-cloud restrictions.
+
+### Replication and paged replicas
 
 Replication uses 32 MiB multipart parts. The pinned LTX client uploads parts
-serially; its default 5 MiB parts made a roughly 190 MB restored snapshot require
-37 separate part requests. Larger parts bound that request overhead without
-changing the durability acknowledgement rule or introducing an environment knob.
+one at a time. With its default 5 MiB parts, a roughly 190 MB restored snapshot
+needed 37 separate part requests. Larger parts bound that request overhead.
+They do not change the durability acknowledgement rule and add no environment
+knob.
+
+Paged replicas use foreground faulting. Background prefetch is off, through the
+SDK's supported `hydrate_bytes_per_second = 0` policy. The reason is a live
+lifetime race:
+
+- A native shutdown capture proved that `Hydrator::step` dereferenced a null
+  `sqlite3_vfs_find` result after the registration was removed.
+- Stored-state preparation cannot repair that race.
+- Foreground VFS reads keep their own reader and hydration references.
+- Paged handoff keeps the complete L0 chain. Epoch GC pins that chain while the
+  fill is disabled.
+- The 0.1.2 hydrator still looks up the VFS inside its page loop.
+
+Re-enable background hydration only after two things happen: an SDK lifetime
+fix is released, and the ten-repository process qualification passes with it.
+
+### Git browse projection
 
 Git browse projection format 2 stores commit summaries, attribution nodes and
-edges under their immutable source epoch. Collection keeps the current source,
-the two most recently verified snapshots, and active builds. It seals a retired
-epoch before draining at most 256 rows per native command, children before nodes.
-The epoch remains a durable cleanup checkpoint until empty. Returning to a source
-whose earlier epoch is collecting creates a new epoch; partially reclaimed data
-cannot become ready again. Collection does not traverse the complete attribution
-graph, and reconciliation of an unchanged, fully collected source is read-only.
+edges under their immutable source epoch.
 
-Update all peers, then explicitly prepare each existing repository:
+- Collection keeps the current source, the two most recently verified snapshots
+  and active builds.
+- Collection seals a retired epoch first. It then drains at most 256 rows per
+  native command, children before nodes.
+- The epoch stays a durable cleanup checkpoint until it is empty.
+- Returning to a source whose earlier epoch is collecting creates a new epoch.
+  Partially reclaimed data cannot become ready again.
+- Collection does not traverse the complete attribution graph.
+- Reconciling an unchanged, fully collected source is read-only.
 
-```sh
-crab-server --config server.toml cells prepare-projection-state --owner OWNER --name NAME
-```
+Existing repositories need `cells prepare-projection-state`. See
+[Preparation details](#preparation-details).
 
-Private `GET /internal/repositories/{owner}/{name}/projection-state` exposes
-outdated/migrating/ready preparation. POST advances the matching version, one
-batch of at most 256 full primary keys per transaction. A table is dropped only
-after its final batch leaves it empty; populated-table DROP would perform an
-unbounded implicit DELETE. Table progress and the independent frame revision
-survive process loss. This explicit rebuild discards the previous Git
-browse projection and lets ordinary background ingestion repopulate it from
-authenticated object storage. Git objects/refs, projects, issues, submissions and
-history are not migrated or removed. Ordinary requests never install this schema.
-Preparation may resume after process loss; it does not qualify a mixed-version
-fleet. Until preparation/rebuilding completes, derived browse consumers may
-report preparation/indexing required. Per-Cell management diagnostics include
-both project and projection preparation state.
+### Startup verification
 
 Startup verification, private management, runtime supervision and shutdown
-signals share the server lifecycle loop. Public serving and background
-projection/integrity work start only after all repository Cells are verified;
-readiness remains closed during verification. An interrupted verification call
-is dropped before draining ingress. Structured `cell_verification` logs identify
-the repository UUID, progress, elapsed time, revision and failure. Private
-`/internal/repositories/{owner}/{name}/cell` also reports project preparation state
-and returns a targeted diagnostic when verification fails.
+signals share the server lifecycle loop.
 
-Native target addresses distinguish Repository and Organization UUIDs from Directory. This
-changes the private peer application envelope: upgrade the fleet together;
-mixed-version operation is not supported or qualified. The compiled script name
-and existing Repository class/namespace are unchanged because Cellar uses these
-names in durable identities. Update and drain all application peers together for the changed repository DTOs;
-old private RPC envelopes are not supported after cutover. Public submission
-reservations continue to read the current canonical records. Native transport
-receipts retain their original bytes and normal expiry; they are not rewritten
-or interpreted through a compatibility decoder.
+- Public serving and background projection/integrity work start only after all
+  repository Cells are verified.
+- Readiness stays closed during verification.
+- An interrupted verification call is dropped before ingress drains.
+- Structured `cell_verification` logs identify the repository UUID, progress,
+  elapsed time, revision and failure.
+- Private `/internal/repositories/{owner}/{name}/cell` also reports project
+  preparation state. It returns a targeted diagnostic when verification fails.
 
-Directory format 2 separates `accounts` from optional `profiles`. Canonical
+### Private peer envelope
+
+Native target addresses distinguish Repository and Organization UUIDs from
+Directory. This changed the private peer application envelope.
+
+- Upgrade the fleet together. Mixed-version operation is not supported or
+  qualified.
+- The compiled script name and the existing Repository class and namespace are
+  unchanged. Cellar uses these names in durable identities.
+- Update and drain all application peers together for the changed repository
+  DTOs. Old private RPC envelopes are not supported after cutover.
+- Public submission reservations continue to read the current canonical
+  records.
+- Native transport receipts keep their original bytes and normal expiry. They
+  are not rewritten or read through a compatibility decoder.
+
+### Directory
+
+Directory format 2 separates `accounts` from optional `profiles`. The canonical
 bootstrap DDL lives in `cells/directory/identity.sql`, `schema.sql`,
-`accounts/schema.sql` and `profiles/schema.sql`. Run
-`cells initialize-directory` through the running server's private mTLS listener
-before exposing profiles or author-enriched issue/PR responses. Repeating initialization
-verifies the current schema; reads and writes never install tables. Format 1
-requires `cells migrate-directory`: bounded native transactions preserve actor
-UUIDs, profile versions/data, enrollment reservations and receipts. Progress is
-durable across restart, and invalid source records roll back the whole current
-batch, including schema preparation. Only the explicit migration reads retired
-tables; other operations fail closed until format 2 is ready. Private native
-423 signals preparation required and becomes public 503 `schema_upgrade_required`.
-The typed `DirectoryState` is shared with the CLI; `cells directory-status` reports
-outdated/migrating/ready state. Peers must update together. Missing
-preparation returns a visible 503 `directory_unavailable` from profile APIs and
-author-enriched discussion responses. Global readiness still verifies repositories; it does
-not certify Directory readiness. This directory
-adds no organization, team, project or repository grant authority.
+`accounts/schema.sql` and `profiles/schema.sql`.
 
-Current repository grants still belong to the catalog. HTTP admission resolves
-those grants before repository access, checks the configured issuer and stable
-repository UUID, and never derives authority from the routing snapshot. Git
-publication and LFS upload refresh grants at their late authorization checkpoints.
-This is not a native membership migration or atomic authority fencing. Git-token
-format 2 adds the stable UUID; previous tokens require revocation/reissue and
-coordinated replica deployment. Sessions and canonical Cell schemas are unchanged.
+- Run `cells initialize-directory` through the running server's private mTLS
+  listener. Do this before exposing profiles or author-enriched issue/PR
+  responses.
+- Repeating initialization verifies the current schema. Reads and writes never
+  install tables.
+- Format 1 requires `cells migrate-directory`. Bounded native transactions
+  preserve actor UUIDs, profile versions and data, enrollment reservations and
+  receipts.
+- Migration progress is durable across restart. An invalid source record rolls
+  back the whole current batch, including schema preparation.
+- Only the explicit migration reads the retired tables. Other operations fail
+  closed until format 2 is ready.
+- A private native 423 signals that preparation is required. It becomes public
+  503 `schema_upgrade_required`.
+- The typed `DirectoryState` is shared with the CLI. `cells directory-status`
+  reports outdated, migrating or ready.
+- Peers must update together.
+- Missing preparation returns a visible 503 `directory_unavailable` from profile
+  APIs and author-enriched discussion responses.
+- Global readiness still verifies repositories. It does not certify Directory
+  readiness.
+
+The Directory adds no organization, team, project or repository grant
+authority.
+
+### Repository grants and accounts
+
+Current repository grants still belong to the catalog.
+
+- HTTP admission resolves those grants before repository access. It checks the
+  configured issuer and the stable repository UUID.
+- Authority never comes from the routing snapshot.
+- Git publication and LFS upload refresh grants at their late authorization
+  checkpoints.
+- This is not a native membership migration or atomic authority fencing.
+- Git-token format 2 adds the stable UUID. Previous tokens need revocation and
+  reissue, plus coordinated replica deployment.
+- Sessions and canonical Cell schemas are unchanged.
 
 `cells register-accounts --identities-file` creates stable IDs for explicit
-qualified private accounts without requiring or inventing a public profile.
+qualified private accounts. It does not require or invent a public profile.
 Enrollment reuses those IDs. Account registration grants no repository or other
-permissions. This is an identity foundation for assignment/participant/owner
-models; existing assignments convert through the explicit repository preparation
-described below. It is not a native grant cutover.
+permissions. It is an identity foundation for assignment, participant and owner
+models. Existing assignments convert through
+[assignment preparation](#assignment-preparation). It is not a native grant
+cutover.
 
 ## Organization authority
 
@@ -199,727 +273,1817 @@ crab-server --config server.toml cells bootstrap-organization \
   --input-file organization.json
 ```
 
-The JSON supplies `owner: {issuer, subject}`, `name` and optional `description`.
-Use a new organization UUID and the owner's exact provider-qualified account.
-Metadata is validated before account registration or schema creation. Bootstrap
-registers that stable account without enrolling a public profile. Retry with
-the same inputs and UUID after interruption. An outdated Directory requires an
-explicit `cells migrate-directory` before bootstrap can register accounts.
-Different bootstrap intent conflicts. Once the Directory is initialized,
-signed-in accounts with a public profile can also create organizations from the
-browser. That path runs the same Bootstrap with the caller as first owner and
-never initializes the Directory.
-Neither a catalog owner string nor a public handle creates authority. Upgrade
-all peers before bootstrapping this new class; existing Repository/Directory
-schemas and identities do not change, and no rebuild is required.
-Schema 3 requires a fresh Organization Cell UUID. Team rows store their optional
-parent directly. Development Organization Cells from earlier schemas are
-unavailable through schema 3 peers.
+The JSON supplies `owner: {issuer, subject}`, `name` and an optional
+`description`.
 
-The returned `/-/organizations/{uuid}` page has People, Teams, Invitations and profile
-settings. Public APIs accept account sessions or local operator identity, never
-repository Git tokens. HTTP resolves the qualified account to its stable UUID;
-native content reads and authority writes check current membership in their own
-transaction before receipt replay. Team commands separately permit recovery of
-actor-bound terminal decisions after revocation; they return only an
-already-known target UUID or rejection code. Privileged content and
-grants cannot pass that exception.
-Member and invitation pages seek indexed UUIDs with limits 1–50 and
-organization/revision-bound cursors. Public profile enrichment is bounded and
-followed by a current organization permission check.
+- Use a new organization UUID and the owner's exact provider-qualified account.
+- Metadata is validated before account registration or schema creation.
+- Bootstrap registers that stable account. It does not enroll a public profile.
+- After an interruption, retry with the same inputs and UUID. A different
+  bootstrap intent conflicts.
+- An outdated Directory needs an explicit `cells migrate-directory` before
+  bootstrap can register accounts.
+- Once the Directory is initialized, signed-in accounts with a public profile
+  can also create organizations from the browser. That path runs the same
+  Bootstrap with the caller as first owner. It never initializes the Directory.
+- Neither a catalog owner string nor a public handle creates authority.
+- Upgrade all peers before bootstrapping this new class. Existing Repository and
+  Directory schemas and identities do not change. No rebuild is required.
+- Schema 3 requires a fresh Organization Cell UUID. Team rows store their
+  optional parent directly. Development Organization Cells from earlier schemas
+  are unavailable through schema 3 peers.
 
-Owners edit/remove active memberships; the final owner cannot be removed or
-demoted. Removed memberships retain their versions. Subsequent membership is
-created only by accepting a versioned invitation. The authenticated recipient
-alone can accept/decline; cancellation or offer edits invalidate old decisions.
-Pending offers expire at seven days. Edits preserve the original sender and
-deadline. An explicit retry after expiry or cancellation records the owner
-sending the new offer. Removing or converting a member cancels their pending
-offers and advances their versions in the membership transaction. A role change
-while the sender remains a member leaves their pending offers active.
-Acceptance commits its offer state, membership version and audit event atomically.
-Reads do not mutate expired offers. Closed offers cannot regrant access after
-removal or disclose current organization metadata to a former member. Their
-recipient can still inspect the historical invitation status. Immutable activity entries share the command's SQL/KV transaction;
-no-ops and rejected operations append nothing.
+### Organization pages and access
 
-The catalog persists direct grant revocation and its membership departure
-record in one CAS. A restore invitation acceptance records a consent request
-before the native write. Recovery checks the exact accepted invitation before
-restoring archived direct grants and consuming the record. A canceled or
-edited offer clears the pending request while keeping the archived grants
-eligible for another invitation.
-Complete any in-flight collaborator conversions before deploying the new
-catalog journal format.
+The returned `/-/organizations/{uuid}` page has People, Teams, Invitations and
+profile settings.
 
-Invitations target registered accounts. Before bootstrap or an invitation can
-commit, the Directory records a candidate edge from the account to the
-organization. Discovery and delivery recheck live membership or an unexpired
-offer in the Organization Cell. Candidate edges grant no access. This feature
-starts with fresh organization state, including organizations with no
-repositories. The email worker reconciles committed pending offers and binds
-delivery to the exact version and the verified recipient's opt-in.
-Organization deletion and cross-authority repository/project fencing remain
+- Public APIs accept account sessions or local operator identity. They never
+  accept repository Git tokens.
+- HTTP resolves the qualified account to its stable UUID.
+- Native content reads and authority writes check current membership in their
+  own transaction, before receipt replay.
+- Team commands also permit recovery of actor-bound terminal decisions after
+  revocation. Such a recovery returns only an already-known target UUID or a
+  rejection code. Privileged content and grants cannot use that exception.
+- Member and invitation pages seek indexed UUIDs with limits 1–50. Their
+  cursors bind the organization and revision.
+- Public profile enrichment is bounded. A current organization permission check
+  follows it.
+
+### Memberships and invitations
+
+Owners edit and remove active memberships.
+
+- The final owner cannot be removed or demoted.
+- Removed memberships keep their versions.
+- A new membership is created only by accepting a versioned invitation.
+
+Invitation rules:
+
+- Only the authenticated recipient can accept or decline.
+- Cancelling or editing an offer invalidates old decisions.
+- Pending offers expire after seven days.
+- Edits keep the original sender and deadline.
+- An explicit retry after expiry or cancellation records the owner who sends the
+  new offer.
+- Removing or converting a member cancels their pending offers. Their versions
+  advance in the membership transaction.
+- A role change while the sender remains a member leaves their pending offers
+  active.
+- Acceptance commits the offer state, membership version and audit event
+  atomically.
+- Reads do not mutate expired offers.
+- A closed offer cannot regrant access after removal. It cannot show current
+  organization metadata to a former member. Its recipient can still see the
+  historical invitation status.
+- Immutable activity entries share the command's SQL/KV transaction. No-ops and
+  rejected operations append nothing.
+
+The catalog records a direct grant revocation and its membership departure
+record in one CAS.
+
+- A restore invitation acceptance records a consent request before the native
+  write.
+- Recovery checks the exact accepted invitation. Only then does it restore the
+  archived direct grants and consume the record.
+- A cancelled or edited offer clears the pending request. The archived grants
+  stay eligible for another invitation.
+- Complete any in-flight collaborator conversions before deploying the new
+  catalog journal format.
+
+Invitations target registered accounts.
+
+- Before a bootstrap or an invitation can commit, the Directory records a
+  candidate edge from the account to the organization.
+- Discovery and delivery recheck live membership or an unexpired offer in the
+  Organization Cell.
+- Candidate edges grant no access.
+- This feature starts with fresh organization state, including organizations
+  with no repositories.
+- The email worker reconciles committed pending offers. It binds delivery to
+  the exact version and the verified recipient's opt-in.
+
+Organization deletion and cross-authority repository/project fencing are
 separate work.
 
 ### Organization teams
 
-`cells/organization/teams/` owns team metadata, visibility, direct member/maintainer
-edges, hierarchy, organization membership incarnations and permanent submission
-outcomes. Fresh private organization bootstrap installs this feature atomically.
-An unprepared Cell on the current organization schema can be explicitly prepared
-through mTLS:
+`cells/organization/teams/` owns team metadata, visibility, direct member and
+maintainer edges, hierarchy, organization membership incarnations and permanent
+submission outcomes.
+
+Fresh private organization bootstrap installs teams atomically. An unprepared
+Cell on the current organization schema needs `cells prepare-organization-teams`.
+See [Preparation](#preparation).
+
+Visibility and management:
+
+- All current organization members see visible (`closed`) teams.
+- Secret teams are visible only to their current direct members and
+  organization owners.
+- Owners and current team maintainers edit metadata and direct memberships.
+  They can also delete a leaf team.
+- Only organization owners can delete a subtree.
+- Members can create teams by default. Owners can restrict creation to owners.
+- Creating a team makes its actor a maintainer.
+- Leaving and rejoining the organization advances a membership incarnation. Old
+  team edges cannot become grants again. Role changes keep the same
+  incarnation.
+- Team deletion keeps tombstones and submissions. Reusing a name creates a new
+  UUID with no inherited membership.
+
+Public `/api/organizations/{id}/teams` reads searchable, bounded native pages:
+
+| Route | Reads |
+|---|---|
+| `/{team}` | One team |
+| `/{team}/members` | Its current roster |
+| `/{team}/candidates` | The paginated current organization roster, for managers |
+| `/{team}/members/{actor}` | A manager's versioned membership read |
+| `/policy` | Team policy, owner-only |
+
+- Cursors bind organization, revision, query or collection, and team.
+- Team-list cursors contain a UUID, not a possibly private team name.
+- Directory enrichment rechecks current team access and the same native
+  revision before exposing associations.
+- Candidate pages have pagination but no username autocomplete yet.
+
+Team commands:
+
+- POST `/teams/commands` accepts `{request_id, command}`. Commands are tagged and
+  cover team metadata, membership, hierarchy, review routing and policy.
+- POST `/teams/cancel` accepts the identical body.
+- The native transaction serializes execution and cancellation against one
+  permanent actor/digest ledger.
+- Cancellation recovers an applied write or durably fences an unapplied one. A
+  late original cannot execute.
+- Terminal domain rejections are permanent too. Freeing a name or enrolling a
+  candidate cannot make a delayed rejected request execute.
+- Rejection guards run before any domain write. The terminal decision commits
+  without changing team data or audit.
+- Only matching minimal terminal decisions recover after revocation.
+- A current or historical organization member can fence their own fresh
+  submission. Outsiders cannot allocate cancellation records.
+- Changed payloads or accounts conflict.
+
+Browser submissions:
+
+- Submission ownership sits above route and organization loading. It is bound to
+  the original account, organization, UUID and payload.
+- Unproven denials and lost responses keep that intent. Only a validated
+  acknowledgement or a canonical rejection releases it.
+- Reloading or closing warns while an intent is uncertain.
+- A conflicted settings draft survives refresh until the saved metadata is
+  reviewed.
+- The UI uses shadcn components and the existing Geist/Vercel tokens.
+
+Mentions: repository administrators and organization owners can bind explicit
+aliases for closed teams. The private Organization mention read checks sender
+access, team visibility and current membership epochs.
+
+### Repository team grants
+
+Repository team grants are catalog-owned, next to the organization binding.
+
+- The native owner read checks live team UUIDs and current organization
+  membership epochs. HTTP replicas can then query one authority for current
+  membership, even when the team's owner is on another node. The read makes no
+  schema changes.
+- Visible parent teams extend repository grants to current descendant members.
+- Direct team membership governs administration and approval of proposed moves.
+- Team-backed review requests use the current grants and membership epochs.
+
+Atomic ordering between team removals and repository publication is separate
+work.
+
+### SSO group access
+
+Repository grants stay catalog-owned. The access list now includes exact OIDC
+`groups` grants, in the same record as individual members.
+
+- The existing CAS and immutable audit outbox cover both kinds of grant.
+- Empty groups add no terms to existing membership digests.
+- Directory, Organization and Repository Cell schemas are unchanged.
+- There is no group-to-organization membership synchronization and no grant
+  cutover.
+
+Sessions and claims:
+
+- Verified ID-token groups are bounded. They are stored only in private durable
+  sessions, never in public identities or discussion records.
+- Session and Git revocation keep their existing marker/parent ordering.
+- Current ACL reads combine individual and group roles. They keep admitted
+  repository UUID constraints and cap token permissions.
+- Missing, overage and distributed claims give no group authority.
+- Sessions with groups expire within fifteen minutes or at the earlier ID-token
+  expiry.
+
+Upgrade rules:
+
+- Upgrade all serving peers before adding group grants or starting group-backed
+  sessions. Older strict catalog and session readers reject the new fields.
+- Deploy the administration UI and API together. A complete access-list
+  replacement now requires explicit `groups`. It returns effective `can_admin`
+  plus the group capability. This prevents old clients from clearing grants they
+  cannot display.
+- Existing sessions without verified groups stay individual-only until a fresh
+  SSO login.
+- No Rust dependency or lockfile change, and no new auth environment or config
+  option, was introduced.
+
+See README's SSO setup and its explicit revocation and authority limits.
+Evidence for this feature is in [Verification](#verification).
+
+## Repository collaboration
+
+### Notification outbox and inbox
+
+Discussion writes store newly added mentions, review requests and assignments in
+a durable Repository outbox, next to the source activity. Assignments use stable
+Directory actor IDs from the committed change.
+
+Delivery:
+
+- The server drains each bounded page after commit. It applies current
+  repository grants. For team mentions it pages current closed-team members.
+- Deduplicated delivery writes to private, bounded Directory inboxes before it
+  acknowledges the Repository event.
+- Separate bounded retention keeps pending SSO group notices from displacing
+  explicit grants.
+
+Inbox storage:
+
+- The Directory keeps 100 conversations per collection.
+- It folds existing event rows per repository and typed subject. It selects the
+  latest contribution and the strongest reason before applying pagination.
+- A replay of the current activity keeps read state across both collections.
+- Single and bulk triage share one Directory mutation. It compares every
+  selected activity and rolls back the whole batch on a stale row.
+- Bulk retries use an account-scoped native receipt with the exact submission
+  payload.
+- Saved and Done records use per-account documents keyed by conversation, plus
+  activity-order indexes for each view. The indexes, recent read flags and the
+  triage document update in the same native transaction.
+- Completed rows stay out of the recent inbox. The Done view covers 90 days. A
+  bounded Directory sweep removes expired completion indexes.
+- Unsaved completions and their recent copies are replaced by a compact
+  activity cutoff. The cutoff suppresses delayed delivery in either access
+  channel.
+- Saved rows keep their filing state beyond recent retention. A newer delivery
+  reopens a saved row and keeps any bookmark.
+- The inbox walks private archive pages. It emits cursors from visible rows,
+  after account, grant and mute checks.
+- These native document records need no SQL preparation. Drain and upgrade
+  peers together for the notification query and mutation contract.
+
+### Email delivery
+
+When email is enabled, the Directory creates the email job in the inbox
+delivery transaction.
+
+- Changes to the same activity or its access channel do not create more jobs.
+- Each job keeps the account's opt-in version. A changed sign-in address, an
+  opt-out or a revocation suppresses pending delivery.
+- The worker claims a durable 60-second lease. It checks current account and
+  repository authority before sending.
+- An interrupted worker can retry with the same provider idempotency key for
+  the recipient and activity.
+- Claims, retry times and terminal receipts are native documents. They expire
+  within 23 hours of the activity, inside Resend's
+  [24-hour idempotency window](https://resend.com/docs/dashboard/emails/idempotency-keys).
+
+### Watches and subscriptions
+
+Repository watch preferences are private native documents. They are keyed by a
+digest of the actor's issuer and subject. A sparse index tracks actors who watch
+issues or pull requests.
+
+Repository watches:
+
+- Each category has its own activation activity number. A new watch skips
+  activity that was already committed. A category that stays enabled keeps its
+  place.
+- The watched-repositories view reads the same documents in bounded windows of
+  the authorized catalog. It refreshes access before returning results. Its
+  continuation names a repository in the rechecked window.
+- Owner-wide unwatch reuses the same versioned setter per selected Repository
+  Cell. Each repository reports its own outcome. A retry keeps later watch
+  settings.
+
+Release watches:
+
+- Release watching uses a separate sparse index and a publication sequence.
+- Finalizing Git-backed release publication records that sequence. It enqueues
+  the notification in the same Repository transaction.
+- The worker checks the current published generation and skips the publisher.
+  It uses the same paged Directory delivery and access rules as discussion
+  watches.
+- A withdrawn, deleted or superseded publication ends its pending delivery.
+- Inbox reads resolve live published titles and bind the release number in the
+  link.
+
+Watch delivery:
+
+- Watch delivery scans at most 32 index keys per event per sweep. It commits the
+  exclusive cursor after the Directory accepts the page.
+- Replayed acknowledgements cannot move the cursor backwards.
+- Delivery checks current roster and mute state.
+- Inbox reads check current account, repository grant and mute state before
+  revealing existing notices.
+
+Thread subscriptions:
+
+- Issue and pull request overrides use typed subject addresses.
+- The subscriptions view walks canonical issue and pull request keys. It probes
+  the account's current thread preference in the same Repository transaction.
+  Each native read examines at most 32 discussions.
+- New follows store the activation reason and time with the preference. They
+  update a private chronological index in the same transaction.
+- Automatic follows use the committed activity time.
+- Changes between active follow modes keep the origin. Ending a follow removes
+  its index row.
+- Existing follows keep their unknown origin and need no index preparation.
+- Bulk unsubscribe groups changes by Repository Cell. It runs each captured
+  version through the canonical setter and leaves earlier inbox activity in
+  place.
+- The watcher read merges bounded pages from the repository and subject
+  indexes. It applies the private override to the committed event and emits
+  each eligible actor once.
+- The discussion sidebar changes future activity delivery.
+- Inbox unsubscribe verifies the observed Directory activity. It commits the
+  preference and the dismissal together in the Repository Cell. The inbox and
+  its unread badge evaluate both from that owner. Saved and Done keep their own
+  filing state.
+- The Directory carries the most recent mention or review request separately
+  from the strongest display reason. A late ordinary delivery therefore cannot
+  reopen a dismissal.
+- Replaying a dismissal keeps later follows.
+- A participating actor follows the discussion in the same transaction that
+  appends the activity. This increments the private preference version and
+  uses the exact activity sequence as the cutoff.
+- The outbox resolves qualified watchers to Directory accounts after checking
+  repository access.
+- Direct activity uses the same repository mute rules.
+
+### Enrollment sources
+
+A new mention or assignment stores an enrollment source with the committed
+activity. The pending source is indexed under its typed discussion.
+
+- Workers deliver the direct notice and apply the follow before acknowledging
+  the source.
+- Later watch pages wait for earlier sources on their own discussion.
+- A reserved share of the outbox page lets the source advance even when watch
+  delivery is waiting.
+- Enrollment uses the existing Directory event identity for delivery. It uses
+  the source activity number for preference ordering.
+- A newer manual choice wins. Replay keeps the existing Directory read state.
+
+### Author enrichment
+
+Discussion author enrichment uses the bounded native `LookupActors` read
+(Directory operation 6).
+
+- It resolves qualified private keys into public UUID, handle and name
+  summaries in one snapshot. It changes no repository record or schema.
+- Directory identity validation counts Unicode scalar values. This matches
+  SQLite length bounds and valid stored repository identities.
+- Handlers recheck durable membership after the separate Directory read.
+  Profiles never act as grants.
+- Counts and cursors keep their repository snapshot.
+- Prepare the Directory before enabling this DTO contract, and update peers
+  together. Unsupported operations have no fallback reader.
+
+### Reviewer requests
+
+Reviewer selection uses Directory account UUIDs.
+
+- The HTTP member roster binds them back to current qualified repository
+  members. It emits only public candidates.
+- Native request records stay qualified. They keep their existing keys,
+  versions and replay semantics.
+- HTTP and native mutations both require triage or write authority. Authorship
+  alone is not enough.
+- Deploy serving peers and the bundled UI together. These public DTO and
+  permission changes need no schema, assignment or discussion-index rebuild.
+- Read access still permits review submission.
+- Public profile attribution does not grant management authority.
+- Review HTTP writes require the inspected `commit_oid`. Fresh writes verify the
+  live head. Retries use the existing native immutable submission ledger. This
+  adds no native field or schema change. Deploy the API and bundled UI together.
+  Old HTTP payloads have no fallback decoder.
+
+Team review requests:
+
+- Team requests store stable team UUIDs and the latest state in a bounded
+  document per PR.
+- The reviewer snapshot includes this document at the same version as the
+  individual requests.
+- The HTTP authority resolves current catalog grants and the Organization
+  roster.
+- The repository mutation records the request, activity and qualified inbox
+  deliveries atomically.
+- Both review submission paths pass current team memberships into the
+  transaction.
+- Submission replay runs before fulfillment, so it cannot clear a later request.
+- Team visibility gates names in the public response.
+- Deploy peers and the UI together for these operations and activity kinds. No
+  additional SQL schema preparation is required.
+
+Owner requests on ready PRs:
+
+- Fresh ready PR creation and transitions out of draft share the
+  base-comparison owner resolver.
+- The application passes qualified accounts and stable team UUIDs to the native
+  command.
+- Requests, activity and deduplicated inbox deliveries commit with the creation
+  or the readiness change.
+- Derived ownership stays outside the creation intent digest.
+- Replay returns the committed PR before writing requests.
+- The existing user request record and the team request history keep manual
+  cancellation across later readiness changes.
+- No preparation is needed.
+
+### Branch protection
+
+The branch protection codec keeps existing settings and provider-only records.
+
+- Enabling required code owner reviews writes a new versioned record. The record
+  holds the code-owner flag per rule. Upgrade serving peers before enabling the
+  flag.
+- The merge service resolves the exact base policy. It compares the pinned refs
+  again at publication.
+- Team ownership reads check the live team's visibility and approval membership
+  epochs in one Organization Cell snapshot.
+- The code-owner rule needs no SQL preparation.
+- Enabling **Allow deletions** on an exact branch protection rule writes record
+  format 108. Upgrade serving peers before enabling it. Earlier records keep
+  deletion blocked for protected branches. The settings mutation leases affected
+  refs when the effective deletion permission changes. No SQL preparation is
+  required.
+- Before protections are saved, HTTP composition supplies the configured initial
+  branch classification. The command prefers stored rules from its own
+  transaction. An empty saved set overrides the initial policy.
+- Review snapshot details keep the difference between absent and empty rules.
+  They include the exact base ref for public capability composition. Update
+  serving peers together for this private native input/read contract. No
+  persisted schema or receipt rewrite is needed.
+
+### Author and label menus
+
+The Author list menu combines Directory handle completion with native query
+navigation.
+
+- Directory read 8 returns a bounded `items`/`truncated` result. It uses 21
+  indexed matches to tell exactly 20 apart from an incomplete result.
+- Update native peers together for this output change. There is no old-array
+  reader.
+- Public menu records contain only actor summaries and query destinations.
+- Catalog grants are rechecked after the Directory read.
+- No canonical schema or derived index change is required.
+
+Label choices read the existing canonical SQL catalog and validate its records.
+
+- They add no second label store and no new index format.
+- Native query destinations share the parser and global-conjunction rules with
+  milestone and state navigation.
+- Definitions, assignments, counts and cursors keep the existing native
+  transaction and revision contracts.
+- Prepared format-2 repositories need no additional rebuild for the label menu.
+
+### Initial discussion metadata
+
+Issue and PR create requests accept optional `metadata` containing `label_ids`,
+`assignee_ids` and `milestone`.
+
+- The HTTP owner normalizes IDs and resolves current triage and roster
+  authority.
+- The native creation owner validates active targets before number allocation.
+- Creation, initial label and assignee snapshots, milestone assignment,
+  progress, activity, search projections and successful submission
+  reservations share one transaction.
+- New discussions keep version one.
+
+Submission identity:
+
+- Selection IDs add tagged digest terms. An empty selection adds none.
+- Existing successful text-only reservations keep their identity. They return
+  current records without reapplying the original metadata.
+- Actor and assignee display names and current permission snapshots do not
+  change that identity.
+- Metadata rejections have a permanent digest-bound KV decision. The same
+  request cannot execute after later permission or target changes.
+- Only that authoritative outcome gets the proven rejection header. Other
+  failures keep the client intent uncertain.
+
+PR creation comparison reads return only the original base and head tips,
+including tips captured by a metadata rejection. Recovery cannot rebind an
+unknown request to moved or deleted branches.
+
+Upgrade all peers together for the changed private create inputs and read-16
+output. Mixed private DTOs are unsupported. This change added no DDL, no
+search-index format change, no explicit preparation and no serving
+compatibility reader. The existing native grant-cutover and pinned-runtime
+limitations remain.
+
+### Fork pull requests
+
+A fork pull request stores the immutable head repository UUID in a native
+document next to the upstream pull row.
+
+- The document, row, submission digest and search projection commit in one Cell
+  transaction.
+- When the document is absent, an existing pull row implies a head in the
+  upstream repository.
+- This needs no schema preparation or index rebuild.
+
+### Permanent discussion decisions
+
+`cells/repository/collaboration/submissions/` owns one native journal path for
+three feature families: combined state actions, bulk edits and issue pin
+replacement.
+
+- Each feature keeps its own digest, key namespace and domain policy.
+- Stored decisions keep only the digest and a minimal applied or rejected
+  result. State actions also keep canonical comment references.
+- Identity conflicts never replace the original decision.
+- A nested SDK scope rolls domain effects back before its rejected decision
+  commits, together with the transport receipt.
+- Recovery runs before mutable role, version, archive and eligibility checks.
+  Current HTTP repository membership still applies.
+
+Existing repositories run `cells prepare-issue-state` and
+`cells prepare-pull-state` explicitly. Besides lifecycle metadata, these
+commands convert historical successful state, bulk and pin submissions to
+decision format 2. See [Preparation details](#preparation-details).
+
+The private mTLS GET/POST route is
+`/internal/repositories/{owner}/{name}/discussion-submissions/{kind}`, with
+`kind` set to `issue`, `pull`, `bulk` or `pins`. POST uses `{version}` and the
+existing versioned preparation status. The previous private `state-submissions`
+route is removed. Update private peers and CLI clients together.
+
+Other mutation owners and their UI submission controllers are still under
+audit. This shared journal sets the contract for these three feature families.
+
+### Atomic discussion state actions
+
+`cells/repository/collaboration/state/` combines canonical comment writers and
+issue/PR state commands in one native transaction.
+
+- On rejection, a nested SDK transaction rolls back tentative comments,
+  counters, search, activity and progress.
+- The enclosing scope commits the terminal applied or rejected decision and the
+  transport receipt together.
+- `collaboration/v1/state-submissions/{subject}/{uuid}` keeps the original
+  digest and either the canonical comment number or a minimal rejection reason.
+- Both decisions recover before later archive, version, role and merge checks.
+  A rejected intent cannot become executable after circumstances change.
+- Current HTTP repository membership still gates access.
+
+Client behavior:
+
+- Standalone comment inputs and digests are unchanged.
+- HTTP marks immutable-payload validation failures and confirmed native domain
+  rejections with `X-Crab-Write-Outcome: rejected`.
+- Context errors and submission-identity conflicts stay uncertain. This includes
+  errors before a retry reaches native execution. An earlier attempt may have
+  committed.
+- Retry the unchanged original intent after resolving availability or access.
+- After a confirmed rejection, a deliberate new browser action gets a fresh
+  UUID, even with unchanged content.
+- Public output exposes the existing comment DTOs. Final membership checks run
+  after enrichment.
+
+### Bounded bulk discussion edits
+
+`cells/repository/collaboration/bulk/` runs existing issue/PR edit and milestone
+assignment commands inside one native transaction.
+
+- HTTP preparation and edits bind the stable repository UUID. A reused
+  owner/name route cannot retarget a selection.
+- Selection reads bind record versions and independent milestone assignment
+  versions.
+- Up to 100 explicit subjects share one success or rejection. There is no
+  unbounded query mutation and no cross-Cell transaction.
+- Labels merge against one active catalog snapshot, so retired source IDs cannot
+  block a later delta.
+- Plain per-item writers and their receipt formats are unchanged.
+
+Permanent `collaboration/v1/bulk-submissions/{uuid}` documents bind the exact
+targets, versions, action and qualified actor.
+
+- They store a terminal count or rejection and a digest, not another copy of the
+  discussion records.
+- Recovery runs before fresh role, archive and version checks. Current HTTP read
+  access still gates every response.
+- Current-roster assignee and name snapshots are not part of the intent
+  identity. Fresh additions need a complete eligible match.
+- The proven-rejection marker is shared in `api/write.rs`. Context,
+  repository-identity and submission-identity errors keep the original intent.
+- Bulk HTTP admission leaves archive policy to this native owner, so committed
+  submissions stay recoverable after archive.
+- Existing repositories prepare the bulk ledger through either issue or pull
+  state preparation.
+- No index rebuild, SQL DDL, dependency change or automatic authority cutover is
+  involved.
+
+### Duplicate discussion marks
+
+A new top-level comment can install a typed duplicate mark. The mark, the
+contribution and the activity commit in one Repository transaction.
+
+- The mark binds the original event number.
+- Undo keeps its tombstone.
+- Submitting a recorded comment again replays its receipt before looking at its
+  text or current Write authority.
+- Issue and PR writers share the same parser and bounded chain check.
+- Update serving peers together before recording the new activity variants.
+- Existing discussions need no preparation.
+
+### Issue dependencies
+
+The Repository Cell records the issue pair, a version tombstone and both active
+direction indexes under `collaboration/v1/issue-dependencies/`.
+
+- Validation and both indexes commit with one activity event. The event is
+  indexed into both conversations.
+- Each mutation walks a bounded set of existing edges before adding a blocker.
+- List reads join current issue state and titles.
+- Issue and Project reads derive blocked state from the active blocker prefix
+  and current issue rows in the same snapshot.
+- A close or reopen needs no updates to dependent issues or project items.
+- Existing repositories need no dependency preparation.
+- Update serving peers together before enabling the new reads and writes.
+
+### Discussion edit history
+
+Edit history records the previous body with the native edit event. Inline thread
+edits also capture the previous suggestion.
+
+- This write, the canonical edit and its receipt share the Repository Cell
+  transaction.
+- Metadata and text live in separate bounded documents. Listing headers does not
+  read the text, and control-heavy Markdown fits the document budget.
+- The original captured version and the last 99 intermediate versions are
+  kept.
+- Removing a revision deletes its text keys and keeps an attributed tombstone.
+- The next kept revision supplies the after panel only when its predecessor
+  matches the selected edit. Removed and pruned versions therefore stay
+  unavailable through adjacent comparisons.
+- This needs no schema preparation or backfill. Upgrade serving peers together
+  before processing edits, so every writer records history.
+
+### Code scanning evidence
+
+SARIF fingerprint evidence, its latest-report pointer and its commit index are
+written with the check submission in the Repository Cell. Check output encoding
+stays compatible and needs no preparation. Upgrade serving peers together before
+publishing scans with comparison evidence.
+
+## Cross-repository issue transfer
+
+An issue transfer moves an issue between two Repository Cells. It runs in four
+steps: capture at the source, staging at the destination, publication, and
+recovery or cancellation.
+
+### Capture
+
+The source capture reads:
+
+- the open issue;
+- active label names;
+- the milestone title and due date;
+- the issue type;
+- the conversation lock;
+- bounded pages of original comments and activity.
+
+The capture binds the source UUID, issue number, issue version, repository
+revision and issue type version. A change to the captured discussion stops the
+old continuation. The lock keeps its stored deadline, so a clock change alone
+does not change the captured bytes.
+
+### Staging
+
+- The destination stages frames in private SQL. The progress document updates
+  in the same Cell transaction.
+- The transfer UUID binds the source and the qualified initiator.
+- Progress carries an ordered digest of the staged frames, bound to their
+  destination.
+- An identical retry returns the latest progress. Conflicting bytes and
+  out-of-order frames cannot advance the transfer.
+- Staging allocates no issue number. It adds no rows to the destination's issue
+  lists, discussion index or inbox.
+
+### Publication
+
+1. The destination reserves a number after all frames are staged. The
+   reservation leaves issue lists unchanged.
+2. The source rechecks the capture version. It commits its move record together
+   with removal of the issue and its search projections. It arms a durable
+   recovery alarm in the same transaction.
+3. The alarm re-arms before contacting the destination. It acknowledges the move
+   only after the destination's publication crosses the Cell output gate.
+4. The destination publishes the reserved number from that decision. It replays
+   the same result after a lost reply.
+
+The target Cell restores issue text, author, dates, comment numbers, moderation
+and the conversation lock. Labels match by name. A milestone matches by title
+and due date. Historical events with source-local references stay in their
+source frames, so their numbers are not resolved in the destination repository.
+
+Reactions:
+
+- Reaction frames page through the issue and comment ledgers in key order.
+- They keep opaque actor membership keys and derive destination counts. They
+  compare those counts with the source snapshot.
+- After the move, a viewer can still remove an existing reaction.
+
+Edits:
+
+- Activity frames include kept issue and comment edits, within the frame byte
+  budget.
+- The destination remaps revisions to the imported activity numbers. It keeps
+  redactions and gaps in edit history.
+- Only kept text contributes attachment manifests.
+- Publication removes edit text from staging. It keeps the original frame
+  digest for exact replay.
+
+Attachments:
+
+- Issue bodies and comments carry manifests for linked published attachments in
+  the source repository.
+- The receiver reserves transfer-specific attachment IDs before the worker
+  writes their bytes.
+- A staged frame advances only with a trusted storage receipt. The receipt must
+  match the SHA-256 digests of the size-checked copies.
+- Destination records stay private until publication. Publication rewrites
+  Markdown link destinations and commits them with the issue.
+- Shared attachments reuse the same destination ID.
+- Code examples, link titles and external links keep their original text.
+
+### Development branches
+
+Development branch links store the target repository UUID and full ref in the
+issue's Repository Cell.
+
+- The issue header captures the bounded link list and its version.
+- Publication installs both with the destination issue. Source retirement
+  removes the old record.
+- Changing links advances the repository revision. An issue transfer therefore
+  cannot retire a stale snapshot of those links.
+- HTTP readers check current repository grants before returning target identity
+  or ref data.
+- Existing transfer headers and issues need no new preparation.
+
+Creating a development branch:
+
+- The issue's Repository Cell reserves one link slot and a payload-bound request
+  before the Git ref update starts.
+- The destination uses an absent-ref precondition, the exact starting commit
+  and a Git plan ID derived from the source repository and request UUID.
+- The publication gate rechecks both grants and the reserved request.
+- The issue can move once that request settles.
+- A proven Git receipt finishes the link in the same Cell mutation that records
+  the result. An existing branch at the same commit is not enough evidence.
+- Recovery checks bounded due requests. It releases unattempted expired requests
+  under the Git plan lease. It keeps attempted requests while the outcome is
+  ambiguous.
+- Update serving peers and the UI together before enabling issue branch
+  creation.
+
+Promotion to pull request links in the same Cell:
+
+- The issue Cell indexes development links by head repository UUID and full
+  ref.
+- The pull-creation transaction uses that index to replace eligible branches
+  with normal linked-issue records, when the pull request lives in the same
+  Cell.
+- Earlier links are indexed in bounded, resumable batches before the comparison
+  leases are acquired.
+- A pending branch creation can remember the first pull request that opens from
+  it. Its exact Git receipt must be proven before the branch can promote.
+- Merge publication checks those receipts before capturing the default-branch
+  closure set. An unacknowledged branch creation can therefore still close its
+  issue on time.
+
+Promotion across repositories:
+
+- The Organization Cell indexes issue origins by the exact head repository and
+  ref.
+- Branch writes register candidates before they become eligible. A bounded
+  background pass indexes earlier links.
+- Pull creation captures readable candidates under the comparison and
+  organization leases.
+- The PR write stores those issue origins and observed branch versions in its
+  own transaction.
+- Delivery saves the link in both directions, then removes the captured branch
+  from the issue.
+- A newer issue branch revision or an explicit unlink takes precedence.
+- The background worker and merge publication retry pending promotions.
+
+### Cross-repository links and closures
+
+Explicit cross-repository issue and pull request links live in the shared
+Organization Cell.
+
+- One transaction updates the versioned relationship and both bounded indexes.
+- Removing a relationship keeps its version, so a stale request cannot recreate
+  it.
+- The issue points to its stable origin from the transfer header.
+- The reverse view follows committed issue moves. It checks current repository
+  grants before exposing the destination.
+- The owning organization's policy lease serializes edits with issue retirement
+  and repository ownership changes.
+
+Commit closures:
+
+- Default-branch publication captures qualified commit references and eligible
+  cross-repository PR links with the publishing account's current issue Write
+  grants.
+- The commit-closure outbox records stable issue origins and observed state
+  versions under the exact Git plan.
+- Commit-driven closures also record the source repository and commit.
+- Delivery follows committed issue moves. It uses a native version check before
+  closing the issue. A late retry therefore keeps a newer close or reopen.
+- Recovery verifies the same Git receipt. It reacquires the owning
+  organization's policy lease before applying the saved closure.
+- Activity readers need an independent grant on the source repository to
+  receive the commit link.
+
+Description references:
+
+- Qualified description references enqueue their reverse-index update in the
+  pull write transaction.
+- The Organization Cell replaces the previous targets under the pull version.
+  The Repository Cell acknowledges only that observed version.
+- Maintenance backfills older descriptions in bounded batches and retries
+  interrupted updates.
+- An issue-side read treats the reverse index as candidates. It verifies each
+  source pull against its live description and default branch, or against its
+  exact published reference set.
+
+### Ownership, expiry and redirects
+
+Repository ownership acceptance and the operator's initial organization
+assignment check for incoming issue reservations under the existing policy
+lease. Publication clears the reservation in the same transaction that installs
+the issue. A reserved issue therefore cannot cross an ownership change while
+recovery is pending.
+
+Expiry and cancellation:
+
+- The destination gives staged work a rolling idle deadline.
+- When a prepared transfer expires, the destination asks the source to record a
+  cancellation for that exact reservation.
+- A source that already committed reports its publication decision instead, and
+  keeps its recovery obligation.
+- A cancelled transfer releases the ownership fence and keeps a compact replay
+  decision. It prunes one private frame at a time.
+- The attachment sweeper removes only destination objects sealed by that
+  cancellation, after the active-copy grace period.
+
+Redirects:
+
+- The issue detail route follows durable move decisions to the current issue.
+- Each Repository Cell reads the live issue and its move decision in one
+  snapshot.
+- The route rechecks the original and every traversed repository grant before
+  disclosing the final published location.
+- The browser keeps the comment anchor from the original URL.
+
+### Browser workflow
+
+- The browser HTTP workflow checks both repository grants and the shared owner.
+- It reserves and verifies attachment copies before preparing.
+- Preparation previews publication and its search projections in a rolled-back
+  transaction.
+- Approval and retirement run under the policy leases used for repository
+  ownership changes.
+- The source refuses captures with repository-local relationships that need a
+  different publication format.
+- Organization Project placements follow the durable source address across
+  moves.
+
+## Projects
+
+### Repository projects and sub-issues
+
+`cells/repository/projects/` owns repository-scoped project definitions, typed
+issue/PR memberships, draft items, planning fields, saved views and issue parent
+edges. All records live in the existing native Repository Cell.
+
+Fresh repository initialization installs `projects/schema.sql`. Existing
+repositories need `cells prepare-projects` after all serving peers are updated.
+See [Preparation](#preparation).
+
+Access:
+
+- Repository Read permits project reads. Write permits project, item and parent
+  commands.
+- Repository archival rejects fresh changes.
+- Projects inherit the repository ACL, including individual and SSO group
+  grants. They create no organization or team authority.
+- Project archival keeps memberships, permits settings changes and reopening,
+  and rejects item changes.
+- Public handlers recheck current catalog membership after native reads.
+- Mutation headers keep the shared stable-repository binding.
+
+Commands:
+
+- `projects/commands` and `projects/cancel` accept the same
+  `{request_id, command}`.
+- The native transaction commits domain changes, discussion activity and a
+  permanent issuer/subject/payload-bound decision together.
+- A rejection rolls back domain work before its decision is recorded.
+- Cancellation either recovers that decision or fences an unapplied command.
+- Immutable JSON and body-limit rejections use the existing proven-rejection
+  response marker. Authority and transport failures stay unproven.
+
+Browser submissions:
+
+- Before sending, an uncertain browser submission saves its account, repository
+  UUID, payload and UUID in per-tab session storage.
+- It warns before unload. Only retry or cancellation is allowed until it
+  resolves.
+- Reload restores that exact intent after matching its account.
+- A storage failure blocks a new submission.
+- Closing the tab ends this browser checkpoint.
+- Unsubmitted item, creation, settings and planning-property drafts save their
+  complete editable fields and original revisions. Each is a separate record
+  bound to account, authority, project and item.
+- Workspace controls resume, export or explicitly discard these drafts.
+- Rejected and cancelled submissions keep their drafts. Applied decisions clear
+  only the exact captured draft, including after reload.
+- A storage failure leaves current text available. It blocks a new submission
+  until checkpointing succeeds.
+- Conflicting settings and item drafts keep the version on which editing
+  started.
+
+Limits and templates:
+
+- Built-in templates seed workflows, typed fields, and table, board and roadmap
+  views.
+- Repository templates copy definitions. They do not copy issue/PR memberships.
+- Definitions allow 12 workflow statuses, 12 views and 20 text, number, date or
+  select fields, bounded to 64 KiB.
+- Items allow 24 KiB, including their draft body and field values.
+- Existing field types stay fixed while items exist. Select options can expand.
+- Removing an occupied workflow status is rejected.
+- Each repository has at most 200 projects. Each project has at most 1,000
+  items. Each discussion has at most 20 memberships.
+- Project collections seek 20 UUIDs per page. Item pages seek 50 and bind later
+  pages to the repository revision.
+- Counts and rows share a native snapshot. Board counts cover the complete
+  filtered project, even when rows are paginated.
+
+Items and linked work:
+
+- Project items reference canonical issues and PRs by kind and number.
+- Native reads compose current title and state, the issue parent, direct-child
+  progress and a bounded linked-work summary in the same transaction.
+- Title search for adding work uses the existing discussion index. `#number`
+  uses indexed point reads.
+- Planning status is independent of issue state and PR merge readiness.
+- Draft-to-issue conversion, project attachment and optional parent assignment
+  commit atomically. A failed attachment leaves neither an orphan issue nor a
+  lost draft.
+
+Sub-issues:
+
+- A sub-issue has one versioned parent. A parent has at most 100 direct
+  children. The tree has at most 16 levels.
+- Reparenting checks ancestors and a bounded subtree before changing either
+  edge.
+- Removing a parent keeps its version tombstone. Delayed edits cannot replace a
+  newer relationship.
+- Parent activity appears in both issue timelines.
+- Creating a sub-issue from its parent is one native transaction.
+- Child progress reads canonical issue states. It updates immediately when
+  children close or reopen.
+- Triage can manage these relationships in the repository. Project mutations
+  require Write access.
+
+Sibling order:
+
+- The parent keeps its explicit sibling priorities in a bounded native document.
+- Reads join the live parent edges with issue titles and states in one query.
+- Reparenting removes the old priority and appends to the new parent's saved
+  order in the same transaction.
+- The hierarchy route accepts `limit=1…100`. It includes an opaque
+  `order_token` when a limit is supplied.
+- The existing `after` cursor continues from the named child in the current
+  order.
+- Reordering binds the exact sibling list and the two direct children to a
+  permanent command receipt. A stale order is rejected. Replay returns the
+  saved decision.
+- Existing hierarchy records use issue-number order until the parent is
+  customized.
+- This change needs coordinated peers and UI. It needs no new schema
+  preparation.
+
+This is repository project management. Organization projects have the
+independent authority described below. Project-specific ACLs, workflow
+automation and analytics are outside this slice.
+
+### Shared organization projects
+
+`cells/organization/projects/` owns cross-repository planning inside the native
+Organization Cell. The organization Projects workspace is
+`/-/organizations/{uuid}/projects`.
+
+Fresh private organization bootstrap installs `projects/schema.sql`. Update
+peers, then prepare an existing organization with
+`cells prepare-organization-projects` through the private mTLS listener before
+serving the feature. See [Preparation](#preparation).
+
+Access:
+
+- Active organization members can read and create projects.
+- Owners, and the creator in their current membership incarnation, manage a
+  project. Leaving and rejoining does not revive creator authority.
+- Project leads are planning metadata, not grants.
+- Archival keeps all data. It rejects item, link and planning writes until the
+  project is reopened.
+- Repository projects keep their existing ownership and atomic local issue
+  creation and conversion. No implicit migration or ownership inference occurs.
+
+Public API under `/api/organizations/{id}/projects`:
+
+| Route | Purpose |
+|---|---|
+| `/api/organizations/{id}/projects` | Bounded project pages |
+| `/{project}` | Metadata and accessible repository links |
+| `/{project}/items` | Planning rows and counts, with status, priority and repository filters and version-checked paging |
+| `/{project}/candidates?repository=UUID&q=QUERY` | Search authorized linked source work |
+| `/{project}/history` | Item history, see [Project item revisions and history](#project-item-revisions-and-history) |
+| POST `/commands`, `/cancel` | Commands, with the same `{request_id,command}` body |
+
+- Both project item routes accept an optional `priority` from `0` (No priority)
+  through `4` (Low). The filter uses the stored planning priority before counts
+  and pagination.
+- Saved views can include a default priority. Filtering uses the existing item
+  records and needs no schema preparation beyond project setup.
+- Linked repository metadata includes `can_create_issue` for current Write
+  grants in the organization. The command revalidates this grant before
+  publishing.
+- Commands are `create`, `edit`, `planning`, `repository`, `item`,
+  `create_issue` and `remove`.
+- Project definitions, properties and links carry the captured project version.
+- Item commands carry their own row revision, with zero for a new item.
+- An item's linked source identity is fixed.
+- A repository with retained project items cannot be unlinked.
+
+Linked work and redaction:
+
+- Repository links and work references use stable UUIDs. Source kind and number
+  are stored only in that project.
+- They never copy titles, source state, assignees or private identities.
+- Source metadata is read in bounded repository snapshots, then enriched through
+  the existing assignee boundary.
+- Current repository grants are checked after enrichment. Organization access
+  and version are checked again before rows return.
+- An inaccessible source shows only a redacted project row, with no source UUID,
+  name, number, title or body.
+- Project counts describe planning membership, including redacted rows. They
+  make no source-access or merge claims.
+- There is no distributed transaction or grant inheritance between Cells.
+
+Moved issues:
+
+- When a stored issue has moved, the project row reads and shows its current
+  published work through the issue redirect chain.
+- It rechecks the original and intermediate grants as well as the final
+  repository grant.
+- The row's planning item and `source_repository` keep the stored address. Edits
+  therefore use the same item ID, revision and history.
+- New placements still need a live source.
+- The repository filter and its counts use the published location. The filter
+  picker includes readable destinations, even outside the Project's linked
+  repository list.
+- Filtered pages batch location reads by Repository Cell. They recheck revisions
+  and grants before returning counts or a cursor.
+
+Adding issues:
+
+- When a manager adds an issue, admission resolves the Project's saved
+  placements and any still-pending issue publications through their durable
+  receipts.
+- The Organization Cell checks the observed Project version before recording the
+  result. A stale comparison can retry the same request.
+- Adding an equivalent address returns the existing placement outcome. It does
+  not expose restricted source addresses or replace the item's fields.
+
+Creating issues with `create_issue`:
+
+- The Organization Cell reserves a new item or a saved draft under the actor and
+  payload digest.
+- Conversion includes `draft_version` and reserves that revision against edits
+  and removal.
+- A committed issue replaces the draft in place and advances its revision. A
+  rejected or cancelled publication leaves the saved draft in place.
+- The reservation pins the linked repository and ownership epoch.
+- The Repository Cell commits the issue, the optional issue type and a separate
+  publication receipt in one transaction.
+- Replaying or cancelling the browser request first recovers that receipt.
+- A committed issue can be linked after source access changes. A fresh
+  publication needs live Project management and repository Write access.
+- Project archival, source unlinking, and changes that invalidate reserved
+  planning fields wait for the interrupted submission to settle.
+- A project can have four pending issue submissions.
+- After five minutes, a durable Organization Cell alarm recovers an existing
+  source receipt or fences an unstarted issue submission. It holds the reserved
+  request digest and repository UUID. It keeps no draft text or browser
+  credentials.
+- The alarm retries an unreachable source. It processes other due submissions
+  between attempts.
+
+Decisions:
+
+- Permanent actor/payload-bound decisions serialize execution, rejection and
+  cancellation.
+- Identical retries recover the original minimal result, even after source or
+  organization access changes.
+- A former organization member can cancel only their own submission.
+- A changed payload conflicts.
+- Source-access proof is not part of the submission digest. It never replaces
+  native organization authorization.
+- Failed domain changes roll back before a terminal decision commits.
+
+Limits and scope:
+
+- An organization holds at most 200 projects. A project links 20 repositories
+  and holds 5,000 items.
+- Lists seek 30 UUIDs. Item pages seek 50, with exact planning counts.
+- Definitions reuse validated repository project fields and workflows.
+- Shared saved views support layouts, planning-status and priority filters.
+- Source title and state predicates, custom templates and draft-to-source
+  conversion stay local to repository projects.
+- Workflow automation and personal or cross-organization project discovery are
+  separate features.
+
+The model follows
+[GitHub's project ownership and linked-work structure](https://docs.github.com/en/issues/planning-and-tracking-with-projects/learning-about-projects/about-projects)
+and [Linear's project overview and planning properties](https://linear.app/docs/projects).
+Native and HTTP tests live with both project owners. Browser interaction,
+recovery, theme and accessibility tests live in
+`tests/browser/project-workspaces.e2e.ts` and `tests/browser/projects.e2e.ts`
+under `packages/ui/`.
+
+### Project item revisions and history
+
+`cells/planning/` owns shared item revision tombstones and append-only history.
+Each project owner performs authorization and domain validation.
+
+- Fresh Cells initialize format 2.
+- Existing Cells need the private project preparation. Ordinary serving never
+  installs its DDL or reads an older format.
+- The private organization status command is `cells organization-projects-status
+--organization UUID --actor OWNER_UUID`. Status reports outdated, migrating
+  with copied count and revision, or ready.
+- Update all peers and the UI together.
+
+Revisions:
+
+- Item create uses revision zero. Edit, removal and draft conversion use the
+  item row's revision.
+- The native transaction advances both that item revision and the project
+  collection revision.
+- Two different items can change independently.
+- A stale edit of the same item returns a permanent `item_conflict` decision. It
+  contains only the project and item UUID and the current item revision.
+- Tombstones stop a delayed create or edit from resurrecting a removed item.
+- Definitions, links and planning properties keep project-version comparison.
+  Collection paging stays checked.
+- Stored submission receipts keep their original payload and decision.
+  Preparation does not rewrite them.
+
+History:
+
+- A successful project change appends the actor, target, time, collection
+  revision and previous and new planning values in the same domain transaction.
+- Field paths use JSON Pointer escaping. Each custom value has its own path.
+- Rejections, cancellations and identical replays append no changes.
+- Preparation seeds revision one for existing items. It does not fabricate past
+  actors or history.
+
+Bulk field edits:
+
+- Bulk field edits use the same item mutation inside one savepoint.
+- One conflict rolls back every item change, revision and history entry.
+- The outer Project submission transaction records the terminal result for exact
+  replay.
+- Organization Projects resolve the selected placement IDs to their stored
+  sources. They check current repository access before the write.
+- The browser records an inverse edit in the submission journal. It uses the
+  next item revisions for Undo.
+
+History API:
+
+- Both project APIs expose `/{project}/history`.
+- The default order is newest first. Use `before=REVISION` for older UI entries,
+  or `after=REVISION` for ascending worker consumption. A request cannot use
+  both.
+- Each page has ten entries and an exclusive next cursor.
+- Immutable entries stay stable during concurrent appends.
+- Reads still need current project authority, final membership checks and
+  independent source grants.
+- Public actors contain account IDs, recorded names and public profiles. They
+  never contain qualified authentication claims.
+- History shows the public account ID when an organization actor has no public
+  name.
+- Organization history redacts inaccessible source IDs and subjects. Planning
+  fields stay project-owned.
+- The browser History tab and same-item comparison reuse the shared shadcn
+  controls.
+
+## Preparation
+
+Upgrades that change a stored format need an explicit preparation step. This
+section explains the shared pattern once. The tables list every preparation.
+Short notes per preparation follow.
+
+### How preparation works
+
+- Fresh Cells initialize the current format. Only existing Cells need
+  preparation.
+- Update all serving peers, and the embedded UI where it changed, before
+  preparing. Mixed-version serving is unsupported.
+- Commands contact the running server's private mTLS management listener.
+- Prepare before reopening public traffic.
+- Serving never installs DDL, never prepares implicitly and never falls back to
+  an old reader.
+- Until preparation finishes, affected reads and writes fail closed. The notes
+  below name the error each preparation returns.
+- Work runs in small bounded frames. Each frame commits its progress in the same
+  transaction as its writes.
+- Interrupted preparation resumes from the persisted progress.
+- Canonical records, stored command replies and transport receipts keep their
+  formats unless a row below says otherwise.
+
+Admission: private initialization and preparation frames share the bounded
+application admission pool. Background Git indexing uses separate maintenance
+slots, so a long rebuild cannot prevent preparation of another Cell.
+Application saturation or shutdown rejects an operator frame before dispatch.
+Status reads stay available for diagnosis.
+
+Search rebuilds: `cells rebuild-search` explicitly installs or rebuilds the
+derived discussion schema from existing native records. It never recreates
+domain data.
+
+- Eight records per command bound the work.
+- Persisted generation, phase, cursor and version allow restart and resume.
+  They stop duplicate steps from advancing twice.
+- Indexed lists and fresh mutations return unavailable until preparation
+  finishes. Identical recorded command replays and detail reads stay available.
+- Readiness stays unavailable until every repository's index is ready.
+- Run preparation before admitting public traffic after upgrading an existing
+  native deployment.
+- Existing older indexes report `outdated` with their generation and format.
+  Unknown formats fail.
+- A new index generation invalidates cursors issued before it.
+
+### Preparation commands
+
+| Command | What it prepares | Format/version | Notes |
+|---|---|---|---|
+| `cells initialize-directory` | Directory schema | Directory format 2 | Run before exposing profiles or author-enriched responses. Repeating verifies the schema. See [Directory](#directory). |
+| `cells migrate-directory` | Directory format 1 data | Directory format 1 to 2 | Bounded transactions. Required before bootstrap can register accounts. |
+| `cells directory-status` | Status only | outdated, migrating, ready | Uses the shared `DirectoryState`. |
+| `cells bootstrap-organization` | A fresh Directory and Organization Cell | Organization schema 3 | See [Organization authority](#organization-authority). |
+| `cells prepare-organization-teams` | Team relations and membership incarnations | Frames of eight | Required before organization projects on older organizations. |
+| `cells prepare-organization-projects` | Organization project relations and item revisions | Item revision format 2, frames of 64 | Prepare teams first. |
+| `cells organization-projects-status --organization UUID --actor OWNER_UUID` | Status only | outdated, migrating, ready | Migrating reports copied count and revision. |
+| `cells prepare-projects` | Repository project and parent relations and item revisions | Item revision format 2, frames of 64 | |
+| `cells prepare-issue-state` | Issue lifecycle rows, plus issue state, bulk and pin decisions | Decision format 2, frames of eight | Private route `issue-state`. |
+| `cells prepare-pull-state` | Pull lifecycle rows, plus pull state and bulk decisions | Decision format 2, frames of eight | Private route `pull-state`. |
+| `cells prepare-review-state` | Empty review dismissal relation | Version zero | Private route `review-state`. |
+| `cells prepare-projection-state` | Git browse projection | Format 2, batches of 256 keys | Discards and repopulates the derived projection. |
+| `cells assignment-inventory`, `cells migrate-assignments`, then `cells rebuild-search` | Repository assignments | Assignment format 2 | Needs an operator mapping file. See [Assignment preparation](#assignment-preparation). |
+| `cells rebuild-search --owner OWNER --name REPO` | Derived discussion index | Formats 2 to 18 | See the next table. |
+
+Discussion index formats prepared by `cells rebuild-search`:
+
+| Format | Adds | Notes |
+|---|---|---|
+| 2 | Bounded milestone catalog and one assignment projection per discussion | Milestone titles rebuild eight at a time. |
+| 3 | One 32-byte qualified-author digest per discussion, with an indexed lookup | Rebuilds format-1/2 indexes. |
+| 5 | Assignee `name` and folded `name_key` | A format-4 index is rejected until prepared. |
+| 6 | Qualified reviewer projections | Reviewer, review-history and request-source phases. |
+| 7 | Commenter identity projections | Covers five canonical tables. |
+| 8 | Indexed text for comments, reviews, threads and replies | Retires the author-name column. |
+| 9 | Latest-review number and request key per reviewer row | Replaces the reviewer table. |
+| 10 | Ordered conversation reference index | The `conversation` phase. |
+| 11 | Per-PR outstanding-review-request counter | Counts do not establish merge eligibility. |
+| 12 | `discussion_index_pull_sources` for review status filters | |
+| 13 | Reverse index of closing references in PR descriptions | No closure events from history. |
+| 14 | Pending team review request rows | |
+| 15 | Sparse conversation lock projection | Format-14 indexes add only lock frames. |
+| 16 | Sparse issue type assignment index | Format-15 indexes copy only assignments. |
+| 17 | One commit check summary per commit with CI reports | Format-16 indexes backfill summaries. |
+| 18 | Search membership for active merge queue entries | Format-17 indexes backfill admissions. |
+
+Repository assignment format 2 and discussion index format 18 both require
+explicit preparation. Other canonical records keep their formats.
+
+### Preparation details
+
+**Issue lifecycle (`cells prepare-issue-state`).**
+`cells/repository/issues/lifecycle/` owns one canonical SQL row per issue, with
+a nullable close reason and time. Fresh Repository initialization creates it.
+For each existing repository, run:
+
+```sh
+"$SERVER" --config /secure/server.toml cells prepare-issue-state --owner OWNER --name REPO
+```
+
+- Private mTLS GET/POST `issue-state` status and preparation operations use
+  versioned frames of eight issue/activity steps.
+- Preparation keeps the exact issue record and immutable events.
+- It recovers close time only from matching historical activity. Missing
+  reasons stay unknown.
+- SQL rows and the persisted issue/activity cursor commit together. Replay and
+  restart resume the same frame.
+- Missing or partial metadata returns public 503 `schema_upgrade_required`.
+  Serving never installs DDL or guesses a missing row.
+- PR-only queries without reason predicates stay independent.
+- No discussion-index format change or rebuild is needed.
+
+After preparation:
+
+- State and reason changes, timestamps, milestone progress, typed activity,
+  search revision and command receipts share the native SDK transaction and
+  output gate.
+- Existing issue command input digests with no reason, and the original record
+  and outcome bytes, are kept for durable receipt replay.
+- HTTP renders a causal detail read after the commit.
+- Existing generic closure events stay immutable history. They continue to
+  represent current PR closure. New issue closures carry their reason.
+- Duplicate relationships are unfinished.
+- Combined comment and state actions use
+  [atomic discussion state actions](#atomic-discussion-state-actions).
+
+**Pull lifecycle (`cells prepare-pull-state`).**
+
+```sh
+"$SERVER" --config /secure/server.toml cells prepare-pull-state --owner OWNER --name REPO
+```
+
+- Private mTLS GET/POST `pull-state` uses the same independently versioned
+  status/frame contract as `issue-state`.
+- The shared lifecycle preparation owner advances at most eight subject/activity
+  steps per transaction.
+- Fresh repositories initialize both metadata relations.
+- Pull detail and list reads, and state and merge writers, fail with 503
+  `schema_upgrade_required` until preparation finishes.
+- `repository_pull_lifecycle` stores nullable close and merge-completion times.
+- Canonical pull records, original command payloads and outcomes, and immutable
+  events keep their formats.
+- Preparation uses the latest direct state transition only when it agrees with
+  canonical state. Missing or conflicting history stays null. Reservation and
+  last-edit times cannot prove completion.
+- SQL rows and the preparation cursor commit together. Native receipts replay
+  the original outcome.
+- Close, reopen and merge completion update lifecycle metadata in the same
+  native transaction as the canonical pull, milestone progress and activity.
+  Ordinary edits and exact merge retries keep it.
+- No search-index format change or rebuild is required. Update all peers and
+  embedded UI together.
+
+**Discussion decisions (both lifecycle commands).** Issue preparation covers
+issue state, bulk and pin ledgers. Pull preparation covers pull state and the
+shared bulk ledger.
+
+- Historical successful state, bulk and pin submissions convert to decision
+  format 2 in bounded, restartable eight-record frames.
+- Digests, keys and canonical result references stay identical. No
+  discussion-index rebuild is required.
+- Ordinary mutations for an unprepared kind return unavailable until
+  preparation completes. Ordinary reads stay available.
+- Historical decoding exists only in `submissions/preparation/`.
+- Corrupt input aborts the current frame, including its progress.
+- Rejections from before each feature's decision ledger were never permanently
+  recorded and cannot be reconstructed.
+- Drain requests, then update private peers and bundled UI together. Reload
+  existing browser sessions, then prepare before resuming affected actions.
+- Older transport receipts keep their original bytes and 24-hour expiry. They
+  are not rewritten.
+- Fresh repositories initialize all four kinds ready. Existing state format-2
+  records need no rewrite.
+
+**Review dismissals (`cells prepare-review-state`).**
+
+```sh
+"$SERVER" --config /secure/server.toml cells prepare-review-state --owner OWNER --name REPO
+```
+
+- Fresh repository initialization creates `repository_pull_review_dismissals`
+  and its format marker.
+- Existing repositories use the private mTLS GET/POST `review-state` route and
+  version-zero preparation. Repeating it is a no-op.
+- It installs an empty canonical relation, not a derived index or historical
+  reader.
+- Review details, conversation review entries and reviewer summaries fail with
+  503 `schema_upgrade_required` until preparation completes.
+- Other canonical review records, existing receipt bytes and the discussion
+  index stay intact.
+- Deploy all serving peers and embedded UI together before reopening traffic.
+- Dismissal, exact-decision removal, review and PR version changes, immutable
+  activity and the permanent recovery ledger share one native transaction and
+  SDK output gate.
+- SQL stores the complete reason under the existing body limit. Detail and
+  conversation pages count it in their byte budget before admitting an entry,
+  so large reasons stay paged and complete.
+- Current catalog grants still supply capabilities. This does not implement
+  native cross-Cell grant fencing or new team restrictions.
+
+**Git browse projection (`cells prepare-projection-state`).** Update all peers,
+then prepare each existing repository:
+
+```sh
+crab-server --config server.toml cells prepare-projection-state --owner OWNER --name NAME
+```
+
+- Private `GET /internal/repositories/{owner}/{name}/projection-state` exposes
+  outdated, migrating or ready.
+- POST advances the matching version by one batch of at most 256 full primary
+  keys per transaction.
+- A table is dropped only after its final batch leaves it empty. DROP on a
+  populated table would run an unbounded implicit DELETE.
+- Table progress and the independent frame revision survive process loss.
+- This rebuild discards the previous Git browse projection. Ordinary background
+  ingestion repopulates it from authenticated object storage.
+- Git objects and refs, projects, issues, submissions and history are not
+  migrated or removed.
+- Ordinary requests never install this schema.
+- Preparation can resume after process loss. It does not qualify a
+  mixed-version fleet.
+- Until preparation and rebuilding finish, derived browse consumers can report
+  that preparation or indexing is required.
+- Per-Cell management diagnostics include both project and projection
+  preparation state.
+
+**Organization teams (`cells prepare-organization-teams`).**
 
 ```sh
 crab-server --config server.toml cells prepare-organization-teams \
   --organization ORGANIZATION_UUID --actor CURRENT_OWNER_ACTOR_UUID
 ```
 
-Preparation installs the feature relations and indexes membership incarnations
-in frames of eight. Progress is versioned, restartable and transactionally rolled
-back on failure. Existing membership versions, organization metadata and old
-receipts are preserved. Serving never installs upgrade DDL. Fresh organization
-member changes and invitation acceptance fail closed until preparation completes;
-ordinary organization reads and invitation declines remain available.
-
-All current organization members see visible (`closed`) teams. Secret teams are
-visible only to their current direct members and organization owners. Owners and
-current team maintainers edit metadata and direct memberships or delete a leaf
-team. Only organization owners can delete a subtree. Members may create teams
-by default; owners can restrict creation
-to owners. Creation makes its actor a maintainer. Leaving/rejoining the organization
-advances a membership incarnation; old team edges cannot become grants again.
-Role changes retain the same incarnation. Team deletion preserves tombstones and
-submissions; name reuse creates a new UUID without inherited membership.
-
-Public `/api/organizations/{id}/teams` reads searchable, bounded native pages.
-`/{team}` reads a team, `/{team}/members` its current roster,
-`/{team}/candidates` the paginated current organization roster for managers, and
-`/{team}/members/{actor}` a manager's versioned membership read. `/policy` is
-owner-only. Cursors bind organization, revision, query/collection and team;
-team-list cursors contain a UUID rather than a potentially private team name.
-Directory enrichment rechecks current team access and the same native revision
-before exposing associations. Candidate pages currently have pagination, without
-username autocomplete.
-
-POST `/teams/commands` accepts `{request_id, command}` with tagged commands for
-team metadata, membership, hierarchy, review routing, and policy. POST `/teams/cancel`
-accepts the identical body. The native transaction serializes execution and
-cancellation against one permanent actor/digest ledger. Cancellation recovers an
-applied write or durably fences an unapplied one; a late original cannot execute.
-Terminal domain rejections are permanent too: freeing a name or enrolling a
-candidate cannot make a delayed rejected request execute. Their guards run before
-any domain write; the terminal decision commits without changing team data or
-audit. Only matching minimal terminal decisions recover after revocation. A current or
-historical organization member may fence their own fresh submission; outsiders
-cannot allocate cancellation records. Changed payloads/accounts conflict.
-
-Browser submission ownership stays above route and organization loading, bound
-to the original account, organization, UUID and payload. Unproven denials and lost
-responses retain that intent; only a validated acknowledgement or canonical
-rejection releases it. Reload/closing warns while an intent is uncertain. A
-conflicted settings draft survives refresh until saved metadata is reviewed.
-The UI uses shadcn components and existing Geist/Vercel tokens.
-
-Repository administrators and organization owners can bind explicit aliases
-for closed teams. The private Organization mention read checks sender access,
-team visibility, and current membership epochs.
-
-Repository team grants are catalog-owned alongside the organization binding.
-The native owner read checks live team UUIDs and current organization membership
-epochs. This lets HTTP replicas query one authority for current membership even
-when the team's owner is on another node. The read performs no schema changes.
-Visible parent teams extend repository grants to current descendant members.
-Direct team membership governs administration and approval of proposed moves.
-Team-backed review requests use the current grants and membership epochs.
-Atomic ordering between team removals and repository publication remains
-separate work.
-
-## Repository collaboration
-
-Discussion writes store newly added mentions, review requests, and assignments
-in a durable Repository outbox alongside the source activity. Assignments use
-stable Directory actor IDs from the committed change. The server drains each
-bounded page after commit, applies current repository grants, and pages current
-closed-team members for team mentions.
-Deduplicated delivery writes to private, bounded Directory inboxes before
-acknowledging the Repository event. Separate bounded retention protects
-explicit grants from being displaced by pending SSO group notices. The
-Directory retains 100 conversations per collection. It folds existing event
-rows per repository and typed subject, selecting the latest contribution and
-strongest reason before applying pagination. A replay of the current activity
-preserves read state across both collections. Single and bulk triage share one
-Directory mutation. It compares every selected activity and rolls back the
-whole batch on a stale row. Bulk retries use an account-scoped native receipt
-with the exact submission payload. Saved and Done
-records use per-account documents keyed by conversation plus activity-order
-indexes for each view. The indexes, recent read flags, and triage document
-update in the same native transaction. Completed rows stay out of the recent inbox. The
-Done view covers 90 days. A bounded Directory sweep removes expired completion
-indexes. Unsaved completions and their recent copies are replaced by a compact
-activity cutoff that suppresses delayed delivery in either access channel.
-Saved rows retain their filing state beyond recent retention. A newer
-delivery reopens it while preserving any bookmark. The inbox walks private
-archive pages and emits cursors from visible rows after account, grant, and mute
-checks. These native document records require no SQL preparation. Drain and
-upgrade peers together for the notification query and mutation contract.
-
-When email is enabled, Directory creates the email job in the inbox
-delivery transaction. Changes to the same activity or its access channel do
-not create more jobs. Each job retains the account's opt-in version. A
-changed sign-in address, opt-out, or revocation suppresses pending delivery.
-The worker claims a durable 60-second lease and checks current account and
-repository authority before sending. An interrupted worker can retry using
-the same provider idempotency key for the recipient and activity. Claims,
-retry times, and terminal receipts are native documents. They expire within
-23 hours of the activity, inside Resend's
-[24-hour idempotency window](https://resend.com/docs/dashboard/emails/idempotency-keys).
-
-Repository watch preferences are private native documents keyed by a digest
-of the actor's issuer and subject. A sparse index tracks actors watching
-issues or pull requests. Each
-category has its own activation activity number so a new watch skips activity
-already committed and a category that stays enabled keeps its place.
-The watched-repositories view reads those same documents in bounded windows
-of the authorized catalog and refreshes access before returning results.
-Its continuation names a repository in the rechecked window. Owner-wide
-unwatch reuses the same versioned setter per selected Repository Cell. Each
-repository reports its own outcome and a retry preserves later watch settings.
-Release watching uses a separate sparse index and a publication sequence.
-Finalizing Git-backed release publication records that sequence and enqueues
-the notification in the same Repository transaction. The worker checks the
-current published generation, skips the publisher, and uses the same paged
-Directory delivery and access rules as discussion watches. A withdrawn,
-deleted, or superseded publication ends its pending delivery. Inbox reads
-resolve live published titles and bind the release number in the link.
-Watch delivery scans at most 32 index keys per event per sweep and commits
-the exclusive cursor after Directory accepts the page. Replayed
-acknowledgements cannot move the cursor backwards. Delivery checks current
-roster and mute state. Inbox reads check current account, repository grant,
-and mute state before revealing existing notices. Issue and pull request
-overrides use typed subject addresses. The subscriptions view walks canonical
-issue and pull request keys and probes the account's current thread preference
-in the same Repository transaction. Each native read examines at most 32
-discussions. New follows store the activation reason and time alongside the
-preference and update a private chronological index in the same transaction.
-Automatic follows use the committed activity time. Changes between active
-follow modes preserve the origin, and ending a follow removes its index row.
-Existing follows keep their unknown origin and require no index preparation.
-Bulk unsubscribe
-groups changes by Repository Cell, runs each captured version through the
-canonical setter, and leaves earlier inbox activity in place. The watcher
-read merges bounded pages
-from the repository and subject indexes, applies the private override to the
-committed event, and emits each eligible actor once. The discussion sidebar
-updates future activity delivery. Inbox unsubscribe verifies the observed
-Directory activity and commits the preference and dismissal together in the
-Repository Cell. The inbox and its unread badge evaluate both from that owner.
-Saved and Done retain their own filing state. The Directory carries the most
-recent mention or review request separately from the strongest display reason
-so late ordinary delivery cannot reopen a dismissal. Replaying a dismissal
-preserves later follows. A participating actor follows
-the discussion in the same transaction that appends the activity. This
-increments the private preference version and uses the exact activity
-sequence as the cutoff. The outbox resolves qualified watchers to Directory
-accounts after checking repository access. Direct activity uses the same
-repository mute rules.
-
-A new mention or assignment stores an enrollment source with the committed
-activity and indexes the pending source under its typed discussion. Workers
-deliver the direct notice and apply the follow before acknowledging the
-source. Later watch pages wait for earlier sources on their own discussion.
-A reserved share of the outbox page lets the source advance even if watch
-delivery is waiting. Enrollment uses the existing Directory event identity
-for delivery and the source activity number for preference ordering. A newer
-manual choice wins and replay keeps the existing Directory read state.
-
-Discussion author enrichment uses the bounded native `LookupActors` read (Directory
-operation 6). It resolves qualified private keys into public UUID/handle/name
-summaries in one snapshot, with no repository record or schema change. Directory
-identity validation counts Unicode scalar values, matching SQLite length bounds
-and valid stored repository identities. Handlers recheck durable membership after
-the separate Directory read; profiles never act as grants. Counts/cursors keep
-their repository snapshot. Prepare Directory before enabling this DTO contract
-and update peers together; unsupported operations have no fallback reader.
-
-Reviewer selection also uses Directory account UUIDs. The HTTP member roster
-binds them back to current qualified repository members and emits only public
-candidates. Native request records remain qualified and retain their existing
-keys, versions and replay semantics. HTTP and native mutations now both require
-triage/write authority; authorship alone is insufficient. Deploy serving peers
-and the bundled UI together. These public DTO and permission changes need no
-schema, assignment or discussion-index rebuild. Read access still permits review
-submission. Public profile attribution does not grant management authority.
-Review HTTP writes now require the inspected `commit_oid`; fresh writes verify
-the live head, while retries use the existing native immutable submission
-ledger. This adds no native field or schema change. Deploy the API and bundled
-UI together; old HTTP payloads have no fallback decoder.
-
-Team requests store stable team UUIDs and latest state in a bounded document per
-PR. The reviewer snapshot includes this document at the same version as the
-individual requests. The HTTP authority resolves current catalog grants and the
-Organization roster. The repository mutation atomically records the request,
-activity and qualified inbox deliveries. Both review submission paths pass
-current team memberships into the transaction. Submission replay precedes
-fulfillment so it cannot clear a later request. Team visibility gates names in
-the public response. Deploy peers and the UI together for these operations and
-activity kinds. No additional SQL schema preparation is required.
-
-The branch protection codec retains existing settings and provider-only records.
-Enabling required code owner reviews writes a new versioned record containing
-the code-owner flag per rule. Upgrade serving peers before enabling the flag.
-The merge service resolves the exact base policy and compares the pinned refs
-again at publication. Team ownership reads check the live team's visibility
-and approval membership epochs in one Organization Cell snapshot. The new rule
-requires no SQL preparation.
-
-Enabling **Allow deletions** on an exact branch protection rule writes record
-format 108. Upgrade serving peers before enabling it. Earlier records keep
-deletion blocked for protected branches. The settings mutation leases affected
-refs when effective deletion permission changes. No SQL preparation is required.
-
-Fresh ready PR creation and transitions out of draft share the base-comparison
-owner resolver. The application passes qualified accounts and stable team UUIDs
-to the native command. Requests, activity and deduplicated inbox deliveries
-commit with creation or the readiness change. Derived ownership stays outside
-the creation intent digest. Replay returns the committed PR before writing
-requests. The existing user request record and the team request history retain
-manual cancellation across later readiness changes. No preparation is needed.
-
-The Author list menu composes Directory handle completion with native query
-navigation. Directory read 8 returns a bounded `items`/`truncated` result, using
-21 indexed matches to distinguish exactly 20 from an incomplete result. Update
-native peers together for this output change; there is no old-array reader.
-Public menu records contain only actor summaries and query destinations. Catalog
-grants are rechecked after the Directory read. No canonical schema or derived
-index change is required.
-
-`cells/schema.sql` owns canonical repository domain tables;
-`cells/repository/search/index/schema.sql` owns the derived discussion index. Initialization
-creates it directly, including replay receipts; no historical DDL upgrade chain
-or lazy table creation runs during serving. Explicit repository
-initialization creates both schemas for an empty cell. Existing native cells
-prepare the derived index through the private management command described below. Serving a
-catalog-ready repository without that schema fails rather than recreating an
-empty collaboration database. The initializer requires object durability, drains
-its native node, and waits for its temporary node lease to expire before marking
-the catalog ready.
-
-Cellar objects live below `storage.url/.crab/cellar/`. Crab's Azure URL shape is
-`az://ACCOUNT/CONTAINER/PREFIX`; the adapter passes the account separately to
-Cellar. S3 endpoint precedence follows `crab-storage`. Cellar 0.1.2 requires
-path-style S3 for explicit endpoints and virtual-hosted S3 otherwise; contradictory
-addressing settings fail configuration. Azure authentication remains subject to
-Cellar 0.1.2's supported credential families and public-cloud restrictions.
-
-Label choices read the existing canonical SQL catalog and validate its records;
-they do not introduce a second label store or a new index format. Native query
-destinations share the parser and global-conjunction rules with milestone and
-state navigation. Definitions, assignments, counts and cursors continue to use
-the existing native transaction and revision contracts. Prepared format-2
-repositories need no additional rebuild for the label menu.
-
-## Cross-repository issue transfer
-
-An issue transfer spans two Repository Cells. The source capture reads the
-open issue, active label names, milestone title and due date, issue type,
-conversation lock, and bounded pages of original comments and activity. The
-capture binds the source UUID, issue number, issue version, repository
-revision, and issue type version. A change to the captured discussion stops
-the old continuation. The lock retains its stored deadline so a clock change
-alone does not change the captured bytes.
-
-The destination stages frames in private SQL, with the progress document
-updated in the same Cell transaction. The transfer UUID binds the source and
-qualified initiator. Progress carries an ordered digest of the staged frames
-bound to their destination. An identical retry returns the latest progress.
-Conflicting bytes and out-of-order frames cannot advance the transfer. Staging
-allocates no issue number and contributes no rows to the destination's issue
-lists, discussion index, or inbox.
-
-The destination reserves a number after all frames are staged, and the
-reservation leaves issue lists unchanged. The source rechecks the capture
-version and commits its move record with removal of the issue and its search
-projections. It arms a durable recovery alarm in the same transaction. The
-alarm re-arms before contacting the destination and acknowledges the move only
-after the destination's publication crosses the Cell output gate. The
-destination publishes the reserved number from that decision and replays the
-same result after a lost reply. Issue text, author, dates,
-comment numbers, moderation, and the conversation lock are restored in the
-target Cell. Labels match by name, and a milestone matches by title and due
-date. Historical events with source-local references remain in their source
-frames to avoid resolving their numbers in the destination repository.
-
-Reaction frames page through the issue and comment ledgers in key order. They
-retain opaque actor membership keys, derive destination counts, and compare
-those counts with the source snapshot. Publication keeps a viewer's ability to
-remove an existing reaction after the issue moves.
-
-Activity frames include retained issue and comment edits within the frame
-byte budget. The destination remaps revisions to the imported activity
-numbers and preserves redactions and gaps in edit history. Only retained
-text contributes attachment manifests. Publication removes edit text from
-staging and keeps the original frame digest for exact replay.
-
-Issue bodies and comments carry manifests for linked published attachments in
-the source repository. The receiver reserves the transfer-specific attachment
-IDs before the worker writes their bytes. A staged frame advances only with a
-trusted storage receipt matching the size-checked copies' SHA-256 digests.
-Destination records stay private until publication rewrites Markdown link
-destinations and commits them with the issue. Shared attachments reuse the same
-destination ID.
-Code examples, link titles, and external links retain their original text.
-
-Development branch links store the target repository UUID and full ref in the
-issue's Repository Cell. The issue header captures the bounded link list and
-its version. Publication installs both with the destination issue, and source
-retirement removes the old record. Changing links advances the repository
-revision, so an issue transfer cannot retire a stale snapshot of those links.
-HTTP readers check current repository grants before returning target identity
-or ref data. Existing transfer headers and issues require no new preparation.
-
-Creating a development branch reserves one link slot and a payload-bound
-request in the issue's Repository Cell before starting the Git ref update.
-The destination uses an absent-ref precondition, the exact starting commit,
-and a Git plan ID derived from the source repository and request UUID.
-The publication gate rechecks both grants and the reserved request.
-The issue may move once that request settles. A proven Git receipt finishes
-the link in the same Cell mutation that records the result. An existing branch
-at the same commit is insufficient evidence. Recovery checks bounded due
-requests. It releases unattempted expired requests under the Git plan lease
-and retains attempted requests while the outcome is ambiguous.
-Update serving peers and UI together before enabling issue branch creation.
-
-The issue Cell indexes development links by head repository UUID and full ref.
-The pull-creation transaction uses that index to replace eligible branches
-with normal linked-issue records when the pull request lives in the same Cell.
-Earlier links are indexed in bounded, resumable batches before acquiring
-the comparison leases. A pending branch creation can remember the first pull
-request that opens from it. Its exact Git receipt must be proven before the
-branch can promote. Merge publication checks those receipts before capturing
-the default-branch closure set, so an unacknowledged branch creation can
-still close its issue on time.
-
-For cross-repository promotion, the Organization Cell indexes issue origins
-by the exact head repository and ref. Branch writes register candidates before
-they become eligible. A bounded background pass indexes earlier links. Pull
-creation captures readable candidates under the comparison and organization
-leases. The PR write stores those issue origins and observed branch versions
-in its own transaction. Delivery saves the link in both directions, then
-removes the captured branch from the issue. A newer issue branch revision or
-an explicit unlink takes precedence. The background worker and merge
-publication retry pending promotions.
-
-Explicit cross-repository issue and pull request links live in the shared
-Organization Cell. One transaction updates the versioned relationship and
-both bounded indexes. Removing a relationship retains its version so a stale
-request cannot recreate it. The issue points to its stable origin from the
-transfer header. The reverse view follows committed issue moves and checks
-current repository grants before exposing the destination. The owning
-organization's policy lease serializes edits with issue retirement and
-repository ownership changes.
-
-Default-branch publication captures qualified commit references and eligible
-cross-repository PR links with the publishing account's current issue Write
-grants. The commit-closure outbox records stable issue origins and observed
-state versions under the exact Git plan. Commit-driven closures also record
-the source repository and commit. Delivery follows committed issue moves and
-uses a native version check before closing the issue. A late retry therefore
-preserves a newer close or reopen. Recovery verifies the same Git receipt and
-reacquires the owning organization's policy lease before applying the saved
-closure. Activity readers need an independent grant on the source repository
-to receive the commit link.
-
-Qualified description references enqueue their reverse-index update in the
-pull write transaction. The Organization Cell replaces the previous targets
-under the pull version and the Repository Cell acknowledges only that
-observed version. Maintenance backfills older descriptions in bounded
-batches and retries interrupted updates. An issue-side read treats the
-reverse index as candidates and verifies each source pull against its live
-description and default branch or its exact published reference set.
-
-Repository ownership acceptance and the operator's initial organization
-assignment check for incoming issue reservations under the existing policy
-lease. Publication clears the reservation in the same transaction that
-installs the issue. This keeps a reserved issue from crossing an ownership
-change while recovery is pending.
-
-The destination gives staged work a rolling idle deadline. When a prepared
-transfer expires, it asks the source to record a cancellation for that exact
-reservation. A source that already committed instead reports its publication
-decision and retains its recovery obligation. A cancelled transfer releases
-the ownership fence, keeps a compact replay decision, and prunes one private
-frame at a time. The attachment sweeper removes only destination objects sealed
-by that cancellation, after the active-copy grace period.
-
-The issue detail route follows durable move decisions to the current issue.
-Each Repository Cell reads the live issue and its move decision in one snapshot.
-The route rechecks the original and every traversed repository grant before
-disclosing the final published location. The browser retains the comment anchor
-from the original URL.
-
-The browser HTTP workflow checks both repository grants and the shared owner.
-It reserves and verifies attachment copies before preparing. Preparation
-previews publication and its search projections in a rolled-back transaction.
-Approval and retirement run under the policy leases used for repository
-ownership changes. The source refuses captures with repository-local
-relationships that require a different publication format. Organization
-Project placements follow the durable source address across moves.
-
-## Reviewer search preparation
-
-Discussion index format 6 adds qualified reviewer projections. Each PR/identity
-row records whether a review was submitted and whether a direct request remains
-pending. The canonical review/request commands update that row in their native
-transaction, after permanent submission replay checks. A commented review counts
-as review participation and fulfills a pending request. Cancelling a request
-preserves submitted participation, and retrying an old review cannot fulfill a
-newer request. Reviewer rows reference canonical PRs rather than disposable index
-documents, so ordinary text/label projection refreshes retain relationships.
-
-Explicit rebuild adds bounded reviewer clearing, SQL review-history paging, and
-KV request-source paging. SQL paging [seeks by the composite primary key](https://www.sqlite.org/rowvalue.html#scrolling_window_queries).
-A separate typed source cursor persists the composite
-review key or exclusive KV bound. Both phases process at most eight source records
-per transaction; unrelated pull metadata also advances the request cursor. Reads
-remain unavailable until all sources complete. Domain records, versions, request
-history, receipts and public submission mappings are unchanged. Older indexes
-require `cells rebuild-search`. Fresh repositories initialize the current index format.
-
-Native list output adds `review_requested_from_me`. Author, reviewer and commenter
-names now share one ordered `people` binding collection, one Directory snapshot,
-digest encoding and validation. Public HTTP cannot supply bindings.
-Update peers together; there is no old list-shape reader or source-scan fallback.
-Review-status predicates are described below.
-
-## Duplicate discussion marks
-
-A new top-level comment can install a typed duplicate mark with its
-contribution and activity in one Repository transaction. The mark binds
-the original event number. Undo retains its tombstone, and submitting a
-recorded comment again replays its receipt before looking at its text or
-current Write authority. Both issue and PR writers share the same parser
-and bounded chain check. Update serving peers together before recording
-the new activity variants. Existing discussions need no preparation.
-
-## Issue dependencies
-
-The Repository Cell records the issue pair, version tombstone, and both active
-direction indexes under `collaboration/v1/issue-dependencies/`. Validation and
-both indexes commit with one activity event indexed into both conversations.
-Each mutation walks a bounded set of existing edges before adding a blocker.
-List reads join current issue state and titles. Issue and Project reads derive
-blocked state from the active blocker prefix and current issue rows in the same
-snapshot. A close or reopen requires no updates to dependent issues or project
-items. Existing repositories need no dependency preparation. Update serving
-peers together before enabling the new reads and writes.
-
-## Discussion edit history
-
-Edit history records the previous body with the native edit event. Inline
-thread edits also capture the previous suggestion. This write, the canonical
-edit, and its receipt share the Repository Cell transaction. Metadata and text
-live in separate bounded documents, so listing headers does not read the
-text and control-heavy Markdown fits the document budget. The original
-captured version and the last 99 intermediate versions are retained.
-
-Revision removal deletes its text keys while keeping an attributed tombstone.
-The next retained revision supplies the after panel only when its predecessor
-matches the selected edit. Removed and pruned versions therefore remain
-unavailable through adjacent comparisons. This change requires no schema
-preparation or backfill. Upgrade serving peers together before processing
-edits so every writer records history.
-
-## Conversation lock search preparation
-
-Discussion index format 15 adds a sparse projection of the canonical issue and
-PR lock records. Update serving peers together and run the existing
-`cells rebuild-search --owner OWNER --name REPO` command. Ready format-14
-indexes install the new table and copy lock records in bounded issue and pull
-frames, retaining their other projections and revision. Repositories on
-earlier formats use the full existing rebuild before the lock frames. A new
-generation invalidates old cursors and interrupted preparation resumes against
-the recorded phase and position.
-
-Lock writes publish their state, index row, and activity in one Repository
-Cell transaction. Posting and search evaluate expiry from the Cell clock. There
-is no background expiry write. Lock-filtered cursors expire at the earliest
-future lock deadline and bind the repository archive state.
-
-### Issue type search preparation
-
-Discussion index format 16 adds a sparse index of issue type assignments.
-Update serving peers together and run
-`cells rebuild-search --owner OWNER --name REPO` on existing repositories.
-For ready format-15 indexes, this copies only existing assignments in bounded
-batches and retains the text and other metadata indexes. Older indexes follow
-their existing preparation paths. The server serves indexed traffic after
-preparation reaches the ready state. A new generation invalidates old cursors.
-
-Assignment writes update the filter index and the search revision in the same
-Repository Cell transaction. Filtered requests bind enabled type IDs from the
-organization, the definition version, and the repository's ownership epoch.
-
-### Commit check summary preparation
-
-Discussion index format 17 adds one summary per commit with CI reports. Update
-serving peers together and run `cells rebuild-search --owner OWNER --name REPO`
-on existing repositories. A ready format-16 repository keeps its discussion
-rows and backfills summaries in bounded commit batches. CI reports can still
-commit while the backfill runs. Fresh reports and their summary commit together,
-including reports whose commit sorts before the backfill cursor.
-The summary revision advances when totals change and binds check-status search
-continuations to their CI results.
-
-### Merge queue search preparation
-
-Discussion index format 18 adds search membership for active merge queue
-entries. Update serving peers together and run `cells rebuild-search --owner
-OWNER --name REPO` on existing repositories. A ready format-17 repository keeps
-its existing projections and backfills live queue admissions in bounded
-batches. Queue membership and the discussion search revision change in the
-same Repository Cell transaction as entry or removal. The new index generation
-invalidates continuations issued before preparation.
-
-## Team review search preparation
-
-Discussion index format 14 adds pending team request rows to each PR search
-document. Rebuild with `cells rebuild-search` on existing repositories before
-serving the new format. The existing bounded PR phase reads current request
-records and reconstructs membership-independent rows. Request creation,
-cancellation, and fulfillment refresh the projection within the same native
-transaction. The HTTP layer resolves visible teams and active membership
-before filtering. Those bindings participate in the cursor digest and are
-checked again before the response returns.
-
-## Reviewer status preparation
-
-Discussion index format 9 adds a latest-review number and optional canonical
-request key to each qualified reviewer row. Fresh review creation and request
-changes update these references in their native transaction, after replay
-checks. The latest decisive review remains in the canonical decision table;
-comments do not overwrite it. Private read 252 returns bounded participant pages,
-including uninvited commenters, with point joins to their canonical sources.
-The retired request-only read 251 is removed. Deploy matching native peers and UI.
-
-Run `cells rebuild-search` on existing repositories. The existing reviewer clear
-phase removes eight rows per frame, then replaces the empty derived table with
-the new constrained shape. This avoids the full-table constraint validation of
-ALTER ADD COLUMN. Review and request phases rebuild eight source records at a
-time, preserving canonical records, source IDs, versions, and receipts. Reads
-and new writes fail closed until preparation completes. Interrupted frames use
-the existing generation/version cursor. No serving-time rebuild or old reader
-is supplied.
-
-## Conversation preparation
-
-Discussion index format 11 adds a per-PR outstanding-review-request counter.
-Reviewer projection insert/update/delete triggers maintain it in the source
-transaction. Lists combine its indexed point read with bounded canonical review
-decisions and current-head status/check catalogs; they never scan the participant
-history. Existing Cells require explicit `cells rebuild-search`. Bounded clearing
-removes each pull's aggregate before its reviewer rows and replays canonical
-sources; PR records and original reviews/requests remain unchanged. Native tests
-cover format-10 preparation, repeated rebuild and request fulfillment/cancellation.
-The API captures selected refs once, verifies PR versions in the native summary
-read and reports a missing head explicitly. Merged PRs retain their recorded
-source head after deletion. These counts do not establish merge eligibility.
-
-Discussion index format 10 adds an ordered reference index over canonical issue
-comments, PR comments, submitted reviews, and compact activity. Contributions
-are one editable card; their immutable activity snapshots and the opening event
-do not duplicate cards or the root description. Inline thread/reply events remain
-compact links. Relationship events retain the same identity in both subjects.
-New contributions and lifecycle events project in their native transaction.
-Canonical bodies and timestamps remain unchanged; order uses creation time,
-source kind and number, including historical clock rollback.
-
-Run `cells rebuild-search` on existing repositories before indexed traffic.
-The `conversation` phase clears and scans at most eight references per frame,
-with durable source/composite-key cursors. It includes historical SQL comments
-that predate activity collection. Restart resumes preparation; missing/building
-indexes fail closed. No implicit schema installation or alternate reader runs
-while serving. Canonical records, versions, public submissions and receipts need
-no conversion. Drain and upgrade peers together for the new native read and
-public activity actor DTO; cursors bind subject and index generation. A rebuild
-invalidates earlier conversation cursors.
-
-## Commenter search preparation
-
-Discussion index format 7 adds one qualified-identity projection per conversation
-comment, submitted review, inline thread or reply. Empty-body approvals count as
-submitted participation; opening a discussion or requesting a review alone does
-not. Canonical commands project only after submission replay, in their native
-transaction. Source keys distinguish equal child numbers across issues, PRs,
-threads and contribution types. Canonical deletion triggers remove only that
-source, including thread/reply and discussion cascades. Projection rows survive
-ordinary discussion document replacement.
-
-Run `cells rebuild-search` before indexed traffic on existing repositories.
-Clearing and source scanning each process at most eight records per transaction.
-A persisted source/composite-key cursor resumes across all five canonical tables;
-the final phase completes only after every source. No canonical records,
-versions, assignment formats or public submission records change. Upgrade and
-drain all peers together for the unified private people-binding input; there is
-no old-input decoder or serving-time scan. `commenter:username` and `commenter:@me`
-use current qualified identities and public username completion. Mentions,
-`involves` still needs its mention relationship model.
-
-## Discussion text search preparation
-
-Discussion index format 8 adds indexed text for conversation comments, submitted
-reviews, inline threads and replies. Text rows reference their contribution
-identity through a composite foreign key, so canonical source deletion cascades
-through both projections. INSERT/UPDATE/DELETE triggers enqueue text IDs; native
-flush deletes old FTS tokens and inserts the current body in the same domain
-transaction. No virtual-table writes run from untrusted SQLite triggers. Fresh
-writes process one contribution, rebuilding processes eight, and dirty-ID fanout
-is capped at 128 per normal mutation. Overflow rolls the whole mutation back.
-
-Default text searches cover title, body and comments. Recorded author names are
-no longer indexed as free text; use `author:` for identity search. The `in:`
-qualifier selects title, body, comments, or comma-separated combinations. Repeated
-selectors in one conjunction combine; an explicitly scoped inner group overrides
-its enclosing text fields. Field scopes survive facet and state navigation.
-Negate text terms to exclude words; negated field directives are rejected.
-
-Run `cells rebuild-search` before serving existing indexes. Header clearing uses
-its existing eight-document frames; a separate preparation frame recreates the
-empty header/FTS tables without the retired author-name column. Contribution
-clearing and rebuilding use the same bounded source cursor as format 7 and flush
-FTS in each frame. All canonical data and public submissions retain their formats.
-Both FTS indexes pass integrity checks before readiness. Upgrade and drain peers
-together; indexed traffic remains unavailable until preparation finishes.
-
-## Assignee search preparation
-
-Discussion index format 5 adds `name` and folded `name_key` to its assignment
-projection. Explicit rebuild begins with constant-default column additions;
-[SQLite stores those defaults without rewriting existing rows](https://sqlite.org/lang_altertable.html#alter_table_add_column). Existing bounded
-clear/reprojection phases fill snapshots before indexed serving resumes. A
-format-4 index is rejected until preparation, with no serving fallback or
-canonical record conversion. Interrupted rebuilds resume through the same CLI.
-
-Native list inputs add ordered public-name/account-ID bindings; list output adds
-`assigned_to_me`. Repository read 263 returns up to 20 unique historical actor
-snapshots plus truncation. Private peer applications must deploy together.
-HTTP resolves public handles and the current qualified account through Directory
-reads 7/12, then native SQL applies IDs. Literal `actor/UUID` and wildcard terms
-need no Directory binding. Counts/cursors include resolved IDs; names grant no
-authority. Menu presentation merges current members and optional public profiles,
-then rechecks durable repository membership. Canonical assignment format 2 and
-Directory format 2 are unchanged.
-
-## Assignment preparation
-
-Repository assignment format 2 stores stable Directory account IDs with explicit
-display-name snapshots. Public responses expose `id`, `name`, and an optional
-public `profile`; HTTP edits accept `assignee_ids`. Candidate resolution registers
-missing qualified accounts without inventing profiles or granting access.
-Historical assignees retain their snapshots after membership removal, and chosen
-public profiles supply current names and stable profile links. Empty selections
-need no Directory read. Nonempty selections and assignment choices require the
-explicitly prepared Directory.
+- Preparation installs the feature relations. It indexes membership
+  incarnations in frames of eight.
+- Progress is versioned and restartable. A failure rolls back transactionally.
+- Existing membership versions, organization metadata and old receipts are kept.
+- Serving never installs upgrade DDL.
+- Fresh organization member changes and invitation acceptance fail closed until
+  preparation completes. Ordinary organization reads and invitation declines
+  stay available.
+
+**Organization projects (`cells prepare-organization-projects`).**
+
+```sh
+crab-server --config server.toml cells prepare-organization-projects \
+  --organization ORGANIZATION_UUID --actor CURRENT_OWNER_ACTOR_UUID
+```
+
+- Organizations that predate team authority must prepare organization teams
+  first.
+- Preparation installs new relations and indexes. It seeds item revisions in
+  restartable frames of 64 existing items.
+- It is transactional and idempotent. It keeps organization metadata,
+  memberships and other receipts. It never runs from a public read or write.
+- Unprepared reads and commands fail closed with `schema_upgrade_required`.
+- Deploy the new peer operation and audit-event contract together with the
+  embedded UI. No mixed-version reader or fallback exists.
+
+**Repository projects (`cells prepare-projects`).**
+
+```sh
+crab-server --config server.toml cells prepare-projects --owner OWNER --name NAME
+```
+
+- Preparation installs project and parent relations and indexes when absent. It
+  seeds item revision format 2 in restartable frames of 64 existing items.
+- It does not rewrite issues, PRs, assignments, discussion indexes or their
+  receipts.
+- Ordinary reads and commands return `schema_upgrade_required` until prepared.
+- There is no serving-time DDL or historical-reader fallback.
+
+**Format 2: milestones and assignments.**
+
+- Milestone titles and states, and assignments, update inside the same native
+  transaction as their canonical milestone commands and replay receipt.
+- Renames invalidate query cursors without rewriting every assigned discussion.
+- Older indexes make indexed reads and fresh mutations return unavailable.
+  Running `cells rebuild-search` begins a new generation.
+- Preparation clears old projections. It rebuilds milestone titles in batches of
+  eight from their canonical KV catalog, then rebuilds issues and PRs with their
+  assignments.
+- Interrupted steps resume their persisted phase, cursor and version.
+- Serving never installs these tables or falls back to old projections.
+- Repository domain records and stored command replies keep their formats.
+
+**Format 3: qualified authors.**
+
+- Canonical issuer/subject pairs are encoded as a JSON tuple before hashing. The
+  codec belongs to this index format.
+- The canonical discussion row and its projection commit together.
+- Canonical data and replay receipts stay unchanged.
+- Author handles resolve in Directory reads 7/8. Private bindings travel in
+  native list inputs and are included in cursor fingerprints.
+- There is no distributed snapshot across the Directory and repository Cell.
+  Each query uses the identities it resolved and rechecks the durable repository
+  grant after awaited reads.
+- Update fleet peers together for the changed native list input and output and
+  Directory operations.
+
+**Format 5: assignee search.**
+
+- Explicit rebuild starts with constant-default column additions.
+  [SQLite stores those defaults without rewriting existing rows](https://sqlite.org/lang_altertable.html#alter_table_add_column).
+- Existing bounded clear and reprojection phases fill the snapshots before
+  indexed serving resumes.
+- A format-4 index is rejected until preparation. There is no serving fallback
+  or canonical record conversion.
+- Interrupted rebuilds resume through the same CLI.
+- Native list inputs add ordered public-name/account-ID bindings. List output
+  adds `assigned_to_me`.
+- Repository read 263 returns up to 20 unique historical actor snapshots plus
+  truncation. Private peer applications must deploy together.
+- HTTP resolves public handles and the current qualified account through
+  Directory reads 7/12. Native SQL then applies IDs.
+- Literal `actor/UUID` and wildcard terms need no Directory binding.
+- Counts and cursors include resolved IDs. Names grant no authority.
+- Menu presentation merges current members and optional public profiles. It
+  then rechecks durable repository membership.
+- Canonical assignment format 2 and Directory format 2 are unchanged.
+
+**Format 6: reviewer search.**
+
+- Each PR/identity row records whether a review was submitted and whether a
+  direct request is still pending.
+- The canonical review and request commands update that row in their native
+  transaction, after permanent submission replay checks.
+- A commented review counts as review participation and fulfills a pending
+  request.
+- Cancelling a request keeps submitted participation. Retrying an old review
+  cannot fulfill a newer request.
+- Reviewer rows reference canonical PRs, not disposable index documents.
+  Ordinary text and label projection refreshes keep the relationships.
+- Explicit rebuild adds bounded reviewer clearing, SQL review-history paging and
+  KV request-source paging. SQL paging
+  [seeks by the composite primary key](https://www.sqlite.org/rowvalue.html#scrolling_window_queries).
+- A separate typed source cursor persists the composite review key or the
+  exclusive KV bound.
+- Both phases process at most eight source records per transaction. Unrelated
+  pull metadata also advances the request cursor.
+- Reads stay unavailable until all sources complete.
+- Domain records, versions, request history, receipts and public submission
+  mappings are unchanged.
+- Older indexes require `cells rebuild-search`. Fresh repositories initialize
+  the current index format.
+- Native list output adds `review_requested_from_me`.
+- Author, reviewer and commenter names now share one ordered `people` binding
+  collection, one Directory snapshot, digest encoding and validation. Public
+  HTTP cannot supply bindings.
+- Update peers together. There is no old list-shape reader or source-scan
+  fallback.
+
+**Format 7: commenter search.**
+
+- One qualified-identity projection exists per conversation comment, submitted
+  review, inline thread or reply.
+- Empty-body approvals count as submitted participation. Opening a discussion or
+  requesting a review alone does not.
+- Canonical commands project only after submission replay, in their native
+  transaction.
+- Source keys tell equal child numbers apart across issues, PRs, threads and
+  contribution types.
+- Canonical deletion triggers remove only that source, including thread/reply
+  and discussion cascades.
+- Projection rows survive ordinary discussion document replacement.
+- Clearing and source scanning each process at most eight records per
+  transaction.
+- A persisted source/composite-key cursor resumes across all five canonical
+  tables. The final phase completes only after every source.
+- No canonical records, versions, assignment formats or public submission
+  records change.
+- Upgrade and drain all peers together for the unified private people-binding
+  input. There is no old-input decoder or serving-time scan.
+- `commenter:username` and `commenter:@me` use current qualified identities and
+  public username completion.
+- Mentions and `involves` still need their mention relationship model.
+
+**Format 8: discussion text search.**
+
+- Text rows reference their contribution identity through a composite foreign
+  key. Canonical source deletion cascades through both projections.
+- INSERT/UPDATE/DELETE triggers enqueue text IDs. Native flush deletes old FTS
+  tokens and inserts the current body in the same domain transaction.
+- No virtual-table writes run from untrusted SQLite triggers.
+- Fresh writes process one contribution. Rebuilding processes eight.
+- Dirty-ID fanout is capped at 128 per normal mutation. Overflow rolls the whole
+  mutation back.
+- Default text searches cover title, body and comments.
+- Recorded author names are no longer indexed as free text. Use `author:` for
+  identity search.
+- The `in:` qualifier selects title, body, comments or comma-separated
+  combinations. Repeated selectors in one conjunction combine. An explicitly
+  scoped inner group overrides its enclosing text fields.
+- Field scopes survive facet and state navigation.
+- Negate text terms to exclude words. Negated field directives are rejected.
+- Header clearing uses its existing eight-document frames. A separate
+  preparation frame recreates the empty header/FTS tables without the retired
+  author-name column.
+- Contribution clearing and rebuilding use the same bounded source cursor as
+  format 7. They flush FTS in each frame.
+- All canonical data and public submissions keep their formats.
+- Both FTS indexes pass integrity checks before readiness.
+- Upgrade and drain peers together. Indexed traffic stays unavailable until
+  preparation finishes.
+
+**Format 9: reviewer status.**
+
+- Each qualified reviewer row gains a latest-review number and an optional
+  canonical request key.
+- Fresh review creation and request changes update these references in their
+  native transaction, after replay checks.
+- The latest decisive review stays in the canonical decision table. Comments do
+  not overwrite it.
+- Private read 252 returns bounded participant pages, including uninvited
+  commenters, with point joins to their canonical sources.
+- The retired request-only read 251 is removed. Deploy matching native peers and
+  UI.
+- The existing reviewer clear phase removes eight rows per frame. It then
+  replaces the empty derived table with the new constrained shape. This avoids
+  the full-table constraint validation of ALTER ADD COLUMN.
+- Review and request phases rebuild eight source records at a time. They keep
+  canonical records, source IDs, versions and receipts.
+- Reads and new writes fail closed until preparation completes.
+- Interrupted frames use the existing generation/version cursor. No
+  serving-time rebuild or old reader is supplied.
+
+**Format 10: conversation timeline.**
+
+- The ordered reference index covers canonical issue comments, PR comments,
+  submitted reviews and compact activity.
+- A contribution is one editable card. Its immutable activity snapshots and the
+  opening event do not duplicate cards or the root description.
+- Inline thread and reply events stay compact links.
+- Relationship events keep the same identity in both subjects.
+- New contributions and lifecycle events project in their native transaction.
+- Canonical bodies and timestamps are unchanged. Order uses creation time,
+  source kind and number, including historical clock rollback.
+- The `conversation` phase clears and scans at most eight references per frame,
+  with durable source/composite-key cursors.
+- It includes historical SQL comments that predate activity collection.
+- Restart resumes preparation. Missing or building indexes fail closed.
+- No implicit schema installation or alternate reader runs while serving.
+- Canonical records, versions, public submissions and receipts need no
+  conversion.
+- Drain and upgrade peers together for the new native read and the public
+  activity actor DTO.
+- Cursors bind subject and index generation. A rebuild invalidates earlier
+  conversation cursors.
+
+**Format 11: outstanding review requests.**
+
+- Reviewer projection insert/update/delete triggers maintain the per-PR counter
+  in the source transaction.
+- Lists combine its indexed point read with bounded canonical review decisions
+  and current-head status/check catalogs. They never scan the participant
+  history.
+- Bounded clearing removes each pull's aggregate before its reviewer rows, then
+  replays canonical sources. PR records and original reviews and requests stay
+  unchanged.
+- Native tests cover format-10 preparation, repeated rebuild and request
+  fulfillment and cancellation.
+- The API captures selected refs once. It verifies PR versions in the native
+  summary read and reports a missing head explicitly.
+- Merged PRs keep their recorded source head after deletion.
+- These counts do not establish merge eligibility.
+
+**Format 12: review status search.**
+
+- `discussion_index_pull_sources` is a derived relation. It holds base and head
+  refs and the completed merge's recorded source head.
+- Run the existing private `cells rebuild-search --owner OWNER --name REPO` for
+  each repository before reopening list traffic.
+- Missing preparation returns 503 `discussion_index_unavailable`. Request
+  handlers never install its schema.
+- The bounded rebuild decodes completed merges through their native binary
+  codec. It keeps canonical records and permanent submission ledgers.
+- Native transport receipts continue their existing bounded append and pruning
+  lifecycle.
+- Required and approved filters validate a captured source token against the
+  ready immutable Git ref epoch.
+- Counts and page rows share one native read.
+- Filtered rollups reuse that epoch and reject source-version changes. Cursors
+  also bind source identity and effective branch rules.
+- HTTP schedules the existing bounded reconciliation. It returns
+  `review_index_pending` when refs are not ready.
+- No-review and changes-requested predicates use canonical active decisions.
+  They need no ref projection.
+- New commits invalidate approval freshness. They do not resolve another
+  reviewer's requested changes. List summaries and protected merge checks share
+  this rule.
+- Deploy serving peers and embedded UI together. Private search inputs carry
+  optional captured source context. Private rollup inputs carry a source token.
+- There is no old-input decoder, canonical review migration, new environment
+  option, dependency override or implicit preparation.
+
+**Format 13: closing references.**
+
+- The derived reverse index covers closing references in pull request
+  descriptions.
+- Use `cells rebuild-search --owner OWNER --name REPO` on each existing
+  repository before opening traffic.
+- The bounded Pulls phase indexes existing descriptions and any completed merge
+  snapshots.
+- Canonical description, manual link, lifecycle and receipt records keep their
+  formats.
+- Historical merges do not generate closure events during the rebuild.
+
+**Format 14: team review search.**
+
+- Pending team request rows join each PR search document. Rebuild with
+  `cells rebuild-search` on existing repositories before serving the new format.
+- The existing bounded PR phase reads current request records. It reconstructs
+  membership-independent rows.
+- Request creation, cancellation and fulfillment refresh the projection within
+  the same native transaction.
+- The HTTP layer resolves visible teams and active membership before filtering.
+  Those bindings join the cursor digest and are checked again before the
+  response returns.
+
+**Format 15: conversation lock search.**
+
+- The sparse projection covers canonical issue and PR lock records.
+- Update serving peers together and run the existing
+  `cells rebuild-search --owner OWNER --name REPO` command.
+- Ready format-14 indexes install the new table and copy lock records in bounded
+  issue and pull frames. They keep their other projections and revision.
+- Repositories on earlier formats use the full existing rebuild before the lock
+  frames.
+- Interrupted preparation resumes against the recorded phase and position.
+- Lock writes publish their state, index row and activity in one Repository Cell
+  transaction.
+- Posting and search evaluate expiry from the Cell clock. There is no background
+  expiry write.
+- Lock-filtered cursors expire at the earliest future lock deadline. They bind
+  the repository archive state.
+
+**Format 16: issue type search.**
+
+- The sparse index covers issue type assignments.
+- Update serving peers together and run
+  `cells rebuild-search --owner OWNER --name REPO` on existing repositories.
+- For ready format-15 indexes, this copies only existing assignments in bounded
+  batches. It keeps the text and other metadata indexes.
+- Older indexes follow their existing preparation paths.
+- The server serves indexed traffic after preparation reaches the ready state.
+- Assignment writes update the filter index and the search revision in the same
+  Repository Cell transaction.
+- Filtered requests bind enabled type IDs from the organization, the definition
+  version and the repository's ownership epoch.
+
+**Format 17: commit check summaries.**
+
+- There is one summary per commit with CI reports.
+- Update serving peers together and run
+  `cells rebuild-search --owner OWNER --name REPO` on existing repositories.
+- A ready format-16 repository keeps its discussion rows. It backfills summaries
+  in bounded commit batches.
+- CI reports can still commit while the backfill runs. Fresh reports and their
+  summary commit together, including reports whose commit sorts before the
+  backfill cursor.
+- The summary revision advances when totals change. It binds check-status search
+  continuations to their CI results.
+
+**Format 18: merge queue search.**
+
+- Search membership covers active merge queue entries.
+- Update serving peers together and run `cells rebuild-search --owner
+OWNER --name REPO` on existing repositories.
+- A ready format-17 repository keeps its existing projections. It backfills live
+  queue admissions in bounded batches.
+- Queue membership and the discussion search revision change in the same
+  Repository Cell transaction as entry or removal.
+
+### Assignment preparation
+
+Repository assignment format 2 stores stable Directory account IDs with
+explicit display-name snapshots.
+
+- Public responses expose `id`, `name` and an optional public `profile`. HTTP
+  edits accept `assignee_ids`.
+- Candidate resolution registers missing qualified accounts. It does not invent
+  profiles or grant access.
+- Historical assignees keep their snapshots after membership removal. Chosen
+  public profiles supply current names and stable profile links.
+- Empty selections need no Directory read. Nonempty selections and assignment
+  choices require the explicitly prepared Directory.
 
 Before exposing an existing repository after upgrade, run:
 
@@ -929,191 +2093,245 @@ crab-server --config server.toml cells migrate-assignments --owner OWNER --name 
 crab-server --config server.toml cells rebuild-search --owner OWNER --name REPO
 ```
 
-Inventory streams bounded pages from the private mTLS listener. For each nonempty
-source assignment record, the operator supplies one JSON Lines mapping, ordered
-by issue number then pull number. Bare stored subjects do not prove a historical
-issuer; do not derive it from a current provider, name, repository owner or author.
+Inventory streams bounded pages from the private mTLS listener. For each
+nonempty source assignment record, the operator supplies one JSON Lines
+mapping. Order the lines by issue number, then pull number.
+
+Bare stored subjects do not prove a historical issuer. Do not derive the issuer
+from a current provider, name, repository owner or author.
+
 Each line has this shape, with an explicit mapping for every original subject:
 
 ```json
 {"target":{"kind":"issue","number":1},"version":3,"mappings":[{"subject":"old-subject","identity":{"issuer":"https://identity.example","subject":"account-subject"},"name":"Recorded name"}]}
 ```
 
-Empty records need no mapping; omit `--mappings-file` if all are empty. Mapping
-lines are bounded to 1 MiB and consumed incrementally. After interruption, rerun
-the same command/file: the CLI skips already converted records and resumes at the
-native cursor. A stale frame/record version is a recorded conflict, so retrying its native
-request preserves the decision even after migration completes. Missing/extra
-mappings, duplicate actors or invalid identities fail the current frame. Correct the file and resume; committed
-previous frames remain. Qualified account registration is idempotent and grants
-nothing. A failed repository frame can leave unused private account IDs because
-Directory and Repository transactions are independent.
+Mapping file rules:
 
-Eight discussions per native transaction bound conversion. Progress and canonical
-SQL commit together. Normal repository operations fail closed while format 1 is
-present; private inventory/migration and startup control reads remain available.
-The first frame renames the assignment column and converts its values in place;
-old application writes fail, and peers must still drain and update together.
-As documented by [SQLite](https://www.sqlite.org/lang_altertable.html), renames
-only edit schema text; conversion never drops a column or rewrites
-whole discussion tables. The empty canonical count encoding also preserves the
-existing SQL default. Completion preserves record versions/content/submissions
-and requires an explicit search rebuild. Format 4 renames its actor
-lookup column and clears/repopulates entries through its existing bounded phases. Serving never decodes the retired subject format or rebuilds the
-index implicitly. Readiness requires both assignment preparation and search
-preparation. No dependency versions or storage grants change in this upgrade.
+- Empty records need no mapping. Omit `--mappings-file` if all are empty.
+- Mapping lines are bounded to 1 MiB and read incrementally.
+- After an interruption, rerun the same command and file. The CLI skips records
+  already converted and resumes at the native cursor.
+- A stale frame or record version is a recorded conflict. Retrying its native
+  request keeps the decision, even after migration completes.
+- Missing or extra mappings, duplicate actors and invalid identities fail the
+  current frame. Correct the file and resume. Committed earlier frames remain.
+- Qualified account registration is idempotent and grants nothing.
+- A failed repository frame can leave unused private account IDs, because
+  Directory and Repository transactions are independent.
+
+Conversion:
+
+- Eight discussions per native transaction bound conversion. Progress and
+  canonical SQL commit together.
+- Normal repository operations fail closed while format 1 is present. Private
+  inventory and migration, and startup control reads, stay available.
+- The first frame renames the assignment column and converts its values in
+  place. Old application writes fail. Peers must still drain and update
+  together.
+- As documented by [SQLite](https://www.sqlite.org/lang_altertable.html),
+  renames only edit schema text. Conversion never drops a column or rewrites
+  whole discussion tables.
+- The empty canonical count encoding also keeps the existing SQL default.
+- Completion keeps record versions, content and submissions. It requires an
+  explicit search rebuild.
+- Format 4 renames its actor lookup column. It clears and repopulates entries
+  through its existing bounded phases.
+- Serving never decodes the retired subject format or rebuilds the index
+  implicitly.
+- Readiness requires both assignment preparation and search preparation.
+- No dependency versions or storage grants change in this upgrade.
 
 ## Fleet lifecycle
 
-Cellar owns routing, leases, activation, replication, recovery, and eviction.
-Its signed peer HTTP and upgrade streams cross Crab's private mTLS listener via
-streaming loopback adapters. The outgoing SOCKS connection handshake completes
-only after peer TLS succeeds, preserving Cellar's distinction between safe
-connect retries and ambiguous execution failures. Raw native peer listeners
-bind only to loopback.
-A logical node's identity follows its advertised peer address, so hosts can share
-a fleet TLS certificate without sharing a node identity.
+Cellar owns routing, leases, activation, replication, recovery and eviction.
 
-Normal termination uses Cellar `Preserve`, for restart at the same address.
-The private `POST /internal/cells/v1/scale-down` endpoint requests `Handoff`,
-which releases ownership and waits for a successor. Its HTTP 202 acknowledges the
-drain request; it does not prove completion. Keep a successor running during
-scale-down. The last node must use normal termination instead.
+![A node verifies all repository Cells, then serves. Normal termination uses Preserve and restarts at the same address. Scale-down uses Handoff, releases ownership and waits for a running successor.](../../diagram/crab-server/cellar-lifecycle.svg)
 
-Public work drains before the native node; private transport stays available
-until native shutdown finishes. Incomplete drains produce an error. Native event
-metrics and process resource samples are exported alongside Crab HTTP metrics.
-Native owned/resident/restoring Cell counts, ownership confirmation, memory
-pressure, shedding and native drain state are exported from the SDK's live load.
-These management metrics do not issue Cell queries, so they remain inspectable
-while a repository is restoring or its request path is unavailable.
-CPU-bound capsule and leaf-run encoding use blocking workers so large Git
-publications leave the async executor available for lease renewal.
+### Peer transport
 
-Resident Cells are bounded by resource-derived admission and the SDK memory
-pressure policy, using the effective host or cgroup memory limit. The SDK sheds
-at its ordinary 80% and hard 95% memory watermarks. There is no idle eviction
-timer: repeatedly releasing an otherwise affordable repository would force cold
-replica restoration and snapshot publication on its next use.
+- Cellar's signed peer HTTP and upgrade streams cross Crab's private mTLS
+  listener through streaming loopback adapters.
+- The outgoing SOCKS connection handshake completes only after peer TLS
+  succeeds. This keeps Cellar's distinction between safe connect retries and
+  ambiguous execution failures.
+- Raw native peer listeners bind only to loopback.
+- A logical node's identity follows its advertised peer address. Hosts can
+  therefore share a fleet TLS certificate without sharing a node identity.
+- `failure_zone` maps to the native Cellar region.
 
-The executable installs jemalloc as its Rust allocator, matching the SDK's
-allocator statistics and reclamation controls. Its existing Linux dependency
-feature enables background purging. Embedders own the same process-level
-allocator choice; configuring pressure limits alone does not install it.
+### Start and serve
+
+A node verifies every repository Cell before it serves public traffic. See
+[Startup verification](#startup-verification).
+
+### Stop: Preserve or Handoff
+
+| Mode | Trigger | Effect |
+|---|---|---|
+| Cellar `Preserve` | Normal termination | The node restarts at the same address. |
+| Cellar `Handoff` | Private `POST /internal/cells/v1/scale-down` | The node releases ownership and waits for a successor. |
+
+- The scale-down HTTP 202 acknowledges the drain request. It does not prove
+  completion.
+- Keep a successor running during scale-down. The last node must use normal
+  termination instead.
+- Public work drains before the native node. Private transport stays available
+  until native shutdown finishes.
+- An incomplete drain produces an error.
+- Handoff budgets are in [Time budgets](#time-budgets).
+
+A successful process exit requires completed ingress, application, Cell, log
+and local-durability phases, with no pending work and no elapsed deadline.
+Repository initialization uses the same proof before it publishes readiness or
+deletes its temporary local evidence. A clean-reload certificate is optional. A
+complete stop without one uses normal recovery. Explicit handoff never prepares
+one.
+
+### Metrics
+
+- Native event metrics and process resource samples are exported next to Crab
+  HTTP metrics.
+- Native owned, resident and restoring Cell counts, ownership confirmation,
+  memory pressure, shedding and native drain state come from the SDK's live
+  load.
+- These management metrics issue no Cell queries. They stay inspectable while a
+  repository is restoring or its request path is unavailable.
+
+### Memory and CPU
+
+- Resident Cells are bounded by resource-derived admission and the SDK memory
+  pressure policy. The policy uses the effective host or cgroup memory limit.
+- The SDK sheds at its ordinary 80% and hard 95% memory watermarks.
+- There is no idle eviction timer. Repeatedly releasing an otherwise affordable
+  repository would force cold replica restoration and snapshot publication on
+  its next use.
+- The executable installs jemalloc as its Rust allocator. This matches the
+  SDK's allocator statistics and reclamation controls. The existing Linux
+  dependency feature enables background purging.
+- Embedders own the same process-level allocator choice. Configuring pressure
+  limits alone does not install it.
+- CPU-bound capsule and leaf-run encoding use blocking workers. Large Git
+  publications then leave the async executor free for lease renewal.
 
 ## Operator changes
 
-Existing GC-fence schema 1/2 requires the explicit
-[`crab migrate gc-fence`](https://crab.build/docs/cli/reference/crab-migrate)
-upgrade before serving. Quiesce all writers and sweepers, inspect each repository
-and shared metadata domain, then apply the migration with `--apply --quiesced`.
-Recorded holders or quarantine must be resolved with the previous binary first;
-never delete the fence to bypass migration. Upgrade all clients before reopening
-traffic. This is separate from native Cell schema preparation.
+### GC fence migration
 
-Private initialization and preparation frames share the bounded application
-admission pool. Background Git indexing uses separate maintenance slots, so a
-long rebuild cannot prevent preparation of another Cell. Application saturation
-or shutdown rejects the operator frame before dispatch; status reads remain
-available for diagnosis.
+Existing GC-fence schema 1/2 needs the explicit
+[`crab migrate gc-fence`](https://crab.build/docs/cli/reference/crab-migrate)
+upgrade before serving. This is separate from native Cell schema preparation.
+
+1. Quiesce all writers and sweepers.
+2. Inspect each repository and shared metadata domain.
+3. Apply the migration with `--apply --quiesced`.
+4. Upgrade all clients before reopening traffic.
+
+Resolve recorded holders or quarantine with the previous binary first. Never
+delete the fence to bypass migration.
+
+### Supported `cells` commands
 
 Supported `cells` commands are `capacity --json [--live]`, `metrics`,
-`status --owner OWNER --name NAME`, `runtime`, `initialize-directory`, and
-`rebuild-search --owner OWNER --name NAME`. Repository create/adopt and
-storage probing remain available. Reads use the authoritative Cell owner. `local_disk_limit_bytes` bounds the
-Crab staging envelope; Cellar 0.1.2 has no injected shared disk budget. Place its
-cache on a filesystem with an appropriate quota. Physical free-space checks
-still guard staging admission. Staging reserves 20% of available disk
-(at least 1 GiB) for filesystem and native cache headroom and requires space for
-one initial Git receive reservation. Transfer reservations enforce the remaining
-capacity; small disks do not imply support for arbitrarily large imports.
+`status --owner OWNER --name NAME`, `runtime`, `initialize-directory` and
+`rebuild-search --owner OWNER --name NAME`. The preparation commands are listed
+in [Preparation commands](#preparation-commands).
 
-`cells rebuild-search` contacts the running server's private mTLS management
-listener. It explicitly installs/rebuilds the derived discussion schema from
-existing native records; it never recreates domain data. Eight records per
-command bound the work. Persisted generation, phase, cursor and version allow
-restart/resume and prevent duplicate steps from advancing twice. Indexed lists
-and fresh mutations return unavailable until preparation finishes; identical
-recorded command replays and detail reads remain available. Readiness stays
-unavailable until every repository's index is ready. Run preparation before
-admitting public traffic after upgrading an existing native deployment.
+- Repository create/adopt and storage probing stay available.
+- Reads use the authoritative Cell owner.
+- Management uses the native runtime directly. There are no release
+  bootstrap/prepare/activate, pinned backup, node-session or configurable
+  read-replica commands.
 
-Discussion index format 2 added a bounded milestone catalog and one assignment
-projection per discussion. Titles/states and assignments update inside the same
-native transaction as their canonical milestone commands and replay receipt.
-Renames invalidate query cursors without rewriting every assigned discussion.
-Existing older indexes report `outdated` with their generation and format;
-indexed reads and fresh mutations return unavailable. Run the same
-`cells rebuild-search` command to begin a new generation. Preparation clears
-old projections, rebuilds milestone titles in batches of eight from their
-canonical KV catalog, then rebuilds issues and PRs with their assignments.
-Interrupted steps resume their persisted phase/cursor/version. Serving never
-installs these tables or falls back to old projections. Unknown formats fail.
-Repository domain records and stored command replies retain their formats.
+### Disk limits
 
-Discussion index format 3 adds one 32-byte qualified-author digest per
-indexed discussion and an indexed lookup. Canonical issuer/subject pairs are
-encoded as a JSON tuple before hashing; their codec belongs to this index
-format. The canonical discussion row and projection commit together. Rebuild
-format-1/2 indexes explicitly with the same bounded management command;
-canonical data and replay receipts stay unchanged. Author handles resolve in
-Directory reads 7/8, with private bindings carried in native list inputs and
-included in cursor fingerprints. There is no distributed snapshot across the
-Directory and repository Cell; each query uses the identities it resolved and
-rechecks the durable repository grant after awaited reads. Update fleet peers
-together for the changed native list input/output and Directory operations.
+- `local_disk_limit_bytes` bounds the Crab staging envelope.
+- Cellar 0.1.2 has no injected shared disk budget. Put its cache on a filesystem
+  with an appropriate quota.
+- Physical free-space checks still guard staging admission.
+- Staging reserves 20% of available disk, at least 1 GiB, for filesystem and
+  native cache headroom. It requires space for one initial Git receive
+  reservation.
+- Transfer reservations enforce the remaining capacity. Small disks do not
+  imply support for arbitrarily large imports.
 
-`failure_zone` maps to the native Cellar region. Management uses the native
-runtime directly; there are no release bootstrap/prepare/activate, pinned
-backup, node-session, or configurable read-replica commands.
+### Removed paths
 
-The server supports native Cellar storage only. It has no previous-runtime
-reader, importer, layout detector, or session migration path. Create/adopt
-initializes an empty collaboration Cell. A catalog-ready repository must have
-its native schema; missing state fails startup. Export/import of data from a
-different runtime requires a separately verified migration.
-
-Only catalog schema version 3 and canonical relative audit references are
-accepted. There is no read-and-upgrade catalog path.
-
-Identity sessions require their matching identity-index marker and explicit
-stored fields. Unindexed sessions are rejected and must sign in again.
-Revocation visits only the identity index; it never scans old session records.
+- The server supports native Cellar storage only. It has no previous-runtime
+  reader, importer, layout detector or session migration path.
+- Create/adopt initializes an empty collaboration Cell.
+- A catalog-ready repository must have its native schema. Missing state fails
+  startup.
+- Exporting or importing data from a different runtime needs a separately
+  verified migration.
+- Only catalog schema version 3 and canonical relative audit references are
+  accepted. There is no read-and-upgrade catalog path.
+- Identity sessions need their matching identity-index marker and explicit
+  stored fields. Unindexed sessions are rejected and must sign in again.
+- Revocation visits only the identity index. It never scans old session
+  records.
 
 ## Verification
 
-The 0.1.2 upgrade passes five native mutation/receipt/restart tests, two
-private-mTLS routing/handoff tests and 13 CLI tests on macOS. The server binary
-builds and `cells runtime` reports 0.1.2. The embedded UI build and Rustfmt also
-pass. Native provider/process, Kubernetes, fault, resource and cross-platform
-qualification remain CI release gates for the upgraded runtime.
+### Scope and release gate
 
-The 0.1.1 upgrade passed focused macOS verification on 2026-11-07: five native
-receipt/restart tests, two mTLS routing/handoff tests, 104 cache hint/private-VFS/
-catalog tests, and 22 architecture regression tests. Server all-target checking,
-the embedded UI build, architecture gates and Rustfmt passed. The isolated
-RustFS process smoke passed repository creation, HTTP mutation/replay, Git push,
-search rebuild and restart recovery, retaining 117 native durable objects.
-Both `cells runtime` and private Cell status reported 0.1.1. The fixture now
-waits for authenticated S3 readiness because RustFS health can precede IAM
-initialization. CLI, desktop sidecar and cache-server checks passed with default
-features disabled; strict all-target Clippy passed for the server and cache
-with dependency linting excluded. Including dependency linting fails on two
-unchanged `needless_borrow` sites in metadata's `catalog_capture.rs`, also present
-on current `crab-v2`. Broader provider, fault, resource and cross-platform release
-qualification remains required; earlier evidence below describes its own slices.
+These checks do not qualify mixed-version upgrades, protected cloud fault
+matrices or production scale. A direct workflow gate keeps release publication
+disabled until those native contracts are implemented and verified. The
+obsolete qualification framework, fleet fixtures and runtime-specific
+deployment recipes are removed.
 
-Focused native tests cover stored-record formats, restart recovery,
-conflicting retries, and archive/write ordering. mTLS tests cover connection-error
-classification, owner handoff, and replay through a third node with a stale route.
-Three-node fleet handoff and mutation replay also passed against real RustFS. HTTP collaboration fixtures now use
-actual Cellar nodes. Persisted-record fixtures protect stored bytes. Catalog tests
-verify that an uninitialized ready Cell cannot replace the current catalog and
-that membership revocation remains effective after installation.
+### Runtime upgrades
 
-The process smoke test creates a private RustFS instance and synthetic repository,
-performs an HTTP issue mutation and replay, pushes Git, restarts the actual server,
-then verifies profiles, issues, replay, Git refs, management status, and native objects:
+Cellar 0.1.2:
+
+- The upgrade passes five native mutation/receipt/restart tests, two
+  private-mTLS routing/handoff tests and 13 CLI tests on macOS.
+- The server binary builds and `cells runtime` reports 0.1.2.
+- The embedded UI build and Rustfmt pass.
+- Native provider/process, Kubernetes, fault, resource and cross-platform
+  qualification stay CI release gates for the upgraded runtime.
+
+Cellar 0.1.1, focused macOS verification on 2026-11-07:
+
+- Five native receipt/restart tests, two mTLS routing/handoff tests, 104 cache
+  hint/private-VFS/catalog tests and 22 architecture regression tests passed.
+- Server all-target checking, the embedded UI build, architecture gates and
+  Rustfmt passed.
+- The isolated RustFS process smoke passed repository creation, HTTP
+  mutation/replay, Git push, search rebuild and restart recovery. It kept 117
+  native durable objects.
+- Both `cells runtime` and private Cell status reported 0.1.1.
+- The fixture now waits for authenticated S3 readiness, because RustFS health
+  can come before IAM initialization.
+- CLI, desktop sidecar and cache-server checks passed with default features
+  disabled.
+- Strict all-target Clippy passed for the server and cache with dependency
+  linting excluded. With dependency linting, it fails on two unchanged
+  `needless_borrow` sites in metadata's `catalog_capture.rs`. These are also
+  present on current `crab-v2`.
+- Broader provider, fault, resource and cross-platform release qualification is
+  still required. The evidence below describes its own slices.
+
+### Native and fleet tests
+
+- Focused native tests cover stored-record formats, restart recovery,
+  conflicting retries and archive/write ordering.
+- mTLS tests cover connection-error classification, owner handoff, and replay
+  through a third node with a stale route.
+- Three-node fleet handoff and mutation replay also passed against real RustFS.
+- HTTP collaboration fixtures use actual Cellar nodes.
+- Persisted-record fixtures protect stored bytes.
+- Catalog tests verify that an uninitialized ready Cell cannot replace the
+  current catalog. They also verify that membership revocation stays effective
+  after installation.
+
+### Process smoke test
+
+The process smoke test creates a private RustFS instance and a synthetic
+repository. It performs an HTTP issue mutation and replay, pushes Git and
+restarts the actual server. It then verifies profiles, issues, replay, Git refs,
+management status and native objects:
 
 ```sh
 python3 crates/crab-server/tests/qualify_cellar_process.py \
@@ -1121,20 +2339,35 @@ python3 crates/crab-server/tests/qualify_cellar_process.py \
   --artifacts "$CARGO_TARGET_DIR/cellar-process-proof"
 ```
 
-Add `--recovery` to exercise SIGKILL followed by a full-root restore to a new
-RustFS bucket. This mode enables versioning before the fixture's first write.
-With all writers stopped, it records the latest live version of each key and
-uses that version ID for object contents and tags. It compares SHA-256, sizes,
-headers and tags before starting a new server with an empty Cell cache. The
-receipt requires exact Git refs, a stock Git clone with `git fsck --strict`,
-application records including organization audit history, and a published
-release whose asset bytes download unchanged.
+Add `--recovery` to run SIGKILL followed by a full-root restore to a new RustFS
+bucket.
+
+- This mode enables versioning before the fixture's first write.
+- With all writers stopped, it records the latest live version of each key. It
+  uses that version ID for object contents and tags.
+- It compares SHA-256, sizes, headers and tags before starting a new server with
+  an empty Cell cache.
+- The receipt requires exact Git refs, a stock Git clone with
+  `git fsck --strict`, application records including organization audit
+  history, and a published release whose asset bytes download unchanged.
+
 Use `--large-file-bytes N` to qualify Git LFS recovery in the same run.
 
-`tests/qualify_project_process.py` exercises clean restart, SIGKILL, native handoff
-and full-root backup/restore against an existing ten-repository preview. Stop only its Crab process first; keep its
-object store and UI development server running, and supply the preview's AWS
-environment. Use a disposable qualification project rather than user work:
+Local process runs passed against RustFS. The script keeps its JSON receipt and
+logs, and removes its own RustFS container on exit. The latest build and
+all-target server Clippy check passed. The full architecture checker and its 13
+regression tests pass after rebasing onto the current `crab-v2` dependency
+policy.
+
+### Project process qualification
+
+`tests/qualify_project_process.py` runs clean restart, SIGKILL, native handoff
+and full-root backup/restore against an existing ten-repository preview.
+
+- Stop only its Crab process first. Keep its object store and UI development
+  server running.
+- Supply the preview's AWS environment.
+- Use a disposable qualification project, not user work.
 
 ```sh
 python3 crates/crab-server/tests/qualify_project_process.py \
@@ -1144,611 +2377,131 @@ python3 crates/crab-server/tests/qualify_project_process.py \
   --project QUALIFICATION_PROJECT_UUID --artifacts ARTIFACT_DIRECTORY
 ```
 
-The browser alternates between losing a committed reply (restart/handoff) and
-losing the request before it reaches the server (crash/restore). It retains the original request through
-process replacement, then reloads and replays it. Its tab and public origin stay
-unchanged during handoff and restore. The harness compares all ten repositories'
-references and all repository/organization projects' fields, items and complete history,
-and requires one item and one attributed history entry for each recovered
-submission. It leaves the preview running and retains private failure evidence.
-It warms the organization before submission; cold first-use availability remains
-separate. Handoff starts another native server with an independent local cache,
-then scales down the original owner through private mTLS. Handoff acquires
-ownership before demand-driven restore finishes. After each transition, the
-harness waits up to six minutes for all ten private Cell checks
-to report prepared project and projection state, retaining each diagnostic
-attempt. Recovery timing includes that wait; ordinary HTTP budgets stay unchanged.
-Backup stops every writer, copies the complete configured root to a new local
-fixture bucket,
-compares every object's SHA-256, size and application metadata, verifies both
-inventories remained stable, and starts restoration with another empty cache.
-Only its own restore bucket and generated successor cache are cleanup targets.
-Allow space for the complete root plus restore cache. `--phases` selects a subset
-for diagnosis; a subset pass does not qualify the omitted phases. A loopback S3
-fixture and Python `boto3` are required for the full-root phase. Install `boto3`
-in the interpreter used for qualification. Full-root transfer uses bounded
-GET/PUT streams with 32 MiB multipart parts and verifies every copied object's
-bytes and metadata; it does not require server-side `CopyObject` support.
-
-Directory/profile native tests cover explicit preparation, authority/receipt
-isolation, concurrent handle claims, qualified identity separation, stable IDs,
-versions, replay and restart. The full isolated server suite passed 325 tests
-(five existing cases ignored), including Directory remote reads and receipt
-replay after mTLS handoff in object and fleet durability modes. A real RustFS
-browser run enrolled and renamed an actor, visited its stable public URL and
-verified unchanged profile data after process restart and repository-index
-rebuild. HTTP tests cover session/CSRF, private-claim exclusion and Git-token
-rejection. All 72 UI browser tests and 107 unit tests passed; UI/server builds,
-all-target Clippy and architecture checks passed.
-
-Local process runs passed against RustFS. The script retains its JSON receipt
-and logs, and removes its own RustFS container on exit. The latest build and
-all-target server Clippy check passed. The full architecture checker and its
-13 regression tests pass after rebasing onto the current `crab-v2` dependency
-policy.
-
-Discussion index format 2 passed the full isolated server suite (329 passed,
-five existing ignored). Real RustFS browser selection, milestone queries and
-choices survived process restart and interrupted rebuild. Two persistent local
-format-1 indexes reported `outdated` and were explicitly rebuilt to format 2;
-canonical repository records, milestones and assignments compared unchanged.
-The final mobile dropdown margin passed focused keyboard/accessibility/layout
-checks after the 75-test full browser run. This proves index preparation and the
-implemented list filter; it does not complete organization/project authority.
-
-The label-choice slice passed 333 isolated server tests (five existing ignored),
-107 UI unit tests and all 80 browser tests. The embedded UI exercised native
-multi-label, exclusion and no-label queries against real RustFS; exact records,
-choice destinations and counts survived process restart. The qualification
-script retains label-choice and filter restart receipts. Both persistent
-preview repositories compared unchanged after the server-only update. Label
-choices reuse canonical SQL records and format-2 indexes, requiring no rebuild.
-UI/server builds, all-target Clippy, formatting and architecture checks passed.
-
-The list-attribution slice passed 336 isolated server tests (five existing
-ignored), including the new Directory lookup after native mTLS owner handoff
-in object and fleet durability modes. It also passed 107 UI unit tests, 86
-browser tests, final focused maximum-handle/mobile-containment checks, builds,
-all-target Clippy, formatting and architecture checks. These reads add no
-repository/index format or stored-reply migration; the new private Directory
-operation and list DTO require matching application versions and explicit
-Directory preparation.
-The embedded UI followed real RustFS-backed mixed-list author links to a stable
-public profile, including a maximum-length handle in dark/mobile layout.
-Attribution survived process restart and index rebuild; the process script
-retains the new attribution-restart receipt alongside existing Git/merge proof.
-The persistent preview's two repositories compared unchanged after its update,
-and its operator profile remains unenrolled.
-
-These checks do not qualify mixed-version upgrades, protected cloud fault
-matrices, or production scale. Release publication remains disabled by a direct workflow gate until those
-native contracts are implemented and verified. The obsolete qualification
-framework, fleet fixtures, and runtime-specific deployment recipes are removed.
-
-## Issue lifecycle preparation
-
-`cells/repository/issues/lifecycle/` owns one canonical SQL row per issue for
-nullable close reason and time. Fresh Repository initialization creates it. For
-each existing repository, run:
-
-```sh
-"$SERVER" --config /secure/server.toml cells prepare-issue-state --owner OWNER --name REPO
-```
-
-Private mTLS GET/POST `issue-state` status/preparation operations use versioned
-frames of eight issue/activity steps. Preparation preserves the exact issue
-record and immutable events, recovers close time only from matching historical
-activity, and leaves missing reasons unknown. SQL rows and the persisted issue/
-activity cursor commit together; replay and restart resume the same frame.
-Mixed-version serving is unsupported. Prepare before reopening traffic. Missing/
-partial metadata returns public 503 `schema_upgrade_required`; serving never
-installs DDL or guesses a missing row. PR-only queries without reason predicates
-remain independent. No discussion-index format change or rebuild is needed.
-
-State/reason changes, timestamps, milestone progress, typed activity, search
-revision and command receipts share the native SDK transaction/output gate.
-Existing issue command input digests with no reason and original record/outcome
-bytes are retained for durable receipt replay; HTTP renders a causal detail read
-after the commit. Existing generic closure events remain immutable history and
-continue to represent current PR closure. New issue closures carry their reason.
-Duplicate relationships remain unfinished. Combined comment/state actions are
-implemented by the native collaboration state operation below.
-
-## Permanent discussion decisions
-
-`cells/repository/collaboration/submissions/` owns one native journal path for
-combined state actions, bulk edits and issue pin replacement. Each feature keeps
-its own digest, key namespace and domain policy. Stored decisions retain only the
-digest and minimal applied/rejected result; state actions retain canonical comment
-references. Identity conflicts never replace the original decision. A nested SDK
-scope rolls domain effects back before its rejected decision commits alongside
-the transport receipt. Recovery precedes mutable role/version/archive/eligibility
-checks, subject to current HTTP repository membership.
-
-Existing repositories explicitly run `cells prepare-issue-state` and
-`cells prepare-pull-state`. In addition to lifecycle metadata, these commands
-convert historical successful state, bulk and pin submissions to decision format 2
-in bounded, restartable eight-record frames. Digests, keys and canonical result references
-stay identical; no discussion-index rebuild is required. Ordinary mutations for
-an unprepared kind return unavailable until preparation completes; ordinary reads
-remain available. Historical decoding exists only in `submissions/preparation/`.
-Corrupt input aborts the current frame, including its progress. Rejections
-predating each feature's decision ledger were never permanently recorded and
-cannot be reconstructed.
-Drain requests and update private peers and bundled UI together, reload existing
-browser sessions, then prepare before resuming affected actions. Older transport
-receipts retain their original bytes and 24-hour expiry; they are not rewritten.
-
-Issue preparation covers issue state, bulk and pin ledgers; pull preparation
-covers pull state and the shared bulk ledger. Fresh repositories initialize all
-four kinds ready. Existing state format-2 records need no rewrite. The private
-mTLS GET/POST route is
-`/internal/repositories/{owner}/{name}/discussion-submissions/{kind}`, with `kind`
-`issue`, `pull`, `bulk` or `pins`. POST uses `{version}` and the existing versioned
-preparation status. The previous private `state-submissions` route is removed;
-update private peers and CLI clients together.
-
-## Atomic discussion state actions
-
-`cells/repository/collaboration/state/` composes canonical comment writers and
-issue/PR state commands in one native transaction. A nested SDK transaction rolls
-back tentative comments, counters, search, activity and progress on rejection.
-The enclosing scope commits the terminal applied/rejected decision and transport
-receipt together. `collaboration/v1/state-submissions/{subject}/{uuid}` retains
-the original digest and either the canonical comment number or minimal rejection
-reason. Both decisions recover before later archive/version/role/merge checks;
-a rejected intent cannot become executable after circumstances change. Current
-HTTP repository membership still gates access.
-
-Standalone comment inputs and digests stay unchanged. HTTP marks immutable-payload
-validation and confirmed native domain rejection with
-`X-Crab-Write-Outcome: rejected`. Context errors and submission-identity conflicts
-remain uncertain, including errors before a retry reaches native execution; an
-earlier attempt may have committed. Retry the unchanged original intent after
-resolving availability/access. After a confirmed rejection, a deliberate new
-browser action gets a fresh UUID even with unchanged content. Public output
-exposes existing comment DTOs, with final membership checks after enrichment.
-
-Other mutation owners and their UI submission controllers remain in the audit;
-this shared journal establishes the contract for these three feature families.
-
-## Bounded bulk discussion edits
-
-`cells/repository/collaboration/bulk/` composes existing issue/PR edit and milestone
-assignment commands inside one native transaction. HTTP preparation and edits bind
-the stable repository UUID; reused owner/name routes cannot retarget a selection.
-Selection reads bind record and independent milestone assignment versions. Up to 100 explicit subjects share one
-success/rejection; no unbounded query mutation or cross-Cell transaction is implied.
-Labels are merged against one active catalog snapshot so retired source IDs cannot
-block a later delta. Plain per-item writers and their receipt formats are unchanged.
-
-Permanent `collaboration/v1/bulk-submissions/{uuid}` documents bind the exact targets,
-versions, action and qualified actor. They store a terminal count/rejection and
-digest, rather than another copy of discussion records. Recovery precedes fresh role/archive/version checks;
-current HTTP read access still gates every response. Current-roster assignee/name
-snapshots are excluded from intent identity, and fresh additions require a complete
-eligible match. The proven-rejection marker is shared in `api/write.rs`; context,
-repository-identity and submission-identity errors preserve the original intent.
-Bulk HTTP admission defers archive policy to this native owner so committed
-submissions remain recoverable after archive. Existing repositories explicitly
-prepare the bulk ledger through either issue/pull state preparation. No index
-rebuild, SQL DDL, dependency change or automatic authority cutover is involved.
-
-### Prepare pull lifecycle metadata
-
-Before reopening traffic on an existing repository, run:
-
-```sh
-"$SERVER" --config /secure/server.toml cells prepare-pull-state --owner OWNER --name REPO
-```
-
-Private mTLS GET/POST `pull-state` exposes the same independently versioned
-status/frame contract as `issue-state`. The shared lifecycle preparation owner
-advances at most eight subject/activity steps per transaction. Fresh repositories
-initialize both metadata relations. Serving never installs missing schemas;
-pull detail/list reads and state/merge writers fail with 503
-`schema_upgrade_required` until preparation finishes.
-
-`repository_pull_lifecycle` stores nullable close and merge-completion times.
-Canonical pull records, original command payloads/outcomes and immutable events
-retain their formats. Preparation uses the latest direct state transition only
-when it agrees with canonical state. Missing or conflicting history stays null;
-reservation/last-edit times cannot prove completion. SQL rows and the preparation
-cursor commit together, and native receipts replay the original outcome.
-
-Close/reopen and merge completion update lifecycle metadata in the same native
-transaction as the canonical pull, milestone progress and activity. Ordinary
-edits and exact merge retries preserve it. No search-index format change or
-rebuild is required. Update all peers and embedded UI together; mixed-version
-serving is unsupported.
-
-Fork pull requests store the immutable head repository UUID in a native
-document alongside the upstream pull row. The document, row, submission
-digest, and search projection commit in one Cell transaction. Existing pull
-rows already imply a head in the upstream repository when the document is
-absent. This addition requires no schema preparation or index rebuild.
-
-### Prepare review dismissal storage
-
-```sh
-"$SERVER" --config /secure/server.toml cells prepare-review-state --owner OWNER --name REPO
-```
-
-Fresh repository initialization creates `repository_pull_review_dismissals` and
-its format marker. Existing repositories use the private mTLS GET/POST
-`review-state` route and version-zero preparation above; repeating it is a no-op.
-It installs an empty canonical relation, not a derived index or historical reader.
-Review details, conversation review entries and reviewer summaries fail with
-503 `schema_upgrade_required` until preparation completes. Other canonical
-review records, existing receipt bytes and the discussion index stay intact.
-Deploy all serving peers and embedded UI together before reopening traffic.
-
-Dismissal, exact-decision removal, review/PR version changes, immutable activity
-and permanent recovery ledger share one native transaction and SDK output gate.
-SQL stores the complete reason under the existing body limit. Detail/conversation
-pages include it in their byte budget before admitting an entry, so large reasons
-remain paged and complete. Current catalog grants still supply capabilities;
-this does not implement native cross-Cell grant fencing or new team restrictions.
-
-Before protections are saved, HTTP composition supplies the configured initial
-branch classification. The command prefers stored rules from its own transaction;
-an empty saved set overrides the initial policy. Review snapshot details preserve
-the distinction between absent and empty rules and include the exact base ref for
-public capability composition. Update serving peers together for this private
-native input/read contract; no persisted schema or receipt rewrite is needed.
-
-
-### Prepare review status search
-
-Discussion index format 12 adds `discussion_index_pull_sources`, a derived
-relation containing base/head refs and the completed merge's recorded source
-head. Run the existing private `cells rebuild-search --owner OWNER --name REPO`
-for each repository before reopening list traffic. Missing preparation returns
-503 `discussion_index_unavailable`; request handlers never install its schema.
-The bounded rebuild decodes completed merges through their native binary codec
-and preserves canonical records and permanent submission ledgers. Native
-transport receipts continue their existing bounded append/pruning lifecycle.
-
-Required/approved filters validate a captured source token against the ready
-immutable Git ref epoch. Counts and page rows share one native read. Filtered
-rollups reuse that epoch and reject source-version changes; cursors also bind
-source identity and effective branch rules. HTTP schedules existing bounded
-reconciliation and returns `review_index_pending` when refs are not ready.
-No-review and changes-requested predicates use canonical active decisions and
-need no ref projection. New commits invalidate approval freshness but do not
-resolve another reviewer's requested changes; list summaries and protected merge
-checks share this rule.
-
-Deploy serving peers and embedded UI together: private search inputs carry
-optional captured source context and private rollup inputs carry a source token.
-There is no old-input decoder, canonical review migration, new environment
-option, dependency override or implicit preparation.
-
-### Prepare pull request closing references
-
-Discussion index format 13 adds a derived reverse index for closing references
-in pull request descriptions. Use `cells rebuild-search --owner OWNER --name REPO`
-on each existing repository before opening traffic. The bounded Pulls phase
-indexes existing descriptions and any completed merge snapshots. Canonical
-description, manual link, lifecycle and receipt records retain their formats.
-Historical merges do not generate closure events during the rebuild.
-
-## Initial discussion metadata
-
-Issue and PR create requests accept optional `metadata` containing `label_ids`,
-`assignee_ids` and `milestone`. The HTTP owner normalizes IDs and resolves current
-triage/roster authority; the native creation owner validates active targets before
-number allocation. Creation, initial label/assignee snapshots, milestone assignment,
-progress, activity, search projections and successful submission reservations share
-one transaction. New discussions retain version one.
-
-Selection IDs add tagged digest terms; an empty selection adds none. Existing
-successful text-only reservations keep their identity and return current records,
-without reapplying the original metadata. Actor/assignee display names and current
-permission snapshots do not change that identity. Metadata rejections have a
-permanent digest-bound KV decision; the same request cannot execute after later
-permission/target changes. Only that authoritative outcome receives the proven
-rejection header. Other failures retain uncertain client intent.
-
-PR creation comparison reads now return only original base/head tips, including
-those captured by a metadata rejection. Recovery cannot rebind an unknown request
-to moved/deleted branches. Upgrade all peers together for the changed private
-create inputs and read-16 output; mixed private DTOs are unsupported. No DDL,
-search-index format change, explicit preparation or serving compatibility reader
-was added. The existing native grant-cutover and pinned-runtime limitations remain.
-
-
-## SSO group access
-
-Repository grants remain catalog-owned. The access list now includes exact OIDC
-`groups` grants in the same record as individual members; the existing CAS and
-immutable audit outbox cover both. Empty groups add no terms to existing membership
-digests. Directory, Organization and Repository Cell schemas are unchanged, and
-there is no group-to-organization membership synchronization or grant cutover.
-
-Verified ID-token groups are bounded and stored only in private durable sessions,
-not public identities or discussion records. Session/Git revocation retains its
-existing marker/parent ordering. Current ACL reads combine individual and group
-roles, preserve admitted repository UUID constraints, and cap token permissions.
-Missing, overage and distributed claims provide no group authority. Sessions with
-groups expire within fifteen minutes or the earlier ID-token expiry.
-
-Upgrade all serving peers before adding group grants or starting group-backed
-sessions: older strict catalog/session readers reject their new fields. Deploy
-the administration UI and API together: a complete access-list replacement
-now requires explicit `groups`, and returns effective `can_admin` plus the group
-capability. This prevents old clients from clearing grants they cannot display.
-Existing sessions without verified groups remain individual-only until a fresh
-SSO login. No Rust dependency/lockfile change or new auth environment/config option
-was introduced. See README's SSO setup and explicit revocation/authority limits.
-
-
-Verification (2026-10-23): 496 native library tests and all 13 CLI tests passed;
-six existing opt-in qualifications remain ignored. UI checks passed all 107 unit
-tests and 174 browser scenarios, including mobile dark access editing, accessibility,
-reload and group-administrator presentation. Strict all-target Clippy, architecture
-gates, Rustfmt, Prettier, frontend/embedded builds and diff checks passed. The
-existing macOS debug linker emitted its large-unwind-section warning.
-
-Real RustFS/OIDC run `ec83c210-b8b2-489e-bdd4-7507c69a210a` verified the advertised
-groups scope, UI access editing, a group-only user creating a native issue,
-non-exposure of private claims, existing Git/LFS credential downgrade, removal
-hiding repository reads, and ACL/session persistence after process restart.
-The final binary is
-`2185152337d98ff547c7401aa0c2ebf0c0a68e6f07bf1bca79dd273788031bc9`.
-Provider-specific cloud tenants were not available; Keycloak/Okta/Entra setup is
-based on their documented OIDC claim contracts and this real protocol fixture.
-
-The existing local preview was stopped when qualification began. Before starting
-the new binary, all 39 canonical tables per Repository Cell were read and hashed;
-after startup those hashes matched, all 20 public resources were available, and
-the access editor was visible. No grants, profiles or organizations were created
-in the preserved preview. Source growth is about 348 production lines for verified
-group claims, shared role resolution, atomic access-list edits and the group editor;
-there is one canonical grant owner and no additional authorization store.
-
-## Shared organization projects
-
-`cells/organization/projects/` owns cross-repository planning inside the native
-Organization Cell. The organization Projects workspace is
-`/-/organizations/{uuid}/projects`. Fresh private organization bootstrap installs
-`projects/schema.sql`. Update peers and prepare an existing organization through
-the private mTLS listener before serving the new feature:
-
-```sh
-crab-server --config server.toml cells prepare-organization-projects \
-  --organization ORGANIZATION_UUID --actor CURRENT_OWNER_ACTOR_UUID
-```
-
-Organizations that predate team authority must first prepare organization teams.
-Project preparation installs new relations/indexes and seeds item revisions in
-restartable frames of 64 existing items. It
-is transactional and idempotent, preserves organization metadata/memberships and
-other receipts, and never runs from a public read or write. Unprepared reads and
-commands fail closed with `schema_upgrade_required`. Deploy the new peer operation
-and audit-event contract together with the embedded UI; no mixed-version reader
-or fallback exists.
-
-Active organization members can read and create projects. Owners and the creator
-in their current membership incarnation manage a project. Leaving/rejoining does
-not revive creator authority. Project leads are planning metadata, not grants.
-Archival retains all data and rejects item/link/planning writes until reopened.
-Repository projects retain their existing ownership and atomic local issue
-creation/conversion; no implicit migration or ownership inference occurs.
-
-Public `/api/organizations/{id}/projects` reads bounded project pages. `/{project}`
-returns metadata and accessible repository links; `/{project}/items` returns
-planning rows/counts with status, priority and repository filters and
-version-checked paging.
-Both project item routes accept an optional `priority` from `0` (No priority)
-through `4` (Low). The filter uses the stored planning priority before counts
-and pagination. Saved views can include a default priority. Filtering uses the
-existing item records and needs no schema preparation beyond project setup.
-Linked repository metadata includes `can_create_issue` for current Write grants
-in the organization. The command revalidates this grant before publishing.
-`/{project}/candidates?repository=UUID&q=QUERY` searches authorized linked source
-work. POST `/commands` and `/cancel` use the same `{request_id,command}` body.
-Commands are `create`, `edit`, `planning`, `repository`, `item`, `create_issue`
-and `remove`.
-Project definitions, properties and links carry the captured project version.
-Item commands carry their own row revision, with zero for a new item. An item's
-linked source identity is fixed. A repository with retained project items cannot
-be unlinked.
-
-Repository links and work references use stable UUIDs, with source kind/number
-stored only in that project. They never copy titles, source state, assignees or
-private identities. Source metadata is read in bounded repository snapshots,
-then enriched through the existing assignee boundary. Current repository grants
-are checked after enrichment, and organization access/version is checked again
-before returning rows. Inaccessible sources expose only a redacted project row,
-without source UUID/name/number, title or body. Project counts describe planning
-membership, including redacted rows; they make no source-access or merge claims.
-There is no distributed transaction or grant inheritance between Cells.
-
-When a stored issue has moved, the project row reads and displays its current
-published work through the issue redirect chain. It rechecks the original and
-intermediate grants as well as the final repository grant. The row's planning
-item and `source_repository` retain the stored address so edits use the same
-item ID, revision, and history. New placements still require a live source.
-The repository filter and its counts use the published location. The filter
-picker includes readable destinations even when they are outside the Project's
-linked repository list. Filtered pages batch location reads by Repository Cell
-and recheck their revisions and grants before returning counts or a cursor.
-
-When a manager adds an issue, admission resolves the Project's saved placements
-and any still-pending issue publications through their durable receipts. The
-Organization Cell checks the observed Project version before recording the
-result. A stale comparison can retry the same request. Adding an equivalent
-address returns the existing placement outcome without exposing restricted
-source addresses or replacing the item's fields.
-
-For `create_issue`, the Organization Cell reserves a new item or a saved draft
-under the actor and payload digest. Conversion includes `draft_version` and
-reserves that revision against edits and removal. A committed issue replaces
-the draft in place and advances its revision. A rejected or cancelled
-publication leaves the saved draft in place. The reservation pins the linked
-repository and ownership epoch. The Repository Cell commits the issue, optional issue
-type, and a separate publication receipt in one transaction. Replaying or
-cancelling the browser request first recovers that receipt. A committed
-issue can be linked after source access changes, while a fresh publication
-requires live Project management and repository Write access. Project
-archival, source unlinking, and changes that invalidate reserved planning
-fields wait for the interrupted submission to settle. A project can have
-four pending issue submissions. After five minutes, a durable Organization
-Cell alarm recovers an existing source receipt or fences an unstarted issue
-submission. It holds the reserved request digest and repository UUID without
-retaining draft text or browser credentials. The alarm retries an unreachable
-source and processes other due submissions between attempts.
-
-Permanent actor/payload-bound decisions serialize execution, rejection and
-cancellation. Identical retries recover the original minimal result even after
-source or organization access changes; an old organization member may cancel
-only their own submission. A changed payload conflicts. Source-access proof is
-not part of the submission digest and never substitutes for native organization
-authorization. Failed domain changes roll back before a terminal decision commits.
-
-An organization holds at most 200 projects; a project links 20 repositories and
-holds 5,000 items. Lists seek 30 UUIDs and item pages seek 50, with exact planning
-counts. Definitions reuse validated repository project fields/workflows. Shared
-saved views support layouts, planning-status and priority filters; source title/state
-predicates, custom templates and draft-to-source conversion remain local to
-repository projects. Workflow automation and personal/cross-organization project
-discovery are separate features.
-
-The model follows [GitHub's project ownership and linked-work structure](https://docs.github.com/en/issues/planning-and-tracking-with-projects/learning-about-projects/about-projects)
-and [Linear's project overview and planning properties](https://linear.app/docs/projects).
-Native/HTTP tests live with both project owners. Browser interaction, recovery,
-theme and accessibility tests live in `tests/browser/project-workspaces.e2e.ts`
-and `tests/browser/projects.e2e.ts` under `packages/ui/`.
-
-## Repository projects and sub-issues
-
-`cells/repository/projects/` owns repository-scoped project definitions, typed
-issue/PR memberships, draft items, planning fields, saved views, and issue parent
-edges. All records live in the existing native Repository Cell. Fresh repository
-initialization installs `projects/schema.sql`. Existing repositories require an
-explicit private preparation after all serving peers have been updated:
-
-```sh
-crab-server --config server.toml cells prepare-projects --owner OWNER --name NAME
-```
-
-Preparation installs project/parent relations and indexes when absent, and seeds
-item revision format 2 in restartable frames of 64 existing items. It does not
-rewrite issues, PRs, assignments, discussion indexes, or their receipts. Ordinary
-reads and commands return `schema_upgrade_required` until prepared. There is no
-serving-time DDL or historical-reader fallback.
-
-Repository Read permits project reads. Write permits project/item/parent commands;
-repository archival rejects fresh changes. Projects inherit the repository ACL,
-including individual/SSO group grants; they do not create organization or team
-authority. Project archival retains memberships, permits settings/reopening, and
-rejects item changes. Public handlers recheck current catalog membership after
-native reads. Mutation headers retain the shared stable-repository binding.
-
-`projects/commands` and `projects/cancel` accept the same `{request_id, command}`.
-The native transaction commits domain changes, discussion activity, and a
-permanent issuer/subject/payload-bound decision together. A rejection rolls back
-domain work before its decision is recorded. Cancellation either recovers that
-decision or fences an unapplied command. Immutable JSON/body-limit rejections use the existing proven-rejection response
-marker; authority/transport failures remain unproven. An uncertain browser submission retains
-its account, repository UUID, payload, and UUID in per-tab session storage before
-sending, warns before unload, and permits only retry/cancellation until resolved.
-Reload restores that exact intent after matching its account; storage failure
-prevents a new submission. Tab closure ends this browser checkpoint. Unsubmitted
-item/creation/settings/planning-property drafts save their complete editable
-fields and original revisions in separate account/authority/project/item-bound
-records. Workspace controls resume, export or explicitly discard these drafts.
-Rejected and cancelled submissions retain them; applied decisions clear only the
-exact captured draft, including after reload. A storage failure leaves current
-text available and blocks a new submission until checkpointing succeeds.
-Conflicting settings
-and item drafts retain the version on which editing started.
-
-Built-in templates seed workflows, typed fields, and table/board/roadmap views.
-Repository templates copy definitions, without copying issue/PR memberships.
-Definitions allow 12 workflow statuses, 12 views and 20 text/number/date/select
-fields, bounded to 64 KiB. Items allow 24 KiB including their draft body/field
-values. Existing field types remain stable while items exist; select options may
-expand. Removing an occupied workflow status is rejected. Each repository has at
-most 200 projects, each project 1,000 items, and each discussion 20 memberships.
-Project collections seek 20 UUIDs per page; item pages seek 50 and bind subsequent
-pages to the repository revision. Counts and rows share a native snapshot. Board
-counts cover the complete filtered project even when rows are paginated.
-
-Project items reference canonical issues/PRs by kind and number. Native reads
-compose their current title/state, issue parent and direct-child progress, and a
-bounded linked-work summary in the same transaction. Title search for adding work
-uses the existing discussion index; `#number` uses indexed point reads. Planning
-status is independent of issue state and PR merge readiness. Draft-to-issue
-conversion, project attachment, and optional parent assignment commit atomically;
-failed attachment leaves neither an orphan issue nor a lost draft.
-
-Sub-issues have one versioned parent, at most 100 direct children and 16 levels.
-Reparenting checks ancestors and a bounded subtree before changing either edge.
-Removing a parent keeps its version tombstone, preventing delayed edits from
-replacing a newer relationship. Parent activity appears in both issue timelines.
-Creating a sub-issue from its parent is one native transaction. Child progress
-reads canonical issue states and updates immediately when children close/reopen.
-Triage can manage these relationships in the repository. Project mutations
-require Write access.
-
-The parent retains its explicit sibling priorities in a bounded native document.
-Reads join the live parent edges with issue titles and states in one query.
-Reparenting removes the old priority and appends to the new parent's saved
-order in the same transaction. The hierarchy route accepts `limit=1…100` and
-includes an opaque `order_token` when a limit is supplied. The existing
-`after` cursor continues from the named child in the current order. Reordering
-binds the exact sibling list and the two direct children to a permanent command
-receipt. A stale order is rejected and replay returns the saved decision.
-Existing hierarchy records use issue-number order until the parent is customized.
-This change needs coordinated peers and UI, with no new schema preparation.
-
-This is repository project management. Organization projects have the independent
-authority described above; project-specific ACLs, workflow automation and
-analytics are outside this slice.
-
-## Project item revisions and history
-
-`cells/planning/` owns shared item revision tombstones and append-only history;
-each project owner performs authorization and domain validation. Fresh Cells
-initialize format 2. Existing Cells require the private preparation above;
-ordinary serving never installs its DDL or reads an older format. The private
-organization status command is `cells organization-projects-status
---organization UUID --actor OWNER_UUID`. Status reports outdated, migrating
-with copied count/revision, or ready. Update all peers and the UI together.
-
-Item create uses revision zero. Edit, removal and draft conversion use the item
-row's revision. The native transaction advances both that item revision
-and the project collection revision. Two different items can change independently;
-same-item stale edits return permanent `item_conflict` decisions containing only
-the project/item UUID and current item revision. Tombstones prevent a delayed
-create or edit resurrecting a removed item. Definitions, links and planning
-properties retain project-version comparison; collection paging remains checked.
-Stored submission receipts retain their original payload/decision and are not
-rewritten by preparation.
-
-Successful project changes append actor, target, time, collection revision and
-previous/new planning values in the same domain transaction. Field paths use
-JSON Pointer escaping; each custom value has its own path. Rejections, cancellation
-and identical replay do not append changes. Preparation seeds revision one for
-existing items without fabricating past actors or history.
-
-Bulk field edits use the same item mutation inside one savepoint. One
-conflict rolls back every item change, revision and history entry. The
-outer Project submission transaction records the terminal result for exact
-replay. Organization Projects resolve the selected placement IDs to their
-stored sources and check current repository access before the write. The
-browser records an inverse edit in the submission journal and uses the next
-item revisions for Undo.
-
-Both project APIs expose `/{project}/history`: newest-first by default,
-`before=REVISION` for older UI entries, or `after=REVISION` for ascending worker
-consumption, with ten entries and an exclusive next cursor. Both directions
-cannot be requested together. Immutable entries remain stable during concurrent
-appends. Reads still require current project authority, final membership checks,
-and independent source grants. Public actors contain account IDs, recorded names
-and public profiles, never qualified authentication claims. History shows the
-public account ID when an organization actor has no public name. Organization history redacts
-inaccessible source IDs and subjects; planning fields remain project-owned.
-The browser History tab and same-item comparison reuse the shared shadcn controls.
+What the run does:
+
+- The browser alternates between losing a committed reply (restart, handoff)
+  and losing the request before it reaches the server (crash, restore).
+- It keeps the original request through process replacement, then reloads and
+  replays it. Its tab and public origin stay unchanged during handoff and
+  restore.
+- The harness compares all ten repositories' references and all repository and
+  organization projects' fields, items and complete history. It requires one
+  item and one attributed history entry for each recovered submission.
+- It leaves the preview running and keeps private failure evidence.
+- It warms the organization before submission. Cold first-use availability is
+  separate.
+- Handoff starts another native server with an independent local cache. It then
+  scales down the original owner through private mTLS. Handoff acquires
+  ownership before demand-driven restore finishes.
+- After each transition, the harness waits up to six minutes for all ten private
+  Cell checks to report prepared project and projection state. It keeps each
+  diagnostic attempt. Recovery timing includes that wait. Ordinary HTTP budgets
+  are unchanged.
+- Backup stops every writer and copies the complete configured root to a new
+  local fixture bucket. It compares every object's SHA-256, size and application
+  metadata. It verifies that both inventories stayed stable. It starts
+  restoration with another empty cache.
+- Only its own restore bucket and generated successor cache are cleanup targets.
+  Allow space for the complete root plus the restore cache.
+- `--phases` selects a subset for diagnosis. A subset pass does not qualify the
+  omitted phases.
+- The full-root phase needs a loopback S3 fixture and Python `boto3`. Install
+  `boto3` in the interpreter used for qualification.
+- Full-root transfer uses bounded GET/PUT streams with 32 MiB multipart parts.
+  It verifies every copied object's bytes and metadata. It does not need
+  server-side `CopyObject` support.
+
+### Feature evidence
+
+Directory and profiles:
+
+- Native tests cover explicit preparation, authority/receipt isolation,
+  concurrent handle claims, qualified identity separation, stable IDs,
+  versions, replay and restart.
+- The full isolated server suite passed 325 tests, with five existing cases
+  ignored. This included Directory remote reads and receipt replay after mTLS
+  handoff in object and fleet durability modes.
+- A real RustFS browser run enrolled and renamed an actor and visited its stable
+  public URL. It verified unchanged profile data after process restart and
+  repository-index rebuild.
+- HTTP tests cover session/CSRF, private-claim exclusion and Git-token
+  rejection.
+- All 72 UI browser tests and 107 unit tests passed. UI and server builds,
+  all-target Clippy and architecture checks passed.
+
+Discussion index format 2:
+
+- It passed the full isolated server suite: 329 passed, five existing ignored.
+- Real RustFS browser selection, milestone queries and choices survived process
+  restart and interrupted rebuild.
+- Two persistent local format-1 indexes reported `outdated` and were explicitly
+  rebuilt to format 2. Canonical repository records, milestones and assignments
+  compared unchanged.
+- The final mobile dropdown margin passed focused keyboard, accessibility and
+  layout checks after the 75-test full browser run.
+- This proves index preparation and the implemented list filter. It does not
+  complete organization or project authority.
+
+Label choices:
+
+- The slice passed 333 isolated server tests (five existing ignored), 107 UI
+  unit tests and all 80 browser tests.
+- The embedded UI ran native multi-label, exclusion and no-label queries against
+  real RustFS. Exact records, choice destinations and counts survived process
+  restart.
+- The qualification script keeps label-choice and filter restart receipts.
+- Both persistent preview repositories compared unchanged after the
+  server-only update.
+- Label choices reuse canonical SQL records and format-2 indexes, so no rebuild
+  is required.
+- UI and server builds, all-target Clippy, formatting and architecture checks
+  passed.
+
+List attribution:
+
+- The slice passed 336 isolated server tests (five existing ignored). This
+  included the new Directory lookup after native mTLS owner handoff in object
+  and fleet durability modes.
+- It passed 107 UI unit tests, 86 browser tests, final focused
+  maximum-handle/mobile-containment checks, builds, all-target Clippy,
+  formatting and architecture checks.
+- These reads add no repository or index format and no stored-reply migration.
+  The new private Directory operation and list DTO need matching application
+  versions and explicit Directory preparation.
+- The embedded UI followed real RustFS-backed mixed-list author links to a
+  stable public profile, including a maximum-length handle in dark/mobile
+  layout.
+- Attribution survived process restart and index rebuild. The process script
+  keeps the new attribution-restart receipt next to the existing Git/merge
+  proof.
+- The persistent preview's two repositories compared unchanged after its update.
+  Its operator profile is still unenrolled.
+
+SSO group access, verified 2026-10-23:
+
+- 496 native library tests and all 13 CLI tests passed. Six existing opt-in
+  qualifications stay ignored.
+- UI checks passed all 107 unit tests and 174 browser scenarios. These included
+  mobile dark access editing, accessibility, reload and group-administrator
+  presentation.
+- Strict all-target Clippy, architecture gates, Rustfmt, Prettier,
+  frontend/embedded builds and diff checks passed. The existing macOS debug
+  linker emitted its large-unwind-section warning.
+- Real RustFS/OIDC run `ec83c210-b8b2-489e-bdd4-7507c69a210a` verified the
+  advertised groups scope, UI access editing, and a group-only user creating a
+  native issue. It verified that private claims were not exposed, that existing
+  Git/LFS credentials were downgraded, and that removal hid repository reads.
+  ACLs and sessions persisted after process restart.
+- The final binary is
+  `2185152337d98ff547c7401aa0c2ebf0c0a68e6f07bf1bca79dd273788031bc9`.
+- Provider-specific cloud tenants were not available. Keycloak, Okta and Entra
+  setup is based on their documented OIDC claim contracts and this real
+  protocol fixture.
+- The existing local preview was stopped when qualification began. Before the
+  new binary started, all 39 canonical tables per Repository Cell were read and
+  hashed. After startup those hashes matched, all 20 public resources were
+  available and the access editor was visible.
+- No grants, profiles or organizations were created in the preserved preview.
+- Source growth is about 348 production lines, for verified group claims,
+  shared role resolution, atomic access-list edits and the group editor. There
+  is one canonical grant owner and no additional authorization store.

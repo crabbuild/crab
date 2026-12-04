@@ -1,0 +1,72 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 480" role="img" aria-labelledby="title description">
+  <title id="title">Native Cellar node lifecycle</title>
+  <desc id="description">A node starts by verifying every repository Cell while readiness stays closed. It then serves public traffic and background work. On stop it drains public work first and keeps private transport until native shutdown finishes. Normal termination uses Preserve so the node can restart at the same address. Scale-down through the private endpoint uses Handoff, which releases ownership to a running successor node; the HTTP 202 only acknowledges the request.</desc>
+  <defs>
+    <style>
+      text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
+      .title { fill: #f8fafc; font-size: 23px; font-weight: 700; }
+      .subtitle { fill: #94a3b8; font-size: 13px; }
+      .name { fill: #f8fafc; font-size: 16px; font-weight: 650; text-anchor: middle; }
+      .detail { fill: #cbd5e1; font-size: 12px; text-anchor: middle; }
+      .edge { fill: #94a3b8; font-size: 11px; text-anchor: middle; }
+      .note { fill: #94a3b8; font-size: 12px; }
+    </style>
+    <marker id="cyan" markerWidth="9" markerHeight="7" refX="8" refY="3.5" orient="auto">
+      <path d="M0 0 9 3.5 0 7Z" fill="#22d3ee"/>
+    </marker>
+    <marker id="green" markerWidth="9" markerHeight="7" refX="8" refY="3.5" orient="auto">
+      <path d="M0 0 9 3.5 0 7Z" fill="#34d399"/>
+    </marker>
+  </defs>
+  <rect width="1200" height="480" rx="18" fill="#0f172a"/>
+  <text x="34" y="42" class="title">Node lifecycle</text>
+  <text x="34" y="65" class="subtitle">Verify, serve, drain, then stop with Preserve (restart) or Handoff (scale-down).</text>
+
+  <path d="M200 228 H242" fill="none" stroke="#22d3ee" stroke-width="2" marker-end="url(#cyan)"/>
+  <path d="M420 228 H462" fill="none" stroke="#22d3ee" stroke-width="2" marker-end="url(#cyan)"/>
+  <path d="M660 228 H695 V140 H722" fill="none" stroke="#34d399" stroke-width="2" marker-end="url(#green)"/>
+  <path d="M660 228 H695 V315 H722" fill="none" stroke="#34d399" stroke-width="2" marker-end="url(#green)"/>
+  <path d="M930 140 H972" fill="none" stroke="#34d399" stroke-width="2" marker-end="url(#green)"/>
+  <path d="M930 315 H972" fill="none" stroke="#34d399" stroke-width="2" marker-end="url(#green)"/>
+  <text x="951" y="130" class="edge">exit</text>
+  <text x="951" y="305" class="edge">release</text>
+
+  <rect x="30" y="183" width="170" height="90" rx="10" fill="#164255" stroke="#22d3ee"/>
+  <text x="115" y="214" class="name">Start</text>
+  <text x="115" y="237" class="detail">verify every</text>
+  <text x="115" y="255" class="detail">repository Cell</text>
+
+  <rect x="250" y="183" width="170" height="90" rx="10" fill="#164255" stroke="#22d3ee"/>
+  <text x="335" y="214" class="name">Serve</text>
+  <text x="335" y="237" class="detail">public traffic</text>
+  <text x="335" y="255" class="detail">background work runs</text>
+
+  <rect x="470" y="183" width="190" height="90" rx="10" fill="#164255" stroke="#22d3ee"/>
+  <text x="565" y="214" class="name">Drain</text>
+  <text x="565" y="237" class="detail">public work first</text>
+  <text x="565" y="255" class="detail">private transport last</text>
+
+  <rect x="730" y="95" width="200" height="90" rx="10" fill="#175045" stroke="#34d399"/>
+  <text x="830" y="126" class="name">Preserve</text>
+  <text x="830" y="149" class="detail">normal termination</text>
+  <text x="830" y="167" class="detail">for a later restart</text>
+
+  <rect x="730" y="270" width="200" height="90" rx="10" fill="#175045" stroke="#34d399"/>
+  <text x="830" y="301" class="name">Handoff</text>
+  <text x="830" y="324" class="detail">private scale-down</text>
+  <text x="830" y="342" class="detail">HTTP 202 = request only</text>
+
+  <rect x="980" y="95" width="190" height="90" rx="10" fill="#1e293b" stroke="#94a3b8"/>
+  <text x="1075" y="126" class="name">Restart</text>
+  <text x="1075" y="149" class="detail">same peer address</text>
+  <text x="1075" y="167" class="detail">same node identity</text>
+
+  <rect x="980" y="270" width="190" height="90" rx="10" fill="#1e293b" stroke="#94a3b8"/>
+  <text x="1075" y="301" class="name">Successor node</text>
+  <text x="1075" y="324" class="detail">takes ownership</text>
+  <text x="1075" y="342" class="detail">must already run</text>
+
+  <text x="34" y="410" class="note">Exit succeeds only after ingress, application, Cell, log and local-durability phases finish with no pending work.</text>
+  <text x="34" y="432" class="note">Handoff budget: 90 s total and 25 s without progress, inside the 110 s shutdown deadline.</text>
+  <text x="34" y="454" class="note">The last node must use normal termination (Preserve), not Handoff.</text>
+</svg>

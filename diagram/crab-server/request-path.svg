@@ -1,0 +1,102 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 700" role="img" aria-labelledby="title description">
+  <title id="title">crab-server request path</title>
+  <desc id="description">The crab-server binary parses its CLI and calls serve, which hosts the HTTP router and its security boundary. Browser, Git, GitHub client and S3 requests enter the router. The app module admits each request through authentication and repository membership. Admitted requests reach the api and github handlers, the native Git handlers, or the S3 adapter. Handlers read and write Repository, Organization and Directory Cells and the catalog. Git receive and S3 writes publish through crab-write. Cells, the catalog and Git publication all persist to object storage.</desc>
+  <defs>
+    <style>
+      text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
+      .title { fill: #f8fafc; font-size: 23px; font-weight: 700; }
+      .subtitle { fill: #94a3b8; font-size: 13px; }
+      .name { fill: #f8fafc; font-size: 16px; font-weight: 650; text-anchor: middle; }
+      .detail { fill: #cbd5e1; font-size: 12px; text-anchor: middle; }
+      .edge { fill: #94a3b8; font-size: 11px; text-anchor: middle; }
+    </style>
+    <marker id="arrow" markerWidth="9" markerHeight="7" refX="8" refY="3.5" orient="auto">
+      <path d="M0 0 9 3.5 0 7Z" fill="#94a3b8"/>
+    </marker>
+    <marker id="cyan" markerWidth="9" markerHeight="7" refX="8" refY="3.5" orient="auto">
+      <path d="M0 0 9 3.5 0 7Z" fill="#22d3ee"/>
+    </marker>
+    <marker id="green" markerWidth="9" markerHeight="7" refX="8" refY="3.5" orient="auto">
+      <path d="M0 0 9 3.5 0 7Z" fill="#34d399"/>
+    </marker>
+    <marker id="violet" markerWidth="9" markerHeight="7" refX="8" refY="3.5" orient="auto">
+      <path d="M0 0 9 3.5 0 7Z" fill="#a78bfa"/>
+    </marker>
+  </defs>
+
+  <rect width="1200" height="700" rx="18" fill="#0f172a"/>
+  <text x="34" y="42" class="title">crab-server request path</text>
+  <text x="34" y="65" class="subtitle">Cyan: crab-server modules · green: native Cells · violet: durable storage. Admission runs before any storage or Git effect.</text>
+
+  <!-- process and entry -->
+  <path d="M260 135 H292" fill="none" stroke="#22d3ee" stroke-width="2" marker-end="url(#cyan)"/>
+  <path d="M540 135 H572" fill="none" stroke="#22d3ee" stroke-width="2" marker-end="url(#cyan)"/>
+  <path d="M920 135 H868" fill="none" stroke="#94a3b8" stroke-width="2" marker-end="url(#arrow)"/>
+  <path d="M720 170 V212" fill="none" stroke="#22d3ee" stroke-width="2" marker-end="url(#cyan)"/>
+
+  <!-- admission fan-out -->
+  <path d="M720 280 V332" fill="none" stroke="#22d3ee" stroke-width="2" marker-end="url(#cyan)"/>
+  <path d="M720 306 H440 V332" fill="none" stroke="#22d3ee" stroke-width="2" marker-end="url(#cyan)"/>
+  <path d="M720 306 H1000 V332" fill="none" stroke="#22d3ee" stroke-width="2" marker-end="url(#cyan)"/>
+
+  <!-- handlers to state -->
+  <path d="M440 400 V467" fill="none" stroke="#34d399" stroke-width="2" marker-end="url(#green)"/>
+  <path d="M320 366 H170 V467" fill="none" stroke="#22d3ee" stroke-width="2" marker-end="url(#cyan)"/>
+  <path d="M640 400 V440 H520 V467" fill="none" stroke="#34d399" stroke-width="2" marker-end="url(#green)"/>
+  <path d="M760 400 V440 H840 V467" fill="none" stroke="#94a3b8" stroke-width="2" marker-end="url(#arrow)"/>
+  <path d="M1000 400 V440 H900 V467" fill="none" stroke="#94a3b8" stroke-width="2" marker-end="url(#arrow)"/>
+  <text x="870" y="432" class="edge">publish</text>
+
+  <!-- state to storage -->
+  <path d="M440 540 V597" fill="none" stroke="#a78bfa" stroke-width="2" marker-end="url(#violet)"/>
+  <path d="M870 540 V597" fill="none" stroke="#a78bfa" stroke-width="2" marker-end="url(#violet)"/>
+  <path d="M170 540 V630 H312" fill="none" stroke="#a78bfa" stroke-width="2" marker-end="url(#violet)"/>
+
+  <rect x="40" y="100" width="220" height="70" rx="10" fill="#164255" stroke="#22d3ee"/>
+  <text x="150" y="128" class="name">Binary + CLI</text>
+  <text x="150" y="150" class="detail">main.rs · cli/mod.rs</text>
+
+  <rect x="300" y="100" width="240" height="70" rx="10" fill="#164255" stroke="#22d3ee"/>
+  <text x="420" y="128" class="name">serve</text>
+  <text x="420" y="150" class="detail">server/mod.rs · lifecycle</text>
+
+  <rect x="580" y="100" width="280" height="70" rx="10" fill="#164255" stroke="#22d3ee"/>
+  <text x="720" y="128" class="name">HTTP router + boundary</text>
+  <text x="720" y="150" class="detail">server/http/</text>
+
+  <rect x="920" y="100" width="240" height="70" rx="10" fill="#1e293b" stroke="#94a3b8"/>
+  <text x="1040" y="128" class="name">Clients</text>
+  <text x="1040" y="150" class="detail">browser · Git · gh · S3</text>
+
+  <rect x="580" y="215" width="280" height="65" rx="10" fill="#164255" stroke="#22d3ee"/>
+  <text x="720" y="242" class="name">app admit</text>
+  <text x="720" y="263" class="detail">app.rs · auth/ · membership</text>
+
+  <rect x="320" y="335" width="240" height="65" rx="10" fill="#164255" stroke="#22d3ee"/>
+  <text x="440" y="362" class="name">api/ · github/</text>
+  <text x="440" y="383" class="detail">browser and gh handlers</text>
+
+  <rect x="600" y="335" width="240" height="65" rx="10" fill="#164255" stroke="#22d3ee"/>
+  <text x="720" y="362" class="name">git/</text>
+  <text x="720" y="383" class="detail">Git · receive · LFS</text>
+
+  <rect x="880" y="335" width="240" height="65" rx="10" fill="#164255" stroke="#22d3ee"/>
+  <text x="1000" y="362" class="name">s3/</text>
+  <text x="1000" y="383" class="detail">S3 protocol adapter</text>
+
+  <rect x="60" y="470" width="220" height="70" rx="10" fill="#164255" stroke="#22d3ee"/>
+  <text x="170" y="498" class="name">catalog/</text>
+  <text x="170" y="520" class="detail">repositories · grants</text>
+
+  <rect x="320" y="470" width="240" height="70" rx="10" fill="#175045" stroke="#34d399"/>
+  <text x="440" y="498" class="name">Native Cells</text>
+  <text x="440" y="520" class="detail">Repository · Org · Directory</text>
+
+  <rect x="740" y="470" width="260" height="70" rx="10" fill="#1e293b" stroke="#94a3b8"/>
+  <text x="870" y="498" class="name">crab-write</text>
+  <text x="870" y="520" class="detail">Git publication · journal</text>
+
+  <rect x="320" y="600" width="680" height="60" rx="11" fill="#312448" stroke="#a78bfa"/>
+  <text x="660" y="627" class="name">Object storage</text>
+  <text x="660" y="646" class="detail">Cell roots · catalog · Git objects · LFS</text>
+</svg>
