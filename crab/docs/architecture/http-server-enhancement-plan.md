@@ -652,7 +652,7 @@ non-test LOC growth and delete duplicate paths introduced during iteration.
 - [ ] Tracked report documents passed gates and exact remaining gaps. Keep raw
   JSON, request traces, credentials, binaries and clones outside the PR,
   including `capsule-v2-nextjs-5000-rustfs-20261011.json`.
-- [ ] Update `crates/crab-server/REFERENCE.md` with resulting behavior and
+- [ ] Update `crates/crab-server/docs/` with resulting behavior and
   qualification limits. Mark each slice complete only with its proof receipt.
 
 The previous Next.js fixture had no reachable Crab/LFS pointers. Reuse the

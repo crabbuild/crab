@@ -1,0 +1,1467 @@
+# Repository browser and application APIs
+
+The browser and JavaScript Object Notation (JSON) API share the same authorization, snapshot, publication, and storage contracts. Browser links keep a selected branch for navigation and pin historical pages to a full commit OID.
+The blame view links commit OIDs and subjects to immutable commit details. Its attribution and source panes are separated by a pointer- and keyboard-resizable handle; arrow keys resize incrementally, Home and End select the supported bounds, and double-click restores the default.
+
+## Scan the browser feature map
+
+| View | Capabilities |
+| --- | --- |
+| Repository root | Selected commit, file table, repository details, rendered README, request timing, and Code menu |
+| Branch and tag picker | Search, keyboard navigation, default-branch state, and writer-only creation from the viewed commit |
+| Branches and tags | Natural sorting, protected/default labels, copied names, immutable tips, default comparison, and guarded deletion |
+| Tree and file workspace | Resizable lazy folder-first tree, preserved expansion, breadcrumbs, source, current-file code symbols, format-aware preview, blame, raw bytes, copy, download, edit, and delete |
+| History and comparison | Signed pagination, first-parent path history, a persistent change tree with independently scrolling jump-linked diffs, split/unified layouts, and exact revision links |
+| Go to file | Bounded full-tree fuzzy search without blob reads; `T` opens and focuses search |
+| Search code | Literal UTF-8 text search on a selected branch, tag, or commit, with directory and case filters, snippets, and commit-pinned line links |
+| Releases | Releases/Tags navigation, search, drafts, publication, edits, deletion, source ZIPs, and binary assets |
+| Pull requests | Conversation, Commits, Checks, Files changed, reviews, shared Markdown formatting, approval state, and merge controls |
+| Review requests | Versioned requests for people and teams, inbox delivery, cancellation, submitted-review fulfillment, and reviewer sidebar |
+| Pull readiness | `PUT /api/repos/{owner}/{name}/pulls/{number}/readiness`; list/detail responses include `draft` |
+| Issues and metadata | Searchable issues, comments, labels, assignees, Markdown formatting and preview, and conflict recovery |
+| Settings | Default branch, exact protection rules, and archive state with stale-version checks |
+| Appearance | System, light, and dark themes persisted across desktop and narrow layouts |
+
+## Browse repository data
+
+`GET /api/repos` returns the repositories visible to the current principal. Repository reads use `GET /api/repos/{owner}/{name}/{action}`.
+
+| Action | Result |
+| --- | --- |
+| `refs` | Symbolic HEAD, unborn HEAD, branches, tags, peeled targets, and protection state |
+| `commit` | One commit, or the latest first-parent commit that changed a path |
+| `commits` | Paginated first-parent history, or the all-parent `rev - base` set |
+| `tree` | Paginated raw-byte directory entries |
+| `tree-attribution` | Last-change commit summaries for one exact tree page |
+| `search` | Bounded fuzzy file-path search without blob-body reads |
+| `code-search` | Bounded content search of a verified commit with an exclusive continuation |
+| `file` | Highlightable file metadata and content |
+| `blob` | Exact Git blob bytes as an attachment |
+| `asset` | Signature-checked PNG, JPEG, GIF, or WebP bytes served inline |
+| `changes` | Changed paths and object metadata for a comparison |
+| `diff` | Split or unified file diff input |
+| `blame` | First-parent blame ranges, backed by the generation-bound commit graph |
+
+Common query parameters follow these contracts:
+
+| Parameter | Contract |
+| --- | --- |
+| `rev` | Ref or full commit OID. Defaults to symbolic HEAD |
+| `path` | Optional UTF-8 Git path |
+| `path_hex` | Optional hexadecimal raw Git path. Use exactly one of `path` or `path_hex` |
+| `q` | Required search query from 1 to 128 characters |
+| `limit` | Page or search limit from 1 to 200 |
+| `cursor` | Repository-bound signed cursor for directory or history pagination |
+| `base` | Optional comparison base. Changes and diffs default to the first parent |
+
+Git paths are byte strings, not filesystem paths. The server does not normalize them. Hex encoding preserves names that are not valid UTF-8.
+
+The repository table first requests `tree` and renders that response without
+waiting for history. It then requests `tree-attribution` with the same revision,
+path, cursor and limit. Both successful responses include `generation`, `commit`
+and `directory_oid`; the browser also compares every entry path and object ID
+before adding `last_commit`. A moving branch or navigation race therefore cannot
+attach metadata from a different snapshot.
+
+When canonical generation-bound path state is ready but its SQLite projection
+is still catching up, `tree-attribution` reads the exact requested paths from
+that persistent index while the recurring background projection continues.
+When path state itself has not been published, the endpoint returns HTTP 202
+with `state: "indexing"`, `retry_after_ms`, and `Retry-After`; the browser keeps
+the rendered tree and retries. Corrupt published metadata returns HTTP 503 and
+starts a CAS-fenced rebuild. No case falls back to an interactive history scan.
+Large initial builds checkpoint verified prefixes every 32 commits; exhausting
+one bounded maintenance pass remains a 202 indexing state and the next pass
+resumes that exact Git generation.
+
+Browse-reader and background source caches share a two-second change probe of
+the capsule root, a stable visible-ref capture and the bounded browse-index
+record. Ref CAS can change without changing the root ETag, and graph/path
+publication can change without moving a ref; both are checked. Immutable path
+descriptors are verified on source changes, explicit invalidation and expiry of
+the existing hourly scrub interval. Transport failures retain their source
+error; missing or corrupt path metadata retains the corruption response.
+
+One maintenance worker runs per repository. Completion is retained only when
+the owned index pass verified the complete source and Cell promotion matched
+it. Lease contention or a superseded pass cannot establish completion. Repair
+requests and source changes reopen maintenance; unchanged completed epochs are
+not repeatedly imported between scrubs. Cell reconciliation does not preload
+tree rows: tree/blob responses continue through the verified remote Git reader.
+Attribution batches obey both row and serialized-byte limits, preserving raw
+path bytes. Reconciliation streams authenticated path-state nodes, edges and
+summaries in dependency order, without assembling the complete path-state index
+or reading raw Git commits. Each layer's complete hash and physical page closure
+must validate before the scan finishes. Partial ingestion remains a provisional
+epoch; only successful EOF and a matching source permit promotion. Maintenance
+retains the current layer's component dictionary/page audit and a bounded page
+cache, and performs a full streaming hash pass before its page traversal.
+The commit graph still loads eagerly; bounded opening is a separate milestone.
+
+Projection summaries include retained graph ordinals, including commits removed
+by force-push. Foreground revision resolution checks visibility before consulting
+those rows. Their presence never grants access to retained history.
+
+Projection reads and ingestion use the same native repository Cell as
+collaboration. Cellar owns activation, retention, eviction, and shutdown.
+The canonical application schema stores commit summaries and epoch membership;
+it is created only during explicit repository initialization. Serving does not
+run schema migrations or recreate missing application state.
+The full Next.js idle/load gates still require qualification; focused projection
+tests do not establish production throughput.
+
+Root commits compare against an empty tree. Path history follows the exact first-parent path. Commit history with `base` instead returns commits reachable from `rev` but not from `base`, across every parent.
+
+For a PR comparison, call `changes` with `base`, `rev`, and `merge_base=true`.
+The response includes `base_tip` and `commit` from a single ref capture, plus
+`base`, the effective Git merge base. Pin individual `diff` requests to that
+effective `base` and `commit`. Unrelated histories return 422 `no_merge_base`.
+When several best ancestors exist, the read selects the lowest object ID for
+stable file and review anchors. Git merge-commit generation requires a single
+best ancestor and asks the author to resolve more complex histories in Git.
+Per-file diffs and review anchors resolve the selected path at those commits
+and read its blob-backed content. A mode change counts as a file change even
+when both sides have the same blob ID. The complete change list has its own
+comparison budget.
+
+## Search repository code
+
+**Search code** can find file contents, file paths, or symbol definitions in
+one repository. Select a branch, tag, or full commit, optionally restrict the
+search to an exact directory, and select **Match case** when needed. Each
+excerpt links to its file and line at the commit searched.
+
+Add qualifiers to the search text to narrow a query. For example,
+`language:rust path:/src/**/*.rs symbol:parse` finds Rust definitions in
+`src` and its subdirectories. Bare terms match file contents or paths by default.
+**Search in** can restrict them to one field. Use `repo:owner/name` to select an exact
+repository and `org:` with the organization namespace from the repository
+URL or its UUID. Use `is:fork` for forks and `is:archived` for archived
+repositories. For example, `content:retry NOT (is:fork OR is:archived)`
+finds code in active repositories that have no upstream. These filters use
+current repository access. A query containing only filters lists matching file
+paths.
+
+`path:` matches a case-insensitive substring of the repository-relative path.
+Use `*` or `?` within one path component and `**` across directories.
+For a root-anchored directory glob, use a leading slash, as in `path:/src/**`.
+Quotes keep wildcards literal and allow spaces, as in `path:"release notes"`.
+Adjacent terms and qualifiers are joined by `AND`. Use uppercase `AND`,
+`OR`, and `NOT`. `NOT` binds first, then `AND`, then `OR`. Parentheses
+group expressions. For example, `(dial OR reconnect) NOT path:tests/` matches
+either term outside the tests directory. Separate terms can match different
+lines in the same file. Quote a phrase to require adjacent words in order.
+For mixed queries, `content:` and `symbol:` scope the term they prefix.
+`language:` uses the file extension and accepts C, C++, C#, CSS, Go, HTML,
+Java, JavaScript, JSON, Kotlin, Markdown, PHP, Python, Ruby, Rust, Shell,
+SQL, Swift, TOML, TypeScript, XML, and YAML. Quote text such as
+`"repo:owner/name"` to search for the qualifier itself.
+
+Wrap a pattern in slashes to search with a regular expression. For example,
+`content:/phase [0-9]+\nstatus OK/` matches text across lines,
+`symbol:/^parse_(file|tree)$/` matches definition names, and
+`path:/^src\/.*\.rs$/` matches paths. **Search in** also applies to a bare
+`/pattern/`. Escape a slash inside the pattern with `\/`. Quotes make an
+expression literal. Content expressions see the full UTF-8 file, with
+match fragments linked to their own lines. Larger highlights are shortened.
+Match case sets the default for content and symbol terms, and an inline
+flag such as `(?-i)` can override the default. The Rust regex engine limits
+program size and nesting, and supports patterns without look-around or
+backreferences.
+
+`GET /api/repos/{owner}/{name}/code-search` takes `q`, optional `rev`, an
+optional directory `path`, `kind=any|content|path|symbol` (default `any`),
+`case_sensitive` (default `false`), `limit`
+(1–40 matching files, default 20), and an opaque `cursor`. It returns
+`{commit, items, scanned, skipped, next}`. Each file carries `path`,
+`path_hex`, `more_lines`, and up to six excerpts with `line`, `before`,
+`matched`, and `after`. Supply the same search parameters with `next`
+to continue. A cursor binds the repository UUID, commit, and search filters.
+Subsequent pages use the pinned commit even if the selected branch advances.
+When a query uses `is:archived`, a change to the repository's archive state
+returns 409 `page_changed` on a continuation. Submit the search again to refresh it.
+A query accepts up to 512 characters, 24 terms, 12 nested operators,
+and 128 characters per literal.
+Every request checks current repository access before returning any matches.
+
+A direct page scans up to 128 files in canonical path order. Repository
+search can use the index for the default revision and for symbol queries
+when its tree matches the selected commit. Indexed pages open up to 128
+candidates. Large blobs
+above 256 KiB, binary or invalid UTF-8 data, separately stored Crab or LFS
+content, and files beyond the parser budget are counted as skipped for modes
+that read content. Empty pages can have a continuation. The browser retains
+earlier results when a continuation needs to be retried.
+
+**Symbols** matches literal text within definition names captured by the
+Tree-sitter grammars for C, C++, Go, Java, JavaScript, Python, Rust, and
+TypeScript, including TSX. Pick a result to open the definition at the pinned
+line. Definitions follow the grammar's tag queries and exclude references
+and plain text mentions. Unsupported file extensions are outside this mode's
+scope. [GitHub symbol search](https://docs.github.com/en/search-github/github-code-search/understanding-github-code-search-syntax#symbol-qualifier)
+
+## Search across repositories
+
+Open **Search code** from the global header, or **Search organization code**
+from an organization's repository list. Search file contents, paths, or definitions on
+default branches. Use the same qualifiers, exact directory, and **Match case**
+controls as repository search. A continuation binds the full query and the
+current readable repository scope selected by its qualifiers. Results name
+the repository and link to the exact Git commit, file, and matching line.
+The workspace search URL preserves the query and filters across reloads and
+can be shared. The recipient searches with their own repository access.
+
+`GET /api/code-search` takes `q`, optional `organization` UUID and
+`directory`, `kind=any|content|path|symbol` (default `any`), `case_sensitive`,
+and `cursor`. It returns `groups`, `scanned` paths, `skipped` files,
+`verified` content candidates checked against Git, and `next`. Groups carry
+`id`, `owner`, `name`, `commit`, and matching `files`. Path matches use
+the Git tree and have no excerpts. Each page examines up to four repositories
+and returns up to 20 matching files. A Git scan considers up to 32 paths per
+repository. An indexed content or symbol search can consider all indexed paths
+and checks up to 32 candidates per repository. Follow `next` with the same
+parameters, including after an empty page. A repository in progress keeps
+the same commit until its scan finishes.
+When a query uses `is:archived`, each page checks current archive settings for
+the repositories it visits. A change to those settings while the page runs,
+or to the settings of a repository whose scan is being resumed, returns 409
+`page_changed`. Start over to refresh the results.
+
+An indexed Boolean or regex query examines at most 4,096 path rows per
+repository per page. Follow the continuation even after a page with no
+matches.
+For literals and regular expressions, Crab checks trigrams required by every
+possible match. It derives the required byte runs from the parsed expression,
+including alternation, repetition, inline flags, and Unicode case folding.
+Expressions without required trigrams stay eligible for exact Git verification.
+An unreadable file has unknown content, so a negated content term cannot treat
+it as an absence.
+
+The server builds a default-branch index in the background and keeps one
+current published artifact per repository in object storage. It contains paths
+and separate trigram filters for file text and supported definition names.
+Index construction follows the verified tree and checks each blob's size
+before reconstructing its contents. Eligible objects reuse the packed bytes
+from the size check. Search uses the same bounded read to verify candidates.
+The indexer parses each page in parallel under the shared Git CPU limit
+and assembles the filters in Git path order.
+Larger files get larger text filters to reduce false positives. An
+index answers only for its exact Git tree. Crab verifies returned paths, text,
+and definition locations against Git. During a cold build it makes filters
+once per Git blob and parsing language, even when the file appears at several
+paths. It also reuses filters from the previous tree for incremental builds.
+Short literals and other terms that the
+filter cannot rule out remain candidates. The page reports `indexed_repositories`,
+`scanning_repositories`, and `limited_repositories`. Crab scans Git while a
+matching index is unavailable or exceeds the artifact or memory limit.
+The server rebuilds the new index format in its own storage slot, so replicas
+running the earlier format can continue using their existing derived index.
+
+Search considers current readable repositories and checks them again before
+returning excerpts or a cursor. A continuation binds the account, filters,
+and readable repository set. A grant or address change in that scope returns
+HTTP 409, and **Start over** opens a new search.
+
+The opt-in search corpus test uses pinned snapshots of Next.js, Neovim,
+ripgrep, TanStack Query, and Zod. It publishes their trees with stock Git,
+checks search before and during index builds, and runs four concurrent
+path, literal, regex, and Boolean content-and-symbol searches after the indexes
+are ready. It exhausts result pages, opens a commit-pinned result in Chromium,
+and checks continuation invalidation after grant removal. With
+`agent-browser` and the built UI available, set
+`CRAB_SEARCH_CORPUS_DIR` to the directory containing the source repositories
+and `CARGO_TARGET_DIR` to the per-checkout build directory. Provide
+`CRAB_HTTP_CELL_TEST_BUCKET`, `CRAB_HTTP_CELL_TEST_ENDPOINT`,
+`CRAB_HTTP_CELL_TEST_PREFIX`, and fixture-only AWS credentials for an isolated
+RustFS bucket on loopback. Run the test with
+`cargo test -p crab-server --lib --locked workspace_search_indexes_and_checks_a_real_repository_corpus -- --ignored --nocapture`.
+The test reports index build time, p50 and p95 page latency, observed backend
+read operations, and Git content verifications. The fixture pauses unrelated
+browse indexing while it measures search. An earlier local RustFS run examined
+38,135 path rows across three repositories. A selective literal went from
+1,235 content verifications over 38 pages to 110 over four pages.
+Its regex equivalent verified 110 files,
+the Boolean content-and-symbol query verified five, and the path-only query
+read zero file bodies.
+
+The five-repository run covered 42,479 paths. The first scoped search while
+the index was absent took 78 and 405 ms across two pages. The largest index
+built in 152 seconds after publication. Search and construction together
+accounted for 57,511 observed backend reads during the build phase. Once the
+indexes were ready, four concurrent query streams completed 81 pages without
+an HTTP error and used 1,325 observed backend reads. Per-mode p95 page
+latency was 87 ms for path, 168 ms for literal, 101 ms for regex, and 116 ms
+for Boolean content and symbols. These are measurements from one unoptimized
+server on arm64 macOS with loopback RustFS.
+
+Repeating the same workload with the bounded blob read reduced observed
+backend reads during search and index construction from 57,511 to 51,489.
+The largest build took 153 seconds. Warm search used 1,259 backend reads
+across 81 successful pages. Per-mode p95 page latency was 75 ms for path,
+110 ms for literal, 60 ms for regex, and 88 ms for Boolean content and symbols.
+
+Sampling the largest build showed time in tree-sitter and trigram generation
+on a single parser worker. Using four partitions under the shared CPU budget
+reduced the Next.js index build from 154 to 127 seconds and the Neovim
+build from 12.8 to 8.3 seconds on the same local corpus. The concurrent
+searches during construction completed eight pages at 56 ms p95.
+
+## Create a repository in the browser
+
+Choose **New repository** to open the `/-/repositories/new` page (also available
+at `/-/new`), or **Import from Git** to open the standalone
+`/-/repositories/import` page (also available at `/-/import`). Pick the owner,
+either your personal account or an organization that allows you to create
+repositories. The page provisions an empty Git repository with `main` as its
+default branch. Your profile username names your personal namespace, so a
+repository is addressed as `username/repository`. Without a username, Crab uses
+the `user-<id>` namespace derived from your verified issuer and subject; set a
+username in **Settings → Profile** to use it for new repositories. Personal
+forks and transfers to your account use the same namespace. The catalog binds
+each personal repository to the verified account, not to the username. A
+repository keeps its address when you rename your username. The former
+username stays reserved for your account while it still holds your
+repositories, and one owner address never mixes repositories of different
+accounts. Usernames cannot match a server route such as `api` or `git`, an
+organization or account-derived namespace, or `local`. The local operator uses
+the `local` namespace. User sessions can import into their own personal
+namespace.
+
+`GET /api/repos/creation` returns `{owner, default_branch}`.
+`POST /api/repos/creation` accepts `{request_id, name, description}` and
+returns the cataloged `{id, owner, name}`. It requires a browser session and
+CSRF protection. The creator receives repository Admin access. Conflicting
+names are checked case-insensitively. The catalog reserves the name before Git
+and Cell initialization and exposes it after Cell readiness. Retry an
+interrupted request with its original UUID and fields to reuse the reservation
+and repository UUID. The form retains those fields and the UUID in session
+storage until the request is confirmed.
+
+Organization owners and members allowed by repository policy can choose
+**Repositories → New repository** on the organization page or select the
+organization in the home catalog's owner picker. The organization owns the
+new private repository, and its
+URL uses `org-<organization UUID without hyphens>` as the stable namespace.
+Renaming the organization leaves repository URLs and IDs stable.
+
+Current organization owners inherit repository Admin access. This grant is
+resolved from the current organization role for browser and Git requests,
+including requests made with an existing Git token. Git tokens retain their
+original repository and read/write limits. Ordinary organization members can
+receive baseline access from organization policy. Outside collaborators
+require repository-specific grants. Removing an owner
+removes their inherited access. Separately assigned repository grants follow
+their own lifecycle.
+
+`GET /api/organizations/{organization}/repositories/creation` returns the
+destination when current policy allows creation. `POST` accepts the same body
+as personal creation. The Organization Cell checks the current role and policy
+before recording or replaying the submission. A member who creates a repository
+receives its direct Admin grant. Current organization owners inherit Admin.
+A retry uses the same account, submission ID, and fields. Organization imports
+require a current owner.
+`GET /api/repos?organization={organization}` lists only repositories the
+caller can access. Managed namespaces accept new repositories through the
+organization creation path.
+
+Organization owners can read and update `/api/organizations/{id}/repository-policy`
+and configure it in **Settings → Member privileges**. Updates carry the saved
+`version`, `member_creation`, `member_transfer`, `member_deletion`, `private_forks`,
+`external_forks`, `baseline`
+(`null`, `read`, `write`, or `admin`), `default_branch` (a short Git branch name),
+and `s3_access` ([S3 access](s3.md#turn-s3-access-off) to the organization's
+repositories, on by default).
+By default only owners can create, transfer, or delete repositories, and
+members have no base access. Owners review changes to base repository permissions
+before saving them in the browser. Current organization members receive those
+permissions in existing and new repositories. Attached private forks and forks
+detached within the same organization retain the base permission captured when
+they were published. Outside collaborators keep their repository grants. The
+highest applicable organization, repository, and group role applies subject to
+credential limits. The People repository
+access inspector shows the baseline separately.
+
+New organization repositories start with the branch name configured in Member
+privileges, initially `main`. Once repository creation is authorized, retries
+use the branch name captured for that request. Git imports use the source
+repository's default branch.
+
+Upgrade serving replicas together before starting organization-owned
+creation. Existing catalog entries keep their previous ownership and grants.
+
+## Repository visibility
+
+The **New repository** dialog shows the visibility choices for its selected
+owner. Organization owners can create public or private repositories. When
+members can create repositories, **Settings → Member privileges** limits
+their choices to private only, public only, or both. **Import from Git** also
+offers private or public for organization and managed personal destinations.
+
+The creation options endpoint returns `visibilities`. Send `visibility` in
+the creation request. Omitting it selects private, subject to current policy.
+`member_creation_visibility` in the organization policy accepts `private`,
+`public`, or `any`. Organization creation checks policy under the same
+lease used for policy changes and binds the choice to the exact reservation.
+The catalog makes a new public repository visible when its Git and Cell setup
+are ready. A creation retry retains the original visibility choice and never
+overwrites a subsequent visibility change.
+
+In **Settings → General → Danger Zone**, an organization owner can make an
+existing repository public or private. Organization owners can let repository
+admins change visibility in **Member privileges**. Administrators can change
+visibility in a managed personal repository.
+
+Public repositories appear in **Public repositories** at `/-/public` and
+support signed-out code browsing, source archives, and HTTP Git clone and
+fetch. Visitors can also browse published issues, pull requests,
+conversations, attachments, and
+available same-repository pull request comparisons. Repository access is still
+required for writes, draft reviews, settings, checks, and Git LFS transport.
+Large files linked from published code can be downloaded through the browser.
+Changing back to private removes public access on subsequent requests. Copies
+already downloaded remain available to their recipients.
+
+Publishing a repository detaches its existing private forks in the same
+catalog update. A fork in the same organization keeps its repository grants
+and captured base permission. A fork in another organization keeps its
+destination owner and loses inherited upstream grants. A detached personal
+fork belongs to its individual owner. All detached forks stay private.
+Pending fork jobs must settle before the repository can become public.
+Making a public upstream private separates its existing public forks. The
+oldest ready fork becomes the upstream of their public network. The same
+promotion happens when an organization deletes the public upstream. The
+surviving repositories keep their UUIDs, addresses, and access.
+Unpublished public fork reservations are released when the upstream leaves
+the public network.
+
+`GET /api/repositories/{id}/visibility` returns the current setting and
+eligibility. Send `version`, `value` (`public` or `private`), and the exact
+`owner/name` as `confirmation` to `PUT` on the same route. Update
+`member_visibility` in the organization repository policy to delegate the
+change to repository admins. Upgrade serving replicas together before using
+visibility changes.
+
+## Find a repository
+
+The home page's **All accessible** view searches every repository you can read.
+Choose **Personal** to search your own namespace, or open an organization's
+**Repositories** tab to search that organization's repositories. Search treats
+words case-insensitively and matches the name,
+qualified owner/name, or description. Exact names and name prefixes appear
+before description matches. The organization tab keeps the search scoped to
+that organization. Search terms and the current page are in the URL.
+
+`GET /api/repos?limit=32` returns `{repositories, next}`. Each result has
+`id`, `owner`, `name`, `description`, and `archived`. A result includes
+`can_admin: true` when the caller has current repository Admin access. Provide
+optional `q` (up to 200 characters) and `organization` (UUID). Pages accept a
+`limit` from 1 to 50 and return `next: null` on the last page. Send the
+returned continuation as `after` with the same search and organization.
+Crab binds it to the signed-in account and rechecks current repository
+access. If a continuation has gone stale, start from the first page.
+
+Exact `owner` plus `name` lookups return the repository detail needed by
+repository pages and settings. Search and exact lookup options are mutually
+exclusive.
+
+`GET /api/repos/personal` searches the current account's personal
+repositories. `GET /api/actors/{actor}/repositories` searches a public
+profile's personal repositories. The viewer needs read access to each returned
+repository in either view. Both views follow the catalog's account binding, so
+repositories under a former username are still included.
+
+`GET /api/organizations/{id}/teams/{team}/repositories` requires visibility
+of the team and returns readable repositories with a grant for that team. The
+response includes `team_access` per row, including source grants inherited by
+forks. `can_manage_team_access` appears on directly managed rows for current
+organization owners. Use the existing repository Team access settings to edit
+grants. The scoped endpoints share `q`, `after`, and `limit` and bind their
+continuations to the viewer, search, and repository scope.
+
+## Rename a repository
+
+Repository administrators can change the name in **Settings → General**.
+Crab keeps the repository UUID, storage placement, Git refs, collaboration
+records, and access grants. Existing links and smart HTTP Git remotes
+continue to resolve to the current name while their old address is available.
+Crab checks current access before redirecting. Claiming a former name for a
+different repository replaces its redirect. Git tokens retain their original
+repository UUID and permission ceiling after a rename.
+
+`GET /api/repositories/{repository}/name` returns the canonical `id`, `owner`,
+`name`, and version to a repository administrator. To rename it, send `name`,
+the captured `version`, and a UUID `request_id` with `PUT` on the same path.
+Use the same input and request ID to recover a lost response. The current
+name version prevents a stale submission from overwriting a newer rename.
+Archived repositories must be unarchived before renaming.
+If an active organization name rule protects the current name, renaming
+returns HTTP 403 with `repository_name_protected` unless the administrator
+has an Always bypass for every matching protection. A lost successful response
+can still be recovered if the new name becomes protected.
+
+Upgrade serving replicas together before the first rename or transfer. The
+shared catalog stores the revision and former owner/name pairs.
+Clients that use an old remote can update it with `git remote set-url origin`
+and the current URL.
+
+## Edit a repository description
+
+Open **Settings → General → Edit description** with Maintain or Admin access.
+The description is one line of up to 350 characters and can be cleared. The
+repository page and catalog use the published description.
+
+`GET /api/repositories/{repository}/description` returns `{description,version}`.
+Send a new description with that version to `PUT` on the same route. An
+outdated version returns HTTP 409 when the submitted text differs from the
+current description. Retry the same text to recover a lost response while it
+is still current. An archived repository requires unarchiving before editing.
+
+## Classify a repository with topics
+
+Open **Settings → General → Edit topics** with Maintain or Admin access.
+Add up to 20 topics of 1–50 ASCII letters, digits, or hyphens each. Crab saves
+lowercase names in alphabetical order and removes duplicates. Topic links on
+repository pages and catalog results open a filtered repository list. Topics
+are visible to people who can read the repository.
+
+`GET /api/repositories/{repository}/topics` returns `{names,version}`.
+`PUT` takes the complete topic list with its captured version. An outdated
+version returns HTTP 409 for a different list. Retry the same list to recover
+a lost response while it is still current. Archived repositories must be
+unarchived for edits. Upgrade serving peers together before editing topics.
+
+The home and organization catalogs accept `topic:release-engineering`,
+`-topic:legacy`, and topic counts such as `topics:0`, `topics:>2`, or
+`topics:1..3`. Combine them with text and other repository filters.
+Continuations bind the query and the matching readable catalog scope.
+
+## Transfer repository ownership
+
+In **Settings → General**, a repository administrator can create an offer for a
+personal account by profile handle. For an organization, choose an eligible one
+by name or enter its link or ID. The requester must have creation permission
+in the destination. A transfer that changes the repository name requires an
+owner of the destination organization to make the request. Confirm the current
+repository name before creating the offer. Share the private offer link with
+the recipient. The named account or a current owner
+of the destination organization sees eligible offers in **Notifications →
+Repository transfers** and must sign in and accept within 24 hours. The bell
+also signals a pending offer. A current source administrator can cancel a
+pending offer. The recipient can
+also decline it. Organization owners can allow current members with direct,
+team, or group Admin access to transfer organization repositories. Crab checks
+source and destination permissions when the offer is created and again at
+acceptance. Tightening either policy blocks outstanding offers from members
+who lose permission. Archived repositories and repositories in a private fork
+network are ineligible for transfer.
+If the offer changes a protected repository name, acceptance also checks
+the source requester's current ruleset bypass grants.
+
+Acceptance retains the repository UUID, storage placement, Git history,
+collaboration records, and direct collaborators. Former organization team and
+SSO group grants are removed. The destination organization uses its current
+access policies, or the destination personal account gains administrator
+access. A personal destination is the recipient's username named in the offer.
+If the recipient changes that username first, acceptance fails and the
+requester creates a new offer. Existing URLs redirect after checking current
+access until the former address is reclaimed. Issue a fresh Git token for the destination owner after
+acceptance. That token can follow the authorized redirect from the old remote.
+
+`GET /api/repositories/{repository}/transfer` returns the current name version,
+`can_transfer`, and offer to a repository administrator. Organization offers
+show the confirmed destination's name.
+A `POST` to that route submits `version`,
+`request_id`, destination `name`, and `recipient` (`{kind:"account",handle}` or
+`{kind:"organization",id}`). `GET /api/repository-transfers/{id}` reads the
+private offer. `PUT` on that path takes `decision` (`accept`, `decline`, or
+`cancel`). `GET /api/repository-transfers/incoming` returns up to 20
+recipient-authorized pending offers and a `next` cursor to pass as `before`.
+Resolved, expired, and superseded offers leave the incoming list. The bell
+reports `pending_transfers: true` when there is a pending offer and no unread
+discussion notification is taking priority. The browser endpoints use the session and the usual CSRF protection.
+Retry a lost response with the same request ID or decision. A changed source
+address, a competing catalog update, or a claimed destination blocks acceptance.
+
+## Delete and restore an organization repository
+
+In **Settings → General → Danger Zone**, type the full repository name to
+confirm deletion. Organization policy controls whether members with
+repository Admin access can delete a repository. Deleting a repository also
+removes its private forks from the active catalog. Deleting a fork leaves the
+upstream repository available.
+
+Organization owners can restore an eligible repository and its private forks
+for 90 days under **Settings → Deleted repositories**. Restoration keeps the
+repository UUID, refs, and collaboration history. Team grants need to be
+assigned again. The original repository and fork names must be available.
+An individually deleted fork cannot be restored on its own. The catalog
+retains a storage reservation after expiry. This workflow does not purge data
+from the configured object store.
+
+`GET /api/repositories/{repository}/deletion` returns eligibility, name
+version, and the number of affected forks. Send `request_id`, `version`, and
+`confirmation` to `DELETE` on the same path. Organization owners can list
+recent deletions at `GET /api/organizations/{organization}/deleted-repositories`
+and restore at `PUT /api/organizations/{organization}/deleted-repositories/{repository}`
+with `deletion_id`. Pass the returned `next` as `before` to page through
+recent deletions. Reuse the same request ID after a lost deletion response.
+
+## Git imports
+
+The catalog page exposes **Import from Git** for an authenticated browser
+session. The workflow accepts a public or private repository from an
+allowlisted Git host and creates a new Crab repository with the source's
+branches (`refs/heads/*`), tags (`refs/tags/*`), and default branch. Other
+namespaces, such as provider pull-request refs (`refs/pull/*`) and notes, are
+not imported, and history reachable only from them is never fetched. Git LFS
+payloads named by imported pointer files are copied from the source's LFS batch
+API and verified by SHA-256 and size before any ref becomes visible.
+
+An import never clones to local disk. Crab fetches one pack over Git protocol v2
+smart HTTP and streams it into a staging object under
+`.crab/http-server/v1/git-imports/staging/` while it verifies every pack frame.
+It then reads the staged pack once more to reconstruct and identify every
+object, checks the same object rules as a push, and publishes the pack with its
+deltas intact. A resumed job reuses a complete staged pack instead of fetching
+it again, and a published import deletes it. An import accepts packs up to
+64 GiB with at most 10 million objects of up to 256 MiB each, and holds at most
+about 1 GiB of delta bases and read windows while it reconstructs objects.
+
+| Endpoint | Contract |
+| --- | --- |
+| `POST /api/imports/git` | Starts an asynchronous import. The JSON body is `{request_id?, source, owner, name, description?, visibility?, token?, mirror?}`. `visibility` is `private` (default) or `public`. `source` is an HTTPS clone URL, GitHub `owner/repository` shorthand, or a GitHub SSH URL (fetched over HTTPS), whose host appears in `import.allowed_hosts`. Plain HTTP is accepted only for a loopback host. Tokens are sent as bearer headers over HTTPS or to a loopback host. An import keeps its token in memory only. `mirror: true` keeps the repository as a read-only pull mirror; with a `token`, the server seals it for later syncs, which requires `auth.state_key_file`. Browser requests require the session CSRF token. An exact request UUID replay returns the existing job. |
+| `GET /api/imports/git/{id}` | Reads the caller's job from object storage on any serving replica. States are `queued`, `running`, `succeeded`, `failed`, and `interrupted`. The response includes the saved `visibility`, `mirror` when set, `resumable`, and the destination link after success. |
+| `POST /api/imports/git/{id}/resume` | Resumes a failed or interrupted job as the original account. Send the session CSRF token and a JSON body of `{}` or `{"token":"…"}` for a private HTTPS source. An active or completed job returns its existing status. |
+| `GET /api/repositories/{repository}/mirror` | Reads a pull mirror's upstream `source`, whether it holds a sealed token (`authenticated`), and its last sync `status`: `checked_at_ms`, `synced_at_ms`, `updated_refs`, and `error`. Requires read access. |
+| `POST /api/repositories/{repository}/mirror/sync` | Syncs the mirror now and returns the same shape. Requires write access. A failed sync returns `502` with code `mirror_sync_failed` and its reason, and leaves every ref unchanged. |
+| `PUT /api/repositories/{repository}/mirror/credential` | Replaces the mirror's upstream token with `{"token":"…"}`. Requires admin access and `auth.state_key_file`, and returns `204`. |
+| `DELETE /api/repositories/{repository}/mirror/credential` | Deletes the sealed token; later syncs read the upstream anonymously. Requires admin access and returns `204`. |
+| `DELETE /api/repositories/{repository}/mirror` | Stops mirroring and deletes the mirror's token; the repository accepts pushes again. Requires admin access and returns `204`. |
+
+People with repository creation permission use **Import from Git** in the
+organization's **Repositories** tab or from the repository owner picker.
+Import visibility follows the organization's repository creation policy. The scoped endpoint
+`/api/organizations/{organization}/repositories/imports/git` takes the same
+fields except `owner`, which is derived from the organization UUID. Its
+`/{id}` and `/{id}/resume` endpoints are available to the current member who
+started the job and the current organization owners. An owner can resume the
+same job even after the member's creation permission ends. A member who
+creates a repository by importing receives Admin access to it, like other
+repository creators. Organization owners administer it through membership.
+
+Public imports require a managed personal namespace or an organization
+destination. An import request ID fixes visibility alongside the source and
+destination. Resuming preserves that choice and accepts a replacement source
+token. Public visibility takes effect in the catalog when the verified Git
+snapshot and Repository Cell are ready.
+
+Organization imports also accept `properties` keyed by property definition
+UUID. Every authorized job viewer can see the saved property values.
+Resuming reuses the saved values. Crab applies them before receiving Git refs
+so property-targeted rulesets see the destination's values throughout import.
+
+Crab checks organization authority at reservation, during native Git
+publication, and at the decision to expose the repository. The final decision
+is recorded in the organization Cell for the exact prepared repository and
+snapshot, after repository Cell preparation. When authority ends before that
+decision, the destination remains private until a current owner resumes it.
+
+### Read-only pull mirrors
+
+An import with `mirror: true` keeps following its upstream. Every 15 minutes,
+and on request, a sync lists the upstream's branches and tags, fetches only the
+objects the mirror lacks, and moves each changed ref to the upstream's value.
+New refs are created, rewritten refs are replaced, and refs deleted upstream
+are deleted. The default branch follows the upstream `HEAD`. Like the initial
+import, a sync uses no local disk. It stages the incremental pack in object
+storage and parses each object once as the pack is reread. It then validates
+those objects with the same graph, policy, and exact visibility rules as a
+push, against the mirror's visible history, and publishes them in one capsule
+after copying new Git LFS payloads. Syncs do not send push webhooks, record
+push attribution, or close issues that upstream commit messages name.
+Organization rulesets inherited by the repository still apply.
+
+Nothing else moves a mirror's refs. Git pushes are refused before any upload,
+and browser branch, file, merge, and default-branch changes return `403`. One
+lease per mirror serializes its syncs across replicas, with token changes, and
+with **stop mirroring**. Each sync rechecks `import.allowed_hosts`, so removing
+a host stops its mirrors.
+
+A private upstream's token is sealed with XChaCha20-Poly1305 under a key
+derived from `auth.state_key_file`. The seal is bound to the mirror's repository
+UUID and source URL, so it cannot be replayed for another mirror or host. Only
+the sealed form is stored, in
+`.crab/http-server/v1/git-mirrors/{repository}/credential.json`, next to the
+sync status in `status.json`. Every serving replica needs the same key file.
+After the key changes, syncs report that the stored token cannot be read until
+an administrator sets it again. Upgrade every serving replica before creating
+the first mirror: earlier builds cannot read a catalog that records one.
+
+Status records live under `.crab/http-server/v1/git-imports/` within the configured
+root. A worker updates the record every 15 seconds. After 60 seconds without
+an update, an unfinished job reports `interrupted`. The browser stores only
+the last job UUID for that account in the current tab and resumes status polling
+after a reload. Choose **Resume import** to continue with the same destination
+and job ID. If Git publication already committed, Crab can finish without
+contacting the source. Otherwise, it lists the source again and requires the
+same default branch and ref tips if the original attempt already pinned them.
+Supply a fresh source token if the fetch needs one. Jobs from before resumable
+import support remain readable and have `resumable: false`. Upgrade serving
+replicas together before starting new imports.
+
+Configure additional Git hosts explicitly:
+
+```toml
+[import]
+allowed_hosts = ["github.com", "gitlab.com", "git.example.internal"]
+```
+
+Hosts are exact, lower-case matches. The server fetches HTTPS clone URLs;
+GitHub SSH URLs and shorthand map to their HTTPS form, and plain HTTP, with or
+without a token, is accepted only for loopback hosts. SSH URLs for other hosts, file paths,
+`git://`, embedded credentials, query strings, and fragments are rejected.
+Git fetches do not follow redirects; LFS downloads follow at most five HTTPS
+redirects. Keep outbound network policy enabled as a second boundary for
+private deployments.
+
+On success, the importing identity is the new repository's administrator for
+account-scoped imports in an authenticated deployment. A local-trust deployment
+uses the local operator. Crab pins the default branch and ref tips, reserves a
+destination, and publishes every ref in one capsule under ref leases and
+organization ruleset checks. The catalog exposes the repository after it
+verifies all refs and finishes Cell initialization. Git browse indexes and
+attribution are then rebuilt in the background. Each server allows four
+concurrent imports. A stalled source fails after two minutes without data. A
+job that reserved a name retains that reservation for future resumes. Imports
+from external hosts use no local disk. Forks of Crab repositories still copy
+through the runtime image's `git`: they reserve up to 8 GiB from the Cell
+local-disk budget while cloning, shrink the reservation to the measured mirror
+plus a command margin, and have a 30-minute command deadline. The server needs
+outbound access to the configured Git host or proxy.
+
+## Public and private forks
+
+A signed-in reader can fork a public upstream repository into their personal
+account or an organization where they can create public repositories. The
+destination's repository grants and organization rulesets govern the copy.
+Public forks support anonymous browse and clone, and their upstream's
+**Forks** page lists them to signed-out readers. A public fork writer can copy
+additional branches from the public upstream.
+
+Private forks are disabled by default. An organization owner can enable them
+in **Settings → Member privileges**. When the organization allows forks, a
+repository admin can disable them for an individual source in
+**Settings → General → Forking**. Repositories allow forks whenever their
+organization allows them, unless an admin opts out. Changing either setting
+governs future forks. Existing forks retain their current access.
+
+When both policies allow forking, a signed-in reader can choose **Fork
+repository** in the source's Code view and select **Personal**. Organization
+members who can create private repositories can also select an eligible
+organization. Enter an
+optional description and choose whether to copy only the default branch. The
+browser selects **Copy only the default branch** initially. Clearing it copies
+all advertised refs. A fork writer can bring in additional branches later on
+the fork’s **Branches** page with **Copy from upstream**. Crab copies the
+selected history through the native Git service and keeps the source repository
+UUID as the fork's lineage. Before
+publishing refs, Crab copies and verifies reachable Git LFS payloads. For native
+Crab Xet files, it verifies the shared shard and xorb data and writes the
+selected file bindings into the fork's own catalog. If content is missing or
+corrupt, repair it in the source and resume the fork job. The ready fork's
+Code view links back to the source when you can read it. The repository detail
+sets `fork: true` for an attached fork and includes `forked_from` only when the
+viewer can read the source. You can clone the fork and push independent
+changes with its own repository-scoped Git token.
+
+Forks owned by the upstream organization inherit current source members, OIDC
+groups, and organization team grants. Personal forks are listed under the
+account's personal repositories.
+They inherit source organization and group access. The fork owner has at least
+Write access while they have a qualifying fork grant. Direct grants to other
+individual collaborators apply to the source repository. The upstream
+organization's rulesets govern its same-organization and personal forks,
+including initial Git publication.
+
+Private forks capture the source repository's effective base
+permission when the fork becomes available. The captured permission applies to
+current organization members. Forks published before this field existed have
+no captured base permission. Current team and individually applicable grants
+continue to be evaluated on each request. Sync, comparison, and pull request
+actions that read upstream data also require current read access to the
+upstream repository.
+
+Removing a member retires their personal private forks of that organization's
+repositories. An accepted **Restore previous access** invitation brings back
+eligible forks under the same UUID and address when the source is still private
+and in the same ownership incarnation. **Start fresh** discards eligibility for
+those archived forks. Shared organization forks stay available through current
+source grants. Making an upstream repository public detaches its existing
+personal forks as private repositories owned by their individual accounts.
+
+An organization owner can enable **Allow private forks in other organizations**
+in **Settings → Member privileges**. The upstream repository must also permit
+private forks, and the creator needs upstream read access and permission to
+create private repositories in the destination. The destination administers
+the fork and applies its branch and tag rulesets. Upstream organization owners have
+Read access. Other upstream members retain their applicable team and captured
+base permissions. Individual upstream grants and OIDC group grants do not
+carry over, and the destination's base permission does not grant read access
+to an attached fork. A member who creates an organization fork receives Write
+access while they are a destination member and can read the source. The
+access inspector shows this grant when it can verify the source access from
+durable repository and organization grants. Mentions, assignments, review
+requests, and watch notifications use the same creator grant. Group-based
+creator access requires current signed evidence to show notifications in the
+inbox or send email. Destination owners retain Admin
+access when an individual creator loses upstream access. Publishing the
+source detaches the fork as a private repository in its destination and
+ends inherited upstream grants.
+
+`POST /api/repos/{owner}/{name}/forks` accepts `{request_id, name, destination,
+organization?, description?, default_branch_only?, properties?}` and requires
+the source repository ID header and browser CSRF token. Set `default_branch_only`
+to `true` to copy the default branch and its history. Omitting it copies all
+advertised refs. A retry or resume uses the original description and branch
+selection.
+`destination` is `personal` or `organization` and defaults to `organization`.
+With an organization destination, `organization` may specify the destination
+UUID. Omitting it uses the upstream organization. When the upstream policy
+allows this choice, the fork form lists organizations where you can create
+private repositories.
+Personal forks use the caller's `/api/imports/git/{id}` status and resume routes.
+Organization forks use the destination organization import routes and require
+a current destination owner or the member who started the job. Viewing or
+resuming an organization fork job also requires current upstream read access.
+Jobs verify the pinned refs, source
+access, and policies before making the fork visible.
+**View forks** on the upstream repository or a fork opens the upstream
+repository's **Forks** page. It lists readable direct forks, newest first, with
+search, archive filters, and sorting. `GET /api/repos/{owner}/{name}/forks`
+uses repository catalog search parameters `q`, `limit`, and `after` and returns
+`{repositories, next}`. The viewer needs current access to both the upstream
+repository and each result. Retired forks stay out of the list.
+
+Repository admins can update the source policy with `PUT /api/repositories/{id}/forking`
+and `{version, allowed}`. The exact repository lookup returns the current
+setting and the organization policy to repository admins. Deploy the updated
+server on all replicas before using these policies.
+
+On the fork's **Code** view, select a branch and choose **Sync fork**. Crab
+compares it with the upstream branch of the same name. Writers can choose
+**Update branch** when it can fast-forward to the previewed upstream commit.
+A divergence preserves the fork's commits and can be resolved in Git. The
+update uses the fork's branch protections and rulesets, and transfers the new
+commits and their required LFS and Xet content.
+
+`GET /api/repos/{owner}/{name}/fork-sync?branch=refs/heads/main` returns the
+branch relationship and both commit IDs. When the branch only exists upstream,
+it returns `fork_missing` and a `null` fork tip. `POST` accepts `{branch,
+fork_oid, upstream_oid}` for a fast-forward. To copy a missing branch, send
+`fork_oid: null` and a new `request_id` UUID. The upstream tip and the fork’s
+expected state must still match before publication. Reuse the same request ID
+and tip to recover a lost copy response. A later deliberate copy has its own
+request ID.
+
+Choose **Compare with upstream** on the fork's **Code** view to compare any
+fork branch with an upstream branch. The file list and diffs show changes
+from the common Git ancestor to the fork tip. Changes made only upstream
+are excluded. Branch selection does not write refs or copy Git objects.
+
+From the upstream repository, choose **New pull request** and then
+**Compare across forks**. Search by owner or repository name and select a
+fork you can write to. Your base branch, draft, and previous branch choice
+stay in the form when switching between head repositories. The
+`GET .../pulls/head-forks?q=...` endpoint serves the searchable choices.
+
+For the comparison API, send `GET /api/repos/{owner}/{name}/changes` with
+`rev=refs/heads/{fork-branch}`, `base=refs/heads/{upstream-branch}`,
+`merge_base=true`, and `upstream={source-repository-uuid}`. Crab verifies
+the UUID against the fork's lineage and applies the current inherited access
+rules. The response identifies the ancestor as `base`, the upstream tip as
+`base_tip`, and the fork tip as `commit`. File diff requests can pin `base`
+and `commit` in the fork. Both `changes` and `commits` also accept exact
+commit IDs in `base` and `rev` for a repeatable comparison.
+
+Contributors can open a regular or draft pull request from the comparison
+with Write access to the fork and Read access upstream. A recent push to a
+personal fork offers **Compare & pull request**. Crab rechecks both grants
+and the inspected tips at creation. The request stores the fork UUID, branch
+name and both inspected commit IDs. The upstream owns the conversation, reviews,
+CODEOWNERS and merge requirements. Files and commits are read from the fork.
+The base and head may have the same branch name. API clients post to the
+upstream `pulls` route with `head_repository` set to the fork UUID, and supply
+`expected.base_oid` and `expected.head_oid` from the comparison.
+
+For Crab commit statuses and check runs on a fork-only head, use the upstream
+endpoint with `?pull={number}`. Crab checks that the commit is the current
+head of that pull request. The records use the upstream's check provider and
+permission rules. Approved changes can use the upstream's enabled merge
+methods, including merge commits, squash, rebase, and fast-forward. Publication
+checks both refs under leases and copies the required Git, LFS, and native Xet
+content. Squash and rebase transfer only dependencies reachable from their
+result, preserving the chosen upstream commit history. Fork pull requests can
+also receive [GitHub Actions results](checks.md#connect-github-actions) for their exact
+head through the upstream's configured connection.
+
+## Render repository content safely
+
+Markdown README files render beneath directory listings. Recognized file views switch between source and a format-aware preview; ordinary UTF-8 Git blobs also offer blame.
+
+Rust, JavaScript, TypeScript, Python, Go, Java, C, and C++ source files offer a searchable current-file symbol outline. Selecting a definition jumps to its line, and selecting a captured token shows same-file definitions and references. The Tree-sitter runtime, language grammar, and tag queries load lazily and parse inside a dedicated browser worker; this feature does not create a server-side or repository-wide symbol index. Results are search-based rather than compiler-semantic, so cross-file resolution and type-aware disambiguation remain out of scope.
+
+Preview-capable formats include raster and SVG images, PDF, common audio and video containers, CSV/TSV, JSON/JSON Lines, Jupyter notebooks, Office Open XML and OpenDocument packages, SQLite, Parquet, Arrow/Feather, NumPy/NPZ, Safetensors, GGUF, ZIP-derived packages, and TAR archives. CSV/TSV, JSON/JSON Lines, Parquet, Arrow IPC/Feather, and SQLite open in a local SQL workbench with syntax highlighting, dialect- and schema-aware completion, a searchable multi-relation schema browser, sortable and searchable paginated results, and quick charts. DuckDB queries the flat and columnar formats; SQLite runs in a dedicated browser worker against an isolated copy and exposes its user tables and views. The workbench can explain a query, generate a column profile, stop a running query, export the loaded result as CSV or JSON, and restore recent successful, failed, or stopped SQL from browser-local history. Each query returns at most 1,000 rows and renders 100 rows per page; the source can contain far more rows. Parquet uses authenticated HTTP byte ranges so projection and row-group pruning do not require a full browser download, while CSV and JSON remain full-scan formats and Arrow and SQLite load the file into browser memory. Notebooks never execute cells or HTML outputs, and model previews inspect metadata without loading or running weights. Office previews preserve document text, worksheets, and slide structure rather than promising pixel-identical desktop rendering.
+
+Preview parsers are loaded only for the selected format and run in the signed-in browser. Crab does not send repository contents to a third-party conversion service. Workbench results and its 15-entry-per-file run history remain in that browser; result exports are generated locally. DuckDB loads its signed Parquet and JSON WebAssembly extensions on demand from the official DuckDB extension service; the content security policy permits only that external connection. Source text is embedded in JSON only through 1 MiB; recognized larger text formats fetch their exact bytes for preview. Unrecognized binary formats use a bounded universal inspector with extension hints, magic-signature detection, a safe text sample when applicable, and a 512-byte hex/ASCII view. Whole-file interactive previews, including Arrow and SQLite workbenches, are capped at 50 MiB. The range-backed Parquet workbench is exempt because it bounds query output and can scan the source incrementally. Actual source capacity remains subject to the configured repository read budget, browser WebAssembly memory, query shape, and file encoding. Expensive joins, sorts, or aggregations can still exhaust a browser even when their output is small; use filters and projections, and prefer Parquet for repeated large-data analysis. Oversized formats without a range-backed reader retain exact raw and download actions with an explicit fallback instead of attempting unbounded parsing.
+
+Relative links stay inside the selected repository revision. Relative raster images load through the signature-checked `asset` endpoint. SVG, other local formats, and external images remain links. This prevents repository content from becoming same-origin active content or forcing signed-in browsers to contact third-party hosts.
+
+Directory rows show logical file sizes, LFS or Crab/Xet badges and download
+actions pinned to that directory page's commit. Metadata reads inspect only the
+bounded page and never hydrate pointer payloads. Packed Git metadata retains its
+existing CRC/read budgets. Directories and submodules have no download action.
+
+The file view shows the logical size of Git LFS and native Crab files.
+**Download Git LFS file** or **Download Crab file** streams the payload for the
+displayed commit. **Raw pointer**, the ordinary `/blob` endpoint, and ZIP
+archives serve the committed pointer text.
+
+`GET /api/repos/{owner}/{name}/lfs-content?rev=COMMIT&path_hex=PATH` requires
+read access, a reachable full SHA-1 commit, and a valid Git LFS pointer at
+that path. The server selects the object ID and size from the verified blob
+and streams through the Git LFS transfer budget and integrity checks. The
+response supports single byte ranges and `If-Range` with the object ETag.
+`HEAD` checks Git visibility, object existence and declared size without
+reading payload bytes or taking transfer capacity; GET verifies the bytes.
+
+`GET /api/repos/{owner}/{name}/crab-content?rev=COMMIT&path_hex=PATH` requires
+the same repository access and commit identity and a native Crab pointer.
+The server checks the file hash and logical size against the captured repository
+catalog. It retains that catalog against garbage collection during reconstruction
+and verifies the selected chunks and output length. Full reads also verify
+the file's BLAKE3 hash. This endpoint accepts single byte ranges and
+`If-Range`. `HEAD` validates Git visibility and catalog metadata.
+
+Add `download=true` to either stored-content endpoint for the browser download
+action. When `[downloads].url` is configured, the response is a non-cacheable
+307 to that separate HTTPS viewer. The encrypted ticket binds repository UUID,
+ownership epoch, exact commit/path, ETag, size and issuing session for ten minutes.
+The edge's viewer-request gate calls `HEAD /downloads/{delivery}/{uuid}/{epoch}/{commit}/{path_hex}?ticket=...`
+before every cache lookup. The origin reloads the session and current grants.
+The gate marks its HEAD with `X-Crab-Download-Probe: 1`; the origin's shared
+range parser returns `X-Crab-Download-Range: full` or `bytes=START-END`, or `416`.
+The edge applies this selection before cache lookup and strips internal response
+headers. Ordinary HEAD requests continue to ignore Range.
+The ticket proves the file identity validated at issuance; cache-hit admission
+does no Git or payload I/O. Cold GETs resolve the file through the same reader.
+Public tickets require current public visibility. This endpoint also serves
+GET/ranges on cold fills. Files through 50,000,000,000 bytes use the cached
+behavior; larger files use the same reader through an uncached CDN stream.
+The delivery policy is part of the authenticated path.
+Logout or access loss denies subsequent cache hits. Preview requests omit
+`download` and keep their existing same-origin transport. Without `[downloads]`,
+download actions use the existing origin reader. Successful stored downloads
+include a UTF-8 filename in `Content-Disposition`.
+See [the edge deployment and qualification contract](../deploy/downloads/README.md).
+The supplied browser profile is CloudFront-specific; the physical-object Azure
+Front Door and GCP Cloud CDN profiles do not implement this browser endpoint.
+
+For recognized formats, choose **Preview** to read the stored bytes at the
+displayed commit. **Pointer** returns to the Git representation.
+Parquet uses the range-backed SQL workbench. Whole-file previews are
+limited to 50 MiB, with a 1 MiB limit for Markdown and notebooks. Larger
+files remain available through the download action.
+
+## Stream a repository archive
+
+`GET /api/repos/{owner}/{name}/archive?rev=revision_name` streams a ZIP pinned to the selected commit.
+
+Archive generation:
+
+- Uses bounded remote tree and blob reads
+- Creates no checkout or local Git object database
+- Has a 10-minute transfer budget
+- Caps the encoded response at 3 GiB
+- Retains repository entry and uncompressed-byte limits
+- Cancels traversal and releases capacity after a disconnect
+
+The Code menu uses this route for **Download ZIP**.
+
+## Create, edit, and delete files
+
+Use `POST`, `PATCH`, or `DELETE` on `/api/repos/{owner}/{name}/contents`. Every request identifies an existing branch, its exact head, a raw path, and a commit message.
+
+```json
+{
+  "branch": "refs/heads/main",
+  "expected_head": "0123456789012345678901234567890123456789",
+  "new_branch": "docs/update-reference",
+  "path_hex": "646f63732f7265666572656e63652e6d64",
+  "content": "# Reference\n",
+  "message": "docs: add reference"
+}
+```
+
+Create and edit requests include UTF-8 `content`. Edit and delete requests also include `expected_blob`. The optional `new_branch` publishes directly to a new proposal branch and leaves the source branch unchanged.
+
+The server rejects:
+
+- Stale branch or blob state
+- Existing or namespace-conflicting proposal branches
+- Existing-path creates and missing-path edits or deletes
+- Invalid paths and unsupported tree entry kinds
+- Unchanged edits
+- Direct writes to protected branches
+- Content larger than 900 KiB
+- Commit messages longer than 256 characters
+
+The server creates Git objects in process and sends the pack through the native publication path. Deletion prunes empty trees.
+
+## Upload multiple files atomically
+
+Use `POST /api/repos/{owner}/{name}/uploads` with 1 to 100 `path_hex` and base64-content pairs. Each file can contain up to 900 KiB, and decoded batch content can total up to 4 MiB.
+
+The server rejects duplicate paths, overlapping paths, and existing entries before publication. One invalid file leaves the entire batch unpublished. Binary bytes survive unchanged.
+
+## Create and delete branches
+
+Use `POST /api/repos/{owner}/{name}/branches` to publish an existing visible commit as a new branch:
+
+```json
+{
+  "name": "feature/readable-docs",
+  "source_oid": "0123456789012345678901234567890123456789"
+}
+```
+
+The destination must be absent and cannot conflict with another ref namespace. The source must be a visible commit in the current snapshot. Protected names require the pull-request path.
+
+Use `DELETE` on the same route with `name` and `expected_oid`. The server rejects deletion of the default branch, a protected branch, or a branch whose tip changed.
+
+Both operations use native ref leases, GC fences, visibility evidence, journal publication, and cache invalidation. Branch creation uploads no Git objects.
+
+## Change repository settings
+
+Repository administration routes require `admin` access:
+
+| Method and route | Request contract |
+| --- | --- |
+| `PATCH /api/repos/{owner}/{name}/settings/default-branch` | `name`, current `expected_head`, and target `expected_oid` |
+| `PUT /api/repos/{owner}/{name}/settings/branch-protections` | `expected_version` and the complete `rules` set |
+| `PUT /api/repos/{owner}/{name}/rulesets` | `expected_version` and the complete `rulesets` set |
+| `PUT /api/repos/{owner}/{name}/settings/archive` | `expected_version`, `archived`, and exact `owner/name` confirmation |
+
+Changing the default branch records a new symbolic HEAD through the ref journal. It copies no objects and applies immediately to browser defaults and native Git discovery.
+
+Branch protection uses exact short branch names. A configuration can seed version zero; after the first administrative save, the stored object is authoritative across restarts and server instances. Set `require_conversation_resolution` to require resolved review threads.
+
+**Allow deletions** (`allow_deletions`) permits repository writers to delete an
+exact protected branch through Git or the browser. It also permits eligible PR
+head cleanup when the repository enables automatic deletion. The default branch,
+applicable rulesets, archive state, and dependent PR checks still govern deletion.
+The branch continues to require pull requests for direct updates. The setting is
+off by default, and changes to deletion permission share the affected ref lease
+with publication.
+
+**Require approval of the most recent reviewable push** is available in exact
+branch protection and in repository and organization branch rulesets. A
+currently eligible writer other than the authenticated pusher must approve
+the current head publication and comparison merge base. The rule also
+applies to fork heads, auto-merge, queued merges, and final publication.
+The merge panel shows whether an independent approval is pending or the
+pusher could not be verified. Older or imported heads without authenticated
+publication evidence need a new push before the rule can be satisfied.
+
+Archived repositories remain readable and searchable. Browser writes, native pushes, and LFS uploads return a read-only error. Native Git and LFS check archive state again immediately before publication.
+
+## Manage branch and tag rulesets
+
+Open **Settings → Rulesets** to create, edit, disable, or remove a named ruleset.
+Repository readers can open **Rulesets** from Branches or Tags to see active
+rules. Pull requests list the active rulesets that match their base branch.
+
+Choose a branch or tag target. Use short ref names and patterns such as
+`release/*` for one path segment and `release/**/*` for nested names. Use
+`~ALL` for every ref of the selected target and `~DEFAULT_BRANCH` for the
+current default branch. A ref qualifies when any include matches and no
+exclude matches. `?` matches one character within a segment. Positive bracket
+classes such as `v[0-9]*` match character ranges.
+
+Both targets can restrict creation, updates, and deletion independently.
+**Restrict updates** freezes existing matching refs. An eligible **Always**
+bypass can skip the rule for Git updates. A PR targeting a frozen branch
+requires an explicit, authorized bypass of each applicable freeze rule.
+The merge panel shows the restriction, and publication rechecks it under the
+same policy lease as ruleset changes. Branch rulesets can also
+require a pull request before an existing ref is updated, a minimum number of
+eligible approvals, code owner review, conversation resolution, named checks, and specific connected
+GitHub Actions workflows. Reviews and checks imply the pull request requirement.
+Matching rulesets and classic branch protection apply together. Crab applies
+the highest required approval count and includes every distinct required check
+and workflow. Any applicable rule can require the head to contain the current
+base commit or require the merge queue. Each setting requires at least one
+required check or workflow.
+
+In a repository or organization branch ruleset, **Force pushes** can allow or
+block non-fast-forward updates on matching branches. Use an active allow rule
+for topic branches that contributors rebase locally. Native Git pushes require
+an explicit allow rule. A matching block takes precedence unless the pusher has
+an **Always** bypass for it. The PR and linear-history rules still apply.
+Crab checks the exact advertised tip, current rules, and paths protected by Git
+LFS locks before publishing a rewrite. A block also prevents the browser from
+rebasing a matching PR head.
+
+If a later rewrite restores the exact predecessor for a previously committed
+Git request, sending that request again uses a new publication plan bound to
+the current ref transactions. A former success receipt stays valid for
+transport recovery when the request's expected predecessor is no longer live.
+
+**Require linear history** is available in classic branch protection and in
+repository and organization rulesets. Crab checks the commits introduced by
+each matching ref update, including objects already reachable from another
+ref. For a new branch or commit-targeted tag, the check covers its history.
+An existing merge below the previous tip can remain in place.
+
+A PR with this rule uses squash or rebase. The merge panel shows the permitted
+methods. If neither is enabled, a repository administrator can enable one in
+merge settings. Queue policy uses the configured queue method. The manual CI
+candidate uses the first enabled linear method and publishes the exact
+tested commit. Final publication rechecks the rule and the candidate history
+under the ref and policy leases.
+
+`GET /api/repos/{owner}/{name}/rulesets` returns the version, rulesets, and
+`can_manage`. Administrators can see disabled rulesets and replace the complete
+collection with matching `expected_version`. Each entry contains `id` (UUID),
+`name`, `target` (`branch` or `tag`), `enforcement` (`active` or `disabled`),
+`include`, `exclude`, `restrict_creations`, `restrict_updates`, `restrict_deletions`, optional `force_pushes` (`allow` or `block`),
+`require_pull_request`, `required_approvals`, `required_code_owner_reviews`, `require_last_push_approval`,
+`require_conversation_resolution`, `require_up_to_date`, `require_merge_queue`, `require_linear_history`,
+`required_checks`, `required_integrations`, and optional `review_dismissal`.
+Branch-only settings must have
+empty or zero values on tag rulesets. A stale replacement returns HTTP 409.
+
+Rulesets govern Crab Server Git HTTP, browser Git changes, releases that create
+tags, and PR merges. Deployments that rely on mandatory server policy must
+limit direct object-store writes through storage IAM.
+
+## Apply organization rulesets
+
+Organization owners can open **Rulesets** on the organization page to manage
+branch and tag policy. Target every repository, a set of repository UUIDs, or
+repository names using include and exclude patterns, or repositories matching
+custom property conditions. Dynamic targets also evaluate newly created repositories.
+
+Repository readers see matching active rulesets under **Inherited from
+organization**. Repository administrators can edit local policies. Organization
+rulesets combine with local rulesets and classic branch protection at ref
+publication, including organization Git imports. Approval counts use the
+strictest requirement. Named status checks apply across repositories.
+Individual GitHub Actions connections are configured per repository.
+Organization rules can require the merge queue with a named status check.
+
+`GET /api/organizations/{id}/rulesets` returns `version` and `rulesets`. To
+replace the collection, send those entries with `expected_version` to `PUT`
+on the same route. Each entry contains a `ruleset` and `repositories`. The
+repository selector is `{"kind":"all"}`, `{"kind":"selected","ids":[...]}`,
+`{"kind":"name","include":[...],"exclude":[...]}`, or
+`{"kind":"properties","conditions":[{"property":"<uuid>","value":true}]}`.
+For name targeting, enable **Prevent renaming of target repositories** or set
+`protected: true` on the name selector. Active rules enforce this against
+the current name at catalog publication, including transfers to a different
+name. Each matching protection requires its own Always bypass. Upgrade all
+serving peers before enabling this option.
+Property conditions use all-match semantics. A multi-select condition tests
+for one selected value. An `exclude: true` condition matches when the value is
+absent or different. A stale write returns HTTP 409.
+
+An explicit PR bypass references a local rule by UUID and an inherited rule
+by `{"organization":"<uuid>","ruleset":"<uuid>"}`. The scopes are independent.
+Organization team bypass requires active membership in the non-secret team
+and current write access to the repository.
+
+## Manage repository properties
+
+Open **Organization → Properties** to define text, boolean, single-select, or
+multi-select fields. Select up to 50 repositories across search pages and
+choose **Edit properties**. The editor shows shared and mixed values. For
+each field you can keep existing values, set an override, or restore defaults.
+A default applies to repositories with no override, including new repositories.
+To require a property for all repositories, specify a default of the property's
+type. Repositories inherit that default until an override is set. Clearing the
+override restores inheritance.
+Enable **Require an explicit value** on a required property to require a choice
+from people who can set it. This applies to new repositories, organization
+Git imports and forks, transfer acceptance, and single-repository property
+saves. A bulk edit can leave an explicit property alone or set an override.
+Existing repositories with no override continue to inherit the default.
+Previously accepted creation requests and import jobs retain their saved
+choices on retry.
+The **New repository** dialog shows creation-time property fields. Organization
+owners can set all fields. Members can set fields delegated to repository
+administrators. The organization creation options endpoint returns the eligible
+`properties`. The creation request accepts initial values in a `properties`
+object keyed by definition UUID. The exact request binds these values and
+saves them before catalog publication.
+One save applies the entire selection. A stale selection prevents every write
+in the batch. Retry a lost response with the same submission to recover the
+original receipt. Open the repository's **Properties** tab to view its effective
+values. Public repositories publish these values to signed-out visitors.
+Organization owners manage definitions and overrides. Enable **Allow repository
+administrators to set this property** on a definition to delegate its value
+to each repository's current administrators, including members of teams with an
+Admin grant. On **Repository properties**,
+**Edit properties** shows the fields the signed-in account can edit. Delegation
+includes restoring defaults. Changes to a delegated value can change which
+organization rulesets apply.
+
+Select **Matching repository properties** in an organization ruleset and add
+the conditions that repositories must satisfy. Built-in **Repository type**
+matches source repositories or forks. **Repository name** matches a glob such
+as `release-*`. Combine these with custom properties in one filter. Ruleset
+checks use the cataloged repository type and name, including the reserved
+destination when an import or fork is being published. In the API, built-in
+conditions use `{"system":"fork","value":true}` or
+`{"system":"name","value":"release-*"}`. Any condition may set `exclude`.
+Upgrade serving peers together because native ruleset lookups now include the
+repository type. Property changes and Git publication share the organization
+policy lease. Imports hold that lease while rechecking creation restrictions and
+publishing the catalog entry. A repository transfer starts a new set of explicit
+overrides under the destination's property definitions. When a destination
+organization owner reviews an incoming transfer, the offer response includes
+the available `properties`. Send a `properties` object keyed by definition UUID
+when accepting. The values become visible with the new ownership. Replay the
+same values to recover a lost acceptance response.
+Organization audit events record changes to definitions and repository values.
+
+Use `GET /api/organizations/{id}/repository-properties` for the versioned
+definitions and `PUT` with `expected_version` and `definitions` to replace
+them. Use `GET /api/repos/{owner}/{name}/properties` for the definitions and
+versioned overrides. A repository `PUT` accepts `schema_version`,
+`expected_version`, and the complete `overrides` object keyed by property UUID.
+`editable` lists the property UUIDs the signed-in account may edit. Definitions
+use `values_editable_by` with `organization` as the default and `repository` to
+allow repository administrators. A repository administrator's save must retain
+the current overrides for organization-managed properties.
+Required definitions use `required: true` and must have a valid `default`.
+Set `require_explicit_values: true` on a required definition to enforce an
+explicit selection.
+Public-only readers receive `{properties:[{name,value}]}` with the effective
+values of set properties. The organization schema and editing controls require
+their respective signed-in access.
+Organization owners can use `GET /api/organizations/{id}/repository-properties/values?repositories={uuid},{uuid}`
+to capture the schema, repository IDs, ownership epochs, value versions, and
+effective values. A `PUT` to the same path takes a `request_id`, `issued_at_ms`,
+`schema_version`, the captured `repositories`, and a `changes` map keyed by
+property UUID. Use `null` to clear an override. Reuse the same payload after
+a lost response. The receipt contains the number of repositories updated.
+Remove a rule's reference before deleting a definition. Retained definitions
+keep their type and allow existing select values to remain valid.
+
+## Filter organization repositories by property
+
+Open the organization's **Repositories** tab and choose **Filter by property**
+to add a qualifier to the search. Start typing `prop` in the search box to
+choose a property and a suggested value. Use the arrow keys and Enter to
+insert a suggestion, then submit the search. You can also type a qualifier
+directly, such as `props.regulated:false` or `props.location:"US East"`. Prefix
+a qualifier with `-` to exclude repositories with that value. Combine qualifiers
+with name or description terms. Every qualifier must match. Property names and
+boolean values ignore case. Text and choice values match exactly. A multi-select
+qualifier matches one selected option. Defaults apply when no override exists.
+
+Use `GET /api/repos?organization={id}&q={query}` to run the search. The scope is
+one organization. `GET /api/organizations/{id}/repository-properties/filters`
+lists the definitions available through current repository access. The catalog
+checks readability before resolving properties and again before returning results.
+The server considers up to 512 candidate repositories per page in batches of
+128. Follow `next` even after an empty page. Continuations bind the account,
+query, property revision, and readable candidates. If they change, start at the
+first page.
+
+## Filter repositories by archive and fork state
+
+Use **Archive status** and **Fork status** on the home or organization catalog.
+The controls add `archived:true`, `archived:false`, `fork:only`, or `fork:false`
+to the search, and combine with text and custom-property qualifiers. `fork:true`
+includes source repositories and forks, as does the unfiltered Crab catalog.
+Fork rows carry a **Fork** badge.
+
+The server reads archive state from the Repository Cell after checking repository
+access. It examines up to 128 candidates per archive-filtered response. Follow
+`next` even after an empty page. A cursor binds the archive revision of its
+boundary repository and the readable candidates. If either changes, restart at
+page one. Later pages read live archive state for their candidates.
+
+## Filter by visibility and sort repositories
+
+Choose **Visibility** to add `is:public` or `is:private`. **Sort repositories**
+uses `sort:name-asc`, `sort:name-desc`, `sort:created-asc`, `sort:created-desc`,
+`sort:updated-asc`, or `sort:updated-desc`.
+Best match keeps the catalog's normal search order. Sorting runs on the server
+across all matching repositories. A continuation binds visibility and sort, so
+switching either starts at the first page.
+
+Catalog registration records `created_at_ms` in the same write that reserves
+the repository. Retries and later renames, transfers, and restorations retain
+that date. Entries without a recorded date appear after dated repositories
+when sorting by creation. The catalog leaves those dates blank.
+
+Updated order uses `metadata_updated_at_ms`. This timestamp changes when
+repository name, owner, description, topics, visibility, or fork details
+change in the catalog. Repositories without a recorded edit sort by creation
+date when available. Entries without either date sort last. An update can
+invalidate an updated-order continuation and require restarting at page one.
+
+## Grant ruleset bypass access
+
+Ruleset administrators can grant bypass access to repository administrators,
+repository writers, organization owners, and non-secret teams already granted
+repository access. The actor must have current write access. A grant in
+**Always** mode can bypass that ruleset during direct Git and browser writes.
+**Pull requests only** applies to branch rulesets and requires explicit
+confirmation on the PR merge panel. Other matching rulesets, classic branch
+protections, repository merge methods and Git publication checks still apply.
+
+The administrator ruleset response includes `bypass_options` for role and team
+selection. Use the optional `bypass_actors` list on a ruleset with entries such
+as `{"actor":{"kind":"team","id":"<uuid>"},"mode":"pull_request"}`. Role kinds
+are `repository_admin`, `repository_write` and `organization_owner`. Readers
+can view active rulesets without seeing bypass grants.
+
+A PR merge may include `bypass_rulesets`, a list of eligible matching ruleset
+UUIDs. The reserved merge binds those IDs to the request. Before publishing,
+Crab checks the original actor's current authority and the selected rules.
+Completed PRs record the selected IDs. Direct publications log the ruleset
+IDs and committed Git transaction ID when bypass is used.
+
+## Require conversation resolution
+
+Enable **Require conversation resolution** in **Settings → Branches** or in a
+branch ruleset. The merge panel shows the number of unresolved published inline
+review conversations and links to the filtered list in **Files changed**.
+Outdated threads count until resolved. General comments, replies and private
+review drafts have no separate resolution state.
+
+The merge route checks the count before admission and again before writing the
+Git ref. During a pending merge, contributors can resolve existing threads.
+New threads and reopen requests wait until the merge completes or aborts, so
+the unresolved count cannot increase during publication.
+
+## Create and manage releases
+
+Release routes use durable request reservations and versioned records:
+
+| Method and route | Purpose |
+| --- | --- |
+| `GET/POST /api/repos/{owner}/{name}/releases` | List or create releases |
+| `GET /api/repos/{owner}/{name}/releases/generate-notes` | Preview generated Markdown for an exact target commit |
+| `GET/PATCH/DELETE /api/repos/{owner}/{name}/releases/{number}` | Read, edit, or tombstone one release |
+| `GET /api/repos/{owner}/{name}/releases/tag/{tag}` | Read by unique tag, including slash-containing tags; same draft visibility as numbered reads |
+| `POST /api/repos/{owner}/{name}/releases/{number}/assets` | Upload a release asset |
+| `GET/DELETE /api/repos/{owner}/{name}/releases/{number}/assets/{asset_id}` | Download or remove an asset |
+
+Creation includes a stable universally unique identifier (UUID) in `request_id`, short `tag_name`, full target commit OID, title, Markdown body, prerelease flag, and draft state. The target must be a visible commit.
+
+Repository writers can pick a previous tag and generate a preview in the new
+release form or an existing draft. The preview includes merged pull requests
+in the Git range, contributors, and a link to the commit history for that
+range. Inserting the preview appends editable Markdown to the release body.
+
+The preview route accepts a full `target_oid` and an optional `previous_tag`.
+Omitting `previous_tag` selects the highest-numbered published release whose
+tag still points to its recorded commit and whose commit is a strict ancestor
+of the target. An empty string includes all history. An explicit tag must
+resolve to the target commit or an ancestor. The response returns the pinned
+`target_oid`, the selected `previous_tag` and `previous_oid` (both null for
+all history), the selected `configuration_file` or null, and the Markdown
+`body`. Crab checks merged pull requests in pages against the pinned Git
+range. PRs outside the selected range do not count toward the 64 KiB body
+limit. Git operation limits still apply to the scan.
+
+To group release notes, commit a `.github/release.yml` or
+`.github/release.yaml` file. Crab reads it from the selected target commit
+and prefers the `.yml` file when both exist. API callers may pass
+`configuration_file_path` to select another repository-relative file.
+The preview identifies the file it used.
+
+```yaml
+changelog:
+  exclude:
+    labels: [skip-release-notes]
+    authors: [automation]
+  categories:
+    - title: Features
+      labels: [enhancement]
+      exclude:
+        labels: [internal]
+    - title: Other changes
+      labels: ["*"]
+```
+
+Global exclusions remove pull requests from all sections and from the
+contributor list when they have no other included pull requests. The first
+eligible category wins. Category exclusions let the pull request match a
+later category. Use `"*"` to include changes that match no earlier category,
+or omit `categories` to keep the default list. Label names match current
+repository labels case-insensitively. Author selectors use current Crab
+profile handles, with an optional leading `@`. The configuration is limited
+to 32 KiB, 32 categories, 128 label entries, and 128 author entries.
+
+An existing lightweight or annotated tag is accepted only when it peels to the exact target. A new published release creates a lightweight tag through canonical ref publication. Drafts reserve their release tag but do not publish a new Git tag until a version-bound edit publishes the draft. Republishing a withdrawn release verifies the existing Git tag again before notifying watchers.
+
+Readers cannot list or open drafts. Writers can recover drafts after restart. Replaying the same request recovers the same release; changing the payload or racing for the tag returns HTTP 409.
+
+Release limits include:
+
+| Resource | Limit |
+| --- | ---: |
+| List page | 20 default, 50 maximum |
+| Search query | 256 characters |
+| Request body | 80 KiB |
+| Markdown notes | 64 KiB |
+| Tag name | 255 bytes |
+| Title | 256 characters |
+| Asset | 512 MiB |
+
+Release asset uploads stream to immutable digest paths. The record stores asset ID, name, content type, byte size, SHA-256 digest, uploader, and creation time. Duplicate names return HTTP 422. Deleting a release keeps its Git tag and records a durable tombstone.
+
+## Understand read caching and readiness
+
+The repository cache checks the authoritative root, transaction-consistent ref
+positions, and derived-index record after two seconds. An unchanged state
+reuses its authenticated immutable reader; changed refs or indexes reopen it.
+Git fetch always opens a fresh snapshot. Interactive reads have a five-minute
+operation budget, an 8 MiB response limit, and process-wide admission for 16
+concurrent requests.
+
+Capsule maintenance publishes the verified graph before building complete path
+attribution. Historical commit reads can use that graph while attribution still
+reports indexing. Both publications use the same bounded derived record, exact
+visible-state digest, generation ownership, GC fences and conditional updates.
+A reusable attribution prefix is durably checkpointed before graph publication;
+restart can resume it without exposing incomplete attribution as ready.
+
+When a readable generation lacks its split commit graph, the server builds that derived index from bounded remote commit reads and attaches it before retrying deep blame. This process downloads no full packs and creates no checkout.
+
+Catalog maintenance also repairs a missing standard Git pack sidecar. It downloads the canonical pack only when `.idx` or `.rev` is absent, verifies the manifest size, pack trailer, BLAKE3 identity, and object count, and rebuilds both sidecars with Gitoxide in temporary storage. The immutable store accepts the regenerated bytes only through content-addressed create semantics. Existing malformed sidecars fail closed, and pack bytes never stand in for journal-owned visibility evidence.
+
+The management listener exposes the separate `GET /integrityz` contract. One
+server replica acquires a renewable deployment-wide storage lease, runs the
+background pass without blocking readiness, and publishes one bounded
+CAS-protected aggregate report. Other replicas reuse that report instead of
+redownloading every dependency. The pass repeats hourly, with at most two
+repositories active and a twelve-minute cooperative budget per repository.
+Adoption and integrity scrubbing admit up to 8 GiB of complete Git source
+bodies and, separately, 8 GiB of installed pack input, matching the native
+receive/import intake budget. Capsule control metadata and the uncheckpointed
+frontier retain their separate 2 GiB limits.
+These are independent phase limits; source framing counts toward the complete
+source-body budget.
+Each successful proof records the exact v2 state digest and counts for
+Git-reachable Crab pointers, LFS objects, catalog files, shards, and xorbs.
+Missing or corrupt dependencies return `503` from this endpoint while
+`/readyz` continues to enforce only the bounded serving-readiness contract.
+`202` means that no complete proof exists yet or the inspected state changed
+during the pass. A failed pass retains the prior complete proof for audit.
+
+`Server-Timing` separates repository open, read, application, and total handling time where applicable. It excludes HTTP response transmission. The browser measures its complete fetch and JSON round trip separately.

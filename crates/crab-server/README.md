@@ -99,7 +99,7 @@ OIDC providers can also revoke an identity's Crab browser sessions and derived
 Git tokens through the documented back-channel logout endpoint. GitHub OAuth
 uses the same server-side browser session contract but does not provide signed
 OIDC logout tokens. The exact API, catalog, and identity contracts are in
-[Team sign-in](REFERENCE.md#team-sign-in).
+[Team sign-in](docs/sign-in.md#team-sign-in).
 
 ## Browser navigation
 
@@ -209,7 +209,7 @@ Directory format 1 needs explicit `cells migrate-directory`, which preserves
 profiles and resumes bounded work after interruption. `cells directory-status`
 reports preparation state. Update peers together; repository records and the
 search index are unchanged. Assignment and native grant migrations remain work.
-See [account preparation](REFERENCE.md#prepare-and-use-account-profiles).
+See [account preparation](docs/collaboration.md#prepare-and-use-account-profiles).
 
 Issue/PR authors share public profile links across lists, details, comments,
 reviews and inline conversations. Renaming keeps the actor UUID and historical
@@ -405,7 +405,7 @@ cargo build -p crab-server --release --locked
 ```
 
 Create a configuration using the
-[development example](REFERENCE.md#run-the-current-development-build). Select
+[development example](docs/development.md#run-the-current-development-build). Select
 one `s3://`, `gs://`, or `az://` storage root and configure ambient workload
 credentials. Then create a cataloged repository and start:
 
@@ -439,10 +439,10 @@ existing canonical repository; it does not convert arbitrary objects into a
 Crab repository. Every replica discovers catalog changes without a restart.
 
 Without authentication, the server accepts only loopback listeners and trusts
-the local operator. Team deployments need [OIDC or GitHub OAuth configuration](REFERENCE.md#team-sign-in)
+the local operator. Team deployments need [OIDC or GitHub OAuth configuration](docs/sign-in.md#team-sign-in)
 and a canonical HTTPS origin. For container deployment, use the
 [deployment profiles](deploy/README.md),
-[container instructions](REFERENCE.md#run-the-container), and
+[container instructions](docs/container.md#run-the-container), and
 [example configuration](deploy/server.example.toml).
 
 ## Browser downloads
@@ -533,21 +533,21 @@ boundary. [DESIGN.md](DESIGN.md) covers Git publication ownership.
 
 | Task | Read |
 | --- | --- |
-| Configure catalog, storage root, temporary space, and credentials | [Development setup](REFERENCE.md#run-the-current-development-build) |
+| Configure catalog, storage root, temporary space, and credentials | [Development setup](docs/development.md#run-the-current-development-build) |
 | Start locally with Docker Compose | [Local Compose stack](deploy/README.md#start-locally-with-docker-compose) |
 | Deploy on EKS, GKE, AKS, or ECS | [Deployment profiles](deploy/README.md) |
-| Probe readiness and drain the service | [Container operation](REFERENCE.md#run-the-container) |
+| Probe readiness and drain the service | [Container operation](docs/container.md#run-the-container) |
 | Scrape metrics and define alerts | [Operations runbook](deploy/operations.md#observe-requests-and-capacity) |
-| Understand browser APIs and publication ownership | [Application behavior](REFERENCE.md#repository-browser-and-application-apis) |
-| Configure identity, membership, sessions, and protection | [Team sign-in](REFERENCE.md#team-sign-in) |
-| Clone and fetch with scoped Git tokens | [Git HTTP reads](REFERENCE.md#git-http-reads) |
-| Transfer LFS objects | [Git LFS](REFERENCE.md#git-lfs-transfers) |
-| Push, handle uncertain publication, and inspect limits | [Native push](REFERENCE.md#native-git-push), [write design](DESIGN.md) |
-| Work on issues, pull requests, reviews, or merges | [Collaboration](REFERENCE.md#issues-pull-requests-and-reviews) |
-| Report CI results or enforce merge checks | [Statuses and checks](REFERENCE.md#commit-statuses-and-required-checks) |
-| Use the GitHub CLI and GitHub API clients | [GitHub API](REFERENCE.md#github-api-and-the-github-cli) |
-| Read and write catalog repositories with S3 clients | [Serve S3 to accounts](REFERENCE.md#serve-s3-to-accounts) |
-| Serve gateway buckets from the same process | [Host the S3 gateway](REFERENCE.md#host-the-s3-gateway) |
+| Understand browser APIs and publication ownership | [Application behavior](docs/repository-apis.md#repository-browser-and-application-apis) |
+| Configure identity, membership, sessions, and protection | [Team sign-in](docs/sign-in.md#team-sign-in) |
+| Clone and fetch with scoped Git tokens | [Git HTTP reads](docs/git.md#git-http-reads) |
+| Transfer LFS objects | [Git LFS](docs/git.md#git-lfs-transfers) |
+| Push, handle uncertain publication, and inspect limits | [Native push](docs/git.md#native-git-push), [write design](DESIGN.md) |
+| Work on issues, pull requests, reviews, or merges | [Collaboration](docs/collaboration.md#issues-pull-requests-and-reviews) |
+| Report CI results or enforce merge checks | [Statuses and checks](docs/checks.md#commit-statuses-and-required-checks) |
+| Use the GitHub CLI and GitHub API clients | [GitHub API](docs/github-api.md#github-api-and-the-github-cli) |
+| Read and write catalog repositories with S3 clients | [Serve S3 to accounts](docs/s3.md#serve-s3-to-accounts) |
+| Serve gateway buckets from the same process | [Host the S3 gateway](docs/s3.md#host-the-s3-gateway) |
 
 Pull request Files changed views support durable inline review threads in
 addition to the existing summary review. Members can anchor a comment to an
@@ -753,7 +753,7 @@ cargo clippy -p crab-server --locked --all-targets -- -D warnings
 Root `AGENTS.md` owns build directories and caching. Broader protocol, browser,
 live-storage, and container qualification belongs in CI or a dedicated test
 environment. See the
-[verification commands and evidence](REFERENCE.md#current-verification);
+[verification commands and evidence](docs/status.md#current-verification);
 component tests alone do not establish production readiness.
 
 ## Repository projects
