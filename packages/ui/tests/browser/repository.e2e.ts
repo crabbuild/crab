@@ -2463,21 +2463,41 @@ test("Explain preserves query plans and the compact SQL header across engines", 
     "plan.csv": { text: null, bytes: strToU8("name,score\nalpha,1\nbeta,2\n") },
     "plan.sqlite": { text: null, bytes: sqlite },
   });
+  let releaseCsv = () => {};
+  const csvReady = new Promise<void>((resolve) => {
+    releaseCsv = resolve;
+  });
+  await page.route(
+    (url) =>
+      url.pathname.endsWith("/blob") &&
+      url.searchParams.get("path_hex") === pathHex("plan.csv"),
+    async (route) => {
+      await csvReady;
+      await route.fallback();
+    },
+  );
   for (const extension of ["csv", "sqlite"]) {
     await page.goto(`/team/project/blob/main/plan.${extension}`);
     const workbench = page.getByRole("region", {
       name: `plan.${extension} query workbench`,
     });
+    const editor = workbench.getByRole("textbox", { name: "SQL query" });
+    const explain = workbench.getByRole("button", {
+      name: "Explain",
+      exact: true,
+    });
+    try {
+      if (extension === "csv") await expect(explain).toBeDisabled();
+      await editor.fill(
+        "SELECT a.name, b.score FROM data a JOIN data b ON a.score = b.score",
+      );
+    } finally {
+      releaseCsv();
+    }
     await expect(
       workbench.getByRole("cell", { name: "alpha", exact: true }),
     ).toBeVisible();
-    const editor = workbench.getByRole("textbox", { name: "SQL query" });
-    await editor.fill(
-      "SELECT a.name, b.score FROM data a JOIN data b ON a.score = b.score",
-    );
-    await workbench
-      .getByRole("button", { name: "Explain", exact: true })
-      .click();
+    await explain.click();
     const plan = workbench.getByRole("region", {
       name: "Query plan",
       exact: true,
