@@ -2968,7 +2968,7 @@ dependencies = [
  "tokio-util",
  "tracing",
  "uuid",
- "zstd",
+ "zstd 0.13.3",
 ]
 
 [[package]]
