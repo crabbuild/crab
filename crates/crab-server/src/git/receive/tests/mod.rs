@@ -6,14 +6,16 @@ pub(crate) use faults::{
 };
 mod sdk;
 
+use crate::catalog::CatalogStore;
 use crate::server::Server;
 use crate::server::http::router;
+use crate::storage_root::StorageRoot;
 use crate::tests::server as fixtures;
 use axum::extract::Request;
 use axum::http::StatusCode;
 use base64::Engine;
 use crab_remote_git::RepositoryIdentity;
-use crab_storage::StoreLayout;
+use crab_storage::{Store, StoreLayout};
 use std::collections::BTreeMap;
 use std::io::Read as _;
 use std::sync::Arc;
@@ -94,7 +96,12 @@ async fn disconnected_receive_drains_intake_and_returns_transfer_capacity() {
 #[tokio::test(flavor = "multi_thread")]
 async fn native_http_push_publishes_exact_objects_and_rejects_rewrites_atomically() {
     for branch in ["main", "trunk"] {
-        exercise(fixtures::fixture().await, branch).await;
+        let store = Store::new(Arc::new(object_store::memory::InMemory::new()));
+        exercise(
+            catalogued_server(StorageRoot::memory(store, "native-http")).await,
+            branch,
+        )
+        .await;
     }
 }
 
@@ -228,21 +235,30 @@ async fn native_http_receive_rejects_locked_paths_even_when_the_tip_reverts() {
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires an isolated local RustFS bucket/prefix and environment credentials"]
 async fn native_http_push_rustfs() {
-    let server = rustfs_server().await;
-    exercise(server, "trunk").await;
+    exercise(catalogued_server(rustfs_root()).await, "trunk").await;
 }
 
-async fn rustfs_server() -> Arc<Server> {
+fn rustfs_root() -> StorageRoot {
     let bucket = std::env::var("QUALIFICATION_BUCKET").unwrap();
     let prefix = std::env::var("QUALIFICATION_PREFIX").unwrap();
     assert!(prefix.starts_with("qualification/http-push-"));
-    let store =
-        crab_storage::build_static_env_store(&bucket, crab_storage::StorageProviderKind::S3)
-            .unwrap();
-    let layout = StoreLayout::new(store.clone(), prefix.clone());
+    StorageRoot::build(&crate::StorageConfig {
+        url: format!("s3://{bucket}/{prefix}"),
+        region: None,
+        #[cfg(feature = "provider-cdn")]
+        cdn: Default::default(),
+    })
+    .unwrap()
+}
+
+async fn rustfs_server() -> Arc<Server> {
+    let root = rustfs_root();
+    // The SDK test opens the same repository directly through the bucket
+    // layout and then checks out those objects through HTTP.
+    let layout = StoreLayout::new(root.store.clone(), root.prefix.clone());
     crab_write::capsule_protocol::initialize(
         &layout,
-        blake3::hash(prefix.as_bytes()).to_hex().as_ref(),
+        blake3::hash(root.prefix.as_bytes()).to_hex().as_ref(),
         "refs/heads/main",
     )
     .await
@@ -253,12 +269,55 @@ async fn rustfs_server() -> Arc<Server> {
         .repositories
         .get_mut(&("team".into(), "repo".into()))
         .unwrap();
-    repo.identity = RepositoryIdentity::new(format!("s3:{bucket}"), prefix.clone(), 1).unwrap();
-    repo.config.bucket = bucket;
-    repo.config.prefix = prefix;
-    repo.store = store;
+    repo.identity =
+        RepositoryIdentity::new(root.provider_namespace, root.prefix.clone(), 1).unwrap();
+    repo.config.bucket = root.bucket_label;
+    repo.config.prefix = root.prefix;
+    repo.store = root.store;
     repo.layout = layout;
     server
+}
+
+async fn catalogued_server(root: StorageRoot) -> Arc<Server> {
+    fixtures::init_test_tracing();
+    let admission = crate::transfer_admission::TransferAdmission::new(
+        root.store.clone(),
+        root.path(".crab/http-server/v1/admission").to_string(),
+        4,
+    );
+    let catalog = CatalogStore::new(root);
+    let record = catalog
+        .create_repository(
+            "team".into(),
+            "repo".into(),
+            "team/repo".into(),
+            "main".into(),
+            String::new(),
+            vec![],
+        )
+        .await
+        .unwrap();
+    let cells = crate::cells::runtime::TestRuntime::start("127.0.0.1:8788".parse().unwrap()).await;
+    cells
+        .client
+        .repository(record.id)
+        .unwrap()
+        .client
+        .initialize(record.id)
+        .await
+        .unwrap();
+    let record = catalog.mark_cell_ready(record.id).await.unwrap();
+    let repository = crate::repository::catalog::materialize_record(&catalog, &record)
+        .await
+        .unwrap();
+    let mut server = Server::for_test(
+        BTreeMap::from([((record.owner, record.name), repository)]).into(),
+        admission,
+    );
+    server.catalog = Some(catalog);
+    server.cells = Some(cells.client.clone());
+    server.cell_test_runtime = Some(cells);
+    Arc::new(server)
 }
 
 async fn exercise(server: Arc<Server>, branch: &str) {

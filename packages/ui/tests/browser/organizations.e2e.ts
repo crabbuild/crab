@@ -1343,7 +1343,10 @@ test("organization settings and read-only people remain accessible at mobile wid
     page.getByRole("link", { name: "Settings", exact: true }),
   ).toHaveCount(0);
   await page.getByRole("button", { name: "Actions for Alice" }).click();
-  await expect(page.getByRole("menuitem")).toHaveText(["Leave organization…"]);
+  await expect(page.getByRole("menuitem")).toHaveText([
+    "View membership sources",
+    "Leave organization…",
+  ]);
   await page.keyboard.press("Escape");
   await expect(
     page.getByRole("link", { name: "Alice", exact: true }),
@@ -1500,6 +1503,8 @@ test("a 401 from deleted repositories or automation does not trigger an infinite
   let orgCalls = 0;
   let deletedCalls = 0;
   let automationCalls = 0;
+  let sessionCallsBeforeDeleted = 0;
+  let sessionCallsBeforeAutomation = 0;
   await page.route("**/api/**", async (route) => {
     const request = route.request();
     const { pathname } = new URL(request.url());
@@ -1532,6 +1537,7 @@ test("a 401 from deleted repositories or automation does not trigger an infinite
     }
     if (pathname === `/api/organizations/${id}/deleted-repositories`) {
       deletedCalls += 1;
+      if (deletedCalls === 1) sessionCallsBeforeDeleted = sessionCalls;
       return route.fulfill({
         status: 401,
         json: {
@@ -1544,6 +1550,7 @@ test("a 401 from deleted repositories or automation does not trigger an infinite
     }
     if (pathname === `/api/organizations/${id}/automation`) {
       automationCalls += 1;
+      if (automationCalls === 1) sessionCallsBeforeAutomation = sessionCalls;
       return route.fulfill({
         status: 401,
         json: {
@@ -1564,7 +1571,7 @@ test("a 401 from deleted repositories or automation does not trigger an infinite
   await page.waitForTimeout(300);
   expect(deletedCalls).toBe(1);
   expect(orgCalls).toBe(1);
-  expect(sessionCalls).toBeLessThanOrEqual(2);
+  expect(sessionCalls - sessionCallsBeforeDeleted).toBe(1);
 
   await page.getByRole("link", { name: "Automation", exact: true }).click();
   await expect(page.getByRole("alert")).toContainText(
@@ -1573,7 +1580,7 @@ test("a 401 from deleted repositories or automation does not trigger an infinite
   await page.waitForTimeout(300);
   expect(automationCalls).toBe(1);
   expect(orgCalls).toBe(1);
-  expect(sessionCalls).toBeLessThanOrEqual(3);
+  expect(sessionCalls - sessionCallsBeforeAutomation).toBe(1);
 
   sessionAuthenticated = false;
   await page.getByRole("button", { name: "Try again", exact: true }).click();

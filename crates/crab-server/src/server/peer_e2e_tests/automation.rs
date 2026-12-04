@@ -2,7 +2,7 @@ use std::{path::Path, time::Duration};
 
 use axum::http::{StatusCode, header};
 use futures_util::{StreamExt, stream};
-use reqwest::{Body, Client};
+use reqwest::{Body, Client, RequestBuilder};
 use serde_json::{Value, json};
 use tokio_util::task::AbortOnDropHandle;
 use uuid::Uuid;
@@ -11,13 +11,17 @@ use super::process::{
     ProcessFixture, get_session, git, git_authenticated, login, provision, run, stop,
 };
 
-async fn write(client: &Client, origin: &str, path: &str, cookie: &str, body: Value) -> Value {
-    let session = get_session(client, origin, cookie).await;
-    client
-        .post(format!("{origin}{path}"))
+async fn write(
+    request: RequestBuilder,
+    origin: &str,
+    cookie: &str,
+    csrf: &str,
+    body: Value,
+) -> Value {
+    request
         .header(header::ORIGIN, origin)
         .header(header::COOKIE, cookie)
-        .header("x-csrf-token", session["csrf"].as_str().unwrap())
+        .header("x-csrf-token", csrf)
         .json(&body)
         .send()
         .await
@@ -128,11 +132,16 @@ async fn rustfs_automation_revocation_blocks_admitted_push_and_survives_restart(
         &format!("/-/organizations/{organization}"),
     )
     .await;
+    let session = get_session(client, &first.origin, &cookie).await;
     let repo = write(
-        client,
+        // Fresh RustFS setup initializes Git and a Cell before acknowledging
+        // catalog readiness. Keep that deadline separate from revocation.
+        client
+            .post(format!("{}{org}/repositories/creation", first.origin))
+            .timeout(Duration::from_secs(60)),
         &first.origin,
-        &format!("{org}/repositories/creation"),
         &cookie,
+        session["csrf"].as_str().unwrap(),
         json!({"request_id":Uuid::now_v7(),"name":"library","description":""}),
     )
     .await;
@@ -141,11 +150,12 @@ async fn rustfs_automation_revocation_blocks_admitted_push_and_survives_restart(
     let remote_b = format!("{}{path}", second.origin);
     let automation = format!("{org}/automation");
     let change = async |origin: &str, version: u64, edit: Value| {
+        let session = get_session(client, origin, &cookie).await;
         write(
-            client,
+            client.post(format!("{origin}{automation}")),
             origin,
-            &automation,
             &cookie,
+            session["csrf"].as_str().unwrap(),
             json!({"expected_version":version,"edit":edit}),
         )
         .await
