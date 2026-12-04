@@ -275,15 +275,29 @@ prints. Sign-in accounts and passwords are managed by your identity provider.
 
 For a shared deployment, use an HTTPS origin and route it to the indicated
 loopback port through a reverse proxy on the same host. Preserve the original
-Host header.
-For a local trial, the wizard also accepts loopback HTTP. The server provisions
-the selected RustFS bucket or verifies access to the existing bucket. It
-prepares the first organization and account Directory, then opens the UI and
-Git endpoint. The owner can create repositories and manage membership from
-the organization page after signing in.
+Host header. The wizard also accepts loopback HTTP and managed local HTTPS.
+The server provisions the selected RustFS bucket or verifies access to the
+existing bucket. It prepares the first organization and account Directory,
+then opens the UI and Git endpoint. The owner can create repositories and
+manage membership from the organization page after signing in.
 
 The first build needs 16 GiB of memory available to Docker. With a compatible
 prebuilt image, set `CRAB_SERVER_IMAGE` and pass `--no-build`.
+
+### Use a local HTTPS name
+
+Enter `crab.localhost` at the browser origin prompt. The wizard uses
+`https://crab.localhost:8443` and starts the HTTPS proxy in Compose. You can also
+enter another `.localhost` name or a full local HTTPS URL to select the port.
+This profile requires Docker Compose 2.24.4 or newer.
+
+Register the exact callback the wizard prints, including the port. If you use
+OIDC, supply an HTTPS issuer. After startup, the wizard exports the public CA
+certificate as `local-ca.crt` in the deployment directory. Trust that
+certificate in your browser and Git client. The Compose volume retains the CA
+across container recreation.
+
+### Operate the installation
 
 Setup saves `server.toml`, the initial organization input, and secrets in a
 private directory at `~/.config/crab-server`. Use `--directory` for another

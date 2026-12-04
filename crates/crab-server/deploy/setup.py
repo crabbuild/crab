@@ -67,6 +67,22 @@ def valid_browser_origin(value):
     return url.scheme == "https" or url.hostname in {"127.0.0.1", "localhost"}
 
 
+def localhost_name(host):
+    return host == "localhost" or bool(host and re.fullmatch(
+        r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+localhost", host
+    ))
+
+
+def browser_origin(value):
+    if localhost_name(value.lower()):
+        return f"https://{value.lower()}:8443"
+    return value.rstrip("/")
+
+
+def managed_https(origin):
+    return origin.scheme == "https" and localhost_name(origin.hostname)
+
+
 def valid_issuer(value, loopback):
     if not valid_url(value, allow_http=loopback):
         return False
@@ -104,12 +120,17 @@ def collect():
             raise ValueError("An S3 access key ID and secret key are required for an existing bucket.")
         session_token = getpass.getpass("S3 session token (blank for long-lived credentials): ")
 
-    public_url = ask("Browser origin", "http://127.0.0.1:8788", valid_browser_origin,
-                     "Use an HTTPS origin or a loopback HTTP origin, without a path.")
-    public_url = public_url.rstrip("/")
+    public_url = browser_origin(ask(
+        "Browser origin (or a name like crab.localhost)", "http://127.0.0.1:8788",
+        lambda value: valid_browser_origin(browser_origin(value)),
+        "Use an HTTPS origin, a .localhost name, or a loopback HTTP origin without a path.",
+    ))
     browser = urlsplit(public_url)
     if browser.scheme == "http":
         port = browser.port or 80
+    elif managed_https(browser):
+        port = browser.port or 443
+        print(f"Compose will provide local HTTPS at {public_url}.")
     else:
         port = int(ask("Local port for your HTTPS reverse proxy", "8788",
                        lambda value: bool(re.fullmatch(r"[0-9]{1,5}", value)) and 0 < int(value) < 65536,
@@ -188,13 +209,17 @@ def runtime_archive(directory):
     return archive.getvalue()
 
 
-def compose(settings, archive, overrides):
+def compose(settings, archive, public_url, overrides):
     command = [
         "docker", "compose", "--project-name", settings["project"],
         "--file", str(DEPLOY / "compose.self-hosted.yaml"),
     ]
     if settings["bundled"]:
         command += ["--profile", "rustfs"]
+    browser = urlsplit(public_url)
+    local_https = managed_https(browser)
+    if local_https:
+        command += ["--file", str(DEPLOY / "compose.local-https.yaml")]
     for override in overrides:
         command += ["--file", str(override.resolve())]
     env = dict(os.environ)
@@ -210,6 +235,9 @@ def compose(settings, archive, overrides):
         "AWS_DEFAULT_REGION": settings["region"],
         "AWS_ALLOW_HTTP": str(settings["endpoint"].startswith("http://")).lower(),
     })
+    if local_https:
+        env["CRAB_LOCAL_HTTPS_HOST"] = browser.hostname
+        env["CRAB_LOCAL_HTTPS_ORIGIN"] = public_url
     for key, value in (("AWS_ENDPOINT_URL_S3", settings["endpoint"]),
                        ("AWS_SESSION_TOKEN", settings["session_token"])):
         if value:
@@ -245,20 +273,23 @@ def main():
     if args.configure_only:
         return
 
+    config = tomllib.loads((directory / "server.toml").read_text())
+    public_url = config["auth"]["public_url"].rstrip("/")
+    browser = urlsplit(public_url)
+    local_https = managed_https(browser)
     archive = runtime_archive(directory)
-    command, env = compose(settings, archive, args.compose_file)
+    command, env = compose(settings, archive, public_url, args.compose_file)
     if args.operation:
         subprocess.run(command + args.operation[1:], check=True, env=env)
         return
-    config = tomllib.loads((directory / "server.toml").read_text())
     if config["storage"]["url"] != settings["storage_url"]:
         raise ValueError("Use a new deployment directory to configure a different storage root.")
-    public_url = config["auth"]["public_url"].rstrip("/")
-    browser = urlsplit(public_url)
     if not valid_browser_origin(public_url) or (
         browser.scheme == "http" and (browser.port or 80) != settings["port"]
     ):
         raise ValueError("Use an HTTPS origin or the configured IPv4 loopback port.")
+    if local_https and (browser.port or 443) != settings["port"]:
+        raise ValueError("Use the deployment's configured port for managed local HTTPS.")
     if not args.no_build:
         subprocess.run(command + ["build", "server"], check=True, env=env)
     subprocess.run(command + ["run", "--rm", "--no-deps", "-T", "settings-init"],
@@ -266,6 +297,13 @@ def main():
     subprocess.run(command + ["up", "--detach", "--no-build", "--wait"],
                    check=True, env=env)
     print(f"Crab is ready on 127.0.0.1:{settings['port']}.")
+    if local_https:
+        ca = subprocess.check_output(command + [
+            "exec", "-T", "proxy", "cat", "/data/caddy/pki/authorities/local/root.crt",
+        ], env=env)
+        ca_path = directory / "local-ca.crt"
+        ca_path.write_bytes(ca)
+        print(f"Trust this local HTTPS CA in your browser and Git client: {ca_path}")
     organization_url = f"{public_url}/-/organizations/{settings['organization']}"
     print(f"Sign in as the first owner at {organization_url}.")
     print("Create repositories and invite team members from your organization.")
