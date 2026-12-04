@@ -130,7 +130,7 @@ Authenticate to GHCR first when the package is private. Put
 `.image.repository` in `image.repository` and `.image.digest` in
 `image.digest`; the chart never deploys a mutable tag. Verify the image and
 chart registry attestations from their `.reference` fields as described in the
-[operations preflight](../../operations.md#run-the-preflight-checks).
+[operations preflight](../../operations.md#run-preflight-checks).
 
 Until a server release is published, or when maintaining a custom downstream
 image, build from the repository root and push the architectures used by your
@@ -481,7 +481,7 @@ bearer token, and an `externalId` mapping that yields the exact OIDC `sub`
 for the same user. Validate the mapping with a pilot user before enrolling
 the organization. For Entra ID, the OIDC subject is app-specific, so verify
 it explicitly against the SCIM payload before enabling managed sign-in.
-See the [SCIM provisioning reference](../../../REFERENCE.md#provision-users-with-scim).
+See the [SCIM provisioning reference](../../../docs/sign-in.md#provision-users-with-scim).
 
 When the setting is enabled, the provider must provision the initial owner
 before the owner's next sign-in. During the pilot, provision an owner and a

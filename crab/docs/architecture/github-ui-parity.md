@@ -1418,7 +1418,7 @@ This remains a foundation slice. Parent/child teams, inherited membership,
 username autocomplete, team repository/project grants, review requests,
 notification mentions, owner registry/cutover and full Issues/PR/Projects/
 Milestones parity remain unfinished. The SQLite WAL-reset release blocker is
-unchanged. See `crates/crab-server/CELLAR.md#standalone-teams` for operator and
+unchanged. See `crates/crab-server/CELLAR.md#organization-teams` for operator and
 wire contracts; current verification evidence follows below.
 
 Verification for this slice: 476 native checks pass with six existing opt-in

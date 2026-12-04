@@ -1,0 +1,102 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 500" role="img" aria-labelledby="title description">
+  <title id="title">crab-server write, indexing and read paths</title>
+  <desc id="description">A Git push enters Git receive, which admits it and publishes through crab-write to object storage. Separately, a background browse worker reads a verified snapshot from storage, projects it into the repository Cell, and promotes the projection only if the source still matches. Browser reads go to the browse API, which reads the Cell projection after checking current ref visibility and reads Git data through the verified Git reader. A missing or stale projection returns HTTP 202, and a corrupt one returns HTTP 503 and schedules repair.</desc>
+  <defs>
+    <style>
+      text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
+      .title { fill: #f8fafc; font-size: 23px; font-weight: 700; }
+      .subtitle { fill: #94a3b8; font-size: 13px; }
+      .row { font-size: 13px; font-weight: 700; letter-spacing: 1px; }
+      .name { fill: #f8fafc; font-size: 16px; font-weight: 650; text-anchor: middle; }
+      .detail { fill: #cbd5e1; font-size: 12px; text-anchor: middle; }
+      .edge { fill: #94a3b8; font-size: 11px; text-anchor: middle; }
+      .note { fill: #94a3b8; font-size: 12px; }
+    </style>
+    <marker id="arrow" markerWidth="9" markerHeight="7" refX="8" refY="3.5" orient="auto">
+      <path d="M0 0 9 3.5 0 7Z" fill="#94a3b8"/>
+    </marker>
+    <marker id="cyan" markerWidth="9" markerHeight="7" refX="8" refY="3.5" orient="auto">
+      <path d="M0 0 9 3.5 0 7Z" fill="#22d3ee"/>
+    </marker>
+    <marker id="green" markerWidth="9" markerHeight="7" refX="8" refY="3.5" orient="auto">
+      <path d="M0 0 9 3.5 0 7Z" fill="#34d399"/>
+    </marker>
+    <marker id="violet" markerWidth="9" markerHeight="7" refX="8" refY="3.5" orient="auto">
+      <path d="M0 0 9 3.5 0 7Z" fill="#a78bfa"/>
+    </marker>
+  </defs>
+
+  <rect width="1200" height="500" rx="18" fill="#0f172a"/>
+  <text x="34" y="42" class="title">Writes, browse indexing, and reads</text>
+  <text x="34" y="65" class="subtitle">A push never waits for the browse index. Reads use the index only when it matches the verified source.</text>
+
+  <!-- row labels -->
+  <text x="40" y="104" class="row" fill="#22d3ee">WRITE</text>
+  <text x="40" y="244" class="row" fill="#34d399">BACKGROUND INDEXING</text>
+  <text x="40" y="349" class="row" fill="#22d3ee">READ</text>
+
+  <!-- write row -->
+  <path d="M220 147 H258" fill="none" stroke="#94a3b8" stroke-width="2" marker-end="url(#arrow)"/>
+  <path d="M460 147 H498" fill="none" stroke="#22d3ee" stroke-width="2" marker-end="url(#cyan)"/>
+  <path d="M700 147 H1003" fill="none" stroke="#a78bfa" stroke-width="2" marker-end="url(#violet)"/>
+  <text x="845" y="139" class="edge">publish refs and objects</text>
+
+  <!-- background row -->
+  <path d="M1005 287 H942" fill="none" stroke="#34d399" stroke-width="2" marker-end="url(#green)"/>
+  <text x="973" y="279" class="edge">verified</text>
+  <text x="973" y="304" class="edge">snapshot</text>
+  <path d="M740 287 H702" fill="none" stroke="#34d399" stroke-width="2" marker-end="url(#green)"/>
+  <text x="721" y="279" class="edge">project</text>
+
+  <!-- read row -->
+  <path d="M220 392 H258" fill="none" stroke="#94a3b8" stroke-width="2" marker-end="url(#arrow)"/>
+  <path d="M460 392 H498" fill="none" stroke="#22d3ee" stroke-width="2" marker-end="url(#cyan)"/>
+  <path d="M700 392 H1003" fill="none" stroke="#a78bfa" stroke-width="2" marker-end="url(#violet)"/>
+  <text x="845" y="384" class="edge">bounded, verified range reads</text>
+  <path d="M400 360 V287 H498" fill="none" stroke="#34d399" stroke-width="2" marker-end="url(#green)"/>
+  <text x="449" y="279" class="edge">projection</text>
+
+  <!-- write row boxes -->
+  <rect x="40" y="115" width="180" height="65" rx="10" fill="#1e293b" stroke="#94a3b8"/>
+  <text x="130" y="142" class="name">git push</text>
+  <text x="130" y="163" class="detail">native Git client</text>
+
+  <rect x="260" y="115" width="200" height="65" rx="10" fill="#164255" stroke="#22d3ee"/>
+  <text x="360" y="142" class="name">Git receive</text>
+  <text x="360" y="163" class="detail">admission · ref leases</text>
+
+  <rect x="500" y="115" width="200" height="65" rx="10" fill="#164255" stroke="#22d3ee"/>
+  <text x="600" y="142" class="name">crab-write</text>
+  <text x="600" y="163" class="detail">journal · publication</text>
+
+  <!-- background row boxes -->
+  <rect x="500" y="255" width="200" height="65" rx="10" fill="#175045" stroke="#34d399"/>
+  <text x="600" y="282" class="name">Repository Cell</text>
+  <text x="600" y="303" class="detail">browse projection</text>
+
+  <rect x="740" y="255" width="200" height="65" rx="10" fill="#175045" stroke="#34d399"/>
+  <text x="840" y="282" class="name">Browse worker</text>
+  <text x="840" y="303" class="detail">promote if source matches</text>
+
+  <!-- read row boxes -->
+  <rect x="40" y="360" width="180" height="65" rx="10" fill="#1e293b" stroke="#94a3b8"/>
+  <text x="130" y="387" class="name">Browser</text>
+  <text x="130" y="408" class="detail">files · history · blame</text>
+
+  <rect x="260" y="360" width="200" height="65" rx="10" fill="#164255" stroke="#22d3ee"/>
+  <text x="360" y="387" class="name">Browse API</text>
+  <text x="360" y="408" class="detail">checks ref visibility</text>
+
+  <rect x="500" y="360" width="200" height="65" rx="10" fill="#164255" stroke="#22d3ee"/>
+  <text x="600" y="387" class="name">Verified Git reader</text>
+  <text x="600" y="408" class="detail">trees · blobs · ranges</text>
+
+  <!-- storage -->
+  <rect x="1005" y="115" width="160" height="310" rx="11" fill="#312448" stroke="#a78bfa"/>
+  <text x="1085" y="250" class="name">Object storage</text>
+  <text x="1085" y="274" class="detail">Git packs · refs</text>
+  <text x="1085" y="294" class="detail">Cell state</text>
+
+  <text x="34" y="462" class="note">Projection missing or stale: HTTP 202 with retry guidance. Projection corrupt: HTTP 503 and a scheduled repair.</text>
+  <text x="34" y="482" class="note">Native Git and mutation checks never load the optional browse index.</text>
+</svg>

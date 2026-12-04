@@ -1,637 +1,650 @@
 # crab-server
 
 Root `AGENTS.md` and `crates/AGENTS.md` apply. Read
-`crates/crab-server/README.md` for crate usage. Paths below are repository-root-relative.
+`crates/crab-server/README.md` for crate usage.
 
-## Purpose and ownership
+Path forms in this guide:
 
-Owns the repository HTTP application, native Git endpoints, authentication, and embedded React assets. It composes remote-git/read/write/storage APIs; shared Git and storage mechanics remain in their owner crates.
+- Paths that start with `crates/` or `packages/` are repository-root-relative.
+- Paths that start with `src/` or `deploy/` are relative to `crates/crab-server/`.
+- Other short paths, such as `api/` or `cells/`, are relative to
+  `crates/crab-server/src/`. Rows in a table under a named directory are
+  relative to that directory.
 
-`api/checks/sarif.rs` normalizes scanner uploads into the exact-commit check
-owner. Finding output and replay use existing check records. Required checks
-evaluate the resulting conclusion through the existing provider policy.
-`cells/repository/checks/scans.rs` owns code-scanning evidence and the latest
-report index by author, category, and commit. Evidence and its pointer commit
-with the immutable check. Comparisons are read-only and bind two exact SHAs.
-`api/checks/sarif/history.rs` binds scan discovery to a verified first-parent
-branch window and joins report counts through the Repository Cell.
+## Purpose
+
+Owns the repository HTTP application, native Git endpoints, authentication,
+and embedded React assets. It composes remote-git/read/write/storage APIs.
+Shared Git and storage mechanics stay in their owner crates.
 
 ## Read first
 
 Read `crates/crab-server/CELLAR.md` for native Cellar storage, lifecycle,
 and migration limitations.
 
-1. `crates/crab-server/src/main.rs` — thin binary entry; `src/cli/mod.rs` owns command parsing and dispatch, with ECS discovery and CLI tests beside it.
-   `src/cli/setup.rs` owns the private single-container configuration and stable
-   peer identity; `deploy/entrypoint.sh` supervises its server/proxy lifecycle.
-2. `crates/crab-server/src/server/mod.rs` — `serve`: process composition and ordered shutdown; `src/server/http/mod.rs` composes routes and `src/repository/mod.rs` owns pinned reads and maintenance.
-   When `s3_gateway` is configured, `serve` hosts `crab_s3_gateway::serve_until`
-   in its lifecycle. The gateway keeps its own listeners, catalog, credentials,
-   limits, and drain; never route S3 traffic through the server's boundary or
-   add gateway policy here. Its repositories are not catalog repositories.
-   With `[s3]`, `serve` also runs `src/s3/`, the S3 protocol adapter for
-   catalog repositories: bucket = owner, key = `<repository>/<ref>/<path>` in
-   the gateway's grammar (`crab_s3_gateway::{namespace, protocol}`). It
-   admits through `app::membership` and writes only through
-   `receive::publish_objects`; keep S3 policy out of it. Content over the
-   gateway's Git blob limit uploads to the repository's LFS store before its
-   pointer publishes, and content replacing a Crab file is prepared as Xet
-   artifacts that `receive::publish_objects` attaches to the capsule;
-   multipart state lives under
-   `.crab/http-server/v1/s3-uploads` in the storage root. An organization
-   turns S3 off with `s3_access` in its repository policy, which admission
-   reads as `app::Membership::s3_access`.
-3. `crates/crab-server/src/app.rs` — `admit / repository`: request repository/principal boundary and error mapping.
-4. `crates/crab-server/src/auth/mod.rs` — `Authentication`: identity and configuration; `auth/principal/` owns credentials and UUID-bound current grants; `auth/state.rs` owns durable sessions, `auth/http/mod.rs` owns login/session endpoints, and `auth/transport.rs` bounds provider requests.
-   `auth/personal_tokens/` owns account-bound personal access tokens for
-   GitHub clients: issue, list, and revoke from a browser session only, and
-   verification against the account revision pinned at issuance. Tokens
-   carry no OIDC group evidence; without `repo` scope they hold no member
-   grant. The boundary accepts them only in the `Authorization` header of
-   GitHub API requests and as the Basic password on Git transport.
-   `auth/s3_keys/` owns account-bound S3 access keys with the same lifecycle;
-   their secrets derive from the state key and a per-key salt, and only the S3
-   listener resolves them. `auth/account_credentials/` owns sole per-CID lifecycle authority, bounded
-   generation-bound CAS indexes, immutable material, exact non-secret request
-   recovery and explicit preparation shared by both families. Its discovery
-   joins the existing total16-visit audit coordinator; terminal authority is
-   permanent and material/index cleanup requires exact source acknowledgement.
-   `auth/deploy_tokens/` owns administrator issue and revoke plus Git-only
-   authentication of read-only repository credentials. The repository Cell
-   stores versioned digests and expiry. Authentication verifies each transport
-   request before binding the principal to that repository UUID.
-   `auth/automation.rs` binds Git-only credentials to an Organization Cell,
-   repository UUID, and current ownership epoch. Its independent grant stays
-   out of human membership and ruleset bypass. The Organization Cell owns
-   issuance, token ceilings, revocation, and audit.
-   `auth/accounts.rs` owns durable suspension revisions, with mutations exposed
-   through private `server/management/accounts.rs` and the `accounts` CLI.
-   AccountV3 commits bounded security-event deltas with operator/managed account
-   authority CASes; `auth/accounts/audit.rs` owns explicit legacy preparation,
-   shared bounded discovery and exact-ID/digest acknowledgement. Negative fences
-   do not wait for delivery. `cells/directory/security_audit/` owns the explicitly
-   prepared permanent sink and filter/upper-sequence-bound export. Private
-   `server/management/security_audit.rs` and `cli/security_audit.rs` expose
-   preparation, status, reconciliation and JSON/CSV export. Events currently use
-   `Source::Account`, `IdentitySessions`, `Session`, `PersonalToken`, `S3Key`, `Flow`, `ScimUser` and `DeployToken`;
-   MarkerV2 owns browser/Git inventory and ReplayV2 pins provider generation
-   fences. Credential primaries own PAT/S3 issue/revoke outboxes; admitted
-   sign-in attempts are owned by `auth/flows/`: browser-bound single claim,
-   fixed anonymous rejection before one-way session admission, explicit legacy
-   retirement and exact sink acknowledgement. `cells/repository/deploy_tokens/`
-   commits repository-owned deploy issue/revoke events with its token ledger.
-   Explicit private preparation alone reads retired ledgers. `server/security_audit/`
-   composes six authentication-source lanes (fifteen total visits) and one repository
-   target visit per frame, including deleted Cells even with authentication off.
-   Exact sink acknowledgements clear outboxes without changing credential versions.
-   Fleet delivery latency/capacity remains open. SCIM desired User deletion commits
-   one provisioning-attributed delta in Snapshot format2; Authentication owns its
-   raw codec/CAS and metadata-only exact ACK. Explicit issuer preparation alone
-   converts retired snapshots. Projection settlement and account activity remain
-   separate authorities.
-   `auth/scim/` owns the bearer-only user directory and its durable pending
-   change. Reconciliation applies managed state through the same account
-   revision authority while preserving independent operator holds.
-   `auth/scim/groups/` owns the durable group roster and link intent.
-   `cells/organization/teams/sync.rs` owns the typed projection input and status.
-   `cells/organization/membership/` owns prepared manual/managed sources, holds,
-   bounded Check/Finalize frames and permanent input/decision-digest receipts.
-   `server/organization_membership/` serializes product projection and recovery
-   through the same catalog journal. `auth/scim/issuer/` owns the prepared single
-   issuer snapshot, captured consent and fair per-target continuation. The team
-   identity-group view separates native applied status from Owner-only desired
-   diagnostics and retries only the exact saved generation/revision. Broader
-   production, failure and coordinated-fleet qualification remains open.
-5. `crates/crab-server/src/git/receive/mod.rs` — `receive / publish_objects`: bounded native receive and publication orchestration.
+1. `crates/crab-server/src/main.rs`: thin binary entry. `src/cli/mod.rs` parses and dispatches commands.
+2. `crates/crab-server/src/server/mod.rs`: `serve` composes the process and runs ordered shutdown.
+3. `crates/crab-server/src/app.rs`: `admit / repository` owns the request repository/principal boundary and error mapping.
+4. `crates/crab-server/src/auth/mod.rs`: `Authentication` owns identity and configuration.
+5. `crates/crab-server/src/git/receive/mod.rs`: `receive / publish_objects` owns bounded native receive and publication orchestration.
 
 Trace one path: `crates/crab-server/src/main.rs` → `src/cli/mod.rs` → `serve` in
 `crates/crab-server/src/server/mod.rs` → router/handler composition.
 Receive continues through `crates/crab-server/src/git/receive/mod.rs` to the
 shared publication owner `crates/crab-write/src/journal.rs`.
 
-The Cell repository facade in `src/cells/repository/mod.rs` exposes typed
-operations. `models.rs` owns common records/inputs; `issues/` owns issue and
-comment operations, `reads.rs` owns snapshot presentation reads and `lifecycle/`
-owns canonical close reasons/times and explicit bounded preparation.
-`cells/repository/file_commands/` owns compact UUID-bound browser file reservations
-and frozen author/time/ref metadata. `api/contents/` hashes bytes and builds Git;
-`git/receive/` publishes with canonical capsule plan proof. No native file bytes or
-second Applied ledger; private stopped-writer preparation gates existing Cells.
-`api/issues/templates/` owns the default-branch template chooser, bounded Git
-file reads and signed defaults for issue submission. Inheritance uses a
-readable `.github` repository in the same namespace and binds the proof to
-that source. The ordinary native issue creation transaction owns the receipt.
-`issues/pins/` owns the independently versioned, three-slot
-repository pin collection and permanent submissions; `api/issues/pins/` enriches
-its bounded current issue summaries and composes current Write capability. Tests stay
-with that owner. Private preparation is `cells prepare-issue-state`. Feature commands and their persistence helpers live under
-`checks/`, `labels/`, `statuses/`, `settings/`, `releases/`, and `pulls/`. Pull
-readiness belongs to `pulls/readiness/`, reviewer invitations and fulfillment
-belong to `pulls/review_requests/`, bounded reviewer summaries to
-`pulls/reviewers/`. `pulls/rollups/` owns bounded current-head check/review summaries;
-`api/pulls/rollups/` captures selected source refs once for both list kinds and
-checks source versions before composition. Outstanding request counts live in
-the transactional discussion projection. `pulls/reviews/` owns submitted review commands; `reviews/dismissals/` owns
-canonical dismissal SQL, effective detail reads, and permanent recovery. Public
-review presentation uses these native records directly in `api/pulls/reviews/`.
-`cells/repository/pulls/head.rs` commits and records a PR head switch.
-`api/pulls/branch_update/replacement.rs` recovers that switch from the Git
-publication receipt and holds both comparison tips and the new ref through
-the Cell mutation.
-`cells/repository/pulls/auto_merge.rs` owns durable PR auto-merge requests.
-`git/receive/push_attribution.rs` records the exact planned Git transaction
-and committed predecessor under the ref and policy leases. Attribution checks
-durable upstream Write access, including for private fork pushes. The active
-request follows a continuous chain from its saved ref version. Final merge
-publication revalidates that version while holding the comparison leases.
-`cells/repository/collaboration/links/closure.rs` captures opt-in issue closures
-under the Git publication policy lease and applies them at native merge
-completion. `links/keywords.rs` interprets closing references in Markdown prose.
-`links/commits.rs` reserves issue closures discovered by the exact default-ref
-visibility walk and applies them once the publication receipt proves the ref
-edit. `repository/commit_closures.rs` reconciles live and interrupted writes.
-The discussion index projects pending references by base ref and completed
-references from the publication snapshot used for receipt recovery.
-`api/pulls/auto_merge/worker.rs` sweeps waiting requests and uses the standard
-merge admission and publication under the per-PR merge lease. FIFO queue
-entries share this worker. The Cell assigns order per target branch, admits
-tests within the configured build window, and guards merge reservation for
-the first entry. `auto_merge/queue.rs` reconciles candidate checks and retries.
-A merge-when-ready request waits outside the queue index. The worker rechecks
-its exact head and current eligibility under the ref and ruleset leases.
-The Cell allocates its position and transitions the active request together.
-The discussion index captures queue membership in the same admission or
-removal transaction. Format 18 preparation backfills from active jobs.
-An administrator's priority change advances the branch queue's order
-revision in the same Cell transaction as the move. Candidate sources, CI
-admission, and begin-merge compare that revision so a stale worker cannot
-publish or remove an entry for a superseded order. A pending publication
-prevents reordering until it settles.
-Classic branch protection and active branch rulesets can require queues.
-Classic transitions share the branch ref lease with publication. Ruleset
-settings and final branch publication share a repository or organization
-policy lease after any ref leases. Default-branch changes hold the same lease
-because they affect ruleset matching.
-`api/pulls/candidate.rs` prepares and describes the exact commit used for
-prospective CI. The build prefix must connect current candidate refs to the
-live base. Settings revisions bind queue entries to their effective method,
-including after removal of an exact branch override.
-Linear candidates carry source comparison metadata on their tip. Git receive
-owns the reserved ref and leases the target, prospective parent, and PR head.
-`api/integrations/` binds signed workflow reports to the current candidate.
-`collaboration/mentions.rs` queues mentions, review requests, and assignments
-in the native transaction that writes the source activity. `server/mentions.rs` expands current eligible
-recipients and delivers to the Directory inbox before acknowledging the event.
-`api/notifications/` rechecks access before exposing source links or titles.
-`cells/directory/notifications/email.rs` owns the verified address binding,
-versioned opt-in, and transactional email queue. `server/email.rs` rechecks
-current delivery authority and sends generic inbox links with durable
-provider idempotency keys. `server/email/transfers.rs` discovers committed
-personal transfer offers from the catalog. Directory receipts fence replay,
-and the sender checks the exact pending offer again before delivery.
-`cells/directory/organizations.rs` stores account-to-organization candidates
-before bootstrap or invitation commits. Live Organization Cell reads own
-disclosure and email eligibility. Discovery starts with fresh organization
-state. `cells/organization/repository_policy.rs` owns repository creation and
-baseline access policy. Git publication and policy writes share the existing
-organization ruleset lease.
-`cells/organization/properties.rs` owns required defaults and repository
-overrides. `api/organizations/properties.rs` rechecks the repository grant and
-projects only effective values for public-only readers.
-Property validation requires explicit values for eligible fields on new
-organization destinations and property saves. The stored default still applies
-to repositories without an override.
-`cells/organization/repositories.rs` binds initial property values to the
-creation ticket. Browser creation holds the organization policy lease through
-catalog reservation and value initialization. Publication follows.
-Organization Git imports bind the submitter and property values to the saved
-job. `git_import/authority.rs` applies current creation visibility policy to
-the acting member and initializes values under the policy lease before Git
-receive evaluates property-targeted rulesets. Owners can recover a job for
-another member without replacing the original creator grant.
-`api/repository_transfer/` prepares selected destination property values in
-the receiving Organization Cell. The catalog's ownership CAS selects the
-prepared key. A failed transfer attempt cannot change live values.
-`api/organizations/collaborators.rs` groups direct catalog grants for owners
-and checks them against current Organization Cell membership. It rechecks both
-snapshots before returning a page. Repository access edits still use the
-revision-guarded repository membership route.
-`api/organizations/collaborators/removal.rs` signs the reviewed selection
-against both revisions. `catalog/outside_removal.rs` commits revocations across
-live and deleted repositories and their audit receipt in one CAS. Membership
-changes, invitation decisions, and ref publication share the organization
-policy lease with this write.
-`catalog/membership_changes/` commits departure grant edits and their recovery
-record together. `server/organization_membership/` owns canonical human and managed
-Check → catalog Prepare → native Finalize → Finish under the organization policy
-lease; `api/organizations/membership_changes.rs` is HTTP composition. Require native
-source readiness, recover the pending record, then admit new work. Managed ACL/fork
-cleanup selects only actual active-to-inactive people, never desired=false or raw
-roster cleanup. Check Applied without pending returns saved progress with no new
-catalog effects. Record Directory discovery candidates before new enrollment.
-Native source preparation alone backfills in bounded frames, then settles frozen
-old human journals under the same lease. Report overall admission only after Ready
-and Finish; no serving defaults, DDL or fabricated historical owner consent.
-Owners remove or convert members. A member may remove only themselves (`Departure::is_self_removal`) and
-read only their own member record. Rejoining consumes the
-archived grants after exact invitation consent. Compare repository ownership
-epochs and preserve newer direct grants. Team commands and provider projection
-share the lease so conversion captures current team roles.
-Personal private forks keep their account address and inherit the source
-organization's authority. Fork publication verifies source access under the
-organization lease and captures the current base grant in the catalog commit.
-Foreign organization forks use the destination catalog owner and source UUID
-independently. Admission checks both authorities and final ref publication
-holds both organizations' policy leases in UUID order. This keeps upstream
-deletion and detachment serialized with fork writes.
-Organization members can fork when the destination allows private repository
-creation. `repository/access.rs` grants the creator Write through current
-destination membership and upstream read access. Membership departure
-clears the grant, and organization fork job status requires upstream read.
-Public forks use their destination's own grants and rulesets. Source
-visibility changes and deletion atomically move ready forks to a separate
-public network and release pending reservations.
-Later policy edits leave that grant intact while current membership and team
-grants still apply. `app::require_related_read` checks the upstream grant
-separately before fork actions read or publish upstream data. Member removal
-moves their personal forks into catalog tombstones. Reinstatement checks source
-ownership and restores the same UUID.
-`cells/organization/invitations.rs` owns the reinstatement window and binds a
-restore offer to the exact removal version. Only recipient acceptance may
-reactivate eligible manual team edges. Removing or converting a member also
-cancels their pending invitations in that membership transaction. Identity
-provider sync owns managed rosters and clears dormant edges before unlinking a
-team.
-`cells/repository/integrations.rs` owns GitHub Actions connections, delivery
-receipts, bounded accepted-delivery history, and workflow attempt ordering. It
-reads active providers and their exact-commit results from one snapshot for merge
-admission. `api/integrations/`
-owns signed GitHub deliveries, operator-bound workflow dispatch, and scoped Git
-checkout. The operator App webhook authenticates before resolving an exact
-installation/repository/workflow binding. The Repository Cell keeps standalone
-and App results separate so a signing authority change requires a new result. Dispatch reservations and run binding live in
-`cells/repository/integrations/dispatches.rs`.
-`cells/repository/webhooks.rs` owns destination-bound subscriptions, leased
-deliveries, and bounded completed history. `webhooks/events.rs` owns typed
-event operations, `webhooks/catalog.rs` supplies the UI and validation catalog,
-and `webhooks/producers.rs` adapts committed native mutations. Operation filters
-are enforced at the final queue boundary, including sync expansion.
-`server/webhooks.rs` rechecks each
-approved destination before signing and sending. Public Git ref writes from HTTP Git and the browser
-reserve before publication and recover through the immutable plan receipt.
-Branch/tag `create` and `delete` events share that reservation and verify each
-ref against the committed plan. `api/integrations/outbound_tests/refs.rs` covers
-independent subscriptions, multi-ref Git pushes and automatic browser delivery.
-`webhooks/sync.rs` expands committed branch updates into signed PR deliveries
-using bounded open-pull pages. A private fork reserves this work in its upstream
-Cell. Page advancement and delivery records commit together. PR, issue,
-top-level comment, and review mutations queue events in their own Cell
-transaction. Private pending reviews queue only on publication.
-Private `cells prepare-review-state` installs the empty feature relation on
-existing repositories, without rewriting reviews or receipts. `reviews/pending.rs`
-owns private drafts and atomic review publication through the existing review
-and thread writers. Review threads belong to `pulls/review_threads/`.
-`api/pulls/review_threads/suggestions.rs` builds a single expected-head Git
-commit from versioned review suggestions. The actor and exact batch bind the
-Capsule plan. Retry reads its durable branch receipt before checking live tips.
-`recent_pushes.rs` keeps bounded actor-scoped native push intents.
-`git/receive/recent_pushes.rs` records candidates before Git publication.
-`api/pulls/recent_pushes.rs` checks committed receipts and live ref transactions
-before offering comparison links. Intent recording is advisory for Git receive.
-`pulls/branch.rs` owns open-comparison lookup by repository-qualified head and
-base. PR creation checks it inside the Cell transaction and records duplicate
-rejections through the existing submission ledger.
-`pulls/viewed.rs` owns actor-scoped review progress,
-bound to stable comparison file identities. Browse projection reads and
-writes belong to `projection/`. `dispatch.rs` alone decodes operation IDs. `search/` owns the shared issue/PR
-query grammar; `search/results/` owns tagged issue/PR results and the mixed
-list operation; `search/counts/` owns exact integer comment/reaction/interaction
-comparisons and ranges over the transactional index; `search/navigation/` owns query edits and state destinations;
-`search/index/` owns transactional projections, full counts,
-sorting/query-bound cursors, and explicit bounded preparation; `search/completion/` owns repository-scoped
-suggestions and browser UTF-16 replacement ranges. `search/milestones/` owns
-milestone projection/catalog reads, grammar-preserving facet destinations and
-the native choice read. `search/people/` owns qualified identity digests, public name validation and
-shared resolved bindings. `search/authors/` owns global author-facet destinations
-and personal-view selection. `search/contributions/` owns per-contribution qualified
-identities, text/FTS maintenance, canonical deletion triggers and bounded five-source rebuilding;
-`search/text/` owns field scopes, text predicates and relevance SQL;
-`search/reviews/` owns reviewer predicates, transactional
-review/request projections and bounded rebuild source cursors. Team predicates
-project pending PR requests under the same index generation and use current,
-viewer-scoped organization bindings from `api/discussion_search/review_teams.rs`.
-Its `status/`
-owner binds source epochs and effective branch rules for repository-wide review
-status predicates and grammar-preserving menu choices; tests stay beside it.
-`search/assignees/` owns stable-ID predicates, resolved binding validation,
-historical snapshot choices and personal selection; `api/discussion_search/assignees/`
-resolves handles/current accounts and composes authorized filter choices.
-`search/labels/` owns bounded active-label choices and
-include/exclude/no-label transitions; it reuses the canonical label decoder.
-`search/navigation/` shares global-conjunction extraction, bounded destinations
-and choice records between facets and state controls. Canonical milestone
-commands update that projection in their transaction; assignment changes dirty
-the discussion projection. The HTTP
-choice endpoint stays with other search reads in `api/discussion_search/`.
+![crab-server request path from binary to object storage](../../diagram/crab-server/request-path.svg)
 
-`pulls/lifecycle/` owns canonical close/merge-completion times and a consistent
-pull-detail read. `collaboration/lifecycle/` shares bounded explicit preparation
-with issue lifecycle metadata; each owner recovers only matching transition events.
-Private `cells prepare-pull-state` prepares existing native repositories.
+## Ownership map
 
-Collaboration documents live in `cells/repository/collaboration/`. `creation/`
-owns initial metadata validation, stable selection digest terms, terminal metadata
-rejections and canonical initial milestone assignment. Both create writers commit
-labels/assignee snapshots at version one; `api/discussion_creation/` resolves the
-current roster and triage capability. Its tests stay with those owners. `state/`
-owns atomic close/reopen with optional comments; `bulk/` owns bounded mixed-kind
-selection and atomic metadata/state edits. `submissions/` owns their shared
-applied/rejected decision storage with issue pins. Its `preparation/` alone reads
-historical successful documents in bounded frames. Existing issue/pull state
-preparation commands also prepare these ledgers; ordinary mutations require their
-prepared format. Nested SDK scopes discard domain work before a terminal
-rejection commits. State format-2 records remain unchanged by this extraction.
-`api/discussion_bulk/` binds repository UUIDs, resolves current roster eligibility
-and owns the bulk HTTP contract. It holds the organization policy lease when
-applying issue types; the repository command checks the captured type assignment
-versions and reuses the canonical issue-type projection.
-`collaboration/locks.rs` owns versioned issue and PR conversation locks, their
-deadlines and activity. `search/index/locks.rs` projects the persisted records
-for indexed filtering. Ready format-14 indexes copy the lock records through
-bounded format-15 preparation frames. Posting, edit, review batch, state-with-comment and reaction commands
-read the parent lock before mutating. Published submission receipts remain
-recoverable. `api/discussion_lock/` resolves current role authority for locks.
-`collaboration/minimization.rs` owns per-contribution visibility and activity.
-The API checks the same discussion moderation roles, and contribution responses
-read visibility in the batched reaction summary query. A hidden review stays part
-of the merge decision and a hidden thread stays part of conversation resolution.
-`collaboration/edit_history.rs` records prior text and attributed tombstones.
-The native body and inline suggestion writers own history capture. The HTTP
-owner enriches editors and checks current membership before returning text.
-Retained text is available only through the addressed revision's authorization.
-`auth/oidc/` owns verified signed group claims and their bounds; group-backed
-sessions have a fifteen-minute ceiling. `auth/principal/` resolves individual/group
-role union against current repository ACLs and intersects Git token scope.
-Mention autocomplete probes durable sessions for qualified profile candidates
-and applies the same group grant rule against the latest repository ACL.
-`catalog/` owns atomic complete ACL edits and the audit outbox; `api/members/`
-and `packages/ui/src/features/settings/groups.tsx` compose access administration. SSO groups do
-not grant native Organization or team authority. Tests stay with these owners.
-`api/organizations/repository_access.rs` composes an owner-only member
-grant inspection from a catalog revision and the Organization Cell's current
-team memberships. Its native read shares the same team-epoch predicate as
-repository authorization. The public view omits provider identity and claims.
-`api/organizations/audit/` pages and exports owner-only audit history from
-immutable Organization events and catalog membership events. `catalog/audit.rs`
-records event-time scope and chain links in the catalog CAS outbox. Never
-infer a historical organization from a repository's current placement.
-Human immutable audit wire stays exact. Managed access events and retired forks
-use the strict provisioning initiator; API mapping performs no human Directory
-lookup and does not mark automation as an offline operator. Native owner consent
-and automatic projection events remain distinct. Browser source labeling and
-managed-enrollment recovery use these canonical records. Full managed SCIM
-production and coordinated-fleet qualification remains unfinished.
-`api/catalog.rs` composes personal and organization repository creation using
-the durable catalog reservation and shared Git and Cell initializer.
-`cells/organization/repositories.rs` records owner-authorized submissions.
-The catalog's explicit organization UUID owns the repository relationship.
-A personal namespace is the account's Directory username, or its derived
-`user-<id>` namespace. The catalog's `personal_owner` or `fork_owner` binding
-owns it, and validation keeps one account per owner address. Never infer
-ownership from the address alone.
-`api/repository_transfer/` checks the current source and destination authorities.
-Its incoming view reads pending offers from the current catalog and applies
-recipient and organization-owner checks independently of source access.
-`catalog/transfer.rs` commits consent, the complete address and grant change,
-and the membership audit together. `catalog/rename.rs` owns historical addresses.
-`repository/access.rs` resolves current owner grants, and `app::membership`
-applies them alongside repository members and groups across browser and Git.
-`git_import/jobs.rs` owns actor-scoped durable import status and worker heartbeats.
-The job binds visibility and fork branch selection to the import intent.
-`git_import/workflow.rs`
-publishes the selected visibility at catalog readiness after snapshot verification.
-`api/fork_sync.rs` and `git/receive/fork_sync.rs` copy a missing upstream
-branch or fast-forward an existing one under the upstream ref lease. Copy
-receipts bind the requested tip and expected absence to a submission UUID.
-`api/write.rs` owns the shared proven-rejection response marker.
-`api/discussion_state/` owns current membership and state HTTP composition.
-`server/http/boundary.rs` binds browser mutation headers to the stable repository
-UUID before domain effects; the public catalog exposes that UUID. The admitted
-principal retains its repository constraint across route/grant refreshes, including
-local trust and case-insensitive membership resolution.
-Plain and combined comments share their canonical issue/PR writers. Its `target.rs`
-owns shared discussion addresses, `activity/` owns append-only events and subject
-indexes, and `reactions/` owns actor membership/counts. Activity append calls stay
-inside domain commands so their SQL/KV changes and events commit together.
-`conversation/` owns the chronological contribution/event reference index,
-bounded before/after/focus reads, and explicit restartable preparation under the
-shared discussion-index lifecycle. `api/conversation/` enriches these native
-windows with public authors, reactions and selected-head review freshness.
-`links/` owns versioned issue/PR relationships and both subject indexes; its
-single activity event is indexed into both timelines.
-`dependencies.rs` owns the versioned issue graph, its active direction indexes,
-and bounded cycle checking. It shares one dependency event between both issues
-and computes blocked status for issue and Project reads in the source snapshot.
-`duplicates.rs` owns typed duplicate marks and event-bound undo; the canonical
-issue and PR comment writers call it before their native receipts commit.
-`collaboration/mentions.rs` records Markdown mentions with the source body.
-`collaboration/mention_settings.rs` owns versioned aliases. `server/mentions.rs`
-delivers the durable outbox to `cells/directory/notifications.rs`.
-`collaboration/watches.rs` owns private repository and discussion preferences
-and their active watcher indexes. `collaboration/watches/discussions.rs`
-reads current follows by paging the canonical discussion keys.
-`collaboration/watches/chronology.rs` owns the private origin-time index.
-`api/notifications/discussions/timed.rs` merges authorized Repository pages.
-`collaboration/watches/publications.rs`
-owns release watch activation and the publication outbox. Release completion
-queues the notice in its publication transaction. `api/releases/notes.rs`
-composes canonical completed pull merges with a pinned Git ancestry range
-for the editable release preview. Its `notes/configuration.rs` reads categories
-and exclusions from that target commit and resolves current label and author
-identities. Activity writes enroll participants under
-their qualified identity before scheduling delivery. Watch outbox events carry
-the activity number and advance by bounded pages after Directory delivery.
-The mention outbox pins enrollment sources to committed activity and gates
-later watch pages until the inbox delivery and follow commit. The Directory
-groups inbox entries by typed discussion. Issue transfer receipts capture
-mentions from the source description. Destination publication enqueues them
-in the same transaction that installs the issue. Transfer inbox entries
-carry their source repository and require current grants to both repositories
-for delivery, viewing, and triage. An opted-in email uses the same notice ID.
-The sender rechecks both grants and the destination issue before sending an
-authenticated inbox link. `api/issues/transferred.rs` follows committed issue
-moves to the published location and rechecks every traversed repository grant
-before disclosure. `notifications/triage.rs` binds all
-selected rows to observed activity in one transaction. `notifications/filing.rs`
-retains saved and completed conversations with private activity-order indexes.
-`notifications/filters.rs` owns account-private, revisioned inbox filters.
-Applying a filter uses the ordinary inbox query and its current repository
-grants. The filter stores repository and organization IDs without labels.
-Author filters bind the viewer or public actor ID to a qualified identity.
-The Repository Cell matches the original discussion or release author.
-`notifications/retention.rs` sweeps expired completions and fences replay.
-`collaboration/watches/inbox.rs` commits inbox dismissal with the Repository
-watch preference. `api/notifications/` checks repository access and mute state before listing
-entries or changing their state.
+One line per owner. Rules that span owners are in [Invariants](#invariants).
 
-The native runtime lives in `src/cells/runtime.rs`; `src/cells/client.rs` owns
-the authority-checked `CellClient` and target-bound read receipts.
-`src/cells/application.rs` owns shared `Transaction`, replay dispatch and the
-output gate. `src/cells/address.rs` identifies Repository, Directory and Organization targets;
-commands and reads declare their native class. Repository initialization lives
-in `src/cells/repository/schema.rs`, using the canonical `src/cells/schema.sql`.
-`cells/repository/assignments/` owns stable actor references and name snapshots;
-its `migration/` alone reads retired subject bytes and performs bounded explicit
-conversion. `api/members/roster.rs` binds current member UUIDs to qualified private
-accounts and public candidate profiles for assignments and reviewer selection.
-`api/pulls/reviewers/` composes current-head status and public participant pages;
-`repository::ref_oid` uses the selected-ref data plane without opening packs.
-`api/assignees/resolution.rs` owns assignment selection limits and historical
-assignee presentation. Both refresh grants after Directory reads. Private
-assignment inventory/migration live in `server/management/assignments.rs` and
-`cli/assignments.rs`. `src/cells/directory/` owns qualified private account identities and optional
-public profiles. `accounts/` owns stable UUID registration; `profiles/` owns
-chosen names/handles and immutable submissions. `migration/` alone reads format 1,
-with bounded, restartable format-2 conversion and colocated historical-input tests.
-Private status/migration/registration are in `server/management/directory.rs` and
-the `cells` CLI. Registration does not grant permissions.
-`cells/directory/lookup/` owns bounded qualified account-ID reads and public
-profile reads by qualified key or actor UUID. `cells/directory/search/` owns bounded indexed handle resolution
-and completion. Handle completion returns bounded public matches plus an exact
-truncation flag. `api/discussion_search/people/` resolves the shared author/reviewer/commenter name union
-before native reads and composes public choices with final membership checks.
-`api/discussion_search/authors/` and `reviews/` own their filter endpoints. `api/profiles/attribution/` deduplicates discussion authors into one
-Directory read for lists, details and conversation responses; handlers recheck
-durable membership afterward. `api/issues/view.rs` owns issue/comment JSON
-presentation. Issue content edit admission separates author or Moderate
-authority from Triage state changes. The native transaction attributes edits
-to the current editor while preserving the original author.
-`cells/directory/issue_views.rs` owns account-private issue searches keyed by
-account and repository UUID, with collection versions retained after deletion.
-`api/issues/views/` derives both scopes from authentication/current repository
-access; read membership permits saving a private view.
-`cells/directory/saved_replies.rs` owns account-private versioned snippets.
-Its HTTP handlers derive the account from the browser session.
-`cells/repository/collaboration/attachments.rs` owns draft reservations,
-claims in the discussion transaction, and sealed cleanup records.
-`api/discussion_attachments/` owns current grants, bounded transfers,
-and expiry collection. It shares staging and hashing with release assets
-through `api/asset_transfer.rs`.
-`api/discussion_search/composer.rs` resolves cross-repository references
-against the target grant and opens UUID-bound typed links.
-`cells/organization/` owns native organization metadata, membership tombstones,
-versioned invitation decisions, indexed roster pages and transactional audit.
-`cells/organization/teams/` owns team hierarchy, current-incarnation direct
-memberships, visibility/creation policy, bounded explicit preparation and permanent
-applied/cancelled submissions. `api/organizations/teams/` owns its browser contract
-and revision-checked profile enrichment. `api/notifications/team_requests.rs` pages
-Directory candidates and rechecks review authority in each Organization Cell.
-Schema 3 requires fresh Organization Cell UUIDs. Ordinary serving never installs
-feature DDL.
-`api/organizations/` owns account-to-actor resolution, late permission checks after
-Directory enrichment and browser routes. Its `POST /api/organizations` lets a
-registered signed-in account found an organization as first owner, recording the
-Directory candidate before Bootstrap. Operator bootstrap for an exact qualified
-account belongs to `server/management/organizations.rs` and
-`cells bootstrap-organization`.
-Membership checks run inside the shared native transaction before receipt replay;
-repository grants stay catalog-owned. Public sessions and Git tokens cannot
-bootstrap authority.
-`catalog/` binds repository and organization UUIDs and audits grant replacements.
-`api/catalog.rs` reserves browser-created organization repositories under the
-organization policy lease. `catalog/mod.rs` applies the reserved visibility at
-the same catalog write that makes the repository ready.
-`auth/principal/` caps effective roles by credential scope.
-`app.rs` composes current native team and catalog grants for every request.
-`api/members/team_access.rs` authorizes team grant management for current
-organization owners. The native team membership and grant-name read stays in
-`teams/`. The owner editor lives in `packages/ui/src/features/settings/team-access.tsx`.
-`src/api/profiles/` exposes session-authenticated profile reads/edits without
-exposing authentication claims. `src/server/management/directory.rs` owns explicit
-private initialization; serving never creates its schema implicitly. HTTP authorization and
-Cell error mapping stay in `src/app.rs`. No previous-runtime readers or catalog
-and session migration paths are supported.
+### Process and HTTP
 
-`github/` owns the GitHub-compatible REST (`/api/v3`) and GraphQL
-(`/api/graphql`) surfaces that GitHub clients such as `gh` use. `native.rs`
-dispatches each operation in process to the native routes through the shared
-boundary with a `Delegated` principal, so repository admission, grants,
-archive checks, and Cell transactions keep their native owners; never add
-repository policy here. `graphql/` is the bounded parser, validator, and
-executor; `schema.graphql` is the served GitHub subset, and a field missing
-from it fails with GitHub's own validation message, which gh uses for
-feature detection. `objects/` resolves GitHub types from native JSON, and
-REST endpoints in `rest.rs` run internal GraphQL documents against those same
-resolvers. `ids.rs` owns opaque node IDs, which embed repository UUIDs.
-`COMPATIBLE_VERSION` is the GitHub Enterprise release reported to clients;
-changing it changes which gh features run. Git also answers at GitHub's
-`/{owner}/{name}.git/` layout (`git::transport_tail`), which gh builds clone
-URLs from.
+| Owner path | Owns |
+| --- | --- |
+| `src/cli/mod.rs` | Command parsing and dispatch. ECS discovery and CLI tests sit beside it. |
+| `src/cli/setup.rs` | Private single-container configuration and stable peer identity. |
+| `deploy/entrypoint.sh` | Supervises the single-container server/proxy lifecycle. |
+| `src/server/http/mod.rs` | Route composition. `server/http/mod.rs` applies the common security boundary after merging the `api/`, `git/`, and `auth/` routers. |
+| `server/http/boundary.rs` | Binds browser mutation headers to the stable repository UUID. The public catalog exposes that UUID. |
+| `src/repository/mod.rs` | Pinned reads and maintenance. |
+| `src/app.rs` | HTTP authorization and Cell error mapping. Composes current native team and catalog grants for every request. |
+| `peer/` | Private peer transport. TLS lives in `peer/tls/`. |
+| `server/` | Composes the owners above and manages ordered startup/shutdown. |
+| `api/write.rs` | Shared proven-rejection response marker. |
+
+### Authentication and credentials
+
+| Owner path | Owns |
+| --- | --- |
+| `auth/principal/` | Credentials and UUID-bound current grants. Resolves the individual/group role union against current repository ACLs. Intersects Git token scope and caps effective roles by credential scope. |
+| `auth/state.rs` | Durable sessions. |
+| `auth/http/mod.rs` | Login/session endpoints. |
+| `auth/transport.rs` | Bounds identity provider requests. |
+| `auth/oidc/` | Verified signed group claims and their bounds. Group-backed sessions have a fifteen-minute ceiling. |
+| `auth/personal_tokens/` | Account-bound personal access tokens for GitHub clients: issue, list, revoke, and verification. |
+| `auth/s3_keys/` | Account-bound S3 access keys with the same lifecycle as personal tokens. |
+| `auth/account_credentials/` | PAT/S3 per-credential authority, generation-bound discovery, exact non-secret request recovery, and explicit preparation. |
+| `auth/accounts/audit.rs` | AccountV3 preparation, bounded source discovery, and exact event acknowledgement. |
+| `auth/session_state/` | Identity markers, browser/Git child inventory, and generation-bound session and credential fences. |
+| `auth/flows/` | Browser-bound sign-in claims, one-way admission, legacy retirement, and exact audit acknowledgement. |
+| `server/security_audit/` | Shared bounded source delivery, including deleted Repository Cells when authentication is disabled. |
+| `auth/deploy_tokens/` | Administrator issue and revoke, plus Git-only authentication of read-only repository credentials. |
+| `auth/automation.rs` | Binds Git-only credentials to an Organization Cell, repository UUID, and current ownership epoch. |
+| `auth/accounts.rs` | Durable suspension revisions. Mutations go through private `server/management/accounts.rs` and the `accounts` CLI. |
+| `auth/scim/` | Bearer-only provisioning endpoints, group-link consent, and actor-bound request recovery. |
+| `auth/scim/issuer/` | Prepared issuer snapshot, desired state, captured work, fair continuation, and exact User deletion audit acknowledgement. |
+
+### Git, receive, imports, and forks
+
+| Owner path | Owns |
+| --- | --- |
+| `git/` | Native Git, object, receive, and LFS endpoints and their route assembly. Also answers at GitHub's `/{owner}/{name}.git/` layout (`git::transport_tail`), which gh builds clone URLs from. |
+| `git/receive/push_attribution.rs` | Records the exact planned Git transaction and committed predecessor for PR auto-merge. |
+| `git/receive/recent_pushes.rs` | Records recent-push candidates before Git publication. |
+| `api/fork_sync.rs`, `git/receive/fork_sync.rs` | Copy a missing upstream branch or fast-forward an existing one. |
+| `git_import/authority.rs` | Applies current creation visibility policy to the acting member of an organization Git import. |
+| `git_import/jobs/` | Actor-scoped durable import status and worker heartbeats. |
+| `git_import/workflow.rs` | Publishes the selected visibility at catalog readiness, after snapshot verification. |
+| `repository/commit_closures.rs` | Reconciles live and interrupted commit-closure writes. |
+| `repository::ref_oid` | Selected-ref data plane lookup without opening packs. |
+
+### Native Cell runtime
+
+| Owner path | Owns |
+| --- | --- |
+| `src/cells/runtime.rs` | Native runtime. |
+| `src/cells/client.rs` | Authority-checked `CellClient` and target-bound read receipts. |
+| `src/cells/application.rs` | Shared `Transaction`, replay dispatch, and the output gate. |
+| `src/cells/address.rs` | Identifies Repository, Directory and Organization targets. Commands and reads declare their native class. |
+| `src/cells/repository/schema.rs` | Repository initialization, using the canonical `src/cells/schema.sql`. |
+| `src/cells/repository/mod.rs` | Repository Cell facade that exposes typed operations. |
+| `cells/repository/deploy_tokens/` | Deploy-token ledger and atomic issue/revoke security outbox. |
+| `cells/repository/file_commands/` | Compact UUID-bound file reservations and frozen author, time, and ref metadata. `api/contents/` hashes bytes and builds Git. `git/receive/` owns publication proof. |
+
+### Repository Cell: issues
+
+Under `cells/repository/` unless the path says otherwise.
+
+| Owner path | Owns |
+| --- | --- |
+| `models.rs` | Common records and inputs. |
+| `issues/` | Issue and comment operations. |
+| `reads.rs` | Snapshot presentation reads. |
+| `lifecycle/` | Canonical close reasons/times and explicit bounded preparation. |
+| `issues/pins/` | Independently versioned, three-slot repository pin collection and permanent submissions. Tests stay with this owner. |
+| `api/issues/pins/` | Enriches bounded current issue summaries and composes current Write capability. |
+| `api/issues/templates/` | Default-branch template chooser, bounded Git file reads, and signed defaults for issue submission. |
+| `api/issues/view.rs` | Issue/comment JSON presentation. |
+| `api/issues/transferred.rs` | Follows committed issue moves to the published location. |
+| `api/issues/views/` | Derives both saved-view scopes from authentication and current repository access. |
+| `checks/`, `labels/`, `statuses/`, `settings/`, `releases/`, `pulls/` | Feature commands and their persistence helpers. |
+| `cells/repository/assignments/` | Stable actor references and name snapshots. Its `migration/` alone reads retired subject bytes and runs bounded explicit conversion. |
+| `api/assignees/resolution.rs` | Assignment selection limits and historical assignee presentation. |
+| `server/management/assignments.rs`, `cli/assignments.rs` | Private assignment inventory and migration. |
+
+### Repository Cell: pulls, reviews, and merge queue
+
+Under `cells/repository/` unless the path says otherwise.
+
+| Owner path | Owns |
+| --- | --- |
+| `pulls/readiness/` | Pull readiness. |
+| `pulls/review_requests/` | Reviewer invitations and fulfillment. |
+| `pulls/reviewers/` | Bounded reviewer summaries. |
+| `api/pulls/reviewers/` | Current-head status and public participant pages. |
+| `pulls/rollups/` | Bounded current-head check/review summaries. |
+| `api/pulls/rollups/` | Captures selected source refs once for both list kinds. |
+| `pulls/reviews/` | Submitted review commands. |
+| `reviews/dismissals/` | Canonical dismissal SQL, effective detail reads, and permanent recovery. |
+| `api/pulls/reviews/` | Public review presentation, read directly from the native records. |
+| `reviews/pending.rs` | Private drafts and atomic review publication through the existing review and thread writers. |
+| `pulls/review_threads/` | Review threads. |
+| `api/pulls/review_threads/suggestions.rs` | Builds a single expected-head Git commit from versioned review suggestions. |
+| `cells/repository/pulls/head.rs` | Commits and records a PR head switch. |
+| `api/pulls/branch_update/replacement.rs` | Recovers a PR head switch from the Git publication receipt. |
+| `cells/repository/pulls/auto_merge.rs` | Durable PR auto-merge requests. |
+| `api/pulls/auto_merge/worker.rs` | Sweeps waiting auto-merge requests and FIFO queue entries. |
+| `auto_merge/queue.rs` | Reconciles candidate checks and retries. |
+| `api/pulls/candidate.rs` | Prepares and describes the exact commit used for prospective CI. |
+| `recent_pushes.rs` | Bounded actor-scoped native push intents. |
+| `api/pulls/recent_pushes.rs` | Offers comparison links for recent pushes. |
+| `pulls/branch.rs` | Open-comparison lookup by repository-qualified head and base. |
+| `pulls/viewed.rs` | Actor-scoped review progress, bound to stable comparison file identities. |
+| `pulls/lifecycle/` | Canonical close/merge-completion times and a consistent pull-detail read. |
+
+### Repository Cell: collaboration
+
+Collaboration documents live in `cells/repository/collaboration/`. Paths
+below are under it unless they say otherwise.
+
+| Owner path | Owns |
+| --- | --- |
+| `creation/` | Initial metadata validation, stable selection digest terms, terminal metadata rejections, and canonical initial milestone assignment. Tests stay with this owner. |
+| `api/discussion_creation/` | Resolves the current roster and triage capability for creation. |
+| `state/` | Atomic close/reopen with optional comments. |
+| `api/discussion_state/` | Current membership and state HTTP composition. |
+| `bulk/` | Bounded mixed-kind selection and atomic metadata/state edits. |
+| `api/discussion_bulk/` | Binds repository UUIDs, resolves current roster eligibility, and owns the bulk HTTP contract. |
+| `submissions/` | Shared applied/rejected decision storage, also used by issue pins. Its `preparation/` alone reads historical successful documents in bounded frames. |
+| `collaboration/lifecycle/` | Bounded explicit preparation, shared with issue lifecycle metadata. |
+| `target.rs` | Shared discussion addresses. |
+| `activity/` | Append-only events and subject indexes. |
+| `reactions/` | Actor membership and counts. |
+| `conversation/` | Chronological contribution/event reference index, bounded before/after/focus reads, and explicit restartable preparation under the shared discussion-index lifecycle. |
+| `api/conversation/` | Enriches native windows with public authors, reactions, and selected-head review freshness. |
+| `links/` | Versioned issue/PR relationships and both subject indexes. |
+| `cells/repository/collaboration/links/closure.rs` | Opt-in issue closures applied at native merge completion. |
+| `links/keywords.rs` | Interprets closing references in Markdown prose. |
+| `links/commits.rs` | Issue closures discovered by the exact default-ref visibility walk. |
+| `dependencies.rs` | Versioned issue graph, active direction indexes, and bounded cycle checking. |
+| `duplicates.rs` | Typed duplicate marks and event-bound undo. |
+| `collaboration/locks.rs` | Versioned issue and PR conversation locks, their deadlines, and activity. |
+| `api/discussion_lock/` | Resolves current role authority for locks. |
+| `collaboration/minimization.rs` | Per-contribution visibility and activity. |
+| `collaboration/edit_history.rs` | Prior text and attributed tombstones. |
+| `collaboration/mentions.rs` | Records Markdown mentions with the source body. Queues mentions, review requests, and assignments. |
+| `collaboration/mention_settings.rs` | Versioned mention aliases. |
+| `collaboration/watches.rs` | Private repository and discussion preferences and their active watcher indexes. |
+| `collaboration/watches/discussions.rs` | Reads current follows by paging the canonical discussion keys. |
+| `collaboration/watches/chronology.rs` | Private origin-time index. |
+| `collaboration/watches/publications.rs` | Release watch activation and the publication outbox. |
+| `collaboration/watches/inbox.rs` | Commits inbox dismissal with the Repository watch preference. |
+| `cells/repository/collaboration/attachments.rs` | Draft attachment reservations, claims in the discussion transaction, and sealed cleanup records. |
+| `api/discussion_attachments/` | Attachment grants, bounded transfers, and expiry collection. |
+| `api/asset_transfer.rs` | Staging and hashing shared by discussion attachments and release assets. |
+| `api/discussion_search/composer.rs` | Resolves cross-repository references against the target grant and opens UUID-bound typed links. |
+| `api/releases/notes.rs` | Composes canonical completed pull merges with a pinned Git ancestry range for the editable release preview. |
+| `notes/configuration.rs` | Reads release note categories and exclusions from the target commit. Resolves current label and author identities. |
+
+### Repository Cell: search
+
+Under `cells/repository/` unless the path says otherwise.
+
+| Owner path | Owns |
+| --- | --- |
+| `search/` | Shared issue/PR query grammar. |
+| `search/results/` | Tagged issue/PR results and the mixed list operation. |
+| `search/counts/` | Exact integer comment/reaction/interaction comparisons and ranges over the transactional index. |
+| `search/navigation/` | Query edits and state destinations. Shares global-conjunction extraction, bounded destinations, and choice records between facets and state controls. |
+| `search/index/` | Transactional projections, full counts, sorting/query-bound cursors, and explicit bounded preparation. |
+| `search/index/locks.rs` | Projects persisted lock records for indexed filtering. |
+| `search/completion/` | Repository-scoped suggestions and browser UTF-16 replacement ranges. |
+| `search/milestones/` | Milestone projection/catalog reads, grammar-preserving facet destinations, and the native choice read. |
+| `search/people/` | Qualified identity digests, public name validation, and shared resolved bindings. |
+| `search/authors/` | Global author-facet destinations and personal-view selection. |
+| `search/contributions/` | Per-contribution qualified identities, text/FTS maintenance, canonical deletion triggers, and bounded five-source rebuilding. |
+| `search/text/` | Field scopes, text predicates, and relevance SQL. |
+| `search/reviews/` | Reviewer predicates, transactional review/request projections, and bounded rebuild source cursors. Its `status/` owner binds source epochs and effective branch rules for repository-wide review status predicates and grammar-preserving menu choices. Tests stay beside it. |
+| `search/assignees/` | Stable-ID predicates, resolved binding validation, historical snapshot choices, and personal selection. |
+| `search/labels/` | Bounded active-label choices and include/exclude/no-label transitions. Reuses the canonical label decoder. |
+| `api/discussion_search/` | HTTP search reads, including the choice endpoint. |
+| `api/discussion_search/review_teams.rs` | Current, viewer-scoped organization bindings for team predicates. |
+| `api/discussion_search/assignees/` | Resolves handles/current accounts and composes authorized filter choices. |
+| `api/discussion_search/people/` | Resolves the shared author/reviewer/commenter name union before native reads. |
+| `api/discussion_search/authors/`, `reviews/` | Their filter endpoints. |
+| `projection/` | Browse projection reads and writes. |
+| `dispatch.rs` | The only decoder of operation IDs. |
+
+### Repository Cell: projects, planning, and browse projection
+
+`hierarchy.rs` and `preparation.rs` are under `cells/repository/projects/`.
+`projects/access.rs` and `projects/policy.rs` are under `cells/organization/`.
+
+| Owner path | Owns |
+| --- | --- |
+| `cells/repository/projects/` | Repository project definitions, typed fields, saved views, item membership, and draft conversion. Native and HTTP tests stay with this owner and `api/projects/`. |
+| `hierarchy.rs` | Versioned issue parents, cycle/depth checks, and canonical child progress. |
+| `preparation.rs` | Installs the project feature for existing repositories. Nothing else does. |
+| `cells/repository/projects/grouping.rs` | Advisory board column limits for both Project scopes. |
+| `cells/repository/projects/reads.rs` | Canonical source metadata shared by both project scopes. |
+| `api/projects/` | Repository-authorized project HTTP routes and the read enrichment boundary. |
+| `packages/ui/src/features/projects/` | Browser project owner. Its account/repository-bound command provider stays above route loading. |
+| `packages/ui/src/features/projects/workspace/` | Browser workspace. Its shared submission controller retains the original organization/account/body. |
+| `cells/organization/projects/` | Organization project definitions, planning properties, UUID-bound repository links/items, creator membership incarnations, and permanent submissions. |
+| `api/organizations/projects/` | Composes independent source grants with bounded current work enrichment. |
+| `projects/access.rs` | Project base roles, membership-incarnation grants, and effective team access. |
+| `api/organizations/projects/authority.rs` | Qualifies outside Project collaborators against current direct organization repository grants. |
+| `projects/policy.rs` | Organization default Project policy. Binds confirmation to the exact set of inheriting Projects. |
+| `api/organizations/projects/work.rs` | Resolves moved issues at their published location. Keeps their stored project address for planning edits. |
+| `cells/planning/` | Format-2 per-item revision tombstones, bounded preparation, and append-only project changes for both native project owners. |
+| `api/projects/history.rs`, `api/organizations/projects/history.rs` | Enrich project history with public actors and currently accessible sources only. |
+| `draft-storage.ts` | Versioned draft envelopes and exact acknowledgement cleanup. |
+| `drafts.tsx` | Restores captured form revisions and exposes scoped recovery. |
+| `cells/repository/projection/` | Snapshot-partitioned Git browse data. Its explicit `preparation.rs` rebuilds only derived tables. |
+
+Browser history and saved-item comparison live beside the shared project
+command controller. Its per-account, per-tab journal checkpoints immutable
+submissions before HTTP effects.
+
+### Directory Cell and profiles
+
+| Owner path | Owns |
+| --- | --- |
+| `src/cells/directory/` | Qualified private account identities and optional public profiles. |
+| `accounts/` | Stable UUID registration. |
+| `profiles/` | Chosen names/handles and immutable submissions. |
+| `migration/` | The only reader of format 1. Bounded, restartable format-2 conversion with colocated historical-input tests. |
+| `server/management/directory.rs` | Private status, migration, registration, and explicit initialization, with the `cells` CLI. Same file as `src/server/management/directory.rs`. |
+| `cells/directory/lookup/` | Bounded qualified account-ID reads, and public profile reads by qualified key or actor UUID. |
+| `cells/directory/search/` | Bounded indexed handle resolution and completion. Completion returns bounded public matches plus an exact truncation flag. |
+| `cells/directory/issue_views.rs` | Account-private issue searches keyed by account and repository UUID. Collection versions are retained after deletion. |
+| `cells/directory/saved_replies.rs` | Account-private versioned snippets. Its HTTP handlers derive the account from the browser session. |
+| `cells/directory/organizations.rs` | Account-to-organization candidates, stored before bootstrap or invitation commits. |
+| `cells/directory/security_audit/` | Explicitly prepared permanent event sink and filter/upper-sequence-bound export. `server/management/security_audit.rs` and `cli/security_audit.rs` expose private preparation, reconciliation, and export. |
+| `cells/directory/notifications.rs` | Directory inbox that receives the durable mention outbox. |
+| `cells/directory/notifications/email.rs` | Verified address binding, versioned opt-in, and the transactional email queue. |
+| `api/members/roster.rs` | Binds current member UUIDs to qualified private accounts and public candidate profiles for assignments and reviewer selection. |
+| `api/profiles/attribution/` | Deduplicates discussion authors into one Directory read for lists, details, and conversation responses. |
+| `src/api/profiles/` | Session-authenticated profile reads/edits. Does not expose authentication claims. |
+
+### Organizations, catalog, and access
+
+| Owner path | Owns |
+| --- | --- |
+| `cells/organization/` | Native organization metadata, membership tombstones, versioned invitation decisions, indexed roster pages, and transactional audit. |
+| `cells/organization/teams/` | Team hierarchy, current-incarnation direct memberships, visibility/creation policy, bounded explicit preparation, and permanent applied/cancelled submissions. Native team membership and grant-name reads stay in `teams/`. |
+| `cells/organization/teams/sync.rs` | Typed group projection input and native applied status. |
+| `cells/organization/membership/` | Prepared manual and managed membership sources, human holds, and permanent projection receipts. |
+| `server/organization_membership/` | Serializes readiness, pending recovery, and human and managed membership edits through the same catalog journal. |
+| `api/organizations/teams/` | Team browser contract and revision-checked profile enrichment. |
+| `api/members/team_access.rs` | Authorizes team grant management for current organization owners. |
+| `packages/ui/src/features/settings/team-access.tsx` | Owner editor for team access. |
+| `cells/organization/repository_policy.rs` | Repository creation and baseline access policy. |
+| `cells/organization/properties.rs` | Required property defaults and repository overrides. |
+| `api/organizations/properties.rs` | Projects only effective property values for public-only readers. |
+| `cells/organization/repositories.rs` | Owner-authorized repository submissions. Binds initial property values to the creation ticket. |
+| `cells/organization/invitations.rs` | Reinstatement window. Binds a restore offer to the exact removal version. |
+| `api/organizations/` | Account-to-actor resolution, late permission checks after Directory enrichment, and browser routes. Its `POST /api/organizations` lets a registered signed-in account found an organization as first owner. |
+| `server/management/organizations.rs`, `cells bootstrap-organization` | Operator bootstrap for an exact qualified account. |
+| `api/organizations/collaborators.rs` | Groups direct catalog grants for owners and checks them against current Organization Cell membership. |
+| `api/organizations/collaborators/removal.rs` | Signs the reviewed outside-collaborator selection against both revisions. |
+| `api/organizations/membership_changes.rs` | Finalizes the exact member incarnation for removal or conversion. |
+| `api/organizations/repository_access.rs` | Owner-only member grant inspection from a catalog revision and the Organization Cell's current team memberships. |
+| `api/organizations/audit/` | Pages and exports owner-only audit history from immutable Organization events and catalog membership events. |
+| `api/notifications/team_requests.rs` | Pages Directory candidates for team review requests. |
+| `catalog/` | Durable catalog persistence and membership. Atomic complete ACL edits and the audit outbox. Binds repository and organization UUIDs and audits grant replacements. Tests stay with this owner. |
+| `catalog/mod.rs` | Applies the reserved visibility at the catalog write that makes the repository ready. |
+| `catalog/audit.rs` | Records event-time scope and chain links in the catalog CAS outbox. |
+| `catalog/outside_removal.rs` | Commits outside-collaborator revocations across live and deleted repositories with their audit receipt. |
+| `catalog/membership_changes/` | Commits departure and managed projection grant/fork edits and their recovery record together. |
+| `catalog/transfer.rs` | Commits transfer consent, the complete address and grant change, and the membership audit together. |
+| `catalog/rename.rs` | Historical addresses and the versioned name and redirect transaction. |
+| `api/catalog.rs` | Personal and organization repository creation, using the durable catalog reservation and the shared Git and Cell initializer. |
+| `api/repository_transfer/` | Checks current source and destination authorities. Prepares destination property values in the receiving Organization Cell. |
+| `api/repository_name/` | Binds the rename action to the durable repository UUID. |
+| `server/repository_route.rs` | Serves historical addresses from the shared catalog. |
+| `repository/access.rs` | Resolves current owner grants. Grants an organization fork creator Write. |
+| `app::membership` | Applies owner grants alongside repository members and groups across browser and Git. |
+| `app::require_related_read` | Checks the upstream grant separately before fork actions read or publish upstream data. |
+| `api/members/`, `packages/ui/src/features/settings/groups.tsx` | Compose access administration. |
+
+### Integrations, webhooks, notifications, and email
+
+| Owner path | Owns |
+| --- | --- |
+| `cells/repository/integrations.rs` | GitHub Actions connections, delivery receipts, bounded accepted-delivery history, and workflow attempt ordering. |
+| `cells/repository/integrations/dispatches.rs` | Dispatch reservations and run binding. |
+| `api/integrations/` | Signed GitHub deliveries, operator-bound workflow dispatch, and scoped Git checkout. Binds signed workflow reports to the current merge candidate. |
+| `cells/repository/webhooks.rs` | Destination-bound subscriptions, leased deliveries, and bounded completed history. |
+| `webhooks/events.rs` | Typed event operations. |
+| `webhooks/catalog.rs` | The UI and validation event catalog. |
+| `webhooks/producers.rs` | Adapts committed native mutations into webhook events. |
+| `webhooks/sync.rs` | Expands committed branch updates into signed PR deliveries using bounded open-pull pages. |
+| `server/webhooks.rs` | Signs and sends webhook deliveries. |
+| `api/integrations/outbound_tests/refs.rs` | Tests independent subscriptions, multi-ref Git pushes, and automatic browser delivery. |
+| `server/mentions.rs` | Expands current eligible recipients and delivers the durable mention outbox to the Directory inbox. |
+| `api/notifications/` | Inbox HTTP routes. |
+| `api/notifications/discussions/timed.rs` | Merges authorized Repository pages. |
+| `notifications/triage.rs` | Binds all selected rows to observed activity in one transaction. |
+| `notifications/filing.rs` | Retains saved and completed conversations with private activity-order indexes. |
+| `notifications/filters.rs` | Account-private, revisioned inbox filters. |
+| `notifications/retention.rs` | Sweeps expired completions and fences replay. |
+| `server/email.rs` | Sends generic inbox links with durable provider idempotency keys. |
+| `server/email/transfers.rs` | Discovers committed personal transfer offers from the catalog. |
+
+### Checks and code scanning
+
+| Owner path | Owns |
+| --- | --- |
+| `api/checks/sarif.rs` | Normalizes scanner uploads into the exact-commit check owner. Finding output and replay use existing check records. |
+| `cells/repository/checks/scans.rs` | Code-scanning evidence and the latest report index by author, category, and commit. |
+| `api/checks/sarif/history.rs` | Binds scan discovery to a verified first-parent branch window. Joins report counts through the Repository Cell. |
+
+### Browse, code search, and repository metadata
+
+| Owner path | Owns |
+| --- | --- |
+| `api/` | Browser HTTP feature handlers and route assembly. Shared request policy stays in `app.rs`. |
+| `api/pulls/merge/` | Pull merge-tree mechanics. |
+| `api/pulls/comments.rs` | Pull comments. |
+| `api/pulls/review_threads/replies.rs` | Review thread replies. Thread persistence is in `api/pulls/review_threads/`. |
+| `api/repository_metadata/` | Authorizes description and topic edits under the catalog CAS. |
+| `api/pulls/merge_methods.rs` | Queue and automatic head deletion settings, at the administrator boundary. |
+| `api/pulls/head_branch/` | Manual and automatic head branch deletion, through the shared publication boundary. |
+| `head_branch/stacked/` | Reuses the base change transaction for stacked pulls. |
+| `api/catalog_browse/` | Filters, sorts, and pages catalog matches. |
+| `api/code_search/` | Searches authorized Git snapshots under bulk read admission. |
+| `api/code_search/qualifiers.rs` | The bounded Boolean grammar, term predicates, and regex compilation. |
+| `code_search/evaluate.rs` | Evaluates the same query at repository, path, index, and verified Git boundaries. |
+| `repository/code_index/` | Publishes the bounded, checksummed default-tree artifact through the background lifecycle. Stores paths and separate text and definition filters. |
+| `code_index/symbols.rs` | Reparses definition locations during search. |
+| `api/contracts.rs` | Exports the public identity/access/organization/team wire types to `packages/ui/src/lib/contracts.ts` during tests. |
+| `repository/` | Pinned reads, catalog materialization, maintenance, and browse projections. |
+| `settings.rs` | Repository policy for both browser and native Git paths. |
+
+### GitHub compatibility
+
+| Owner path | Owns |
+| --- | --- |
+| `github/` | GitHub-compatible REST (`/api/v3`) and GraphQL (`/api/graphql`) surfaces that GitHub clients such as `gh` use. |
+| `native.rs` | Dispatches each operation in process to the native routes through the shared boundary with a `Delegated` principal. |
+| `graphql/` | Bounded parser, validator, and executor. |
+| `schema.graphql` | The served GitHub subset. |
+| `objects/` | Resolves GitHub types from native JSON. |
+| `rest.rs` | REST endpoints that run internal GraphQL documents against the same resolvers. |
+| `ids.rs` | Opaque node IDs, which embed repository UUIDs. |
+| `COMPATIBLE_VERSION` | The GitHub Enterprise release reported to clients. Changing it changes which gh features run. |
+
+### S3
+
+| Owner path | Owns |
+| --- | --- |
+| `s3_gateway` | When configured, `serve` hosts `crab_s3_gateway::serve_until` in its lifecycle. The gateway keeps its own listeners, catalog, credentials, limits, and drain. Its repositories are not catalog repositories. |
+| `src/s3/` | With `[s3]`, `serve` runs this S3 protocol adapter for catalog repositories. Bucket = owner, key = `<repository>/<ref>/<path>`, in the gateway's grammar (`crab_s3_gateway::{namespace, protocol}`). |
+| `.crab/http-server/v1/s3-uploads` | Multipart upload state, in the storage root. |
+| `app::Membership::s3_access` | How admission reads an organization's `s3_access` repository policy. An organization turns S3 off with it. |
+
+## Invariants
+
+These are the cross-path rules. Read them before changing any owner above.
+
+### Boundary and admission
+
+- Keep transport identity/session checks and repository authorization before storage or Git effects. Inspect auth and the app boundary together.
+- `server/http/boundary.rs` binds browser mutation headers to the repository UUID before domain effects.
+- The admitted principal keeps its repository constraint across route/grant refreshes. This includes local trust and case-insensitive membership resolution.
+- Membership checks run inside the shared native transaction before receipt replay. Repository grants stay catalog-owned.
+- Public sessions and Git tokens cannot bootstrap authority.
+- SSO groups do not grant native Organization or team authority.
+- Mention autocomplete probes durable sessions for qualified profile candidates. It applies the same group grant rule against the latest repository ACL.
+- Handlers recheck durable membership after Directory reads. Assignment and reviewer owners refresh grants after Directory reads.
+- `api/discussion_search/people/` composes public choices with final membership checks.
+- Read membership permits saving a private issue view.
+- Serving requires the current runtime and record formats. Private preparation owns any supported conversion.
+
+### Credentials
+
+- Personal access tokens are issued, listed, and revoked from a browser session only. Verification uses the account revision pinned at issuance.
+- Personal access tokens carry no OIDC group evidence. Without `repo` scope they hold no member grant.
+- The boundary accepts personal access tokens only in the `Authorization` header of GitHub API requests and as the Basic password on Git transport.
+- S3 key secrets derive from the state key and a per-key salt. Only the S3 listener resolves them.
+- Deploy tokens: the Repository Cell stores versioned digests and expiry. Authentication verifies each transport request before binding the principal to that repository UUID.
+- Automation credentials hold an independent grant. It stays out of human membership and ruleset bypass. The Organization Cell owns issuance, token ceilings, revocation, and audit.
+- SCIM reconciliation applies managed state through the same account revision authority. It preserves independent operator holds.
+- `cells/organization/teams/sync.rs` checks the current owner on link changes. It fences delayed refreshes by link generation and group revision.
+- Identity provider sync owns managed rosters. It clears dormant edges before unlinking a team.
+- Security-event deltas commit at their own authority boundary. Negative fences do not wait for delivery. Clear pending delivery only on exact event ID, digest, and nonzero sequence acknowledgement. Terminal credential authority survives material/index cleanup.
+- See [account security event persistence](CELLAR.md#account-security-event-persistence) for source preparation, exact export bounds, and the shared sweep budget.
+
+### Git receive and publication
+
+- Git receive validation, publication outcome, and protocol acknowledgement are distinct steps. Trace validate/publish and fault tests before changing error mapping. Source: `crates/crab-server/src/git/receive/mod.rs`.
+- Public Git ref writes from HTTP Git and the browser reserve webhook work before publication. They recover through the immutable plan receipt.
+- Branch/tag `create` and `delete` webhook events share that reservation. Each ref is verified against the committed plan.
+- Browser file reservations contain metadata only. Resolve uncertain publication from the original Git plan and committed transaction proof retained through GC. See [browser file command persistence](CELLAR.md#browser-file-command-persistence).
+- Recent-push intent recording is advisory for Git receive. `api/pulls/recent_pushes.rs` checks committed receipts and live ref transactions before offering comparison links.
+- Fork sync runs under the upstream ref lease. Copy receipts bind the requested tip and expected absence to a submission UUID.
+- Review suggestion commits: the actor and exact batch bind the Capsule plan. Retry reads its durable branch receipt before checking live tips.
+- Head branch deletion: the merge transaction promotes cleanup to pending work after Git publication. The worker rechecks the source setting generation and visible ref transaction under Git publication leases.
+- Stock Git and the branch list resolve a stacked base only from same-repository merges of the branch and exact commit being deleted. The branch list uses the existing pull request deletion action with its confirmed impact.
+- Git pushes lease the combined ref set and commit all dependent comparisons together.
+- Renames and name-changing transfers check the current name's active rules under the source policy lease before catalog publication.
+- `server/repository_route.rs` rechecks current authority before serving a historical address.
+
+### Lease ordering
+
+- Classic branch protection and active branch rulesets can require merge queues.
+- Classic protection transitions share the branch ref lease with publication.
+- Ruleset settings and final branch publication share a repository or organization policy lease, taken after any ref leases.
+- Default-branch changes hold the same policy lease, because they affect ruleset matching.
+- Git publication and organization policy writes share the existing organization ruleset lease.
+- These share the organization policy lease: membership changes, invitation decisions, ref publication, outside-collaborator removal, team commands, and provider projection.
+- Team commands and provider projection share the lease so member conversion captures current team roles.
+- Foreign organization fork publication holds both organizations' policy leases in UUID order. This serializes upstream deletion and detachment with fork writes.
+- `api/discussion_bulk/` holds the organization policy lease when applying issue types.
+- Project guest writes and qualification changes share the organization policy lease used by repository access updates and transfers.
+- Linking a Project from a repository shares the organization policy lease with ownership and repository grant changes. The Project's default issue repository shares it too.
+- Browser creation of an organization repository holds the organization policy lease through catalog reservation and property value initialization. Publication follows.
+
+### Merge, auto-merge, and queue
+
+- `git/receive/push_attribution.rs` records attribution under the ref and policy leases. It checks durable upstream Write access, including for private fork pushes.
+- The active auto-merge request follows a continuous chain from its saved ref version. Final merge publication revalidates that version while holding the comparison leases.
+- `api/pulls/branch_update/replacement.rs` holds both comparison tips and the new ref through the Cell mutation.
+- The worker uses the standard merge admission and publication under the per-PR merge lease. FIFO queue entries share this worker.
+- The Cell assigns queue order per target branch. It admits tests within the configured build window and guards merge reservation for the first entry.
+- A merge-when-ready request waits outside the queue index. The worker rechecks its exact head and current eligibility under the ref and ruleset leases.
+- The Cell allocates the queue position and transitions the active request together.
+- The discussion index captures queue membership in the same admission or removal transaction. Format 18 preparation backfills from active jobs.
+- An administrator priority change advances the branch queue's order revision in the same Cell transaction as the move.
+- Candidate sources, CI admission, and begin-merge compare the order revision. A stale worker cannot publish or remove an entry for a superseded order.
+- A pending publication prevents reordering until it settles.
+- The CI build prefix must connect current candidate refs to the live base.
+- Settings revisions bind queue entries to their effective merge method, including after removal of an exact branch override.
+- Linear candidates carry source comparison metadata on their tip. Git receive owns the reserved ref and leases the target, prospective parent, and PR head.
+- Merge admission reads active providers and their exact-commit results from one snapshot.
+- Required checks evaluate a SARIF upload's conclusion through the existing provider policy.
+- Code-scanning evidence and its pointer commit with the immutable check. Scan comparisons are read-only and bind two exact SHAs.
+- A hidden review stays part of the merge decision. A hidden thread stays part of conversation resolution.
+
+### Issue closures and links
+
+- `cells/repository/collaboration/links/closure.rs` captures opt-in closures under the Git publication policy lease.
+- `links/commits.rs` reserves closures and applies them once the publication receipt proves the ref edit.
+- The discussion index projects pending closing references by base ref. It projects completed references from the publication snapshot used for receipt recovery.
+- A link writes a single activity event, indexed into both timelines.
+- `dependencies.rs` shares one dependency event between both issues. It computes blocked status for issue and Project reads in the source snapshot.
+- The canonical issue and PR comment writers call `duplicates.rs` before their native receipts commit.
+- Issue template inheritance uses a readable `.github` repository in the same namespace and binds the proof to that source. The ordinary native issue creation transaction owns the receipt.
+
+### Same-transaction commits
+
+- Activity append calls stay inside domain commands, so their SQL/KV changes and events commit together.
+- Plain and combined comments share their canonical issue/PR writers.
+- Both create writers commit labels/assignee snapshots at version one.
+- Mentions, review requests, and assignments queue in the native transaction that writes the source activity.
+- PR, issue, top-level comment, and review mutations queue webhook events in their own Cell transaction. Private pending reviews queue only on publication.
+- `webhooks/sync.rs`: page advancement and delivery records commit together. A private fork reserves this work in its upstream Cell.
+- Release completion queues its watch notice in the publication transaction.
+- Canonical milestone commands update the milestone projection in their transaction. Assignment changes dirty the discussion projection.
+- Team search predicates project pending PR requests under the same index generation.
+- Outstanding review request counts live in the transactional discussion projection.
+- PR creation checks `pulls/branch.rs` inside the Cell transaction. It records duplicate rejections through the existing submission ledger.
+- Removing or converting a member also cancels their pending invitations in that membership transaction.
+- `catalog/outside_removal.rs` commits revocations and the audit receipt in one CAS.
+- Issue transfer receipts capture mentions from the source description. Destination publication enqueues them in the same transaction that installs the issue.
+- `api/repository_transfer/`: the catalog's ownership CAS selects the prepared property key. A failed transfer attempt cannot change live values.
+- Linking a Project's default issue repository and its ownership-bound choice commit in the same native transaction.
+- Project domain commands append history within their transaction.
+
+### Recheck before delivery or disclosure
+
+- `server/mentions.rs` delivers to the Directory inbox before acknowledging the event.
+- `api/notifications/` rechecks access before exposing source links or titles. It checks repository access and mute state before listing entries or changing their state.
+- `server/email.rs` rechecks current delivery authority before sending.
+- Transfer offer email: Directory receipts fence replay. The sender checks the exact pending offer again before delivery.
+- Transfer inbox entries carry their source repository. They require current grants to both repositories for delivery, viewing, and triage.
+- An opted-in transfer email uses the same notice ID. The sender rechecks both grants and the destination issue before sending an authenticated inbox link.
+- `api/issues/transferred.rs` rechecks every traversed repository grant before disclosure.
+- `server/webhooks.rs` rechecks each approved destination before signing and sending.
+- Webhook operation filters are enforced at the final queue boundary, including sync expansion.
+- The operator App webhook authenticates before resolving an exact installation/repository/workflow binding.
+- The Repository Cell keeps standalone and App results separate, so a signing authority change requires a new result.
+- `api/pulls/rollups/` checks source versions before composition.
+- `api/organizations/collaborators.rs` rechecks both snapshots before returning a page. Repository access edits still use the revision-guarded repository membership route.
+- `api/organizations/properties.rs` rechecks the repository grant.
+- `api/notifications/team_requests.rs` rechecks review authority in each Organization Cell.
+- Edit history: the HTTP owner enriches editors and checks current membership before returning text. Retained text is available only through the addressed revision's authorization.
+- `api/catalog_browse/` reads lifecycle settings only for the result page. It rechecks access before returning results and continuations.
+- Organization disclosure and email eligibility come from live Organization Cell reads. Candidate discovery starts with fresh organization state.
+
+### Notifications and watches
+
+- Activity writes enroll participants under their qualified identity before scheduling delivery.
+- Watch outbox events carry the activity number. They advance by bounded pages after Directory delivery.
+- The mention outbox pins enrollment sources to committed activity. It gates later watch pages until the inbox delivery and follow commit.
+- The Directory groups inbox entries by typed discussion.
+- Applying an inbox filter uses the ordinary inbox query and its current repository grants.
+- An inbox filter stores repository and organization IDs without labels.
+- Author filters bind the viewer or public actor ID to a qualified identity. The Repository Cell matches the original discussion or release author.
+
+### Discussion content
+
+- Posting, edit, review batch, state-with-comment, and reaction commands read the parent lock before mutating.
+- Published submission receipts remain recoverable.
+- Minimization: the API checks the same discussion moderation roles. Contribution responses read visibility in the batched reaction summary query.
+- The native body and inline suggestion writers own edit history capture.
+- Issue content edit admission separates author or Moderate authority from Triage state changes.
+- The native transaction attributes edits to the current editor while preserving the original author.
+- The repository bulk command checks the captured type assignment versions and reuses the canonical issue-type projection.
+- Nested SDK scopes discard domain work before a terminal rejection commits.
+- Each lifecycle owner recovers only matching transition events.
+- Repository metadata: the original description stays bound to creation replay. Maintain can edit repository metadata and ordinary PR merge options.
+
+### Organizations, catalog, and ownership
+
+- The catalog's explicit organization UUID owns the repository relationship.
+- A personal namespace is the account's Directory username, or its derived `user-<id>` namespace. The catalog's `personal_owner` or `fork_owner` binding owns it.
+- Validation keeps one account per owner address. Never infer ownership from the address alone.
+- Never infer a historical organization from a repository's current placement.
+- `api/organizations/` records the Directory candidate before Bootstrap.
+- Registration does not grant permissions.
+- Schema 3 requires fresh Organization Cell UUIDs. Ordinary serving never installs feature DDL.
+- Serving never creates the Directory schema implicitly.
+- Property validation requires explicit values for eligible fields on new organization destinations and property saves. The stored default still applies to repositories without an override.
+- Organization Git imports bind the submitter and property values to the saved job. `git_import/authority.rs` initializes values under the policy lease before Git receive evaluates property-targeted rulesets.
+- Owners can recover an import job for another member without replacing the original creator grant.
+- An import job binds visibility and fork branch selection to the import intent.
+- `api/catalog.rs` reserves browser-created organization repositories under the organization policy lease.
+- Repository transfer: the incoming view reads pending offers from the current catalog. It applies recipient and organization-owner checks independently of source access.
+- Membership departure: owners remove or convert members. A member may remove only themselves (`Departure::is_self_removal`) and read only their own member record.
+- Rejoining consumes the archived grants after exact invitation consent. Compare repository ownership epochs and preserve newer direct grants.
+- Only recipient acceptance may reactivate eligible manual team edges.
+- Member removal moves their personal forks into catalog tombstones. Reinstatement checks source ownership and restores the same UUID.
+- Membership work holds the organization policy lease from source readiness and exact pending recovery through catalog Prepare, native Finalize, and catalog Finish. Only actual active-to-inactive transitions retire grants or forks. A completed native replay cannot edit newer grants.
+- Record Directory candidates before enrollment. Managed access events and fork tombstones keep the typed provisioning initiator. Owner consent and automated projection are separate events.
+- See [membership-source preparation](CELLAR.md#membership-source-preparation) for the admission gate and frozen human journal recovery.
+- Member grant inspection shares the same team-epoch predicate as repository authorization. The public view omits provider identity and claims.
+
+### Forks
+
+- Personal private forks keep their account address and inherit the source organization's authority.
+- Fork publication verifies source access under the organization lease. It captures the current base grant in the catalog commit.
+- Foreign organization forks use the destination catalog owner and source UUID independently. Admission checks both authorities.
+- Organization members can fork when the destination allows private repository creation. The creator's Write grant comes from current destination membership and upstream read access.
+- Membership departure clears the fork creator grant. Organization fork job status requires upstream read.
+- Later policy edits leave the fork creator grant intact while current membership and team grants still apply.
+- Public forks use their destination's own grants and rulesets.
+- Source visibility changes and deletion atomically move ready forks to a separate public network and release pending reservations.
+
+### Projects and planning
+
+- Project access cannot authorize a linked repository. Never treat project access as a repository grant.
+- Never copy source titles/states into organization records.
+- The Organization Cell owns an outside collaborator's per-Project role. The role cannot survive a new membership incarnation.
+- Team Project listings and linking use the same Project policy. They call the team owner for visibility and current maintainer authority.
+- Repository Project discovery uses the existing link relation. It rechecks current repository access and ownership.
+- Draft conversion reserves its item revision against edits and removal. Only the destination issue receipt can replace its source and advance the item revision in the Organization Cell.
+- Board column limit changes use the Project revision, submission receipt, and history. Reordering uses the same boundary and requires an exact permutation of the saved view UUIDs.
+- Ordinary planning reads require the prepared format.
+- Never rebuild a pending command from current form values. Never rebase a restored draft silently onto the latest item/project revision.
+
+### Browse projection and code search
+
+- Existing repositories require `cells prepare-projection-state`.
+- Projection preparation clears bounded full-key batches before dropping empty old tables. Populated-table DROP is unbounded.
+- Collection seals retired epochs. It deletes bounded child/node ranges before deleting their checkpoint.
+- Never revive a collecting epoch. Never replace collection with a full attribution-graph traversal.
+- Unchanged-source reconciliation remains read-only while pending cleanup resumes.
+- Repository code searches bind the UUID, commit, and query filters.
+- Keep unknown evidence under negation. Apply trigram pruning only to byte runs required by every match, after parsing flags and Unicode case folding.
+- The indexed reader bounds path rows for Boolean and regex queries.
+- Workspace search reuses the catalog's current grants and the same bounded Git scans. Its cursor also binds the actor and readable repository scope.
+- Search verifies candidates against the pinned Git tree. Reuse filters by blob and parsing language.
+- Change the code index artifact version if parser upgrades change which definitions the filters can rule out.
+- Missing or stale derived data leaves the authorized Git scan available.
+- `api/catalog_browse/` reuses `api/catalog.rs` for current direct, group, organization, and fork grants, topic metadata, and the catalog's committed metadata update time.
+
+### Preparation and migrations
+
+- Private preparation commands: `cells prepare-issue-state`, `cells prepare-pull-state`, `cells prepare-review-state`, `cells prepare-projects`, `cells prepare-organization-projects`, `cells prepare-projection-state`.
+- `cells prepare-review-state` installs the empty feature relation on existing repositories. It does not rewrite reviews or receipts.
+- `cells prepare-projects` reuses `server/management/lifecycle.rs` and `cli/lifecycle.rs`.
+- Existing issue/pull state preparation commands also prepare the submission ledgers. Ordinary mutations require their prepared format.
+- State format-2 records remain unchanged by the submissions extraction.
+- Ready format-14 indexes copy the lock records through bounded format-15 preparation frames.
+
+### Process, S3, and GitHub
+
+- Repository operations and maintenance share long-lived runtime ownership. Preserve explicit shutdown/draining when changing listener lifecycle. Source: `crates/crab-server/src/server/mod.rs`.
+- Never route `s3_gateway` traffic through the server's boundary. Never add gateway policy here.
+- `src/s3/` admits through `app::membership` and writes only through `receive::publish_objects`. Keep S3 policy out of it.
+- S3 content over the gateway's Git blob limit uploads to the repository's LFS store before its pointer publishes.
+- S3 content replacing a Crab file is prepared as Xet artifacts. `receive::publish_objects` attaches them to the capsule.
+- `github/native.rs` keeps repository admission, grants, archive checks, and Cell transactions with their native owners. Never add repository policy in `github/`.
+- A field missing from `schema.graphql` fails with GitHub's own validation message. gh uses that message for feature detection.
+- The `provider-cdn` composition feature is operator-owned and bound to an exact native catalog placement. Attach it to verified browse and upload-pack readers. Catalog records, Cellar, receive, and maintenance use origin layouts. Source: `crates/crab-server/src/app.rs`.
 
 ## Module layout
 
-- Use `<component>/mod.rs` for every component with child modules; keep its
-  implementation, submodules, and tests in that directory. Avoid custom `#[path]`
-  mounts and sibling `<component>.rs` entry points.
-- `api/` owns browser HTTP feature handlers and route assembly; pull merge-tree
-  mechanics live in `api/pulls/merge/`, comments in `api/pulls/comments.rs`,
-  replies in `api/pulls/review_threads/replies.rs`, and thread persistence in
-  `api/pulls/review_threads/`. `git/` owns native Git, object,
-  receive, and LFS endpoints and their route assembly. `auth/` assembles login
-  and session routes. `server/http/mod.rs` applies the common security boundary
-  after merging these routers. Shared request policy remains in `app.rs`.
-- `catalog/rename.rs` owns the versioned name and redirect transaction.
-  `api/repository_name/` binds the administrative action to the durable
-  repository UUID. Renames and name-changing transfers check the current
-  name's active rules under the source policy lease before catalog publication.
-  `server/repository_route.rs` rechecks current authority
-  before serving historical addresses from the shared catalog.
-- `api/repository_metadata/` authorizes description and topic edits under
-  the catalog CAS. The original description stays bound to creation replay.
-  Maintain can edit repository metadata and ordinary PR merge options. Queue
-  and automatic head deletion settings stay with the administrator boundary in
-  `api/pulls/merge_methods.rs`. `api/pulls/head_branch/` shares the publication
-  boundary for manual and automatic deletion. The merge transaction promotes
-  cleanup to pending work after Git publication. The worker rechecks the source
-  setting generation and visible ref transaction under Git publication leases.
-  `head_branch/stacked/` reuses the base change transaction for stacked pulls.
-  Stock Git and the branch list resolve a base only from same-repository merges
-  of the branch and exact commit being deleted. The branch list uses the
-  existing pull request deletion action with its confirmed impact. Git pushes
-  lease the combined ref set and commit all dependent comparisons together.
-- `api/catalog_browse/` filters, sorts and pages catalog matches. Reuse `api/catalog.rs`
-  for current direct, group, organization, and fork grants, topic metadata, and
-  the catalog's committed metadata update time. Browse reads lifecycle settings
-  only for the result page and rechecks access before
-  returning results and continuations.
-- `api/code_search/` searches authorized Git snapshots under bulk read
-  admission. Repository searches bind the UUID, commit, and query filters.
-  `api/code_search/qualifiers.rs` owns the bounded Boolean grammar, term
-  predicates, and regex compilation. `code_search/evaluate.rs` evaluates the
-  same query at repository, path, index, and verified Git boundaries. Keep
-  unknown evidence under negation and apply trigram pruning only to byte runs
-  required by every match after parsing flags and Unicode case folding.
-  The indexed reader bounds path rows for Boolean and regex queries.
-  Workspace search reuses the catalog's current grants and the same bounded
-  Git scans. Its cursor also binds the actor and readable repository scope.
-  `repository/code_index/` publishes the bounded, checksummed default-tree
-  artifact through the background lifecycle. It stores paths and separate text
-  and definition filters. Search verifies candidates against the pinned Git tree
-  and reparses definition locations using `code_index/symbols.rs`. Reuse filters
-  by blob and parsing language. Change the artifact version if parser upgrades
-  change which definitions the filters can rule out.
-  Missing or stale derived data leaves the authorized Git scan available.
-- `api/contracts.rs` exports the public identity/access/organization/team wire
-  types to `packages/ui/src/lib/contracts.ts` during tests. Update the actual
-  Serde owner, regenerate with `npm run contracts:generate` in `packages/ui`,
-  and verify with `contracts:check`; never hand-edit generated declarations.
-- `repository/` owns pinned reads, catalog materialization, maintenance, and
-  browse projections. Its `settings.rs` supplies policy to both browser and
-  native Git paths. `catalog/` owns durable catalog persistence and membership.
-- `peer/` owns private transport with TLS in `peer/tls/`; `server/` composes these
-  owners and manages ordered startup/shutdown.
-- Keep unit tests with their module. Put larger suites in `<component>/tests/`;
-  share only reusable setup through `src/tests/`, gated by `cfg(test)`.
+- Use `<component>/mod.rs` for every component with child modules. Keep its implementation, submodules, and tests in that directory.
+- Avoid custom `#[path]` mounts and sibling `<component>.rs` entry points.
+- Keep unit tests with their module. Put larger suites in `<component>/tests/`.
+- Share only reusable setup through `src/tests/`, gated by `cfg(test)`.
+- `api/contracts.rs` generates UI contract types. Update the actual Serde owner, regenerate with `npm run contracts:generate` in `packages/ui`, and verify with `contracts:check`. Never hand-edit generated declarations.
+- Keep detailed API preconditions in rustdoc. Do not copy them into a second specification.
 
 ## Common changes
 
@@ -654,49 +667,36 @@ URLs from.
 | Browse APIs | `crates/crab-server/src/api/mod.rs` | `src/api/query.rs` (Git queries), `src/api/representation.rs` (encoding/ranges) |
 | GitHub API and gh compatibility | `crates/crab-server/src/github/mod.rs` | `src/github/schema.graphql` (served schema), `src/github/objects/` (resolvers), `src/github/rest.rs` (REST shapes), `src/auth/personal_tokens/mod.rs` (credentials), `src/github/tests/` (gh documents and the real-CLI test) |
 
-## Invariants
-
-- Keep transport identity/session checks and repository authorization before storage or Git effects; inspect auth and app boundary together.
-- The `provider-cdn` composition feature is operator-owned and bound to an
-  exact native catalog placement. Attach it to verified browse and upload-pack
-  readers. Catalog records, Cellar, receive, and maintenance use origin layouts.
-  Source: `crates/crab-server/src/app.rs`.
-- Git receive validation, publication outcome, and protocol acknowledgement are distinct steps; trace validate/publish and fault tests before changing error mapping.
-  Source: `crates/crab-server/src/git/receive/mod.rs`.
-- Repository operations and maintenance share long-lived runtime ownership; preserve explicit shutdown/draining when changing listener lifecycle.
-  Source: `crates/crab-server/src/server/mod.rs`.
-
 ## Features and platform
 
-`provider-cdn` adds operator-owned physical-object CDN bindings and the bounded
-LFS read cache. `provider-cdn-qualification` enables the unqualified provider
-transport paths for dedicated validation builds. Default release HTTPS routes
-still require matching rows in `crates/crab-storage/src/cdn/qualified-scopes.txt`.
-Logical-file browser delivery is separate: `[downloads]` configures its viewer,
-and the supplied browser deployment profile currently targets CloudFront.
-
-Both library and auto-discovered main binary exist. `crates/crab-server/build.rs` requires packages/ui/dist/index.html and rejects symlink assets. Build the frontend before any Cargo check/test/build for this crate; Node requirements are in its README.
+- `provider-cdn` adds operator-owned physical-object CDN bindings and the bounded LFS read cache.
+- `provider-cdn-qualification` enables the unqualified provider transport paths for dedicated validation builds.
+- Default release HTTPS routes still require matching rows in `crates/crab-storage/src/cdn/qualified-scopes.txt`.
+- Logical-file browser delivery is separate. `[downloads]` configures its viewer. The supplied browser deployment profile currently targets CloudFront.
+- The crate has both a library and an auto-discovered main binary.
+- `crates/crab-server/build.rs` requires packages/ui/dist/index.html and rejects symlink assets. Build the frontend before any Cargo check/test/build for this crate. Node requirements are in its README.
 
 ## Verification
 
 Tests live under their owner: `api/tests/`, `auth/tests/`,
-`api/<feature>/tests.rs` (larger suites such as membership use `tests/mod.rs`), `auth/<feature>/tests.rs`, `catalog/tests.rs`,
+`api/<feature>/tests.rs` (larger suites such as membership use `tests/mod.rs`),
+`auth/<feature>/tests.rs`, `catalog/tests.rs`,
 `cells/repository/<feature>/tests.rs`, `cells/directory/tests.rs`,
 `cells/directory/profiles/tests.rs`, `git/receive/tests/`, `git/lfs/tests.rs`,
-`cells/directory/lookup/tests.rs`, `cells/directory/search/tests.rs`, `cells/organization/tests/`,
-`api/organizations/tests/`,
+`cells/directory/lookup/tests.rs`, `cells/directory/search/tests.rs`,
+`cells/organization/tests/`, `api/organizations/tests/`,
 `cells/repository/search/authors/tests.rs`, `api/discussion_search/authors/tests.rs`,
-`api/profiles/attribution/tests.rs`,
-`api/pulls/tests/`, and `repository/tests/`. `server/peer_e2e_tests.rs`
-exercises process composition and native peer handoff.
-Shared setup lives in test-only `src/tests/`; feature suites never import
-fixtures from another suite. HTTP fixtures and their deterministic identity
-provider belong in `src/tests/http/`. Git commands/history belong in `src/tests/git.rs`,
-server/Cell lifecycle fixtures in `src/tests/server.rs`, peer identities
-in `src/tests/tls.rs`, and archive-race recovery checks in
-`src/tests/archive.rs`.
+`api/profiles/attribution/tests.rs`, `api/pulls/tests/`, and `repository/tests/`.
 
-Run from repository root; root `AGENTS.md` owns build directories and caching.
+- `server/peer_e2e_tests.rs` exercises process composition and native peer handoff.
+- Shared setup lives in test-only `src/tests/`. Feature suites never import fixtures from another suite.
+- `src/tests/http/`: HTTP fixtures and their deterministic identity provider.
+- `src/tests/git.rs`: Git commands/history.
+- `src/tests/server.rs`: server/Cell lifecycle fixtures.
+- `src/tests/tls.rs`: peer identities.
+- `src/tests/archive.rs`: archive-race recovery checks.
+
+Run from repository root. Root `AGENTS.md` owns build directories and caching.
 
 ```sh
 npm ci --prefix packages/ui
@@ -706,102 +706,26 @@ cargo test -p crab-server --locked --lib git::receive::tests
 ```
 
 These are focused checks, not full runtime qualification. Use affected-consumer
-checks and dedicated CI for broader behavior; existing interface/behavior slices
+checks and dedicated CI for broader behavior. Existing interface/behavior slices
 are in `crab/scripts/check-crate-interface-builds.py` and
 `crab/scripts/check-crate-behavior.py`.
 
+Dedicated and explicitly ignored qualifications:
+
+- Image/service proof: `.github/workflows/http-server-container.yml`. Native fetch proof: `.github/workflows/git-protocol-v2-partial-clone.yml`.
+- Browser UI changes require their own frontend checks.
+- `api::organizations::tests::browser` requires `agent-browser` and built embedded UI assets. It drives two real OIDC sessions through invitation, consent, and removal against isolated native Cells.
+- `api::members::tests::team_access_browser` uses the same browser fixture. It verifies repository access before a grant, after saving it, and after revocation.
+- `api::tests::large_downloads::browser_downloads_large_lfs_and_xet_without_cdn` is a local RustFS origin qualification. It drives directory downloads over 2 GiB for both formats and verifies saved hashes and range resume. `tests/qualify_browser_downloads.py` owns isolated storage setup and cleanup. Its external scratch and evidence command are in `README.md`.
+- `browser_downloads_large_lfs_and_xet_through_cloudfront` uses real S3 and the deployed edge. `tests/qualify_cloudfront_downloads.py` owns its AWS resources, HTTPS relay, deployment evidence, and cleanup. Local policy tests do not replace a successful native CloudFront run.
+- `tests/qualify_cellar_kubernetes.py` runs the Helm chart, container SIGKILL, large-file transfer, and complete-root restore on an explicitly selected three-node Kind cluster. Local setup and proof limits live in `deploy/operations.md`.
+
 ## Related documentation
 
-- `crates/crab-server/README.md` — quick start and reading routes.
-- `crates/crab-server/REFERENCE.md` — detailed contracts and qualification history.
-- `crates/crab-server/Cargo.toml` — dependency and feature authority.
-
-Read `crates/crab-server/build.rs` and `packages/ui/package.json` for embedding changes. Dedicated image/service proof: `.github/workflows/http-server-container.yml`; native fetch proof: `.github/workflows/git-protocol-v2-partial-clone.yml`. Browser UI changes require their own frontend checks. The explicitly ignored
-`api::organizations::tests::browser` qualification requires `agent-browser` and
-built embedded UI assets; it drives two real OIDC sessions through invitation,
-consent and removal against isolated native Cells.
-`api::members::tests::team_access_browser` uses the same browser fixture to
-verify repository access before a grant, after saving it, and after revocation.
-`api::tests::large_downloads::browser_downloads_large_lfs_and_xet_without_cdn`
-is an explicitly ignored, local RustFS origin qualification. It drives directory
-downloads over 2 GiB for both formats and verifies saved hashes and range resume;
-`tests/qualify_browser_downloads.py` owns isolated storage setup and cleanup.
-Its external scratch and evidence command are in `README.md`.
-The sibling `browser_downloads_large_lfs_and_xet_through_cloudfront` case uses
-real S3 and the deployed edge; `tests/qualify_cloudfront_downloads.py` owns its
-AWS resources, HTTPS relay, deployment evidence and cleanup. Local policy tests
-do not replace a successful native CloudFront run.
-
-`tests/qualify_cellar_kubernetes.py` runs the Helm chart, container SIGKILL,
-large-file transfer and complete-root restore on an explicitly selected
-three-node Kind cluster. Local setup and proof limits live in `deploy/operations.md`.
+- `crates/crab-server/README.md`: quick start and reading routes.
+- [`crates/crab-server/docs/README.md`](docs/README.md): detailed contracts and qualification history.
+- `crates/crab-server/Cargo.toml`: dependency and feature authority.
+- `crates/crab-server/build.rs` and `packages/ui/package.json`: read these for embedding changes.
 
 Update this guide when entry points, ownership, invariants, features, or test
-routes change. Keep detailed API preconditions in rustdoc rather than copying
-them into a second specification.
-
-`cells/repository/projects/` owns repository project definitions, typed fields,
-saved views, item membership and draft conversion. Its `hierarchy.rs` owns
-versioned issue parents, cycle/depth checks and canonical child progress;
-`preparation.rs` alone installs the new feature for existing repositories.
-`api/projects/` owns its repository-authorized HTTP routes and read enrichment
-boundary. Native and HTTP tests stay with those owners. Private preparation
-reuses `server/management/lifecycle.rs` and `cli/lifecycle.rs` through
-`cells prepare-projects`. The browser owner is `packages/ui/src/features/projects/`;
-its account/repository-bound command provider stays above route loading.
-`cells/repository/projects/grouping.rs` owns advisory board column limits for
-both Project scopes. Changes use the Project revision, submission receipt, and
-history. Reordering uses the same boundary and requires an exact permutation
-of the saved view UUIDs.
-
-`cells/organization/projects/` owns organization project definitions, planning
-properties, UUID-bound repository links/items, creator membership incarnations
-and permanent submissions. `api/organizations/projects/` composes independent
-source grants with bounded current work enrichment. `projects/access.rs` owns
-Project base roles, membership-incarnation grants, and effective team access.
-`api/organizations/projects/authority.rs` qualifies outside Project
-collaborators against current direct organization repository grants. The
-Organization Cell owns their per-Project role and prevents it from surviving a
-new membership incarnation. Guest writes and qualification changes share the
-organization policy lease used by repository access updates and transfers.
-`projects/policy.rs` owns the organization default and binds confirmation to
-the exact set of inheriting Projects.
-Team Project listings and linking use the same Project policy and call the
-team owner for visibility and current maintainer authority.
-Repository Project discovery uses the existing link relation and rechecks
-current repository access and ownership. Linking from a repository shares the
-organization policy lease with ownership and repository grant changes.
-The Project's default issue repository shares that lease. Its link and the
-ownership-bound choice commit in the same native transaction.
-Draft conversion reserves its item revision against edits and removal.
-Only the destination issue receipt can replace its source and advance the
-item revision in the Organization Cell.
-Project access cannot authorize a linked repository. Both project scopes share
-canonical source metadata in `cells/repository/projects/reads.rs`; never copy
-source titles/states into organization records or treat project access as a
-repository grant. Private preparation is `cells prepare-organization-projects`.
-`api/organizations/projects/work.rs` resolves moved issues at their published
-location and keeps their stored project address for planning edits.
-The browser workspace lives under `packages/ui/src/features/projects/workspace/`;
-its shared submission controller retains the original organization/account/body.
-
-`cells/planning/` owns format-2 per-item revision tombstones, bounded preparation
-and append-only project changes for both native project owners. Domain commands
-append history within their transaction; ordinary reads require prepared format.
-`api/projects/history.rs` and `api/organizations/projects/history.rs` enrich only
-public actors and currently accessible sources. Browser history and saved-item
-comparison live beside the shared project command controller; its per-account,
-per-tab journal checkpoints immutable submissions before HTTP effects.
-`draft-storage.ts` owns versioned draft envelopes and exact acknowledgement
-cleanup; `drafts.tsx` restores captured form revisions and exposes scoped recovery.
-Never rebuild a pending command from current form values or rebase a restored
-draft silently onto the latest item/project revision.
-
-`cells/repository/projection/` owns snapshot-partitioned Git browse data.
-Its explicit `preparation.rs` rebuilds only derived tables; existing repositories
-require `cells prepare-projection-state`. Preparation clears bounded full-key
-batches before dropping empty old tables; populated-table DROP is unbounded.
-Collection seals retired epochs and
-deletes bounded child/node ranges before deleting their checkpoint. Never revive
-a collecting epoch or replace this with a full attribution-graph traversal.
-Unchanged-source reconciliation remains read-only while pending cleanup resumes.
+routes change.

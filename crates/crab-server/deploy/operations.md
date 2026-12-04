@@ -405,7 +405,7 @@ using `repository inspect-import-recovery` or `repository
 abandon-unpublished-import`. The candidate's delivered server binary contains
 both commands; they use the same configured root and require no separate CLI
 artifact or private HTTP mutation. Their bounded input/output contract is in
-[Git imports](../REFERENCE.md#legacy-imports-and-offline-unpublished-retirement).
+[Git imports](../docs/repository-apis.md#legacy-imports-and-offline-unpublished-retirement).
 
 Keep a legacy pending Git root unupgraded until inspection. A successor root
 whose predecessor/control history cannot be proved is unsupported; a copied
