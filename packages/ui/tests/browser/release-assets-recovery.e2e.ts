@@ -164,8 +164,10 @@ test("asset reply loss survives reload and checks reselected bytes before exact 
     .getByRole("button", { name: "Retry original asset uploads" })
     .click();
   await expect(
-    page.getByRole("alert").filter({ hasText: "Write access required" }),
-  ).toBeVisible();
+    page
+      .getByRole("region", { name: "Saved release work", exact: true })
+      .getByRole("alert"),
+  ).toHaveText("Write access required");
   expect(
     await page.evaluate((key) => sessionStorage.getItem(key), journal),
   ).toBe(saved);
