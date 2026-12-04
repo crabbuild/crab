@@ -99,6 +99,17 @@ pub fn emit_json<T: Serialize>(
     Ok(())
 }
 
+/// Write a human-readable JSON document and flush stdout.
+pub(crate) fn emit_pretty_json<T: Serialize>(data: &T) -> crate::core::error::Result<()> {
+    let stdout = std::io::stdout();
+    let mut lock = stdout.lock();
+    serde_json::to_writer_pretty(&mut lock, data)
+        .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
+    lock.write_all(b"\n")?;
+    lock.flush()?;
+    Ok(())
+}
+
 /// Write an error envelope to stdout and flush.
 ///
 /// Timestamp errors return before writing bytes. Callers reporting an existing

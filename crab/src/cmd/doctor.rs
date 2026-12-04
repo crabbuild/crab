@@ -27,7 +27,7 @@ use crab_cache::path_class::{CacheRouteContract, cache_route_contract_matches_cu
 use crate::core::config::{Config, ServiceAuth, ServiceMode};
 use crate::core::credential_discovery::{CredentialSource, discover_credentials};
 use crate::core::error::{CrabError, Result};
-use crate::core::output::{OutputMode, emit_json};
+use crate::core::output::{OutputMode, emit_json, emit_pretty_json};
 use crate::core::project_config::ProjectConfig;
 use crate::core::style::CliStyle;
 use tokio_util::sync::CancellationToken;
@@ -230,7 +230,7 @@ pub async fn run_cache_service_support_bundle(
             println!("Redacted: {}", bundle.redacted);
             println!("Configured: {}", bundle.service.configured);
         }
-        (OutputMode::Text | OutputMode::Jsonl, None) => print_json_bundle(&bundle)?,
+        (OutputMode::Text | OutputMode::Jsonl, None) => emit_pretty_json(&bundle)?,
         (OutputMode::Jsonl, Some(path)) => {
             println!("Wrote cache-service support bundle to {}", path.display());
         }
@@ -1734,16 +1734,6 @@ fn redact_cache_service_checks(checks: &mut [CheckResult], base_url: Option<&str
 
 fn redact_cache_service_message(base_url: &str, message: &str) -> String {
     message.replace(base_url, "<cache-service-url-redacted>")
-}
-
-fn print_json_bundle<T: Serialize>(payload: &T) -> Result<()> {
-    let stdout = std::io::stdout();
-    let mut lock = stdout.lock();
-    serde_json::to_writer_pretty(&mut lock, payload)
-        .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
-    lock.write_all(b"\n")?;
-    lock.flush()?;
-    Ok(())
 }
 
 fn write_json_bundle<T: Serialize>(path: &Path, payload: &T) -> Result<()> {
