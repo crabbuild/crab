@@ -168,17 +168,14 @@ fn exported_blob_modes(input: &Path) -> Result<BTreeMap<u64, BlobModes>> {
             marked = false;
             continue;
         }
-        if let Some(mark) = line.strip_prefix(b"mark ") {
-            if blob {
-                let mark = parse_mark(mark.strip_suffix(b"\n").unwrap_or(mark))?;
-                if modes.insert(mark, BlobModes::default()).is_some()
-                    || modes.len() as u64
-                        > crab_metadata::git_visibility::MAX_GIT_VISIBILITY_OBJECTS
-                {
-                    return Err(export_error("duplicate or excessive blob marks"));
-                }
-                marked = true;
+        if blob && let Some(mark) = line.strip_prefix(b"mark ") {
+            let mark = parse_mark(mark.strip_suffix(b"\n").unwrap_or(mark))?;
+            if modes.insert(mark, BlobModes::default()).is_some()
+                || modes.len() as u64 > crab_metadata::git_visibility::MAX_GIT_VISIBILITY_OBJECTS
+            {
+                return Err(export_error("duplicate or excessive blob marks"));
             }
+            marked = true;
         }
         if let Some(size) = parse_fast_export_data_line(&line)? {
             if blob && !marked {
