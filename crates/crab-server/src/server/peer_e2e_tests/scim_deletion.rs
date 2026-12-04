@@ -1,9 +1,11 @@
-use axum::http::header;
+use axum::http::{StatusCode, header};
 use futures_util::FutureExt;
 use serde_json::{Value, json};
 use std::time::Duration;
 
-use super::process::{ProcessFixture, provision, run, scim_response, stop};
+use super::process::{
+    ProcessFixture, provision, run, scim_response, scim_response_with_retry, stop,
+};
 use crate::tests::http::TEST_SCIM_TOKEN;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -27,11 +29,27 @@ async fn rustfs_scim_user_deletion_survives_restart_and_exports_once() {
             .bearer_auth(TEST_SCIM_TOKEN).header(header::CONTENT_TYPE,"application/scim+json")
             .json(&json!({"schemas":["urn:ietf:params:scim:api:messages:2.0:PatchOp"],"Operations":[{"op":"replace","path":"active","value":false}]})))
             .await.error_for_status().unwrap();
-        for id in [&active,&inactive] {
-            assert_eq!(scim_response(client.delete(format!("{origin}/scim/v2/Users/{id}"))
-                .bearer_auth(TEST_SCIM_TOKEN)).await.status(),reqwest::StatusCode::NO_CONTENT);
-            assert_eq!(client.get(format!("{origin}/scim/v2/Users/{id}"))
-                .bearer_auth(TEST_SCIM_TOKEN).send().await.unwrap().status(),reqwest::StatusCode::NOT_FOUND);
+        let mut captured = Vec::new();
+        for (id, subject, was_active) in [(&active, "delete-active", true), (&inactive, "delete-inactive", false)] {
+            let url = format!("{origin}/scim/v2/Users/{id}");
+            let before = client.get(&url).bearer_auth(TEST_SCIM_TOKEN)
+                .send().await.unwrap().error_for_status().unwrap();
+            let tag = before.headers()[header::ETAG].clone();
+            let version = tag.to_str().unwrap().strip_prefix("W/\"").unwrap()
+                .strip_suffix('"').unwrap().parse::<u64>().unwrap();
+            let before: Value = before.json().await.unwrap();
+            assert_eq!(before["id"], *id);
+            assert_eq!(before["active"], was_active);
+            let (deleted, retried) = scim_response_with_retry(client.delete(&url)
+                .bearer_auth(TEST_SCIM_TOKEN).header(header::IF_MATCH, tag)).await;
+            // The first DELETE can commit before its response is available.
+            // A retry's 404 still requires exact proof from the durable audit.
+            assert!(deleted.status() == StatusCode::NO_CONTENT
+                || (retried && deleted.status() == StatusCode::NOT_FOUND),
+                "unexpected delete status for {subject}: {}", deleted.status());
+            assert_eq!(client.get(&url).bearer_auth(TEST_SCIM_TOKEN)
+                .send().await.unwrap().status(), StatusCode::NOT_FOUND);
+            captured.push((id, subject, version));
         }
         stop(server.take().unwrap()).await;
         server=Some(fixture.start(replica).await);
@@ -53,15 +71,15 @@ async fn rustfs_scim_user_deletion_survives_restart_and_exports_once() {
                 tokio::task::yield_now().await;
             }
         }).await.expect("SCIM deletion audit did not reach its sink");
-        for (id,subject,version) in [(&active,"delete-active",2),(&inactive,"delete-inactive",3)] {
+        for (id, subject, version) in captured {
             let rows:Vec<_>=export.as_array().unwrap().iter().filter(|entry|entry["event"]["source"]=="scim_user" && entry["event"]["delta"]["change"]["resource_id"]==*id).collect();
             assert_eq!(rows.len(),1);
             let event=&rows[0]["event"];
             assert_eq!(event["target"]["subject"],subject);
             assert_eq!(event["delta"]["initiator"]["kind"],"provisioning");
             assert_eq!(event["delta"]["change"]["kind"],"scim_user_deleted");
-            assert_eq!(event["delta"]["revision"],version);
-            assert_eq!(event["delta"]["previous_revision"],version-1);
+            assert_eq!(event["delta"]["revision"],version+1);
+            assert_eq!(event["delta"]["previous_revision"],version);
         }
         assert_eq!(provision(client,origin,"delete-inactive").await,inactive);
         run(fixture.command(replica).args(["accounts","reconcile-security-audit"])).await;

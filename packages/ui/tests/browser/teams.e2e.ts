@@ -1523,7 +1523,13 @@ test("team checkpoint failure retains the form and prevents an untracked write",
   await page
     .getByRole("button", { name: "Retry recovery storage", exact: true })
     .click();
-  await page.getByRole("button", { name: "Create team", exact: true }).click();
+  await expect(
+    page.getByRole("button", { name: "Create team", exact: true }),
+  ).toBeDisabled();
+  expect(state.writes).toHaveLength(0);
+  await page
+    .getByRole("button", { name: "Retry original submission", exact: true })
+    .click();
   await expect(
     page.getByRole("status", { name: "Team submission result" }),
   ).toContainText("Create team completed.");

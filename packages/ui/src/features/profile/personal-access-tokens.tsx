@@ -178,7 +178,11 @@ export function PersonalAccessTokensSettingsPanel({
     try {
       await send(lifetime, `/api/personal-access-tokens/${token.id}`);
       lifetime.check();
-      if (created?.id === token.id) setCreated(undefined);
+      if (created?.id === token.id) {
+        if (createdCheckpoint) recovery.discard(createdCheckpoint);
+        setCreated(undefined);
+        setCreatedCheckpoint(undefined);
+      }
       setMessage(
         unfinished
           ? `Cancelled or revoked “${token.name}”.`

@@ -331,13 +331,16 @@ pub(super) async fn issue_git_token(request: RequestBuilder) -> Value {
 }
 
 pub(super) async fn scim_response(request: RequestBuilder) -> Response {
-    // Positive provisioning can wait for an earlier audit delta to drain. Retry
-    // the same frozen HTTP body only on SCIM's explicit unavailable response.
+    scim_response_with_retry(request).await.0
+}
+
+pub(super) async fn scim_response_with_retry(request: RequestBuilder) -> (Response, bool) {
+    // Retry the same frozen request only on SCIM's explicit unavailable response.
     tokio::time::timeout(Duration::from_secs(60), async {
         for attempt in 0..8 {
             let response = request.try_clone().unwrap().send().await.unwrap();
             if response.status() != StatusCode::SERVICE_UNAVAILABLE || attempt == 7 {
-                return response;
+                return (response, attempt != 0);
             }
             let seconds = response
                 .headers()

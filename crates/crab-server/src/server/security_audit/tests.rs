@@ -95,6 +95,13 @@ async fn deleted_repository_delivery_survives_disabled_auth_and_no_auth_worker_s
             .await,
     )
     .unwrap();
+    let (snapshot, _) = catalog.load_snapshot().await.unwrap();
+    let visits = snapshot
+        .repositories
+        .iter()
+        .filter(|record| record.application == RepositoryApplicationState::CellReady)
+        .count()
+        + snapshot.deleted_repositories.len();
     let mut service = Server::for_test(
         crate::repository::catalog::RepositoryIndex::new(0, BTreeMap::new()).into(),
         crate::transfer_admission::TransferAdmission::new(
@@ -107,12 +114,17 @@ async fn deleted_repository_delivery_survives_disabled_auth_and_no_auth_worker_s
     service.catalog = Some(catalog);
     assert!(service.auth.is_none());
     let service = Arc::new(service);
-    let failed = reconcile(&service).await.unwrap();
-    assert_eq!(failed.attempted, 1);
-    assert_eq!(failed.failed, 1);
-    let progress = reconcile(&service).await.unwrap();
-    assert_eq!(progress.attempted, 1);
-    assert_eq!(progress.acknowledged, 1);
+    let mut failed = 0;
+    let mut acknowledged = 0;
+    for visit in 1..=visits {
+        let progress = reconcile(&service).await.unwrap();
+        assert_eq!(progress.attempted, 1);
+        assert_eq!(progress.sweep_complete, visit == visits);
+        failed += progress.failed;
+        acknowledged += progress.acknowledged;
+    }
+    assert_eq!(failed, 1);
+    assert_eq!(acknowledged, 1);
     assert_eq!(
         cells
             .query::<deploy_tokens::GetAuditStatus>(repository, None, ())

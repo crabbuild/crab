@@ -102,6 +102,13 @@ test("Personal access tokens show their secret once and revoke from the list", a
   await page.getByRole("button", { name: "Revoke", exact: true }).click();
   await expect(page.getByRole("status")).toHaveText("Revoked “GitHub CLI”.");
   await expect(token).toHaveCount(0);
+  expect(
+    await page.evaluate(() =>
+      Object.keys(sessionStorage).some((key) =>
+        key.startsWith("crab.personal-tokens.submission."),
+      ),
+    ),
+  ).toBe(false);
   await expect(
     page.getByText("You have no personal access tokens.", { exact: true }),
   ).toBeVisible();

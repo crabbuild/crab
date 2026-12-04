@@ -341,10 +341,16 @@ mod tests {
                 .unwrap(),
         )
         .unwrap();
-        assert_eq!(exported["entries"].as_array().unwrap().len(), 1);
-        let event = &exported["entries"][0]["event"];
+        let account_events: Vec<_> = exported["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|entry| &entry["event"])
+            .filter(|event| event["source"] == "account")
+            .collect();
+        assert_eq!(account_events.len(), 1);
+        let event = account_events[0];
         assert_eq!(event["target"]["subject"], subject);
-        assert_eq!(event["source"], "account");
         assert_eq!(
             event["delta"]["initiator"],
             json!({"kind":"operator","certificate_sha256":vec![1;32]})

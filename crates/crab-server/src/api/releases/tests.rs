@@ -191,9 +191,14 @@ async fn browser_release_publishes_and_recovers_native_git_tags() {
     assert_eq!(created.1["tag_oid"], commit);
     assert_eq!(created.1["target_oid"], commit);
     assert_eq!(created.1["version"], 1);
+    let writer_detail = |release: &Value| {
+        let mut detail = release.clone();
+        detail["pending_assets"] = json!([]);
+        detail
+    };
     assert_eq!(
         h.json(&format!("{RELEASES}/tag/v1.0.0"), &alice).await,
-        created.1
+        writer_detail(&created.1)
     );
     assert!(created.1["assets"].as_array().unwrap().is_empty());
 
@@ -597,7 +602,7 @@ async fn browser_release_publishes_and_recovers_native_git_tags() {
     assert!(draft.1["published_at"].is_null());
     assert_eq!(
         h.json(&format!("{RELEASES}/tag/v3.0.0"), &alice).await,
-        draft.1
+        writer_detail(&draft.1)
     );
     assert!(
         crate::tests::git::success(
@@ -926,7 +931,7 @@ async fn browser_release_publishes_and_recovers_native_git_tags() {
     for tag in ["release/2026", "release%2F2026"] {
         assert_eq!(
             h.json(&format!("{RELEASES}/tag/{tag}"), &alice).await,
-            slash_tag.1
+            writer_detail(&slash_tag.1)
         );
     }
 
@@ -1184,10 +1189,16 @@ async fn writer_workspace_refreshes_catalog_grant_before_disclosing_pending_requ
         .await
         .unwrap();
     let catalog = h.server.catalog().unwrap();
+    let before = super::detail_view(&h.server, &repo, &admitted, Selector::Number(1))
+        .await
+        .unwrap();
+    assert_eq!(before["pending_assets"][0]["name"], "private-pending.bin");
     let mut members = repo.config.members.clone();
     for member in &mut members {
         if member.subject == identity.subject {
             member.access = crate::RepositoryAccess::Read;
+        } else if member.subject == "bob-id" {
+            member.access = crate::RepositoryAccess::Admin;
         }
     }
     catalog
