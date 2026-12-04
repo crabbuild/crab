@@ -138,8 +138,9 @@ Native provider, restore, fault and scale qualification gates still apply.
 
 ## Start locally with Docker Compose
 
-Docker Engine with Compose v2 is the only prerequisite. From the repository
-root, run:
+Use this Compose stack as the standard local deployment. Run it from the
+repository root with a reachable Docker Engine and the Compose plugin. Allocate
+16 GiB of memory to Docker for the first image build.
 
 ```sh
 docker compose --file crates/crab-server/deploy/compose.yaml \
@@ -148,8 +149,14 @@ docker compose --file crates/crab-server/deploy/compose.yaml \
 
 Open <http://127.0.0.1:8788/demo/hello>. The first start builds the locked
 server image, starts a private RustFS object store, creates its bucket, creates
-the `demo/hello` Crab repository, and waits until the complete stack is ready.
-Later starts are idempotent.
+the `demo/hello` Crab repository, and prepares the account Directory over
+private mTLS before Caddy starts. Later starts are idempotent.
+
+Port `8788` serves the embedded UI, API, and Git endpoint. The
+[Vite development server](../../../packages/ui/README.md#development) is
+optional for frontend changes and proxies API and sign-in requests to `8788`.
+If `8788` is already in use, set `CRAB_SERVER_PORT` to a free port when running
+Compose and use that port to open the embedded UI.
 
 ```mermaid
 flowchart LR

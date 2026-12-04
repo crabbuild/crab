@@ -150,6 +150,17 @@ services:
     stop_grace_period: 10m
     restart: unless-stopped
 
+  # Directory preparation uses private mTLS and must finish before Caddy
+  # exposes the profile and discussion APIs.
+  directory-init:
+    <<: *server-service
+    command: ["--config", "/etc/crab/server.toml", "cells", "initialize-directory"]
+    network_mode: service:server
+    depends_on:
+      server:
+        condition: service_healthy
+    restart: "no"
+
   proxy:
     image: ${CADDY_IMAGE:-caddy:2.10.2-alpine@sha256:4c6e91c6ed0e2fa03efd5b44747b625fec79bc9cd06ac5235a779726618e530d}
     network_mode: service:server
@@ -167,8 +178,8 @@ services:
       - /config:rw,noexec,nosuid,nodev,size=8m,uid=65534,gid=65534,mode=0700
       - /data:rw,noexec,nosuid,nodev,size=8m,uid=65534,gid=65534,mode=0700
     depends_on:
-      server:
-        condition: service_healthy
+      directory-init:
+        condition: service_completed_successfully
     healthcheck:
       test: ["CMD", "curl", "--fail", "--silent", "--show-error", "http://127.0.0.1:8080/livez"]
       interval: 2s

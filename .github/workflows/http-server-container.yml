@@ -751,6 +751,22 @@ jobs:
           docker run --rm crab-server:test --help | grep -F -- "storage-probe"
           docker run --rm crab-server:test --config /dev/null repository --help | grep -F -- "create"
           docker run --rm crab-server:test --config /dev/null repository --help | grep -F -- "set-members"
+      - name: Smoke-test local Compose startup
+        env:
+          CRAB_SERVER_IMAGE: crab-server:test
+        run: |
+          set -euo pipefail
+          compose=(docker compose --project-name crab-compose-smoke --file crates/crab-server/deploy/compose.yaml)
+          trap '"${compose[@]}" down --volumes' EXIT
+          if ! "${compose[@]}" up --detach --no-build --wait --wait-timeout 240; then
+            "${compose[@]}" ps --all
+            "${compose[@]}" logs --tail 80 server directory-init proxy
+            exit 1
+          fi
+          curl --fail --silent --show-error http://127.0.0.1:8788/api/profile \
+            | jq --exit-status '. == {profile: null}'
+          curl --fail --silent --show-error 'http://127.0.0.1:8788/api/repos?owner=demo&name=hello' \
+            | jq --exit-status 'any(.repositories[]; .owner == "demo" and .name == "hello")'
       - name: Install process qualification dependencies
         run: |
           git --version
