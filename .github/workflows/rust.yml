@@ -233,17 +233,17 @@ jobs:
           fi
 
   repository-ui:
-    name: Repository browser interactions (${{ matrix.shard }}/2)
+    name: Repository browser interactions (${{ matrix.shard }}/4)
     runs-on: ubuntu-latest
-    # Each shard runs about 180 tests on two workers, roughly ten minutes on
-    # hosted runners before setup.
+    # Balance individual tests across runners so the large repository spec
+    # does not put a single shard near the job deadline.
     timeout-minutes: 20
     needs: changes
     if: needs.changes.outputs.rust == 'true'
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2]
+        shard: [1, 2, 3, 4]
     defaults:
       run:
         working-directory: packages/ui
@@ -257,7 +257,7 @@ jobs:
       - run: npm ci
       - run: npx playwright install --with-deps chromium
       - run: npm run typecheck
-      - run: npm run test:browser -- --shard=${{ matrix.shard }}/2
+      - run: npm run test:browser -- --fully-parallel --shard=${{ matrix.shard }}/4
       - name: Retain failed browser traces
         if: failure()
         uses: actions/upload-artifact@v4

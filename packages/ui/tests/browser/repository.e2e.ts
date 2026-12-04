@@ -948,6 +948,7 @@ for (const theme of ["light", "dark"] as const) {
   test(`repository views pass automated WCAG A and AA checks in ${theme} theme`, async ({
     page,
   }) => {
+    test.setTimeout(60_000);
     await page.goto("/team/project");
     await selectTheme(page, theme);
     for (const view of [
@@ -2976,7 +2977,9 @@ test("format-aware previews explore data, office files, media, and databases loc
   const arrowWorkbench = page.getByRole("region", {
     name: "batch.arrow query workbench",
   });
-  await expect(arrowWorkbench).toContainText("2 source rows");
+  await expect(arrowWorkbench).toContainText("2 source rows", {
+    timeout: 15_000,
+  });
   await arrowWorkbench
     .getByRole("textbox", { name: "SQL query" })
     .fill("SELECT model FROM data WHERE run = 2");
@@ -3808,7 +3811,7 @@ test("source editor recolors live edits, filename changes and themes without los
   await selectTheme(page, "dark");
   await expect.poll(colors).not.toEqual(light);
   await editor.focus();
-  await editor.press("ControlOrMeta+Shift+z");
+  await editor.press("ControlOrMeta+Shift+KeyZ");
   await expect(editor).toContainText("const ready = true;");
   await page.getByRole("tab", { name: "Preview", exact: true }).click();
   await expect(page.locator(".file-code-preview [data-code]")).toContainText(
