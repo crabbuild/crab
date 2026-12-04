@@ -388,13 +388,26 @@ async fn publish_generated_objects(
                     return Err(ReceiveError::Forbidden);
                 }
                 if source.id != destination.id {
-                    crate::app::require_related_read(
-                        &worker_server,
-                        &principal,
-                        &destination,
-                        &source,
-                    )
-                    .await?;
+                    if principal.is_auto_merge()
+                        && matches!(publication, publish::Publication::PullRequest(_))
+                    {
+                        // The worker's authority comes from the saved pull request.
+                        // Check its fork before reading objects, without widening the worker grant.
+                        if !source
+                            .fork_source(&worker_server)
+                            .is_some_and(|upstream| upstream.id == destination.id)
+                        {
+                            return Err(ReceiveError::NotFound);
+                        }
+                    } else {
+                        crate::app::require_related_read(
+                            &worker_server,
+                            &principal,
+                            &destination,
+                            &source,
+                        )
+                        .await?;
+                    }
                     Some(source)
                 } else {
                     None
