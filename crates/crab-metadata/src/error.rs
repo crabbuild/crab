@@ -18,7 +18,7 @@ pub enum MetadataError {
     #[error("checkpoint metadata uses {bytes} encoded bytes, exceeding its {maximum}-byte limit")]
     CheckpointSize { bytes: u64, maximum: u64 },
     /// A constructed path-state index cannot be admitted by its intended reader.
-    #[error("path-state index uses {bytes} encoded bytes, exceeding its {maximum}-byte limit")]
+    #[error("path-state index requires {bytes} decoded bytes, exceeding its {maximum}-byte limit")]
     PathStateSize { bytes: u64, maximum: u64 },
     /// A native publication receipt cannot be admitted by its bounded reader.
     #[error("capsule plan uses {bytes} encoded bytes, exceeding its {maximum}-byte limit")]

@@ -129,7 +129,15 @@ pub struct PathStateLayerRef {
     pub commit_count: u32,
     pub node_count: u32,
     pub bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    decoded_bytes: Option<u64>,
     pub pages: PathStateLayerPages,
+}
+
+impl PathStateLayerRef {
+    fn decoded_bytes(&self) -> u64 {
+        self.decoded_bytes.unwrap_or(self.bytes)
+    }
 }
 
 /// Immutable generation-bound path-state descriptor.
@@ -447,6 +455,8 @@ pub fn append_path_state(
             commit_count: layer.records.len() as u32,
             node_count: layer.nodes.len() as u32,
             bytes: bytes.len() as u64,
+            decoded_bytes: (encoded.decoded_bytes > bytes.len() as u64)
+                .then_some(encoded.decoded_bytes),
             pages: encoded.pages,
         };
         references.push(reference.clone());
@@ -465,6 +475,8 @@ pub fn append_path_state(
             commit_count: layer.records.len() as u32,
             node_count: layer.nodes.len() as u32,
             bytes: bytes.len() as u64,
+            decoded_bytes: (encoded.decoded_bytes > bytes.len() as u64)
+                .then_some(encoded.decoded_bytes),
             pages: encoded.pages,
         };
         references = vec![reference.clone()];
@@ -851,7 +863,8 @@ fn validate_descriptor_shape(descriptor: &PathStateDescriptor) -> Result<()> {
             "path-state layer hash",
             "path-state descriptor",
         )?;
-        if reference.path != path_state_layer_path(&reference.hash)
+        if reference.decoded_bytes() < reference.bytes
+            || reference.path != path_state_layer_path(&reference.hash)
             || reference.base_ordinal != next
             || reference.commit_count == 0
             || reference.node_count == 0
@@ -956,7 +969,7 @@ mod tests {
                 .descriptor
                 .layers
                 .iter()
-                .map(|layer| layer.bytes)
+                .map(PathStateLayerRef::decoded_bytes)
                 .sum::<u64>();
         let before = store
             .inner()
@@ -1023,7 +1036,7 @@ mod tests {
             .unwrap();
         let descriptor_bytes = write.descriptor_bytes.len() as u64;
         let layer = &write.layers[0];
-        let total = descriptor_bytes + layer.bytes.len() as u64;
+        let total = descriptor_bytes + layer.reference.decoded_bytes();
         for (budget, oversized_layer, expected_read) in [
             (descriptor_bytes - 1, false, 0),
             (total - 1, false, descriptor_bytes),
@@ -1059,7 +1072,10 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(actual, write.index);
-        assert_eq!(observed.load(Ordering::Relaxed), total);
+        assert_eq!(
+            observed.load(Ordering::Relaxed),
+            descriptor_bytes + layer.reference.bytes
+        );
     }
 
     #[cfg(feature = "storage")]
@@ -1164,7 +1180,15 @@ mod tests {
         let layers = write
             .layers
             .iter()
-            .map(|layer| decode_layer(&layer.bytes, &layer.reference, "layer").expect("layer"))
+            .map(|layer| {
+                decode_layer(
+                    &layer.bytes,
+                    &layer.reference,
+                    "layer",
+                    &mut crate::pages::PageAudit::new(u64::MAX),
+                )
+                .expect("layer")
+            })
             .collect();
         PathStateIndex::new(descriptor, layers, graph).expect("index")
     }

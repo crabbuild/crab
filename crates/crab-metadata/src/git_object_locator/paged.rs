@@ -69,6 +69,36 @@ impl PagedGitObjectIndexWrite {
         inventory: &[GitPackInventoryEntry],
         entries: &[([u8; 20], GitObjectLocator)],
     ) -> Result<Self> {
+        let [object_rows, offset_rows, pack_rows, slot_rows] =
+            Self::rows(state_digest, manifest, inventory, entries)?;
+        let (body, [objects, offsets, packs, slots]) =
+            encode_trees(object_rows, offset_rows, pack_rows, slot_rows)?;
+        let descriptor = Descriptor {
+            version: 2,
+            state_digest: state_digest.to_owned(),
+            generation: manifest.generation,
+            pack_index_hash: manifest.pack_index_hash.clone(),
+            git_validation_digest: manifest.git_validation_digest.clone(),
+            body_hash: blake3::hash(&body).to_hex().to_string(),
+            body_bytes: body.len() as u64,
+            objects,
+            offsets,
+            packs,
+            slots,
+        };
+        descriptor.validate()?;
+        Ok(Self {
+            descriptor,
+            body: body.into(),
+        })
+    }
+
+    fn rows(
+        state_digest: &str,
+        manifest: &Manifest,
+        inventory: &[GitPackInventoryEntry],
+        entries: &[([u8; 20], GitObjectLocator)],
+    ) -> Result<[Rows; 4]> {
         for hash in [
             state_digest,
             &manifest.pack_index_hash,
@@ -204,26 +234,7 @@ impl PagedGitObjectIndexWrite {
                 Ok((offset_key(*slot, offset), value))
             })
             .collect::<Result<Rows>>()?;
-        let (body, [objects, offsets, packs, slots]) =
-            encode_trees(object_rows, offset_rows, pack_rows, slot_rows)?;
-        let descriptor = Descriptor {
-            version: 2,
-            state_digest: state_digest.to_owned(),
-            generation: manifest.generation,
-            pack_index_hash: manifest.pack_index_hash.clone(),
-            git_validation_digest: manifest.git_validation_digest.clone(),
-            body_hash: blake3::hash(&body).to_hex().to_string(),
-            body_bytes: body.len() as u64,
-            objects,
-            offsets,
-            packs,
-            slots,
-        };
-        descriptor.validate()?;
-        Ok(Self {
-            descriptor,
-            body: body.into(),
-        })
+        Ok([object_rows, offset_rows, pack_rows, slot_rows])
     }
 
     /// Upload immutable page bytes before their descriptor and return its content identity.
@@ -291,7 +302,7 @@ fn encode_trees(
     for rows in [&mut objects, &mut offsets, &mut packs, &mut slots] {
         rows.sort_unstable_by(|left, right| left.0.cmp(&right.0));
     }
-    let mut builder = Writer::default();
+    let mut builder = Writer::for_browse()?;
     let roots = [
         builder.tree(Kind::ObjectLocators, objects)?,
         builder.tree(Kind::PackOffsets, offsets)?,

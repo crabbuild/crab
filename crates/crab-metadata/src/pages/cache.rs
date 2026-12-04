@@ -69,6 +69,7 @@ pub(crate) struct PageWork {
 struct WorkState {
     bytes: u64,
     seen: BTreeSet<(usize, u64)>,
+    expanded: BTreeSet<(usize, u64)>,
     objects: BTreeMap<[u8; 32], u64>,
     materialized: u64,
 }
@@ -150,6 +151,18 @@ impl PageWork {
             .collect())
     }
 
+    fn admit_expansion(&mut self, layer: usize, offset: u64, reference: &PageRef) -> Result<()> {
+        let expansion = reference.decoded_bytes() - reference.bytes;
+        if expansion != 0 {
+            let mut state = self.state()?;
+            if !state.expanded.contains(&(layer, offset)) {
+                state.admit_bytes(u64::from(expansion), self.maximum)?;
+                state.expanded.insert((layer, offset));
+            }
+        }
+        Ok(())
+    }
+
     fn admit(&mut self, layer: usize, offset: u64, bytes: u64) -> Result<()> {
         let mut state = self.state()?;
         if !state.seen.contains(&(layer, offset)) {
@@ -216,6 +229,9 @@ impl PageCache {
         offset: u64,
         reference: &PageRef,
     ) -> Result<()> {
+        // Stored ranges and any decoded expansion both consume the query
+        // budget. Warm pages make the same charge as cold ones.
+        work.admit_expansion(layer, offset, reference)?;
         for block in self.blocks(offset..offset + u64::from(reference.bytes)) {
             work.admit(layer, block.start, block.end - block.start)?;
         }

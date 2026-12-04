@@ -88,9 +88,10 @@ async fn load_path_state_bound(
     layers
         .try_reserve_exact(descriptor.layers.len())
         .map_err(|_| corruption("path-state layer allocation exceeds capacity"))?;
+    let mut audit = crate::pages::PageAudit::new(max_bytes.saturating_sub(fetched));
     for reference in &descriptor.layers {
         fetched = fetched
-            .checked_add(reference.bytes)
+            .checked_add(reference.decoded_bytes())
             .ok_or_else(|| corruption("path-state byte count overflows"))?;
         if fetched > max_bytes {
             return corrupt_at(
@@ -106,7 +107,7 @@ async fn load_path_state_bound(
         if bytes.len() as u64 != reference.bytes {
             return corrupt_at(path.as_ref(), "path-state layer length mismatch");
         }
-        layers.push(decode_layer(&bytes, reference, path.as_ref())?);
+        layers.push(decode_layer(&bytes, reference, path.as_ref(), &mut audit)?);
     }
     if complete {
         PathStateIndex::new(descriptor, layers, graph)
@@ -267,7 +268,7 @@ pub async fn upload_path_state(
         write.descriptor_bytes.len() as u64,
         |total, layer| {
             total
-                .checked_add(layer.bytes)
+                .checked_add(layer.decoded_bytes())
                 .ok_or_else(|| corruption("path-state byte count overflows"))
         },
     )?;

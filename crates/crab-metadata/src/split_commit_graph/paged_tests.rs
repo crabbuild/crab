@@ -212,7 +212,16 @@ async fn full_validation_rejects_oid_directory_disagreement_and_positional_diges
     let start = roots.oids.offset as usize;
     bytes[start + 14 + 20 + 4..start + 14 + 20 + 8].copy_from_slice(&2u32.to_le_bytes());
     roots.oids.hash = *blake3::hash(&bytes[start..start + roots.oids.bytes as usize]).as_bytes();
-    assert!(decode_layer(&bytes, reference, &roots, "wrong-directory").is_err());
+    assert!(
+        decode_layer(
+            &bytes,
+            reference,
+            &roots,
+            "wrong-directory",
+            &mut pages::PageAudit::new(u64::MAX)
+        )
+        .is_err()
+    );
 }
 
 #[tokio::test]
@@ -387,7 +396,7 @@ proptest::proptest! {
         let eager = append_split_commit_graph(None, 1, "a".repeat(64), "b".repeat(64), &roots, additions.clone()).unwrap().unwrap();
         let paged = append_paged_commit_graph(None, 1, "a".repeat(64), "b".repeat(64), &roots, additions).unwrap().unwrap();
         let eager_layers = eager.layers.iter().map(|object| decode_commit_graph_layer(&object.bytes, "eager").unwrap()).collect::<Vec<_>>();
-        let paged_layers = paged.layers.iter().map(|object| decode_layer(&object.bytes, &object.reference, object.reference.pages.as_ref().unwrap(), "paged").unwrap().graph).collect::<Vec<_>>();
+        let paged_layers = paged.layers.iter().map(|object| decode_layer(&object.bytes, &object.reference, object.reference.pages.as_ref().unwrap(), "paged", &mut pages::PageAudit::new(u64::MAX)).unwrap().graph).collect::<Vec<_>>();
         proptest::prop_assert_eq!(&paged_layers, &eager_layers);
     }
 }

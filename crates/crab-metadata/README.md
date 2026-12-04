@@ -933,6 +933,26 @@ fetches, and the normal verified segment reader is reused. Clones share lookup
 state until explicit close; scope and content retention remain the caller's
 responsibility.
 
+### Browse page compression
+
+New browse path-state, commit-graph and Git object-index pages use Zstd level 1
+when the compressed payload plus its binary reference overhead is smaller.
+Raw pages retain the `CRABPP01` encoding. Zstd pages use `CRABPZ01` and the same
+14-byte header, followed by one compressed payload. The reference keeps the
+stored size for range reads and adds the decoded size for admission. Binary
+references use the high bit of the stored length to signal the additional
+little-endian `u32` decoded length. JSON references include `decoded_bytes`
+only for compressed pages. The page hash covers the stored bytes and is
+checked before decompression. Both encoded and decoded sizes remain bounded
+and cold and warm lookups charge the same work.
+
+Existing uncompressed indexes, retained layers and construction checkpoints
+remain readable without a rewrite. Normal browse maintenance uses compression
+when it publishes new pages. Upgrade every process that reads the shared
+repository before a new writer publishes compressed browse indexes. To roll
+back after that point, restore an uncompressed browse-index state before
+starting older readers.
+
 ### Paged path attribution
 
 Path-state descriptor version 1 authenticates bounded record, node,
