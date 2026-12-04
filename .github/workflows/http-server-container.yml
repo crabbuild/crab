@@ -788,7 +788,11 @@ jobs:
               setup["write_deployment"](Path(sys.argv[1]), setup["collect"]())
           PY
           trap '"${setup[@]}" compose down --timeout 30 --volumes' EXIT
-          "${setup[@]}" --no-build
+          if ! "${setup[@]}" --no-build; then
+            "${setup[@]}" compose ps --all
+            "${setup[@]}" compose logs --tail 80 server directory-init proxy
+            exit 1
+          fi
           server_id="$("${setup[@]}" compose ps --quiet server)"
           proxy_id="$("${setup[@]}" compose ps --quiet proxy)"
           proxy_started="$(docker inspect --format '{{.State.StartedAt}}' "$proxy_id")"

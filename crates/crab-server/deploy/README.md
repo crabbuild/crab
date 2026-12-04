@@ -276,10 +276,13 @@ prints. Sign-in accounts and passwords are managed by your identity provider.
 For a shared deployment, use an HTTPS origin and route it to the indicated
 loopback port through a reverse proxy on the same host. Preserve the original
 Host header. The wizard also accepts loopback HTTP and managed local HTTPS.
-The server provisions the selected RustFS bucket or verifies access to the
-existing bucket. It prepares the first organization and account Directory,
-then opens the UI and Git endpoint. The owner can create repositories and
-manage membership from the organization page after signing in.
+The server prepares the first organization and account Directory. For a newly
+provisioned bundled RustFS bucket, setup also prepares the authentication audit
+and credential state before opening the UI and Git endpoint. For existing
+storage, complete the private preparation steps in the
+[operations guide](operations.md#replace-a-version-or-restore-a-deployment)
+before admitting public traffic. The owner can create repositories and manage
+membership from the organization page after signing in.
 
 The first build needs 16 GiB of memory available to Docker. With a compatible
 prebuilt image, set `CRAB_SERVER_IMAGE` and pass `--no-build`.
