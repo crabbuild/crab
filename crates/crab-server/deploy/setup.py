@@ -10,6 +10,8 @@ import os
 from pathlib import Path
 import re
 import secrets
+import socket
+import ssl
 import subprocess
 import sys
 import tarfile
@@ -247,6 +249,59 @@ def compose(settings, archive, public_url, overrides):
     return command, env
 
 
+def offer_local_ca_trust(ca_path, public_url):
+    if sys.platform != "darwin" or not (sys.stdin.isatty() and sys.stdout.isatty()):
+        return
+
+    browser = urlsplit(public_url)
+    port = browser.port or 443
+    # Verify the published listener against only the CA exported by this proxy
+    # before offering to add that CA to the host trust store.
+    try:
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        context.load_verify_locations(cafile=ca_path)
+        with socket.create_connection(("127.0.0.1", port), timeout=5) as connection:
+            with context.wrap_socket(connection, server_hostname=browser.hostname):
+                pass
+    except OSError as error:
+        print(f"Could not verify the local HTTPS certificate at {public_url}. {error}", file=sys.stderr)
+        return
+
+    probe = ["/usr/bin/curl", "-q", "--fail", "--silent", "--output", "/dev/null",
+             "--max-time", "5", "--noproxy", "*", "--resolve",
+             f"{browser.hostname}:{port}:127.0.0.1", f"{public_url}/livez"]
+    env = dict(os.environ)
+    for key in ("CURL_CA_BUNDLE", "SSL_CERT_FILE", "SSL_CERT_DIR"):
+        env.pop(key, None)
+    status = subprocess.run(probe, env=env).returncode
+    if status == 0:
+        print("macOS already trusts this local HTTPS connection.")
+        return
+    # Curl's peer-verification failure is the only probe result that asks to
+    # change trust. A failed HTTP health check is not a Keychain problem.
+    if status != 60:
+        print(f"macOS could not check {public_url}/livez (curl exit {status}).", file=sys.stderr)
+        return
+
+    try:
+        choice = ask("Trust this deployment's CA for SSL in your macOS login keychain? (yes/no)", "no",
+                     lambda value: value.lower() in {"y", "yes", "n", "no"}, "Enter yes or no.")
+    except EOFError:
+        return
+    if choice.lower() not in {"y", "yes"}:
+        return
+    print("Approve the macOS Keychain prompt if it appears.", flush=True)
+    keychain = Path.home() / "Library" / "Keychains" / "login.keychain-db"
+    installed = subprocess.run([
+        "/usr/bin/security", "add-trusted-cert", "-r", "trustRoot", "-p", "ssl",
+        "-k", str(keychain), str(ca_path),
+    ]).returncode == 0
+    if installed and subprocess.run(probe, env=env).returncode == 0:
+        print("macOS verified local HTTPS using the login keychain.")
+    else:
+        print(f"macOS could not verify trust. You can import {ca_path} in Keychain Access.", file=sys.stderr)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--directory", type=Path, default=DEFAULT_DIRECTORY,
@@ -303,7 +358,8 @@ def main():
         ], env=env)
         ca_path = directory / "local-ca.crt"
         ca_path.write_bytes(ca)
-        print(f"Trust this local HTTPS CA in your browser and Git client: {ca_path}")
+        print(f"Local HTTPS CA certificate: {ca_path}")
+        offer_local_ca_trust(ca_path, public_url)
     organization_url = f"{public_url}/-/organizations/{settings['organization']}"
     print(f"Sign in as the first owner at {organization_url}.")
     print("Create repositories and invite team members from your organization.")

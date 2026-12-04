@@ -293,9 +293,13 @@ This profile requires Docker Compose 2.24.4 or newer.
 
 Register the exact callback the wizard prints, including the port. If you use
 OIDC, supply an HTTPS issuer. After startup, the wizard exports the public CA
-certificate as `local-ca.crt` in the deployment directory. Trust that
-certificate in your browser and Git client. The Compose volume retains the CA
-across container recreation.
+certificate as `local-ca.crt` in the deployment directory. On macOS, an
+interactive run offers to trust it for SSL in your login keychain if macOS
+can't already verify the connection. Approve the macOS prompt if it appears.
+You can rerun setup to accept later. Unattended runs and other platforms
+export the certificate for you to import into your browser and Git client.
+Clients with a separate trust store may also need to import it. The Compose
+volume retains the CA across container recreation.
 
 ### Operate the installation
 

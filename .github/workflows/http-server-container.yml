@@ -91,6 +91,7 @@ jobs:
       - name: Validate deployment profiles
         run: |
           set -euo pipefail
+          python3 -m unittest discover -s crates/crab-server/tests -p test_deploy_setup.py
           chart=crates/crab-server/deploy/helm/crab-server
           terraform_root=crates/crab-server/deploy/terraform
           helm_image=alpine/helm:3.19.0@sha256:aef9b56f64e866207d9591d0abd8f6d767b36aadd12edf68f8a719716d9d29c9
