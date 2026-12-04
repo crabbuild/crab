@@ -244,7 +244,7 @@ export function DiscussionFilter({
     onSelect(query);
     setActive(-1);
     if (kind !== "labels") setPickerOpen(false);
-    else input.current?.focus();
+    else input.current?.focus({ preventScroll: true });
   }
   function setPickerOpen(value: boolean) {
     setOpen(value);
@@ -274,6 +274,7 @@ export function DiscussionFilter({
           align="end"
           collisionPadding={16}
           className="max-h-(--radix-popover-content-available-height) w-80 max-w-[calc(100vw-2rem)] overflow-y-auto"
+          data-discussion-filter
           aria-labelledby={`${id}-title`}
         >
           <PopoverHeader>

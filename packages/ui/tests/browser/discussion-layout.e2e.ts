@@ -218,6 +218,7 @@ test("density changes both discussion kinds without fetching, rewriting the quer
   expect(comfortableHeight).toBeGreaterThan(defaultHeight + 10);
 
   await page.keyboard.press("ArrowRight");
+  await expect(defaultRadio).toBeFocused();
   await page.keyboard.press("ArrowRight");
   await expect(compactRadio).toBeFocused();
   await page.keyboard.press("Space");

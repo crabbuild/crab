@@ -3664,6 +3664,15 @@ html:has(.change-workspace-full) {
 .discussion-filter-overflow [data-icon="inline-end"] {
   margin-inline-start: auto;
 }
+/* Result rows can change beneath the open picker while a choice is pressed. */
+body:has([data-discussion-filter]) {
+  overflow-anchor: none;
+}
+@container discussion-toolbar (max-width: 22rem) {
+  .discussion-counts {
+    flex-basis: 100%;
+  }
+}
 @container discussion-toolbar (max-width: 34rem) {
   .discussion-toolbar-actions [data-filter-label],
   .discussion-toolbar-actions [data-icon="inline-end"] {

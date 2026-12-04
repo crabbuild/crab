@@ -7,7 +7,7 @@ import { mockPullRequest } from "./pulls/fixture";
 test("notifications preserve unread state and open the exact review reply", async ({
   page,
 }) => {
-  const { lifecycle, threads } = await mockPullRequest(page);
+  const { lifecycle, mergeBase, threads } = await mockPullRequest(page);
   const repository = {
     id: lifecycle.repositoryId,
     owner: "team",
@@ -165,6 +165,7 @@ test("notifications preserve unread state and open the exact review reply", asyn
     });
   });
   lifecycle.branchesAvailable = false;
+  threads[0].base_oid = mergeBase;
   threads[0].resolved = true;
   threads[0].outdated = true;
   await page.route(
