@@ -201,6 +201,9 @@ jobs:
       - name: Run tests
         env:
           CRAB_BIN: ${{ github.workspace }}/target/debug/crab
+          # Workspace compilation can build the bundled DuckDB C++ code while
+          # linking Rust test binaries. Bound build concurrency independently.
+          CARGO_BUILD_JOBS: "2"
           # The Linux test runner's default worker stack is too small for
           # the largest async protocol fixtures; keep the test harness from
           # converting valid coverage into a stack-overflow false negative.
