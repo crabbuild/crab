@@ -223,7 +223,7 @@ impl PagedGitObjectIndexWrite {
                 Ok((oid.to_vec(), encode_pointer(*slot, locator)))
             })
             .collect::<Result<Rows>>()?;
-        let offset_rows = offsets
+        let mut offset_rows = offsets
             .into_iter()
             .map(|((pack_id, offset), (oid, locator))| {
                 let slot = slot_by_pack
@@ -234,6 +234,9 @@ impl PagedGitObjectIndexWrite {
                 Ok((offset_key(*slot, offset), value))
             })
             .collect::<Result<Rows>>()?;
+        // Hash order can differ from encoded slot order. The writer and verifier
+        // both need rows ordered by the key stored in the page tree.
+        offset_rows.sort_unstable_by(|left, right| left.0.cmp(&right.0));
         Ok([object_rows, offset_rows, pack_rows, slot_rows])
     }
 
@@ -294,14 +297,11 @@ impl Descriptor {
 }
 
 fn encode_trees(
-    mut objects: Rows,
-    mut offsets: Rows,
-    mut packs: Rows,
-    mut slots: Rows,
+    objects: Rows,
+    offsets: Rows,
+    packs: Rows,
+    slots: Rows,
 ) -> Result<(Vec<u8>, [PageRef; 4])> {
-    for rows in [&mut objects, &mut offsets, &mut packs, &mut slots] {
-        rows.sort_unstable_by(|left, right| left.0.cmp(&right.0));
-    }
     let mut builder = Writer::for_browse()?;
     let roots = [
         builder.tree(Kind::ObjectLocators, objects)?,
