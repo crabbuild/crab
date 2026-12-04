@@ -341,6 +341,7 @@ impl Authentication {
             format: 2,
             sign_in_id: session.sign_in_id,
             identity: session.identity.clone(),
+            github_login: session.github_login.clone(),
             account_revision: authority.account.revision,
             session_generation: authority.generation,
             groups: oidc::groups(session.groups.clone())?,

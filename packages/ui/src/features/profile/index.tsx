@@ -404,11 +404,12 @@ function PublicProfileSettings({
       <div className="grid items-start gap-8 lg:grid-cols-[minmax(0,1fr)_220px]">
         <div className="min-w-0">
           <Result state={own} timingLabel="Your profile">
-            {({ profile }) => (
+            {({ profile, suggested_handle }) => (
               <ProfileForm
                 profile={saved ?? profile}
                 csrf={csrf}
                 suggestedName={suggestedName}
+                suggestedHandle={suggested_handle}
                 onSaved={onSaved}
               />
             )}

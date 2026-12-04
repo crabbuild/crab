@@ -317,6 +317,9 @@ impl Principal {
             _ => None,
         }
     }
+    pub(crate) fn github_login(&self) -> Option<&str> {
+        self.user_session()?.github_login.as_deref()
+    }
     pub(crate) fn authenticated(&self) -> bool {
         match &self.credential {
             Credential::Anonymous => false,

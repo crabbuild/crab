@@ -36,6 +36,9 @@ pub(super) struct OwnProfile {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
     avatar: Option<AvatarConfig>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    suggested_handle: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -91,7 +94,22 @@ async fn own(
         )?,
     };
     app::account(&principal)?;
-    Ok(Json(OwnProfile { profile, avatar }))
+    let suggested_handle = if profile.is_none() {
+        principal
+            .github_login()
+            .map(str::to_ascii_lowercase)
+            .filter(|handle| {
+                directory::validate_handle(handle).is_ok()
+                    && crate::catalog::valid_account_namespace(handle)
+            })
+    } else {
+        None
+    };
+    Ok(Json(OwnProfile {
+        profile,
+        avatar,
+        suggested_handle,
+    }))
 }
 
 async fn get_avatar(

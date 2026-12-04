@@ -243,9 +243,11 @@ before serving profiles or nonempty issue/PR lists, using
 `cells initialize-directory` against the running private mTLS listener. Existing assignment data also requires explicit
 `cells migrate-assignments` and a current-format `cells rebuild-search`; nonempty records
 need qualified-identity mappings. See [assignment preparation](../CELLAR.md#assignment-preparation).
-Users choose a username and display name; authentication claims are
-never published as profile fields. Changing a profile grants no repository or
-organization access. `-` is reserved as a server route owner.
+Users choose a username and display name. After GitHub sign-in, Crab suggests
+the GitHub username when creating a public profile. Edit the suggestion before
+creating the profile, or change the username later in Public profile settings.
+The profile is saved only when the user submits it. Changing a profile grants
+no repository or organization access. `-` is reserved as a server route owner.
 Issue/PR list authors link enrolled profiles by stable UUID and show their current
 handle; unenrolled authors keep their recorded display name. Detail/comment/
 review attribution and additional participant predicates remain unfinished.

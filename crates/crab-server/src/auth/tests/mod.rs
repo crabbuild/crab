@@ -21,6 +21,7 @@ async fn expired_sessions_are_rejected_and_https_cookies_cannot_be_shadowed() {
         HeaderValue::from_static("__Host-crab_session=test-token"),
     );
     let session = Arc::new(Session {
+        github_login: None,
         sign_in_id: uuid::Uuid::new_v4(),
         groups: Vec::new(),
         identity: Identity {
@@ -126,6 +127,7 @@ pub(in crate::auth) fn unprepared_auth(store: Store) -> Authentication {
 
 pub(in crate::auth) fn active_session(session_key: Key) -> Arc<Session> {
     Arc::new(Session {
+        github_login: None,
         sign_in_id: uuid::Uuid::new_v4(),
         identity: Identity {
             issuer: "https://id.example".into(),
@@ -257,6 +259,7 @@ async fn shared_state_crosses_replica_boundaries_and_consumes_flows_once() {
     let second = shared_auth(store).await;
     let session_key = key("browser-token");
     let session = Arc::new(Session {
+        github_login: None,
         sign_in_id: uuid::Uuid::new_v4(),
         groups: Vec::new(),
         identity: Identity {
@@ -442,6 +445,7 @@ async fn session_without_its_identity_marker_is_rejected() {
     let store = Store::new(Arc::new(object_store::memory::InMemory::new()));
     let auth = shared_auth(store).await;
     let session = Arc::new(Session {
+        github_login: None,
         sign_in_id: uuid::Uuid::new_v4(),
         groups: Vec::new(),
         identity: Identity {
@@ -499,6 +503,7 @@ async fn token_attachment_racing_revocation_cannot_leave_a_usable_credential() {
     let auth = shared_auth(store.clone()).await;
     for index in 0..8 {
         let session = Arc::new(Session {
+            github_login: None,
             sign_in_id: uuid::Uuid::new_v4(),
             groups: Vec::new(),
             identity: Identity {
