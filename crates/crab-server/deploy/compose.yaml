@@ -126,11 +126,11 @@ services:
       - repository
       - create
       - --owner
-      - demo
+      - crab
       - --name
       - hello
       - --prefix
-      - demo/hello
+      - crab/hello
       - --description
       - A repository created by Docker Compose
     depends_on:

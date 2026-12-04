@@ -4,8 +4,8 @@ set -euo pipefail
 base_url="${1:-http://127.0.0.1:8788}"
 work_root="${RUNNER_TEMP:?RUNNER_TEMP must name disposable qualification storage}/crab-server-lfs-locking"
 repository="${work_root}/client"
-locks_url="${base_url}/git/demo/hello.git/info/lfs/locks"
-lfs_url="${base_url}/git/demo/hello.git/info/lfs"
+locks_url="${base_url}/git/crab/hello.git/info/lfs/locks"
+lfs_url="${base_url}/git/crab/hello.git/info/lfs"
 
 git lfs version
 test ! -e "${work_root}"
@@ -14,7 +14,7 @@ git -C "${repository}" init --initial-branch=main
 git -C "${repository}" config user.name "Crab qualification"
 git -C "${repository}" config user.email "qualification@example.invalid"
 git -C "${repository}" lfs install --local
-git -C "${repository}" remote add origin "${base_url}/git/demo/hello.git"
+git -C "${repository}" remote add origin "${base_url}/git/crab/hello.git"
 
 printf '%s\n' '*.bin filter=lfs diff=lfs merge=lfs -text lockable' \
   > "${repository}/.gitattributes"

@@ -148,9 +148,9 @@ docker compose --file crates/crab-server/deploy/compose.yaml \
   up --detach --build --wait
 ```
 
-Open <http://127.0.0.1:8788/demo/hello>. The first start builds the locked
+Open <http://127.0.0.1:8788/crab/hello>. The first start builds the locked
 server image, starts a private RustFS object store, creates its bucket, creates
-the `demo/hello` Crab repository, and prepares the account Directory over
+the `crab/hello` Crab repository, and prepares the account Directory over
 private mTLS before Caddy starts. Later starts are idempotent.
 
 Port `8788` serves the embedded UI, API, and Git endpoint. The

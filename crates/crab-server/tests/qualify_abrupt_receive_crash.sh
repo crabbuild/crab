@@ -3,7 +3,7 @@ set -euo pipefail
 
 compose_file="${1:?usage: qualify_abrupt_receive_crash.sh compose-file}"
 origin="http://127.0.0.1:${CRAB_SERVER_PORT:-8788}"
-remote="${origin}/git/demo/hello.git"
+remote="${origin}/git/crab/hello.git"
 work_root="${RUNNER_TEMP:?RUNNER_TEMP must name disposable qualification storage}"
 work_dir="$(mktemp -d "${work_root}/crab-server-crash.XXXXXX")"
 compose=(docker compose --file "$compose_file")

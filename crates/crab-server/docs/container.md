@@ -30,8 +30,8 @@ docker compose --file crates/crab-server/deploy/compose.yaml \
 ```
 
 The stack provisions its own private RustFS bucket and durable catalog, then
-idempotently creates `demo/hello`. Open
-<http://127.0.0.1:8788/demo/hello> or inspect discovery directly:
+idempotently creates `crab/hello`. Open
+<http://127.0.0.1:8788/crab/hello> or inspect discovery directly:
 
 ```sh
 curl --fail http://127.0.0.1:8788/api/repos

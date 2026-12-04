@@ -64,7 +64,7 @@ docker compose --file crates/crab-server/deploy/compose.yaml \
   up --detach --build --wait
 ```
 
-Open <http://127.0.0.1:8788/demo/hello>. The stack creates a persistent local
+Open <http://127.0.0.1:8788/crab/hello>. The stack creates a persistent local
 object store and a demo repository. The
 [Compose guide](deploy/README.md#start-locally-with-docker-compose) covers
 repository commands, overrides, and teardown.

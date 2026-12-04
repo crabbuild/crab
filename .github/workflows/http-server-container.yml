@@ -765,8 +765,8 @@ jobs:
           fi
           curl --fail --silent --show-error http://127.0.0.1:8788/api/profile \
             | jq --exit-status '. == {profile: null}'
-          curl --fail --silent --show-error 'http://127.0.0.1:8788/api/repos?owner=demo&name=hello' \
-            | jq --exit-status 'any(.repositories[]; .owner == "demo" and .name == "hello")'
+          curl --fail --silent --show-error http://127.0.0.1:8788/api/repos \
+            | jq --exit-status '[.repositories[] | {owner, name}] == [{owner: "crab", name: "hello"}]'
       - name: Install process qualification dependencies
         run: |
           git --version
