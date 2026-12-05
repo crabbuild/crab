@@ -3596,6 +3596,9 @@ html:has(.change-workspace-full) {
   flex-shrink: 0;
   margin-inline-start: auto;
 }
+.discussion-density {
+  flex-shrink: 0;
+}
 
 .button-link {
   color: var(--foreground);
@@ -3636,6 +3639,9 @@ html:has(.change-workspace-full) {
 .discussion-segments [data-slot="button"] {
   flex-shrink: 1;
   min-width: 0;
+}
+.discussion-segments
+  :where([data-slot="button"], [data-slot="toggle-group-item"]) {
   height: calc(--spacing(7) - 2px);
   border: 0;
   border-radius: 0;
@@ -3646,16 +3652,20 @@ html:has(.change-workspace-full) {
 .discussion-segments > :not(:first-child) {
   border-inline-start: 1px solid var(--border);
 }
-.discussion-segments [aria-current="page"] {
+.discussion-segments :is([aria-current="page"], [data-state="on"]) {
   background: var(--secondary);
   font-weight: 600;
 }
 @media (hover: hover) {
-  .discussion-segments [data-slot="button"]:hover:not(:disabled) {
+  .discussion-segments
+    :is([data-slot="button"], [data-slot="toggle-group-item"]):hover:not(
+      :disabled
+    ) {
     background: var(--accent);
   }
 }
-.discussion-segments [data-slot="button"]:focus-visible {
+.discussion-segments
+  :is([data-slot="button"], [data-slot="toggle-group-item"]):focus-visible {
   outline: 2px solid var(--ring);
   outline-offset: -2px;
   box-shadow: none;
@@ -3699,6 +3709,10 @@ body:has([data-discussion-filter]) {
   .discussion-segments [data-slot="button"] {
     min-height: calc(--spacing(11) - 2px);
     padding-inline: --spacing(2);
+  }
+  .discussion-density [data-slot="toggle-group-item"] {
+    min-width: --spacing(11);
+    min-height: calc(--spacing(11) - 2px);
   }
   .discussion-toolbar .discussion-toolbar-selection {
     min-height: --spacing(11);
@@ -3744,10 +3758,10 @@ body:has([data-discussion-filter]) {
   margin: 0;
 }
 .issue-list li {
-  --discussion-title-line: 1.25rem;
+  --discussion-title-line: 1.5rem;
   display: flex;
-  gap: --spacing(2.5);
-  padding: --spacing(2.5) --spacing(4);
+  gap: --spacing(3);
+  padding: --spacing(4.5) --spacing(5);
   border-bottom: 1px solid var(--border);
 }
 .discussion-row-content {
@@ -3755,11 +3769,15 @@ body:has([data-discussion-filter]) {
   min-width: 0;
 }
 .discussion-row-title {
-  font-size: var(--text-sm);
+  font-size: var(--text-base);
   line-height: var(--discussion-title-line);
 }
 .discussion-row-checkbox {
-  margin-block-start: calc((var(--discussion-title-line) - 1rem) / 2);
+  /* The comfortable row needs a small optical lift from the line center. */
+  margin-block-start: min(
+    0.2rem,
+    calc((var(--discussion-title-line) - 1rem) / 2)
+  );
 }
 :where(
   .discussion-toolbar-selection [data-slot="checkbox"],
@@ -3795,10 +3813,127 @@ body:has([data-discussion-filter]) {
 .issue-list .pull-branches code {
   overflow-wrap: anywhere;
 }
+.issue-list[data-density="default"] li {
+  --discussion-title-line: 1.25rem;
+  padding: --spacing(2.5) --spacing(4);
+  gap: --spacing(2.5);
+}
+.issue-list[data-density="default"] .discussion-row-title {
+  font-size: var(--text-sm);
+}
+.issue-list[data-density="default"] p {
+  margin-top: --spacing(1);
+}
+.issue-list[data-density="compact"] li {
+  --discussion-title-line: 1.25rem;
+  padding: --spacing(2) --spacing(3);
+  gap: --spacing(2);
+}
+.issue-list[data-density="compact"] .discussion-row-title {
+  font-size: var(--text-sm);
+}
+.issue-list[data-density="compact"] .discussion-row-content {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  column-gap: --spacing(2);
+  row-gap: --spacing(0.5);
+}
+.issue-list[data-density="compact"] p {
+  margin: 0;
+  line-height: var(--discussion-title-line);
+  min-width: 0;
+  max-width: 100%;
+}
+.issue-list[data-density="compact"] .discussion-labels {
+  margin-left: --spacing(1.5);
+}
+.issue-list[data-density="compact"] .discussion-label {
+  min-height: 18px;
+  line-height: 16px;
+  padding: 0 --spacing(1.5);
+}
+.issue-list[data-density="compact"] .pull-branches code {
+  padding: 0 --spacing(1);
+  line-height: 1.35;
+}
 @container discussion-list (max-width: 40rem) {
-  .issue-list li {
-    padding-inline: --spacing(3);
+  .issue-list[data-density="comfortable"] li {
+    padding: --spacing(3.5);
+  }
+  .issue-list[data-density="default"] li {
+    padding: --spacing(2.5) --spacing(3);
     gap: --spacing(2);
+  }
+}
+@container discussion-list (min-width: 44rem) {
+  .issue-list[data-density="compact"] li {
+    align-items: center;
+    padding: --spacing(1.5) --spacing(4);
+  }
+  .issue-list[data-density="compact"] .discussion-row-checkbox,
+  .issue-list[data-density="compact"] .discussion-row-status {
+    margin-block-start: 0;
+  }
+  .issue-list[data-density="compact"] .assignee-avatars,
+  .issue-list[data-density="compact"] .discussion-comment-count {
+    align-self: center;
+    flex-shrink: 0;
+  }
+  .issue-list[data-density="compact"] .discussion-row-content {
+    flex-wrap: nowrap;
+    align-items: center;
+    gap: --spacing(2.5);
+    overflow: hidden;
+  }
+  .issue-list[data-density="compact"] .discussion-row-title {
+    display: flex;
+    align-items: center;
+    gap: --spacing(1.5);
+    min-width: 10rem;
+    flex: 1 1 auto;
+    overflow: hidden;
+  }
+  .issue-list[data-density="compact"] .issue-link {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .issue-list[data-density="compact"]
+    .discussion-row-title
+    > :not(.issue-link) {
+    flex-shrink: 0;
+    margin-inline-start: 0;
+  }
+  .issue-list[data-density="compact"] .discussion-labels {
+    flex-wrap: nowrap;
+    max-width: 45%;
+    overflow: hidden;
+  }
+  .issue-list[data-density="compact"] .discussion-row-meta {
+    flex-shrink: 0;
+    white-space: nowrap;
+  }
+  .issue-list[data-density="compact"] .discussion-author {
+    display: inline-block;
+    max-width: 12rem;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    vertical-align: bottom;
+  }
+  .issue-list[data-density="compact"] .pull-branches {
+    flex-shrink: 1;
+    min-width: 0;
+    max-width: 16rem;
+    flex-wrap: nowrap;
+    overflow: hidden;
+    white-space: nowrap;
+  }
+  .issue-list[data-density="compact"] .pull-branches code {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
   }
 }
 .issue-list li:last-child {
@@ -3808,7 +3943,7 @@ body:has([data-discussion-filter]) {
   background: var(--muted);
 }
 .issue-list p {
-  margin: --spacing(1) 0 0;
+  margin: --spacing(1.5) 0 0;
   font-size: var(--text-xs);
 }
 .issue-link {

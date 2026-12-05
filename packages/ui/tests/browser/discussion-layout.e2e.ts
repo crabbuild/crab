@@ -173,11 +173,11 @@ test("states and filters share one row on both discussion lists", async ({
     const sort = filters.getByRole("button", { name: "Sort discussions" });
 
     await expect(open).toHaveAttribute("aria-current", "page");
-    await expect(
-      page.getByRole("radiogroup", { name: "List density" }),
-    ).toHaveCount(0);
-    for (const width of [1440, 1024, 768, 640, 500, 430, 390, 320]) {
+    const density = page.getByRole("radiogroup", { name: "List density" });
+    for (const width of [1440, 1024, 768, 767, 640, 500, 430, 390, 320]) {
       await page.setViewportSize({ width, height: 900 });
+      if (width >= 768) await expect(density).toBeVisible();
+      else await expect(density).toHaveCount(0);
       await expect
         .poll(async () => {
           const status = (await closed.boundingBox())!;
@@ -186,13 +186,19 @@ test("states and filters share one row on both discussion lists", async ({
             .first()
             .boundingBox())!;
           const order = (await sort.boundingBox())!;
+          const densityBounds =
+            width >= 768 ? await density.boundingBox() : null;
           const center = (box: { y: number; height: number }) =>
             box.y + box.height / 2;
           return (
             firstFilter.x >= status.x + status.width &&
             Math.abs(center(firstFilter) - center(status)) <= 1 &&
             Math.abs(center(order) - center(status)) <= 1 &&
-            order.x + order.width <= width
+            order.x + order.width <= width &&
+            (!densityBounds ||
+              (densityBounds.x >= order.x + order.width &&
+                densityBounds.x + densityBounds.width <= width &&
+                Math.abs(center(densityBounds) - center(status)) <= 1))
           );
         })
         .toBe(true);
@@ -205,6 +211,34 @@ test("states and filters share one row on both discussion lists", async ({
       page.getByRole("link", { name: "Review navigation", exact: true }),
     ).toBeVisible();
   }
+});
+
+test("list density is adjustable on tablets and persists when the switcher is hidden", async ({
+  page,
+}) => {
+  await fixture(page);
+  await page.setViewportSize({ width: 768, height: 900 });
+  await page.goto("/team/project/issues");
+  const density = page.getByRole("radiogroup", { name: "List density" });
+  const list = page.locator(".issue-list");
+  await expect(list).toHaveAttribute("data-density", "default");
+  await density
+    .getByRole("radio", { name: "Comfortable", exact: true })
+    .click();
+  await expect(list).toHaveAttribute("data-density", "comfortable");
+  await density.getByRole("radio", { name: "Compact", exact: true }).click();
+  await expect(list).toHaveAttribute("data-density", "compact");
+
+  await page.setViewportSize({ width: 767, height: 900 });
+  await expect(density).toHaveCount(0);
+  await page.goto("/team/project/pulls");
+  await expect(density).toHaveCount(0);
+  await expect(list).toHaveAttribute("data-density", "compact");
+
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await expect(
+    density.getByRole("radio", { name: "Compact", exact: true }),
+  ).toHaveAttribute("aria-checked", "true");
 });
 
 test("workspace collapse preserves named icon navigation, focus and reload across issue and PR lists", async ({

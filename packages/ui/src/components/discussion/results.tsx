@@ -1,3 +1,4 @@
+import { useBrowserPreference } from "@/lib/browser-preference";
 import { CircleDotIcon, GitPullRequestIcon } from "lucide-react";
 import {
   Empty,
@@ -33,6 +34,10 @@ export function DiscussionResults({
   csrf: string;
   href?: (filters: Record<string, string | undefined>) => string;
 }) {
+  const [density, setDensity] = useBrowserPreference(
+    "crab-discussion-density",
+    ["default", "comfortable", "compact"] as const,
+  );
   const filters = discussionFilters(url);
   const before = url.searchParams.get("before") ?? undefined;
   const query = url.searchParams.get("q") ?? "";
@@ -93,6 +98,8 @@ export function DiscussionResults({
               view={view}
               data={page.data}
               loading={page.loading}
+              density={density}
+              onDensityChange={setDensity}
               withSelectAll={Boolean(selection)}
               selecting={Boolean(bulk.selected.length || bulk.recovering)}
             />
@@ -102,7 +109,7 @@ export function DiscussionResults({
             {(data) => (
               <>
                 {data.items.length ? (
-                  <ul className="issue-list">
+                  <ul className="issue-list" data-density={density}>
                     {data.items.map((item) => (
                       <DiscussionRow
                         key={`${item.kind}:${item.number}`}

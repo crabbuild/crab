@@ -7,6 +7,9 @@ import {
   EllipsisIcon,
   ListFilterIcon,
   SmileIcon,
+  Rows2Icon,
+  Rows3Icon,
+  Rows4Icon,
   ChevronDownIcon,
   MessageSquareIcon,
   ArrowDownWideNarrowIcon,
@@ -35,6 +38,13 @@ import {
   PopoverTrigger,
 } from "@/components/ui/popover";
 import { navigate, type Repository, type RepositoryLabel } from "@/lib/api";
+import { useMediaQuery } from "@/lib/media-query";
+import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
+import {
+  Tooltip,
+  TooltipContent,
+  TooltipTrigger,
+} from "@/components/ui/tooltip";
 import { DiscussionFilter, type ConversationOptions } from "./filter";
 
 export type ListLabel = Pick<RepositoryLabel, "id" | "name" | "color">;
@@ -104,12 +114,22 @@ export function discussionFilters(url: URL) {
   };
 }
 
+export type DiscussionDensity = "default" | "comfortable" | "compact";
+
+const densityOptions = [
+  { value: "comfortable", label: "Comfortable", Icon: Rows2Icon },
+  { value: "default", label: "Default", Icon: Rows3Icon },
+  { value: "compact", label: "Compact", Icon: Rows4Icon },
+] as const;
+
 export function DiscussionListControls({
   repo,
   url,
   view,
   data,
   loading,
+  density,
+  onDensityChange,
   withSelectAll,
   selecting,
   href,
@@ -122,11 +142,14 @@ export function DiscussionListControls({
     "counts" | "navigation" | "matching" | "lock_filter"
   >;
   loading: boolean;
+  density: DiscussionDensity;
+  onDensityChange: (density: DiscussionDensity) => void;
   withSelectAll: boolean;
   selecting: boolean;
   href: (filters: Record<string, string | undefined>) => string;
 }) {
   const filters = discussionFilters(url);
+  const showDensity = useMediaQuery("(min-width: 768px)");
   const [sortOpen, setSortOpen] = useState(false);
   const toolbar = useRef<HTMLDivElement>(null);
   const [layout, setLayout] = useState<"full" | "overflow" | "compact">("full");
@@ -137,8 +160,9 @@ export function DiscussionListControls({
     const update = () => {
       const width = element.clientWidth;
       if (!width) return;
-      // Keep the state links beside the four icon buttons when space permits.
-      const iconRowWidth = 344 + (withSelectAll ? 36 : 0);
+      // The tablet density group adds three touch targets and a gap.
+      const iconRowWidth =
+        344 + (withSelectAll ? 36 : 0) + (showDensity ? 140 : 0);
       setLayout(
         width < iconRowWidth
           ? "compact"
@@ -151,7 +175,7 @@ export function DiscussionListControls({
     observer.observe(element);
     update();
     return () => observer.disconnect();
-  }, [view, withSelectAll]);
+  }, [view, withSelectAll, showDensity]);
   const navigation = data?.navigation;
   const lock = data?.lock_filter;
   const [supportsConversationFilter, setSupportsConversationFilter] =
@@ -402,6 +426,36 @@ export function DiscussionListControls({
             )}
           </DropdownMenu>
         </div>
+        {showDensity && (
+          <ToggleGroup
+            className="discussion-segments discussion-density"
+            type="single"
+            size="sm"
+            spacing={0}
+            aria-label="List density"
+            value={density}
+            onValueChange={(value) => {
+              const option = densityOptions.find(
+                (entry) => entry.value === value,
+              );
+              if (option) onDensityChange(option.value);
+            }}
+          >
+            {densityOptions.map(({ value, label, Icon }) => (
+              <Tooltip key={value}>
+                <TooltipTrigger asChild>
+                  {/* Keep tooltip state on the wrapper so it cannot replace the toggle state. */}
+                  <span className="inline-flex">
+                    <ToggleGroupItem value={value} aria-label={label}>
+                      <Icon />
+                    </ToggleGroupItem>
+                  </span>
+                </TooltipTrigger>
+                <TooltipContent>{label}</TooltipContent>
+              </Tooltip>
+            ))}
+          </ToggleGroup>
+        )}
       </div>
       {cannotChangeState && (
         <p role="status" className="muted mt-1 text-xs">

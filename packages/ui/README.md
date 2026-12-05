@@ -517,7 +517,9 @@ to browse available qualifiers without replacing the current query. Choose a
 qualifier to see matching values from the server. Use the arrow keys to move
 through suggestions and Enter or Tab to insert the highlighted choice. The
 toolbar places **Open**, **Closed**, filters, and sort on one row. On narrow
-lists, open **More filters** for the additional pickers.
+lists, open **More filters** for the additional pickers. Screens at least 768px
+wide show the list density switcher. Both lists use your saved density at any
+screen width.
 
 Use the primitive APIs directly: buttons contain icons with `data-icon`, inputs
 with addons use `InputGroup`, menus compose their groups/items, and forms use
