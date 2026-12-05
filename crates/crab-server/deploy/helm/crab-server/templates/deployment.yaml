@@ -215,4 +215,4 @@ spec:
                       path: peer/ca.crt
         - name: scratch
           emptyDir:
-            sizeLimit: {{ .Values.scratch.sizeBytes | quote }}
+            sizeLimit: {{ .Values.scratch.sizeBytes | int64 | quote }}
