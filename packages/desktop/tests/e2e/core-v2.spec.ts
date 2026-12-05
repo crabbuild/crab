@@ -552,7 +552,8 @@ for (const deletion of ["before-launch", "after-launch"] as const) {
   test(`terminal recovers when an idle daemon's bundle is removed ${deletion}`, async () => {
     test.skip(process.platform !== "darwin", "macOS node-pty spawns through an on-disk helper");
     test.setTimeout(120_000);
-    const executablePath = packagedExecutable();
+    // Electron resolves the bundle path before deriving the daemon's runtime key.
+    const executablePath = realpathSync(packagedExecutable());
     const root = realpathSync(mkdtempSync(path.join(process.env.CARGO_TARGET_DIR ?? tmpdir(), "terminal-runtime-recovery-")));
     const home = path.join(root, "home");
     const repository = path.join(root, "repository");
