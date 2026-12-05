@@ -26,14 +26,17 @@ use crate::{
 
 mod convert;
 mod db;
+mod profile;
+pub(super) use profile::read as read_profile;
 
 const SOURCE_BYTES: u64 = 384 * 1024 * 1024;
 const INDEX_BYTES: u64 = 512 * 1024 * 1024;
 const PARQUET_BYTES: u64 = 384 * 1024 * 1024;
+const PROFILE_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_QUEUE: usize = 128;
 const PART_BYTES: usize = 8 * 1024 * 1024;
 const RECEIPT_BYTES: u64 = 4096;
-const PREFIX: &str = "v2/derived/dataset-index-v1";
+const PREFIX: &str = "v2/derived/dataset-index-v2";
 
 #[derive(Clone, Copy)]
 pub(super) enum Format {
@@ -130,6 +133,7 @@ enum Receipt {
     Ready {
         rows: u64,
         index: Artifact,
+        profile: Artifact,
         parquet: Option<Artifact>,
     },
     Failed {
@@ -591,7 +595,7 @@ async fn stage(
     let staging = Arc::new(
         server
             .local_staging
-            .create(size + INDEX_BYTES + generated, cancel)
+            .create(size + INDEX_BYTES + PROFILE_BYTES + generated, cancel)
             .await
             .map_err(Error::from)?,
     );
@@ -629,6 +633,8 @@ async fn build(
                 Ok(rows) => {
                     let index =
                         upload(repo, key, &staging, "rows.sqlite", INDEX_BYTES, cancel).await?;
+                    let profile =
+                        upload(repo, key, &staging, "profile.json", PROFILE_BYTES, cancel).await?;
                     let parquet = if matches!(format, Format::Parquet) {
                         None
                     } else {
@@ -647,6 +653,7 @@ async fn build(
                     Ok(Receipt::Ready {
                         rows,
                         index,
+                        profile,
                         parquet,
                     })
                 }
@@ -674,7 +681,7 @@ async fn build(
         return Err(Error::Cancelled.into());
     }
     // The descriptor is the visibility boundary. A reader can only open a
-    // digest-addressed database and export after both uploads have completed.
+    // digest-addressed artifacts after the entire split has finished uploading.
     publish(repo, key, &receipt).await?;
     Ok(())
 }

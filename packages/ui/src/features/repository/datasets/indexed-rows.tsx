@@ -26,6 +26,7 @@ import {
 import { lazy, Suspense, useId, useMemo, useState } from "react";
 import { displayCell } from "../files/previews/model";
 import type { ChartSelection, DatasetRow } from "./chart-data";
+import type { FilterSeed } from "./model";
 
 const DatasetCharts = lazy(() => import("./charts"));
 
@@ -78,12 +79,14 @@ const OPERATORS = [
 function FilterForm({
   columns,
   onApply,
+  seed,
 }: {
   columns: string[];
   onApply: (selection: Selection) => void;
+  seed?: FilterSeed;
 }) {
   const list = useId();
-  const [kind, setKind] = useState("text");
+  const [kind, setKind] = useState<string>(seed?.kind ?? "text");
   const [op, setOp] = useState("eq");
   const [error, setError] = useState("");
   const scalar = kind === "boolean" || kind === "null";
@@ -121,6 +124,7 @@ function FilterForm({
           required
           maxLength={256}
           placeholder="Column name"
+          defaultValue={seed?.column}
         />
         <datalist id={list}>
           {columns.map((column) => (
@@ -279,12 +283,14 @@ function RowsTable({
   );
 }
 
-function Preparing({
+export function IndexPreparing({
   onRetry,
   needsSignIn = false,
+  profile = false,
 }: {
   onRetry: () => void;
   needsSignIn?: boolean;
+  profile?: boolean;
 }) {
   return (
     <div className="space-y-3 rounded-lg border p-4">
@@ -292,12 +298,16 @@ function Preparing({
         <p className="font-medium">
           {needsSignIn
             ? "This revision has no published index yet"
-            : "Preparing rows for this split"}
+            : profile
+              ? "Preparing this split profile"
+              : "Preparing rows for this split"}
         </p>
         <p className="mt-1 text-sm text-muted-foreground">
           {needsSignIn
             ? "Sign in to queue indexing for this revision, or open the SQL workbench."
-            : "Rows, search, and filters will appear when the index is ready. You can open the SQL workbench in the meantime."}
+            : profile
+              ? "Column summaries will appear once indexing is complete."
+              : "Rows, search, and filters will appear when the index is ready. You can open the SQL workbench in the meantime."}
         </p>
       </div>
       <Button size="sm" variant="outline" onClick={onRetry}>
@@ -313,12 +323,13 @@ function RowBrowser({
   config,
   split,
   index,
-}: Address & { index: Extract<Index, { state: "ready" }> }) {
+  seed,
+}: Address & { index: Extract<Index, { state: "ready" }>; seed?: FilterSeed }) {
   const [selection, setSelection] = useState<Selection>({ action: "rows" });
   const [offsets, setOffsets] = useState(FIRST_PAGE);
   const [query, setQuery] = useState("");
   const [searchError, setSearchError] = useState("");
-  const [filterOpen, setFilterOpen] = useState(false);
+  const [filterOpen, setFilterOpen] = useState(!!seed);
   const [view, setView] = useState<"table" | "charts">("table");
   const [chart, setChart] = useState<ChartSelection>({});
   const searchHelp = useId();
@@ -477,6 +488,7 @@ function RowBrowser({
       <div id={filterControls} hidden={!filterOpen}>
         <FilterForm
           columns={visibleColumns}
+          seed={seed}
           onApply={(next) => {
             setQuery("");
             setSearchError("");
@@ -542,7 +554,7 @@ function RowBrowser({
               )}
             </>
           ) : data && "state" in data ? (
-            <Preparing onRetry={state.retry} />
+            <IndexPreparing onRetry={state.retry} />
           ) : (
             <p className="notice error" role="alert">
               The row response changed revisions. Try the request again.
@@ -595,7 +607,8 @@ export function IndexedRows({
   config,
   split,
   needsSignIn,
-}: Address & { needsSignIn: boolean }) {
+  seed,
+}: Address & { needsSignIn: boolean; seed?: FilterSeed }) {
   const state = useRequest<Index>(
     endpoint(repo, "datasets/index", { rev, config, split }),
     repo.id,
@@ -614,7 +627,7 @@ export function IndexedRows({
     <Result state={state} timingLabel="Dataset index">
       {(index) =>
         index.state === "pending" ? (
-          <Preparing onRetry={state.retry} needsSignIn={needsSignIn} />
+          <IndexPreparing onRetry={state.retry} needsSignIn={needsSignIn} />
         ) : index.commit === rev ? (
           <RowBrowser
             repo={repo}
@@ -622,6 +635,7 @@ export function IndexedRows({
             config={config}
             split={split}
             index={index}
+            seed={seed}
           />
         ) : (
           <p className="notice error" role="alert">

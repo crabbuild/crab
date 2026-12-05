@@ -202,6 +202,93 @@ function Plot({ spec, label }: { spec: TopLevelSpec; label: string }) {
   );
 }
 
+function ChartDisplay({
+  plot,
+  points,
+  label,
+}: {
+  plot: ReturnType<typeof buildPlot>;
+  points: PlotPoint[];
+  label: string;
+}) {
+  return (
+    <>
+      <div className="px-3 py-3">
+        <Plot spec={plot.spec} label={label} />
+      </div>
+      <details className="border-t">
+        <summary className="cursor-pointer px-3 py-2 text-sm font-medium">
+          Chart data
+        </summary>
+        <div
+          className="data-grid-scroll"
+          role="region"
+          aria-label="Chart values"
+          tabIndex={0}
+        >
+          <table className="data-grid">
+            <caption className="sr-only">{label} values</caption>
+            <thead>
+              <tr>
+                {plot.fields.map(({ key, label: name }) => (
+                  <th key={key} scope="col">
+                    {name}
+                  </th>
+                ))}
+              </tr>
+            </thead>
+            <tbody>
+              {points.map((point, index) => (
+                <tr key={index}>
+                  {plot.fields.map(({ key }) => (
+                    <td key={key}>{point[key]}</td>
+                  ))}
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      </details>
+    </>
+  );
+}
+
+export function ProfileHistogram({
+  name,
+  distribution,
+  count,
+}: {
+  name: string;
+  distribution: {
+    min: string;
+    max: string;
+    bins: { lower: number; upper: number; count: number }[];
+  };
+  count: number;
+}) {
+  const { points, plot } = useMemo(() => {
+    const points = distribution.bins.map(({ lower, upper, count: size }) =>
+      lower === upper
+        ? {
+            label:
+              distribution.min === distribution.max
+                ? distribution.min
+                : `${distribution.min}–${distribution.max}`,
+            count: size,
+          }
+        : { start: lower, end: upper, count: size },
+    );
+    return { points, plot: buildPlot("distribution", points, name, "", count) };
+  }, [distribution, name, count]);
+  return (
+    <ChartDisplay
+      plot={plot}
+      points={points}
+      label={`Whole-split histogram for ${name}`}
+    />
+  );
+}
+
 function ColumnPicker({
   label,
   options,
@@ -321,47 +408,11 @@ export default function DatasetCharts({
         </p>
       </div>
       {plot ? (
-        <>
-          <div className="px-3 py-3">
-            <Plot
-              spec={plot.spec}
-              label={`${label} for dataset page ${page}`}
-            />
-          </div>
-          <details className="border-t">
-            <summary className="cursor-pointer px-3 py-2 text-sm font-medium">
-              Chart data
-            </summary>
-            <div
-              className="data-grid-scroll"
-              role="region"
-              aria-label="Chart values"
-              tabIndex={0}
-            >
-              <table className="data-grid">
-                <caption className="sr-only">{label} values</caption>
-                <thead>
-                  <tr>
-                    {plot.fields.map(({ key, label: name }) => (
-                      <th key={key} scope="col">
-                        {name}
-                      </th>
-                    ))}
-                  </tr>
-                </thead>
-                <tbody>
-                  {points.map((point, index) => (
-                    <tr key={index}>
-                      {plot.fields.map(({ key }) => (
-                        <td key={key}>{point[key]}</td>
-                      ))}
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          </details>
-        </>
+        <ChartDisplay
+          plot={plot}
+          points={points}
+          label={`${label} for dataset page ${page}`}
+        />
       ) : (
         <p className="px-3 py-8 text-sm text-muted-foreground" role="status">
           {mode === "categories"

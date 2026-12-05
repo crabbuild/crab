@@ -175,6 +175,22 @@ async fn discovery_and_viewer_share_repository_grants_and_pinned_shard_order() {
         .await
         .unwrap();
 
+    let profile = h.json(&format!("{root}/profile?{train}"), &alice).await;
+    assert_eq!(profile["commit"], commit);
+    assert_eq!(profile["rows"], 4);
+    let id = &profile["columns"][0];
+    assert_eq!(id["name"], "id");
+    assert_eq!(id["numeric"]["min"], "1");
+    assert_eq!(id["numeric"]["max"], "4");
+    assert_eq!(
+        id["numeric"]["bins"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|bin| bin["count"].as_u64().unwrap())
+            .sum::<u64>(),
+        4
+    );
     let first = h
         .json(&format!("{root}/rows?{train}&offset=1&length=2"), &alice)
         .await;
@@ -245,16 +261,18 @@ async fn discovery_and_viewer_share_repository_grants_and_pinned_shard_order() {
             .iter()
             .all(|item| item["name"] != "private")
     );
-    assert_eq!(
-        h.http
-            .get(format!("{}{root}/rows?{train}", h.origin))
-            .header("cookie", &bob)
-            .send()
-            .await
-            .unwrap()
-            .status(),
-        reqwest::StatusCode::NOT_FOUND,
-    );
+    for route in ["rows", "profile"] {
+        assert_eq!(
+            h.http
+                .get(format!("{}{root}/{route}?{train}", h.origin))
+                .header("cookie", &bob)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            reqwest::StatusCode::NOT_FOUND,
+        );
+    }
     h.close().await;
     worker.await.unwrap().unwrap();
 }
@@ -271,7 +289,7 @@ async fn background_conversion_publishes_parquet_and_serves_indexed_rows() {
         (super::MANIFEST, 0o100644, br#"{"version":1,"configurations":[{"name":"default","splits":[
             {"name":"train","files":["reviews.jsonl"]},{"name":"labels","files":["labels.csv"]}
         ]}]}"#),
-        ("reviews.jsonl", 0o100644, b"{\"id\":1,\"review\":\"Early CAF\xc3\x89\",\"tags\":[1,2]}\n{\"id\":3,\"review\":\"Later review\"}\n"),
+        ("reviews.jsonl", 0o100644, b"{\"id\":1,\"review\":\"Early CAF\xc3\x89\",\"tags\":[1,2],\"serial\":9007199254740992}\n{\"id\":3,\"review\":\"Later review\",\"serial\":9007199254740993}\n"),
         ("labels.csv", 0o100644, b"id,label\n1,\"approved, verified\"\n"),
     ]);
     let commit = publish_history(
@@ -289,6 +307,21 @@ async fn background_conversion_publishes_parquet_and_serves_indexed_rows() {
         ready(&h, root, &query, &alice).await["converted_parquet"],
         true
     );
+    let profile = h.json(&format!("{root}/profile?{query}"), &alice).await;
+    let tags = &profile["columns"][3];
+    assert_eq!(tags["name"], "tags");
+    assert_eq!(tags["absent"], 1);
+    assert_eq!(tags["nulls"], 0);
+    assert_eq!(tags["types"]["array"], 1);
+    let serial = &profile["columns"][2]["numeric"];
+    assert_eq!(serial["min"], "9007199254740992");
+    assert_eq!(serial["max"], "9007199254740993");
+    assert_eq!(serial["bins"][0]["count"], 2);
+    let review = &profile["columns"][1];
+    assert_eq!(
+        review["categories"],
+        json!([{"value":"Early CAFÉ","count":1},{"value":"Later review","count":1}])
+    );
     let filter = h
         .json(
             &format!("{root}/filter?{query}&column=id&op=ge&value=2"),
@@ -297,7 +330,7 @@ async fn background_conversion_publishes_parquet_and_serves_indexed_rows() {
         .await;
     assert_eq!(
         filter["rows"],
-        json!([{"row_idx":1,"row":{"id":3,"review":"Later review"}}])
+        json!([{"row_idx":1,"row":{"id":3,"review":"Later review","serial":9007199254740993u64}}])
     );
     let search = h
         .json(&format!("{root}/search?{query}&query=CAF%C3%89"), &alice)
