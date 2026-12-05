@@ -432,7 +432,9 @@ test("a transferred creation replay retains incomplete settings without applying
   await expect(page.getByRole("alert")).toContainText(
     "The issue was transferred",
   );
-  await page.getByText(/Saved discussion drafts and submissions/).click();
+  await page
+    .getByRole("button", { name: /Saved discussion drafts and submissions/ })
+    .click();
   await expect(
     page.getByRole("link", { name: "Export saved discussion", exact: true }),
   ).toHaveAttribute("href", /Release%20planning/);

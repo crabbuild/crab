@@ -21,7 +21,6 @@ import {
   ReleaseRecoveryProvider,
   ReleaseRecovery,
 } from "@/features/releases/recovery";
-import { DiscussionRecovery } from "@/components/discussion/create/recovery";
 import { TeamDraftRecovery } from "@/features/organizations/teams/draft-recovery";
 import { ProjectDraftRecovery } from "@/features/projects/draft-recovery";
 import { ProjectCommandsProvider } from "@/features/projects/commands";
@@ -615,7 +614,6 @@ export function App() {
                             []
                           }
                         />
-                        <DiscussionRecovery csrf={session.data?.csrf ?? ""} />
                         <TeamDraftRecovery
                           key={`team-drafts:${teamAccount}`}
                           account={teamAccount}

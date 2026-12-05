@@ -250,7 +250,6 @@ export function NewPull({
       ) : (
         <Link href={repoHref(repo, { view: "pulls" })}>← Back to pulls</Link>
       )}
-      <CreationRecoveryNotice recovery={creation} />
       {comparisonChanged && !creation.locked && (
         <div className="notice" role="status">
           <p>
@@ -302,6 +301,7 @@ export function NewPull({
           </p>
         )}
       </div>
+      <CreationRecoveryNotice recovery={creation} />
       {attempt ? (
         <div className="grid gap-3 rounded-lg border bg-muted/30 px-4 py-3 text-sm">
           <div

@@ -189,7 +189,9 @@ test("global recovery keeps original repository identity after access loss and r
     },
   );
   await page.reload();
-  await page.getByText(/Saved discussion drafts and submissions/).click();
+  await page
+    .getByRole("button", { name: /Saved discussion drafts and submissions/ })
+    .click();
   await expect(
     page.getByRole("link", { name: "Export saved discussion", exact: true }),
   ).toBeVisible();
@@ -272,7 +274,9 @@ test("an old account's delayed unauthorized reply does not expire the newly acti
     page.getByRole("textbox", { name: "Title", exact: true }),
   ).toBeEditable();
   await expect(
-    page.getByText(/Saved discussion drafts and submissions/),
+    page.getByRole("button", {
+      name: /Saved discussion drafts and submissions/,
+    }),
   ).toHaveCount(0);
 });
 
@@ -438,7 +442,9 @@ test("a fork-origin draft reopens the exact initial fork comparison from global 
     .getByRole("textbox", { name: "Description", exact: true })
     .fill("Fork source remains captured");
   await page.goto("/-/repositories");
-  await page.getByText(/Saved discussion drafts and submissions/).click();
+  await page
+    .getByRole("button", { name: /Saved discussion drafts and submissions/ })
+    .click();
   await expect(
     page.getByRole("link", { name: "Open saved draft", exact: true }),
   ).toHaveAttribute(
@@ -645,7 +651,9 @@ test("global recovery exports an empty malformed record without deleting it", as
     "crab.discussions.creation.v1:local:00000000-0000-4000-8000-000000000099:issues";
   await page.addInitScript((key) => sessionStorage.setItem(key, ""), key);
   await page.goto("/-/repositories");
-  await page.getByText(/Saved discussion drafts and submissions/).click();
+  await page
+    .getByRole("button", { name: /Saved discussion drafts and submissions/ })
+    .click();
   await expect(
     page.getByRole("link", { name: "Export saved discussion", exact: true }),
   ).toHaveAttribute("href", "data:application/json;charset=utf-8,");

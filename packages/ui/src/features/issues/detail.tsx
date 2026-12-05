@@ -269,35 +269,42 @@ export function IssueDetail({
               repo={repo}
               csrf={csrf}
               issue={number}
+              blocked={current.blocked}
               onChanged={() => {
                 setMetadataEpoch((value) => value + 1);
                 resource.retry();
               }}
             />
           )}
-          {!repo.public_read_only && (
-            <PinIssue
-              repo={repo}
-              csrf={csrf}
-              number={number}
-              onChanged={() => {
-                // Pinning changes the conversation, not the issue record. A source
-                // refresh would activate unrelated close/reopen focus recovery.
-                setMetadataEpoch((value) => value + 1);
-              }}
-            />
-          )}
-          {current.can_transfer && !repo.archived && (
-            <section className="metadata-section">
-              <IssueMove
-                repo={repo}
-                csrf={csrf}
-                issue={current}
-                onAccepted={() => {
-                  setIssue(undefined);
-                  resource.retry();
-                }}
-              />
+          {(!repo.public_read_only ||
+            (current.can_transfer && !repo.archived)) && (
+            <section
+              className="metadata-section pull-sidebar-actions"
+              aria-label="Issue actions"
+            >
+              {!repo.public_read_only && (
+                <PinIssue
+                  repo={repo}
+                  csrf={csrf}
+                  number={number}
+                  onChanged={() => {
+                    // Pinning changes the conversation, not the issue record. A source
+                    // refresh would activate unrelated close/reopen focus recovery.
+                    setMetadataEpoch((value) => value + 1);
+                  }}
+                />
+              )}
+              {current.can_transfer && !repo.archived && (
+                <IssueMove
+                  repo={repo}
+                  csrf={csrf}
+                  issue={current}
+                  onAccepted={() => {
+                    setIssue(undefined);
+                    resource.retry();
+                  }}
+                />
+              )}
             </section>
           )}
         </DiscussionMetadata>

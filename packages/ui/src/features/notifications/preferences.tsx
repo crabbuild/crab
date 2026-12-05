@@ -1,6 +1,6 @@
 import { FieldSelect } from "@/components/ui/field-select";
-import { BellIcon } from "lucide-react";
-import { useId, useState } from "react";
+import { BellIcon, SettingsIcon } from "lucide-react";
+import { useEffect, useId, useState, type ReactNode } from "react";
 import { useMutation } from "@/components/discussion/mutations";
 import { Result } from "@/components/request/result";
 import { Button } from "@/components/ui/button";
@@ -91,18 +91,46 @@ export function DiscussionWatch({
   csrf: string;
   subject: string;
 }) {
+  const [savedMode, setSavedMode] = useState<DiscussionPreference["mode"]>();
+  useEffect(() => {
+    setSavedMode(undefined);
+  }, [subject]);
+  const title = subject.startsWith("issues/")
+    ? "Issue notifications"
+    : "Pull request notifications";
   return (
     <section className="metadata-section">
       <header>
-        <strong className="inline-flex items-center gap-2">
-          <BellIcon
-            className="size-4 shrink-0 text-muted-foreground"
-            aria-hidden="true"
-          />
-          Notifications
-        </strong>
+        <NotificationPreference<DiscussionPreference["mode"]>
+          key={subject}
+          repo={repo}
+          csrf={csrf}
+          path={endpoint(repo, `${subject}/subscription`)}
+          modes={discussionModes}
+          label="Notification settings"
+          onSaved={(updated) => setSavedMode(updated.mode)}
+          title={title}
+          description="You follow future activity when you participate, receive a mention, or are assigned. Repository mute still applies."
+          trigger={
+            <Button
+              variant="ghost"
+              size="lg"
+              className="w-full justify-between"
+              aria-label="Notification settings"
+            >
+              <span className="inline-flex items-center gap-2">
+                <BellIcon
+                  className="text-muted-foreground"
+                  aria-hidden="true"
+                />
+                Notifications
+              </span>
+              <SettingsIcon data-icon="inline-end" />
+            </Button>
+          }
+        />
       </header>
-      <DiscussionWatchButton repo={repo} csrf={csrf} subject={subject} />
+      {savedMode && <p className="muted">{discussionModeLabel(savedMode)}</p>}
     </section>
   );
 }
@@ -149,6 +177,7 @@ function NotificationPreference<Mode extends string>({
   description,
   onSaved,
   triggerLabel,
+  trigger,
 }: {
   repo: Address;
   csrf: string;
@@ -160,6 +189,7 @@ function NotificationPreference<Mode extends string>({
   description: string;
   onSaved?: (updated: Preference<Mode>) => void;
   triggerLabel?: string;
+  trigger?: ReactNode;
 }) {
   const modeId = useId();
   const [open, setOpen] = useState(false);
@@ -180,15 +210,17 @@ function NotificationPreference<Mode extends string>({
   return (
     <Dialog open={open} onOpenChange={close}>
       <DialogTrigger asChild>
-        <Button
-          variant="outline"
-          size="sm"
-          className="shrink-0"
-          aria-label={triggerLabel}
-        >
-          <BellIcon data-icon="inline-start" />
-          {label}
-        </Button>
+        {trigger ?? (
+          <Button
+            variant="outline"
+            size="sm"
+            className="shrink-0"
+            aria-label={triggerLabel}
+          >
+            <BellIcon data-icon="inline-start" />
+            {label}
+          </Button>
+        )}
       </DialogTrigger>
       <DialogContent>
         <DialogHeader>

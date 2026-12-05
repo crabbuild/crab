@@ -54,7 +54,7 @@ export function CreationForm({
     <div className="flex flex-wrap items-center gap-2">{children}</div>
   );
   return (
-    <form onSubmit={onSubmit} className="mt-6" aria-label="Create discussion">
+    <form onSubmit={onSubmit} className="my-6" aria-label="Create discussion">
       {recovering && (
         <Alert className="mb-4 bg-muted/30">
           <AlertIcon aria-hidden="true" />

@@ -62,6 +62,7 @@ import {
   TooltipTrigger,
 } from "@/components/ui/tooltip";
 import { NewIssueDialog, NewProjectDialog } from "@/app/create-new-dialogs";
+import { DiscussionRecovery } from "@/components/discussion/create/recovery";
 import { signInHref } from "@/features/auth/sign-in";
 import { NotificationLink } from "@/features/notifications";
 import { navigate, useRequest, type Repository } from "@/lib/api";
@@ -250,7 +251,7 @@ export function GlobalHeader({
   return (
     <>
       <header className="global-header">
-        <div className="flex min-w-0 items-center gap-2.5">
+        <div className="flex min-w-0 flex-1 items-center gap-2 sm:gap-2.5">
           {authenticated && (
             <Button
               type="button"
@@ -273,39 +274,56 @@ export function GlobalHeader({
           </Link>
           {repo ? (
             <div className="global-repository">
-              <RepoIcon size={16} />
-              <h1 className="wrap-anywhere">
-                {repositoryOrganization ? (
-                  <>
-                    <Link
-                      href={organizationHref(
-                        repositoryOrganization,
-                        "?tab=repositories",
-                      )}
-                    >
-                      <bdi>{repositoryOrganization.name}</bdi>
-                    </Link>{" "}
-                    <span aria-hidden="true">/</span>{" "}
-                    <Link href={repoHref(repo)}>
-                      <strong>{repo.name}</strong>
-                    </Link>
-                  </>
-                ) : (
-                  <Link href={repoHref(repo)}>
+              <RepoIcon
+                size={16}
+                className="hidden shrink-0 sm:inline-block"
+                aria-hidden="true"
+              />
+              {repositoryOrganization ? (
+                <h1 className="flex min-w-0 items-center gap-1 overflow-hidden">
+                  <Link
+                    className="truncate"
+                    href={organizationHref(
+                      repositoryOrganization,
+                      "?tab=repositories",
+                    )}
+                  >
+                    <bdi>{repositoryOrganization.name}</bdi>
+                  </Link>{" "}
+                  <span className="shrink-0" aria-hidden="true">
+                    /
+                  </span>{" "}
+                  <Link className="truncate" href={repoHref(repo)}>
+                    <strong>{repo.name}</strong>
+                  </Link>
+                </h1>
+              ) : (
+                <h1 className="min-w-0 flex-1">
+                  <Link className="block truncate" href={repoHref(repo)}>
                     {repo.owner} <span aria-hidden="true">/</span>{" "}
                     <strong>{repo.name}</strong>
                   </Link>
-                )}
-              </h1>
-              {repo.archived && <Badge variant="outline">Archived</Badge>}
-              {repo.is_template && <Badge variant="outline">Template</Badge>}
+                </h1>
+              )}
+              {repo.archived && (
+                <Badge variant="outline" className="hidden sm:inline-flex">
+                  Archived
+                </Badge>
+              )}
+              {repo.is_template && (
+                <Badge variant="outline" className="hidden sm:inline-flex">
+                  Template
+                </Badge>
+              )}
               {repo.visibility === "public" && (
-                <Badge variant="outline">Public</Badge>
+                <Badge variant="outline" className="hidden sm:inline-flex">
+                  Public
+                </Badge>
               )}
             </div>
           ) : (
             <Link
-              className="global-catalog-link text-sm font-semibold text-foreground hover:no-underline"
+              className="global-catalog-link truncate text-sm font-semibold text-foreground hover:no-underline"
               href={contextHref}
             >
               {contextLabel}
@@ -361,7 +379,7 @@ export function GlobalHeader({
                   size="sm"
                   aria-label="Create new"
                   title="Create new…"
-                  className="h-8 gap-0.5 bg-background/60 px-2 text-muted-foreground hover:text-foreground"
+                  className="h-7 gap-0.5 bg-background/60 px-1.5 text-muted-foreground hover:text-foreground sm:h-8 sm:px-2"
                 >
                   <PlusIcon size={14} aria-hidden="true" />
                   <TriangleDownIcon size={14} aria-hidden="true" />
@@ -515,6 +533,8 @@ export function GlobalHeader({
             </>
           )}
 
+          <DiscussionRecovery csrf={session.csrf ?? ""} />
+
           {session.user && <NotificationLink current={notificationsActive} />}
 
           {authenticated && (
@@ -523,7 +543,7 @@ export function GlobalHeader({
                 <Button
                   variant="ghost"
                   size="icon-sm"
-                  className="size-9 overflow-hidden rounded-full border border-border p-0 hover:ring-2 hover:ring-ring/25"
+                  className="size-8 overflow-hidden rounded-full border border-border p-0 hover:ring-2 hover:ring-ring/25 sm:size-9"
                   aria-label={signingOut ? "Signing out…" : "Open user menu"}
                   title={userName}
                   disabled={signingOut}

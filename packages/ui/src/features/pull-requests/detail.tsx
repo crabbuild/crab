@@ -427,14 +427,16 @@ export function PullDetail({
                       <code>{branch(data.head_ref)}</code>
                     )}{" "}
                     into <code>{branch(data.base_ref)}</code>
-                    {data.head_ref && (
-                      <span className="ms-2 inline-flex items-center gap-1 text-xs">
-                        <GitCommitIcon aria-hidden="true" />
-                        <code title={data.head_oid}>
-                          {short(data.head_oid)}
-                        </code>
-                      </span>
-                    )}
+                  </span>
+                )}
+                {!data.merge && data.head_ref && (
+                  <span className="inline-flex items-center gap-1 text-xs">
+                    <GitCommitIcon
+                      size={14}
+                      className="shrink-0"
+                      aria-hidden="true"
+                    />
+                    <code title={data.head_oid}>{short(data.head_oid)}</code>
                   </span>
                 )}
                 {data.head_ref && (

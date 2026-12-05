@@ -87,26 +87,25 @@ test("a dependency retries a lost reply and can be removed from the opposite iss
 
   await page.setViewportSize({ width: 390, height: 844 });
   await page.goto("/team/project/issues/1");
-  await page.getByText("Issue dependencies", { exact: true }).click();
+  await page.getByRole("button", { name: "Issue dependencies" }).click();
   const blocked = page.getByRole("region", { name: "Blocked by", exact: true });
   await blocked.getByRole("button", { name: "Add blocker" }).click();
-  const chooser = page.getByRole("dialog", { name: "Add blocker" });
   await expect(
-    chooser.getByRole("button", { name: /Release the app/ }),
+    blocked.getByRole("button", { name: /Release the app/ }),
   ).toHaveCount(0);
-  await chooser.getByRole("button", { name: /Approve release notes/ }).click();
+  await blocked.getByRole("button", { name: /Approve release notes/ }).click();
   await expectNoAccessibilityViolations(page);
-  const submit = chooser.getByRole("button", { name: "Add dependency" });
+  const submit = blocked.getByRole("button", { name: "Add dependency" });
   await submit.click();
-  await expect(chooser.getByRole("alert")).toContainText("Reply lost");
+  await expect(blocked.getByRole("alert")).toContainText("Reply lost");
   await submit.click();
-  await expect(chooser).toBeHidden();
+  await expect(submit).toBeHidden();
   const blocker = blocked.getByRole("link", {
     name: "#2 Approve release notes",
   });
   await blocker.click();
   await expect(page).toHaveURL(/\/issues\/2$/);
-  await page.getByText("Issue dependencies", { exact: true }).click();
+  await page.getByRole("button", { name: "Issue dependencies" }).click();
   const blocking = page.getByRole("region", { name: "Blocking", exact: true });
   await blocking.getByRole("button", { name: "Remove dependency #1" }).click();
   await expect(blocking.getByText("No issues.")).toBeVisible();
