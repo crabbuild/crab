@@ -346,6 +346,11 @@ plot, category count, or missing-values chart. Charts use the current page of
 rows, including any active search or filter. **Chart data** shows the plotted
 values in a table. Use SQL to aggregate across the entire split.
 
+Open **Profile** to inspect summaries across the entire split. Browse the
+observed column types, see which values are null or absent, and inspect
+numeric distributions and top values. **Filter rows** opens the row filter
+with the selected column and an observed type filled in.
+
 In the workbench, DuckDB exposes Parquet, CSV, TSV, JSON, JSON Lines, and
 Arrow IPC as `data`. A Parquet split reads all its shards through the same view,
 matching columns by name and filling missing columns with NULL. SQLite opens

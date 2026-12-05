@@ -24,6 +24,7 @@ import {
   FileIcon,
   FileDirectoryIcon,
   GitCommitIcon,
+  GraphIcon,
   TableIcon,
 } from "@primer/octicons-react";
 import { lazy, Suspense, useCallback, useMemo, useState } from "react";
@@ -32,8 +33,10 @@ import { MAX_PREVIEW_BYTES } from "../files/previews/model";
 import { queryFormat } from "../files/previews/data/query";
 import { RevisionPicker } from "../refs/picker";
 import { IndexedRows } from "./indexed-rows";
+import { SplitProfile } from "./profile";
 import {
   type DatasetManifest,
+  type FilterSeed,
   MANIFEST_PATH,
   datasetPath,
   pathHex,
@@ -336,8 +339,23 @@ function DatasetSplits({
   const requestedSplit = params.get("split") ?? splits[0]?.split;
   const split = splits.find((entry) => entry.split === requestedSplit);
   const files = useMemo(() => split?.files.map(pathHex) ?? [], [split]);
-  const panel = params.get("panel") === "sql" ? "sql" : undefined;
+  const requestedPanel = params.get("panel");
+  const panel =
+    requestedPanel === "sql" || requestedPanel === "profile"
+      ? requestedPanel
+      : undefined;
   const showingSql = panel === "sql" || !split?.viewer;
+  const showingProfile = panel === "profile" && !showingSql;
+  const filterColumn = params.get("filter_column");
+  const filterType = params.get("filter_type");
+  const seed: FilterSeed | undefined =
+    filterColumn &&
+    (filterType === "text" ||
+      filterType === "number" ||
+      filterType === "boolean" ||
+      filterType === "null")
+      ? { column: filterColumn, kind: filterType }
+      : undefined;
   const key = JSON.stringify([repo.id, rev, config, split?.split]);
   return (
     <>
@@ -423,13 +441,27 @@ function DatasetSplits({
               <Button
                 asChild
                 size="sm"
-                variant={showingSql ? "outline" : "secondary"}
+                variant={showingSql || showingProfile ? "outline" : "secondary"}
               >
                 <Link
                   href={href({ config, split: split.split })}
-                  aria-current={showingSql ? undefined : "page"}
+                  aria-current={
+                    showingSql || showingProfile ? undefined : "page"
+                  }
                 >
                   <TableIcon /> Rows
+                </Link>
+              </Button>
+              <Button
+                asChild
+                size="sm"
+                variant={showingProfile ? "secondary" : "outline"}
+              >
+                <Link
+                  href={href({ config, split: split.split, panel: "profile" })}
+                  aria-current={showingProfile ? "page" : undefined}
+                >
+                  <GraphIcon /> Profile
                 </Link>
               </Button>
               <Button
@@ -455,6 +487,32 @@ function DatasetSplits({
               name={`${config} / ${split.split}`}
               historyId={key}
             />
+          ) : showingProfile ? (
+            <SplitProfile
+              key={key}
+              repo={repo}
+              rev={rev}
+              config={config}
+              split={split.split}
+              selected={params.get("column")}
+              needsSignIn={needsSignIn}
+              columnHref={(column) =>
+                href({
+                  config,
+                  split: split.split,
+                  panel: "profile",
+                  column: String(column),
+                })
+              }
+              filterHref={(name, kind) =>
+                href({
+                  config,
+                  split: split.split,
+                  filter_column: name,
+                  filter_type: kind,
+                })
+              }
+            />
           ) : (
             <IndexedRows
               key={key}
@@ -463,6 +521,7 @@ function DatasetSplits({
               config={config}
               split={split.split}
               needsSignIn={needsSignIn}
+              seed={seed}
             />
           )}
         </>
@@ -517,10 +576,17 @@ export default function RepositoryDatasets({
       view: "datasets",
       rev: commit,
       ...Object.fromEntries(
-        ["mode", "folder", "file", "config", "split", "panel"].map((key) => [
-          key,
-          params.get(key) ?? undefined,
-        ]),
+        [
+          "mode",
+          "folder",
+          "file",
+          "config",
+          "split",
+          "panel",
+          "column",
+          "filter_column",
+          "filter_type",
+        ].map((key) => [key, params.get(key) ?? undefined]),
       ),
       repository_id: repo.id,
     });

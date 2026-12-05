@@ -1,0 +1,275 @@
+use std::{collections::BTreeMap, fs, path::Path as FsPath};
+
+use rusqlite::{Connection, params};
+use serde_json::{Number, Value};
+
+use super::*;
+
+const MAX_COLUMNS: usize = 256;
+const MAX_NAME_BYTES: usize = 256;
+const MAX_CATEGORY_BYTES: usize = 128;
+const TOP_CATEGORIES: usize = 10;
+const BINS: usize = 10;
+
+#[derive(Default)]
+pub(super) struct Profiles {
+    columns: BTreeMap<String, ObservedColumn>,
+    truncated: bool,
+}
+
+#[derive(Default)]
+struct ObservedColumn {
+    nulls: u64,
+    counts: TypeCounts,
+    numeric: Option<Extrema>,
+}
+
+struct Extrema {
+    min: (Vec<u8>, Number),
+    max: (Vec<u8>, Number),
+}
+
+#[derive(Default, Deserialize, Serialize)]
+struct TypeCounts {
+    boolean: u64,
+    number: u64,
+    text: u64,
+    array: u64,
+    object: u64,
+}
+
+#[derive(Deserialize, Serialize)]
+struct Profile {
+    rows: u64,
+    truncated: bool,
+    columns: Vec<Column>,
+}
+
+#[derive(Deserialize, Serialize)]
+struct Column {
+    name: String,
+    absent: u64,
+    nulls: u64,
+    types: TypeCounts,
+    numeric: Option<Distribution>,
+    categories: Vec<Category>,
+}
+
+#[derive(Deserialize, Serialize)]
+struct Distribution {
+    min: String,
+    max: String,
+    bins: Vec<Bin>,
+}
+
+#[derive(Deserialize, Serialize)]
+struct Bin {
+    lower: f64,
+    upper: f64,
+    count: u64,
+}
+
+#[derive(Deserialize, Serialize)]
+struct Category {
+    value: Value,
+    count: u64,
+}
+
+impl Profiles {
+    pub(super) fn observe(&mut self, name: &str, value: &Value, scalar: Option<&[u8]>) {
+        let column = if let Some(column) = self.columns.get_mut(name) {
+            column
+        } else {
+            if self.columns.len() == MAX_COLUMNS || name.len() > MAX_NAME_BYTES {
+                self.truncated = true;
+                return;
+            }
+            self.columns.entry(name.to_owned()).or_default()
+        };
+        match value {
+            Value::Null => column.nulls += 1,
+            Value::Bool(_) => column.counts.boolean += 1,
+            Value::Number(number) => {
+                column.counts.number += 1;
+                if let Some(key) = scalar {
+                    let range = column.numeric.get_or_insert_with(|| Extrema {
+                        min: (key.to_vec(), number.clone()),
+                        max: (key.to_vec(), number.clone()),
+                    });
+                    if key < range.min.0.as_slice() {
+                        range.min = (key.to_vec(), number.clone());
+                    }
+                    if key > range.max.0.as_slice() {
+                        range.max = (key.to_vec(), number.clone());
+                    }
+                }
+            }
+            Value::String(_) => column.counts.text += 1,
+            Value::Array(_) => column.counts.array += 1,
+            Value::Object(_) => column.counts.object += 1,
+        }
+    }
+
+    pub(super) fn write(
+        self,
+        db: &Connection,
+        root: &FsPath,
+        rows: u64,
+        cancel: &CancellationToken,
+    ) -> Result<(), Error> {
+        let mut categories = db.prepare(
+            "SELECT kind, value, count(*) AS occurrences FROM scalar
+             WHERE column_name = ?1 AND kind IN (1, 3) AND length(value) <= ?2
+             GROUP BY kind, value ORDER BY occurrences DESC, kind, value LIMIT ?3",
+        )?;
+        let mut range = db.prepare(
+            "SELECT count(*) FROM scalar
+             WHERE column_name = ?1 AND kind = 2 AND value >= ?2 AND value < ?3",
+        )?;
+        let mut columns = Vec::with_capacity(self.columns.len());
+        for (name, observed) in self.columns {
+            if cancel.is_cancelled() {
+                return Err(Error::Cancelled);
+            }
+            let types = observed.counts;
+            let present = observed.nulls
+                + types.boolean
+                + types.number
+                + types.text
+                + types.array
+                + types.object;
+            let absent = rows.checked_sub(present).ok_or(Error::Invalid)?;
+            let numeric = observed
+                .numeric
+                .map(|extrema| extrema.distribution(&mut range, &name, types.number))
+                .transpose()?;
+            let mut top = Vec::new();
+            if types.boolean > 0 || types.text > 0 {
+                let mut groups =
+                    categories.query(params![name, MAX_CATEGORY_BYTES, TOP_CATEGORIES])?;
+                while let Some(entry) = groups.next()? {
+                    let kind: i64 = entry.get(0)?;
+                    let raw: Vec<u8> = entry.get(1)?;
+                    let value = if kind == 1 {
+                        Value::Bool(raw == [1])
+                    } else {
+                        Value::String(String::from_utf8(raw).map_err(|_| Error::Invalid)?)
+                    };
+                    top.push(Category {
+                        value,
+                        count: entry.get(2)?,
+                    });
+                }
+            }
+            columns.push(Column {
+                name,
+                absent,
+                nulls: observed.nulls,
+                types,
+                numeric,
+                categories: top,
+            });
+        }
+        let profile = Profile {
+            rows,
+            truncated: self.truncated,
+            columns,
+        };
+        fs::write(root.join("profile.json"), serde_json::to_vec(&profile)?)?;
+        Ok(())
+    }
+}
+
+impl Extrema {
+    fn distribution(
+        self,
+        query: &mut rusqlite::Statement<'_>,
+        name: &str,
+        numeric_count: u64,
+    ) -> Result<Distribution, Error> {
+        let min = self.min.1.as_f64().ok_or(Error::Invalid)?;
+        let max = self.max.1.as_f64().ok_or(Error::Invalid)?;
+        let mut bins = Vec::new();
+        let mut lower = min;
+        let mut remaining = numeric_count;
+        for index in 1..BINS {
+            let ratio = index as f64 / BINS as f64;
+            let upper = min * (1.0 - ratio) + max * ratio;
+            if !(lower < upper && upper < max) {
+                continue;
+            }
+            // The first eight bytes sort by float value. Short prefixes place
+            // all tie-breaking integer keys on the same side of a bin edge.
+            let low = db::ordered_float(lower).to_be_bytes();
+            let high = db::ordered_float(upper).to_be_bytes();
+            let count: u64 = query.query_row(params![name, low, high], |row| row.get(0))?;
+            remaining = remaining.checked_sub(count).ok_or(Error::Invalid)?;
+            bins.push(Bin {
+                lower,
+                upper,
+                count,
+            });
+            lower = upper;
+        }
+        bins.push(Bin {
+            lower,
+            upper: max,
+            count: remaining,
+        });
+        Ok(Distribution {
+            min: self.min.1.to_string(),
+            max: self.max.1.to_string(),
+            bins,
+        })
+    }
+}
+
+pub(in crate::api::datasets) async fn read(
+    State(server): State<Arc<Server>>,
+    Extension(principal): Extension<Principal>,
+    Path(address): Path<(String, String)>,
+    Query(params): Query<Selector>,
+) -> Result<Response, Problem> {
+    let repo = app::repository(&server, &principal, &address)?;
+    let Ok(admission) = read_admission::acquire_metadata(&server) else {
+        return Ok(read_admission::busy());
+    };
+    let cancel = server.cancellation.child_token();
+    let _guard = cancel.clone().drop_guard();
+    let read = async {
+        let key = resolve(&server, &repo, &params, &cancel).await?;
+        let state = receipt(&repo, &key).await?;
+        app::membership(&server, &principal, &repo).await?;
+        let (artifact, rows) = match state {
+            Some(Receipt::Ready { profile, rows, .. }) => (profile, rows),
+            Some(Receipt::Failed { message }) => return Ok(failed(message)),
+            None => return Ok(pending(&server, &principal, key).await),
+        };
+        if artifact.bytes == 0 || artifact.bytes > PROFILE_BYTES {
+            return Err(Error::Invalid.into());
+        }
+        let path = repo.layout.repo_path(&artifact.path(&key));
+        let body = repo
+            .store
+            .get_immutable_bounded(&path, artifact.bytes)
+            .await
+            .map_err(Error::from)?;
+        if body.len() as u64 != artifact.bytes || blake3::hash(&body).as_bytes() != &artifact.digest
+        {
+            return Err(Error::Invalid.into());
+        }
+        let profile: Profile = serde_json::from_slice(&body).map_err(Error::from)?;
+        if profile.rows != rows {
+            return Err(Error::Invalid.into());
+        }
+        app::membership(&server, &principal, &repo).await?;
+        Ok::<_, Problem>(no_store(Json(json!({
+            "state": "ready", "commit": key.commit.to_string(), "config": key.config, "split": key.split,
+            "rows": rows, "truncated": profile.truncated, "columns": profile.columns,
+        }))))
+    };
+    let response = tokio::time::timeout(DEADLINE, read)
+        .await
+        .map_err(|_| Problem::Timeout)??;
+    Ok(read_admission::retain(response, admission))
+}

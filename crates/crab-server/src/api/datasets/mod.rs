@@ -259,6 +259,10 @@ pub(super) fn routes() -> Router<Arc<Server>> {
         .route("/api/repos/{owner}/{name}/datasets/splits", get(splits))
         .route("/api/repos/{owner}/{name}/datasets/rows", get(rows::read))
         .route(
+            "/api/repos/{owner}/{name}/datasets/profile",
+            get(index::read_profile),
+        )
+        .route(
             "/api/repos/{owner}/{name}/datasets/index",
             get(index::status),
         )

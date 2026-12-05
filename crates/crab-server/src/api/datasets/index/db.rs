@@ -5,7 +5,7 @@ use rusqlite::{Connection, OpenFlags, params};
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
-use super::{Error, Format, INDEX_BYTES, convert};
+use super::{Error, Format, INDEX_BYTES, convert, profile::Profiles};
 use crate::api::datasets::rows::{Operator, Row, Selection};
 
 const ROW_BYTES: usize = 1024 * 1024;
@@ -22,27 +22,23 @@ fn scalar(value: &Value) -> Option<(i64, Vec<u8>)> {
                 .map(i128::from)
                 .or_else(|| value.as_u64().map(i128::from));
             let floating = value.as_f64()?;
-            let bits = if floating == 0.0 {
-                0
-            } else {
-                floating.to_bits()
-            };
-            let ordered = if bits & (1 << 63) == 0 {
-                bits ^ (1 << 63)
-            } else {
-                !bits
-            };
             // Integers that round to the same double still have distinct keys.
             // The residual is bounded by one ulp over the JSON integer domain.
             let residual = integral.map_or(0, |number| number - floating as i128);
             let residual = i64::try_from(residual).ok()?;
-            let mut key = ordered.to_be_bytes().to_vec();
+            let mut key = ordered_float(floating).to_be_bytes().to_vec();
             key.extend(((residual as u64) ^ (1 << 63)).to_be_bytes());
             (2, key)
         }
         Value::String(value) => (3, value.as_bytes().to_vec()),
         Value::Array(_) | Value::Object(_) => return None,
     })
+}
+
+pub(super) fn ordered_float(value: f64) -> u64 {
+    let sign = 1 << 63;
+    let bits = if value == 0.0 { 0 } else { value.to_bits() };
+    if bits & sign == 0 { bits ^ sign } else { !bits }
 }
 
 pub(super) fn build(
@@ -73,6 +69,7 @@ pub(super) fn build(
     db.progress_handler(20_000, Some(move || cancel_sql.is_cancelled()))?;
     let tx = db.transaction()?;
     let mut ordinal = 0i64;
+    let mut profiles = Profiles::default();
     {
         let mut rows = tx.prepare("INSERT INTO rows VALUES (?1, ?2)")?;
         let mut values = tx.prepare("INSERT INTO scalar VALUES (?1, ?2, ?3, ?4)")?;
@@ -90,7 +87,9 @@ pub(super) fn build(
             }
             rows.execute(params![ordinal, json])?;
             for (name, value) in fields {
-                if let Some((kind, key)) = scalar(value) {
+                let key = scalar(value);
+                profiles.observe(name, value, key.as_ref().map(|(_, value)| value.as_slice()));
+                if let Some((kind, key)) = key {
                     values.execute(params![name, kind, key, ordinal])?;
                 }
                 if let Some(text) = value
@@ -127,6 +126,7 @@ pub(super) fn build(
         }
     }
     tx.commit()?;
+    profiles.write(&db, root, ordinal as u64, cancel)?;
     if !matches!(format, Format::Parquet) {
         convert::write(&db, root.join("converted.parquet"), cancel)?;
     }

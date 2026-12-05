@@ -512,6 +512,7 @@ fn public_read_route(method: &axum::http::Method, uri: &axum::http::Uri) -> bool
                             | "datasets/search"
                             | "datasets/filter"
                             | "datasets/index"
+                            | "datasets/profile"
                             | "datasets/parquet"
                     )
             })

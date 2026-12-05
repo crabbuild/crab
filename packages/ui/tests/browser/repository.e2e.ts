@@ -3129,6 +3129,160 @@ test("Data Studio browses, charts, and filters a pinned index on mobile", async 
   await expect(rows.getByRole("cell", { name: "High score" })).toBeVisible();
 });
 
+test("Data Studio profiles an entire pinned split and opens a typed row filter", async ({
+  page,
+}) => {
+  const baseline = { boolean: 0, number: 0, text: 0, array: 0, object: 0 };
+  let profileReads = 0;
+  const reads: string[] = [];
+  await page.route("**/api/repos/team/project/datasets/*?*", (route) => {
+    const { pathname, searchParams } = new URL(route.request().url());
+    const action = pathname.split("/").at(-1) ?? "";
+    reads.push(action);
+    expect(searchParams.get("rev")).toBe(oid);
+    if (action === "splits")
+      return route.fulfill({
+        json: {
+          commit: oid,
+          card: null,
+          splits: [
+            {
+              config: "default",
+              split: "train",
+              files: ["data/train.parquet"],
+              viewer: true,
+            },
+          ],
+        },
+      });
+    expect(searchParams.get("config")).toBe("default");
+    expect(searchParams.get("split")).toBe("train");
+    if (action === "profile") {
+      profileReads++;
+      return profileReads === 1
+        ? route.fulfill({
+            status: 202,
+            headers: { "Retry-After": "5" },
+            json: { state: "pending" },
+          })
+        : route.fulfill({
+            json: {
+              state: "ready",
+              commit: oid,
+              config: "default",
+              split: "train",
+              rows: 120_000,
+              truncated: false,
+              columns: [
+                {
+                  name: "score",
+                  absent: 200,
+                  nulls: 10,
+                  types: { ...baseline, number: 119_790 },
+                  numeric: {
+                    min: "9007199254740993",
+                    max: "9007199254741010",
+                    bins: [
+                      {
+                        lower: 9_007_199_254_740_992,
+                        upper: 9_007_199_254_741_000,
+                        count: 46_100,
+                      },
+                      {
+                        lower: 9_007_199_254_741_000,
+                        upper: 9_007_199_254_741_010,
+                        count: 73_690,
+                      },
+                    ],
+                  },
+                  categories: [],
+                },
+                {
+                  name: "language",
+                  absent: 0,
+                  nulls: 1,
+                  types: { ...baseline, text: 119_999 },
+                  numeric: null,
+                  categories: [
+                    { value: "English", count: 79_999 },
+                    { value: "Spanish", count: 40_000 },
+                  ],
+                },
+              ],
+            },
+          });
+    }
+    if (action === "index")
+      return route.fulfill({
+        json: {
+          state: "ready",
+          commit: oid,
+          rows: 120_000,
+          converted_parquet: false,
+        },
+      });
+    if (action === "filter") {
+      expect(searchParams.get("column")).toBe("language");
+      expect(searchParams.get("value")).toBe('"Spanish"');
+    }
+    return route.fulfill({
+      json: {
+        commit: oid,
+        config: "default",
+        split: "train",
+        next_offset: null,
+        rows: [
+          {
+            row_idx: 0,
+            row: { language: action === "filter" ? "Spanish" : "English" },
+          },
+        ],
+      },
+    });
+  });
+
+  await page.goto(`/team/project/datasets/${oid}?panel=profile`);
+  const studio = page.getByRole("region", { name: "Data Studio" });
+  await expect(studio.getByText("Preparing this split profile")).toBeVisible();
+  await studio.getByRole("button", { name: "Check status" }).click();
+  const profile = studio.getByRole("region", { name: "Split profile" });
+  await expect(
+    profile.getByText("120,000 rows across the split · 2 columns profiled"),
+  ).toBeVisible();
+  await expect(
+    profile.getByText("9007199254740993", { exact: true }),
+  ).toBeVisible();
+  await expect(profile.getByText("210 (0.2%)", { exact: true })).toBeVisible();
+  await expect(
+    profile
+      .getByRole("img", { name: "Whole-split histogram for score" })
+      .locator("svg"),
+  ).toBeVisible();
+  await page.setViewportSize({ width: 390, height: 844 });
+  await profile.getByRole("searchbox", { name: "Find a column" }).fill("lang");
+  await expect(profile.getByRole("link", { name: "score Number" })).toHaveCount(
+    0,
+  );
+  await profile.getByRole("link", { name: "language Text" }).click();
+  await expect(page).toHaveURL(/panel=profile&column=1/);
+  await expect(
+    profile.getByRole("region", { name: "Top values" }),
+  ).toContainText("79,999");
+  expect(reads).toEqual(["splits", "profile", "profile"]);
+  await expectNoAccessibilityViolations(page);
+  await profile.getByRole("link", { name: "Filter rows" }).click();
+  const filter = studio.getByRole("form", { name: "Filter dataset rows" });
+  await expect(filter.getByRole("combobox", { name: "Column" })).toHaveValue(
+    "language",
+  );
+  await expect(filter.getByRole("combobox", { name: "Type" })).toHaveValue(
+    "text",
+  );
+  await filter.getByRole("textbox", { name: "Value" }).fill("Spanish");
+  await filter.getByRole("button", { name: "Apply filter" }).click();
+  await expect(studio.getByRole("cell", { name: "Spanish" })).toBeVisible();
+});
+
 test("Data Studio queries a commit-pinned Parquet split and opens a SQLite file", async ({
   page,
 }) => {

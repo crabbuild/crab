@@ -1,4 +1,6 @@
 export const MANIFEST_PATH = "crab-datasets.json";
+export type FilterKind = "text" | "boolean" | "number" | "null";
+export type FilterSeed = { column: string; kind: FilterKind };
 
 export type DatasetSplit = {
   config: string;

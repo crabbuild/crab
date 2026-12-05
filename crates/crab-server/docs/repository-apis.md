@@ -1061,6 +1061,7 @@ every request. The endpoints use Crab's HTTP API and query parameters.
 | --- | --- | --- |
 | `GET /splits` | None | Commit, optional card path, and splits with `config`, `split`, ordered `files`, and `viewer` indicating indexing support |
 | `GET /index` | `config`, `split` | Index readiness, exact commit, indexed row count, and whether a converted Parquet file is available |
+| `GET /profile` | `config`, `split` | Whole-split column summaries for the exact commit |
 | `GET /rows` | `config`, `split`, optional `offset` and `length` | Rows in manifest shard order |
 | `GET /search` | Same as rows plus `query` and optional `column` | Indexed case-insensitive substring matches of at least three characters in top-level string values |
 | `GET /filter` | Same as rows plus `column`, `op`, and `value` | One comparison against a JSON scalar. Operators are `eq`, `ne`, `lt`, `le`, `gt`, and `ge` |
@@ -1079,6 +1080,14 @@ mismatches match no rows. Null and boolean filters support equality operations.
 uses a trigram index and scalar predicates use an ordered index. The server
 verifies and caches the immutable index locally when it is first opened.
 
+`/profile` reads a separate summary published with the index. Each column has
+observed type counts, separate counts of nulls and absent fields, numeric
+minimum and maximum as exact strings, and up to ten histogram bins. For text
+and boolean columns, it also returns the ten most frequent eligible values.
+Text values longer than 128 UTF-8 bytes are excluded from the category list.
+Profiles cover up to 256 column names of up to 256 UTF-8 bytes and set
+`truncated` if any are omitted. Counts cover every row in the split.
+
 The background worker prepares eligible default-branch splits. An authenticated
 reader can request another reachable commit and queue it through the same
 endpoints. While work is pending, the endpoints return HTTP 202, a
@@ -1095,7 +1104,7 @@ logical type for nested or mixed columns. Row JSON retains the original shapes
 for indexing and pagination. The worker admits up to 384 MiB of source files
 per split, 128 MiB of uncompressed Parquet data per row group, and a 512 MiB
 index. A converted Parquet file can be up to 384 MiB. A revision publishes its
-index and any conversion together after the artifacts are complete.
+index, profile, and any conversion together after the artifacts are complete.
 
 ## Render repository content safely
 
