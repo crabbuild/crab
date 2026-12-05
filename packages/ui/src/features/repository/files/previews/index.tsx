@@ -18,6 +18,7 @@ import { loadGguf, loadNumpy } from "./loaders";
 import { PdfPreview } from "./pdf";
 import { GenericFilePreview } from "./generic";
 import type { CodeThemes } from "@/lib/code-theme";
+import { queryFormat } from "./data/query";
 
 const DataWorkbench = lazy(() =>
   import("./data/workbench").then((module) => ({
@@ -559,18 +560,8 @@ export function FilePreview(props: Props) {
         codeThemes={props.codeThemes}
       />
     );
-  if (["delimited", "json", "parquet"].includes(props.descriptor.kind)) {
-    const fileExtension = extension(props.name);
-    const format =
-      props.descriptor.kind === "parquet"
-        ? "parquet"
-        : props.descriptor.kind === "delimited"
-          ? fileExtension === "tsv"
-            ? "tsv"
-            : "csv"
-          : ["jsonl", "ndjson"].includes(fileExtension)
-            ? "jsonl"
-            : "json";
+  const format = queryFormat(props.name);
+  if (format && format !== "sqlite" && format !== "arrow") {
     return (
       <DataWorkbench
         key={props.blobUrl}

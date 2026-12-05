@@ -83,6 +83,9 @@ import crabMark from "../../../web/crab.optimized.svg";
 const WorkspaceCodeSearch = lazy(
   () => import("@/features/repository/workspace-code-search"),
 );
+const DatasetCatalog = lazy(
+  () => import("@/features/repository/datasets/catalog"),
+);
 const WorkSearch = lazy(() => import("@/features/personal-work/search"));
 
 export function App() {
@@ -195,6 +198,7 @@ export function App() {
   const allRepositories = url.pathname === "/-/repositories";
   const personalRepositories = url.pathname === "/-/repositories/personal";
   const publicRepositories = url.pathname === "/-/public";
+  const datasets = url.pathname === "/-/datasets";
   const organizations = url.pathname === "/-/organizations";
   const newOrganization = url.pathname === "/-/organizations/new";
   const newRepository =
@@ -220,6 +224,7 @@ export function App() {
     !allRepositories &&
     !personalRepositories &&
     !publicRepositories &&
+    !datasets &&
     !transferId &&
     !organizationRoute &&
     !organizations &&
@@ -240,6 +245,7 @@ export function App() {
     allRepositories ||
     personalRepositories ||
     publicRepositories ||
+    datasets ||
     transferId ||
     organizationRoute ||
     organizationHandle ||
@@ -395,11 +401,16 @@ export function App() {
   const repositoryOrganization = repositoryOwnership?.organization;
   const publicView =
     publicRepositories ||
+    datasets ||
     repo?.visibility === "public" ||
     Boolean(route && (repositoryCatalog.loading || renamed));
   useEffect(() => {
     if (authenticated === false && !publicView) {
       document.title = "Sign in to Crab";
+      return;
+    }
+    if (datasets) {
+      document.title = "Datasets · Crab";
       return;
     }
     document.title = repo
@@ -438,6 +449,7 @@ export function App() {
   }, [
     authenticated,
     publicView,
+    datasets,
     repo,
     homeDashboard,
     newRepository,
@@ -768,6 +780,11 @@ export function App() {
                             repositories={Boolean(actorRoute[2])}
                             url={url}
                           />
+                        ) : datasets ? (
+                          <DatasetCatalog
+                            key={url.searchParams.get("q") ?? ""}
+                            url={url}
+                          />
                         ) : !repositoryCatalogPage && !route ? (
                           <div className="notice error" role="alert">
                             <h1>Page not found</h1>
@@ -783,6 +800,9 @@ export function App() {
                                     ? "Personal repositories"
                                     : "Repositories"}
                               </h1>
+                              <Button asChild variant="outline" size="sm">
+                                <Link href="/-/datasets">Browse datasets</Link>
+                              </Button>
                               {authenticated && !publicRepositories && (
                                 <RepositoryOwnerActions
                                   key={importAccount}

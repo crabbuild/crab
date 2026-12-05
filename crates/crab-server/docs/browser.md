@@ -295,6 +295,127 @@ Release pages address tags directly. The release tag API uses the existing
 unique tag index and the same repository permissions and draft visibility as
 numbered reads.
 
+## Data Studio
+
+Open **Datasets** in a repository to browse and query data. The revision
+picker switches branches and tags. The adjacent commit link pins the selected
+file or split to an exact Git commit for sharing. Private datasets use the
+same repository access checks as the file browser.
+
+Open **Browse datasets** in the repositories catalog or go to `/-/datasets`
+to discover datasets across repositories you can read. Search by repository
+name or description. Results point to the commit discovered on each
+repository's default branch.
+
+Browse files directly, or commit a root `crab-datasets.json` to organize the
+repository into configurations and splits. The optional `card` links to a
+committed file such as the source dataset's README.
+
+```json
+{
+  "version": 1,
+  "card": "README.md",
+  "configurations": [
+    {
+      "name": "default",
+      "splits": [
+        {
+          "name": "train",
+          "files": ["data/train/0000.parquet", "data/train/0001.parquet"]
+        },
+        { "name": "test", "files": ["data/test/0000.parquet"] },
+        { "name": "evaluation", "files": ["data/evaluation.sqlite"] }
+      ]
+    }
+  ]
+}
+```
+
+Each split can use one supported file or up to 128 distinct Parquet shards.
+Paths are exact repository-relative UTF-8 names. Crab resolves every file at
+the selected commit. DuckDB exposes Parquet, CSV, TSV, JSON, JSON Lines, and
+Arrow IPC as `data`. A Parquet split reads all its shards through the same view,
+matching columns by name and filling missing columns with NULL. SQLite opens
+its existing tables and views.
+
+Use the schema browser, query editor, column profiles, or result charts to
+explore the split. Workbench search and sorting apply to loaded results. Use a
+SQL `WHERE`, `ORDER BY`, or aggregation to operate on the source. Each SQL run
+returns up to 1,000 rows, which can be exported locally as CSV or JSON. Parquet
+uses HTTP byte ranges and can prune columns and row groups. SQLite and Arrow
+load into browser memory and have a 50 MiB interactive preview limit. See
+[repository preview APIs](repository-apis.md#render-repository-content-safely) for the underlying
+delivery and workload limits.
+
+### Migrate a Hugging Face dataset
+
+From the Crab source checkout, use the snapshot importer to download a Hub
+Parquet export and its dataset card. The importer resolves the export ref to
+a Git commit before listing or downloading files, writes the Crab manifest,
+and records the export and card commits in `huggingface-source.json`.
+
+```bash
+uv run crab/scripts/import_hf_dataset.py \
+  cornell-movie-review-data/rotten_tomatoes ./rotten-tomatoes --dry-run
+
+uv run crab/scripts/import_hf_dataset.py \
+  cornell-movie-review-data/rotten_tomatoes ./rotten-tomatoes
+```
+
+Use `--config` and `--split` to choose a subset, `--revision` to replay a
+specific export commit, and `--card-revision` to select a historical card. For
+gated or private data, authenticate with the Hugging Face CLI using an account
+that has access. Partial exports require `--allow-partial` and retain the
+`partial-` split name. If the Hub has no export, download an exact source
+snapshot with `hf download --repo-type dataset --revision <commit>`, then add
+its existing queryable files to the manifest.
+
+Create a repository through Crab Server. With an operator-provided storage
+URL and direct write access, configure the prepared directory, track the
+Parquet files, and publish the revision. For example, with an S3-backed
+repository:
+
+```bash
+cd rotten-tomatoes
+crab configure s3://my-bucket/rotten-tomatoes --no-auto-track
+crab track '*.parquet'
+crab ship . -m "Import pinned Hugging Face dataset snapshot"
+```
+
+When using the HTTP remote from the repository's **Code** menu, publish with
+[Git and Git LFS](git.md) using a repository-scoped write token.
+
+Open **Datasets** and select a split. For a published dataset release, tag
+the commit and use [Crab release manifests](../../../crab/docs/guides/release-manifests.md)
+to record the revision and verify Crab-managed file bytes. Downstream readers
+can use standard DuckDB or Python datasets readers against the same Parquet
+files in a hydrated checkout. For example:
+
+```python
+from datasets import load_dataset
+
+dataset = load_dataset("parquet", data_files={"train": "default/train/*.parquet"})
+```
+
+### Relationship to Hugging Face Dataset Viewer
+
+Hugging Face Dataset Viewer uses background conversion jobs and cached APIs for
+rows, full-text search, filter expressions, and statistics. Crab Data Studio
+queries files from a pinned Git snapshot with the browser workbench. This
+keeps dataset organization reviewable in Git and gives teams SQL over files
+already stored with Crab.
+
+The importer consumes conversion output published by Hugging Face. Crab's
+background worker also converts committed CSV, TSV, JSON, and JSON Lines to
+Parquet and indexes each prepared commit and split. Use the
+[dataset viewer API](repository-apis.md#discover-and-query-datasets) to check
+readiness, download a conversion, and run indexed row, search, and filter
+requests. The browser workbench continues to support SQL over repository files.
+
+See [Hugging Face Dataset Viewer](https://huggingface.co/docs/dataset-viewer/index),
+[Parquet exports](https://huggingface.co/docs/dataset-viewer/parquet), and
+[DuckDB HTTP range reads](https://duckdb.org/docs/lts/core_extensions/httpfs/https).
+
 ## Repository stars
 
 `GET /api/repos/{owner}/{name}/star` returns `count`, `starred`, and `version`.

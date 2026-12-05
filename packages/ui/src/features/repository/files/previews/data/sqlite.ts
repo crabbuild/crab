@@ -1,6 +1,7 @@
 import {
   defaultDataQuery,
   profileSqliteDataQuery,
+  sourceBytes,
   type QueryResult,
   type QuerySession,
   type QuerySource,
@@ -11,13 +12,13 @@ type Pending = {
   resolve: (result: QueryResult) => void;
 };
 
-export function createSqliteQuerySession(
+export async function createSqliteQuerySession(
   source: QuerySource,
-  onProgress?: (loaded: number, total: number) => void,
+  onProgress: (loaded: number, total: number) => void,
+  signal: AbortSignal,
 ) {
-  if (!source.bytes)
-    return Promise.reject(new Error("SQLite bytes were not loaded."));
-  const sourceBytes = source.bytes;
+  const input = await sourceBytes(source, signal);
+  signal.throwIfAborted();
   const worker = new Worker(new URL("./sqlite.worker.ts", import.meta.url), {
     name: "Crab SQLite query",
     type: "module",
@@ -35,9 +36,12 @@ export function createSqliteQuerySession(
   const terminate = (message: string) => {
     if (closed) return;
     closed = true;
+    signal.removeEventListener("abort", abort);
     worker.terminate();
     fail(new Error(message));
   };
+  const abort = () => terminate("The SQLite session is closed.");
+  signal.addEventListener("abort", abort, { once: true });
   const run = (mode: "explain" | "query", sql: string) =>
     new Promise<QueryResult>((resolve, reject) => {
       if (closed) {
@@ -57,7 +61,7 @@ export function createSqliteQuerySession(
       const message = event.data as Record<string, unknown>;
       if (message.type === "ready") {
         rejectOpen = () => undefined;
-        onProgress?.(source.size, source.size);
+        onProgress(source.size, source.size);
         const defaultRelation = String(message.defaultRelation);
         resolve({
           defaultQuery: defaultDataQuery(defaultRelation),
@@ -70,13 +74,7 @@ export function createSqliteQuerySession(
             terminate("SQLite query stopped.");
             return false;
           },
-          close: async () => {
-            if (closed) return;
-            closed = true;
-            worker.postMessage({ type: "close" });
-            worker.terminate();
-            fail(new Error("The SQLite session is closed."));
-          },
+          close: async () => abort(),
           explain: (sql) => run("explain", sql),
           profileQuery: profileSqliteDataQuery,
           query: (sql) => run("query", sql),
@@ -95,7 +93,7 @@ export function createSqliteQuerySession(
         request.reject(new Error(String(message.message)));
       else request.resolve(message.result as QueryResult);
     };
-    const bytes = sourceBytes.slice();
+    const bytes = input.slice();
     worker.postMessage({ type: "open", bytes }, [bytes.buffer]);
   });
 }
