@@ -21,7 +21,7 @@ import {
   type DiffLineAnnotation,
   type SelectedLineRange,
 } from "@pierre/diffs";
-import { FileDiff } from "@pierre/diffs/react";
+import { FileDiff, type FileDiffOptions } from "@pierre/diffs/react";
 import { CheckIcon, CodeIcon, CopyIcon } from "@primer/octicons-react";
 import { ChevronDownIcon, ChevronRightIcon } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
@@ -87,6 +87,7 @@ export function DiffView({
   forceExpanded?: boolean;
 }) {
   const panel = useRef<HTMLElement>(null);
+  const completeReviewJump = useRef<(() => void) | null>(null);
   const [load, setLoad] = useState(eager);
   const [copiedPath, setCopiedPath] = useState(false);
   const isCollapsed = !forceExpanded && collapsed;
@@ -104,28 +105,25 @@ export function DiffView({
     setLoad(true);
     const previousFocus = document.activeElement;
     node.scrollIntoView({ block: "nearest" });
-    const focusAnnotation = () => {
+    completeReviewJump.current = () => {
       const annotation = node.querySelector<HTMLElement>(
         `[data-thread-number="${target.thread}"]`,
       );
-      if (annotation) {
-        annotation.scrollIntoView({ block: "nearest" });
-        if (
-          document.activeElement === previousFocus ||
-          document.activeElement === document.body
-        ) {
-          annotation.focus({ preventScroll: true });
-        }
+      // The diff can mount the annotation before its shadow slot is ready.
+      if (!annotation?.getClientRects().length) return;
+      completeReviewJump.current = null;
+      annotation.scrollIntoView({ block: "nearest" });
+      if (
+        document.activeElement === previousFocus ||
+        document.activeElement === document.body
+      ) {
+        annotation.focus({ preventScroll: true });
       }
-      return annotation !== null;
     };
-    if (focusAnnotation()) return;
-    // A revealed file may still be waiting for its pinned diff and annotation.
-    const observer = new MutationObserver(() => {
-      if (focusAnnotation()) observer.disconnect();
-    });
-    observer.observe(node, { childList: true, subtree: true });
-    return () => observer.disconnect();
+    completeReviewJump.current();
+    return () => {
+      completeReviewJump.current = null;
+    };
   }, [target]);
   useEffect(() => {
     const node = panel.current;
@@ -188,15 +186,19 @@ export function DiffView({
         : undefined,
     [fileSelections, fileThreads, layout, review, target?.thread],
   );
-  const options = useMemo(
+  const options = useMemo<FileDiffOptions<DiffAnnotation, undefined>>(
     () => ({
       theme: codeThemes,
       themeType: theme,
       diffStyle: layout,
       // The panel header owns the filename once; the built-in header repeated it.
       disableFileHeader: true,
-      preferredHighlighter: "highlights" as const,
-      onPostRender: enableCodeKeyboardScroll,
+      preferredHighlighter: "highlights",
+      onPostRender: (node, _instance, phase) => {
+        if (phase === "unmount") return;
+        enableCodeKeyboardScroll(node);
+        completeReviewJump.current?.();
+      },
       ...(commentHighlightCss ? { unsafeCSS: commentHighlightCss } : {}),
       ...(review
         ? {
