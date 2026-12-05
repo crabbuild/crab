@@ -11,6 +11,7 @@ import {
   ChevronLeftIcon,
   ChevronRightIcon,
   PencilIcon,
+  PlusIcon,
   LockKeyholeIcon,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
@@ -29,14 +30,16 @@ import {
   TableHeader,
   TableHead,
   TableBody,
-  TableRow,
+  TableFooter,
   TableCell,
+  TableRow,
 } from "@/components/ui/table";
 import { Link } from "@/components/navigation/link";
 import { cn } from "@/lib/utils";
 import type { Repository } from "@/lib/api";
 import {
   priorities,
+  statusTone,
   workHref,
   type Row,
   type ItemPage,
@@ -157,9 +160,24 @@ export function LinkedItems({
     </div>
   );
 }
-function ProjectGroupLabel({ name, count }: { name: string; count: number }) {
+function ProjectGroupLabel({
+  name,
+  count,
+  dotColor,
+}: {
+  name: string;
+  count: number;
+  dotColor?: string;
+}) {
   return (
     <span className="inline-flex items-center gap-2">
+      {dotColor && (
+        <span
+          className="size-2 shrink-0 rounded-full"
+          style={{ backgroundColor: dotColor }}
+          aria-hidden="true"
+        />
+      )}
       <span className="max-w-[min(36ch,65vw)] truncate" title={name}>
         {name}
       </span>
@@ -193,6 +211,7 @@ export function ProjectTable({
   page,
   editable,
   onEdit,
+  onAddItem,
   groupBy,
   onChangeItem,
   onAddGroupItem,
@@ -205,6 +224,7 @@ export function ProjectTable({
   page: ItemPage;
   editable: boolean;
   onEdit: (row: Row) => void;
+  onAddItem?: () => void;
   groupBy?: GroupBy;
   onChangeItem: ChangeProjectItem;
   onAddGroupItem?: AddProjectGroupItem;
@@ -296,7 +316,23 @@ export function ProjectTable({
             </SelectContent>
           </Select>
         ) : (
-          <Badge variant="secondary">{row.item.status}</Badge>
+          <Badge variant="secondary" className="gap-1.5">
+            <span
+              className="size-1.5 shrink-0 rounded-full"
+              style={{
+                backgroundColor: statusTone(
+                  row.item.status,
+                  Math.max(
+                    0,
+                    page.project.definition.statuses.indexOf(row.item.status),
+                  ),
+                  page.project.definition.statuses.length,
+                ).dot,
+              }}
+              aria-hidden="true"
+            />
+            {row.item.status}
+          </Badge>
         )}
       </ProjectFieldCell>
       <ProjectFieldCell label="Priority">
@@ -339,81 +375,113 @@ export function ProjectTable({
           disabled={!editable}
         />
       )}
-      <Table role="table" aria-label="Project items" className="project-table">
-        <TableHeader role="rowgroup">
-          <TableRow role="row">
-            {bulkTarget && (
-              <TableHead
-                role="columnheader"
-                className="project-table-select-all w-px"
-              >
-                <Checkbox
-                  aria-label="Select all Project items on this page"
-                  checked={selection.all}
-                  disabled={!editable || selection.empty}
-                  onCheckedChange={(checked) =>
-                    selection.toggleAll(checked === true)
-                  }
-                />
-                <span className="project-field-label" aria-hidden="true">
-                  Select all
-                </span>
-              </TableHead>
-            )}
-            <TableHead role="columnheader">Title</TableHead>
-            {showType && <TableHead role="columnheader">Type</TableHead>}
-            <TableHead role="columnheader">Assignees</TableHead>
-            <TableHead role="columnheader">Status</TableHead>
-            <TableHead role="columnheader">Priority</TableHead>
-            <TableHead role="columnheader">Target date</TableHead>
-            {fields.map((f) => (
-              <TableHead role="columnheader" key={f.id}>
-                {f.name}
-              </TableHead>
-            ))}
-            <TableHead role="columnheader">Linked work</TableHead>
-            {editable && (
-              <TableHead role="columnheader">
-                <span className="sr-only">Actions</span>
-              </TableHead>
-            )}
-          </TableRow>
-        </TableHeader>
-        {groups ? (
-          groups.map(({ key, name, count, rows }) => (
-            <TableBody
-              key={key}
-              role="rowgroup"
-              aria-label={name}
-              className={cn(over === key && "project-group-drop")}
-              {...dropTarget(key)}
-            >
-              <TableRow role="row">
+      <div className="project-table-shell">
+        <Table
+          role="table"
+          aria-label="Project items"
+          className="project-table"
+        >
+          <TableHeader role="rowgroup">
+            <TableRow role="row">
+              {bulkTarget && (
                 <TableHead
-                  scope="rowgroup"
-                  role="rowheader"
-                  colSpan={columns}
-                  className="project-group-heading"
+                  role="columnheader"
+                  className="project-table-select-all w-px"
                 >
-                  <div className="flex items-center gap-2">
-                    <ProjectGroupLabel name={name} count={count} />
-                    <AddToProjectGroup
-                      grouping={groupBy}
-                      value={key}
-                      name={name}
-                      onAdd={editable ? onAddGroupItem : undefined}
-                      onCreateIssue={editable ? onAddGroupIssue : undefined}
-                    />
-                  </div>
+                  <Checkbox
+                    aria-label="Select all Project items on this page"
+                    checked={selection.all}
+                    disabled={!editable || selection.empty}
+                    onCheckedChange={(checked) =>
+                      selection.toggleAll(checked === true)
+                    }
+                  />
+                  <span className="project-field-label" aria-hidden="true">
+                    Select all
+                  </span>
                 </TableHead>
+              )}
+              <TableHead role="columnheader">Title</TableHead>
+              {showType && <TableHead role="columnheader">Type</TableHead>}
+              <TableHead role="columnheader">Assignees</TableHead>
+              <TableHead role="columnheader">Status</TableHead>
+              <TableHead role="columnheader">Priority</TableHead>
+              <TableHead role="columnheader">Target date</TableHead>
+              {fields.map((f) => (
+                <TableHead role="columnheader" key={f.id}>
+                  {f.name}
+                </TableHead>
+              ))}
+              <TableHead role="columnheader">Linked work</TableHead>
+              {editable && (
+                <TableHead role="columnheader">
+                  <span className="sr-only">Actions</span>
+                </TableHead>
+              )}
+            </TableRow>
+          </TableHeader>
+          {groups ? (
+            groups.map(({ key, name, count, rows }, groupIndex) => (
+              <TableBody
+                key={key}
+                role="rowgroup"
+                aria-label={name}
+                className={cn(over === key && "project-group-drop")}
+                {...dropTarget(key)}
+              >
+                <TableRow role="row">
+                  <TableHead
+                    scope="rowgroup"
+                    role="rowheader"
+                    colSpan={columns}
+                    className="project-group-heading"
+                  >
+                    <div className="flex items-center gap-2">
+                      <ProjectGroupLabel
+                        name={name}
+                        count={count}
+                        dotColor={
+                          groupBy === "status"
+                            ? statusTone(name, groupIndex, groups.length).dot
+                            : undefined
+                        }
+                      />
+                      <AddToProjectGroup
+                        grouping={groupBy}
+                        value={key}
+                        name={name}
+                        onAdd={editable ? onAddGroupItem : undefined}
+                        onCreateIssue={editable ? onAddGroupIssue : undefined}
+                      />
+                    </div>
+                  </TableHead>
+                </TableRow>
+                {rows.map(renderRow)}
+              </TableBody>
+            ))
+          ) : (
+            <TableBody role="rowgroup">{page.items.map(renderRow)}</TableBody>
+          )}
+          {editable && onAddItem && (
+            <TableFooter role="rowgroup" className="project-table-add-row">
+              <TableRow role="row">
+                <TableCell role="cell" colSpan={columns}>
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="sm"
+                    aria-label="Add item to project table"
+                    onClick={onAddItem}
+                  >
+                    <PlusIcon data-icon="inline-start" aria-hidden="true" />
+                    Add item
+                  </Button>
+                </TableCell>
               </TableRow>
-              {rows.map(renderRow)}
-            </TableBody>
-          ))
-        ) : (
-          <TableBody role="rowgroup">{page.items.map(renderRow)}</TableBody>
-        )}
-      </Table>
+            </TableFooter>
+          )}
+        </Table>
+      </div>
     </>
   );
 }
@@ -455,6 +523,13 @@ export function ProjectRoadmap({
     1,
   );
   const days = (end - start) / day;
+  const todayStart = Date.UTC(
+    today.getUTCFullYear(),
+    today.getUTCMonth(),
+    today.getUTCDate(),
+  );
+  const todayOffset = ((todayStart - start) / day / days) * 100;
+  const showToday = todayOffset >= 0 && todayOffset <= 100;
   const months = [0, 1, 2].map(
     (i) =>
       new Date(
@@ -480,6 +555,15 @@ export function ProjectRoadmap({
       from === null ? 0 : Math.max(0, ((from - start) / day / days) * 100);
     const right =
       to === null ? 0 : Math.min(100, ((to - start) / day / days) * 100);
+    const statusIndex = Math.max(
+      0,
+      page.project.definition.statuses.indexOf(row.item.status),
+    );
+    const tone = statusTone(
+      row.item.status,
+      statusIndex,
+      page.project.definition.statuses.length,
+    );
     return (
       <div className="project-roadmap-row" role="row" key={row.item.id}>
         <div role="cell">
@@ -502,6 +586,13 @@ export function ProjectRoadmap({
           role="cell"
           style={{ backgroundSize: `${100 / days}% 100%` }}
         >
+          {showToday && (
+            <span
+              className="project-roadmap-today"
+              style={{ left: `${todayOffset}%` }}
+              aria-hidden="true"
+            />
+          )}
           {visible ? (
             <Button
               className="project-roadmap-bar"
@@ -509,6 +600,7 @@ export function ProjectRoadmap({
               style={{
                 left: `${left}%`,
                 width: `${Math.max(right - left, 1)}%`,
+                borderInlineStart: `3px solid ${tone.dot}`,
               }}
               disabled={!editable}
               aria-label={`Schedule ${row.work?.title ?? row.item.title}: ${row.item.start ?? row.item.end} to ${row.item.end ?? row.item.start}`}

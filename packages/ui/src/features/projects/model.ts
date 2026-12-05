@@ -217,3 +217,29 @@ export function blankItem(status: string): Item {
   };
 }
 export const priorities = ["No priority", "Urgent", "High", "Medium", "Low"];
+
+export type StatusTone = { dot: string; fg: string };
+
+export function statusTone(
+  status: string,
+  index: number,
+  total: number,
+): StatusTone {
+  const lower = status.toLowerCase();
+  if (/done|shipped|released|launched|fixed|complete/.test(lower))
+    return { dot: "var(--done)", fg: "var(--foreground)" };
+  if (/blocked|won|critical|bug/.test(lower))
+    return {
+      dot: "var(--destructive)",
+      fg: "var(--destructive-muted-foreground)",
+    };
+  if (/review|improve|ready to release/.test(lower))
+    return { dot: "var(--warning)", fg: "var(--warning-foreground)" };
+  if (/progress|building|confirmed|active/.test(lower))
+    return { dot: "var(--info)", fg: "var(--info-foreground)" };
+  if (/ready|went well|action|planned/.test(lower))
+    return { dot: "var(--success)", fg: "var(--success-foreground)" };
+  if (total > 1 && index === total - 1)
+    return { dot: "var(--done)", fg: "var(--foreground)" };
+  return { dot: "var(--muted-foreground)", fg: "var(--foreground)" };
+}

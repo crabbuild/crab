@@ -6,6 +6,7 @@ import {
   Settings2Icon,
   UsersIcon,
 } from "lucide-react";
+import { ProjectIcon } from "@primer/octicons-react";
 import { navigate, useRequest } from "@/lib/api";
 import { Link } from "@/components/navigation/link";
 import { Result } from "@/components/request/result";
@@ -29,6 +30,7 @@ import { checkpointDraft, itemDraft, readDraft } from "../draft-storage";
 import {
   blankItem,
   projectEndpoint,
+  statusTone,
   type Item,
   type ItemPage,
   type ProjectItemSelection,
@@ -274,6 +276,65 @@ function PlanningWorkspace({
   }, [commands.generation, resource.retry]);
   const editable =
     detail.can_manage && !project.archived && !commands.locked && !refreshing;
+  const savedGroupBy = selectedGrouping(
+    selected.layout,
+    project.definition.fields,
+    true,
+    selected.group_by,
+  );
+  const viewDirty =
+    !overview &&
+    !history &&
+    (layout !== selected.layout ||
+      status !== (selected.status ?? "") ||
+      priority !== (selected.priority?.toString() ?? "") ||
+      issueType !== (selected.issue_type_filter ?? "") ||
+      groupBy !== savedGroupBy);
+  function resetViewOverrides() {
+    filters({
+      status: undefined,
+      priority: undefined,
+      repository: undefined,
+      layout: undefined,
+      issue_type: undefined,
+      group_by: undefined,
+    });
+  }
+  async function saveViewChanges() {
+    if (!editable) return;
+    const result = await commands.submitOrganization(organization, {
+      kind: "edit",
+      project: project.id,
+      version: project.version,
+      archived: project.archived,
+      definition: {
+        ...project.definition,
+        views: project.definition.views.map((view) =>
+          view.id === selected.id
+            ? {
+                ...view,
+                layout,
+                status: status || null,
+                priority: priority ? Number(priority) : null,
+                issue_type_filter: issueType || null,
+                group_by: groupBy,
+              }
+            : view,
+        ),
+      },
+    });
+    if (result?.outcome === "applied") {
+      filters({
+        view: undefined,
+        pv: selected.id,
+        status: undefined,
+        priority: undefined,
+        layout: undefined,
+        issue_type: undefined,
+        group_by: undefined,
+      });
+    }
+  }
   async function changeItem(row: Row, edit: (item: Item) => Item) {
     if (row.restricted) return;
     if (!commands.account) return;
@@ -355,21 +416,25 @@ function PlanningWorkspace({
         <ArrowLeftIcon aria-hidden="true" />
         Projects
       </Link>
-      <header className="workspace-project-header">
-        <div>
-          <h1>
-            {project.definition.name}
-            {project.archived && <Badge variant="outline">Archived</Badge>}
-          </h1>
+      <header className="project-workspace-header">
+        <div className="project-workspace-title">
+          <div className="project-workspace-title-row">
+            <h1>
+              <ProjectIcon size={20} aria-hidden="true" />
+              <span>{project.definition.name}</span>
+            </h1>
+            {project.archived && <Badge variant="outline">Closed</Badge>}
+          </div>
           <p>
             {project.definition.description ||
               "Give this project a clear outcome and bring its work together."}
           </p>
         </div>
-        <div className="flex flex-wrap gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           {detail.can_manage && (
             <Button
               variant="outline"
+              size="sm"
               onClick={() => setSettings(true)}
               disabled={commands.locked}
             >
@@ -380,6 +445,7 @@ function PlanningWorkspace({
           {detail.can_admin && (
             <Button
               variant="outline"
+              size="sm"
               disabled={commands.locked}
               onClick={() => setAccess(true)}
             >
@@ -388,7 +454,7 @@ function PlanningWorkspace({
             </Button>
           )}
           {editable && (
-            <Button onClick={() => setEditing("new")}>
+            <Button size="sm" onClick={() => setEditing("new")}>
               <PlusIcon data-icon="inline-start" />
               Add work
             </Button>
@@ -424,12 +490,25 @@ function PlanningWorkspace({
           project={project}
           active={activeView}
           overview
+          issueTypes
           target={
             detail.can_manage && !project.archived
               ? { organization }
               : undefined
           }
           editable={editable}
+          onSelectView={(pv) =>
+            filters({
+              view: undefined,
+              pv,
+              status: undefined,
+              priority: undefined,
+              repository: undefined,
+              layout: undefined,
+              issue_type: undefined,
+              group_by: undefined,
+            })
+          }
           preserveSelection={() => {
             if (
               !overview &&
@@ -512,6 +591,7 @@ function PlanningWorkspace({
                   {filtered && (
                     <Button
                       variant="ghost"
+                      size="sm"
                       onClick={() =>
                         filters({
                           status: "",
@@ -523,6 +603,28 @@ function PlanningWorkspace({
                     >
                       Reset filters
                     </Button>
+                  )}
+                  {viewDirty && editable && (
+                    <>
+                      <Button
+                        type="button"
+                        variant="secondary"
+                        size="sm"
+                        disabled={commands.locked}
+                        onClick={() => void saveViewChanges()}
+                      >
+                        Save changes
+                      </Button>
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="sm"
+                        disabled={commands.locked}
+                        onClick={resetViewOverrides}
+                      >
+                        Discard
+                      </Button>
+                    </>
                   )}
                 </div>
               )}
@@ -573,12 +675,26 @@ function PlanningWorkspace({
                           {project.definition.statuses.at(-1)}
                         </p>
                         <dl>
-                          {project.definition.statuses.map((status) => (
-                            <div key={status}>
-                              <dt>{status}</dt>
-                              <dd>{page.counts[status] ?? 0}</dd>
-                            </div>
-                          ))}
+                          {project.definition.statuses.map((status, index) => {
+                            const tone = statusTone(
+                              status,
+                              index,
+                              project.definition.statuses.length,
+                            );
+                            return (
+                              <div key={status}>
+                                <dt className="flex items-center gap-2">
+                                  <span
+                                    className="size-2 shrink-0 rounded-full"
+                                    style={{ backgroundColor: tone.dot }}
+                                    aria-hidden="true"
+                                  />
+                                  <span>{status}</span>
+                                </dt>
+                                <dd>{page.counts[status] ?? 0}</dd>
+                              </div>
+                            );
+                          })}
                         </dl>
                       </section>
                     </section>
@@ -589,32 +705,64 @@ function PlanningWorkspace({
                         showNoMatches={filtered && showEmptyView}
                       />
                       {page.items.length || showEmptyView ? (
-                        <View
-                          page={page}
-                          viewId={selected.id}
-                          editable={editable && canManageItems}
-                          bulkTarget={
-                            layout !== "roadmap" &&
-                            canManageItems &&
-                            detail.can_manage &&
-                            !project.archived
-                              ? { organization }
-                              : undefined
-                          }
-                          onEdit={setEditing}
-                          onAddGroupItem={addGroupItem}
-                          onAddGroupIssue={
-                            canCreateIssue ? addGroupIssue : undefined
-                          }
-                          showIssueType={selected.show_issue_type}
-                          onIssueTypeChange={
-                            project.archived
-                              ? undefined
-                              : () => (after ? filters({}) : resource.retry())
-                          }
-                          groupBy={groupBy}
-                          onChangeItem={changeItem}
-                        />
+                        layout === "table" ? (
+                          <ProjectTable
+                            page={page}
+                            editable={editable && canManageItems}
+                            bulkTarget={
+                              canManageItems &&
+                              detail.can_manage &&
+                              !project.archived
+                                ? { organization }
+                                : undefined
+                            }
+                            onEdit={setEditing}
+                            onAddItem={
+                              editable && canManageItems
+                                ? () => setEditing("new")
+                                : undefined
+                            }
+                            onAddGroupItem={addGroupItem}
+                            onAddGroupIssue={
+                              canCreateIssue ? addGroupIssue : undefined
+                            }
+                            showIssueType={selected.show_issue_type}
+                            onIssueTypeChange={
+                              project.archived
+                                ? undefined
+                                : () => (after ? filters({}) : resource.retry())
+                            }
+                            groupBy={groupBy}
+                            onChangeItem={changeItem}
+                          />
+                        ) : (
+                          <View
+                            page={page}
+                            viewId={selected.id}
+                            editable={editable && canManageItems}
+                            bulkTarget={
+                              layout !== "roadmap" &&
+                              canManageItems &&
+                              detail.can_manage &&
+                              !project.archived
+                                ? { organization }
+                                : undefined
+                            }
+                            onEdit={setEditing}
+                            onAddGroupItem={addGroupItem}
+                            onAddGroupIssue={
+                              canCreateIssue ? addGroupIssue : undefined
+                            }
+                            showIssueType={selected.show_issue_type}
+                            onIssueTypeChange={
+                              project.archived
+                                ? undefined
+                                : () => (after ? filters({}) : resource.retry())
+                            }
+                            groupBy={groupBy}
+                            onChangeItem={changeItem}
+                          />
+                        )
                       ) : (
                         <Empty>
                           <EmptyHeader>

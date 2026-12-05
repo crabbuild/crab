@@ -63,6 +63,7 @@ import {
 } from "@/components/ui/tooltip";
 import { NewIssueDialog, NewProjectDialog } from "@/app/create-new-dialogs";
 import { DiscussionRecovery } from "@/components/discussion/create/recovery";
+import { ProjectDraftRecovery } from "@/features/projects/draft-recovery";
 import { signInHref } from "@/features/auth/sign-in";
 import { NotificationLink } from "@/features/notifications";
 import { navigate, useRequest, type Repository } from "@/lib/api";
@@ -534,6 +535,7 @@ export function GlobalHeader({
           )}
 
           <DiscussionRecovery csrf={session.csrf ?? ""} />
+          <ProjectDraftRecovery repositories={catalogRepositories} />
 
           {session.user && <NotificationLink current={notificationsActive} />}
 

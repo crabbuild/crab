@@ -22,7 +22,6 @@ import {
   ReleaseRecovery,
 } from "@/features/releases/recovery";
 import { TeamDraftRecovery } from "@/features/organizations/teams/draft-recovery";
-import { ProjectDraftRecovery } from "@/features/projects/draft-recovery";
 import { ProjectCommandsProvider } from "@/features/projects/commands";
 import { OrganizationProjects } from "@/features/projects/workspace";
 import { AppearanceControl, type Theme } from "@/app/theme/control";
@@ -594,7 +593,11 @@ export function App() {
                         setTheme={setTheme}
                         signingOut={signingOut}
                         onSignOut={() => void signOut()}
-                        catalogRepositories={catalog.data?.repositories ?? []}
+                        catalogRepositories={
+                          repositoryCatalog.data?.repositories ??
+                          catalog.data?.repositories ??
+                          []
+                        }
                       />
                       <main id="main" tabIndex={-1}>
                         <SettingsRecovery key={teamAccount} />
@@ -617,15 +620,6 @@ export function App() {
                         <TeamDraftRecovery
                           key={`team-drafts:${teamAccount}`}
                           account={teamAccount}
-                        />
-                        <ProjectDraftRecovery
-                          key={`project-drafts:${teamAccount}`}
-                          account={teamAccount}
-                          repositories={
-                            repositoryCatalog.data?.repositories ??
-                            catalog.data?.repositories ??
-                            []
-                          }
                         />
                         {(teamCommands.intent ||
                           teamCommands.failure ||

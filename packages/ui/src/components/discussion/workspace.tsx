@@ -80,7 +80,13 @@ export function DiscussionWorkspace({
 }: {
   repo: Repository;
   url: URL;
-  view: "issues" | "pulls" | "labels" | "milestones" | "issue-views";
+  view:
+    | "issues"
+    | "pulls"
+    | "labels"
+    | "milestones"
+    | "issue-views"
+    | "projects";
   showNavigation: boolean;
   children: ReactNode;
 }) {
@@ -230,7 +236,7 @@ export function DiscussionWorkspace({
     {
       label: "Projects",
       Icon: ProjectIcon,
-      active: false,
+      active: view === "projects",
       href: repoHref(repo, { view: "projects" }),
     },
     {

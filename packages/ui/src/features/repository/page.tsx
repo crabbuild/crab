@@ -300,6 +300,7 @@ export function RepositoryPage({
     view === "issue-views" ||
     view === "labels" ||
     view === "milestones" ||
+    (view === "projects" && !route?.project) ||
     (view === "issues" && !route?.issue) ||
     (view === "pulls" && !route?.pull);
   const branch = selected?.name.startsWith("refs/heads/")
@@ -702,7 +703,7 @@ export function RepositoryPage({
           />
         )}
       <div
-        className={`repo-body${view === "projects" ? " repo-project-workspace" : ""}${overview ? " repo-overview" : ""}${fileWorkspace ? " repo-file-workspace" : ""}${discussionNavigation ? " repo-discussion-workspace" : ""}${view === "pulls" && route?.pull && route.pullTab === "files" ? " repo-pull-files-workspace" : ""}${view === "settings" ? " repo-settings-workspace" : ""}`}
+        className={`repo-body${view === "projects" && route?.project ? " repo-project-workspace" : ""}${overview ? " repo-overview" : ""}${fileWorkspace ? " repo-file-workspace" : ""}${discussionNavigation ? " repo-discussion-workspace" : ""}${view === "pulls" && route?.pull && route.pullTab === "files" ? " repo-pull-files-workspace" : ""}${view === "settings" ? " repo-settings-workspace" : ""}`}
       >
         {publicReader && !publicView ? (
           <div className="notice">
@@ -768,16 +769,23 @@ export function RepositoryPage({
             </div>
           )
         ) : view === "projects" ? (
-          <Suspense
-            fallback={
-              <div className="notice" role="status">
-                <Spinner />
-                Loading projects…
-              </div>
-            }
+          <DiscussionWorkspace
+            repo={repo}
+            url={url}
+            view="projects"
+            showNavigation={discussionNavigation}
           >
-            <ProjectsPage repo={repo} url={url} project={route?.project} />
-          </Suspense>
+            <Suspense
+              fallback={
+                <div className="notice" role="status">
+                  <Spinner />
+                  Loading projects…
+                </div>
+              }
+            >
+              <ProjectsPage repo={repo} url={url} project={route?.project} />
+            </Suspense>
+          </DiscussionWorkspace>
         ) : view === "activity" ? (
           <Suspense
             fallback={
