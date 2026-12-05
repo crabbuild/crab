@@ -20,20 +20,22 @@ import { formatBytes, short } from "@/lib/format";
 import { repoHref, revisionAddress } from "@/lib/repository-route";
 import {
   BookIcon,
+  CodeIcon,
   FileIcon,
   FileDirectoryIcon,
   GitCommitIcon,
+  TableIcon,
 } from "@primer/octicons-react";
 import { lazy, Suspense, useCallback, useMemo, useState } from "react";
 import { storedContent } from "../files/content";
 import { MAX_PREVIEW_BYTES } from "../files/previews/model";
 import { queryFormat } from "../files/previews/data/query";
 import { RevisionPicker } from "../refs/picker";
+import { IndexedRows } from "./indexed-rows";
 import {
   type DatasetManifest,
   MANIFEST_PATH,
   datasetPath,
-  parseDatasetManifest,
   pathHex,
 } from "./model";
 
@@ -47,21 +49,18 @@ const MANIFEST_HEX = pathHex(MANIFEST_PATH);
 type Address = { repo: Repository; rev: string };
 type StudioLink = (selection?: Record<string, string | undefined>) => string;
 
-async function loadManifest(...args: Parameters<typeof request<FilePreview>>) {
+async function loadManifest(
+  ...args: Parameters<typeof request<DatasetManifest>>
+) {
   const start = performance.now();
   try {
-    const { data, timing } = await request<FilePreview>(...args);
+    const { data, timing } = await request<DatasetManifest>(...args);
     const revision = new URLSearchParams(args[0].split("?")[1]).get("rev");
-    if (
-      data.commit !== revision ||
-      data.classification !== "OrdinaryGit" ||
-      !/^100(644|755)$/.test(data.mode) ||
-      data.preview.state !== "inline"
-    )
+    if (data.commit !== revision)
       throw new Error(
-        `${MANIFEST_PATH} must be a regular UTF-8 Git file at this commit.`,
+        "The split list changed revisions. Try loading it again.",
       );
-    return { data: parseDatasetManifest(data.preview.text), timing };
+    return { data, timing };
   } catch (error) {
     if (error instanceof RequestFailure && error.status === 404)
       return {
@@ -133,7 +132,8 @@ function DatasetWorkbench({
     },
     [files, repo, rev, urls],
   );
-  const state = useRequest(urls[0], repo.id, load);
+  const format = queryFormat(displayHex(files[0]));
+  const state = useRequest(format ? urls[0] : null, repo.id, load);
   const source = useMemo(() => {
     if (!state.data) return;
     return {
@@ -143,7 +143,6 @@ function DatasetWorkbench({
         state.data.length > 1 ? state.data.map((file) => file.url) : undefined,
     };
   }, [state.data]);
-  const format = queryFormat(displayHex(files[0]));
   if (!format) return <p className="notice">Choose a supported data file.</p>;
   return (
     <Result state={state} timingLabel="Dataset files">
@@ -322,22 +321,24 @@ function DatasetSplits({
   manifest,
   params,
   href,
+  needsSignIn,
 }: Address & {
   manifest: DatasetManifest;
   params: URLSearchParams;
   href: StudioLink;
+  needsSignIn: boolean;
 }) {
-  const requestedConfig = params.get("config");
-  const requestedSplit = params.get("split");
-  const configuration =
-    requestedConfig === null
-      ? manifest.configurations[0]
-      : manifest.configurations.find(({ name }) => name === requestedConfig);
-  const split =
-    requestedSplit === null
-      ? configuration?.splits[0]
-      : configuration?.splits.find(({ name }) => name === requestedSplit);
-  const key = JSON.stringify([repo.id, rev, configuration?.name, split?.name]);
+  const configurations = [
+    ...new Set(manifest.splits.map(({ config }) => config)),
+  ];
+  const config = params.get("config") ?? configurations[0];
+  const splits = manifest.splits.filter((entry) => entry.config === config);
+  const requestedSplit = params.get("split") ?? splits[0]?.split;
+  const split = splits.find((entry) => entry.split === requestedSplit);
+  const files = useMemo(() => split?.files.map(pathHex) ?? [], [split]);
+  const panel = params.get("panel") === "sql" ? "sql" : undefined;
+  const showingSql = panel === "sql" || !split?.viewer;
+  const key = JSON.stringify([repo.id, rev, config, split?.split]);
   return (
     <>
       <div className="flex flex-wrap items-end gap-3 rounded-lg border bg-muted/30 p-4">
@@ -345,15 +346,17 @@ function DatasetSplits({
           Configuration
           <select
             className="min-h-8 max-w-full rounded-md border bg-background px-2 text-sm"
-            value={configuration?.name ?? ""}
-            onChange={(event) => navigate(href({ config: event.target.value }))}
+            value={splits.length ? config : ""}
+            onChange={(event) =>
+              navigate(href({ config: event.target.value, panel }))
+            }
           >
-            {!configuration && (
+            {!splits.length && (
               <option value="" disabled>
                 Select configuration
               </option>
             )}
-            {manifest.configurations.map(({ name }) => (
+            {configurations.map((name) => (
               <option key={name}>{name}</option>
             ))}
           </select>
@@ -362,13 +365,14 @@ function DatasetSplits({
           Split
           <select
             className="min-h-8 max-w-full rounded-md border bg-background px-2 text-sm"
-            disabled={!configuration}
-            value={split?.name ?? ""}
+            disabled={!splits.length}
+            value={split?.split ?? ""}
             onChange={(event) =>
               navigate(
                 href({
-                  config: configuration?.name,
+                  config,
                   split: event.target.value,
+                  panel,
                 }),
               )
             }
@@ -378,7 +382,7 @@ function DatasetSplits({
                 Select split
               </option>
             )}
-            {configuration?.splits.map(({ name }) => (
+            {splits.map(({ split: name }) => (
               <option key={name}>{name}</option>
             ))}
           </select>
@@ -395,7 +399,7 @@ function DatasetSplits({
               <Link
                 href={repoHref(repo, {
                   rev,
-                  path: manifest.card,
+                  path: pathHex(manifest.card),
                   kind: "Blob",
                 })}
               >
@@ -412,15 +416,56 @@ function DatasetSplits({
           </Button>
         </div>
       </div>
-      {configuration && split ? (
-        <DatasetWorkbench
-          key={key}
-          repo={repo}
-          rev={rev}
-          files={split.files}
-          name={`${configuration.name} / ${split.name}`}
-          historyId={key}
-        />
+      {split ? (
+        <>
+          {split.viewer && (
+            <nav aria-label="Split views" className="flex flex-wrap gap-2">
+              <Button
+                asChild
+                size="sm"
+                variant={showingSql ? "outline" : "secondary"}
+              >
+                <Link
+                  href={href({ config, split: split.split })}
+                  aria-current={showingSql ? undefined : "page"}
+                >
+                  <TableIcon /> Rows
+                </Link>
+              </Button>
+              <Button
+                asChild
+                size="sm"
+                variant={showingSql ? "secondary" : "outline"}
+              >
+                <Link
+                  href={href({ config, split: split.split, panel: "sql" })}
+                  aria-current={showingSql ? "page" : undefined}
+                >
+                  <CodeIcon /> SQL workbench
+                </Link>
+              </Button>
+            </nav>
+          )}
+          {showingSql ? (
+            <DatasetWorkbench
+              key={key}
+              repo={repo}
+              rev={rev}
+              files={files}
+              name={`${config} / ${split.split}`}
+              historyId={key}
+            />
+          ) : (
+            <IndexedRows
+              key={key}
+              repo={repo}
+              rev={rev}
+              config={config}
+              split={split.split}
+              needsSignIn={needsSignIn}
+            />
+          )}
+        </>
       ) : (
         <p className="notice" role="alert">
           The requested configuration or split is absent from this revision.
@@ -446,9 +491,7 @@ export default function RepositoryDatasets({
   const commit =
     rev && /^[a-f\d]{40}$/i.test(rev) ? rev.toLowerCase() : undefined;
   const manifest = useRequest<DatasetManifest | null>(
-    commit
-      ? endpoint(repo, "file-preview", { rev: commit, path_hex: MANIFEST_HEX })
-      : null,
+    commit ? endpoint(repo, "datasets/splits", { rev: commit }) : null,
     repo.id,
     loadManifest,
   );
@@ -465,9 +508,8 @@ export default function RepositoryDatasets({
       view: "datasets",
       rev: revision ? revisionAddress(refs, revision) : undefined,
       ...selection,
+      repository_id: params.get("repository_id") ?? undefined,
     });
-  const permalink = new URLSearchParams(params);
-  permalink.delete("repository_id");
   const commitLink =
     commit &&
     revision?.toLowerCase() !== commit &&
@@ -475,22 +517,18 @@ export default function RepositoryDatasets({
       view: "datasets",
       rev: commit,
       ...Object.fromEntries(
-        ["mode", "folder", "file", "config", "split"].map((key) => [
+        ["mode", "folder", "file", "config", "split", "panel"].map((key) => [
           key,
-          permalink.get(key) ?? undefined,
+          params.get(key) ?? undefined,
         ]),
       ),
+      repository_id: repo.id,
     });
 
   return (
     <section className="min-w-0 space-y-4" aria-label="Data Studio">
-      <header className="flex flex-wrap items-start justify-between gap-3 border-b py-3">
-        <div>
-          <h1 className="text-xl font-semibold tracking-tight">Data Studio</h1>
-          <p className="mt-1 text-sm text-muted-foreground">
-            Explore and query data at a repository revision.
-          </p>
-        </div>
+      <header className="flex flex-wrap items-center justify-between gap-3 border-b py-3">
+        <h1 className="text-xl font-semibold tracking-tight">Data Studio</h1>
         <div className="flex flex-wrap items-center gap-2">
           {revision && (
             <RevisionPicker
@@ -501,6 +539,7 @@ export default function RepositoryDatasets({
                   repoHref(repo, {
                     view: "datasets",
                     rev: revisionAddress(refs, name),
+                    repository_id: params.get("repository_id") ?? undefined,
                   }),
                 )
               }
@@ -511,6 +550,7 @@ export default function RepositoryDatasets({
               <Link
                 href={commitLink}
                 aria-label="Open commit-pinned Data Studio"
+                title="Open this view at the exact Git commit"
               >
                 <GitCommitIcon /> <code>{short(commit)}</code>
               </Link>
@@ -573,6 +613,10 @@ export default function RepositoryDatasets({
                     manifest={data}
                     params={params}
                     href={href}
+                    needsSignIn={
+                      repo.public_read_only === true &&
+                      refs.head?.oid !== commit
+                    }
                   />
                 )
               }
