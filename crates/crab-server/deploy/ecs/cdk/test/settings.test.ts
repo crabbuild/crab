@@ -1,0 +1,65 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { checkDiscovery } from "../src/onboarding";
+import { deploymentUrls, parseDeployment } from "../src/settings";
+
+const hostname = "git.fixture-dev.net";
+const issuer = "https://login.fixture-dev.net/tenant";
+const settings = {
+  stackName: "CrabTest",
+  hostname,
+  taskNetwork: "private",
+  image: `ghcr.io/crabbuild/crab-server@sha256:${"b".repeat(64)}`,
+  dns: { hostedZoneId: "Z0123456789TEST", hostedZoneName: "fixture-dev.net" },
+  identity: {
+    provider: "oidc",
+    issuer,
+    clientId: "oidc-client",
+    organization: {
+      id: "3be1e639-8181-4272-a8a1-cdbd3808293b",
+      handle: "team",
+      name: "Team",
+      ownerSubject: "exact-owner-sub",
+    },
+  },
+};
+
+test("registration URLs come from the configured host, and reserved domains fail", () => {
+  assert.deepEqual(deploymentUrls(hostname), {
+    origin: `https://${hostname}`,
+    callback: `https://${hostname}/auth/callback`,
+    backchannelLogout: `https://${hostname}/auth/backchannel-logout`,
+    scim: `https://${hostname}/scim/v2`,
+  });
+  for (const invalid of ["git.example.com", "https://git.fixture-dev.net", "git.fixture-dev.net:443"]) {
+    assert.throws(() => deploymentUrls(invalid), /DNS hostname/);
+  }
+});
+
+test("configuration rejects unknown values and secret text in place of an ARN", () => {
+  assert.throws(() => parseDeployment({ ...settings, callback: hostname }), /Unknown field/);
+  assert.throws(() => parseDeployment({ ...settings, identity: {
+    ...settings.identity, clientSecret: { arn: "secret-text" },
+  } }), /OIDC client secret ARN/);
+  assert.throws(() => parseDeployment({ ...settings, dns: { hostedZoneId: "Z0123456789TEST" } }), /both Route 53/);
+  assert.equal(parseDeployment(settings).identity.provider, "oidc");
+});
+
+test("OIDC discovery verifies the exact issuer and HTTPS endpoints", async ({ mock }) => {
+  const metadata = {
+    issuer,
+    authorization_endpoint: `${issuer}/authorize`,
+    token_endpoint: `${issuer}/token`,
+    jwks_uri: `${issuer}/keys`,
+    code_challenge_methods_supported: ["S256"],
+  };
+  mock.method(globalThis, "fetch", async (url: string) => {
+    assert.equal(url, `${issuer}/.well-known/openid-configuration`);
+    return Response.json(metadata);
+  });
+  await checkDiscovery(issuer);
+  metadata.token_endpoint = "http://login.fixture-dev.net/token";
+  await assert.rejects(checkDiscovery(issuer), /HTTPS URL/);
+  metadata.issuer = `${issuer}/`;
+  await assert.rejects(checkDiscovery(issuer), /exactly match/);
+});

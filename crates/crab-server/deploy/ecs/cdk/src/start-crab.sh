@@ -10,7 +10,17 @@ printf '%s' "$CRAB_STATE_KEY" > "$state/state-key"
 printf '%s\n' "$CRAB_PEER_CA" > "$state/peer-ca.crt"
 printf '%s\n' "$CRAB_PEER_CERTIFICATE" > "$state/peer.crt"
 printf '%s\n' "$CRAB_PEER_PRIVATE_KEY" > "$state/peer.key"
+if [[ -n "${CRAB_IDENTITY_CLIENT_SECRET+set}" ]]; then
+    printf '%s' "$CRAB_IDENTITY_CLIENT_SECRET" > "$state/identity-client-secret"
+fi
+if [[ -n "${CRAB_SCIM_TOKEN+set}" ]]; then
+    printf '%s' "$CRAB_SCIM_TOKEN" > "$state/scim-token"
+fi
+unset CRAB_IDENTITY_CLIENT_SECRET CRAB_SCIM_TOKEN
 initialize="$CRAB_STORAGE_INITIALIZED"
+organization_id="${CRAB_ORGANIZATION_ID:-}"
+organization_input="${CRAB_ORGANIZATION_INPUT:-}"
+unset CRAB_ORGANIZATION_ID CRAB_ORGANIZATION_INPUT
 unset CRAB_SERVER_CONFIG CRAB_STATE_KEY CRAB_PEER_CA CRAB_PEER_CERTIFICATE CRAB_PEER_PRIVATE_KEY CRAB_STORAGE_INITIALIZED
 
 crab() {
@@ -53,6 +63,11 @@ case "$initialize" in
         crab cells prepare-security-audit >/dev/null
         crab accounts prepare-security-audit >/dev/null
         crab accounts prepare-credentials >/dev/null
+        if [[ -n "$organization_id" ]]; then
+            # Retries use the same organization UUID and qualified first owner.
+            printf '%s' "$organization_input" | crab cells bootstrap-organization \
+                --organization "$organization_id" --input-file /dev/stdin >/dev/null
+        fi
         ;;
     true) ;;
     *) echo "Invalid Crab storage initialization state." >&2; exit 1 ;;

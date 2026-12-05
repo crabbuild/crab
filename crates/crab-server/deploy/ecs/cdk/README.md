@@ -1,85 +1,140 @@
 # Deploy Crab Server on AWS with CDK
 
-This CDK app provisions one Linux amd64 Fargate task, an HTTPS Application Load
-Balancer, versioned private S3 storage in the deployment region, and an
-invitation-only Cognito user pool. It serves the bundled UI, Git, and APIs
-through the same hostname. Crab uses Cognito for OIDC and owns sessions and
-repository permissions.
+This CDK app provisions an HTTPS Application Load Balancer, one ECS Fargate
+task, and private, versioned S3 storage in the deployment region. The UI, API,
+Git, and Git LFS share one hostname. Choose managed Cognito, direct GitHub
+OAuth, or an external OIDC provider for sign-in.
 
-This is the [ECS evaluation profile](../README.md). The singleton uses 1 vCPU,
-3 GiB memory, and 50 GiB temporary storage. A replacement can interrupt service.
-The 120-second Fargate stop limit can interrupt a long Git, LFS, or archive
-transfer. Qualify replacement, restore, and upgrade before moving critical
-repositories to this profile.
+The stack is the [ECS evaluation profile](../README.md). It runs one Linux amd64
+task with 1 vCPU, 3 GiB of memory, and 50 GiB of scratch. ECS replaces its
+singleton serially, so deployments can interrupt service. Fargate can stop
+the container after 120 seconds, while Crab permits longer Git, LFS, and
+archive transfers. For critical repositories, qualify the multi-replica
+[team profile](../../helm/crab-server/README.md) on EKS, including interrupted
+writes, backup and restore, and the exact upgrade pair.
 
-## Deploy
+## Register the identity client
 
-Use Node.js 22 or newer, AWS credentials for the target account and region, and
-a public DNS name you control. Supply a qualified Linux amd64
-`crab-server` image pinned by digest. Use the image reference from your Crab
-release evidence or an image built with the
-[server Dockerfile](../../Dockerfile) and published to ECR in the deployment
-account and region.
-
-From this directory, configure your AWS profile and run:
+Choose the real public DNS hostname first. Use Node.js 22 or newer, AWS CLI v2,
+credentials for the target account, and the server image pinned by digest.
+Install the CDK app dependencies:
 
 ```sh
 npm ci
-npm run cdk -- bootstrap
-
-read -r crab_admin_email
-npm run cdk -- deploy \
-  -c hostname=crab.example.com \
-  -c hostedZoneId=Z0123456789EXAMPLE \
-  -c hostedZoneName=example.com \
-  -c 'image=ghcr.io/crabbuild/crab-server@sha256:<qualified-digest>' \
-  --parameters "FirstUserEmail=$crab_admin_email"
 ```
 
-Enter the first user's email at the `read` prompt. Replace the full image
-reference with the pinned reference for your build. The hosted zone must be a
-public Route 53 zone that already answers for the selected hostname. CDK
-validates the ACM certificate and adds the ALB alias.
+For GitHub or an external OIDC provider, set `CRAB_HOSTNAME` to the hostname
+you own and `CRAB_IDENTITY_PROVIDER` to `github` or `oidc`. For OIDC, set
+`CRAB_OIDC_ISSUER` to the provider's exact issuer:
 
-For external DNS, omit the hosted zone settings and pass
-`-c certificateArn=<issued-ACM-certificate-ARN>`. The ACM certificate must
-cover the hostname and belong to the deployment region. Create a DNS-only CNAME
-from your hostname to the stack's `LoadBalancerDnsName` output.
+```sh
+set -- --hostname "$CRAB_HOSTNAME" --provider "$CRAB_IDENTITY_PROVIDER"
+if [ "$CRAB_IDENTITY_PROVIDER" = oidc ]; then
+  set -- "$@" --issuer "$CRAB_OIDC_ISSUER"
+fi
+npm run onboarding -- "$@"
+```
 
-The task uses its IAM role to access the `repositories/` prefix through an S3
-gateway endpoint. The VPC uses two public subnets without a NAT gateway. The
-task's security group accepts ingress on the proxy port only from the ALB
-security group. Management and peer TLS remain on loopback.
+The command prints the callback URL for the specified hostname. For OIDC, it
+also checks discovery and prints the back-channel logout and SCIM URLs. Use the
+printed values to register the application and assign the initial owner in
+GitHub or the company provider. A broker can register GitHub and company login
+upstream and expose one OIDC issuer to Crab. External client registration,
+tenant consent, and user or group assignment require access to that provider.
 
-## Sign in
+- **GitHub**. Register an organization-owned OAuth App. Use its client ID and
+  store the client secret as a plaintext string value in Secrets Manager. Use
+  the first owner's numeric GitHub user ID for `ownerSubject`. Crab uses the
+  GitHub account for identity and Crab roles for authorization.
+- **External OIDC**. Register an authorization-code client with S256 PKCE.
+  Request the `openid`, `profile`, and `email` scopes. Use the exact signed
+  `sub` the provider issues for the owner and this client. For a confidential
+  client, store its secret in Secrets Manager. For a public PKCE client, omit
+  `clientSecret`. To enable signed subject-scoped logout, register the printed
+  back-channel URL with session-required disabled.
+- **SCIM**. For OIDC deployments using SCIM, store a dedicated random 32–512
+  character token in Secrets Manager. Configure the provider with that token and
+  the printed SCIM URL. Map `externalId` to the exact OIDC `sub` and provision
+  the owner before their first login. Organization owners link provisioned groups
+  to Crab teams after sign-in. See [team sign-in](../../../docs/sign-in.md).
+- **Managed Cognito**. CDK registers the client, callback, and invitation-only
+  user pool. Set `CRAB_FIRST_USER_EMAIL` privately for the first deploy. The
+  Cognito sign-in page's **Forgot your password?** flow sets the first user's
+  password by email. Grant them access through Crab after sign-in.
 
-Open the stack's `Url`, select **Continue to sign in**, then **Forgot your
-password?** to set a password for the first account through email verification.
-The stack provisions the account without sending an invitation email. Add
-additional users in Cognito and grant them access through Crab's repository or
-organization settings. Use the Cognito user's stable OIDC subject for explicit
-repository grants, as described in [Team sign-in](../../../docs/sign-in.md).
+## Supply deployment parameters
 
-## Operate and remove the stack
+Save your deployment JSON outside version control and point `CRAB_CONFIG` to
+it. The app requires these settings:
 
-The first deployment prepares the new S3 root and waits for private Crab
-preflight before the ALB can route traffic. Secrets Manager preserves the peer
-identity and authentication state key across task replacement. For upgrades
-that change persistent formats, follow the
-[preparation and backup procedures](../../operations.md#manage-membership-and-sessions)
-before reopening ingress. The startup preflight blocks traffic until the
-operator prepares an existing root.
+| Field | Value to supply |
+| --- | --- |
+| `stackName` | A stable CloudFormation stack name in your account and region. |
+| `hostname` | Your real, lowercase public DNS hostname. CDK derives every identity URL from it. |
+| `image` | Your verified Linux amd64 server image reference pinned by SHA-256 digest. A private ECR repository must be in the deployment account and region. |
+| `taskNetwork` | `private` for private ECS subnets with a NAT gateway in each of two zones, or `public` for the lower-cost pilot with direct task egress. The ALB is public in both modes, and only its security group can reach the task proxy. |
+| `dns` | Supply both `hostedZoneId` and `hostedZoneName` for an existing, publicly delegated Route 53 zone. CDK creates an ACM certificate and an ALB alias. For external DNS, supply `certificateArn` for an issued regional ACM certificate and create a DNS-only CNAME from `hostname` to the `LoadBalancerDnsName` output. A Route 53 zone may also use an imported certificate. |
+| `identity` | An object with `provider` set to `cognito`, `github`, or `oidc`. OAuth clients supply `clientId`; OIDC also supplies `issuer`. GitHub requires `clientSecret`; OIDC may supply `clientSecret` and `scimToken`. Each secret reference contains the complete Secrets Manager `arn` and, if encrypted with a customer-managed key, its `kmsKeyArn`. |
 
-Repeat the CDK command with the same context and an updated image digest to
-change images. Use the `ClusterName` and `ServiceName` outputs for ECS Exec
-administration. Container config lives at `/var/lib/crab/server/server.toml`.
-Test browser sign-in, an authenticated Git push and fetch, and an LFS
-round-trip against a dedicated test repository for each qualified image.
+GitHub and OIDC require `identity.organization` with the organization `id`
+(a new UUID, kept for the lifetime of the deployment), `handle`, `name`, and
+`ownerSubject`. Crab bootstraps that organization and exact first-owner
+identity before exposing the service. Keep the hostname, client and owner
+binding stable after provisioning. Changing them in a deployed stack requires
+a separate migration. Manage later owner changes in Crab.
 
-Deploying the stack incurs AWS charges for the ALB, Fargate task, public IPv4
-addresses, storage, and usage of the supporting services. Run
-`npm run cdk -- destroy` with the same context to remove the serving
-infrastructure. Remove any external DNS record separately. CloudFormation
-retains the versioned repository bucket, Cognito pool, and Secrets Manager
-state on deletion. Restore or import those retained resources through a
-separate recovery procedure before pointing a fresh stack at existing data.
+Optional organization-owned resources:
+
+- `alarmTopicArn` links the unhealthy-target and ALB error alarms to an
+  existing SNS topic. Confirm that the topic's notifications reach your
+  operators.
+- `backup` with `planId` and `roleArn` adds the repository bucket to your
+  regional AWS Backup plan. Enable S3 in AWS Backup for the region. The
+  role must trust AWS Backup and have access to back up the bucket. Use
+  your plan's retention policy and verify scheduled backup and restore.
+  Preserve the matching auth state key and other required material separately.
+  The stack identifies its state secret in the `StateSecretArn` output.
+  See [AWS Backup for S3](https://docs.aws.amazon.com/aws-backup/latest/devguide/s3-backups.html)
+  and [Crab restore and replacement](../../operations.md#replace-a-version-or-restore-a-deployment).
+
+## Deploy and operate
+
+Select your credentials with `AWS_PROFILE` and set `AWS_REGION`. Bootstrap
+each account and region once:
+
+```sh
+npm run cdk -- bootstrap -c "config=$CRAB_CONFIG"
+```
+
+Then run:
+
+```sh
+npm run deploy -- --config "$CRAB_CONFIG" --region "$AWS_REGION"
+```
+
+The command checks the selected AWS account, Route 53 delegation or imported
+ACM certificate, identity discovery and secret references, and any configured
+backup or alarm integration, then runs CDK deploy. Use `--preflight-only` to
+run the checks without creating AWS resources. A pipeline can pass
+`--require-approval never` after reviewing the stack changes. External DNS
+operators add the DNS record after receiving the load balancer output.
+
+Open the stack's `Url`. Test browser sign-in, a private repository push and
+fetch, and an LFS round trip. For OIDC and SCIM, verify offboarding with both
+an existing browser session and Git credential. Secret rotation requires a
+new ECS task to pick up the new value. Keep the auth state key stable across
+replacements. Follow the preparation and backup procedures for image updates
+that change persistent formats.
+
+The task role accesses only the repository prefix through an S3 gateway
+endpoint. The execution role retrieves configured secret values from Secrets
+Manager. The management listener and peer TLS stay on task loopback. Use
+`ClusterName` and `ServiceName` from the stack outputs for private ECS Exec
+administration.
+
+ALB, ECS, storage, NAT gateways in private mode, and enabled integrations
+incur AWS charges. Remove the serving infrastructure with
+`npm run cdk -- destroy -c "config=$CRAB_CONFIG"`. Remove external DNS separately.
+CloudFormation retains the versioned repository bucket, any managed Cognito
+pool, and the authentication state secret. Follow the restore runbook before
+pointing a replacement deployment at existing data.

@@ -8,15 +8,19 @@ import { CrabServerStack } from "../src/stack";
 
 const digest = `sha256:${"a".repeat(64)}`;
 const env = { account: "123456789012", region: "us-west-2" };
-const hostname = "crab.example.com";
+const hostname = "git.fixture-dev.net";
 
 test("synthesizes HTTPS, scoped storage, and Cognito for a serial Fargate service", () => {
   const template = Template.fromStack(new CrabServerStack(new App(), "Example", {
     env,
-    hostname,
-    hostedZoneId: "Z0123456789EXAMPLE",
-    hostedZoneName: "example.com",
-    image: `ghcr.io/crabbuild/crab-server@${digest}`,
+    settings: {
+      stackName: "CrabTest",
+      hostname,
+      taskNetwork: "public",
+      dns: { hostedZoneId: "Z0123456789TEST", hostedZoneName: "fixture-dev.net" },
+      image: `ghcr.io/crabbuild/crab-server@${digest}`,
+      identity: { provider: "cognito" },
+    },
   }));
   template.hasResourceProperties("AWS::ECS::Service", {
     DesiredCount: 1,
@@ -82,9 +86,14 @@ test("synthesizes HTTPS, scoped storage, and Cognito for a serial Fargate servic
 test("supports external DNS with a regional certificate and a digest-pinned ECR image", () => {
   const template = Template.fromStack(new CrabServerStack(new App(), "ExternalDns", {
     env,
-    hostname,
-    certificateArn: "arn:aws:acm:us-west-2:123456789012:certificate/8d91594d-1a02-4643-934d-b717e26759f3",
-    image: `123456789012.dkr.ecr.us-west-2.amazonaws.com/crab-server@${digest}`,
+    settings: {
+      stackName: "CrabTest",
+      hostname,
+      taskNetwork: "public",
+      dns: { certificateArn: "arn:aws:acm:us-west-2:123456789012:certificate/8d91594d-1a02-4643-934d-b717e26759f3" },
+      image: `123456789012.dkr.ecr.us-west-2.amazonaws.com/crab-server@${digest}`,
+      identity: { provider: "cognito" },
+    },
   }));
   template.resourceCountIs("AWS::Route53::RecordSet", 0);
   template.resourceCountIs("AWS::CertificateManager::Certificate", 0);
@@ -103,4 +112,75 @@ test("generates an Ed25519 peer key and a CA-signed localhost certificate", asyn
   assert.equal(cert.verify(ca.publicKey), true);
   assert.equal(cert.checkPrivateKey(createPrivateKey(peer.peerPrivateKey)), true);
   assert.deepEqual(cert.keyUsage?.sort(), ["1.3.6.1.5.5.7.3.1", "1.3.6.1.5.5.7.3.2"]);
+});
+
+const fixture = {
+  stackName: "CrabTest",
+  hostname,
+  taskNetwork: "private" as const,
+  dns: { hostedZoneId: "Z0123456789TEST", hostedZoneName: "fixture-dev.net" },
+  image: `ghcr.io/crabbuild/crab-server@${digest}`,
+};
+const organization = {
+  id: "0a7eac9b-b0ed-460e-b019-4e1cbc72eea7",
+  handle: "team",
+  name: "Team",
+  ownerSubject: "12345",
+};
+const secretPrefix = "arn:aws:secretsmanager:us-west-2:123456789012:secret:";
+const clientSecret = { arn: `${secretPrefix}crab-identity-a1b2c3` };
+
+test("GitHub uses the requested origin, secret reference, and first-owner subject", () => {
+  const template = Template.fromStack(new CrabServerStack(new App(), "GitHub", {
+    env,
+    settings: { ...fixture, identity: { provider: "github", clientId: "github-app", clientSecret, organization } },
+  }));
+  template.resourceCountIs("AWS::Cognito::UserPool", 0);
+  template.hasOutput("OAuthCallbackUrl", { Value: `https://${hostname}/auth/callback` });
+  template.hasResourceProperties("AWS::ECS::TaskDefinition", {
+    ContainerDefinitions: [Match.objectLike({
+      Secrets: Match.arrayWith([{ Name: "CRAB_IDENTITY_CLIENT_SECRET", ValueFrom: clientSecret.arn }]),
+      Environment: Match.arrayWith([{ Name: "CRAB_ORGANIZATION_INPUT", Value: JSON.stringify({
+        owner: { issuer: "https://github.com", subject: organization.ownerSubject },
+        handle: organization.handle,
+        name: organization.name,
+      }) }]),
+    })],
+  });
+  const [task] = Object.values(template.findResources("AWS::ECS::TaskDefinition"));
+  assert.match(JSON.stringify(task.Properties.ContainerDefinitions[0].Environment), /provider = \\"github\\"/);
+  template.hasResourceProperties("AWS::ECS::Service", {
+    NetworkConfiguration: { AwsvpcConfiguration: { AssignPublicIp: "DISABLED" } },
+  });
+});
+
+test("enterprise inputs wire SCIM, a backup selection, and alarm routing", () => {
+  const tokenArn = `${secretPrefix}crab-scim-f6e5d4`;
+  const topic = "arn:aws:sns:us-west-2:123456789012:operations";
+  const backup = {
+    planId: "68b85fbe-85d8-46b6-b293-e02a40fbf7a2",
+    roleArn: "arn:aws:iam::123456789012:role/CrabBackup",
+  };
+  const template = Template.fromStack(new CrabServerStack(new App(), "Enterprise", {
+    env,
+    settings: {
+      ...fixture, backup, alarmTopicArn: topic,
+      identity: {
+        provider: "oidc", issuer: "https://login.fixture-dev.net/tenant", clientId: "enterprise",
+        organization, scimToken: { arn: tokenArn },
+      },
+    },
+  }));
+  template.hasOutput("OidcBackchannelLogoutUrl", { Value: `https://${hostname}/auth/backchannel-logout` });
+  template.hasOutput("ScimBaseUrl", { Value: `https://${hostname}/scim/v2` });
+  template.hasResourceProperties("AWS::ECS::TaskDefinition", {
+    ContainerDefinitions: [Match.objectLike({
+      Secrets: Match.arrayWith([{ Name: "CRAB_SCIM_TOKEN", ValueFrom: tokenArn }]),
+    })],
+  });
+  template.hasResourceProperties("AWS::CloudWatch::Alarm", { AlarmActions: [topic] });
+  template.hasResourceProperties("AWS::Backup::BackupSelection", {
+    BackupPlanId: backup.planId,
+    BackupSelection: Match.objectLike({ IamRoleArn: backup.roleArn }),
+  });
 });

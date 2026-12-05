@@ -5,7 +5,9 @@
   "scripts": {
     "build": "tsc --noEmit",
     "test": "tsx --test test/*.test.ts",
-    "cdk": "cdk"
+    "cdk": "cdk",
+    "onboarding": "tsx src/registration.ts",
+    "deploy": "tsx src/deploy.ts"
   },
   "engines": {
     "node": ">=22"
