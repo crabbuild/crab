@@ -195,7 +195,8 @@ jobs:
   cell-runtime-rustfs:
     name: Server Cell RustFS recovery
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    # Cold builds and the full server suite precede the process restart proof.
+    timeout-minutes: 60
     env:
       AWS_ACCESS_KEY_ID: crab
       AWS_SECRET_ACCESS_KEY: crab

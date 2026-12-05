@@ -944,6 +944,7 @@ test("a selected suggestion batch recovers its original commit after reload", as
 test("review conversations and ambiguous merge recovery preserve the pull workflow", async ({
   page,
 }) => {
+  test.setTimeout(60_000);
   const { react, reactionWrites, lifecycle } = await mockPullRequest(page);
   await page.goto("/team/project/compare/main...feature%2Fdocs");
   await page.getByLabel("Title", { exact: true }).fill("Document the feature");

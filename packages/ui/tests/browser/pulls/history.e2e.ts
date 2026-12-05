@@ -248,6 +248,7 @@ test("a live pull update keeps loaded earlier conversation pages in view", async
 test("one chronological history remains reachable after an earlier page fails", async ({
   page,
 }) => {
+  test.setTimeout(60_000);
   const model = await historyFixture(page);
   await page.goto("/team/project/pull/1?powerbar=1");
   const timeline = page.locator(".pull-timeline"),

@@ -1,8 +1,8 @@
 use std::sync::Arc;
 
 use slatedb::db_cache::{
-    CacheLoader, CachedEntry, CachedKey, DEFAULT_BLOCK_CACHE_CAPACITY, DEFAULT_META_CACHE_CAPACITY,
-    DbCache, SplitCache,
+    CacheFetch, CacheLoader, CachedEntry, CachedKey, DEFAULT_BLOCK_CACHE_CAPACITY,
+    DEFAULT_META_CACHE_CAPACITY, DbCache, SplitCache,
 };
 
 /// Create a byte-bounded SlateDB memory cache that coalesces concurrent loads.
@@ -34,17 +34,25 @@ impl MemoryCache {
         &self,
         key: CachedKey,
         loader: CacheLoader,
-    ) -> Result<CachedEntry, slatedb::Error> {
+    ) -> Result<CacheFetch, slatedb::Error> {
         // SlateDB's built-in Moka adapter does not merge concurrent misses.
         // Keep the previous cache's one-origin-read contract and preserve the
         // source chain when a shared fill fails for multiple waiters.
-        self.0
-            .try_get_with(key, async move { loader().await })
+        let entry = self
+            .0
+            .entry(key)
+            .or_try_insert_with(async move { loader().await })
             .await
             .map_err(|source| {
                 slatedb::Error::unavailable("metadata cache fill failed".to_owned())
                     .with_source(Box::new(source))
-            })
+            })?;
+        let fetch = if entry.is_fresh() {
+            CacheFetch::miss(entry.into_value())
+        } else {
+            CacheFetch::hit(entry.into_value())
+        };
+        Ok(fetch)
     }
 }
 
@@ -82,7 +90,7 @@ impl DbCache for MemoryCache {
         &self,
         key: CachedKey,
         loader: CacheLoader,
-    ) -> Result<CachedEntry, slatedb::Error> {
+    ) -> Result<CacheFetch, slatedb::Error> {
         self.fetch(key, loader).await
     }
 
@@ -90,7 +98,7 @@ impl DbCache for MemoryCache {
         &self,
         key: CachedKey,
         loader: CacheLoader,
-    ) -> Result<CachedEntry, slatedb::Error> {
+    ) -> Result<CacheFetch, slatedb::Error> {
         self.fetch(key, loader).await
     }
 
@@ -98,7 +106,7 @@ impl DbCache for MemoryCache {
         &self,
         key: CachedKey,
         loader: CacheLoader,
-    ) -> Result<CachedEntry, slatedb::Error> {
+    ) -> Result<CacheFetch, slatedb::Error> {
         self.fetch(key, loader).await
     }
 
@@ -106,7 +114,7 @@ impl DbCache for MemoryCache {
         &self,
         key: CachedKey,
         loader: CacheLoader,
-    ) -> Result<CachedEntry, slatedb::Error> {
+    ) -> Result<CacheFetch, slatedb::Error> {
         self.fetch(key, loader).await
     }
 }

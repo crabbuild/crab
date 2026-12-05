@@ -15,7 +15,7 @@ from cdn_qualification import CdnEvidenceError, decode, release_scopes, verify_c
 
 SCHEMA = "crab.provider-qualification"
 SCHEMA_VERSION = 1
-OBJECT_STORE_VERSION = "0.14.1"
+OBJECT_STORE_VERSION = "0.14.2"
 REQUIRED_CHECKS = {
     "isolated_prefix_preflight",
     "create_only",

@@ -171,7 +171,7 @@ identity; it is not an instruction to decode another path separator.
 
 ### 3.2 Current SDK conversion gap
 
-The workspace depends on `object_store` 0.14.1. Its `Path::from` constructor
+The workspace depends on `object_store` 0.14.2. Its `Path::from` constructor
 encodes problematic path segments and removes empty segments. For example,
 the dependency documents these transformations:
 
@@ -198,7 +198,7 @@ and URL-to-prefix parsing together. Do not introduce a reader that tries
 multiple encodings. Any changed physical spelling needs the release and
 migration decision in section 13.
 
-Dependency evidence: `object_store` 0.14.1, `src/path/mod.rs`, its `Path`
+Dependency evidence: `object_store` 0.14.2, `src/path/mod.rs`, its `Path`
 documentation and `From<&str>`/`FromIterator` implementations; version pinned
 in [`Cargo.lock`](../../../Cargo.lock). Feature evidence:
 [`artifact.rs`](../../../crates/crab-workflow/src/artifact.rs).

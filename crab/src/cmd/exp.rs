@@ -3416,7 +3416,7 @@ async fn push_experiments_to_remote(
 
         let metadata = read_local_metadata(repo_root, id)?;
         let snapshot_dir = workspace_dir_path(repo_root, id);
-        if metadata.status == "success" && !snapshot_dir.is_dir() {
+        if matches!(metadata.status.as_str(), "success" | "saved") && !snapshot_dir.is_dir() {
             return Err(CrabError::Configuration {
                 key: "exp push".to_owned(),
                 origin: format!(
@@ -3531,7 +3531,7 @@ async fn pull_experiment_from_store(
 ) -> Result<()> {
     let metadata = read_remote_metadata(store, prefix, id).await?;
     pull_checkpoint_state(store, prefix, repo_root, id).await?;
-    if metadata.status == "success" {
+    if matches!(metadata.status.as_str(), "success" | "saved") {
         restore_workspace_snapshot(store, prefix, repo_root, id).await?;
     }
     let results = crab_workflow::results::RemoteResults::new(

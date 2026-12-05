@@ -20,27 +20,34 @@ impl CacheCatalog {
                 )
                 .into());
             }
-            let path = root.join(CATALOG_FILE);
-            let mut connection = open_catalog(&pinned, &path)?;
-            // A confirmed user policy must survive more than process exit.
-            // Keep disposable accounting on NORMAL; sync this authority commit.
-            connection
-                .pragma_update(None, "synchronous", "FULL")
-                .map_err(|source| index_error(&path, source))?;
-            let transaction = connection
-                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-                .map_err(|source| index_error(&path, source))?;
-            let value = max_bytes.map_or_else(|| "unlimited".to_owned(), |bytes| bytes.to_string());
-            transaction
-                .execute(
-                    "INSERT INTO catalog_meta(key, value) VALUES ('retention_budget_bytes', ?1)
-                     ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                    [&value],
-                )
-                .map_err(|source| index_error(&path, source))?;
-            transaction
-                .commit()
-                .map_err(|source| index_error(&path, source))
+            let result = (|| {
+                let path = root.join(CATALOG_FILE);
+                let mut connection = open_catalog(&pinned, &path)?;
+                // A confirmed user policy must survive more than process exit.
+                // Keep disposable accounting on NORMAL; sync this authority commit.
+                connection
+                    .pragma_update(None, "synchronous", "FULL")
+                    .map_err(|source| index_error(&path, source))?;
+                let transaction = connection
+                    .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                    .map_err(|source| index_error(&path, source))?;
+                let value =
+                    max_bytes.map_or_else(|| "unlimited".to_owned(), |bytes| bytes.to_string());
+                transaction
+                    .execute(
+                        "INSERT INTO catalog_meta(key, value) VALUES ('retention_budget_bytes', ?1)
+                         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                        [&value],
+                    )
+                    .map_err(|source| index_error(&path, source))?;
+                transaction
+                    .commit()
+                    .map_err(|source| index_error(&path, source))
+            })();
+            // A concurrent fork can hold a copy of this descriptor until exec.
+            // Release the lock after SQLite closes, even if the write failed.
+            let _ = owner.unlock();
+            result
         })
         .await
         .map_err(|error| CacheError::Io(std::io::Error::other(error)))?

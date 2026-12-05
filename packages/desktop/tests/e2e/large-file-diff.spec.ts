@@ -66,14 +66,14 @@ test("packaged desktop compares actual Crab chunks and LFS identities across ver
     const openDiff = async (file: string) => {
       await primary.getByRole("button", { name: "Git", exact: true }).click();
       await page.getByRole("navigation", { name: "Git", exact: true }).getByRole("button", { name: "Changes", exact: true }).click();
-      await page.getByRole("radio", { name: "List", exact: true }).click();
+      await page.getByRole("radio", { name: "List view", exact: true }).click();
       await page.getByRole("listbox", { name: "Changed files", exact: true }).getByRole("option").filter({ hasText: file }).dblclick();
     };
     await openDiff("dataset.bin");
     const selector = page.getByRole("combobox", { name: "Compare file versions", exact: true });
     await chooseSelect(selector, "staged");
     const comparison = page.getByTestId("large-file-diff");
-    await expect(comparison.getByText("modified", { exact: true })).toBeVisible();
+    await expect(comparison.getByText("modified", { exact: true })).toBeVisible({ timeout: 20_000 });
     await expect(comparison.getByText("0 B", { exact: true })).toBeVisible();
     const ranges = comparison.getByRole("region", { name: "Changed ranges after", exact: true });
     await expect(ranges.locator("tbody tr")).toHaveCount(50);

@@ -46,6 +46,16 @@ async function fixture(
       });
     if (path === "/api/repos")
       return route.fulfill({ json: { repositories: [repo] } });
+    if (path.endsWith("/discussion-search")) {
+      expect(route.request().method()).toBe("GET");
+      const query = url.searchParams.get("query") ?? "";
+      const cursor = Number(url.searchParams.get("cursor"));
+      expect(cursor).toBeGreaterThanOrEqual(0);
+      expect(cursor).toBeLessThanOrEqual(query.length);
+      return route.fulfill({
+        json: { start: cursor, end: cursor, items: [], error: null },
+      });
+    }
     if (path.endsWith("/issue-views")) {
       expect(route.request().headers()["x-crab-repository-id"]).toBe(repo.id);
       if (route.request().method() === "GET")

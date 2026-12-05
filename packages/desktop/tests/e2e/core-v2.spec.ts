@@ -7,6 +7,7 @@ import { tmpdir } from "node:os";
 import { createHash, randomUUID } from "node:crypto";
 import { createServer } from "node:http";
 import { parse } from "yaml";
+import { daemonDirectory } from "../../electron/daemon/daemon-sessions";
 import { PROTOCOL_VERSION } from "../../electron/daemon/protocol";
 import { call, closeFixtureDaemon, packagedExecutable } from "./packaged-app";
 
@@ -17,6 +18,16 @@ const nextVersion = prerelease
   ? `${coreVersion}-${prerelease.split(".")[0]}.${Number(prerelease.split(".")[1]) + 1}`
   : `${major}.${minor}.${patch + 1}`;
 
+async function expectDaemonReady(page: Page): Promise<void> {
+  // The packaged window opens before the main process registers PTY IPC.
+  await expect.poll(() => page.evaluate(async () => {
+    try { return (await window.crab.getPtyMode()).resolvedMode; }
+    catch (error) {
+      if (!(error instanceof Error) || !error.message.includes("No handler registered")) throw error;
+      return undefined;
+    }
+  })).toBe("daemon");
+}
 
 async function closeFixtureTerminals(application: ElectronApplication, directory: string): Promise<void> {
   const repoPath = realpathSync(directory);
@@ -182,7 +193,7 @@ test("workflow sidebar manages files, flushes edits, and runs cross-file depende
     await page.getByRole("button", { name: "Run All", exact: true }).click();
     await expect(sidebar.getByRole("button", { name: "New workflow", exact: true })).toBeDisabled();
     await expect(files.getByRole("button").filter({ hasText: "prepare.workflow.yaml" })).toBeDisabled();
-    await expect(page.getByText("Completed", { exact: true })).toBeVisible({ timeout: 20_000 });
+    await expect(page.getByRole("tabpanel", { name: "Editor", exact: true }).getByText("Completed", { exact: true })).toBeVisible({ timeout: 20_000 });
     expect(readFileSync(path.join(repo, "model.txt"), "utf8")).toBe("preparedtrained");
     await expect(page.getByRole("region", { name: "Workflow output", exact: true })).toContainText("prepare.package: Completed");
     await page.screenshot({ path: test.info().outputPath("workflow-cross-file-run.png") });
@@ -285,7 +296,7 @@ test("workflow commands stream output and surface failures through the packaged 
     const primary = page.getByRole("navigation", { name: "Primary", exact: true });
     await primary.getByRole("button", { name: "Data Workflows", exact: true }).click();
     await page.getByRole("button", { name: "Run All", exact: true }).click();
-    await expect(page.getByText("Completed", { exact: true })).toBeVisible();
+    await expect(page.getByRole("tabpanel", { name: "Editor", exact: true }).getByText("Completed", { exact: true })).toBeVisible();
     const output = page.getByRole("region", { name: "Workflow output", exact: true });
     await expect(output.getByText("helloxxxx", { exact: true })).toBeVisible();
     await expect(output.getByText("hhhh", { exact: true })).toBeVisible();
@@ -298,7 +309,7 @@ test("workflow commands stream output and surface failures through the packaged 
     writeFileSync(path.join(repo, "crab.yaml"), workflow.replace('cmd: "echo hhhh"', `cmd: ${JSON.stringify(failedCommand)}`));
     await primary.getByRole("button", { name: "Data Workflows", exact: true }).click();
     await page.getByRole("button", { name: "Run All", exact: true }).click();
-    await expect(page.getByText("Failed", { exact: true })).toBeVisible();
+    await expect(page.getByRole("tabpanel", { name: "Editor", exact: true }).getByText("Failed", { exact: true })).toBeVisible();
     await expect(output.getByText("stage-failure", { exact: true })).toBeVisible();
     await expect(output.getByRole("alert")).toBeVisible();
     await expect(output.getByText(/xxxx: Failed/)).toBeVisible();
@@ -334,8 +345,10 @@ test("packaged desktop opens and reads a real repository through its v2 agent", 
   git(["add", "desktop-smoke.txt", "README.md"]);
   git(["-c", "user.name=Desktop test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false", "commit", "-m", "Desktop fixture"]);
   git(["branch", "topic"]);
+  // Chromium may initialize Keychain while opening Settings on macOS.
+  // This fixture exercises navigation and PTY recovery with an unsigned app.
   const application = await electron.launch({
-    executablePath, args: [`--user-data-dir=${path.join(root, "profile")}`],
+    executablePath, args: [`--user-data-dir=${path.join(root, "profile")}`, "--use-mock-keychain"],
     env: { ...process.env, HOME: home, USERPROFILE: home, CRAB_PTY_MODE: "auto", CRAB_CACHE_DIR: cache },
   });
   try {
@@ -350,7 +363,7 @@ test("packaged desktop opens and reads a real repository through its v2 agent", 
       const bridge = (window as unknown as { crab: { rpc: (method: string, params: unknown) => Promise<{ pong?: string }> } }).crab;
       try { return (await bridge.rpc("ping", {})).pong; } catch { return undefined; }
     })).toBe(desktopVersion);
-    expect(await page.evaluate(async () => (await window.crab.getPtyMode()).resolvedMode)).toBe("daemon");
+    await expectDaemonReady(page);
     const text = await page.evaluate(async root => {
       const bridge = (window as unknown as { crab: { rpc: (method: string, params: unknown) => Promise<Record<string, unknown>> } }).crab;
       const handle = await bridge.rpc("open_local", { repo_id: "smoke", path: root });
@@ -373,22 +386,27 @@ test("packaged desktop opens and reads a real repository through its v2 agent", 
     }
     const composer = page.getByPlaceholder("Ask anything. / for commands, @ for context, # for files…");
     const draft = "Keep this draft while managing skills @";
+    const skill = await page.evaluate(() => window.crab.skills.createSkill({
+      name: "smoke-review", description: "Check a repository change", scope: "user",
+    }));
+    expect(skill.success).toBe(true);
     await page.setViewportSize({ width: 880, height: 560 });
     await composer.fill(draft);
     const chatNavigation = page.getByRole("navigation", { name: "Agent chat", exact: true });
     await chatNavigation.getByRole("button", { name: "Skills", exact: true }).click();
     await expect(page.getByRole("heading", { name: "Skills", exact: true })).toBeVisible();
-    const skillSearch = page.getByPlaceholder("Search skills...");
+    const skillSearch = page.getByRole("textbox", { name: "Search skills", exact: true });
     await expect(skillSearch).toBeVisible();
     await skillSearch.fill("Unmatched skill search");
     await skillSearch.press("Enter");
+    await expect(page.getByText("No matching skills", { exact: true })).toBeVisible();
     await skillSearch.fill("");
     await expect(composer).toBeHidden();
-    await page.getByRole("button", { name: "New Skill", exact: true }).click();
-    await expect(page.getByRole("heading", { name: "New Skill", exact: true })).toBeVisible();
+    await page.getByRole("button", { name: "New skill", exact: true }).click();
+    await expect(page.getByRole("heading", { name: "New skill", exact: true })).toBeVisible();
     await page.getByRole("button", { name: "Cancel", exact: true }).click();
-    await page.getByRole("button", { name: "Install from URL", exact: true }).click();
-    await expect(page.getByRole("heading", { name: "Install Skill from URL", exact: true })).toBeVisible();
+    await page.getByRole("button", { name: "Install from GitHub", exact: true }).click();
+    await expect(page.getByRole("heading", { name: "Install from GitHub", exact: true })).toBeVisible();
     await page.getByRole("button", { name: "Cancel", exact: true }).click();
     await page.screenshot({ path: test.info().outputPath("skills-in-chat.png") });
     await chatNavigation.getByRole("button", { name: "Chats", exact: true }).click();
@@ -448,7 +466,7 @@ test("packaged desktop opens and reads a real repository through its v2 agent", 
     await expect(page.getByRole("heading", { name: "topic", exact: true, level: 1 })).toHaveCount(0);
     await expect(page.getByRole("tab", { name: "Worktrees", exact: true })).toHaveCount(0);
     await page.getByRole("button", { name: `View worktree ${path.basename(root)}`, exact: true }).click();
-    await expect(page.getByTitle("Close detail panel", { exact: true })).toBeVisible();
+    await expect(page.getByRole("button", { name: "Close", exact: true })).toBeVisible();
     await page.screenshot({ path: test.info().outputPath("git-worktrees.png") });
     await page.setViewportSize({ width: 880, height: 560 });
     await expect(gitNavigation.getByRole("button", { name: "Branches", exact: true })).toBeVisible();
@@ -460,7 +478,7 @@ test("packaged desktop opens and reads a real repository through its v2 agent", 
     await expect(page.getByRole("heading", { name: "topic", exact: true, level: 1 })).toBeVisible();
     await page.getByRole("button", { name: "Go forward", exact: true }).click();
     await expect(gitNavigation.getByRole("button", { name: "Worktrees", exact: true })).toHaveAttribute("aria-pressed", "true");
-    await expect(page.getByTitle("Close detail panel", { exact: true })).toBeVisible();
+    await expect(page.getByRole("button", { name: "Close", exact: true })).toBeVisible();
     await expect(primary.getByRole("button", { name: "Git", exact: true })).toHaveAttribute("aria-pressed", "true");
     await page.reload();
     await expect(page.getByRole("navigation", { name: "Git", exact: true }).getByRole("button", { name: "Worktrees", exact: true })).toHaveAttribute("aria-pressed", "true");
@@ -500,7 +518,7 @@ test("packaged desktop opens and reads a real repository through its v2 agent", 
     await expect(terminalPage).toBeVisible();
     await page.keyboard.press("Control+Backquote");
     await expect(terminalPage).toBeHidden();
-    await page.getByRole("button", { name: "Open Terminal", exact: true }).click();
+    await page.getByRole("banner").getByRole("button", { name: "Terminal", exact: true }).click();
     await expect(terminalPage).toBeVisible();
     const reopenedProof = path.join(root, "terminal-reopened-proof.txt");
     await terminal.focus();
@@ -534,7 +552,8 @@ for (const deletion of ["before-launch", "after-launch"] as const) {
   test(`terminal recovers when an idle daemon's bundle is removed ${deletion}`, async () => {
     test.skip(process.platform !== "darwin", "macOS node-pty spawns through an on-disk helper");
     test.setTimeout(120_000);
-    const executablePath = packagedExecutable();
+    // Electron resolves the bundle path before deriving the daemon's runtime key.
+    const executablePath = realpathSync(packagedExecutable());
     const root = realpathSync(mkdtempSync(path.join(process.env.CARGO_TARGET_DIR ?? tmpdir(), "terminal-runtime-recovery-")));
     const home = path.join(root, "home");
     const repository = path.join(root, "repository");
@@ -545,7 +564,13 @@ for (const deletion of ["before-launch", "after-launch"] as const) {
     cpSync(path.resolve(path.dirname(executablePath), "../.."), previousApp, { recursive: true, verbatimSymlinks: true });
     const env = { ...process.env, HOME: home, USERPROFILE: home, CRAB_CACHE_DIR: path.join(root, "cache") };
     const profile = path.join(root, "profile");
-    const pidFile = path.join(home, ".crab/desktop/daemon", `daemon-v${PROTOCOL_VERSION}.pid`);
+    const controlRoot = path.join(home, ".crab/desktop/daemon");
+    const pidFile = (bundle: string) => path.join(
+      daemonDirectory(controlRoot, path.join(bundle, "Contents/Resources/app.asar/dist-electron/daemon/daemon-main.cjs")),
+      `daemon-v${PROTOCOL_VERSION}.pid`,
+    );
+    const previousPidFile = pidFile(previousApp);
+    const currentPidFile = pidFile(path.resolve(path.dirname(executablePath), "../.."));
     let application: ElectronApplication | undefined;
     let repositoryOpened = false;
     try {
@@ -553,8 +578,8 @@ for (const deletion of ["before-launch", "after-launch"] as const) {
       let page = await application.firstWindow();
       await page.getByRole("button", { name: "Skip", exact: true }).click();
       await page.getByRole("button", { name: "No thanks", exact: true }).click();
-      await expect.poll(async () => (await page.evaluate(() => window.crab.getPtyMode())).resolvedMode).toBe("daemon");
-      const previous = JSON.parse(readFileSync(pidFile, "utf8")) as { pid: number; entryPath: string };
+      await expectDaemonReady(page);
+      const previous = JSON.parse(readFileSync(previousPidFile, "utf8")) as { pid: number; entryPath: string };
       expect(previous.entryPath.startsWith(previousApp)).toBe(true);
       const previousPid = previous.pid;
       await application.close();
@@ -564,8 +589,8 @@ for (const deletion of ["before-launch", "after-launch"] as const) {
       page = await application.firstWindow();
       await expect.poll(async () => { try { return (await call(page, "ping", {})).pong; } catch { return undefined; } }).toBe(desktopVersion);
       if (deletion === "after-launch") {
-        await expect.poll(async () => (await page.evaluate(() => window.crab.getPtyMode())).resolvedMode).toBe("daemon");
-        expect(JSON.parse(readFileSync(pidFile, "utf8")).pid).toBe(previousPid);
+        await expectDaemonReady(page);
+        expect(JSON.parse(readFileSync(previousPidFile, "utf8")).pid).toBe(previousPid);
         expect(await application.evaluate((_, entry) => process.getBuiltinModule("fs").existsSync(entry), previous.entryPath)).toBe(true);
         rmSync(previousApp, { recursive: true, force: true });
         expect(await application.evaluate((_, entry) => process.getBuiltinModule("fs").existsSync(entry), previous.entryPath)).toBe(true);
@@ -583,14 +608,14 @@ for (const deletion of ["before-launch", "after-launch"] as const) {
       await page.keyboard.type(`node -e "require('fs').writeFileSync(process.argv[1],process.cwd())" "${proof}"`);
       await page.keyboard.press("Enter");
       await expect.poll(() => (existsSync(proof) ? readFileSync(proof, "utf8") : "")).toBe(realpathSync(repository));
-      expect(JSON.parse(readFileSync(pidFile, "utf8")).pid).not.toBe(previousPid);
+      expect(JSON.parse(readFileSync(currentPidFile, "utf8")).pid).not.toBe(previousPid);
       await page.screenshot({ path: test.info().outputPath("terminal-runtime-recovered.png") });
     } finally {
       if (application) {
         try { if (repositoryOpened) await closeFixtureTerminals(application, repository); }
         finally { await application.close(); }
       }
-      if (existsSync(pidFile)) await closeFixtureDaemon(home);
+      await closeFixtureDaemon(home);
       rmSync(root, { recursive: true, force: true });
     }
   });
@@ -672,9 +697,9 @@ test("workspace sidebar filters, pins, remembers recents and restores collapse a
     await page.getByRole("button", { name: "No thanks", exact: true }).click();
     const toolbar = page.locator("aside").first();
     const toolbarActions = toolbar.getByRole("button");
-    await expect(toolbarActions.nth(0)).toHaveAttribute("title", "Open Repository");
-    await expect(toolbarActions.nth(1)).toHaveAttribute("title", "Open Workspace");
-    await expect(toolbarActions.nth(2)).toHaveAttribute("title", "Clone Repository");
+    await expect(toolbarActions.nth(0)).toHaveAccessibleName("Open Repository");
+    await expect(toolbarActions.nth(1)).toHaveAccessibleName("Open Workspace");
+    await expect(toolbarActions.nth(2)).toHaveAccessibleName("Clone Repository");
     await page.evaluate(workspace => window.crab.workspace.open(workspace), workspace);
     const region = () => page.getByRole("region", { name: "workspace workspace", exact: true });
     await expect(region().getByRole("button", { name: "Pin repo-30", exact: true })).toBeAttached();

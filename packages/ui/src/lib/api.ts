@@ -611,6 +611,9 @@ export function useRequest<T>(
           },
     );
 
+    // The session read establishes its own lifetime and never shares a prior
+    // refresh's pending promise. Let provisional effects clean up before it starts.
+    const bootstrap = address === "/api/session";
     async function read(quiet: boolean) {
       if (
         busy ||
@@ -625,9 +628,6 @@ export function useRequest<T>(
         const signal = quiet
           ? AbortSignal.any([controller.signal, AbortSignal.timeout(15_000)])
           : controller.signal;
-        // The self-session read establishes the next lifetime; it cannot inherit
-        // its own previous sign-in or share a prior refresh's pending promise.
-        const bootstrap = address === "/api/session";
         const owner = bootstrap
           ? { key: "bootstrap", current: lifetime.current }
           : session;
@@ -695,7 +695,8 @@ export function useRequest<T>(
       if (!document.hidden) void read(true);
     }
     if (watch) document.addEventListener("visibilitychange", visibilityChanged);
-    void read(false);
+    if (bootstrap) queueMicrotask(() => void read(false));
+    else void read(false);
     return () => {
       controller.abort();
       clearTimeout(timer);

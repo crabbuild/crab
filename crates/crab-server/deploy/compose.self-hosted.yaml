@@ -44,7 +44,10 @@ services:
         test -s "$$staging/organization.json"
         test -s "$$staging/state-key"
         mv -T "$$staging" "$$destination"
-    volumes: [settings:/var/lib/crab/server]
+    # Seed bootstrap-state from a path owned by the server UID.
+    volumes:
+      - settings:/var/lib/crab/server
+      - bootstrap-state:/var/lib/crab/cells
     read_only: true
     cap_drop: [ALL]
     security_opt: [no-new-privileges:true]
@@ -64,12 +67,22 @@ services:
       file: compose.yaml
       service: bucket-init
     profiles: [rustfs]
-    environment: *storage
+    user: "10001:10001"
+    environment:
+      <<: *storage
+      TMPDIR: /var/lib/crab/tmp
+    volumes: [bootstrap-state:/var/lib/crab/tmp]
     command:
       - |
-        if aws s3api head-bucket --bucket "${CRAB_SETUP_BUCKET:?}" 2>/dev/null; then
+        exists=$$(aws s3api list-buckets --output text \
+          --query "contains(Buckets[].Name, '${CRAB_SETUP_BUCKET:?}')")
+        if [ "$$exists" = True ]; then
           exit 0
         fi
+        test "$$exists" = False
+        # Retain permission to prepare empty auth state across startup retries.
+        umask 077
+        touch /var/lib/crab/tmp/prepare-auth
         aws s3api create-bucket --bucket "${CRAB_SETUP_BUCKET:?}"
 
   peer-init:
@@ -136,6 +149,14 @@ services:
           crab-server --config server.toml cells bootstrap-organization \
             --organization "${CRAB_SETUP_ORGANIZATION:?}" --input-file organization.json
           touch "$$marker"
+        fi
+        # Only a newly provisioned bundled bucket may prepare auth automatically.
+        preparation=/var/lib/crab/tmp/prepare-auth
+        if [ -f "$$preparation" ]; then
+          crab-server --config server.toml cells prepare-security-audit
+          crab-server --config server.toml accounts prepare-security-audit
+          crab-server --config server.toml accounts prepare-credentials
+          rm "$$preparation"
         fi
         exec crab-server --config server.toml team-preflight
     volumes:

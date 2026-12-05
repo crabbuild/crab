@@ -46,6 +46,15 @@ test("an owner confirms publication and a signed-out visitor can find the code",
     base_oid: "a".repeat(40),
     head_oid: "b".repeat(40),
     branches_available: true,
+    merge_requirements: {
+      protected: false,
+      required_approvals: 0,
+      approvals: 0,
+      changes_requested: 0,
+      checks_satisfied: true,
+      checks: [],
+      satisfied: true,
+    },
     rollup: null,
   };
   let guestPullReads = 0;

@@ -8,7 +8,7 @@ use object_store::ObjectStore;
 use object_store::path::Path as ObjectPath;
 use slatedb::config::{
     CheckpointOptions, CheckpointScope, CompactorOptions, CompressionCodec,
-    GarbageCollectorOptions, ScanOptions, Settings, WriteOptions,
+    GarbageCollectorOptions, ScanOptions, Settings,
 };
 use tracing::{debug, warn};
 
@@ -418,7 +418,7 @@ impl GitObjectLocatorWriter {
                 l0.len().saturating_add(
                     compacted
                         .iter()
-                        .map(|run| run.sst_views.len())
+                        .map(|run| run.sst_views().len())
                         .sum::<usize>(),
                 ),
             )
@@ -1649,13 +1649,6 @@ fn locator_settings(compact: bool) -> Settings {
     }
 }
 
-fn non_durable_write_options() -> WriteOptions {
-    WriteOptions {
-        await_durable: false,
-        ..WriteOptions::default()
-    }
-}
-
 fn metadata_batch(metadata: LocatorMetadata) -> slatedb::WriteBatch {
     let mut batch = slatedb::WriteBatch::new();
     batch.put(METADATA_KEY, encode_metadata(metadata));
@@ -1667,7 +1660,7 @@ async fn write_batch(
     batch: slatedb::WriteBatch,
     _operation: &'static str,
 ) -> Result<()> {
-    db.write_with_options(batch, &non_durable_write_options())
+    db.write(batch)
         .await
         .map(|_| ())
         .map_err(|source| MetadataError::SlateDbWrite {
@@ -1760,7 +1753,7 @@ fn active_sst_count(db: &slatedb::Db) -> u64 {
     let manifest = db.manifest();
     let l0 = u64::try_from(manifest.l0().len()).unwrap_or(u64::MAX);
     manifest.compacted().iter().fold(l0, |total, run| {
-        total.saturating_add(u64::try_from(run.sst_views.len()).unwrap_or(u64::MAX))
+        total.saturating_add(u64::try_from(run.sst_views().len()).unwrap_or(u64::MAX))
     })
 }
 

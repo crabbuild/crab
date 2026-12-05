@@ -14,7 +14,6 @@ import {
 } from "node:fs";
 import path from "node:path";
 import { call, closeFixtureDaemon, packagedExecutable } from "./packaged-app";
-import { PROTOCOL_VERSION } from "../../electron/daemon/protocol";
 
 test("native Results preserves real observations when authored plots fail", async () => {
   const evidence = process.env.CRAB_RESULTS_EVIDENCE;
@@ -164,12 +163,7 @@ test("native Results preserves real observations when authored plots fail", asyn
     expect(errors).toEqual([]);
   } finally {
     await app?.close();
-    if (
-      existsSync(
-        path.join(home, `.crab/desktop/daemon/daemon-v${PROTOCOL_VERSION}.pid`),
-      )
-    )
-      await closeFixtureDaemon(home);
+    await closeFixtureDaemon(home);
     rmSync(root, { recursive: true, force: true });
   }
 });

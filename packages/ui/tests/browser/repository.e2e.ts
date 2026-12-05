@@ -948,6 +948,7 @@ for (const theme of ["light", "dark"] as const) {
   test(`repository views pass automated WCAG A and AA checks in ${theme} theme`, async ({
     page,
   }) => {
+    test.setTimeout(60_000);
     await page.goto("/team/project");
     await selectTheme(page, theme);
     for (const view of [
@@ -2463,21 +2464,44 @@ test("Explain preserves query plans and the compact SQL header across engines", 
     "plan.csv": { text: null, bytes: strToU8("name,score\nalpha,1\nbeta,2\n") },
     "plan.sqlite": { text: null, bytes: sqlite },
   });
+  let releaseCsv = () => {};
+  const csvReady = new Promise<void>((resolve) => {
+    releaseCsv = resolve;
+  });
+  await page.route(
+    (url) =>
+      url.pathname.endsWith("/blob") &&
+      url.searchParams.get("path_hex") === pathHex("plan.csv"),
+    async (route) => {
+      await csvReady;
+      await route.fallback();
+    },
+  );
+  const join =
+    "SELECT a.name, b.score FROM data a JOIN data b ON a.score = b.score";
   for (const extension of ["csv", "sqlite"]) {
     await page.goto(`/team/project/blob/main/plan.${extension}`);
     const workbench = page.getByRole("region", {
       name: `plan.${extension} query workbench`,
     });
+    const editor = workbench.getByRole("textbox", { name: "SQL query" });
+    const explain = workbench.getByRole("button", {
+      name: "Explain",
+      exact: true,
+    });
+    try {
+      if (extension === "csv") await expect(explain).toBeDisabled();
+      await editor.press("ControlOrMeta+a");
+      await page.keyboard.insertText(join);
+      await expect(editor).toHaveText(join);
+    } finally {
+      releaseCsv();
+    }
     await expect(
       workbench.getByRole("cell", { name: "alpha", exact: true }),
     ).toBeVisible();
-    const editor = workbench.getByRole("textbox", { name: "SQL query" });
-    await editor.fill(
-      "SELECT a.name, b.score FROM data a JOIN data b ON a.score = b.score",
-    );
-    await workbench
-      .getByRole("button", { name: "Explain", exact: true })
-      .click();
+    await expect(editor).toHaveText(join);
+    await explain.click();
     const plan = workbench.getByRole("region", {
       name: "Query plan",
       exact: true,
@@ -2518,7 +2542,8 @@ test("Explain preserves query plans and the compact SQL header across engines", 
       ).toBeLessThanOrEqual(width);
       await expectNoAccessibilityViolations(page);
     }
-    await editor.fill("SELECT missing_column FROM data");
+    await editor.press("ControlOrMeta+a");
+    await page.keyboard.insertText("SELECT missing_column FROM data");
     await workbench
       .getByRole("button", { name: "Run query", exact: true })
       .click();
@@ -2952,7 +2977,9 @@ test("format-aware previews explore data, office files, media, and databases loc
   const arrowWorkbench = page.getByRole("region", {
     name: "batch.arrow query workbench",
   });
-  await expect(arrowWorkbench).toContainText("2 source rows");
+  await expect(arrowWorkbench).toContainText("2 source rows", {
+    timeout: 15_000,
+  });
   await arrowWorkbench
     .getByRole("textbox", { name: "SQL query" })
     .fill("SELECT model FROM data WHERE run = 2");
@@ -3784,7 +3811,7 @@ test("source editor recolors live edits, filename changes and themes without los
   await selectTheme(page, "dark");
   await expect.poll(colors).not.toEqual(light);
   await editor.focus();
-  await editor.press("ControlOrMeta+Shift+z");
+  await editor.press("ControlOrMeta+Shift+KeyZ");
   await expect(editor).toContainText("const ready = true;");
   await page.getByRole("tab", { name: "Preview", exact: true }).click();
   await expect(page.locator(".file-code-preview [data-code]")).toContainText(

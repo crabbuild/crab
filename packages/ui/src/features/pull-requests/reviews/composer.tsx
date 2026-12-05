@@ -50,13 +50,11 @@ export function InlineReviewComposer({
   const editor = useRef<HTMLTextAreaElement>(null);
   useEffect(() => {
     if (!active) return;
-    // The editor opens at the selected line; keep the new box in view instead
-    // of letting it appear below the viewport.
+    // The page reserves space for the sticky review toolbars. Finish the
+    // scroll before focusing so the browser does not run a competing scroll.
     node.current?.scrollIntoView({
-      block: "nearest",
-      behavior: window.matchMedia("(prefers-reduced-motion: reduce)").matches
-        ? "auto"
-        : "smooth",
+      block: "start",
+      behavior: "instant",
     });
     editor.current?.focus({ preventScroll: true });
   }, [active]);
@@ -109,7 +107,6 @@ export function InlineReviewComposer({
           onChange={(value) => onChange({ body: value })}
           disabled={busy}
           required
-          autoFocus={active}
           ref={editor}
         />
         {draft.side === "new" && draft.suggestionEnabled && (

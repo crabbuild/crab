@@ -344,7 +344,10 @@ async fn object_aliases_prefer_full_encodings_and_keep_every_physical_offset() {
     let (mut manifest, mut inventory, mut entries) = inputs(1);
     entries[0].1.metadata.delta_base_oid = Some(oid(0));
     let mut full = entries[0].1;
-    full.pack_id = MerkleHash::from([4; 32]);
+    // This pack sorts after the first by encoded bytes and before it as a hash.
+    let mut full_pack = [4; 32];
+    full_pack[7] = 2;
+    full.pack_id = MerkleHash::from(full_pack);
     full.metadata.delta_base_oid = None;
     full.metadata.kind = Some(crate::git_object_locator::GitObjectKind::Blob);
     entries.push((oid(0), full));

@@ -9,7 +9,6 @@ import {
 import { execFileSync } from "node:child_process";
 import {
   appendFileSync,
-  existsSync,
   mkdirSync,
   mkdtempSync,
   writeFileSync,
@@ -19,7 +18,6 @@ import {
 import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { pathToFileURL } from "node:url";
-import { PROTOCOL_VERSION } from "../../electron/daemon/protocol";
 import { call, closeFixtureDaemon, packagedExecutable } from "./packaged-app";
 import {
   checkResultsFailures,
@@ -716,12 +714,7 @@ test("Results retains an actual comparison after restart and cold remote report 
   } finally {
     await storage.close();
     await app?.close();
-    if (
-      existsSync(
-        path.join(home, `.crab/desktop/daemon/daemon-v${PROTOCOL_VERSION}.pid`),
-      )
-    )
-      await closeFixtureDaemon(home);
+    await closeFixtureDaemon(home);
     rmSync(root, { recursive: true, force: true });
   }
 });

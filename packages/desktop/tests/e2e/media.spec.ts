@@ -99,12 +99,17 @@ test("packaged media seeks large Crab and LFS files through retained byte ranges
       await page.locator(`[role="treeitem"][data-item-path="${file}"]`).click();
       const element = page.locator(file.endsWith("webm") ? "video" : "audio");
       await expect(element).toBeVisible();
-      await expect.poll(() => element.evaluate((node: HTMLMediaElement) => Number.isFinite(node.duration) && node.duration > 0)).toBe(true);
+      await expect(element).toHaveAttribute("src", /^crab-content:\/\/media\/[0-9a-f-]+$/);
+      if (previous) await expect(element).not.toHaveAttribute("src", previous);
       const url = await element.getAttribute("src");
-      expect(url).toMatch(/^crab-content:\/\/media\/[0-9a-f-]+$/);
       if (previous) await expect.poll(() => page.evaluate(async url => (await fetch(url, { method: "HEAD" })).status, previous!)).toBe(410);
       previous = url;
-      await element.evaluate((node: HTMLMediaElement) => { node.muted = true; node.currentTime = node.duration * 0.8; });
+      await expect.poll(() => element.evaluate((node: HTMLMediaElement) => {
+        if (!Number.isFinite(node.duration) || node.duration <= 0) return false;
+        node.muted = true;
+        node.currentTime = node.duration * 0.8;
+        return true;
+      })).toBe(true);
       await expect.poll(() => element.evaluate((node: HTMLMediaElement) => !node.seeking && Math.abs(node.currentTime - node.duration * 0.8) < 0.1)).toBe(true);
       await element.evaluate((node: HTMLMediaElement) => node.play());
       await expect.poll(() => element.evaluate((node: HTMLMediaElement) => node.currentTime > node.duration * 0.8 + 0.1)).toBe(true);

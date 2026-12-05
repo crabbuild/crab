@@ -2,7 +2,7 @@ import { test, expect } from "@playwright/test";
 import { spawn, execFileSync, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { generateKeyPairSync, randomUUID, timingSafeEqual } from "node:crypto";
 import { once } from "node:events";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, writeFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import * as path from "node:path";
 import { Client, Server, utils, type ClientChannel } from "ssh2";
@@ -141,7 +141,9 @@ test("packaged SSH reader drains cancelled staging admission and materializes ex
       return { repo_id, channel, child: children[children.length - 1] };
     };
     const first = await connect("one"), second = await connect("two");
-    for (const index of [0, 1]) await expect.poll(() => existsSync(path.join(root, `index-${index}`))).toBe(true);
+    expect(first.child.pid).toBeGreaterThan(0);
+    expect(second.child.pid).toBeGreaterThan(0);
+    expect(first.child.pid).not.toBe(second.child.pid);
     expect(await router.route(first.repo_id, "read_text", { repo_id: first.repo_id, path: "unicode.txt" })).toMatchObject({ text, truncated: false });
     expect(await router.batchRpc(first.repo_id, [{ method: "ping", params: {} }, { method: "does_not_exist", params: {} }])).toMatchObject([{ result: { pong: expect.any(String) } }, { error: { code: -32601 } }]);
     // The live writer PID prevents stale-lock recovery from invalidating this

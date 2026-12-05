@@ -360,6 +360,14 @@ for (const view of ["issues", "pulls"] as const) {
       name: "😕 reactions",
       exact: true,
     });
+    await thumbsUp.evaluate((item) =>
+      Promise.allSettled(
+        item
+          .closest('[role="menu"]')!
+          .getAnimations()
+          .map((animation) => animation.finished),
+      ),
+    );
     const upBox = (await thumbsUp.boundingBox())!;
     const downBox = (await thumbsDown.boundingBox())!;
     const confusedBox = (await confused.boundingBox())!;

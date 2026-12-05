@@ -262,7 +262,7 @@ impl GitObjectLocatorSession {
             builder = builder.with_reader_mode(DbReaderMode::Checkpoint(checkpoint.id));
         }
         let reader = match builder
-            .with_db_cache(crate::slatedb_cache(SESSION_CACHE_BYTES))
+            .with_db_cache(crate::slatedb_cache(SESSION_CACHE_BYTES), 0)
             .build()
             .await
         {
@@ -885,7 +885,7 @@ fn active_sst_count(reader: &slatedb::DbReader) -> u64 {
     let manifest = reader.manifest();
     let l0 = u64::try_from(manifest.l0().len()).unwrap_or(u64::MAX);
     manifest.compacted().iter().fold(l0, |total, run| {
-        total.saturating_add(u64::try_from(run.sst_views.len()).unwrap_or(u64::MAX))
+        total.saturating_add(u64::try_from(run.sst_views().len()).unwrap_or(u64::MAX))
     })
 }
 

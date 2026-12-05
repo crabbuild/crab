@@ -62,13 +62,12 @@ crab-write = { version = "=0.1.0", path = "crates/crab-write", default-features 
 crab-workflow = { version = "=0.1.0", path = "crates/crab-workflow", default-features = false }
 crab-xet = { version = "=0.1.0", path = "crates/crab-xet", default-features = false }
 
-# These crates share trait and data contracts with Crab's adapters. Xet 1.7.1
-# changes Client::upload_shard incompatibly; package consumers resolve without
-# this workspace's lockfile, so keep the qualified family aligned explicitly.
-xet-client = "=1.6.0"
-xet-core-structures = "=1.6.0"
-xet-data = "=1.6.0"
-xet-runtime = "=1.6.0"
+# These crates share trait and data contracts with Crab's adapters. Keep the
+# family aligned for package consumers that resolve without this lockfile.
+xet-client = "=1.8.1"
+xet-core-structures = "=1.8.1"
+xet-data = "=1.8.1"
+xet-runtime = "=1.8.1"
 
 gix = "0.83.0"
 gix-attributes = "0.33.0"
@@ -109,13 +108,13 @@ gix-validate = "0.11.1"
 gix-worktree = "0.52.0"
 gix-worktree-state = "0.30.0"
 
-aws-config = "1"
-aws-credential-types = "1"
-aws-sdk-dynamodb = "1"
-aws-sdk-iam = "1"
-aws-sdk-s3 = "1"
-aws-sdk-s3control = "1"
-aws-sdk-sts = "1"
+aws-config = "1.13.4"
+aws-credential-types = "1.3.1"
+aws-sdk-dynamodb = "1.141.0"
+aws-sdk-iam = "1.141.0"
+aws-sdk-s3 = "1.163.0"
+aws-sdk-s3control = "1.143.0"
+aws-sdk-sts = "1.130.0"
 azure_core = "0.21"
 azure_identity = { version = "0.21", default-features = false, features = ["development", "enable_reqwest_rustls", "old_azure_cli"] }
 azure_mgmt_storage = { version = "0.21", default-features = false, features = ["default_tag", "enable_reqwest_rustls"] }
@@ -125,17 +124,17 @@ google-cloud-storage = { version = "0.24", default-features = false, features = 
 google-cloud-token = "0.1.2"
 
 async-trait = "0.1"
-blake3 = "1.8"
+blake3 = "1.8.9"
 md-5 = "0.11"
-bytes = "1.11"
+bytes = "1.12.2"
 ed25519-dalek = "2.2"
 crc32fast = "1"
 dunce = "1"
 futures-util = "0.3"
 flate2 = "1"
 globset = "0.4"
-object_store = { version = "0.14.1", default-features = false }
-moka = { version = "=0.12.15", default-features = false, features = ["future"] }
+object_store = { version = "0.14.2", default-features = false }
+moka = { version = "=0.12.16", default-features = false, features = ["future"] }
 prost = "0.13"
 # Keep system/private CAs available without requiring platform TLS libraries.
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-native-roots"] }
@@ -147,13 +146,13 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 serde_yaml = "0.9"
 # Metadata supplies its coalescing cache without Foyer's eager TSC calibration.
-slatedb = { version = "=0.15.0", default-features = false, features = ["aws"] }
+slatedb = { version = "=0.18.1", default-features = false, features = ["aws"] }
 secrecy = { version = "=0.10.3" }
 sqlx = { version = "=0.9.0", default-features = false, features = ["runtime-tokio", "tls-rustls-aws-lc-rs", "postgres", "macros", "migrate", "uuid", "time", "json"] }
 tempfile = "3"
 thiserror = "2.0"
-tokio = "1.49"
-tokio-util = "0.7"
+tokio = "1.54.1"
+tokio-util = "0.7.20"
 toml = "0.8"
 tracing = "0.1"
 time = { version = "=0.3.47", features = ["formatting", "parsing", "serde", "serde-well-known"] }

@@ -322,6 +322,9 @@ async fn browser_branch_creation_publishes_an_existing_commit_for_native_git() {
     assert_eq!(catalog["repositories"][0]["protection_version"], 3);
     crate::tests::git::success(source.path(), &["checkout", "main"]).await;
 
+    // Pushes can leave background indexing with writer fences. Drain it before
+    // testing default-branch mutations under the exclusive sweep fences.
+    repo.finish_maintenance().await.unwrap();
     for domain in [repo.layout.global_prefix(), repo.layout.repo_prefix()] {
         let sweep = crab_coordination::GcFenceLease::acquire_sweep(
             repo.store.inner(),

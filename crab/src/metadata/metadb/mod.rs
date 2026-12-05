@@ -773,6 +773,7 @@ impl MetaDb {
                         path,
                         stores::file_index::DB_LABEL,
                         cache,
+                        FILE_INDEX_CACHE_ID,
                         &config,
                         read_only,
                     )
@@ -816,6 +817,7 @@ impl MetaDb {
                         path,
                         stores::chunk_index::DB_LABEL,
                         cache,
+                        CHUNK_INDEX_CACHE_ID,
                         &config,
                         read_only,
                     )
@@ -864,16 +866,22 @@ impl MetaDb {
     }
 }
 
+// Both indexes share the cache. SlateDB WAL table IDs are only unique within one DB.
+const FILE_INDEX_CACHE_ID: u64 = 0;
+const CHUNK_INDEX_CACHE_ID: u64 = 1;
+
 async fn open_canonical_metadb(
     store: Arc<dyn ObjectStore>,
     path: ObjectPath,
     label: &'static str,
     cache: Arc<dyn slatedb::db_cache::DbCache>,
+    cache_id: u64,
     config: &MetaDbEngineConfig,
     read_only: bool,
 ) -> Result<Db> {
     if read_only {
-        let reader = Db::open_readonly_with_cache(store, path, label, cache, config).await?;
+        let reader =
+            Db::open_readonly_with_cache(store, path, label, cache, cache_id, config).await?;
         if let Err(error) = validate_metadb_format(&reader, label).await {
             reader.close().await?;
             return Err(error);
@@ -886,6 +894,7 @@ async fn open_canonical_metadb(
         path.clone(),
         label,
         Arc::clone(&cache),
+        cache_id,
         config,
     )
     .await
@@ -900,7 +909,7 @@ async fn open_canonical_metadb(
         Err(error) => return Err(error),
     };
 
-    let writer = Db::open_with_cache(store, path, label, cache, config).await?;
+    let writer = Db::open_with_cache(store, path, label, cache, cache_id, config).await?;
     if fresh {
         let initialization = async {
             let format_key = key_codec::encode_system_key(key_codec::SYS_FORMAT_VERSION);

@@ -35,14 +35,20 @@ each subsystem, and how the components fit together.
 
 `.github/workflows/rust.yml` uses one preflight job for change classification,
 workflow syntax, repository documentation whitespace, and JSON evidence checks.
-Rust, browser, and web checks follow that job directly. `Required CI status`
+Rust, VFS, browser, and web checks follow that job directly. `Required CI status`
 remains the final gate and rejects failed or cancelled checks, including preflight.
 
 Web source and content changes share one dependency installation, production
 build, and link check. Source changes also run TypeScript, ESLint, and Vitest;
-content-only changes retain their build and link checks. The full Rust workspace
-suite, both browser shards, and specialist feature and OS matrices remain gated
-by their existing selection rules.
+content-only changes retain their build and link checks. The workspace test job
+and the isolated Linux VFS job together run the full Rust suite. The VFS job
+enables both FUSE and NFS and runs one fixture at a time with live diagnostics.
+The embedded frontend build typechecks the browser specs once for all four shards.
+
+Routine Desktop CI runs the full native integration suite on one runner per OS.
+Every target still builds and qualifies its own runtime and the packaged targets
+run their own smoke checks. Releases and manual runs execute the full native
+suite on every target.
 
 Architecture and native workflow jobs cache the external target directories
 used by Cargo. Static auth-helper and release-archive packaging checks share

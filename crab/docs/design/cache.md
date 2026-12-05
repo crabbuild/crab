@@ -103,21 +103,13 @@ availability dependency.
 
 ### Decoded-range cache
 
-The pinned `xet-client` 1.6.0 `ChunkCache` interface stores decoded contiguous
-chunk-index ranges keyed by xorb identity. `crab-cache::XetChunkCacheHandle`
-currently delegates disk ownership to the upstream `DiskCache`.
+Crab implements the Xet 1.8.1 `ChunkCache` trait in
+`crab-cache::XetChunkCacheHandle`. The cache stores decoded contiguous chunk
+ranges. Reconstructors share one live handle per cache directory.
 
-The upstream cache:
-
-- initializes synchronously by scanning existing entries;
-- keeps one weak process instance per cache directory;
-- verifies stored range CRCs on first use;
-- may evict any entry when its configured capacity is exceeded;
-- allows a previously inserted range to be absent later.
-
-Crab's wrapper supplies read-only filesystem stats plus explicit oldest-file
-prune and verification helpers. It does not make this family share one budget
-or lifecycle with `LocalCache`.
+The cache verifies entry lengths, offsets, and checksums on read. Individual
+chunks addressed by content hash also undergo hash verification. The shared
+cache catalog owns the byte budget and eviction across cache families.
 
 ### Persistent dedup index
 

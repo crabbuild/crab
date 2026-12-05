@@ -258,7 +258,7 @@ impl VerifiedObjectReader {
         self.output.read_exact(&mut bytes)?;
         let mut lf = [0];
         self.output.read_exact(&mut lf)?;
-        if lf != [b'\n'] {
+        if &lf != b"\n" {
             return Err(invalid().into());
         }
         let actual = gix_object::compute_hash(gix_hash::Kind::Sha1, kind, &bytes)?;

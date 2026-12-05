@@ -352,7 +352,8 @@ export function DataWorkbench({ bytes, format, name, size, url }: Props) {
   const historyKey = `crab:data-workbench:${url}`;
   const [generation, setGeneration] = useState(0);
   const [session, setSession] = useState<QuerySession>();
-  const [query, setQuery] = useState(defaultDataQuery);
+  const [queryDraft, setQueryDraft] = useState<string>();
+  const query = queryDraft ?? session?.defaultQuery ?? defaultDataQuery();
   const [result, setResult] = useState<QueryResult & { mode: RunMode }>();
   const [error, setError] = useState<WorkbenchError>();
   const [notice, setNotice] = useState<string>();
@@ -403,7 +404,6 @@ export function DataWorkbench({ bytes, format, name, size, url }: Props) {
         const initial = await value.query(value.defaultQuery);
         if (active && id === request.current) {
           setSession(value);
-          setQuery(value.defaultQuery);
           setRelationName(value.relations[0]?.name);
           setResult({ ...initial, mode: "query" });
           setPhase("ready");
@@ -559,7 +559,7 @@ export function DataWorkbench({ bytes, format, name, size, url }: Props) {
           format={format}
           relations={session?.relations ?? []}
           value={query}
-          onChange={setQuery}
+          onChange={setQueryDraft}
           onRun={(explain) => void execute(explain ? "explain" : "query")}
         />
         <div className="data-query-actions">
@@ -568,7 +568,7 @@ export function DataWorkbench({ bytes, format, name, size, url }: Props) {
               variant="ghost"
               size="xs"
               onClick={() =>
-                setQuery(
+                setQueryDraft(
                   selectedRelation
                     ? defaultDataQuery(selectedRelation.name)
                     : defaultDataQuery(),
@@ -581,7 +581,7 @@ export function DataWorkbench({ bytes, format, name, size, url }: Props) {
               variant="ghost"
               size="xs"
               onClick={() =>
-                setQuery(
+                setQueryDraft(
                   `SELECT count(*) AS rows\nFROM ${sqlIdentifier(selectedRelation?.name ?? "data")}`,
                 )
               }
@@ -594,7 +594,7 @@ export function DataWorkbench({ bytes, format, name, size, url }: Props) {
               disabled={!selectedRelation?.fields.length}
               onClick={() => {
                 if (session && selectedRelation)
-                  setQuery(
+                  setQueryDraft(
                     session.profileQuery(
                       selectedRelation.fields,
                       selectedRelation.name,
@@ -658,7 +658,7 @@ export function DataWorkbench({ bytes, format, name, size, url }: Props) {
                         variant="ghost"
                         size="xs"
                         className="h-auto"
-                        onClick={() => setQuery(item.query)}
+                        onClick={() => setQueryDraft(item.query)}
                       >
                         <code>
                           {item.query.split("\n", 1)[0] || "Empty query"}
