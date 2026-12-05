@@ -60,9 +60,9 @@ export async function generatePeerIdentity() {
   };
 }
 
-type Operation = "peer" | "finalize";
-type ResourceProperties = { Operation: "peer"; SecretArn: string }
-  | { Operation: "finalize"; SecretArn: string; UserPoolId: string; FirstUserEmail: string };
+type Operation = "peer" | "bind" | "finalize";
+type ResourceProperties = { Operation: "peer"; SecretArn: string; Binding?: string }
+  | { Operation: "finalize"; SecretArn: string; UserPoolId?: string; FirstUserEmail?: string };
 type Event = {
   RequestType: "Create" | "Update" | "Delete";
   PhysicalResourceId?: string;
@@ -74,7 +74,14 @@ type Material = {
   peerCa?: string;
   peerCertificate?: string;
   peerPrivateKey?: string;
+  binding?: string;
 };
+
+class IdentityChange extends Error {
+  constructor() {
+    super("Changing the canonical hostname, identity client, or organization bootstrap requires a separate migration.");
+  }
+}
 
 const secrets = new SecretsManagerClient({});
 const cognito = new CognitoIdentityProviderClient({});
@@ -105,7 +112,10 @@ async function writeState(secretId: string, operation: Operation, state: Materia
     }));
   } catch (error) {
     const current = await readState(secretId);
-    if (operation === "peer" ? !peerReady(current) : current.storageInitialized !== "true") {
+    const written = operation === "bind" ? current.binding === state.binding
+      : operation === "peer" ? peerReady(current) && current.binding === state.binding
+        : current.storageInitialized === "true";
+    if (!written) {
       throw error;
     }
   }
@@ -167,11 +177,18 @@ export async function handler(event: Event) {
   try {
     const current = await readState(properties.SecretArn);
     if (properties.Operation === "peer") {
+      if (current.binding && current.binding !== properties.Binding) {
+        throw new IdentityChange();
+      }
       if (!peerReady(current)) {
         if (current.peerCa || current.peerCertificate || current.peerPrivateKey || current.storageInitialized === "true") {
           throw new Error("Crab peer identity is incomplete.");
         }
-        await writeState(properties.SecretArn, "peer", { ...current, ...await generatePeerIdentity() });
+        await writeState(properties.SecretArn, "peer", {
+          ...current, ...await generatePeerIdentity(), binding: properties.Binding,
+        });
+      } else if (!current.binding && properties.Binding) {
+        await writeState(properties.SecretArn, "bind", { ...current, binding: properties.Binding });
       }
     } else {
       if (!peerReady(current)) {
@@ -180,9 +197,12 @@ export async function handler(event: Event) {
       if (current.storageInitialized !== "true") {
         await writeState(properties.SecretArn, "finalize", { ...current, storageInitialized: "true" });
       }
-      await enroll(properties.UserPoolId, properties.FirstUserEmail);
+      if (properties.UserPoolId && properties.FirstUserEmail) {
+        await enroll(properties.UserPoolId, properties.FirstUserEmail);
+      }
     }
   } catch (error) {
+    if (error instanceof IdentityChange) throw error;
     // Cognito errors can contain the submitted username. Keep CloudFormation
     // status and logs free of user email and material from the secret.
     throw new Error(`Crab ${properties.Operation} initialization failed (${error instanceof Error ? error.name : "unknown"}).`);

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -50,6 +50,7 @@ test("bootstrap replays keep the peer keys, state key, and first user's password
 
   const peer = {
     Operation: "peer",
+    Binding: "initial binding",
     SecretArn: "arn:aws:secretsmanager:us-west-2:123456789012:secret:example",
   } as const;
   const finalize = {
@@ -64,6 +65,10 @@ test("bootstrap replays keep the peer keys, state key, and first user's password
   await handler({ RequestType: "Update", ResourceProperties: finalize });
   await handler({ RequestType: "Delete", ResourceProperties: finalize });
   assert.deepEqual(JSON.parse(secret), { ...material, stateKey: initialKey, storageInitialized: "true" });
+  await assert.rejects(handler({
+    RequestType: "Update", ResourceProperties: { ...peer, Binding: "changed binding" },
+  }), /requires a separate migration/);
+  await handler({ RequestType: "Update", ResourceProperties: peer });
   assert.equal(writes, 2);
   assert.equal(passwordSets, 1);
 });
@@ -85,11 +90,18 @@ test("writes certificate files with the separator required by the management CLI
         CRAB_PEER_CERTIFICATE: "-----END CERTIFICATE-----",
         CRAB_PEER_PRIVATE_KEY: "-----BEGIN PRIVATE KEY-----",
         CRAB_STORAGE_INITIALIZED: "false",
+        CRAB_IDENTITY_CLIENT_SECRET: "client secret",
+        CRAB_SCIM_TOKEN: "scim token",
       },
     });
     const identity = readFileSync(join(directory, "peer.crt"), "utf8") +
       readFileSync(join(directory, "peer.key"), "utf8");
     assert.equal(identity, "-----END CERTIFICATE-----\n-----BEGIN PRIVATE KEY-----\n");
+    for (const [name, expected] of [["identity-client-secret", "client secret"], ["scim-token", "scim token"]]) {
+      const path = join(directory, name);
+      assert.equal(readFileSync(path, "utf8"), expected);
+      assert.equal(statSync(path).mode & 0o777, 0o600);
+    }
   } finally {
     rmSync(directory, { recursive: true });
   }
