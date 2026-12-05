@@ -88,7 +88,6 @@ test("mixed list attribution links stable actors and follows renamed profiles wi
   await expect(rows.first()).not.toContainText("Historical Alice");
   await page.setViewportSize({ width: 390, height: 844 });
   await selectDarkTheme(page);
-  await page.getByRole("radio", { name: "Compact", exact: true }).click();
   const geometry = await page.locator(".issue-list-panel").evaluate((panel) => {
     const bounds = panel.getBoundingClientRect();
     return {

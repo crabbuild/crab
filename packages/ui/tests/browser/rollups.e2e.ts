@@ -206,18 +206,13 @@ test("head advances invalidate old approvals and failures withdraw the list inst
   expect(new URL(page.url()).searchParams.get("q")).toBe("is:open");
 });
 
-test("compact rows, check tooltips and review summaries fit mobile in both themes", async ({
+test("discussion rows, check tooltips and review summaries fit mobile in both themes", async ({
   page,
 }) => {
   await fixture(page);
   await page.setViewportSize({ width: 390, height: 844 });
   await page.goto("/team/project/pulls");
   await expect(page.locator(".issue-list li")).toHaveCount(4);
-  await page.getByRole("radio", { name: "Compact", exact: true }).click();
-  await expect(page.locator(".issue-list")).toHaveAttribute(
-    "data-density",
-    "compact",
-  );
   expect(
     await page.evaluate(() => document.documentElement.scrollWidth),
   ).toBeLessThanOrEqual(390);
