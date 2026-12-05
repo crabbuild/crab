@@ -204,6 +204,12 @@ test("states and filters share one row on both discussion lists", async ({
         .toBe(true);
     }
 
+    await expect(state.getByRole("group")).toHaveCSS("height", "28px");
+    const more = filters.getByRole("button", { name: "More filters" });
+    for (const button of [more, sort]) {
+      await expect(button).toHaveCSS("height", "28px");
+      await expect(button).toHaveCSS("width", "28px");
+    }
     await closed.click();
     await expect(page).toHaveURL(/q=is%3Aclosed/);
     await expect(closed).toHaveAttribute("aria-current", "page");

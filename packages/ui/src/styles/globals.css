@@ -3703,18 +3703,17 @@ body:has([data-discussion-filter]) {
     display: none;
   }
   .discussion-toolbar-actions button {
-    min-width: --spacing(11);
-    min-height: --spacing(11);
+    min-width: --spacing(7);
+    padding-inline: 0;
   }
   .discussion-segments [data-slot="button"] {
-    min-height: calc(--spacing(11) - 2px);
     padding-inline: --spacing(2);
   }
   .discussion-density [data-slot="toggle-group-item"] {
     min-width: --spacing(11);
     min-height: calc(--spacing(11) - 2px);
   }
-  .discussion-toolbar .discussion-toolbar-selection {
+  .discussion-toolbar:has(.discussion-density) .discussion-toolbar-selection {
     min-height: --spacing(11);
   }
   /* The bar overlays the filters; wrapping would shift the selected rows. */
