@@ -12,8 +12,6 @@ import {
   type StackProps,
   aws_backup as backup,
   aws_certificatemanager as acm,
-  aws_cloudwatch as cloudwatch,
-  aws_cloudwatch_actions as cwActions,
   aws_cognito as cognito,
   aws_ec2 as ec2,
   aws_ecr as ecr,
@@ -21,18 +19,16 @@ import {
   aws_elasticloadbalancingv2 as elb,
   aws_iam as iam,
   aws_kms as kms,
-  aws_lambda as lambda,
-  aws_lambda_nodejs as nodejs,
   aws_logs as logs,
   aws_route53 as route53,
   aws_route53_targets as targets,
   aws_s3 as s3,
   aws_secretsmanager as secretsmanager,
-  aws_sns as sns,
-  custom_resources as custom,
 } from "aws-cdk-lib";
 import { Construct } from "constructs";
 import { deploymentUrls, requireLocalArn, type Deployment } from "./settings";
+import { deploymentState } from "./state";
+import { attachAlbAlarms } from "./alarms";
 
 interface CrabServerStackProps extends StackProps {
   settings: Deployment;
@@ -52,7 +48,6 @@ export class CrabServerStack extends Stack {
       ? route53.HostedZone.fromHostedZoneAttributes(this, "HostedZone", { hostedZoneId, zoneName: hostedZoneName })
       : undefined;
     if (certificateArn) requireLocalArn(certificateArn, this.account, this.region);
-    if (alarmTopicArn) requireLocalArn(alarmTopicArn, this.account, this.region);
 
     const urls = deploymentUrls(hostname);
     const firstUserEmail = identity.provider === "cognito" ? new CfnParameter(this, "FirstUserEmail", {
@@ -116,48 +111,10 @@ export class CrabServerStack extends Stack {
       authConfig.push(`scim_token_file = "${scratch}/scim-token"`);
     }
     const organization = identity.provider === "cognito" ? undefined : identity.organization;
-    const state = new secretsmanager.Secret(this, "State", {
-      removalPolicy: RemovalPolicy.RETAIN,
-      generateSecretString: {
-        secretStringTemplate: JSON.stringify({ storageInitialized: "false" }),
-        generateStringKey: "stateKey",
-        passwordLength: 64,
-        excludePunctuation: true,
-      },
-    });
-    const initialize = new nodejs.NodejsFunction(this, "Initialize", {
-      runtime: lambda.Runtime.NODEJS_22_X,
-      entry: join(__dirname, "initialize.ts"),
-      handler: "handler",
-      timeout: Duration.seconds(60),
-      bundling: { externalModules: [] },
-      logGroup: new logs.LogGroup(this, "InitializeLogs", {
-        retention: logs.RetentionDays.TWO_WEEKS,
-        removalPolicy: RemovalPolicy.DESTROY,
-      }),
-    });
-    initialize.addToRolePolicy(new iam.PolicyStatement({
-      actions: ["secretsmanager:GetSecretValue", "secretsmanager:PutSecretValue"],
-      resources: [state.secretArn],
-    }));
+    const binding = JSON.stringify([hostname, identity.provider, issuer, clientId,
+      createHash("sha256").update(JSON.stringify(organization ?? null)).digest("hex")]);
+    const { state, material, initialize, provider } = deploymentState(this, binding);
     managed?.userPool.grant(initialize, "cognito-idp:AdminGetUser", "cognito-idp:AdminCreateUser", "cognito-idp:AdminSetUserPassword");
-    const provider = new custom.Provider(this, "Initializer", {
-      onEventHandler: initialize,
-      frameworkLambdaLoggingLevel: lambda.ApplicationLogLevel.ERROR,
-      logGroup: new logs.LogGroup(this, "InitializerLogs", {
-        retention: logs.RetentionDays.TWO_WEEKS,
-        removalPolicy: RemovalPolicy.DESTROY,
-      }),
-    });
-    const material = new CustomResource(this, "InitializePeerIdentity", {
-      serviceToken: provider.serviceToken,
-      properties: {
-        Operation: "peer",
-        SecretArn: state.secretArn,
-        Binding: JSON.stringify([hostname, identity.provider, issuer, clientId,
-          createHash("sha256").update(JSON.stringify(organization ?? null)).digest("hex")]),
-      },
-    });
 
     const privateTasks = taskNetwork === "private";
     const vpc = new ec2.Vpc(this, "Network", {
@@ -324,24 +281,7 @@ ${authConfig.join("\n")}
     ready.node.addDependency(service);
     if (managed) ready.node.addDependency(managed.client, managed.domain);
 
-    if (alarmTopicArn) {
-      const topic = sns.Topic.fromTopicArn(this, "AlarmTopic", alarmTopicArn);
-      const action = new cwActions.SnsAction(topic);
-      const unavailable = targetGroup.metrics.healthyHostCount({ statistic: "Minimum" }).createAlarm(this, "NoHealthyTargets", {
-        threshold: 1,
-        evaluationPeriods: 2,
-        comparisonOperator: cloudwatch.ComparisonOperator.LESS_THAN_THRESHOLD,
-        treatMissingData: cloudwatch.TreatMissingData.BREACHING,
-      });
-      const errors = alb.metrics.httpCodeElb(elb.HttpCodeElb.ELB_5XX_COUNT, { statistic: "Sum" }).createAlarm(this, "LoadBalancerErrors", {
-        threshold: 1,
-        evaluationPeriods: 2,
-        comparisonOperator: cloudwatch.ComparisonOperator.GREATER_THAN_OR_EQUAL_TO_THRESHOLD,
-        treatMissingData: cloudwatch.TreatMissingData.NOT_BREACHING,
-      });
-      unavailable.addAlarmAction(action);
-      errors.addAlarmAction(action);
-    }
+    attachAlbAlarms(this, alb, targetGroup, alarmTopicArn, 1);
 
     if (zone) {
       new route53.ARecord(this, "Host", {

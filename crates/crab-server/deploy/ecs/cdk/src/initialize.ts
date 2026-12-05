@@ -19,7 +19,7 @@ import {
   X509CertificateGenerator,
 } from "@peculiar/x509";
 
-export async function generatePeerIdentity() {
+export async function generatePeerIdentity(peerName = "localhost") {
   const algorithm = { name: "Ed25519" };
   const caKeys = await crypto.subtle.generateKey(algorithm, true, ["sign", "verify"]) as CryptoKeyPair;
   const peerKeys = await crypto.subtle.generateKey(algorithm, true, ["sign", "verify"]) as CryptoKeyPair;
@@ -31,7 +31,7 @@ export async function generatePeerIdentity() {
   };
   const ca = await X509CertificateGenerator.createSelfSigned({
     ...validity,
-    name: "CN=Crab ECS Peer CA",
+    name: "CN=Crab Peer CA",
     keys: caKeys,
     extensions: [
       new BasicConstraintsExtension(true, 0, true),
@@ -40,7 +40,7 @@ export async function generatePeerIdentity() {
   });
   const certificate = await X509CertificateGenerator.create({
     ...validity,
-    subject: "CN=localhost",
+    subject: `CN=${peerName}`,
     issuer: ca.subject,
     publicKey: peerKeys.publicKey,
     signingKey: caKeys.privateKey,
@@ -48,7 +48,7 @@ export async function generatePeerIdentity() {
       new BasicConstraintsExtension(false, undefined, true),
       new KeyUsagesExtension(KeyUsageFlags.digitalSignature, true),
       new ExtendedKeyUsageExtension([ExtendedKeyUsage.serverAuth, ExtendedKeyUsage.clientAuth]),
-      new SubjectAlternativeNameExtension([{ type: "dns", value: "localhost" }]),
+      new SubjectAlternativeNameExtension([{ type: "dns", value: peerName }]),
     ],
   });
   const bytes = await crypto.subtle.exportKey("pkcs8", peerKeys.privateKey);
@@ -61,7 +61,7 @@ export async function generatePeerIdentity() {
 }
 
 type Operation = "peer" | "bind" | "finalize";
-type ResourceProperties = { Operation: "peer"; SecretArn: string; Binding?: string }
+type ResourceProperties = { Operation: "peer"; SecretArn: string; Binding?: string; PeerName?: string }
   | { Operation: "finalize"; SecretArn: string; UserPoolId?: string; FirstUserEmail?: string };
 type Event = {
   RequestType: "Create" | "Update" | "Delete";
@@ -185,7 +185,7 @@ export async function handler(event: Event) {
           throw new Error("Crab peer identity is incomplete.");
         }
         await writeState(properties.SecretArn, "peer", {
-          ...current, ...await generatePeerIdentity(), binding: properties.Binding,
+          ...current, ...await generatePeerIdentity(properties.PeerName), binding: properties.Binding,
         });
       } else if (!current.binding && properties.Binding) {
         await writeState(properties.SecretArn, "bind", { ...current, binding: properties.Binding });

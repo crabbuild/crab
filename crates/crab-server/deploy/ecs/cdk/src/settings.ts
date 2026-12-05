@@ -1,4 +1,13 @@
 import { readFileSync } from "node:fs";
+import { isIPv4 } from "node:net";
+
+export const eksWorkload = {
+  namespace: "crab",
+  service: "crab-server",
+  prefix: "repositories",
+  peerName: "crab-server-peer",
+  port: 8788,
+};
 
 interface Organization {
   id: string;
@@ -26,6 +35,13 @@ type Identity = { provider: "cognito" }
 type Dns = { hostedZoneId: string; hostedZoneName: string; certificateArn?: string }
   | { certificateArn: string; hostedZoneId?: never; hostedZoneName?: never };
 
+interface EksSettings {
+  version: string;
+  adminPrincipalArn: string;
+  assumeAdminRole: boolean;
+  publicApiCidrs: string[];
+}
+
 export interface Deployment {
   stackName: string;
   hostname: string;
@@ -33,7 +49,8 @@ export interface Deployment {
   dns: Dns;
   identity: Identity;
   alarmTopicArn?: string;
-  taskNetwork: "private" | "public";
+  taskNetwork?: "private" | "public";
+  eks?: EksSettings;
   backup?: { planId: string; roleArn: string };
 }
 
@@ -42,6 +59,7 @@ const secretArn = new RegExp(`^${arnPrefix}:secretsmanager:[a-z0-9-]+:\\d{12}:se
 const kmsArn = new RegExp(`^${arnPrefix}:kms:[a-z0-9-]+:\\d{12}:key/(?:[0-9a-f-]{36}|mrk-[0-9a-f]{32})$`);
 const acmArn = new RegExp(`^${arnPrefix}:acm:[a-z0-9-]+:\\d{12}:certificate/[0-9a-f-]{36}$`);
 const iamRoleArn = new RegExp(`^${arnPrefix}:iam::\\d{12}:role/[A-Za-z0-9/_+=.@-]+$`);
+const iamPrincipalArn = new RegExp(`^${arnPrefix}:iam::\\d{12}:(?:role|user)/[A-Za-z0-9/_+=.@-]+$`);
 const topicArn = new RegExp(`^${arnPrefix}:sns:[a-z0-9-]+:\\d{12}:[A-Za-z0-9_-]+$`);
 const dnsName = /^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
 const reservedDns = /(?:^|\.)(?:example\.(?:com|net|org)|example|invalid|localhost|test)$/;
@@ -103,7 +121,7 @@ export function loadDeployment(path: unknown): Deployment {
 }
 
 export function parseDeployment(input: unknown): Deployment {
-  const fields = record(input, "deployment", ["stackName", "hostname", "image", "dns", "identity", "alarmTopicArn", "taskNetwork", "backup"]);
+  const fields = record(input, "deployment", ["stackName", "hostname", "image", "dns", "identity", "alarmTopicArn", "taskNetwork", "backup", "eks"]);
   const stackName = field(fields.stackName, "CloudFormation stack name", /^[A-Za-z][A-Za-z0-9-]{0,127}$/);
   const hostname = field(fields.hostname, "hostname", dnsName);
   deploymentUrls(hostname);
@@ -159,12 +177,38 @@ export function parseDeployment(input: unknown): Deployment {
   }
 
   const taskNetwork = fields.taskNetwork;
-  if (taskNetwork !== "private" && taskNetwork !== "public") {
-    throw new Error("Choose private or public taskNetwork.");
+  let eks: EksSettings | undefined;
+  if (fields.eks !== undefined) {
+    if (taskNetwork !== undefined) throw new Error("taskNetwork applies only to ECS.");
+    if (identity.provider === "cognito") throw new Error("EKS requires a GitHub or external OIDC identity.");
+    const options = record(fields.eks, "eks", ["version", "adminPrincipalArn", "publicApiCidrs", "assumeAdminRole"]);
+    const cidrs = options.publicApiCidrs;
+    if (!Array.isArray(cidrs) || cidrs.length === 0 || !cidrs.every((cidr: unknown) => {
+      if (typeof cidr !== "string") return false;
+      const parts = cidr.split("/");
+      return parts.length === 2 && isIPv4(parts[0]) && /^(?:[1-9]|[12]\d|3[0-2])$/.test(parts[1]);
+    })) {
+      throw new Error("Provide restricted IPv4 CIDRs for the EKS public API endpoint.");
+    }
+    if (options.assumeAdminRole !== undefined && typeof options.assumeAdminRole !== "boolean") {
+      throw new Error("assumeAdminRole must be a boolean.");
+    }
+    eks = {
+      version: field(options.version, "EKS Kubernetes version", /^1\.\d{2}$/),
+      adminPrincipalArn: field(options.adminPrincipalArn, "EKS IAM principal ARN", iamPrincipalArn),
+      publicApiCidrs: cidrs as string[],
+      assumeAdminRole: options.assumeAdminRole === true,
+    };
+    if (eks.assumeAdminRole && !iamRoleArn.test(eks.adminPrincipalArn)) {
+      throw new Error("Supply an IAM role to assume for Kubernetes access.");
+    }
+  } else if (taskNetwork !== "private" && taskNetwork !== "public") {
+    throw new Error("Choose private or public taskNetwork for ECS.");
   }
   const backup = fields.backup === undefined ? undefined : record(fields.backup, "backup", ["planId", "roleArn"]);
   return {
-    stackName, hostname, image, dns: dnsConfig, identity, taskNetwork,
+    stackName, hostname, image, dns: dnsConfig, identity, eks,
+    taskNetwork: taskNetwork === "private" || taskNetwork === "public" ? taskNetwork : undefined,
     alarmTopicArn: optional(fields.alarmTopicArn, "SNS alarm topic ARN", topicArn),
     backup: backup && {
       planId: field(backup.planId, "AWS Backup plan ID", /^[0-9a-f-]{36}$/),

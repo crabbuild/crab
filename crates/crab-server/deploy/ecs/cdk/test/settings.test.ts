@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { checkAmazonCaa } from "../src/dns";
 import { checkDiscovery } from "../src/onboarding";
 import { deploymentUrls, parseDeployment } from "../src/settings";
 
@@ -62,4 +63,16 @@ test("OIDC discovery verifies the exact issuer and HTTPS endpoints", async ({ mo
   await assert.rejects(checkDiscovery(issuer), /HTTPS URL/);
   metadata.issuer = `${issuer}/`;
   await assert.rejects(checkDiscovery(issuer), /exactly match/);
+});
+
+
+test("ACM preflight honors inherited CAA and a more specific delegation", async () => {
+  const restrictiveParent = [{ critical: 0, issue: "letsencrypt.org" }];
+  await assert.rejects(
+    checkAmazonCaa(hostname, async (name) => name === hostname ? [] : restrictiveParent),
+    /CAA records at fixture-dev.net must authorize Amazon/,
+  );
+  await checkAmazonCaa(hostname, async (name) => name === hostname
+    ? [{ critical: 0, issue: "amazon.com; validationmethods=dns-01" }]
+    : restrictiveParent);
 });
