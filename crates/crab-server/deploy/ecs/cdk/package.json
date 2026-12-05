@@ -1,0 +1,28 @@
+{
+  "name": "@crabbuild/crab-server-aws",
+  "version": "0.1.0",
+  "private": true,
+  "scripts": {
+    "build": "tsc --noEmit",
+    "test": "tsx --test test/*.test.ts",
+    "cdk": "cdk"
+  },
+  "engines": {
+    "node": ">=22"
+  },
+  "dependencies": {
+    "@aws-sdk/client-cognito-identity-provider": "^3.0.0",
+    "@aws-sdk/client-secrets-manager": "^3.0.0",
+    "@peculiar/x509": "^1.14.0",
+    "aws-cdk-lib": "2.278.0",
+    "constructs": "^10.4.0",
+    "reflect-metadata": "^0.2.2"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "aws-cdk": "2.1149.0",
+    "esbuild": "^0.28.1",
+    "tsx": "^4.0.0",
+    "typescript": "~5.9.3"
+  }
+}

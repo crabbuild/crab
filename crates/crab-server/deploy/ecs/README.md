@@ -1,5 +1,10 @@
 # ECS Fargate deployment
 
+Use the [AWS CDK app](cdk/README.md) to provision the single-task evaluation
+profile with an HTTPS Application Load Balancer, same-region S3, and Cognito
+sign-in. Use this page for the standalone task definition and externally
+managed infrastructure.
+
 `task-definition.example.json` is an evaluation profile for running three or
 more `crab-server` tasks behind an Application Load Balancer. Use the
 Kubernetes chart for a team production candidate.
