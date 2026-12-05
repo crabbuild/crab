@@ -22,6 +22,7 @@ import {
   type Repository,
 } from "@/lib/api";
 import { type CodeThemes } from "@/lib/code-theme";
+import { useMediaQuery } from "@/lib/media-query";
 import {
   repoHref,
   repositoryRef,
@@ -49,11 +50,13 @@ import {
   lazy,
   useEffect,
   useLayoutEffect,
+  useRef,
   useState,
   type CSSProperties,
+  type MouseEvent,
 } from "react";
 import { CreateFile, DeleteFile, EditFile, UploadFiles } from "./files/editor";
-import { FileNavigation } from "./files/navigation";
+import { FileNavigation, FileTreePane } from "./files/navigation";
 import { LatestCommit } from "./latest-commit";
 import { ForkSync } from "./fork-sync";
 import {
@@ -238,9 +241,11 @@ export function RepositoryPage({
   const path = resolvedRoute?.path ?? "";
   const kind = resolvedRoute?.kind ?? "Tree";
   const creatingFile = view === "create";
-  const [showTree, setShowTree] = useState(
-    creatingFile ? matchMedia("(min-width: 641px)").matches : Boolean(path),
-  );
+  const compactFiles = useMediaQuery("(max-width: 640px)");
+  const [showTree, setShowTree] = useState(creatingFile || Boolean(path));
+  const [mobileTreeOpen, setMobileTreeOpen] = useState(false);
+  const treeOpener = useRef<HTMLElement | null>(null);
+  const repositoryTabs = useRef<HTMLElement>(null);
   const [searchFocusRequest, setSearchFocusRequest] = useState(0);
   const [treePaneWidth, setTreePaneWidth] = useState(DEFAULT_TREE_PANE_WIDTH);
   const [treePaneMax, setTreePaneMax] = useState(MAX_TREE_PANE_WIDTH);
@@ -248,17 +253,23 @@ export function RepositoryPage({
   // Code and Blame share one file workspace. Changing presentation must not
   // reopen an explorer the reader just closed.
   useEffect(
-    () =>
-      setShowTree(
-        creatingFile ? matchMedia("(min-width: 641px)").matches : Boolean(path),
-      ),
+    () => setShowTree(creatingFile || Boolean(path)),
     [path, creatingFile],
   );
+  useEffect(() => {
+    const nav = repositoryTabs.current;
+    const current = nav?.querySelector<HTMLElement>('[aria-current="page"]');
+    if (!nav || !current) return;
+    const viewport = nav.getBoundingClientRect();
+    const tab = current.getBoundingClientRect();
+    if (tab.left < viewport.left) nav.scrollLeft += tab.left - viewport.left;
+    if (tab.right > viewport.right)
+      nav.scrollLeft += tab.right - viewport.right;
+  }, [view, compactFiles]);
   useLayoutEffect(() => {
     const layout = fileLayout;
-    if (!layout || !showTree) return;
+    if (!layout || !showTree || compactFiles) return;
     const updateLimit = () => {
-      if (matchMedia("(max-width: 640px)").matches) return;
       // Suspense can keep this workspace hidden while file tools load.
       // Its zero width must not overwrite the reader's explorer size.
       const width = layout.clientWidth;
@@ -274,11 +285,12 @@ export function RepositoryPage({
     const observer = new ResizeObserver(updateLimit);
     observer.observe(layout);
     return () => observer.disconnect();
-  }, [fileLayout, showTree]);
-  const overview = view === "code" && !path && !showTree;
+  }, [fileLayout, showTree, compactFiles]);
+  const dockTree = showTree && !compactFiles;
+  const overview = view === "code" && !path && !dockTree;
   const fileWorkspace =
     (view === "code" || view === "blame" || view === "create") && !overview;
-  useWorkspaceHeight(fileWorkspace ? fileLayout : null);
+  useWorkspaceHeight(fileWorkspace && !compactFiles ? fileLayout : null);
   const issuesView =
     view === "issues" ||
     view === "labels" ||
@@ -294,7 +306,12 @@ export function RepositoryPage({
     ? selected
     : undefined;
   const canChangeFile = canWrite && branch && path && kind === "Blob";
+  function changeMobileTree(open: boolean) {
+    setMobileTreeOpen(open);
+    if (!open) setSearchFocusRequest(0);
+  }
   function selectEntry(entry: Entry) {
+    if (compactFiles) changeMobileTree(false);
     navigate(
       repoHref(repo, {
         rev: navigationRevision,
@@ -305,6 +322,7 @@ export function RepositoryPage({
   }
   function openFileAction(view: "create" | "upload") {
     if (!branch) return;
+    if (compactFiles) changeMobileTree(false);
     navigate(
       repoHref(repo, {
         rev: branch.name,
@@ -313,8 +331,18 @@ export function RepositoryPage({
       }),
     );
   }
-  function focusFileSearch() {
-    setShowTree(true);
+  function openFileTree(event?: MouseEvent<HTMLButtonElement>) {
+    if (compactFiles) {
+      // Touch Safari can dispatch a click without focusing its button.
+      const focused = event?.currentTarget ?? document.activeElement;
+      treeOpener.current = focused instanceof HTMLElement ? focused : null;
+      setMobileTreeOpen(true);
+    } else {
+      setShowTree(true);
+    }
+  }
+  function focusFileSearch(event?: MouseEvent<HTMLButtonElement>) {
+    openFileTree(event);
     setSearchFocusRequest((request) => request + 1);
   }
   async function createBranch(name: string) {
@@ -434,8 +462,8 @@ export function RepositoryPage({
       path={path}
       kind={kind}
       view={view}
-      treeOpen={showTree}
-      onOpenTree={() => setShowTree(true)}
+      treeOpen={dockTree}
+      onOpenTree={openFileTree}
       onSearch={focusFileSearch}
     />
   );
@@ -454,7 +482,11 @@ export function RepositoryPage({
   return (
     <>
       <div className="repo-header flex flex-col xl:flex-row xl:items-center xl:gap-3">
-        <nav aria-label="Repository" className="min-w-0 xl:flex-1">
+        <nav
+          ref={repositoryTabs}
+          aria-label="Repository"
+          className="min-w-0 xl:flex-1"
+        >
           {[
             {
               view: "code",
@@ -573,7 +605,7 @@ export function RepositoryPage({
               <RepoForkedIcon data-icon="inline-start" /> Fork
             </Button>
           )}
-          <div className="flex shrink-0 items-center gap-2">
+          <div className="repo-search-actions flex shrink-0 items-center gap-2">
             {showCodeSearch && (
               <Button asChild variant="outline" size="sm" className="shrink-0">
                 <Link
@@ -1061,7 +1093,7 @@ export function RepositoryPage({
                           className={
                             overview
                               ? "code-layout overview-layout"
-                              : showTree
+                              : dockTree
                                 ? "code-layout"
                                 : "code-layout no-sidebar"
                           }
@@ -1071,10 +1103,12 @@ export function RepositoryPage({
                             } as CSSProperties
                           }
                         >
-                          {showTree && (
-                            <aside
-                              id="repository-file-tree"
-                              className="tree-sidebar"
+                          {(compactFiles || dockTree) && (
+                            <FileTreePane
+                              compact={compactFiles}
+                              open={mobileTreeOpen}
+                              onOpenChange={changeMobileTree}
+                              returnFocus={treeOpener}
                             >
                               <div className="tree-sidebar-controls">
                                 <RepositoryRefControls
@@ -1111,28 +1145,43 @@ export function RepositoryPage({
                                       ?.focus()
                                   }
                                 />
-                                <Button
-                                  size="icon-sm"
-                                  onClick={() => setShowTree(false)}
-                                  aria-label="Close file tree"
-                                  aria-expanded={true}
-                                  variant="outline"
-                                >
-                                  <SidebarCollapseIcon data-icon="inline-start" />
-                                </Button>
+                                {!compactFiles && (
+                                  <Button
+                                    size="icon-sm"
+                                    onClick={() => setShowTree(false)}
+                                    aria-label="Close file tree"
+                                    aria-expanded={true}
+                                    variant="outline"
+                                  >
+                                    <SidebarCollapseIcon data-icon="inline-start" />
+                                  </Button>
+                                )}
                               </div>
-                              <RepositoryTree
-                                key={rev}
-                                repo={repo}
-                                rev={rev}
-                                activePath={path ? displayHex(path) : undefined}
-                                activePathHex={path || undefined}
-                                focusRequest={searchFocusRequest}
-                                onSelect={selectEntry}
-                              />
-                            </aside>
+                              {/* The tree can mount after a resize while a file
+                                  preview has active work. Keep its load local. */}
+                              <Suspense
+                                fallback={
+                                  <div className="notice" role="status">
+                                    <Spinner /> Loading files…
+                                  </div>
+                                }
+                              >
+                                <RepositoryTree
+                                  key={rev}
+                                  repo={repo}
+                                  rev={rev}
+                                  activePath={
+                                    path ? displayHex(path) : undefined
+                                  }
+                                  activePathHex={path || undefined}
+                                  touchTargets={compactFiles}
+                                  focusRequest={searchFocusRequest}
+                                  onSelect={selectEntry}
+                                />
+                              </Suspense>
+                            </FileTreePane>
                           )}
-                          {showTree && (
+                          {dockTree && (
                             <PaneResizer
                               className="tree-resizer"
                               label="Resize file tree pane"
@@ -1164,9 +1213,7 @@ export function RepositoryPage({
                                   theme={theme}
                                   codeThemes={codeThemes}
                                   onOpenTree={
-                                    !showTree
-                                      ? () => setShowTree(true)
-                                      : undefined
+                                    dockTree ? undefined : openFileTree
                                   }
                                 />
                               ) : (

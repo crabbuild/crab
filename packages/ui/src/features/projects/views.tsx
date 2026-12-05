@@ -1,7 +1,7 @@
 import { AssigneeAvatars } from "@/components/discussion/metadata";
 import { BlockedBadge } from "@/components/discussion/blocked-badge";
 import { IssueTypeBadge } from "@/components/discussion/issue-type-badge";
-import { useState } from "react";
+import { useState, type ReactNode } from "react";
 import {
   CircleDotIcon,
   FileTextIcon,
@@ -171,6 +171,23 @@ function ProjectGroupLabel({ name, count }: { name: string; count: number }) {
   );
 }
 
+function ProjectFieldCell({
+  label,
+  children,
+}: {
+  label: string;
+  children: ReactNode;
+}) {
+  return (
+    <TableCell role="cell">
+      <span className="project-field-label" aria-hidden="true">
+        {label}
+      </span>
+      {children}
+    </TableCell>
+  );
+}
+
 export function ProjectTable({
   repo,
   page,
@@ -216,11 +233,13 @@ export function ProjectTable({
   const renderRow = (row: Row) => (
     <TableRow
       key={row.item.id}
+      role="row"
+      className="project-item-row"
       data-state={selection.checked(row) ? "selected" : undefined}
       {...draggable(row)}
     >
       {bulkTarget && (
-        <TableCell className="w-px">
+        <TableCell role="cell" className="project-table-select w-px">
           {!row.restricted && (
             <Checkbox
               aria-label={`Select ${row.work?.title ?? row.item.title}`}
@@ -233,27 +252,27 @@ export function ProjectTable({
           )}
         </TableCell>
       )}
-      <TableCell className="project-table-title">
+      <TableCell role="cell" className="project-table-title">
         <ItemTitle repo={repo} row={row} />
       </TableCell>
       {showType && (
-        <TableCell>
+        <ProjectFieldCell label="Type">
           <ProjectIssueType
             row={row}
             repo={repo}
             options={types}
             onChange={onIssueTypeChange}
           />
-        </TableCell>
+        </ProjectFieldCell>
       )}
-      <TableCell>
+      <ProjectFieldCell label="Assignees">
         {row.assignees.length ? (
           <AssigneeAvatars assignees={row.assignees} />
         ) : (
           <span className="muted">Unassigned</span>
         )}
-      </TableCell>
-      <TableCell>
+      </ProjectFieldCell>
+      <ProjectFieldCell label="Status">
         {editable && !row.restricted ? (
           <Select
             value={row.item.status}
@@ -279,17 +298,23 @@ export function ProjectTable({
         ) : (
           <Badge variant="secondary">{row.item.status}</Badge>
         )}
-      </TableCell>
-      <TableCell>{priorities[row.item.priority]}</TableCell>
-      <TableCell>{row.item.end ?? "—"}</TableCell>
+      </ProjectFieldCell>
+      <ProjectFieldCell label="Priority">
+        {priorities[row.item.priority]}
+      </ProjectFieldCell>
+      <ProjectFieldCell label="Target date">
+        {row.item.end ?? "—"}
+      </ProjectFieldCell>
       {fields.map((f) => (
-        <TableCell key={f.id}>{row.item.values[f.id] ?? "—"}</TableCell>
+        <ProjectFieldCell label={f.name} key={f.id}>
+          {row.item.values[f.id] ?? "—"}
+        </ProjectFieldCell>
       ))}
-      <TableCell>
+      <ProjectFieldCell label="Linked work">
         <LinkedItems repo={repo} row={row} />
-      </TableCell>
+      </ProjectFieldCell>
       {editable && (
-        <TableCell>
+        <TableCell role="cell" className="project-table-edit">
           <Button
             size="icon-sm"
             variant="ghost"
@@ -314,11 +339,14 @@ export function ProjectTable({
           disabled={!editable}
         />
       )}
-      <Table className="project-table">
-        <TableHeader>
-          <TableRow>
+      <Table role="table" aria-label="Project items" className="project-table">
+        <TableHeader role="rowgroup">
+          <TableRow role="row">
             {bulkTarget && (
-              <TableHead className="w-px">
+              <TableHead
+                role="columnheader"
+                className="project-table-select-all w-px"
+              >
                 <Checkbox
                   aria-label="Select all Project items on this page"
                   checked={selection.all}
@@ -327,20 +355,25 @@ export function ProjectTable({
                     selection.toggleAll(checked === true)
                   }
                 />
+                <span className="project-field-label" aria-hidden="true">
+                  Select all
+                </span>
               </TableHead>
             )}
-            <TableHead>Title</TableHead>
-            {showType && <TableHead>Type</TableHead>}
-            <TableHead>Assignees</TableHead>
-            <TableHead>Status</TableHead>
-            <TableHead>Priority</TableHead>
-            <TableHead>Target date</TableHead>
+            <TableHead role="columnheader">Title</TableHead>
+            {showType && <TableHead role="columnheader">Type</TableHead>}
+            <TableHead role="columnheader">Assignees</TableHead>
+            <TableHead role="columnheader">Status</TableHead>
+            <TableHead role="columnheader">Priority</TableHead>
+            <TableHead role="columnheader">Target date</TableHead>
             {fields.map((f) => (
-              <TableHead key={f.id}>{f.name}</TableHead>
+              <TableHead role="columnheader" key={f.id}>
+                {f.name}
+              </TableHead>
             ))}
-            <TableHead>Linked work</TableHead>
+            <TableHead role="columnheader">Linked work</TableHead>
             {editable && (
-              <TableHead>
+              <TableHead role="columnheader">
                 <span className="sr-only">Actions</span>
               </TableHead>
             )}
@@ -350,13 +383,15 @@ export function ProjectTable({
           groups.map(({ key, name, count, rows }) => (
             <TableBody
               key={key}
+              role="rowgroup"
               aria-label={name}
               className={cn(over === key && "project-group-drop")}
               {...dropTarget(key)}
             >
-              <TableRow>
+              <TableRow role="row">
                 <TableHead
                   scope="rowgroup"
+                  role="rowheader"
                   colSpan={columns}
                   className="project-group-heading"
                 >
@@ -376,7 +411,7 @@ export function ProjectTable({
             </TableBody>
           ))
         ) : (
-          <TableBody>{page.items.map(renderRow)}</TableBody>
+          <TableBody role="rowgroup">{page.items.map(renderRow)}</TableBody>
         )}
       </Table>
     </>

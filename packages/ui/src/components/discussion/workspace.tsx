@@ -23,6 +23,7 @@ import {
 import {
   AtSignIcon,
   BookmarkIcon,
+  ChevronDownIcon,
   ClockIcon,
   PanelLeftCloseIcon,
   PanelLeftOpenIcon,
@@ -37,6 +38,7 @@ import {
 import { Link } from "@/components/navigation/link";
 import { type Repository } from "@/lib/api";
 import { useBrowserPreference } from "@/lib/browser-preference";
+import { useMediaQuery } from "@/lib/media-query";
 import { repoHref } from "@/lib/repository-route";
 import { discussionQuery } from "./list";
 
@@ -85,13 +87,16 @@ export function DiscussionWorkspace({
   const id = useId();
   const [selection, report] = useState<Selection>();
   const sidebarElement = useRef<HTMLElement>(null);
+  const mobileToggle = useRef<HTMLButtonElement>(null);
+  const compact = useMediaQuery("(max-width: 640px)");
+  const [mobileExpanded, setMobileExpanded] = useState(false);
   const [sidebar, setSidebar] = useBrowserPreference(
     "crab-discussion-sidebar",
     ["expanded", "collapsed"] as const,
   );
   useLayoutEffect(() => {
     const element = sidebarElement.current;
-    if (!element) return;
+    if (!element || compact) return;
     // Diagnostic headers and narrow header wrapping change the available height.
     // Measure the sticky position so the collapse action stays in the viewport.
     const update = () => {
@@ -111,9 +116,9 @@ export function DiscussionWorkspace({
       window.removeEventListener("resize", update);
       window.removeEventListener("scroll", update);
     };
-  }, [showNavigation]);
+  }, [showNavigation, compact]);
   if (!showNavigation) return children;
-  const collapsed = sidebar === "collapsed";
+  const collapsed = !compact && sidebar === "collapsed";
   const pulls = view === "pulls";
   const label = pulls ? "Pull request navigation" : "Issue navigation";
   const toggle = collapsed ? "Expand sidebar" : "Collapse sidebar";
@@ -241,15 +246,42 @@ export function DiscussionWorkspace({
       href: repoHref(repo, { view: "labels" }),
     },
   ];
+  const currentView = [...links, ...planning].find((link) => link.active);
   return (
     <Navigation.Provider value={report}>
-      <div className="discussion-workspace" data-sidebar={sidebar}>
+      <div
+        className="discussion-workspace"
+        data-sidebar={compact ? undefined : sidebar}
+      >
         <aside
           ref={sidebarElement}
           className="discussion-sidebar"
           aria-label={label}
+          onKeyDown={(event) => {
+            if (!compact || !mobileExpanded || event.key !== "Escape") return;
+            event.stopPropagation();
+            setMobileExpanded(false);
+            mobileToggle.current?.focus();
+          }}
         >
-          <nav id={id} aria-label={label}>
+          {compact && (
+            <Button
+              ref={mobileToggle}
+              variant="outline"
+              className="discussion-mobile-toggle"
+              aria-label={label}
+              aria-expanded={mobileExpanded}
+              aria-controls={id}
+              onClick={(event) => {
+                event.currentTarget.focus({ preventScroll: true });
+                setMobileExpanded(!mobileExpanded);
+              }}
+            >
+              {currentView?.label ?? (pulls ? "Pull requests" : "Issues")}
+              <ChevronDownIcon data-icon="inline-end" />
+            </Button>
+          )}
+          <nav id={id} aria-label={label} hidden={compact && !mobileExpanded}>
             {[
               { label: "Discussion filters", items: links },
               { label: "Planning", items: planning },
@@ -268,6 +300,14 @@ export function DiscussionWorkspace({
                         aria-label={label}
                         aria-current={active ? "page" : undefined}
                         href={href}
+                        onClick={() => {
+                          if (compact) {
+                            setMobileExpanded(false);
+                            mobileToggle.current?.focus({
+                              preventScroll: true,
+                            });
+                          }
+                        }}
                       >
                         <Icon
                           size={16}
@@ -287,25 +327,29 @@ export function DiscussionWorkspace({
               </div>
             ))}
           </nav>
-          <Tooltip>
-            <TooltipTrigger asChild>
-              <Button
-                variant="ghost"
-                size="lg"
-                className="discussion-sidebar-toggle h-11"
-                aria-label={toggle}
-                aria-controls={id}
-                aria-expanded={!collapsed}
-                onClick={() => setSidebar(collapsed ? "expanded" : "collapsed")}
-              >
-                <ToggleIcon data-icon="inline-start" />
-                <span className="discussion-sidebar-label">{toggle}</span>
-              </Button>
-            </TooltipTrigger>
-            {collapsed && (
-              <TooltipContent side="right">{toggle}</TooltipContent>
-            )}
-          </Tooltip>
+          {!compact && (
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <Button
+                  variant="ghost"
+                  size="lg"
+                  className="discussion-sidebar-toggle h-11"
+                  aria-label={toggle}
+                  aria-controls={id}
+                  aria-expanded={!collapsed}
+                  onClick={() =>
+                    setSidebar(collapsed ? "expanded" : "collapsed")
+                  }
+                >
+                  <ToggleIcon data-icon="inline-start" />
+                  <span className="discussion-sidebar-label">{toggle}</span>
+                </Button>
+              </TooltipTrigger>
+              {collapsed && (
+                <TooltipContent side="right">{toggle}</TooltipContent>
+              )}
+            </Tooltip>
+          )}
         </aside>
         <div className="discussion-workspace-main">{children}</div>
       </div>

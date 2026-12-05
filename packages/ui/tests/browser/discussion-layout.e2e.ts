@@ -356,7 +356,7 @@ test("workspace collapse preserves named icon navigation, focus and reload acros
 });
 
 for (const view of ["issues", "pulls"] as const) {
-  test(`${view} compact and collapsed layouts stay accessible on mobile and when browser storage is denied`, async ({
+  test(`${view} compact layout and navigation stay accessible on mobile when browser storage is denied`, async ({
     page,
   }) => {
     await page.addInitScript(() => {
@@ -382,29 +382,34 @@ for (const view of ["issues", "pulls"] as const) {
     );
     await selectDarkTheme(page);
     await page.getByRole("radio", { name: "Compact", exact: true }).click();
-    await page
-      .getByRole("button", { name: "Collapse sidebar", exact: true })
-      .click();
+    const navigation =
+      view === "issues" ? "Issue navigation" : "Pull request navigation";
+    const toggle = page.getByRole("button", { name: navigation, exact: true });
+    await expect(toggle).toHaveAttribute("aria-expanded", "false");
+    await toggle.click();
+    await expect(
+      page.getByRole("navigation", { name: navigation }),
+    ).toBeVisible();
     await expect(page.locator(".issue-list")).toHaveAttribute(
       "data-density",
       "compact",
     );
-    await expect(page.locator(".discussion-workspace")).toHaveAttribute(
-      "data-sidebar",
-      "collapsed",
-    );
-    await page.mouse.move(0, 0);
-    await page.keyboard.press("Tab");
     await page.keyboard.press("Escape");
+    await expect(toggle).toHaveAttribute("aria-expanded", "false");
+    await expect(toggle).toBeFocused();
     await expectNoAccessibilityViolations(page);
     expect(
       await page.evaluate(
         () => document.documentElement.scrollWidth <= innerWidth,
       ),
     ).toBe(true);
+    await toggle.click();
     await page
-      .getByRole("button", { name: "Expand sidebar", exact: true })
+      .getByRole("navigation", { name: navigation })
+      .getByRole("link", { name: "Assigned to me" })
       .click();
+    await expect(page).toHaveURL(/assignee%3A%40me/);
+    await expect(toggle).toHaveAttribute("aria-expanded", "false");
     expect(
       await page.evaluate(
         () => document.documentElement.scrollWidth <= innerWidth,

@@ -373,6 +373,13 @@ test("templates, linked issue and PR items, board moves, roadmap dates, saved se
   ).toBeVisible();
   await page.setViewportSize({ width: 390, height: 844 });
   await selectDarkTheme(page);
+  await page.getByRole("tab", { name: "Table", exact: true }).click();
+  const items = page.getByRole("table", { name: "Project items" });
+  const status = items.getByLabel("Status for Ship project management");
+  await expect(status).toBeInViewport();
+  await status.click();
+  await page.getByRole("option", { name: "Done", exact: true }).click();
+  await expect(status).toHaveText("Done");
   await expectNoAccessibilityViolations(page);
   expect(
     await page.evaluate(() => document.documentElement.scrollWidth),

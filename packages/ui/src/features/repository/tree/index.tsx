@@ -33,6 +33,7 @@ export function RepositoryTree({
   rev,
   activePath,
   activePathHex,
+  touchTargets = false,
   focusRequest,
   onSelect,
 }: {
@@ -40,6 +41,7 @@ export function RepositoryTree({
   rev: string;
   activePath?: string;
   activePathHex?: string;
+  touchTargets?: boolean;
   focusRequest: number;
   onSelect: (entry: Entry) => void;
 }) {
@@ -81,7 +83,7 @@ export function RepositoryTree({
     fileTreeSearchMode: "hide-non-matches",
     search: true,
     density: "default",
-    itemHeight: 32,
+    itemHeight: touchTargets ? 44 : 32,
     icons: "complete",
     renaming: false,
     dragAndDrop: false,

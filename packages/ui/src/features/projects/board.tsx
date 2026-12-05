@@ -140,7 +140,12 @@ export function ProjectBoard({
           )}
         </div>
       )}
-      <div className="project-board" role="region" aria-label="Project board">
+      <div
+        className="project-board"
+        role="region"
+        aria-label="Project board"
+        tabIndex={0}
+      >
         {columns.map(({ key, name, count, rows }) => {
           const column = selection.groupState(rows);
           const limit =

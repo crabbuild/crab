@@ -47,10 +47,8 @@ test("Security settings recover a stale history page on mobile", async ({
       .getByRole("link", { name: "Security", exact: true }),
   ).toHaveCount(0);
   await expect(
-    page
-      .getByRole("navigation", { name: "Repository settings" })
-      .getByRole("link", { name: "Security", exact: true }),
-  ).toHaveAttribute("aria-current", "page");
+    page.getByRole("combobox", { name: "Repository settings section" }),
+  ).toHaveValue("/team/project/settings/security");
   await expect(
     page.getByText("No scan reports in the 30 commits on this page."),
   ).toBeVisible();
@@ -124,20 +122,27 @@ for (const access of ["admin", "maintain", "read"] as const)
           ? ["General", "Security"]
           : ["Security"];
     await expect(nav.getByRole("link")).toHaveText(expected);
-    for (const width of [1740, 375]) {
-      await page.setViewportSize({ width, height: 1000 });
-      const icons = await nav.locator("a > svg").evaluateAll((nodes) =>
-        nodes.map((node) => ({
-          width: node.getBoundingClientRect().width,
-          height: node.getBoundingClientRect().height,
-          hidden: node.getAttribute("aria-hidden"),
-        })),
-      );
-      expect(icons).toEqual(
-        expected.map(() => ({ width: 16, height: 16, hidden: "true" })),
-      );
-      expect(
-        await page.evaluate(() => document.documentElement.scrollWidth),
-      ).toBe(width);
+    await page.setViewportSize({ width: 1740, height: 1000 });
+    const icons = await nav.locator("a > svg").evaluateAll((nodes) =>
+      nodes.map((node) => ({
+        width: node.getBoundingClientRect().width,
+        height: node.getBoundingClientRect().height,
+        hidden: node.getAttribute("aria-hidden"),
+      })),
+    );
+    expect(icons).toEqual(
+      expected.map(() => ({ width: 16, height: 16, hidden: "true" })),
+    );
+    await page.setViewportSize({ width: 375, height: 1000 });
+    const sections = page.getByRole("combobox", {
+      name: "Repository settings section",
+    });
+    await expect(sections.getByRole("option")).toHaveText(expected);
+    if (access !== "read") {
+      await sections.selectOption({ label: "General" });
+      await expect(page).toHaveURL("/team/project/settings");
     }
+    expect(
+      await page.evaluate(() => document.documentElement.scrollWidth),
+    ).toBe(375);
   });
