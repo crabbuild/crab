@@ -2871,10 +2871,11 @@ test("Git LFS previews load on request and respect the stored file size", async 
   expect(artifactReads).toHaveLength(previewReads);
 });
 
-test("Data Studio browses a pinned index, pages, searches, and filters on mobile", async ({
+test("Data Studio browses, charts, and filters a pinned index on mobile", async ({
   page,
 }) => {
   let indexReads = 0;
+  let pageReads = 0;
   await page.route("**/api/repos/team/project/datasets/*?*", (route) => {
     const { pathname, searchParams } = new URL(route.request().url());
     const action = pathname.split("/").at(-1);
@@ -2922,6 +2923,7 @@ test("Data Studio browses a pinned index, pages, searches, and filters on mobile
         },
       });
 
+    pageReads++;
     const offset = searchParams.get("offset");
     if (action === "search") {
       const term = searchParams.get("query");
@@ -2959,9 +2961,24 @@ test("Data Studio browses a pinned index, pages, searches, and filters on mobile
             row: {
               review: example,
               score: action === "filter" ? 9_007_199_254_740_994 : 8,
+              votes: 4,
+              approved: true,
               metadata: { source: "test" },
             },
           },
+          ...(action === "rows" && offset === "0"
+            ? [
+                {
+                  row_idx: 11,
+                  row: {
+                    review: "Another review",
+                    score: 2,
+                    votes: 1,
+                    approved: null,
+                  },
+                },
+              ]
+            : []),
         ],
         next_offset: action === "rows" && offset === "0" ? 42 : null,
       },
@@ -2994,10 +3011,90 @@ test("Data Studio browses a pinned index, pages, searches, and filters on mobile
   await rows.getByRole("link", { name: "Download Parquet" }).click();
   expect((await download).suggestedFilename()).toBe("dataset.parquet");
 
+  await page.evaluate(() => {
+    const policy = document.createElement("meta");
+    policy.httpEquiv = "Content-Security-Policy";
+    policy.content = "script-src 'self' 'wasm-unsafe-eval'";
+    document.head.append(policy);
+  });
+  const readsBeforeChart = pageReads;
+  await rows.getByRole("button", { name: "Charts", exact: true }).click();
+  const charts = rows.getByRole("region", { name: "Dataset charts" });
+  const kind = charts.getByRole("combobox", { name: "Chart type" });
+  await expect(kind).toHaveValue("distribution");
+  await expect(
+    charts
+      .getByRole("img", { name: "Histogram for dataset page 1" })
+      .locator("svg"),
+  ).toBeVisible();
+  await expect(
+    charts.getByText("Page 1 · 2 of 2 displayed rows charted"),
+  ).toBeVisible();
+  await kind.selectOption("line");
+  await expect(
+    charts.getByRole("img", { name: "Line for dataset page 1" }).locator("svg"),
+  ).toBeVisible();
+  await kind.selectOption("scatter");
+  await expect(
+    charts
+      .getByRole("img", { name: "Scatter for dataset page 1" })
+      .locator("svg"),
+  ).toBeVisible();
+  await expect(charts.getByRole("combobox", { name: "Y axis" })).toHaveValue(
+    "votes",
+  );
+  await kind.selectOption("categories");
+  await charts
+    .getByRole("combobox", { name: "Column" })
+    .selectOption("approved");
+  await expect(
+    charts.getByText("Page 1 · 1 of 2 displayed rows charted"),
+  ).toBeVisible();
+  await expect(
+    charts
+      .getByRole("img", { name: "Category counts for dataset page 1" })
+      .locator("svg"),
+  ).toBeVisible();
+  await kind.selectOption("missing");
+  await expect(
+    charts
+      .getByRole("img", { name: "Missing values for dataset page 1" })
+      .locator("svg"),
+  ).toBeVisible();
+  await charts.getByText("Chart data", { exact: true }).click();
+  await expect(charts.getByRole("row", { name: "approved 1" })).toBeVisible();
+  await expect(charts.getByRole("alert")).toHaveCount(0);
+  expect(pageReads).toBe(readsBeforeChart);
+  expect(
+    await studio.evaluate((element) => element.scrollWidth),
+  ).toBeLessThanOrEqual(390);
+  await expectNoAccessibilityViolations(page);
+  await page.setViewportSize({ width: 1280, height: 720 });
+  await expect
+    .poll(
+      async () =>
+        (
+          await charts
+            .getByRole("img", { name: "Missing values for dataset page 1" })
+            .locator("svg")
+            .boundingBox()
+        )?.width ?? 0,
+    )
+    .toBeGreaterThan(650);
+  await page.setViewportSize({ width: 390, height: 844 });
   await rows.getByRole("button", { name: "Next page" }).click();
+  await expect(
+    charts
+      .getByRole("img", { name: "Missing values for dataset page 2" })
+      .locator("svg"),
+  ).toBeVisible();
+  await rows.getByRole("button", { name: "Table", exact: true }).click();
   await expect(rows.getByRole("cell", { name: "Later result" })).toBeVisible();
   await rows.getByRole("button", { name: "Previous page" }).click();
-  const inspect = rows.getByRole("button", { name: "Inspect row 1" });
+  const inspect = rows.getByRole("button", {
+    name: "Inspect row 1",
+    exact: true,
+  });
   await inspect.click();
   const detail = page.getByRole("dialog", { name: "Row 1" });
   await expect(detail.getByLabel("Row JSON")).toContainText('"source": "test"');

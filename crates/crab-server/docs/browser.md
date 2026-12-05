@@ -341,6 +341,11 @@ their original row numbers. Select a row number to inspect all its fields.
 **Download Parquet** appears when Crab has published a conversion. While the
 index builds, **SQL workbench** is available for querying the committed files.
 
+Switch from **Table** to **Charts** to choose a histogram, line chart, scatter
+plot, category count, or missing-values chart. Charts use the current page of
+rows, including any active search or filter. **Chart data** shows the plotted
+values in a table. Use SQL to aggregate across the entire split.
+
 In the workbench, DuckDB exposes Parquet, CSV, TSV, JSON, JSON Lines, and
 Arrow IPC as `data`. A Parquet split reads all its shards through the same view,
 matching columns by name and filling missing columns with NULL. SQLite opens

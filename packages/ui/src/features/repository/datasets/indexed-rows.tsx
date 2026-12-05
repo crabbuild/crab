@@ -8,10 +8,26 @@ import {
 } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Skeleton } from "@/components/ui/skeleton";
+import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { endpoint, useRequest, type Repository } from "@/lib/api";
-import { DownloadIcon, FilterIcon, SearchIcon } from "@primer/octicons-react";
-import { useId, useState } from "react";
+import {
+  CheckIcon,
+  ChevronLeftIcon,
+  ChevronRightIcon,
+  DownloadIcon,
+  EyeIcon,
+  FilterIcon,
+  GraphIcon,
+  SearchIcon,
+  SyncIcon,
+  TableIcon,
+  XIcon,
+} from "@primer/octicons-react";
+import { lazy, Suspense, useId, useMemo, useState } from "react";
 import { displayCell } from "../files/previews/model";
+import type { ChartSelection, DatasetRow } from "./chart-data";
+
+const DatasetCharts = lazy(() => import("./charts"));
 
 type Address = {
   repo: Repository;
@@ -27,14 +43,13 @@ type Index =
       rows: number;
       converted_parquet: boolean;
     };
-type Row = { row_idx: number; row: Record<string, unknown> };
 type Page =
   | { state: "pending" }
   | {
       commit: string;
       config: string;
       split: string;
-      rows: Row[];
+      rows: DatasetRow[];
       next_offset: number | null;
     };
 type Selection =
@@ -170,7 +185,7 @@ function FilterForm({
         </label>
       )}
       <Button type="submit" size="sm" variant="secondary">
-        Apply filter
+        <CheckIcon /> Apply filter
       </Button>
       {error && (
         <p role="alert" className="w-full text-sm text-destructive">
@@ -181,7 +196,7 @@ function FilterForm({
   );
 }
 
-function RowJson({ row }: { row: Row["row"] }) {
+function RowJson({ row }: { row: DatasetRow["row"] }) {
   return (
     <pre
       className="max-h-[65vh] overflow-auto rounded-md border bg-muted/40 p-3 text-xs"
@@ -193,7 +208,13 @@ function RowJson({ row }: { row: Row["row"] }) {
   );
 }
 
-function RowsTable({ rows, columns }: { rows: Row[]; columns: string[] }) {
+function RowsTable({
+  rows,
+  columns,
+}: {
+  rows: DatasetRow[];
+  columns: string[];
+}) {
   return (
     <div
       className="data-grid-scroll"
@@ -227,6 +248,7 @@ function RowsTable({ rows, columns }: { rows: Row[]; columns: string[] }) {
                       aria-label={`Inspect row ${(row_idx + 1).toLocaleString()}`}
                     >
                       {(row_idx + 1).toLocaleString()}
+                      <EyeIcon className="text-muted-foreground" />
                     </Button>
                   </DialogTrigger>
                   <DialogContent
@@ -279,7 +301,7 @@ function Preparing({
         </p>
       </div>
       <Button size="sm" variant="outline" onClick={onRetry}>
-        Check status
+        <SyncIcon /> Check status
       </Button>
     </div>
   );
@@ -297,6 +319,8 @@ function RowBrowser({
   const [query, setQuery] = useState("");
   const [searchError, setSearchError] = useState("");
   const [filterOpen, setFilterOpen] = useState(false);
+  const [view, setView] = useState<"table" | "charts">("table");
+  const [chart, setChart] = useState<ChartSelection>({});
   const searchHelp = useId();
   const filterControls = useId();
   const { action, ...predicate } = selection;
@@ -321,10 +345,14 @@ function RowBrowser({
     data.split === split
       ? data
       : undefined;
-  const columns = [
-    ...new Set(page?.rows.flatMap(({ row }) => Object.keys(row))),
-  ];
-  const visibleColumns = columns.slice(0, MAX_COLUMNS);
+  const columns = useMemo(
+    () => [...new Set(page?.rows.flatMap(({ row }) => Object.keys(row)))],
+    [page],
+  );
+  const visibleColumns = useMemo(
+    () => columns.slice(0, MAX_COLUMNS),
+    [columns],
+  );
   const nextOffset = page?.next_offset ?? null;
   const apply = (next: Selection) => {
     if (
@@ -339,10 +367,41 @@ function RowBrowser({
   return (
     <section className="min-w-0 rounded-lg border" aria-label="Indexed rows">
       <header className="flex flex-wrap items-center justify-between gap-2 border-b px-3 py-2.5">
-        <p className="text-sm font-medium tabular-nums">
-          {index.rows.toLocaleString()} {index.rows === 1 ? "row" : "rows"} in
-          this split
-        </p>
+        <div className="flex flex-wrap items-center gap-3">
+          <ToggleGroup
+            type="single"
+            role="group"
+            aria-label="Dataset result view"
+            size="sm"
+            variant="outline"
+            spacing={0}
+            value={view}
+            onValueChange={(value) => {
+              if (value === "table" || value === "charts") setView(value);
+            }}
+          >
+            <ToggleGroupItem
+              role="button"
+              aria-checked={undefined}
+              aria-pressed={view === "table"}
+              value="table"
+            >
+              <TableIcon /> Table
+            </ToggleGroupItem>
+            <ToggleGroupItem
+              role="button"
+              aria-checked={undefined}
+              aria-pressed={view === "charts"}
+              value="charts"
+            >
+              <GraphIcon /> Charts
+            </ToggleGroupItem>
+          </ToggleGroup>
+          <p className="text-sm text-muted-foreground tabular-nums">
+            {index.rows.toLocaleString()} {index.rows === 1 ? "row" : "rows"} in
+            this split
+          </p>
+        </div>
         {index.converted_parquet && (
           <Button asChild size="sm" variant="outline">
             <a
@@ -441,7 +500,7 @@ function RowBrowser({
               apply({ action: "rows" });
             }}
           >
-            Clear
+            <XIcon /> Clear
           </Button>
         </div>
       )}
@@ -450,7 +509,27 @@ function RowBrowser({
           page ? (
             <>
               {page.rows.length ? (
-                <RowsTable rows={page.rows} columns={visibleColumns} />
+                view === "charts" ? (
+                  <Suspense
+                    fallback={
+                      <Skeleton
+                        className="m-3 h-44"
+                        role="status"
+                        aria-label="Loading charts"
+                      />
+                    }
+                  >
+                    <DatasetCharts
+                      rows={page.rows}
+                      columns={visibleColumns}
+                      page={offsets.length}
+                      selection={chart}
+                      onChange={setChart}
+                    />
+                  </Suspense>
+                ) : (
+                  <RowsTable rows={page.rows} columns={visibleColumns} />
+                )
               ) : (
                 <p
                   className="px-3 py-6 text-sm text-muted-foreground"
@@ -478,7 +557,7 @@ function RowBrowser({
               ? `Page ${offsets.length} · ${page.rows.length} shown`
               : ""}
             {columns.length > MAX_COLUMNS &&
-              ` · First ${MAX_COLUMNS} columns shown. Select a row number for all fields.`}
+              ` · First ${MAX_COLUMNS} columns shown.`}
           </p>
           <nav aria-label="Dataset row pages" className="flex gap-2">
             <Button
@@ -490,7 +569,7 @@ function RowBrowser({
                 if (offsets.length > 1) setOffsets(offsets.slice(0, -1));
               }}
             >
-              Previous page
+              <ChevronLeftIcon /> Previous page
             </Button>
             <Button
               variant="outline"
@@ -501,7 +580,7 @@ function RowBrowser({
                 if (nextOffset !== null) setOffsets([...offsets, nextOffset]);
               }}
             >
-              Next page
+              Next page <ChevronRightIcon />
             </Button>
           </nav>
         </footer>
