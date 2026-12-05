@@ -345,8 +345,10 @@ test("packaged desktop opens and reads a real repository through its v2 agent", 
   git(["add", "desktop-smoke.txt", "README.md"]);
   git(["-c", "user.name=Desktop test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false", "commit", "-m", "Desktop fixture"]);
   git(["branch", "topic"]);
+  // Chromium may initialize Keychain while opening Settings on macOS.
+  // This fixture exercises navigation and PTY recovery with an unsigned app.
   const application = await electron.launch({
-    executablePath, args: [`--user-data-dir=${path.join(root, "profile")}`],
+    executablePath, args: [`--user-data-dir=${path.join(root, "profile")}`, "--use-mock-keychain"],
     env: { ...process.env, HOME: home, USERPROFILE: home, CRAB_PTY_MODE: "auto", CRAB_CACHE_DIR: cache },
   });
   try {
@@ -384,22 +386,27 @@ test("packaged desktop opens and reads a real repository through its v2 agent", 
     }
     const composer = page.getByPlaceholder("Ask anything. / for commands, @ for context, # for files…");
     const draft = "Keep this draft while managing skills @";
+    const skill = await page.evaluate(() => window.crab.skills.createSkill({
+      name: "smoke-review", description: "Check a repository change", scope: "user",
+    }));
+    expect(skill.success).toBe(true);
     await page.setViewportSize({ width: 880, height: 560 });
     await composer.fill(draft);
     const chatNavigation = page.getByRole("navigation", { name: "Agent chat", exact: true });
     await chatNavigation.getByRole("button", { name: "Skills", exact: true }).click();
     await expect(page.getByRole("heading", { name: "Skills", exact: true })).toBeVisible();
-    const skillSearch = page.getByPlaceholder("Search skills...");
+    const skillSearch = page.getByRole("textbox", { name: "Search skills", exact: true });
     await expect(skillSearch).toBeVisible();
     await skillSearch.fill("Unmatched skill search");
     await skillSearch.press("Enter");
+    await expect(page.getByText("No matching skills", { exact: true })).toBeVisible();
     await skillSearch.fill("");
     await expect(composer).toBeHidden();
-    await page.getByRole("button", { name: "New Skill", exact: true }).click();
-    await expect(page.getByRole("heading", { name: "New Skill", exact: true })).toBeVisible();
+    await page.getByRole("button", { name: "New skill", exact: true }).click();
+    await expect(page.getByRole("heading", { name: "New skill", exact: true })).toBeVisible();
     await page.getByRole("button", { name: "Cancel", exact: true }).click();
-    await page.getByRole("button", { name: "Install from URL", exact: true }).click();
-    await expect(page.getByRole("heading", { name: "Install Skill from URL", exact: true })).toBeVisible();
+    await page.getByRole("button", { name: "Install from GitHub", exact: true }).click();
+    await expect(page.getByRole("heading", { name: "Install from GitHub", exact: true })).toBeVisible();
     await page.getByRole("button", { name: "Cancel", exact: true }).click();
     await page.screenshot({ path: test.info().outputPath("skills-in-chat.png") });
     await chatNavigation.getByRole("button", { name: "Chats", exact: true }).click();
@@ -459,7 +466,7 @@ test("packaged desktop opens and reads a real repository through its v2 agent", 
     await expect(page.getByRole("heading", { name: "topic", exact: true, level: 1 })).toHaveCount(0);
     await expect(page.getByRole("tab", { name: "Worktrees", exact: true })).toHaveCount(0);
     await page.getByRole("button", { name: `View worktree ${path.basename(root)}`, exact: true }).click();
-    await expect(page.getByTitle("Close detail panel", { exact: true })).toBeVisible();
+    await expect(page.getByRole("button", { name: "Close", exact: true })).toBeVisible();
     await page.screenshot({ path: test.info().outputPath("git-worktrees.png") });
     await page.setViewportSize({ width: 880, height: 560 });
     await expect(gitNavigation.getByRole("button", { name: "Branches", exact: true })).toBeVisible();
@@ -471,7 +478,7 @@ test("packaged desktop opens and reads a real repository through its v2 agent", 
     await expect(page.getByRole("heading", { name: "topic", exact: true, level: 1 })).toBeVisible();
     await page.getByRole("button", { name: "Go forward", exact: true }).click();
     await expect(gitNavigation.getByRole("button", { name: "Worktrees", exact: true })).toHaveAttribute("aria-pressed", "true");
-    await expect(page.getByTitle("Close detail panel", { exact: true })).toBeVisible();
+    await expect(page.getByRole("button", { name: "Close", exact: true })).toBeVisible();
     await expect(primary.getByRole("button", { name: "Git", exact: true })).toHaveAttribute("aria-pressed", "true");
     await page.reload();
     await expect(page.getByRole("navigation", { name: "Git", exact: true }).getByRole("button", { name: "Worktrees", exact: true })).toHaveAttribute("aria-pressed", "true");
@@ -511,7 +518,7 @@ test("packaged desktop opens and reads a real repository through its v2 agent", 
     await expect(terminalPage).toBeVisible();
     await page.keyboard.press("Control+Backquote");
     await expect(terminalPage).toBeHidden();
-    await page.getByRole("button", { name: "Open Terminal", exact: true }).click();
+    await page.getByRole("banner").getByRole("button", { name: "Terminal", exact: true }).click();
     await expect(terminalPage).toBeVisible();
     const reopenedProof = path.join(root, "terminal-reopened-proof.txt");
     await terminal.focus();
@@ -689,9 +696,9 @@ test("workspace sidebar filters, pins, remembers recents and restores collapse a
     await page.getByRole("button", { name: "No thanks", exact: true }).click();
     const toolbar = page.locator("aside").first();
     const toolbarActions = toolbar.getByRole("button");
-    await expect(toolbarActions.nth(0)).toHaveAttribute("title", "Open Repository");
-    await expect(toolbarActions.nth(1)).toHaveAttribute("title", "Open Workspace");
-    await expect(toolbarActions.nth(2)).toHaveAttribute("title", "Clone Repository");
+    await expect(toolbarActions.nth(0)).toHaveAccessibleName("Open Repository");
+    await expect(toolbarActions.nth(1)).toHaveAccessibleName("Open Workspace");
+    await expect(toolbarActions.nth(2)).toHaveAccessibleName("Clone Repository");
     await page.evaluate(workspace => window.crab.workspace.open(workspace), workspace);
     const region = () => page.getByRole("region", { name: "workspace workspace", exact: true });
     await expect(region().getByRole("button", { name: "Pin repo-30", exact: true })).toBeAttached();
