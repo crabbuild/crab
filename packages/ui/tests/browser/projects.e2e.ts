@@ -762,6 +762,12 @@ for (const kind of ["create", "settings", "item"] as const)
           }),
     );
     await page.reload();
+    await expect(
+      page
+        .locator("main")
+        .getByRole("region", { name: "Saved project drafts" }),
+    ).toHaveCount(0);
+    await page.getByRole("button", { name: /Saved project drafts/ }).click();
     const recovery = page.getByRole("region", { name: "Saved project drafts" });
     await expect(
       recovery.getByRole("link", { name: "Export saved draft" }),
@@ -783,9 +789,12 @@ for (const kind of ["create", "settings", "item"] as const)
       }),
     );
     await page.reload();
-    await expect(recovery).toHaveCount(0);
+    await expect(
+      page.getByRole("button", { name: /Saved project drafts/ }),
+    ).toHaveCount(0);
     await page.unroute("**/api/session");
     await page.reload();
+    await page.getByRole("button", { name: /Saved project drafts/ }).click();
     await expect(
       recovery.getByRole("link", { name: "Export saved draft" }),
     ).toBeVisible();
@@ -815,6 +824,10 @@ test("unsupported project key suffixes remain raw exports without resume links",
     sessionStorage.setItem(`${key}::`, content);
   }, record);
   await page.goto("/team/project/branches");
+  await expect(
+    page.locator("main").getByRole("region", { name: "Saved project drafts" }),
+  ).toHaveCount(0);
+  await page.getByRole("button", { name: /Saved project drafts/ }).click();
   const recovery = page.getByRole("region", { name: "Saved project drafts" });
   await expect(
     recovery.getByRole("link", { name: "Export saved draft" }),

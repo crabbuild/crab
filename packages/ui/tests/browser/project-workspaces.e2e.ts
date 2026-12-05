@@ -1648,6 +1648,10 @@ test("root exports captured project planning properties through organization den
     }),
   );
   await page.reload();
+  await expect(
+    page.locator("main").getByRole("region", { name: "Saved project drafts" }),
+  ).toHaveCount(0);
+  await page.getByRole("button", { name: /Saved project drafts/ }).click();
   const recovery = page.getByRole("region", { name: "Saved project drafts" });
   await expect(
     recovery.getByRole("link", { name: "Export saved draft" }),
