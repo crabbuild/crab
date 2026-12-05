@@ -48,6 +48,52 @@ async fn issue_token(h: &Harness, identity: &str, access: &str) -> String {
 }
 
 #[tokio::test]
+async fn issues_git_token_before_replica_catalog_refresh() {
+    let h = Harness::new(false).await;
+    let catalog = h.server.catalog().unwrap();
+    let record = catalog
+        .create_repository(
+            "team".into(),
+            "new-repo".into(),
+            "team/new-repo".into(),
+            "main".into(),
+            String::new(),
+            vec![crate::RepositoryMember {
+                subject: "alice-id".into(),
+                name: "Alice".into(),
+                access: crate::RepositoryAccess::Admin,
+            }],
+        )
+        .await
+        .unwrap();
+    let cookie = h.login().await;
+    let issue = || {
+        h.write(
+            reqwest::Method::POST,
+            "/api/git-token",
+            &cookie,
+            json!({"owner":"team","repository":"new-repo","access":"write"}),
+        )
+    };
+    assert_eq!(issue().await.status(), StatusCode::FORBIDDEN);
+
+    // The writer publishes readiness to shared storage before this replica's
+    // periodic refresh observes the repository.
+    h.server
+        .cells()
+        .unwrap()
+        .repository(record.id)
+        .unwrap()
+        .client
+        .initialize(record.id)
+        .await
+        .unwrap();
+    catalog.mark_cell_ready(record.id).await.unwrap();
+    assert!(h.server.repositories.by_id(record.id).is_none());
+    assert_eq!(issue().await.status(), StatusCode::OK);
+}
+
+#[tokio::test]
 async fn token_permissions_intersect_repository_membership_and_requested_scope() {
     let h = Harness::new(false).await;
     for (identity, access, permitted) in [
