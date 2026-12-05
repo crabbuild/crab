@@ -1,18 +1,40 @@
-import { Disclosure } from "@/components/ui/collapsible";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import {
+  EllipsisIcon,
   FolderKanbanIcon,
+  InfoIcon,
+  Link2Icon,
   PlusIcon,
   Settings2Icon,
   RefreshCwIcon,
   ArrowLeftIcon,
   SearchIcon,
 } from "lucide-react";
+import { ProjectIcon } from "@primer/octicons-react";
 import { endpoint, navigate, useRequest, type Repository } from "@/lib/api";
 import { Result } from "@/components/request/result";
 import { Link } from "@/components/navigation/link";
+import { RelativeTime } from "@/components/discussion/time";
 import { Button } from "@/components/ui/button";
+import { ButtonGroup } from "@/components/ui/button-group";
 import { Badge } from "@/components/ui/badge";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuSeparator,
+  DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu";
+import { Field, FieldGroup, FieldLabel } from "@/components/ui/field";
+import { Input } from "@/components/ui/input";
 import {
   InputGroup,
   InputGroupAddon,
@@ -26,7 +48,7 @@ import {
   EmptyTitle,
   EmptyDescription,
 } from "@/components/ui/empty";
-import { Tabs, TabsList, TabsTrigger, TabsContent } from "@/components/ui/tabs";
+import { Tabs, TabsContent } from "@/components/ui/tabs";
 import { DiscussionMarkdown } from "@/components/discussion/markdown";
 import { CreateProject } from "./create";
 import { ItemEditor } from "./item";
@@ -47,15 +69,23 @@ import {
 import type { IssueType } from "@/lib/contracts";
 import { ProjectBoard } from "./board";
 import { ProjectTable, ProjectRoadmap } from "./views";
-import { useProjectCommands } from "./commands";
+import { CommandError, useProjectCommands } from "./commands";
 import { ProjectHistory } from "./history";
 import { ProjectViewTabs } from "./view-tabs";
 import { ProjectLibrary as OrganizationProjectLibrary } from "./workspace/library";
+import { LinkProject } from "./workspace/link-project";
 import { DraftRecovery } from "./drafts";
 import { checkpointDraft, itemDraft, readDraft } from "./draft-storage";
 import {
+  ProjectListPanel,
+  ProjectSearchBar,
+  sortProjects,
+  type ProjectSortKey,
+} from "./list-panel";
+import {
   blankItem,
   projectHref,
+  statusTone,
   type Listing,
   type Item,
   type ItemPage,
@@ -72,53 +102,139 @@ export default function Projects({
   url: URL;
   project?: string;
 }) {
+  const [linking, setLinking] = useState(false);
   if (project)
     return <ProjectDetail key={project} repo={repo} url={url} id={project} />;
   const organization = repo.organization_id;
-  const linked =
-    organization && url.searchParams.get("collection") === "linked";
-  return (
-    <section className="projects-page">
-      {organization && (
-        <nav
-          aria-label="Project collections"
-          className="mb-5 flex flex-wrap gap-2"
-        >
-          <Button asChild variant={linked ? "ghost" : "secondary"}>
+  const linked = Boolean(
+    organization && url.searchParams.get("collection") === "linked",
+  );
+  const templatesOnly = !linked && url.searchParams.get("templates") === "true";
+
+  const collectionNav = (
+    <div className="flex flex-wrap items-center gap-2">
+      <nav aria-label="Project collection">
+        <ButtonGroup className="discussion-segments">
+          <Button asChild variant="ghost" size="sm">
             <Link
               href={projectHref(repo)}
-              aria-current={linked ? undefined : "page"}
+              aria-current={!templatesOnly && !linked ? "page" : undefined}
             >
-              Repository projects
+              All
             </Link>
           </Button>
-          <Button asChild variant={linked ? "secondary" : "ghost"}>
+          <Button asChild variant="ghost" size="sm">
             <Link
-              href={`${projectHref(repo)}?collection=linked`}
-              aria-current={linked ? "page" : undefined}
+              href={`${projectHref(repo)}?templates=true`}
+              aria-current={templatesOnly && !linked ? "page" : undefined}
             >
-              Linked projects
+              Templates
             </Link>
           </Button>
-        </nav>
+          {organization && (
+            <Button asChild variant="ghost" size="sm">
+              <Link
+                href={`${projectHref(repo)}?collection=linked`}
+                aria-current={linked ? "page" : undefined}
+              >
+                Linked
+              </Link>
+            </Button>
+          )}
+        </ButtonGroup>
+      </nav>
+      {organization && !repo.archived && (
+        <Button
+          type="button"
+          variant="outline"
+          size="sm"
+          onClick={() => setLinking(true)}
+        >
+          <Link2Icon data-icon="inline-start" aria-hidden="true" />
+          Link a project
+        </Button>
       )}
-      {linked ? (
-        <OrganizationProjectLibrary
-          organization={organization}
-          url={url}
-          scope={{ target: { repository: repo.id }, canLink: true }}
-        />
+    </div>
+  );
+
+  return (
+    <section className="projects-page">
+      {linked && organization ? (
+        <>
+          <header className="project-library-header">
+            <h1>Projects</h1>
+            {collectionNav}
+          </header>
+          <OrganizationProjectLibrary
+            organization={organization}
+            url={url}
+            scope={{ target: { repository: repo.id }, canLink: true }}
+            embedded
+          />
+        </>
       ) : (
-        <ProjectLibrary repo={repo} url={url} />
+        <ProjectLibrary
+          repo={repo}
+          url={url}
+          templatesOnly={templatesOnly}
+          collectionNav={collectionNav}
+        />
+      )}
+      {organization && linking && (
+        <LinkProject
+          organization={organization}
+          target={{ repository: repo.id }}
+          onClose={() => setLinking(false)}
+          onLinked={() => {
+            setLinking(false);
+            navigate(`${projectHref(repo)}?collection=linked`);
+          }}
+        />
       )}
     </section>
   );
 }
-function ProjectLibrary({ repo, url }: { repo: Repository; url: URL }) {
+function projectListHref(
+  repo: Repository,
+  options: { archived?: boolean; templatesOnly?: boolean },
+) {
+  const params = new URLSearchParams();
+  if (options.templatesOnly) params.set("templates", "true");
+  if (options.archived) params.set("archived", "true");
+  const query = params.toString();
+  return `${projectHref(repo)}${query ? `?${query}` : ""}`;
+}
+function ProjectLibrary({
+  repo,
+  url,
+  templatesOnly,
+  collectionNav,
+}: {
+  repo: Repository;
+  url: URL;
+  templatesOnly: boolean;
+  collectionNav: ReactNode;
+}) {
   const [after, setAfter] = useState<string>();
+  const [search, setSearch] = useState("");
+  const [sort, setSort] = useState<ProjectSortKey>("updated-desc");
+  const [createOpen, setCreateOpen] = useState(false);
+  const [settingsTarget, setSettingsTarget] = useState<Project>();
+  const [copySource, setCopySource] = useState<Project>();
+  const [copyName, setCopyName] = useState("");
   const archived = url.searchParams.get("archived") === "true";
+  const countKey = templatesOnly ? "templates" : "all";
+  const [cachedCounts, setCachedCounts] = useState<{
+    key: string;
+    open?: string;
+    closed?: string;
+  }>({ key: countKey });
   const resource = useRequest<Listing>(
-    endpoint(repo, "projects", { archived: String(archived), after }),
+    endpoint(repo, "projects", {
+      archived: String(archived),
+      templates: templatesOnly ? "true" : undefined,
+      after,
+    }),
   );
   const commands = useProjectCommands();
   const seen = useRef(commands.generation);
@@ -129,104 +245,326 @@ function ProjectLibrary({ repo, url }: { repo: Repository; url: URL }) {
       resource.retry();
     }
   }, [commands.generation, resource.retry]);
+  useEffect(() => {
+    if (!resource.data || after) return;
+    const badge = `${resource.data.items.length}${resource.data.next ? "+" : ""}`;
+    setCachedCounts((current) => {
+      const base = current.key === countKey ? current : { key: countKey };
+      return {
+        ...base,
+        [archived ? "closed" : "open"]: badge,
+      };
+    });
+  }, [resource.data, archived, after, countKey]);
+
+  const trimmed = search.trim().toLowerCase();
+  const visibleItems = resource.data
+    ? sortProjects(
+        trimmed
+          ? resource.data.items.filter((p) =>
+              `${p.definition.name} ${p.definition.description}`
+                .toLowerCase()
+                .includes(trimmed),
+            )
+          : resource.data.items,
+        sort,
+      )
+    : [];
+  const activeCounts = cachedCounts.key === countKey ? cachedCounts : undefined;
+  const visibilityLabel = repo.visibility === "public" ? "Public" : "Private";
+
+  async function toggleArchived(project: Project) {
+    if (commands.locked) return;
+    await commands.submit(repo, {
+      kind: "edit",
+      project: project.id,
+      version: project.version,
+      definition: project.definition,
+      archived: !project.archived,
+    });
+  }
+
   return (
     <>
-      <header className="project-page-header">
-        <div>
-          <h1>Projects</h1>
-          <p>One place to shape ideas, plan work, and track delivery.</p>
+      <header className="project-library-header">
+        <h1>Projects</h1>
+        <div className="flex flex-wrap items-center gap-2">
+          {collectionNav}
+          {!repo.archived && resource.data?.can_manage && (
+            <CreateProject
+              repo={repo}
+              open={createOpen}
+              onOpenChange={setCreateOpen}
+              showDraftRecovery={false}
+            />
+          )}
         </div>
-        {!repo.archived && resource.data?.can_manage && (
-          <CreateProject repo={repo} />
-        )}
       </header>
-      <div className="project-library-toolbar">
-        <Tabs
-          value={archived ? "archived" : "active"}
-          onValueChange={(value) => {
-            setAfter(undefined);
-            navigate(
-              `${projectHref(repo)}${value === "archived" ? "?archived=true" : ""}`,
-            );
+      {!repo.archived && (
+        <DraftRecovery
+          scope={{ target: { repo }, project: null }}
+          disabled={!resource.data?.can_manage}
+          onResume={() => setCreateOpen(true)}
+        />
+      )}
+      {!createOpen && !settingsTarget && !copySource && <CommandError />}
+      <div className="project-library-search">
+        <ProjectSearchBar
+          ariaLabel="Search projects by name"
+          placeholder="Search by name…"
+          value={search}
+          onChange={setSearch}
+        />
+      </div>
+      <ProjectListPanel
+        archived={archived}
+        openHref={projectListHref(repo, { templatesOnly, archived: false })}
+        closedHref={projectListHref(repo, { templatesOnly, archived: true })}
+        openCount={activeCounts?.open}
+        closedCount={activeCounts?.closed}
+        onStateChange={() => setAfter(undefined)}
+        sort={sort}
+        onSortChange={setSort}
+        onRefresh={resource.retry}
+      >
+        <Result state={resource} timingLabel="Projects">
+          {(data) =>
+            visibleItems.length ? (
+              <>
+                <div className="project-list-rows">
+                  {visibleItems.map((p) => (
+                    <article key={p.id} className="project-list-row">
+                      <div className="project-list-main">
+                        <div className="project-list-title-row">
+                          <ProjectIcon
+                            size={16}
+                            className="project-list-icon"
+                            aria-hidden="true"
+                          />
+                          <h2 className="project-list-heading">
+                            <Link
+                              href={projectHref(repo, p.id)}
+                              className="project-list-title"
+                            >
+                              {p.definition.name}
+                            </Link>
+                          </h2>
+                          <Badge variant="outline">{visibilityLabel}</Badge>
+                          {p.definition.is_template && (
+                            <Badge variant="secondary">Template</Badge>
+                          )}
+                          {p.archived && (
+                            <Badge variant="outline">Closed</Badge>
+                          )}
+                        </div>
+                        <div className="project-list-meta">
+                          {p.definition.description && (
+                            <span className="project-list-description">
+                              {p.definition.description}
+                            </span>
+                          )}
+                          <span>
+                            Updated <RelativeTime value={p.updated_at} />
+                          </span>
+                          <span>
+                            {p.definition.views.length}{" "}
+                            {p.definition.views.length === 1 ? "view" : "views"}
+                          </span>
+                        </div>
+                      </div>
+                      <div className="project-list-right">
+                        <DropdownMenu modal={false}>
+                          <DropdownMenuTrigger asChild>
+                            <Button
+                              type="button"
+                              variant="ghost"
+                              size="icon-sm"
+                              aria-label={`Project actions for ${p.definition.name}`}
+                            >
+                              <EllipsisIcon aria-hidden="true" />
+                            </Button>
+                          </DropdownMenuTrigger>
+                          <DropdownMenuContent align="end" className="w-44">
+                            <DropdownMenuItem
+                              onSelect={() => navigate(projectHref(repo, p.id))}
+                            >
+                              Open project
+                            </DropdownMenuItem>
+                            {data.can_manage && !repo.archived && (
+                              <>
+                                <DropdownMenuItem
+                                  disabled={commands.locked}
+                                  onSelect={() => setSettingsTarget(p)}
+                                >
+                                  Settings
+                                </DropdownMenuItem>
+                                <DropdownMenuItem
+                                  disabled={commands.locked}
+                                  onSelect={() => {
+                                    setCopySource(p);
+                                    setCopyName(`Copy of ${p.definition.name}`);
+                                  }}
+                                >
+                                  Make a copy
+                                </DropdownMenuItem>
+                                <DropdownMenuSeparator />
+                                <DropdownMenuItem
+                                  disabled={commands.locked}
+                                  onSelect={() => void toggleArchived(p)}
+                                >
+                                  {p.archived
+                                    ? "Reopen project"
+                                    : "Close project"}
+                                </DropdownMenuItem>
+                              </>
+                            )}
+                          </DropdownMenuContent>
+                        </DropdownMenu>
+                      </div>
+                    </article>
+                  ))}
+                </div>
+                {(after || data.next) && (
+                  <div className="project-list-pagination">
+                    {after && (
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        onClick={() => setAfter(undefined)}
+                      >
+                        First page
+                      </Button>
+                    )}
+                    {data.next && (
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        onClick={() => setAfter(data.next!)}
+                      >
+                        More projects
+                      </Button>
+                    )}
+                  </div>
+                )}
+              </>
+            ) : (
+              <Empty className="py-12">
+                <EmptyHeader>
+                  <EmptyMedia variant="icon">
+                    <FolderKanbanIcon />
+                  </EmptyMedia>
+                  <EmptyTitle>
+                    {trimmed
+                      ? "No matching projects"
+                      : archived
+                        ? "No closed projects"
+                        : templatesOnly
+                          ? "No project templates"
+                          : "Make space for your next project"}
+                  </EmptyTitle>
+                  <EmptyDescription>
+                    {trimmed
+                      ? "Try a different project name or clear the search filter."
+                      : archived
+                        ? "Closed projects remain available here."
+                        : templatesOnly
+                          ? "Mark a project as a template in its settings to reuse its workflow and views."
+                          : "Start with a template, bring in issues and PRs, and find a workflow that fits your team."}
+                  </EmptyDescription>
+                </EmptyHeader>
+                {trimmed && (
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    onClick={() => setSearch("")}
+                  >
+                    Clear search
+                  </Button>
+                )}
+              </Empty>
+            )
+          }
+        </Result>
+      </ProjectListPanel>
+      {settingsTarget && (
+        <ProjectSettings
+          target={{ repo }}
+          project={settingsTarget}
+          issueTypes={!!repo.organization_id}
+          typeChoices={[]}
+          onClose={() => setSettingsTarget(undefined)}
+        />
+      )}
+      {copySource && (
+        <Dialog
+          open
+          onOpenChange={(open) => {
+            if (!open && !commands.locked) setCopySource(undefined);
           }}
         >
-          <TabsList variant="line">
-            <TabsTrigger value="active">Active projects</TabsTrigger>
-            <TabsTrigger value="archived">Archived</TabsTrigger>
-          </TabsList>
-          <TabsContent
-            value={archived ? "archived" : "active"}
-            className="sr-only"
-          >
-            {archived ? "Archived projects" : "Active projects"}
-          </TabsContent>
-        </Tabs>
-        <Button
-          size="icon-sm"
-          variant="ghost"
-          aria-label="Refresh projects"
-          onClick={resource.retry}
-        >
-          <RefreshCwIcon />
-        </Button>
-      </div>
-      <Result state={resource} timingLabel="Projects">
-        {(data) =>
-          data.items.length ? (
-            <>
-              <div className="project-library-list">
-                {data.items.map((p) => (
-                  <article key={p.id}>
-                    <FolderKanbanIcon aria-hidden="true" />
-                    <div>
-                      <h2>
-                        <Link href={projectHref(repo, p.id)}>
-                          {p.definition.name}
-                        </Link>
-                        {p.definition.is_template && (
-                          <Badge variant="secondary">Template</Badge>
-                        )}
-                      </h2>
-                      <p>{p.definition.description || "No description yet."}</p>
-                    </div>
-                    <time dateTime={new Date(p.updated_at).toISOString()}>
-                      Updated {new Date(p.updated_at).toLocaleDateString()}
-                    </time>
-                  </article>
-                ))}
-              </div>
-              {after && (
-                <Button variant="outline" onClick={() => setAfter(undefined)}>
-                  First page
+          <DialogContent>
+            <DialogHeader>
+              <DialogTitle>Make a copy</DialogTitle>
+              <DialogDescription>
+                Create a new project using {copySource.definition.name} as a
+                template.
+              </DialogDescription>
+            </DialogHeader>
+            <form
+              className="grid gap-4"
+              onSubmit={async (event) => {
+                event.preventDefault();
+                if (!copyName.trim() || commands.locked) return;
+                const result = await commands.submit(repo, {
+                  kind: "copy",
+                  id: crypto.randomUUID(),
+                  source: copySource.id,
+                  version: copySource.version,
+                  name: copyName.trim(),
+                });
+                if (result?.outcome === "applied" && result.project) {
+                  setCopySource(undefined);
+                  navigate(projectHref(repo, result.project));
+                }
+              }}
+            >
+              <FieldGroup>
+                <Field>
+                  <FieldLabel htmlFor="copy-project-name">
+                    Project name
+                  </FieldLabel>
+                  <Input
+                    id="copy-project-name"
+                    required
+                    maxLength={100}
+                    value={copyName}
+                    onChange={(event) => setCopyName(event.target.value)}
+                    disabled={commands.locked}
+                  />
+                </Field>
+              </FieldGroup>
+              <CommandError />
+              <DialogFooter>
+                <Button
+                  type="button"
+                  variant="outline"
+                  disabled={commands.locked}
+                  onClick={() => setCopySource(undefined)}
+                >
+                  Cancel
                 </Button>
-              )}
-              {data.next && (
-                <Button variant="outline" onClick={() => setAfter(data.next!)}>
-                  More projects
+                <Button
+                  type="submit"
+                  disabled={!copyName.trim() || commands.locked}
+                >
+                  {commands.locked ? "Creating…" : "Copy project"}
                 </Button>
-              )}
-            </>
-          ) : (
-            <Empty>
-              <EmptyHeader>
-                <EmptyMedia variant="icon">
-                  <FolderKanbanIcon />
-                </EmptyMedia>
-                <EmptyTitle>
-                  {archived
-                    ? "No archived projects"
-                    : "Make space for your next project"}
-                </EmptyTitle>
-                <EmptyDescription>
-                  {archived
-                    ? "Archived projects remain available here."
-                    : "Start with a template, bring in issues and PRs, and find a workflow that fits your team."}
-                </EmptyDescription>
-              </EmptyHeader>
-            </Empty>
-          )
-        }
-      </Result>
+              </DialogFooter>
+            </form>
+          </DialogContent>
+        </Dialog>
+      )}
     </>
   );
 }
@@ -274,6 +612,7 @@ function ProjectWorkspace({
   const [project, setProject] = useState(initial);
   const [editing, setEditing] = useState<ProjectItemSelection>();
   const [settings, setSettings] = useState(false);
+  const [detailsOpen, setDetailsOpen] = useState(false);
   const selected =
     project.definition.views.find((v) => v.id === url.searchParams.get("pv")) ??
     project.definition.views[0];
@@ -347,9 +686,74 @@ function ProjectWorkspace({
   useEffect(() => {
     if (resource.data) setProject(resource.data.page.project);
   }, [resource.data]);
-  const manager = resource.data?.can_manage ?? canManage;
+  function resetViewOverrides() {
+    setSearch(selected.query);
+    filters({
+      q: undefined,
+      status: undefined,
+      priority: undefined,
+      hide_closed: undefined,
+      issue_type: undefined,
+      group_by: undefined,
+    });
+  }
+  const savedGroupBy = selectedGrouping(
+    selected.layout,
+    project.definition.fields,
+    !!repo.organization_id,
+    selected.group_by,
+  );
   const activeView =
     url.searchParams.get("pv") === "history" ? "history" : selected.id;
+  const viewDirty =
+    activeView !== "history" &&
+    (query !== selected.query ||
+      status !== (selected.status ?? "") ||
+      priority !== (selected.priority?.toString() ?? "") ||
+      hidden !== selected.hide_closed ||
+      (repo.organization_id
+        ? issueType !== (selected.issue_type_filter ?? "")
+        : false) ||
+      groupBy !== savedGroupBy);
+  async function saveViewChanges() {
+    if (!editable) return;
+    const result = await commands.submit(repo, {
+      kind: "edit",
+      project: project.id,
+      version: project.version,
+      archived: project.archived,
+      definition: {
+        ...project.definition,
+        views: project.definition.views.map((view) =>
+          view.id === selected.id
+            ? {
+                ...view,
+                query,
+                status: status || null,
+                priority: priority ? Number(priority) : null,
+                hide_closed: hidden,
+                ...(repo.organization_id
+                  ? { issue_type_filter: issueType || null }
+                  : {}),
+                group_by: groupBy,
+              }
+            : view,
+        ),
+      },
+    });
+    if (result?.outcome === "applied") {
+      filters({
+        pv: selected.id,
+        q: undefined,
+        status: undefined,
+        priority: undefined,
+        hide_closed: undefined,
+        issue_type: undefined,
+        group_by: undefined,
+      });
+    }
+  }
+  const manager = resource.data?.can_manage ?? canManage;
   const bulkTarget =
     manager && !repo.archived && !project.archived ? { repo } : undefined;
   const editable =
@@ -408,25 +812,48 @@ function ProjectWorkspace({
     typeof editing === "object" && "draft" in editing
       ? editing.draft
       : undefined;
+  const visibilityLabel = repo.visibility === "public" ? "Public" : "Private";
+  const progressPage = resource.data?.page;
+  const finalStatus = project.definition.statuses.at(-1);
   return (
     <section className="projects-page project-workspace">
       <Link href={projectHref(repo)} className="project-back">
-        <ArrowLeftIcon />
+        <ArrowLeftIcon aria-hidden="true" />
         Projects
       </Link>
-      <header className="project-page-header">
-        <div>
-          <h1>
-            <FolderKanbanIcon aria-hidden="true" />
-            {project.definition.name}
-            {project.archived && <Badge variant="outline">Archived</Badge>}
-          </h1>
-          <p>{project.definition.description}</p>
+      <header className="project-workspace-header">
+        <div className="project-workspace-title">
+          <div className="project-workspace-title-row">
+            <h1>
+              <ProjectIcon size={20} aria-hidden="true" />
+              <span>{project.definition.name}</span>
+            </h1>
+            <Badge variant="outline">{visibilityLabel}</Badge>
+            {project.definition.is_template && (
+              <Badge variant="secondary">Template</Badge>
+            )}
+            {project.archived && <Badge variant="outline">Closed</Badge>}
+          </div>
+          {project.definition.description && (
+            <p>{project.definition.description}</p>
+          )}
         </div>
-        <div className="flex flex-wrap gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          <Button
+            type="button"
+            variant={detailsOpen ? "secondary" : "outline"}
+            size="sm"
+            aria-label="Project details"
+            aria-expanded={detailsOpen}
+            onClick={() => setDetailsOpen((open) => !open)}
+          >
+            <InfoIcon data-icon="inline-start" aria-hidden="true" />
+            Project details
+          </Button>
           {manager && !repo.archived && (
             <Button
               variant="outline"
+              size="sm"
               onClick={() => setSettings(true)}
               disabled={commands.locked}
             >
@@ -435,7 +862,7 @@ function ProjectWorkspace({
             </Button>
           )}
           {editable && (
-            <Button onClick={() => setEditing("new")}>
+            <Button size="sm" onClick={() => setEditing("new")}>
               <PlusIcon data-icon="inline-start" />
               Add item
             </Button>
@@ -450,220 +877,342 @@ function ProjectWorkspace({
           if (kind === "item") setEditing({ draft: item });
         }}
       />
-      <Tabs
-        value={activeView}
-        onValueChange={(pv) =>
-          filters({
-            pv,
-            q: undefined,
-            status: undefined,
-            priority: undefined,
-            hide_closed: undefined,
-            issue_type: undefined,
-            group_by: undefined,
-          })
+      <div
+        className={
+          detailsOpen
+            ? "project-workspace-shell has-details"
+            : "project-workspace-shell"
         }
       >
-        <ProjectViewTabs
-          project={project}
-          active={activeView}
-          target={bulkTarget}
-          editable={editable}
-          preserveSelection={() => {
-            if (
-              activeView !== "history" &&
-              url.searchParams.get("pv") !== activeView
-            )
-              filters({ pv: activeView });
-          }}
-        />
-        <TabsContent value="history">
-          <ProjectHistory
-            target={{ repo }}
-            project={project.id}
-            definition={project.definition}
-          />
-        </TabsContent>
-        <TabsContent value={selected.id}>
-          <form
-            aria-label="Project item filters"
-            className="project-filter-bar"
-            onSubmit={(e) => {
-              e.preventDefault();
-              filters({ q: search });
-            }}
+        <div className="project-workspace-main">
+          <Tabs
+            value={activeView}
+            onValueChange={(pv) =>
+              filters({
+                pv,
+                q: undefined,
+                status: undefined,
+                priority: undefined,
+                hide_closed: undefined,
+                issue_type: undefined,
+                group_by: undefined,
+              })
+            }
           >
-            <InputGroup>
-              <InputGroupAddon>
-                <SearchIcon />
-              </InputGroupAddon>
-              <InputGroupInput
-                aria-label="Filter project items"
-                value={search}
-                maxLength={256}
-                placeholder="Filter by title…"
-                onChange={(e) => setSearch(e.target.value)}
-              />
-            </InputGroup>
-            <ProjectStatusFilter
-              statuses={project.definition.statuses}
-              value={status}
-              onChange={(value) => filters({ status: value })}
-            />
-            <FieldSelect
-              label="Filter work state"
-              value={String(hidden)}
-              onValueChange={(value) => filters({ hide_closed: value })}
-              options={{ false: "All work", true: "Open work" }}
-            />
-            <ProjectPriorityFilter
-              value={priority}
-              onChange={(value) => filters({ priority: value })}
-            />
-            {repo.organization_id && (
-              <ProjectTypeFilter
-                types={typeChoices}
-                value={issueType}
-                onChange={(value) => filters({ issue_type: value })}
-              />
-            )}
-            <ProjectGrouping
-              layout={selected.layout}
-              fields={project.definition.fields}
+            <ProjectViewTabs
+              project={project}
+              active={activeView}
+              target={bulkTarget}
+              editable={editable}
               issueTypes={!!repo.organization_id}
-              groupBy={groupBy}
-              onChange={(value) => filters({ group_by: value })}
-            />
-            <Button variant="outline" type="submit">
-              Apply
-            </Button>
-            {(filtered || search) && (
-              <Button variant="ghost" type="button" onClick={resetFilters}>
-                Reset filters
-              </Button>
-            )}
-            <Button
-              variant="ghost"
-              size="icon"
-              type="button"
-              aria-label="Refresh project"
-              onClick={() => {
-                if (after) filters({});
-                else resource.retry();
+              onSelectView={(pv) =>
+                filters({
+                  pv,
+                  q: undefined,
+                  status: undefined,
+                  priority: undefined,
+                  hide_closed: undefined,
+                  issue_type: undefined,
+                  group_by: undefined,
+                })
+              }
+              preserveSelection={() => {
+                if (
+                  activeView !== "history" &&
+                  url.searchParams.get("pv") !== activeView
+                )
+                  filters({ pv: activeView });
               }}
-            >
-              <RefreshCwIcon />
-            </Button>
-          </form>
-          <Result state={resource} timingLabel="Project items">
-            {({ page, can_manage }) => (
-              <>
-                <ProjectItemSummary
-                  page={page}
-                  showNoMatches={filtered && showEmptyView}
-                />
-                {page.items.length || showEmptyView ? (
-                  selected.layout === "board" ? (
-                    <ProjectBoard
-                      repo={repo}
-                      page={page}
-                      viewId={selected.id}
-                      editable={editable && can_manage}
-                      bulkTarget={bulkTarget}
-                      onEdit={setEditing}
-                      onAddGroupItem={addGroupItem}
-                      onAddGroupIssue={addGroupIssue}
-                      groupBy={groupBy}
-                      onChangeItem={changeItem}
-                      showIssueType={selected.show_issue_type}
-                      onIssueTypeChange={onIssueTypeChange}
-                    />
-                  ) : selected.layout === "roadmap" ? (
-                    <ProjectRoadmap
-                      repo={repo}
-                      groupBy={groupBy}
-                      page={page}
-                      editable={editable && can_manage}
-                      onEdit={setEditing}
-                      onAddGroupItem={addGroupItem}
-                      onAddGroupIssue={addGroupIssue}
-                      showIssueType={selected.show_issue_type}
-                      onIssueTypeChange={onIssueTypeChange}
-                    />
-                  ) : (
-                    <ProjectTable
-                      repo={repo}
-                      page={page}
-                      editable={editable && can_manage}
-                      bulkTarget={bulkTarget}
-                      onEdit={setEditing}
-                      onAddGroupItem={addGroupItem}
-                      onAddGroupIssue={addGroupIssue}
-                      groupBy={groupBy}
-                      onChangeItem={changeItem}
-                      showIssueType={selected.show_issue_type}
-                      onIssueTypeChange={onIssueTypeChange}
-                    />
-                  )
-                ) : (
-                  <Empty>
-                    <EmptyHeader>
-                      <EmptyMedia variant="icon">
-                        <FolderKanbanIcon />
-                      </EmptyMedia>
-                      <EmptyTitle>
-                        {page.total
-                          ? "No items on this page"
-                          : filtered
-                            ? "No work matches this view"
-                            : "Your project starts here"}
-                      </EmptyTitle>
-                      <EmptyDescription>
-                        {page.total
-                          ? "Return to the first page to see matching work."
-                          : filtered
-                            ? "Change the filters to see more work."
-                            : "Add an issue or pull request, create an issue, or capture a draft note."}
-                      </EmptyDescription>
-                    </EmptyHeader>
-                    {editable && !filtered && !page.total && (
-                      <Button
-                        variant="outline"
-                        onClick={() => setEditing("new")}
-                      >
-                        <PlusIcon data-icon="inline-start" />
-                        Add your first item
-                      </Button>
-                    )}
-                  </Empty>
-                )}
-              </>
-            )}
-          </Result>
-          {!resource.loading && (
-            <ProjectItemPagination
-              url={url}
-              page={resource.data?.page}
-              revisionKey="revision"
             />
-          )}
-          {project.definition.readme && (
-            <Disclosure
-              className="project-readme"
-              summary={<>Project overview</>}
-            >
-              <DiscussionMarkdown>
-                {project.definition.readme}
-              </DiscussionMarkdown>
-            </Disclosure>
-          )}
-        </TabsContent>
-        {project.definition.views
-          .filter((view) => view.id !== selected.id)
-          .map((view) => (
-            <TabsContent key={view.id} value={view.id} />
-          ))}
-      </Tabs>
+            <TabsContent value="history">
+              <ProjectHistory
+                target={{ repo }}
+                project={project.id}
+                definition={project.definition}
+              />
+            </TabsContent>
+            <TabsContent value={selected.id}>
+              <form
+                aria-label="Project item filters"
+                className="project-filter-bar"
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  filters({ q: search });
+                }}
+              >
+                <InputGroup>
+                  <InputGroupAddon>
+                    <SearchIcon />
+                  </InputGroupAddon>
+                  <InputGroupInput
+                    aria-label="Filter project items"
+                    value={search}
+                    maxLength={256}
+                    placeholder="Filter by keyword or title…"
+                    onChange={(e) => setSearch(e.target.value)}
+                  />
+                </InputGroup>
+                <ProjectStatusFilter
+                  statuses={project.definition.statuses}
+                  value={status}
+                  onChange={(value) => filters({ status: value })}
+                />
+                <FieldSelect
+                  label="Filter work state"
+                  value={String(hidden)}
+                  onValueChange={(value) => filters({ hide_closed: value })}
+                  options={{ false: "All work", true: "Open work" }}
+                />
+                <ProjectPriorityFilter
+                  value={priority}
+                  onChange={(value) => filters({ priority: value })}
+                />
+                {repo.organization_id && (
+                  <ProjectTypeFilter
+                    types={typeChoices}
+                    value={issueType}
+                    onChange={(value) => filters({ issue_type: value })}
+                  />
+                )}
+                <ProjectGrouping
+                  layout={selected.layout}
+                  fields={project.definition.fields}
+                  issueTypes={!!repo.organization_id}
+                  groupBy={groupBy}
+                  onChange={(value) => filters({ group_by: value })}
+                />
+                <Button variant="outline" size="sm" type="submit">
+                  Apply
+                </Button>
+                {(filtered || search) && (
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    type="button"
+                    onClick={resetFilters}
+                  >
+                    Reset filters
+                  </Button>
+                )}
+                {viewDirty && editable && (
+                  <>
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      type="button"
+                      disabled={commands.locked}
+                      onClick={() => void saveViewChanges()}
+                    >
+                      Save changes
+                    </Button>
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      type="button"
+                      disabled={commands.locked}
+                      onClick={resetViewOverrides}
+                    >
+                      Discard
+                    </Button>
+                  </>
+                )}
+                <Button
+                  variant="ghost"
+                  size="icon-sm"
+                  type="button"
+                  aria-label="Refresh project"
+                  onClick={() => {
+                    if (after) filters({});
+                    else resource.retry();
+                  }}
+                >
+                  <RefreshCwIcon />
+                </Button>
+              </form>
+              <Result state={resource} timingLabel="Project items">
+                {({ page, can_manage }) => (
+                  <>
+                    <ProjectItemSummary
+                      page={page}
+                      showNoMatches={filtered && showEmptyView}
+                    />
+                    {page.items.length || showEmptyView ? (
+                      selected.layout === "board" ? (
+                        <ProjectBoard
+                          repo={repo}
+                          page={page}
+                          viewId={selected.id}
+                          editable={editable && can_manage}
+                          bulkTarget={bulkTarget}
+                          onEdit={setEditing}
+                          onAddGroupItem={addGroupItem}
+                          onAddGroupIssue={addGroupIssue}
+                          groupBy={groupBy}
+                          onChangeItem={changeItem}
+                          showIssueType={selected.show_issue_type}
+                          onIssueTypeChange={onIssueTypeChange}
+                        />
+                      ) : selected.layout === "roadmap" ? (
+                        <ProjectRoadmap
+                          repo={repo}
+                          groupBy={groupBy}
+                          page={page}
+                          editable={editable && can_manage}
+                          onEdit={setEditing}
+                          onAddGroupItem={addGroupItem}
+                          onAddGroupIssue={addGroupIssue}
+                          showIssueType={selected.show_issue_type}
+                          onIssueTypeChange={onIssueTypeChange}
+                        />
+                      ) : (
+                        <ProjectTable
+                          repo={repo}
+                          page={page}
+                          editable={editable && can_manage}
+                          bulkTarget={bulkTarget}
+                          onEdit={setEditing}
+                          onAddItem={
+                            editable ? () => setEditing("new") : undefined
+                          }
+                          onAddGroupItem={addGroupItem}
+                          onAddGroupIssue={addGroupIssue}
+                          groupBy={groupBy}
+                          onChangeItem={changeItem}
+                          showIssueType={selected.show_issue_type}
+                          onIssueTypeChange={onIssueTypeChange}
+                        />
+                      )
+                    ) : (
+                      <Empty>
+                        <EmptyHeader>
+                          <EmptyMedia variant="icon">
+                            <FolderKanbanIcon />
+                          </EmptyMedia>
+                          <EmptyTitle>
+                            {page.total
+                              ? "No items on this page"
+                              : filtered
+                                ? "No work matches this view"
+                                : "Your project starts here"}
+                          </EmptyTitle>
+                          <EmptyDescription>
+                            {page.total
+                              ? "Return to the first page to see matching work."
+                              : filtered
+                                ? "Change the filters to see more work."
+                                : "Add an issue or pull request, create an issue, or capture a draft note."}
+                          </EmptyDescription>
+                        </EmptyHeader>
+                        {editable && !filtered && !page.total && (
+                          <Button
+                            variant="outline"
+                            onClick={() => setEditing("new")}
+                          >
+                            <PlusIcon data-icon="inline-start" />
+                            Add your first item
+                          </Button>
+                        )}
+                      </Empty>
+                    )}
+                  </>
+                )}
+              </Result>
+              {!resource.loading && (
+                <ProjectItemPagination
+                  url={url}
+                  page={resource.data?.page}
+                  revisionKey="revision"
+                />
+              )}
+            </TabsContent>
+            {project.definition.views
+              .filter((view) => view.id !== selected.id)
+              .map((view) => (
+                <TabsContent key={view.id} value={view.id} />
+              ))}
+          </Tabs>
+        </div>
+        {detailsOpen && (
+          <aside
+            className="project-details-pane panel"
+            aria-label="Project overview and insights"
+          >
+            <header className="project-details-header">
+              <h2>About this project</h2>
+              {manager && !repo.archived && (
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="sm"
+                  onClick={() => setSettings(true)}
+                >
+                  Edit
+                </Button>
+              )}
+            </header>
+            {project.definition.readme ? (
+              <div className="project-details-readme">
+                <DiscussionMarkdown>
+                  {project.definition.readme}
+                </DiscussionMarkdown>
+              </div>
+            ) : (
+              <p className="text-sm text-muted-foreground">
+                Add a README and description in project settings to share
+                context with your team.
+              </p>
+            )}
+            {progressPage && finalStatus && (
+              <section
+                className="workspace-project-progress"
+                aria-label="Workflow progress"
+              >
+                <h3>Workflow progress</h3>
+                <div
+                  className="workspace-progress-track"
+                  role="img"
+                  aria-label={project.definition.statuses
+                    .map((s) => `${s}: ${progressPage.counts[s] ?? 0}`)
+                    .join(", ")}
+                >
+                  <span
+                    className="workspace-progress-final"
+                    style={{
+                      width: `${progressPage.total ? ((progressPage.counts[finalStatus] ?? 0) / progressPage.total) * 100 : 0}%`,
+                    }}
+                  />
+                </div>
+                <p className="text-xs text-muted-foreground">
+                  {progressPage.counts[finalStatus] ?? 0} of{" "}
+                  {progressPage.total} items in {finalStatus}
+                </p>
+                <dl>
+                  {project.definition.statuses.map((s, index) => {
+                    const tone = statusTone(
+                      s,
+                      index,
+                      project.definition.statuses.length,
+                    );
+                    return (
+                      <div key={s}>
+                        <dt className="flex items-center gap-2">
+                          <span
+                            className="size-2 shrink-0 rounded-full"
+                            style={{ backgroundColor: tone.dot }}
+                            aria-hidden="true"
+                          />
+                          <span>{s}</span>
+                        </dt>
+                        <dd>{progressPage.counts[s] ?? 0}</dd>
+                      </div>
+                    );
+                  })}
+                </dl>
+              </section>
+            )}
+          </aside>
+        )}
+      </div>
       {editing && (
         <ItemEditor
           key={draftItem ?? editingRow?.item.id ?? initialItem?.id ?? "new"}

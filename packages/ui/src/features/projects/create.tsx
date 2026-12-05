@@ -34,6 +34,7 @@ import { useProjectCommands, CommandError } from "./commands";
 import { DraftRecovery, useProjectDraft } from "./drafts";
 import {
   projectHref,
+  statusTone,
   type Definition,
   type Field as ProjectField,
   type Layout,
@@ -59,28 +60,6 @@ function LayoutGlyph({
   if (layout === "roadmap")
     return <CalendarRangeIcon className={className} aria-hidden="true" />;
   return <Columns3Icon className={className} aria-hidden="true" />;
-}
-
-type Tone = { dot: string; fg: string };
-
-function statusTone(status: string, index: number, total: number): Tone {
-  const lower = status.toLowerCase();
-  if (/done|shipped|released|launched|fixed|complete/.test(lower))
-    return { dot: "var(--done)", fg: "var(--foreground)" };
-  if (/blocked|won|critical|bug/.test(lower))
-    return {
-      dot: "var(--destructive)",
-      fg: "var(--destructive-muted-foreground)",
-    };
-  if (/review|improve|ready to release/.test(lower))
-    return { dot: "var(--warning)", fg: "var(--warning-foreground)" };
-  if (/progress|building|confirmed|active/.test(lower))
-    return { dot: "var(--info)", fg: "var(--info-foreground)" };
-  if (/ready|went well|action|planned/.test(lower))
-    return { dot: "var(--success)", fg: "var(--success-foreground)" };
-  if (total > 1 && index === total - 1)
-    return { dot: "var(--done)", fg: "var(--foreground)" };
-  return { dot: "var(--muted-foreground)", fg: "var(--foreground)" };
 }
 
 function sampleIndices(length: number, count: number): number[] {
@@ -472,11 +451,13 @@ export function CreateProject({
   open: controlledOpen,
   onOpenChange,
   trigger = true,
+  showDraftRecovery = true,
 }: {
   repo: Repository;
   open?: boolean;
   onOpenChange?: (open: boolean) => void;
   trigger?: boolean;
+  showDraftRecovery?: boolean;
 }) {
   const [uncontrolledOpen, setUncontrolledOpen] = useState(false);
   const open = controlledOpen ?? uncontrolledOpen;
@@ -548,7 +529,7 @@ export function CreateProject({
   }
   return (
     <>
-      {trigger && (
+      {trigger && showDraftRecovery && (
         <DraftRecovery
           scope={{ target: { repo }, project: null }}
           onResume={() => setOpen(true)}

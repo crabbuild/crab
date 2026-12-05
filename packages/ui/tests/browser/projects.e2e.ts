@@ -126,14 +126,22 @@ async function setup(page: Page) {
           ],
         },
       });
-    if (path === root)
+    if (path === root) {
+      const archivedFilter = url.searchParams.get("archived") === "true";
+      const templatesFilter = url.searchParams.get("templates") === "true";
+      const list = [...projects.values()].filter(
+        (entry) =>
+          entry.archived === archivedFilter &&
+          (!templatesFilter || entry.definition.is_template),
+      );
       return route.fulfill({
         json: {
-          items: [...projects.values()],
+          items: list,
           next: null,
           can_manage: writable,
         },
       });
+    }
     if (path === `${root}/commands` || path === `${root}/cancel`) {
       const body = request.postDataJSON() as {
         request_id: string;
@@ -141,6 +149,7 @@ async function setup(page: Page) {
           kind: string;
           id: string;
           project: string;
+          source?: string;
           name: string;
           version: number;
           item: Entry;
@@ -172,6 +181,22 @@ async function setup(page: Page) {
           archived: false,
           created_at: 1700000000000,
           updated_at: 1700000000000,
+        });
+        items.set(id, []);
+      } else if (command.kind === "copy" && command.source) {
+        const source = projects.get(command.source)!;
+        id = command.id;
+        projects.set(id, {
+          id,
+          definition: {
+            ...source.definition,
+            name: command.name,
+            is_template: false,
+          },
+          version: 1,
+          archived: false,
+          created_at: 1700000000001,
+          updated_at: 1700000000001,
         });
         items.set(id, []);
       } else {
@@ -737,6 +762,12 @@ for (const kind of ["create", "settings", "item"] as const)
           }),
     );
     await page.reload();
+    await expect(
+      page
+        .locator("main")
+        .getByRole("region", { name: "Saved project drafts" }),
+    ).toHaveCount(0);
+    await page.getByRole("button", { name: /Saved project drafts/ }).click();
     const recovery = page.getByRole("region", { name: "Saved project drafts" });
     await expect(
       recovery.getByRole("link", { name: "Export saved draft" }),
@@ -758,9 +789,12 @@ for (const kind of ["create", "settings", "item"] as const)
       }),
     );
     await page.reload();
-    await expect(recovery).toHaveCount(0);
+    await expect(
+      page.getByRole("button", { name: /Saved project drafts/ }),
+    ).toHaveCount(0);
     await page.unroute("**/api/session");
     await page.reload();
+    await page.getByRole("button", { name: /Saved project drafts/ }).click();
     await expect(
       recovery.getByRole("link", { name: "Export saved draft" }),
     ).toBeVisible();
@@ -790,6 +824,10 @@ test("unsupported project key suffixes remain raw exports without resume links",
     sessionStorage.setItem(`${key}::`, content);
   }, record);
   await page.goto("/team/project/branches");
+  await expect(
+    page.locator("main").getByRole("region", { name: "Saved project drafts" }),
+  ).toHaveCount(0);
+  await page.getByRole("button", { name: /Saved project drafts/ }).click();
   const recovery = page.getByRole("region", { name: "Saved project drafts" });
   await expect(
     recovery.getByRole("link", { name: "Export saved draft" }),
@@ -808,4 +846,97 @@ test("unsupported project key suffixes remain raw exports without resume links",
     record[0],
   );
   expect(retained).toEqual([record[1], record[1]]);
+});
+
+test("GitHub-style projects index sidebar, filters, row actions, inline views and details panel work across themes and mobile", async ({
+  page,
+}) => {
+  await setup(page);
+  await page.goto("/team/project/projects");
+  const sidebar = page.getByRole("complementary", { name: "Issue navigation" });
+  await expect(sidebar).toBeVisible();
+  await expect(
+    sidebar.getByRole("link", { name: "Projects", exact: true }),
+  ).toHaveAttribute("aria-current", "page");
+
+  await create(page);
+  await expect(sidebar).toHaveCount(0);
+
+  // Open details side pane and check workflow progress + accessible contrast
+  await page.getByRole("button", { name: "Project details" }).click();
+  await expect(
+    page.getByRole("complementary", { name: "Project overview and insights" }),
+  ).toBeVisible();
+  await expect(
+    page.getByRole("region", { name: "Workflow progress" }),
+  ).toBeVisible();
+  await expectNoAccessibilityViolations(page);
+
+  // Create a view inline via "+ New view" and save filter changes directly on the view
+  await page.getByRole("button", { name: "New view" }).click();
+  await page.getByRole("menuitem", { name: "Board" }).click();
+  await expect(page.getByRole("tablist").getByRole("tab")).toHaveText([
+    "Table",
+    "Board",
+    "Roadmap",
+    "Board 2",
+    "History",
+  ]);
+  await page.getByRole("combobox", { name: "Filter by status" }).click();
+  await page.getByRole("option", { name: "In progress", exact: true }).click();
+  await page.getByRole("button", { name: "Save changes", exact: true }).click();
+  await expect(
+    page.getByRole("button", { name: "Save changes", exact: true }),
+  ).toHaveCount(0);
+
+  // Return to repository projects index and exercise search, row menu, Open/Closed, Make a copy, Templates
+  await page.goto("/team/project/projects");
+  await expectNoAccessibilityViolations(page);
+  await page
+    .getByRole("searchbox", { name: "Search projects by name" })
+    .fill("Nonexistent");
+  await expect(page.getByText("No matching projects")).toBeVisible();
+  await page.getByRole("button", { name: "Clear search", exact: true }).click();
+  await expect(
+    page.getByRole("link", { name: "Release planning", exact: true }),
+  ).toBeVisible();
+
+  // Close project via row actions menu and verify Closed state nav
+  await page
+    .getByRole("button", { name: "Project actions for Release planning" })
+    .click();
+  await page.getByRole("menuitem", { name: "Close project" }).click();
+  await page.getByRole("link", { name: /Closed/ }).click();
+  await expect(
+    page.getByRole("link", { name: "Release planning", exact: true }),
+  ).toBeVisible();
+
+  // Reopen via row actions menu, then copy the project
+  await page
+    .getByRole("button", { name: "Project actions for Release planning" })
+    .click();
+  await page.getByRole("menuitem", { name: "Reopen project" }).click();
+  await page.getByRole("link", { name: /^Open/ }).click();
+  await page
+    .getByRole("button", { name: "Project actions for Release planning" })
+    .click();
+  await page.getByRole("menuitem", { name: "Make a copy" }).click();
+  await page.getByRole("button", { name: "Copy project", exact: true }).click();
+  await expect(
+    page.getByRole("heading", {
+      name: "Copy of Release planning",
+      exact: true,
+    }),
+  ).toBeVisible();
+
+  await selectDarkTheme(page);
+  await page.goto("/team/project/projects");
+  await page.setViewportSize({ width: 390, height: 844 });
+  await expectNoAccessibilityViolations(page);
+  const overflow = await page.evaluate(
+    () =>
+      document.documentElement.scrollWidth >
+      document.documentElement.clientWidth,
+  );
+  expect(overflow).toBe(false);
 });

@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
-import { Alert, AlertDescription } from "@/components/ui/alert";
+import { FileIcon } from "@primer/octicons-react";
 import { Button } from "@/components/ui/button";
 import { useProjectCommands } from "./commands";
 import {
@@ -161,13 +161,21 @@ export function DraftRecovery({
     if (!drafts.length && !error) return null;
     content = (
       <>
-        <p>Unfinished drafts are saved in this tab.</p>
-        <div className="flex flex-wrap gap-2">
+        <span className="inline-flex items-center gap-1.5">
+          <FileIcon size={13} aria-hidden="true" className="shrink-0" />
+          <span>
+            {drafts.length === 1
+              ? "Draft saved in this tab."
+              : "Drafts saved in this tab."}
+          </span>
+        </span>
+        <div className="flex flex-wrap items-center gap-1">
           {drafts.map((draft) => (
-            <div key={draft.key} className="flex flex-wrap gap-1">
+            <div key={draft.key} className="flex flex-wrap items-center gap-1">
               <Button
-                variant="outline"
-                size="sm"
+                variant="ghost"
+                size="xs"
+                className="font-medium text-foreground"
                 disabled={disabled || commands.locked}
                 onClick={() => onResume(draft)}
               >
@@ -179,7 +187,12 @@ export function DraftRecovery({
                     : draft.kind}{" "}
                 draft
               </Button>
-              <Button asChild variant="ghost" size="sm">
+              <Button
+                asChild
+                variant="ghost"
+                size="xs"
+                className="text-muted-foreground hover:text-foreground"
+              >
                 <a
                   download="crab-project-draft.json"
                   href={`data:application/json;charset=utf-8,${encodeURIComponent(sessionStorage.getItem(draft.key) ?? "")}`}
@@ -189,7 +202,8 @@ export function DraftRecovery({
               </Button>
               <Button
                 variant="ghost"
-                size="sm"
+                size="xs"
+                className="text-muted-foreground hover:text-foreground"
                 disabled={commands.locked}
                 onClick={() => {
                   try {
@@ -220,11 +234,13 @@ export function DraftRecovery({
     );
   }
   return (
-    <Alert className="mb-4">
-      <AlertDescription>
-        {content}
-        {error && <p role="alert">{error}</p>}
-      </AlertDescription>
-    </Alert>
+    <div className="mb-3 flex flex-wrap items-center justify-between gap-x-3 gap-y-1 text-xs text-muted-foreground">
+      {content}
+      {error && (
+        <p role="alert" className="text-destructive">
+          {error}
+        </p>
+      )}
+    </div>
   );
 }
