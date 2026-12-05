@@ -606,6 +606,7 @@ export const ChatInput = forwardRef<ChatInputHandle, Props>(function ChatInput(
     <InputGroup
       ref={containerRef}
       aria-label="Message composer"
+      data-command-popover-container=""
       onBlur={(event) => {
         if (event.currentTarget.contains(event.relatedTarget)) return;
         // These popovers listen on document; hidden chat must not consume Skills input.

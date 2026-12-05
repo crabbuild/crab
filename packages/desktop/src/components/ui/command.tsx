@@ -175,6 +175,9 @@ export function CommandPopover({
   onClose: () => void;
   side?: "top" | "bottom";
 }) {
+  // Keep composer suggestions inside its stacking context so they cannot
+  // cover navigation at small window sizes.
+  const portalContainer = anchorRef.current?.closest("[data-command-popover-container]");
   return (
     <Popover
       open
@@ -184,6 +187,7 @@ export function CommandPopover({
     >
       <PopoverAnchor virtualRef={anchorRef} />
       <PopoverContent
+        portalContainer={portalContainer}
         side={side}
         align="start"
         className={cn(
