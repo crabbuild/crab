@@ -3613,7 +3613,7 @@ test("code search preserves scope and links each match to the searched commit", 
   );
   await page.goto("/team/project");
   await page
-    .locator(".repo-header")
+    .locator(".repo-overview-header")
     .getByRole("link", { name: "Search code", exact: true })
     .click();
   const form = page.getByRole("search", { name: "Search repository code" });
@@ -5275,23 +5275,29 @@ test("repository header places View forks to the right of Search code and stays 
     }
 
     const header = page.locator(".repo-header");
+    const overviewHeader = page.locator(".repo-overview-header");
+    const actions = overviewHeader.locator(".repo-header-actions");
     await expect(header).toHaveCSS("padding-inline-start", gutter);
     await expect(page.locator(".repo-overview")).toHaveCSS(
       "padding-inline-start",
       gutter,
     );
     const nav = header.getByRole("navigation", { name: "Repository" });
-    const watch = header.getByRole("button", { name: "Watch", exact: true });
-    const searchCode = header.getByRole("link", {
+    const watch = actions.getByRole("button", { name: "Watch", exact: true });
+    const searchCode = actions.getByRole("link", {
       name: "Search code",
       exact: true,
     });
-    const viewForks = header.getByRole("link", {
+    const viewForks = actions.getByRole("link", {
       name: "View forks",
       exact: true,
     });
 
     await expect(nav).toBeVisible();
+    await expect(header.locator(".repo-header-actions")).toHaveCount(0);
+    await expect(
+      overviewHeader.getByRole("heading", { name: "project", exact: true }),
+    ).toBeVisible();
     await expect(watch).toBeVisible();
     await expect(searchCode).toBeVisible();
     await expect(viewForks).toBeVisible();
@@ -5312,6 +5318,18 @@ test("repository header places View forks to the right of Search code and stays 
     );
     expect(scrollWidth).toBeLessThanOrEqual(viewport.width);
     await expectNoAccessibilityViolations(page);
+  }
+
+  for (const path of [
+    "/team/project/issues",
+    "/team/project/pulls",
+    "/team/project/projects",
+    "/team/project/activity",
+    "/team/project/settings",
+  ]) {
+    await page.goto(path);
+    await expect(page.locator(".repo-header")).toBeVisible();
+    await expect(page.locator(".repo-header-actions")).toHaveCount(0);
   }
 });
 

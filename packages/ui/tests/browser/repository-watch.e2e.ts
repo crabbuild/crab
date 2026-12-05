@@ -52,7 +52,48 @@ test("repository watch preferences recover a lost reply and refresh the unread b
       return route.fulfill({ json: preference });
     },
   );
-  await page.goto("/team/project/pull/1");
+  await page.route(
+    (url) =>
+      [
+        "/api/repos/team/project/tree",
+        "/api/repos/team/project/tree-attribution",
+        "/api/repos/team/project/commit",
+      ].includes(url.pathname),
+    (route) => {
+      const path = new URL(route.request().url()).pathname;
+      if (path.endsWith("/tree"))
+        return route.fulfill({
+          json: {
+            items: [],
+            next: null,
+            commit: "a".repeat(40),
+            directory_oid: "b".repeat(40),
+            generation: 1,
+          },
+        });
+      if (path.endsWith("/tree-attribution"))
+        return route.fulfill({
+          json: {
+            state: "ready",
+            items: [],
+            commit: "a".repeat(40),
+            directory_oid: "b".repeat(40),
+            generation: 1,
+          },
+        });
+      return route.fulfill({
+        json: {
+          oid: "a".repeat(40),
+          tree: "b".repeat(40),
+          parents: [],
+          author: "Alice",
+          author_seconds: 1_700_000_000,
+          message: "Initial commit",
+        },
+      });
+    },
+  );
+  await page.goto("/team/project");
   await expect(
     page.getByRole("link", { name: "Notifications, unread" }),
   ).toBeVisible();

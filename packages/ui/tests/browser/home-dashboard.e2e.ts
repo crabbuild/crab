@@ -343,12 +343,51 @@ test("home dashboard renders GitHub-style layout, filters, feed, drawer, and com
 
   // Accessibility in light + dark mode and mobile viewport
   await expectNoAccessibilityViolations(page);
-  await selectDarkTheme(page);
-  await expectNoAccessibilityViolations(page);
   await page.setViewportSize({ width: 390, height: 844 });
+  await expect(page.locator("#home-top-repositories-heading")).toBeVisible();
+  const searchFormBox = await page
+    .getByRole("search", { name: "Workspace quick search" })
+    .boundingBox();
+  const topReposBox = await page
+    .getByRole("list", { name: "Top repositories" })
+    .boundingBox();
+  const pullsHeadingBox = await page
+    .getByRole("heading", { name: "Pull requests" })
+    .boundingBox();
+  const searchInBox = await page
+    .getByRole("button", { name: /Search in:/ })
+    .boundingBox();
+  const submitSearchBox = await page
+    .getByRole("button", { name: "Run workspace search" })
+    .boundingBox();
+  expect(searchFormBox).not.toBeNull();
+  expect(topReposBox).not.toBeNull();
+  expect(pullsHeadingBox).not.toBeNull();
+  expect(searchInBox).not.toBeNull();
+  expect(submitSearchBox).not.toBeNull();
+  expect(searchFormBox!.y + searchFormBox!.height).toBeLessThanOrEqual(
+    topReposBox!.y,
+  );
+  expect(topReposBox!.y + topReposBox!.height).toBeLessThanOrEqual(
+    pullsHeadingBox!.y,
+  );
+  expect(submitSearchBox!.x).toBeGreaterThanOrEqual(
+    searchInBox!.x + searchInBox!.width,
+  );
+  expect(submitSearchBox!.x + submitSearchBox!.width).toBeLessThanOrEqual(
+    searchFormBox!.x + searchFormBox!.width,
+  );
+  expect(
+    searchFormBox!.x +
+      searchFormBox!.width -
+      (submitSearchBox!.x + submitSearchBox!.width),
+  ).toBeLessThanOrEqual(24);
   expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(
     390,
   );
+  await expectNoAccessibilityViolations(page);
+  await selectDarkTheme(page);
+  await expectNoAccessibilityViolations(page);
 });
 
 test("Create new menu supports issues, repositories, organizations, and repository/organization projects", async ({

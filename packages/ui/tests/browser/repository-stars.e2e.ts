@@ -1,6 +1,50 @@
-import { expect, test } from "@playwright/test";
+import { expect, test, type Page } from "@playwright/test";
 import { mockPullRequest } from "./pulls/fixture";
 import { expectNoAccessibilityViolations } from "./accessibility";
+
+async function mockOverview(page: Page) {
+  await page.route(
+    (url) =>
+      [
+        "/api/repos/team/project/tree",
+        "/api/repos/team/project/tree-attribution",
+        "/api/repos/team/project/commit",
+      ].includes(url.pathname),
+    (route) => {
+      const path = new URL(route.request().url()).pathname;
+      if (path.endsWith("/tree"))
+        return route.fulfill({
+          json: {
+            items: [],
+            next: null,
+            commit: "a".repeat(40),
+            directory_oid: "b".repeat(40),
+            generation: 1,
+          },
+        });
+      if (path.endsWith("/tree-attribution"))
+        return route.fulfill({
+          json: {
+            state: "ready",
+            items: [],
+            commit: "a".repeat(40),
+            directory_oid: "b".repeat(40),
+            generation: 1,
+          },
+        });
+      return route.fulfill({
+        json: {
+          oid: "a".repeat(40),
+          tree: "b".repeat(40),
+          parents: [],
+          author: "Alice",
+          author_seconds: 1_700_000_000,
+          message: "Initial commit",
+        },
+      });
+    },
+  );
+}
 
 for (const width of [1740, 375]) {
   test(`repository stars recover lost replies and persist at ${width}px`, async ({
@@ -8,6 +52,7 @@ for (const width of [1740, 375]) {
   }) => {
     await page.setViewportSize({ width, height: 900 });
     const { lifecycle } = await mockPullRequest(page);
+    await mockOverview(page);
     let current = { count: 0, starred: false, version: 0 };
     let loseReply = true;
     await page.route(
@@ -34,7 +79,7 @@ for (const width of [1740, 375]) {
         return route.fulfill({ json: current });
       },
     );
-    await page.goto("/team/project/pull/1");
+    await page.goto("/team/project");
     const header = page.locator(".repo-header-actions");
     await expect(
       header.getByRole("button", { name: "Watch", exact: true }),
@@ -76,6 +121,7 @@ test("an unreadable star count can be reloaded without disabling the repository"
   page,
 }) => {
   await mockPullRequest(page);
+  await mockOverview(page);
   let available = false;
   await page.route(
     (url) => url.pathname === "/api/repos/team/project/star",
@@ -87,13 +133,13 @@ test("an unreadable star count can be reloaded without disabling the repository"
             json: { error: { message: "Star storage is unavailable" } },
           }),
   );
-  await page.goto("/team/project/pull/1");
+  await page.goto("/team/project");
   const header = page.locator(".repo-header-actions");
   await expect(header.getByRole("alert")).toHaveText(
     "Star storage is unavailable",
   );
   await expect(
-    page.getByRole("heading", { name: /Improve the README/ }),
+    page.getByRole("heading", { name: "project", exact: true }),
   ).toBeVisible();
   available = true;
   await header.getByRole("button", { name: "Reload stars" }).click();
@@ -106,6 +152,7 @@ test("a stale star choice reloads the current version before another change", as
   page,
 }) => {
   await mockPullRequest(page);
+  await mockOverview(page);
   let current = { count: 0, starred: false, version: 0 };
   await page.route(
     (url) => url.pathname === "/api/repos/team/project/star",
@@ -127,7 +174,7 @@ test("a stale star choice reloads the current version before another change", as
       return route.fulfill({ json: current });
     },
   );
-  await page.goto("/team/project/pull/1");
+  await page.goto("/team/project");
   const header = page.locator(".repo-header-actions");
   const star = header.getByRole("button", { name: "Star repository" });
   await star.click();
