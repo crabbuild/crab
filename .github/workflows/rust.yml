@@ -214,9 +214,9 @@ jobs:
           # binary test harness is not the executable required by that contract.
           cargo build -p crab --locked
           # Bound independent VFS fixtures to hosted memory; each test retains
-          # its concurrent workers. Stream assertions before runner termination
-          # and report resources for the complete workspace suite.
-          /usr/bin/time -v cargo test --workspace --locked --no-fail-fast -- --nocapture --test-threads=2
+          # its concurrent workers. Keep per-test status and print captured
+          # output for failures so expected backtraces do not flood runner logs.
+          /usr/bin/time -v cargo test --workspace --locked --no-fail-fast -- --test-threads=2
 
       - name: Check managed OpenAPI contract
         run: cargo run -p crab-auth --example generate_managed_openapi --locked -- --check
