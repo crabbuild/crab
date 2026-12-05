@@ -1,5 +1,5 @@
 import { useDeferredValue, useRef, useState, type ReactNode } from "react";
-import { GitBranchIcon } from "lucide-react";
+import { GitBranchIcon } from "@primer/octicons-react";
 import { Link } from "@/components/navigation/link";
 import { Result } from "@/components/request/result";
 import { Button } from "@/components/ui/button";
@@ -115,7 +115,14 @@ export function DevelopmentBranches({
   return (
     <section aria-label="Development branches" className="development-branches">
       <header className="flex flex-wrap items-center justify-between gap-2">
-        <strong>Linked branches</strong>
+        <strong className="inline-flex items-center gap-2 font-medium">
+          <GitBranchIcon
+            size={16}
+            className="shrink-0 text-muted-foreground"
+            aria-hidden="true"
+          />
+          Linked branches
+        </strong>
         {canManage && (
           <div className="flex flex-wrap gap-1">
             <Button

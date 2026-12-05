@@ -331,11 +331,12 @@ export function PinIssue({
       >
         {(data) =>
           data.can_manage ? (
-            <section className="metadata-section flex flex-col items-start gap-2">
+            <div className="grid gap-1">
               <Button
                 ref={focus}
                 variant="ghost"
-                size="sm"
+                size="lg"
+                className="pull-sidebar-action"
                 disabled={
                   pins.locked ||
                   pins.mutation.conflict ||
@@ -355,19 +356,19 @@ export function PinIssue({
                 }
               >
                 {pinned ? (
-                  <PinOffIcon data-icon="inline-start" />
+                  <PinOffIcon aria-hidden="true" />
                 ) : (
-                  <PinIcon data-icon="inline-start" />
+                  <PinIcon aria-hidden="true" />
                 )}
                 {pinned ? "Unpin issue" : "Pin issue"}
               </Button>
               {full && (
-                <p className="text-xs text-muted-foreground">
+                <p className="px-2.5 text-xs text-muted-foreground">
                   Three issues are already pinned. Unpin one before adding
                   another.
                 </p>
               )}
-            </section>
+            </div>
           ) : null
         }
       </Result>

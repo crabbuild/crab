@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import { ArrowRightIcon } from "lucide-react";
 import { useMutation } from "@/components/discussion/mutations";
 import { Result } from "@/components/request/result";
 import { Button } from "@/components/ui/button";
@@ -58,7 +59,8 @@ export function IssueMove({
       }}
     >
       <DialogTrigger asChild>
-        <Button variant="outline" size="sm">
+        <Button variant="ghost" size="lg" className="pull-sidebar-action">
+          <ArrowRightIcon aria-hidden="true" />
           Transfer issue
         </Button>
       </DialogTrigger>

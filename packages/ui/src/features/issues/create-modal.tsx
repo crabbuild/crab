@@ -194,7 +194,10 @@ export function CreateIssueModal({
               </DialogHeader>
 
               <div className="shrink-0 border-b px-5">
-                <CreationRecoveryNotice recovery={creation} />
+                <CreationRecoveryNotice
+                  recovery={creation}
+                  className="my-1.5"
+                />
                 {(creation.completed || issueDraft.template) &&
                   creation.storageError && (
                     <p role="alert" className="mb-3 text-sm text-destructive">

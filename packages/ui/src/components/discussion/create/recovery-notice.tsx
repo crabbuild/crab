@@ -1,8 +1,10 @@
 import { FileIcon } from "@primer/octicons-react";
 import { Button } from "@/components/ui/button";
+import { cn } from "@/lib/utils";
 
 export function CreationRecoveryNotice({
   recovery,
+  className,
 }: {
   recovery: {
     exportContent: string;
@@ -13,15 +15,22 @@ export function CreationRecoveryNotice({
     retryStorage: () => void;
     discard: () => void;
   };
+  className?: string;
 }) {
   return (
-    <div className="my-4 flex flex-wrap items-center justify-between gap-2 rounded-md border bg-muted/30 px-3 py-2 text-sm">
-      <div className="flex items-center gap-2" role="status">
+    <div
+      className={cn(
+        "my-2 flex flex-wrap items-center justify-between gap-x-3 gap-y-1 text-xs text-muted-foreground",
+        className,
+      )}
+    >
+      <div className="flex flex-wrap items-center gap-1.5" role="status">
         <FileIcon
+          size={13}
           aria-hidden="true"
           className="shrink-0 text-muted-foreground"
         />
-        <span className="font-medium">
+        <span className="font-medium text-muted-foreground">
           {recovery.locked
             ? "Original submission"
             : recovery.saved
@@ -29,13 +38,16 @@ export function CreationRecoveryNotice({
               : "Draft available to export"}
         </span>
         {recovery.saved && !recovery.locked && (
-          <span className="text-muted-foreground">
-            Export to keep it after closing the tab.
-          </span>
+          <span>Export to keep it after closing the tab.</span>
         )}
       </div>
       <div className="flex flex-wrap items-center gap-1">
-        <Button asChild variant="ghost" size="sm">
+        <Button
+          asChild
+          variant="ghost"
+          size="xs"
+          className="text-muted-foreground hover:text-foreground"
+        >
           <a
             download="crab-discussion-draft.json"
             href={`data:application/json;charset=utf-8,${encodeURIComponent(recovery.exportContent)}`}
@@ -44,7 +56,12 @@ export function CreationRecoveryNotice({
           </a>
         </Button>
         {recovery.savedExport !== undefined && (
-          <Button asChild variant="ghost" size="sm">
+          <Button
+            asChild
+            variant="ghost"
+            size="xs"
+            className="text-muted-foreground hover:text-foreground"
+          >
             <a
               download="crab-saved-discussion.json"
               href={`data:application/json;charset=utf-8,${encodeURIComponent(recovery.savedExport)}`}
@@ -56,7 +73,7 @@ export function CreationRecoveryNotice({
         {recovery.storageError && (
           <Button
             variant="outline"
-            size="sm"
+            size="xs"
             type="button"
             onClick={recovery.retryStorage}
           >
@@ -65,8 +82,9 @@ export function CreationRecoveryNotice({
         )}
         <Button
           variant="ghost"
-          size="sm"
+          size="xs"
           type="button"
+          className="text-muted-foreground hover:text-foreground"
           disabled={recovery.locked}
           onClick={recovery.discard}
         >
