@@ -2867,26 +2867,197 @@ test("Git LFS previews load on request and respect the stored file size", async 
   expect(artifactReads).toHaveLength(previewReads);
 });
 
+test("Data Studio browses a pinned index, pages, searches, and filters on mobile", async ({
+  page,
+}) => {
+  let indexReads = 0;
+  await page.route("**/api/repos/team/project/datasets/*?*", (route) => {
+    const { pathname, searchParams } = new URL(route.request().url());
+    const action = pathname.split("/").at(-1);
+    expect(searchParams.get("rev")).toBe(oid);
+    if (action === "splits")
+      return route.fulfill({
+        json: {
+          commit: oid,
+          card: null,
+          splits: [
+            {
+              config: "default",
+              split: "train",
+              files: ["data/train.csv"],
+              viewer: true,
+            },
+          ],
+        },
+      });
+    expect(searchParams.get("config")).toBe("default");
+    expect(searchParams.get("split")).toBe("train");
+    if (action === "index") {
+      indexReads++;
+      return indexReads === 1
+        ? route.fulfill({
+            status: 202,
+            headers: { "Retry-After": "5" },
+            json: { state: "pending" },
+          })
+        : route.fulfill({
+            json: {
+              state: "ready",
+              commit: oid,
+              rows: 90,
+              converted_parquet: true,
+            },
+          });
+    }
+    if (action === "parquet")
+      return route.fulfill({
+        body: "PAR1",
+        contentType: "application/octet-stream",
+        headers: {
+          "Content-Disposition": "attachment; filename=dataset.parquet",
+        },
+      });
+
+    const offset = searchParams.get("offset");
+    if (action === "search") {
+      const term = searchParams.get("query");
+      expect(["Café", "absent"].includes(term ?? "")).toBe(true);
+      if (term === "absent")
+        return route.fulfill({
+          json: {
+            commit: oid,
+            config: "default",
+            split: "train",
+            rows: [],
+            next_offset: null,
+          },
+        });
+    }
+    if (action === "filter") {
+      expect(searchParams.get("column")).toBe("score");
+      expect(searchParams.get("op")).toBe("ge");
+      expect(searchParams.get("value")).toBe("9007199254740993");
+    }
+    const example =
+      action === "filter"
+        ? "High score"
+        : offset === "42"
+          ? "Later result"
+          : "Café review";
+    return route.fulfill({
+      json: {
+        commit: oid,
+        config: "default",
+        split: "train",
+        rows: [
+          {
+            row_idx: offset === "42" ? 42 : 0,
+            row: {
+              review: example,
+              score: action === "filter" ? 9_007_199_254_740_994 : 8,
+              metadata: { source: "test" },
+            },
+          },
+        ],
+        next_offset: action === "rows" && offset === "0" ? 42 : null,
+      },
+    });
+  });
+  const workbenchReads: string[] = [];
+  page.on("request", (request) => {
+    if (
+      request.url().includes("duckdb-browser") ||
+      request.url().includes(pathHex("data/train.csv"))
+    )
+      workbenchReads.push(request.url());
+  });
+
+  await page.goto("/team/project/datasets/main");
+  const studio = page.getByRole("region", { name: "Data Studio" });
+  await expect(studio.getByText("Preparing rows for this split")).toBeVisible();
+  await studio.getByRole("button", { name: "Check status" }).click();
+  const rows = studio.getByRole("region", { name: "Indexed rows" });
+  await expect(rows.getByText("90 rows in this split")).toBeVisible();
+  await expect(rows.getByRole("cell", { name: "Café review" })).toBeVisible();
+  await expect(
+    studio.getByRole("link", { name: "SQL workbench" }),
+  ).toHaveAttribute(
+    "href",
+    "/team/project/datasets/main?config=default&split=train&panel=sql",
+  );
+  await page.setViewportSize({ width: 390, height: 844 });
+  const download = page.waitForEvent("download");
+  await rows.getByRole("link", { name: "Download Parquet" }).click();
+  expect((await download).suggestedFilename()).toBe("dataset.parquet");
+
+  await rows.getByRole("button", { name: "Next page" }).click();
+  await expect(rows.getByRole("cell", { name: "Later result" })).toBeVisible();
+  await rows.getByRole("button", { name: "Previous page" }).click();
+  const inspect = rows.getByRole("button", { name: "Inspect row 1" });
+  await inspect.click();
+  const detail = page.getByRole("dialog", { name: "Row 1" });
+  await expect(detail.getByLabel("Row JSON")).toContainText('"source": "test"');
+  await page.keyboard.press("Escape");
+  await expect(inspect).toBeFocused();
+
+  const search = rows.getByRole("searchbox", { name: "Search rows" });
+  await search.fill("Ca");
+  await search.press("Enter");
+  await expect(rows.getByRole("alert")).toContainText("at least 3 characters");
+  await search.fill("Café");
+  await search.press("Enter");
+  await expect(rows.getByText("Search results for “Café”")).toBeVisible();
+  await expect(rows.getByRole("cell", { name: "Café review" })).toBeVisible();
+  await search.fill("absent");
+  await search.press("Enter");
+  await expect(
+    rows.getByText("No rows match. Try another search or filter."),
+  ).toBeVisible();
+  await rows.getByRole("button", { name: "Clear", exact: true }).click();
+  await expect(rows.getByRole("cell", { name: "Café review" })).toBeVisible();
+  await rows.getByRole("button", { name: "Filter", exact: true }).click();
+  const filter = rows.getByRole("form", { name: "Filter dataset rows" });
+  await filter.getByRole("combobox", { name: "Column" }).fill("score");
+  await filter.getByRole("combobox", { name: "Type" }).selectOption("number");
+  await filter.getByRole("combobox", { name: "Comparison" }).selectOption("ge");
+  await filter.getByRole("textbox", { name: "Value" }).fill("9007199254740993");
+  await filter.getByRole("button", { name: "Apply filter" }).click();
+  await expect(rows.getByRole("cell", { name: "High score" })).toBeVisible();
+  expect(workbenchReads).toEqual([]);
+  expect(
+    await studio.evaluate((element) => element.scrollWidth),
+  ).toBeLessThanOrEqual(390);
+  await expectNoAccessibilityViolations(page);
+  await page.setViewportSize({ width: 1280, height: 720 });
+  await expect(rows.getByRole("cell", { name: "High score" })).toBeVisible();
+});
+
 test("Data Studio queries a commit-pinned Parquet split and opens a SQLite file", async ({
   page,
 }) => {
   test.setTimeout(60_000);
-  const manifest = JSON.stringify({
-    version: 1,
-    card: "README.md",
-    configurations: [
-      {
-        name: "default",
+  await page.route("**/api/repos/team/project/datasets/splits?*", (route) =>
+    route.fulfill({
+      json: {
+        commit: oid,
+        card: "README.md",
         splits: [
           {
-            name: "train",
+            config: "default",
+            split: "train",
             files: ["data/first.parquet", "data/second.parquet"],
+            viewer: true,
           },
-          { name: "test", files: ["data/test.parquet"] },
+          {
+            config: "default",
+            split: "test",
+            files: ["data/test.parquet"],
+            viewer: true,
+          },
         ],
       },
-    ],
-  });
+    }),
+  );
   const scores = (data: number[]) =>
     new Uint8Array(
       parquetWriteBuffer({
@@ -2901,7 +3072,6 @@ test("Data Studio queries a commit-pinned Parquet split and opens a SQLite file"
   const sqlite = database.export();
   database.close();
   await routePreviewFiles(page, {
-    "crab-datasets.json": { text: manifest, bytes: strToU8(manifest) },
     "data/first.parquet": {
       text: null,
       bytes: scores([10, 20]),
@@ -2945,8 +3115,7 @@ test("Data Studio queries a commit-pinned Parquet split and opens a SQLite file"
     }
   });
 
-  await page.goto("/team/project");
-  await page.getByRole("link", { name: "Datasets", exact: true }).click();
+  await page.goto("/team/project/datasets/main?panel=sql");
   const studio = page.getByRole("region", { name: "Data Studio" });
   const train = studio.getByRole("region", {
     name: "default / train query workbench",
@@ -3023,7 +3192,7 @@ test("a signed-out Data Studio visitor can browse nested files without a manifes
         },
       }),
   );
-  await page.route("**/api/repos/team/project/file-preview?*", (route) =>
+  await page.route("**/api/repos/team/project/datasets/splits?*", (route) =>
     route.fulfill({
       status: 404,
       json: { error: { message: "Path not found" } },

@@ -333,7 +333,15 @@ committed file such as the source dataset's README.
 
 Each split can use one supported file or up to 128 distinct Parquet shards.
 Paths are exact repository-relative UTF-8 names. Crab resolves every file at
-the selected commit. DuckDB exposes Parquet, CSV, TSV, JSON, JSON Lines, and
+the selected commit.
+
+**Rows** opens by default for indexable splits. Search text across the split,
+or filter one column by a text, number, boolean, or null value. Results retain
+their original row numbers. Select a row number to inspect all its fields.
+**Download Parquet** appears when Crab has published a conversion. While the
+index builds, **SQL workbench** is available for querying the committed files.
+
+In the workbench, DuckDB exposes Parquet, CSV, TSV, JSON, JSON Lines, and
 Arrow IPC as `data`. A Parquet split reads all its shards through the same view,
 matching columns by name and filling missing columns with NULL. SQLite opens
 its existing tables and views.
@@ -401,9 +409,8 @@ dataset = load_dataset("parquet", data_files={"train": "default/train/*.parquet"
 
 Hugging Face Dataset Viewer uses background conversion jobs and cached APIs for
 rows, full-text search, filter expressions, and statistics. Crab Data Studio
-queries files from a pinned Git snapshot with the browser workbench. This
-keeps dataset organization reviewable in Git and gives teams SQL over files
-already stored with Crab.
+offers indexed row browsing and a SQL workbench for a pinned Git snapshot.
+Dataset organization stays reviewable in Git.
 
 The importer consumes conversion output published by Hugging Face. Crab's
 background worker also converts committed CSV, TSV, JSON, and JSON Lines to

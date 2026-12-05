@@ -50,7 +50,8 @@ export default function DatasetCatalog({ url }: { url: URL }) {
       </header>
       <form
         role="search"
-        className="mb-4 flex max-w-xl gap-2"
+        aria-label="Dataset catalog search"
+        className="mb-4 flex max-w-xl flex-wrap gap-2"
         onSubmit={(event) => {
           event.preventDefault();
           navigate(address("/-/datasets", search.trim()));
@@ -62,11 +63,17 @@ export default function DatasetCatalog({ url }: { url: URL }) {
           placeholder="Repository name or description"
           maxLength={200}
           value={search}
+          className="min-w-40 flex-1"
           onChange={(event) => setSearch(event.target.value)}
         />
         <Button type="submit">
           <SearchIcon /> Search
         </Button>
+        {query && (
+          <Button variant="ghost" asChild>
+            <Link href="/-/datasets">Clear search</Link>
+          </Button>
+        )}
       </form>
       <Result state={state} timingLabel="Dataset catalog">
         {({ items, next, unavailable }) => (
@@ -121,7 +128,9 @@ export default function DatasetCatalog({ url }: { url: URL }) {
               <p className="notice" role="status">
                 {next || after || unavailable
                   ? "No datasets on this page."
-                  : "No matching datasets."}
+                  : query
+                    ? `No datasets match “${query}”.`
+                    : "No repositories with dataset manifests were found."}
               </p>
             )}
             {unavailable > 0 && (
