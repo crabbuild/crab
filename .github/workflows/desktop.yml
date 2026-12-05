@@ -40,7 +40,7 @@ jobs:
   runtime:
     name: Native runtime (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
-    # Intel macOS needs time for both cold release and native test builds.
+    # Release qualification includes cold native builds and test builds.
     timeout-minutes: 360
     strategy:
       fail-fast: false
@@ -79,7 +79,9 @@ jobs:
       - name: Build the matching native CLI and sidecar
         run: node scripts/build-native.mjs
       - name: Test native desktop integration
-        # Compilation, real CLI tests and Linux tests share the producer toolchain.
+        # One full integration suite per OS in routine CI. Every target still
+        # builds and runs its real runtime checks below. Releases and manual runs test all targets.
+        if: inputs.release || github.event_name == 'workflow_dispatch' || (matrix.target != 'mac-x64' && matrix.target != 'linux-arm64')
         run: node scripts/build-native.mjs --test
       - name: Set up native range measurement
         uses: actions/setup-python@v5
@@ -246,8 +248,14 @@ jobs:
           for name in WIN_CSC_LINK WIN_CSC_KEY_PASSWORD; do
             if [ -z "${!name:-}" ]; then echo "::error::$name is required for desktop release signing."; exit 1; fi
           done
-      - run: npm run typecheck
-      - run: npm run test:build
+      - name: Typecheck Desktop
+        if: runner.os == 'Linux'
+        run: npm run typecheck
+      - name: Build desktop application
+        run: npm run build:renderer && npm run build:electron
+      - name: Test build scripts
+        if: inputs.release || github.event_name == 'workflow_dispatch' || matrix.target != 'mac-x64'
+        run: npm run test:build:scripts
       - name: Qualify repository sidebar scroll persistence
         run: |
           mkdir -p "$RUNNER_TEMP/crab-sidebar-scroll"
@@ -261,8 +269,6 @@ jobs:
         run: |
           mkdir -p "$RUNNER_TEMP/crab-native-owner"
           CRAB_AGENT_LIVE_ROOT="$RUNNER_TEMP/crab-native-owner" npm test -- tests/agent-process-live.spec.ts
-      - name: Build desktop application
-        run: npm run build:renderer && npm run build:electron
       - name: Qualify terminal rendering and recovery
         # The recovery fixture uses POSIX shells and process probes.
         if: runner.os != 'Windows'

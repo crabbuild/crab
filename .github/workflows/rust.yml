@@ -213,10 +213,7 @@ jobs:
           # Desktop worktree integration tests invoke the real CLI. Cargo's
           # binary test harness is not the executable required by that contract.
           cargo build -p crab --locked
-          # Bound independent VFS fixtures to hosted memory; each test retains
-          # its concurrent workers. Keep per-test status and print captured
-          # output for failures so expected backtraces do not flood runner logs.
-          /usr/bin/time -v cargo test --workspace --locked --no-fail-fast -- --test-threads=2
+          /usr/bin/time -v cargo test --workspace --exclude crab-vfs --locked --no-fail-fast -- --test-threads=2
 
       - name: Check managed OpenAPI contract
         run: cargo run -p crab-auth --example generate_managed_openapi --locked -- --check
@@ -234,6 +231,29 @@ jobs:
           else
             echo "No managed OpenAPI baseline exists on ${base_ref}; accepting the initial contract."
           fi
+
+  vfs:
+    name: VFS tests (FUSE and NFS)
+    runs-on: ubuntu-latest
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
+    timeout-minutes: 45
+    env:
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target
+      CARGO_BUILD_JOBS: '2'
+      RUST_MIN_STACK: '8388608'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ". -> target"
+          save-if: ${{ github.ref == 'refs/heads/main' || github.ref == 'refs/heads/crab-v2' }}
+      - name: Run VFS tests with live diagnostics
+        # Each fixture can start concurrent workers. Isolate them from the
+        # workspace run and stream panic output before a runner can shut down.
+        run: /usr/bin/time -v cargo test -p crab-vfs --locked --features fuse,nfs --no-fail-fast -- --test-threads=1 --nocapture
 
   repository-ui:
     name: Repository browser interactions (${{ matrix.shard }}/4)
@@ -259,7 +279,7 @@ jobs:
           cache-dependency-path: packages/ui/package-lock.json
       - run: npm ci
       - run: npx playwright install --with-deps chromium
-      - run: npm run typecheck
+      # The required embedded frontend build typechecks the browser specs too.
       - run: npm run test:browser -- --fully-parallel --shard=${{ matrix.shard }}/4
       - name: Retain failed browser traces
         if: failure()
@@ -314,13 +334,14 @@ jobs:
     name: Required CI status
     runs-on: ubuntu-latest
     timeout-minutes: 5
-    needs: [changes, rust, repository-ui, web]
+    needs: [changes, rust, vfs, repository-ui, web]
     if: always()
     steps:
       - name: Fail when a selected gate failed
         if: >-
           needs.changes.result != 'success' ||
           (needs.rust.result != 'success' && needs.rust.result != 'skipped') ||
+          (needs.vfs.result != 'success' && needs.vfs.result != 'skipped') ||
           (needs.repository-ui.result != 'success' && needs.repository-ui.result != 'skipped') ||
           (needs.web.result != 'success' && needs.web.result != 'skipped')
         run: exit 1
@@ -328,5 +349,6 @@ jobs:
       - name: Report selected gates
         run: |
           echo "Rust gate: ${{ needs.rust.result }}"
+          echo "VFS gate: ${{ needs.vfs.result }}"
           echo "Repository browser gate: ${{ needs.repository-ui.result }}"
           echo "Web and docs gate: ${{ needs.web.result }}"
