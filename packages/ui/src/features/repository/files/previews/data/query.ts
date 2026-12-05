@@ -1,4 +1,4 @@
-import type { TableData } from "../model";
+import { extension, previewDescriptor, type TableData } from "../model";
 
 export const MAX_QUERY_ROWS = 1_000;
 const MAX_PROFILE_COLUMNS = 100;
@@ -12,13 +12,41 @@ export type QueryFormat =
   | "sqlite"
   | "tsv";
 
+export function queryFormat(name: string): QueryFormat | undefined {
+  switch (previewDescriptor(name)?.kind) {
+    case "arrow":
+      return "arrow";
+    case "parquet":
+      return "parquet";
+    case "sqlite":
+      return "sqlite";
+    case "delimited":
+      return extension(name) === "tsv" ? "tsv" : "csv";
+    case "json":
+      return ["jsonl", "ndjson"].includes(extension(name)) ? "jsonl" : "json";
+  }
+}
+
 export type QuerySource = {
   bytes?: Uint8Array;
   format: QueryFormat;
   name: string;
   size: number;
   url: string;
+  shardUrls?: readonly string[];
 };
+
+export async function sourceBytes(source: QuerySource, signal: AbortSignal) {
+  signal.throwIfAborted();
+  if (source.bytes) return source.bytes;
+  const response = await fetch(source.url, {
+    headers: { Accept: "application/octet-stream" },
+    signal,
+  });
+  if (!response.ok)
+    throw new Error(`Dataset bytes could not be loaded (${response.status})`);
+  return new Uint8Array(await response.arrayBuffer());
+}
 
 export type QuerySchemaField = {
   name: string;

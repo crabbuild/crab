@@ -10,7 +10,6 @@ import {
 } from "./query";
 
 type WorkerRequest =
-  | { type: "close" }
   | { bytes: Uint8Array; type: "open" }
   | { id: number; mode: "explain" | "query"; sql: string; type: "run" };
 
@@ -81,12 +80,6 @@ self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
         relations,
         sourceRows: typeof count === "number" ? count : undefined,
       });
-      return;
-    }
-    if (event.data.type === "close") {
-      database?.close();
-      database = undefined;
-      self.close();
       return;
     }
     self.postMessage({

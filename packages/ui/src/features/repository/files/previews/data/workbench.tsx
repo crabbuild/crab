@@ -24,9 +24,11 @@ import { useEffect, useId, useMemo, useRef, useState } from "react";
 import {
   ColumnsIcon,
   DownloadIcon,
+  GraphIcon,
   HistoryIcon,
   PlayIcon,
   StopIcon,
+  TableIcon,
 } from "@primer/octicons-react";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { DataTable } from "./explorer";
@@ -37,22 +39,14 @@ import {
   MAX_QUERY_ROWS,
   serializeQueryResult,
   sqlIdentifier,
-  type QueryFormat,
   type QueryResult,
   type QueryRelation,
   type QuerySession,
+  type QuerySource,
 } from "./query";
-import { createDuckDbQuerySession } from "./duckdb";
-import { createSqliteQuerySession } from "./sqlite";
 import { SqlEditor, type SqlEditorHandle } from "./editor";
 
-type Props = {
-  bytes?: Uint8Array;
-  format: QueryFormat;
-  name: string;
-  size: number;
-  url: string;
-};
+type Props = QuerySource & { historyId?: string };
 
 type RunMode = "query" | "explain";
 type EnginePhase = "starting" | "ready" | "running" | "cancelling" | "failed";
@@ -348,8 +342,16 @@ function queryError(reason: unknown, summary: string): WorkbenchError {
   };
 }
 
-export function DataWorkbench({ bytes, format, name, size, url }: Props) {
-  const historyKey = `crab:data-workbench:${url}`;
+export function DataWorkbench({
+  bytes,
+  format,
+  historyId,
+  name,
+  shardUrls,
+  size,
+  url,
+}: Props) {
+  const historyKey = `crab:data-workbench:${historyId ?? url}`;
   const [generation, setGeneration] = useState(0);
   const [session, setSession] = useState<QuerySession>();
   const [queryDraft, setQueryDraft] = useState<string>();
@@ -384,6 +386,7 @@ export function DataWorkbench({ bytes, format, name, size, url }: Props) {
   useEffect(() => {
     let active = true;
     let opened: QuerySession | undefined;
+    const controller = new AbortController();
     const id = ++request.current;
     setSession(undefined);
     setResult(undefined);
@@ -392,13 +395,26 @@ export function DataWorkbench({ bytes, format, name, size, url }: Props) {
     setRelationName(undefined);
     setEngineProgress(undefined);
     setPhase("starting");
-    const openSession =
-      format === "sqlite" ? createSqliteQuerySession : createDuckDbQuerySession;
-    openSession({ bytes, format, name, size, url }, (loaded, total) => {
-      if (active && id === request.current && total > 0)
-        setEngineProgress(Math.min(100, Math.round((loaded / total) * 100)));
-    })
+    const engine =
+      format === "sqlite"
+        ? import("./sqlite").then((module) => module.createSqliteQuerySession)
+        : import("./duckdb").then((module) => module.createDuckDbQuerySession);
+    engine
+      .then((openSession) => {
+        if (!active) return;
+        return openSession(
+          { bytes, format, name, shardUrls, size, url },
+          (loaded, total) => {
+            if (active && id === request.current && total > 0)
+              setEngineProgress(
+                Math.min(100, Math.round((loaded / total) * 100)),
+              );
+          },
+          controller.signal,
+        );
+      })
       .then(async (value) => {
+        if (!value) return;
         opened = value;
         if (!active) return value.close();
         const initial = await value.query(value.defaultQuery);
@@ -427,9 +443,9 @@ export function DataWorkbench({ bytes, format, name, size, url }: Props) {
     return () => {
       active = false;
       request.current += 1;
-      void opened?.close();
+      controller.abort();
     };
-  }, [bytes, format, generation, name, size, url]);
+  }, [bytes, format, generation, name, shardUrls, size, url]);
 
   const recordRun = (record: Omit<RunRecord, "id">) => {
     setHistory((current) =>
@@ -743,7 +759,7 @@ export function DataWorkbench({ bytes, format, name, size, url }: Props) {
                   aria-pressed={view === "table"}
                   aria-checked={undefined}
                 >
-                  Table
+                  <TableIcon /> Table
                 </ToggleGroupItem>
                 <ToggleGroupItem
                   value="chart"
@@ -751,7 +767,7 @@ export function DataWorkbench({ bytes, format, name, size, url }: Props) {
                   aria-pressed={view === "chart"}
                   aria-checked={undefined}
                 >
-                  Chart
+                  <GraphIcon /> Chart
                 </ToggleGroupItem>
               </ToggleGroup>
             )}

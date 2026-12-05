@@ -391,7 +391,7 @@ export async function request<T>(
   );
 }
 
-class RequestFailure extends Error {
+export class RequestFailure extends Error {
   constructor(
     message: string,
     readonly status: number,
