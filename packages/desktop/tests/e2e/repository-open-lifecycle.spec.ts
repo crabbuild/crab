@@ -47,9 +47,9 @@ for (const terminal of ["cancel", "application close"] as const) test(`pending n
     // block here; releasing the fixture cannot be what ends the child.
     let childPid: number | undefined;
     await expect.poll(() => {
-      const rows = execFileSync("ps", ["-axo", "pid=,ppid=,command="], { encoding: "utf8" }).split("\n").map(line => /^\s*(\d+)\s+(\d+)\s+(.*)$/.exec(line));
+      const rows = execFileSync("ps", ["-ww", "-axo", "pid=,ppid=,command="], { encoding: "utf8" }).split("\n").map(line => /^\s*(\d+)\s+(\d+)\s+(.*)$/.exec(line));
       const native = rows.find(row => row && Number(row[2]) === application!.process().pid && isNativeAgentCommand(row[3]));
-      const child = rows.find(row => row && native && row[2] === native[1] && row[3].includes("git --literal-pathspecs rev-parse"));
+      const child = rows.find(row => row && native && row[2] === native[1] && row[3].includes(" --literal-pathspecs rev-parse --show-toplevel"));
       childPid = child ? Number(child[1]) : undefined;
       return childPid;
     }).toBeDefined();
