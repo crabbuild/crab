@@ -145,7 +145,11 @@ export async function deployEksWorkload(settings: Deployment, region: string, aw
       data: Object.fromEntries(Object.entries(fields).map(([key, value]) => [key, Buffer.from(value).toString("base64")])),
     }, true);
     mountSecret("crab-auth", auth);
-    mountSecret("crab-peers", { "ca.crt": state.peerCa, "tls.crt": state.peerCertificate, "tls.key": state.peerPrivateKey });
+    // The management CLI concatenates the leaf certificate and key as PEM blocks.
+    const pem = (value: string) => `${value.trimEnd()}\n`;
+    mountSecret("crab-peers", {
+      "ca.crt": pem(state.peerCa), "tls.crt": pem(state.peerCertificate), "tls.key": pem(state.peerPrivateKey),
+    });
 
     const pods = () => JSON.parse(namespaced(["get", "pods", "-l", `app.kubernetes.io/instance=${workload.service}`, "-o", "json"])) as {
       items: { metadata: { name: string; deletionTimestamp?: string }; spec: { nodeName: string }; status: {
