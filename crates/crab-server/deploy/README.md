@@ -20,7 +20,7 @@ flowchart LR
 | --- | --- | --- | --- |
 | Local Docker | `compose.yaml` | Synthetic local credentials | Native process smoke passed; container qualification pending |
 | Guided single-host Docker | `setup.py` | Bundled RustFS or operator-owned S3 credentials and OIDC/GitHub sign-in | Single-node Compose |
-| EKS | `helm/crab-server` | EKS Pod Identity association | Recommended team profile; live qualification required |
+| EKS | [AWS CDK and Helm](ecs/cdk/README.md), or `helm/crab-server` | EKS Pod Identity association | Recommended team profile; live qualification required |
 | GKE | `helm/crab-server` | GKE Workload Identity Federation | Recommended team profile; live qualification required |
 | AKS | `helm/crab-server` | AKS Workload ID | Recommended team profile; live qualification required |
 | ECS/Fargate | [AWS CDK](ecs/cdk/README.md), `ecs/task-definition.example.json` | ECS task role | Evaluation profile; replacement grace is too short |

@@ -4,7 +4,7 @@
   "private": true,
   "scripts": {
     "build": "tsc --noEmit",
-    "test": "tsx --test test/*.test.ts",
+    "test": "tsx --test --test-concurrency=1 test/*.test.ts",
     "cdk": "cdk",
     "onboarding": "tsx src/registration.ts",
     "deploy": "tsx src/deploy.ts"

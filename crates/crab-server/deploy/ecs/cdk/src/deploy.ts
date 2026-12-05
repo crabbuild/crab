@@ -1,7 +1,9 @@
 import { execFileSync, spawnSync } from "node:child_process";
-import { resolveNs } from "node:dns/promises";
+import { Resolver, resolve4, resolveCaa, resolveNs } from "node:dns/promises";
 import { resolve } from "node:path";
 import { parseArgs } from "node:util";
+import { checkAmazonCaa } from "./dns";
+import { checkEksTools, deployEksWorkload } from "./eks-workload";
 import { checkDiscovery, runCli } from "./onboarding";
 import { loadDeployment, requireLocalArn, type Deployment } from "./settings";
 
@@ -20,7 +22,20 @@ function covers(hostname: string, domain: string) {
 }
 
 async function preflight(settings: Deployment, account: string, region: string) {
-  const { dns, identity, hostname, alarmTopicArn, backup } = settings;
+  const { dns, identity, hostname, alarmTopicArn, backup, eks } = settings;
+  if (eks) {
+    requireLocalArn(eks.adminPrincipalArn, account, "");
+    const { AvailabilityZones } = aws<{ AvailabilityZones: unknown[] }>(
+      region, "ec2", "describe-availability-zones", "--filters", "Name=state,Values=available", "Name=zone-type,Values=availability-zone",
+    );
+    if (AvailabilityZones.length < 3) throw new Error("EKS needs three available Availability Zones.");
+    const versions = aws<{ clusterVersions: { clusterVersion: string; versionStatus: string }[] }>(
+      region, "eks", "describe-cluster-versions", "--cluster-versions", eks.version,
+    );
+    if (!versions.clusterVersions.some(({ clusterVersion, versionStatus }) => clusterVersion === eks.version && versionStatus === "STANDARD_SUPPORT")) {
+      throw new Error("Choose an EKS Kubernetes version in standard support.");
+    }
+  }
   if (dns.hostedZoneId) {
     const { HostedZone, DelegationSet } = aws<{
       HostedZone: { Name: string; Config?: { PrivateZone?: boolean } };
@@ -30,8 +45,17 @@ async function preflight(settings: Deployment, account: string, region: string) 
       throw new Error("The hosted zone ID must identify the configured public Route 53 zone.");
     }
     const normalize = (names: string[]) => names.map((name) => name.toLowerCase().replace(/\.$/, "")).sort().join(",");
-    if (normalize(DelegationSet.NameServers) !== normalize(await resolveNs(dns.hostedZoneName))) {
+    const zone = dns.hostedZoneName;
+    if (normalize(DelegationSet.NameServers) !== normalize(await resolveNs(zone))) {
       throw new Error("Public DNS must delegate the hosted zone to the Route 53 name servers before deployment.");
+    }
+    if (!dns.certificateArn) {
+      // Query the delegated zone directly so a recently corrected CAA record
+      // does not fail preflight due to a recursive resolver's negative cache.
+      const authority = new Resolver({ timeout: 2500, tries: 2 });
+      authority.setServers((await Promise.all(DelegationSet.NameServers.map((server) => resolve4(server)))).flat());
+      await checkAmazonCaa(hostname, (name) => name === zone || name.endsWith(`.${zone}`)
+        ? authority.resolveCaa(name) : resolveCaa(name));
     }
   }
   if (dns.certificateArn) {
@@ -93,6 +117,7 @@ void runCli(async () => {
     config: { type: "string" },
     region: { type: "string" },
     "preflight-only": { type: "boolean" },
+    "kube-profile": { type: "string" },
     "require-approval": { type: "string" },
   } });
   if (!values.config || !values.region) throw new Error("Provide --config and --region.");
@@ -102,11 +127,17 @@ void runCli(async () => {
   }
   const config = resolve(values.config);
   const settings = loadDeployment(config);
-  const { Account } = aws<{ Account: string }>(values.region, "sts", "get-caller-identity");
+  const kubeProfile = values["kube-profile"];
+  if (kubeProfile && !settings.eks) throw new Error("The Kubernetes profile is specific to EKS.");
+  const { Account, Arn } = aws<{ Account: string; Arn: string }>(values.region, "sts", "get-caller-identity");
+  if (settings.eks && !kubeProfile && Arn.endsWith(":root")) {
+    throw new Error("Supply --kube-profile for EKS. Account root credentials cannot authenticate to Kubernetes or assume the operator role.");
+  }
   await preflight(settings, Account, values.region);
   console.log("Crab deployment preflight passed.");
   if (values["preflight-only"]) return;
 
+  if (settings.eks) checkEksTools();
   const args = ["deploy", "-c", `config=${config}`];
   if (approval) args.push("--require-approval", approval);
   if (settings.identity.provider === "cognito" && process.env.CRAB_FIRST_USER_EMAIL) {
@@ -118,4 +149,8 @@ void runCli(async () => {
   });
   if (result.error) throw result.error;
   process.exitCode = result.status ?? 1;
+  if (result.status === 0 && settings.eks) {
+    const region = values.region;
+    await deployEksWorkload(settings, region, (...args) => aws(region, ...args), kubeProfile);
+  }
 });

@@ -76,6 +76,12 @@ peer_private_key = "/run/secrets/crab/peer/tls.key"
 peer_ca = "/run/secrets/crab/peer/ca.crt"
 
 [auth]
+{{- if eq .Values.config.auth.provider "github" }}
+{{- if or (not .Values.secrets.oidcClientSecretKey) .Values.secrets.scimTokenKey }}
+{{- fail "GitHub requires a client secret and supports Crab-managed membership" }}
+{{- end }}
+provider = "github"
+{{- end }}
 issuer = {{ required "config.auth.issuer is required when config.existingConfigMap is empty" .Values.config.auth.issuer | toJson }}
 client_id = {{ required "config.auth.clientId is required when config.existingConfigMap is empty" .Values.config.auth.clientId | toJson }}
 public_url = {{ required "config.auth.publicUrl is required when config.existingConfigMap is empty" .Values.config.auth.publicUrl | toJson }}
