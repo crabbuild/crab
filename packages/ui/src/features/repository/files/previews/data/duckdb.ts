@@ -1,12 +1,14 @@
 import * as duckdb from "@duckdb/duckdb-wasm";
 import duckdbWasm from "@duckdb/duckdb-wasm/dist/duckdb-mvp.wasm?url";
 import duckdbWorker from "@duckdb/duckdb-wasm/dist/duckdb-browser-mvp.worker.js?url";
+import { DataType } from "apache-arrow/type";
 import {
   boundedReadQuery,
   defaultDataQuery,
   explainReadQuery,
   MAX_QUERY_ROWS,
   profileDataQuery,
+  sourceBytes,
   sqlString,
   type QueryFormat,
   type QueryResult,
@@ -25,7 +27,10 @@ import {
 const DUCKDB_WORKER_POLICY = "duckdb-extensions-v1";
 
 type ArrowResult = {
-  getChildAt(index: number): { get(index: number): unknown } | null;
+  getChildAt(index: number): {
+    get(index: number): unknown;
+    type: DataType;
+  } | null;
   numRows: number;
   schema: { fields: Array<{ name: string }> };
 };
@@ -43,7 +48,23 @@ function batchesToTableData(
       row < batch.numRows && rows.length < MAX_QUERY_ROWS;
       row += 1
     )
-      rows.push(vectors.map((vector) => vector?.get(row)));
+      rows.push(
+        vectors.map((vector) => {
+          const value = vector?.get(row);
+          if (value == null || !DataType.isDecimal(vector?.type)) return value;
+          // Arrow's decimal values stringify to unscaled integer digits.
+          // Keep HUGEINT exact and apply the scale without rounding in JS.
+          const scale = vector.type.scale;
+          const integer = BigInt(String(value));
+          if (scale <= 0) return integer * 10n ** BigInt(-scale);
+          const negative = integer < 0n;
+          const digits = String(negative ? -integer : integer).padStart(
+            scale + 1,
+            "0",
+          );
+          return `${negative ? "-" : ""}${digits.slice(0, -scale)}.${digits.slice(-scale)}`;
+        }),
+      );
   }
   return {
     columns,
@@ -58,7 +79,6 @@ function batchesToTableData(
 
 function sourceExpression(format: QueryFormat, fileName: string) {
   const file = sqlString(fileName);
-  if (format === "parquet") return `read_parquet(${file})`;
   if (format === "tsv")
     return `read_csv_auto(${file}, delim='\\t', header=true)`;
   if (format === "csv") return `read_csv_auto(${file}, header=true)`;
@@ -69,21 +89,12 @@ function valueAt(table: ArrowResult, row: number, column: number) {
   return table.getChildAt(column)?.get(row);
 }
 
-async function sourceBytes(source: QuerySource) {
-  if (source.bytes) return source.bytes;
-  const response = await fetch(source.url, {
-    headers: { Accept: "application/octet-stream" },
-  });
-  if (!response.ok)
-    throw new Error(`Dataset bytes could not be loaded (${response.status})`);
-  return new Uint8Array(await response.arrayBuffer());
-}
-
 async function loadArrowSource(
   connection: duckdb.AsyncDuckDBConnection,
   source: QuerySource,
+  signal: AbortSignal,
 ) {
-  const bytes = await sourceBytes(source);
+  const bytes = await sourceBytes(source, signal);
   const { tableFromIPC, tableToIPC } = await import("apache-arrow");
   const stream = tableToIPC(tableFromIPC(bytes), "stream");
   await connection.insertArrowFromIPCStream(stream, {
@@ -94,17 +105,42 @@ async function loadArrowSource(
 
 export async function createDuckDbQuerySession(
   source: QuerySource,
-  onProgress?: (loaded: number, total: number) => void,
+  onProgress: (loaded: number, total: number) => void,
+  signal: AbortSignal,
 ): Promise<QuerySession> {
+  signal.throwIfAborted();
   const workerUrl = new URL(duckdbWorker, window.location.href);
   workerUrl.searchParams.set("worker-policy", DUCKDB_WORKER_POLICY);
   const worker = new Worker(workerUrl);
   const database = new duckdb.AsyncDuckDB(new duckdb.VoidLogger(), worker);
-  let connection: duckdb.AsyncDuckDBConnection | undefined;
-  let sourceEncoding: string | undefined;
-  try {
+  const lifetime = new AbortController();
+  const close = (reason = new Error("The DuckDB session is closed.")) => {
+    if (lifetime.signal.aborted) return;
+    signal.removeEventListener("abort", abort);
+    lifetime.abort(reason);
+    database.detach();
+    worker.terminate();
+  };
+  const abort = () => close();
+  signal.addEventListener("abort", abort, { once: true });
+  worker.addEventListener("error", (event) =>
+    close(new Error(event.message || "The DuckDB worker stopped.")),
+  );
+  // DuckDB-Wasm termination leaves its pending tasks unresolved. Settle the
+  // workbench's promises when a reader switches files or splits.
+  const whileOpen = <T>(run: () => Promise<T>) =>
+    new Promise<T>((resolve, reject) => {
+      lifetime.signal.throwIfAborted();
+      const onAbort = () => reject(lifetime.signal.reason);
+      lifetime.signal.addEventListener("abort", onAbort, { once: true });
+      void run()
+        .then(resolve, reject)
+        .finally(() => lifetime.signal.removeEventListener("abort", onAbort));
+    });
+  const initialize = async () => {
+    let sourceEncoding: string | undefined;
     await database.instantiate(duckdbWasm, null, (progress) =>
-      onProgress?.(progress.bytesLoaded, progress.bytesTotal),
+      onProgress(progress.bytesLoaded, progress.bytesTotal),
     );
     await database.open({
       query: {
@@ -114,9 +150,30 @@ export async function createDuckDbQuerySession(
         castTimestampToDate: true,
       },
     });
-    connection = await database.connect();
+    const connection = await database.connect();
     if (source.format === "arrow") {
-      await loadArrowSource(connection, source);
+      await loadArrowSource(connection, source, lifetime.signal);
+    } else if (source.format === "parquet") {
+      const names = [];
+      for (const [index, url] of (source.shardUrls ?? [source.url]).entries()) {
+        const name = `shard-${index}.parquet`;
+        await database.registerFileURL(
+          name,
+          new URL(url, window.location.href).toString(),
+          duckdb.DuckDBDataProtocol.HTTP,
+          false,
+        );
+        names.push(sqlString(name));
+      }
+      // Read every declared shard through one view. Match columns by name
+      // because different writers can emit the same schema in a different order.
+      const files =
+        names.length === 1
+          ? names[0]
+          : `[${names.join(", ")}], union_by_name = true`;
+      await connection.query(
+        `CREATE VIEW data AS SELECT * FROM read_parquet(${files})`,
+      );
     } else {
       const fileName = `source.${source.format === "jsonl" ? "json" : source.format}`;
       if (
@@ -125,7 +182,9 @@ export async function createDuckDbQuerySession(
       ) {
         // This DuckDB version reads UTF-8. Normalize bounded text inputs only;
         // large datasets retain HTTP scans and the stored blob stays untouched.
-        const decoded = decodeDelimitedText(await sourceBytes(source));
+        const decoded = decodeDelimitedText(
+          await sourceBytes(source, lifetime.signal),
+        );
         sourceEncoding = decoded.encoding;
         await database.registerFileText(fileName, decoded.text);
       } else
@@ -158,9 +217,8 @@ export async function createDuckDbQuerySession(
       const value = valueAt(count, 0, 0);
       sourceRows = typeof value === "bigint" ? value : Number(value);
     }
-    const liveConnection = connection;
     const execute = async (sql: string) => {
-      const reader = await liveConnection.send(sql);
+      const reader = await connection.send(sql);
       const batches = (await reader.readAll()) as ArrowResult[];
       return {
         batches,
@@ -184,20 +242,17 @@ export async function createDuckDbQuerySession(
       relations: [{ name: "data", type: "view", fields }],
       sourceEncoding,
       sourceRows,
-      cancel: () => liveConnection.cancelSent(),
-      explain: (sql) => result(sql, true),
+      cancel: () => whileOpen(() => connection.cancelSent()),
+      explain: (sql) => whileOpen(() => result(sql, true)),
       profileQuery: profileDataQuery,
-      query: (sql) => result(sql, false),
-      close: async () => {
-        await liveConnection.close().catch(() => undefined);
-        await database.terminate().catch(() => undefined);
-        worker.terminate();
-      },
-    };
+      query: (sql) => whileOpen(() => result(sql, false)),
+      close: async () => close(),
+    } satisfies QuerySession;
+  };
+  try {
+    return await whileOpen(initialize);
   } catch (error) {
-    await connection?.close().catch(() => undefined);
-    await database.terminate().catch(() => undefined);
-    worker.terminate();
+    close();
     throw error;
   }
 }

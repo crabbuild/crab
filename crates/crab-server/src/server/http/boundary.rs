@@ -337,7 +337,7 @@ async fn boundary_request(server: Arc<Server>, mut request: Request, next: Next)
     }
     if public_read
         && principal.is_anonymous()
-        && request.uri().path() != "/api/repos"
+        && !matches!(request.uri().path(), "/api/repos" | "/api/datasets")
         && !public_attachment(request.uri().path())
         && !admitted_public_repository
         && redirect.is_none()
@@ -478,7 +478,7 @@ fn public_read_route(method: &axum::http::Method, uri: &axum::http::Uri) -> bool
     }
     // Named reads use the repository boundary. Attachments resolve the UUID
     // and verify publication and repository access in their download handler.
-    path == "/api/repos"
+    matches!(path, "/api/repos" | "/api/datasets")
         || public_attachment(path)
         || path
             .strip_prefix("/api/repos/")
@@ -507,6 +507,12 @@ fn public_read_route(method: &axum::http::Method, uri: &axum::http::Uri) -> bool
                             | "code-search"
                             | "forks"
                             | "properties"
+                            | "datasets/splits"
+                            | "datasets/rows"
+                            | "datasets/search"
+                            | "datasets/filter"
+                            | "datasets/index"
+                            | "datasets/parquet"
                     )
             })
 }

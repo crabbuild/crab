@@ -1040,6 +1040,63 @@ result, preserving the chosen upstream commit history. Fork pull requests can
 also receive [GitHub Actions results](checks.md#connect-github-actions) for their exact
 head through the upstream's configured connection.
 
+## Discover and query datasets
+
+`GET /api/datasets?q=reviews` searches repositories the caller can currently
+read by case-insensitive repository address or description. Repositories with a
+valid `crab-datasets.json` at their default branch appear in `items`. Each item
+contains repository `id`, `owner`, `name`, `description`, the exact `commit`, and counts for
+`configurations` and `splits`. Discovery checks a window of up to 16 matching
+repositories in address order. Pass the returned `next` as `after` until it is
+null, including through empty pages. `unavailable` counts candidates whose
+manifests could not be checked. Refresh the page to retry them. Signed-out
+requests see public datasets.
+
+Viewer routes share the base `/api/repos/{owner}/{name}/datasets` and require
+`rev` to be a full reachable Git commit ID. Use the commit from discovery or
+from a repository's revision picker. The same repository read grants apply to
+every request. The endpoints use Crab's HTTP API and query parameters.
+
+| Endpoint | Additional query parameters | Result |
+| --- | --- | --- |
+| `GET /splits` | None | Commit, optional card path, and splits with `config`, `split`, ordered `files`, and `viewer` indicating indexing support |
+| `GET /index` | `config`, `split` | Index readiness, exact commit, indexed row count, and whether a converted Parquet file is available |
+| `GET /rows` | `config`, `split`, optional `offset` and `length` | Rows in manifest shard order |
+| `GET /search` | Same as rows plus `query` and optional `column` | Indexed case-insensitive substring matches of at least three characters in top-level string values |
+| `GET /filter` | Same as rows plus `column`, `op`, and `value` | One comparison against a JSON scalar. Operators are `eq`, `ne`, `lt`, `le`, `gt`, and `ge` |
+| `GET /parquet` | `config`, `split` | Download the converted Parquet file, with HTTP byte ranges. Existing Parquet shards keep their repository file URLs |
+
+`offset` is a zero-based source row ordinal. Each response contains `commit`,
+`config`, `split`, `rows` with `row_idx` and a JSON object in `row`, and
+`next_offset`. Use `next_offset` for the next request with the same query
+and commit. It points to the next matching source row if one exists. A null
+continuation means the query reached the end. Pass the predicate value as JSON, for example
+`value=42`, `value=true`, or `value=%22Caf%C3%A9%22`. Missing columns and type
+mismatches match no rows. Null and boolean filters support equality operations.
+
+`length` accepts 1–100 rows and defaults to 100. Viewer queries return up to
+4 MiB of row data per page. Rows come from the published index. Text search
+uses a trigram index and scalar predicates use an ordered index. The server
+verifies and caches the immutable index locally when it is first opened.
+
+The background worker prepares eligible default-branch splits. An authenticated
+reader can request another reachable commit and queue it through the same
+endpoints. While work is pending, the endpoints return HTTP 202, a
+`{"state":"pending"}` body, and a `Retry-After` header. Poll `/index` with the
+same selectors. HTTP 429 indicates queue backpressure. Invalid source data
+returns HTTP 422 with code `dataset_conversion_failed`. Published indexes and
+exports stay in repository object storage across server restarts. Pending
+historical requests can be made again after a restart.
+
+The worker indexes committed Parquet shards and converts single CSV, TSV, JSON
+array, and JSON Lines files to Parquet. CSV and TSV headers name string columns.
+JSON conversion preserves consistently typed scalars and uses Parquet's JSON
+logical type for nested or mixed columns. Row JSON retains the original shapes
+for indexing and pagination. The worker admits up to 384 MiB of source files
+per split, 128 MiB of uncompressed Parquet data per row group, and a 512 MiB
+index. A converted Parquet file can be up to 384 MiB. A revision publishes its
+index and any conversion together after the artifacts are complete.
+
 ## Render repository content safely
 
 Markdown README files render beneath directory listings. Recognized file views switch between source and a format-aware preview; ordinary UTF-8 Git blobs also offer blame.

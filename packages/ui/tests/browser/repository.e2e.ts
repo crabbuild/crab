@@ -121,6 +121,7 @@ async function routePreviewFiles(
       text: string | null;
       bytes: Uint8Array;
       size?: number;
+      storage?: "CrabPointer" | "LfsPointer";
     }
   >,
 ) {
@@ -152,8 +153,9 @@ async function routePreviewFiles(
         json: {
           oid,
           size,
+          stored_size: file.storage ? size : undefined,
           mode: "100644",
-          classification: "OrdinaryGit",
+          classification: file.storage ?? "OrdinaryGit",
           preview,
           commit: oid,
           generation: 1,
@@ -161,43 +163,55 @@ async function routePreviewFiles(
       });
     },
   );
-  await page.route("**/api/repos/team/project/blob?*", async (route) => {
-    const path = new URL(route.request().url()).searchParams.get("path_hex");
-    const file = Object.entries(files).find(
-      ([name]) => pathHex(name) === path,
-    )?.[1];
-    if (!file) return route.fallback();
-    const range = route.request().headers()["range"];
-    if (range) {
-      const match = /^bytes=(\d+)-(\d*)$/.exec(range);
-      if (!match) return route.fulfill({ status: 416 });
-      const start = Number(match[1]);
-      const end = Math.min(
-        match[2] ? Number(match[2]) + 1 : file.bytes.byteLength,
-        file.bytes.byteLength,
-      );
+  await page.route(
+    /\/api\/repos\/team\/project\/(?:blob|crab-content|lfs-content)\?/,
+    async (route) => {
+      const address = new URL(route.request().url());
+      const path = address.searchParams.get("path_hex");
+      const file = Object.entries(files).find(
+        ([name]) => pathHex(name) === path,
+      )?.[1];
+      if (!file) return route.fallback();
+      const kind =
+        file.storage === "CrabPointer"
+          ? "crab-content"
+          : file.storage === "LfsPointer"
+            ? "lfs-content"
+            : "blob";
+      if (address.pathname !== `/api/repos/team/project/${kind}`)
+        return route.fallback();
+      const range = route.request().headers()["range"];
+      if (range) {
+        const match = /^bytes=(\d+)-(\d*)$/.exec(range);
+        if (!match) return route.fulfill({ status: 416 });
+        const start = Number(match[1]);
+        const end = Math.min(
+          match[2] ? Number(match[2]) + 1 : file.bytes.byteLength,
+          file.bytes.byteLength,
+        );
+        return route.fulfill({
+          status: 206,
+          body: Buffer.from(file.bytes.slice(start, end)),
+          contentType: "application/octet-stream",
+          headers: {
+            "accept-ranges": "bytes",
+            "content-range": `bytes ${start}-${end - 1}/${file.bytes.byteLength}`,
+          },
+        });
+      }
       return route.fulfill({
-        status: 206,
-        body: Buffer.from(file.bytes.slice(start, end)),
+        body:
+          route.request().method() === "HEAD"
+            ? undefined
+            : Buffer.from(file.bytes),
         contentType: "application/octet-stream",
         headers: {
           "accept-ranges": "bytes",
-          "content-range": `bytes ${start}-${end - 1}/${file.bytes.byteLength}`,
+          "content-length": String(file.bytes.byteLength),
         },
       });
-    }
-    return route.fulfill({
-      body:
-        route.request().method() === "HEAD"
-          ? undefined
-          : Buffer.from(file.bytes),
-      contentType: "application/octet-stream",
-      headers: {
-        "accept-ranges": "bytes",
-        "content-length": String(file.bytes.byteLength),
-      },
-    });
-  });
+    },
+  );
 }
 
 test.beforeEach(async ({ page }) => {
@@ -854,6 +868,7 @@ test("GitHub paths retain file context, pin permalinks, and restore browser hist
     "Issues",
     "Pull requests",
     "Projects",
+    "Datasets",
     "Activity",
     "Settings",
   ]);
@@ -2850,6 +2865,211 @@ test("Git LFS previews load on request and respect the stored file size", async 
     page.getByRole("button", { name: "Preview", exact: true }),
   ).toHaveCount(0);
   expect(artifactReads).toHaveLength(previewReads);
+});
+
+test("Data Studio queries a commit-pinned Parquet split and opens a SQLite file", async ({
+  page,
+}) => {
+  test.setTimeout(60_000);
+  const manifest = JSON.stringify({
+    version: 1,
+    card: "README.md",
+    configurations: [
+      {
+        name: "default",
+        splits: [
+          {
+            name: "train",
+            files: ["data/first.parquet", "data/second.parquet"],
+          },
+          { name: "test", files: ["data/test.parquet"] },
+        ],
+      },
+    ],
+  });
+  const scores = (data: number[]) =>
+    new Uint8Array(
+      parquetWriteBuffer({
+        columnData: [{ name: "score", type: "INT32", data }],
+      }),
+    );
+  const SQL = await initSqlJs();
+  const database = new SQL.Database();
+  database.run(
+    "CREATE TABLE runs (run TEXT); INSERT INTO runs VALUES ('sqlite-run')",
+  );
+  const sqlite = database.export();
+  database.close();
+  await routePreviewFiles(page, {
+    "crab-datasets.json": { text: manifest, bytes: strToU8(manifest) },
+    "data/first.parquet": {
+      text: null,
+      bytes: scores([10, 20]),
+      storage: "CrabPointer",
+    },
+    "data/second.parquet": {
+      text: null,
+      bytes: scores([30]),
+      storage: "LfsPointer",
+    },
+    "data/test.parquet": { text: null, bytes: scores([80]) },
+    "runs.sqlite": { text: null, bytes: sqlite },
+  });
+  await page.route("**/api/repos/team/project/tree?*", (route) =>
+    route.fulfill({
+      json: {
+        commit: oid,
+        generation: 1,
+        next: null,
+        items: [
+          {
+            path: "runs.sqlite",
+            path_hex: pathHex("runs.sqlite"),
+            kind: "Blob",
+            mode: "100644",
+            oid,
+          },
+        ],
+      },
+    }),
+  );
+  const ranges: string[] = [];
+  page.on("request", (request) => {
+    const address = new URL(request.url());
+    if (
+      /\/(?:crab-content|lfs-content)$/.test(address.pathname) &&
+      request.headers()["range"]
+    ) {
+      expect(address.searchParams.get("rev")).toBe(oid);
+      ranges.push(address.searchParams.get("path_hex") ?? "");
+    }
+  });
+
+  await page.goto("/team/project");
+  await page.getByRole("link", { name: "Datasets", exact: true }).click();
+  const studio = page.getByRole("region", { name: "Data Studio" });
+  const train = studio.getByRole("region", {
+    name: "default / train query workbench",
+  });
+  await expect(
+    train.getByRole("cell", { name: "30", exact: true }),
+  ).toBeVisible({ timeout: 20_000 });
+  await expect(train.getByText("3 source rows")).toBeVisible();
+  expect(ranges).toEqual(
+    expect.arrayContaining([
+      pathHex("data/first.parquet"),
+      pathHex("data/second.parquet"),
+    ]),
+  );
+  await train
+    .getByRole("textbox", { name: "SQL query" })
+    .fill("SELECT sum(score) AS total FROM data");
+  await train.getByRole("button", { name: "Run query" }).click();
+  await expect(
+    train.getByRole("cell", { name: "60", exact: true }),
+  ).toBeVisible();
+
+  await studio
+    .getByRole("combobox", { name: "Split", exact: true })
+    .selectOption("test");
+  const testSplit = studio.getByRole("region", {
+    name: "default / test query workbench",
+  });
+  await expect(
+    testSplit.getByRole("cell", { name: "80", exact: true }),
+  ).toBeVisible();
+  await studio
+    .getByRole("link", { name: "Open commit-pinned Data Studio" })
+    .click();
+  await expect(page).toHaveURL(
+    new RegExp(`/datasets/${oid}\\?config=default&split=test`),
+  );
+  await page.reload();
+  await expect(
+    testSplit.getByRole("cell", { name: "80", exact: true }),
+  ).toBeVisible();
+
+  await studio.getByRole("link", { name: "Browse files" }).click();
+  await studio.getByRole("link", { name: "runs.sqlite", exact: true }).click();
+  const sqliteWorkbench = studio.getByRole("region", {
+    name: "runs.sqlite query workbench",
+  });
+  await expect(
+    sqliteWorkbench.getByRole("cell", { name: "sqlite-run" }),
+  ).toBeVisible();
+  await expectNoAccessibilityViolations(page);
+});
+
+test("a signed-out Data Studio visitor can browse nested files without a manifest", async ({
+  page,
+}) => {
+  await page.route("**/api/session", (route) =>
+    route.fulfill({ json: { authenticated: false, mode: "oidc" } }),
+  );
+  await page.route(
+    (url) => url.pathname === "/api/repos",
+    (route) =>
+      route.fulfill({
+        json: {
+          repositories: [
+            {
+              id: "00000000-0000-4000-8000-000000000099",
+              owner: "team",
+              name: "project",
+              public_read_only: true,
+              visibility: "public",
+            },
+          ],
+        },
+      }),
+  );
+  await page.route("**/api/repos/team/project/file-preview?*", (route) =>
+    route.fulfill({
+      status: 404,
+      json: { error: { message: "Path not found" } },
+    }),
+  );
+  await page.route("**/api/repos/team/project/tree?*", (route) => {
+    const address = new URL(route.request().url());
+    expect(address.searchParams.get("rev")).toBe(oid);
+    const nested = address.searchParams.get("path_hex") === pathHex("data");
+    return route.fulfill({
+      json: {
+        commit: oid,
+        generation: 1,
+        next: null,
+        items: nested
+          ? [
+              {
+                path: "data/test.parquet",
+                path_hex: pathHex("data/test.parquet"),
+                kind: "Blob",
+                mode: "100644",
+                oid,
+              },
+            ]
+          : [
+              {
+                path: "data",
+                path_hex: pathHex("data"),
+                kind: "Tree",
+                mode: "040000",
+                oid,
+              },
+            ],
+      },
+    });
+  });
+  await page.goto("/team/project/datasets/main");
+  const studio = page.getByRole("region", { name: "Data Studio" });
+  await studio.getByRole("link", { name: "data", exact: true }).click();
+  await expect(
+    studio.getByRole("link", { name: "test.parquet", exact: true }),
+  ).toBeVisible();
+  await studio.getByRole("link", { name: "Parent folder" }).click();
+  await expect(
+    studio.getByRole("link", { name: "data", exact: true }),
+  ).toBeVisible();
 });
 
 test("format-aware previews explore data, office files, media, and databases locally", async ({

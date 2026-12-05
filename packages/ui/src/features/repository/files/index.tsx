@@ -27,6 +27,7 @@ import {
   type Repository,
 } from "@/lib/api";
 import type { FilePreview as FilePreviewContent } from "@/lib/contracts";
+import { storedContent } from "./content";
 import { enableCodeKeyboardScroll, type CodeThemes } from "@/lib/code-theme";
 import { short } from "@/lib/format";
 import { repoHref } from "@/lib/repository-route";
@@ -110,14 +111,12 @@ export function FileView({
   const state = useRequest<FilePreviewContent>(
     endpoint(repo, "file-preview", { rev, path_hex: path }),
   );
-  const storedFile =
-    state.data?.classification === "LfsPointer"
-      ? { label: "Git LFS", route: "lfs-content", commit: state.data.commit }
-      : state.data?.classification === "CrabPointer"
-        ? { label: "Crab", route: "crab-content", commit: state.data.commit }
-        : null;
+  const storedFile = storedContent(state.data?.classification);
   const payloadSize = storedFile ? state.data?.stored_size : state.data?.size;
-  const fileParams = { rev: storedFile?.commit ?? rev, path_hex: path };
+  const fileParams = {
+    rev: storedFile ? (state.data?.commit ?? rev) : rev,
+    path_hex: path,
+  };
   const rawUrl = endpoint(repo, "blob", fileParams);
   const contentUrl = storedFile
     ? endpoint(repo, storedFile.route, fileParams)
@@ -520,7 +519,7 @@ export function FileView({
                   descriptor={activePreview}
                   repo={repo}
                   rev={fileParams.rev}
-                  revision={storedFile?.commit ?? revision}
+                  revision={storedFile ? fileParams.rev : revision}
                   directory={parentHex(path)}
                   name={name}
                   text={storedFile ? null : text}

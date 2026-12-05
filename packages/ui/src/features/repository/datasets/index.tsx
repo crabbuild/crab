@@ -1,0 +1,585 @@
+import { Link } from "@/components/navigation/link";
+import { Result } from "@/components/request/result";
+import { Button } from "@/components/ui/button";
+import { Spinner } from "@/components/ui/spinner";
+import {
+  displayHex,
+  endpoint,
+  navigate,
+  parentHex,
+  request,
+  RequestFailure,
+  useRequest,
+  type Entry,
+  type Page,
+  type Refs,
+  type Repository,
+} from "@/lib/api";
+import type { FilePreview } from "@/lib/contracts";
+import { formatBytes, short } from "@/lib/format";
+import { repoHref, revisionAddress } from "@/lib/repository-route";
+import {
+  BookIcon,
+  FileIcon,
+  FileDirectoryIcon,
+  GitCommitIcon,
+} from "@primer/octicons-react";
+import { lazy, Suspense, useCallback, useMemo, useState } from "react";
+import { storedContent } from "../files/content";
+import { MAX_PREVIEW_BYTES } from "../files/previews/model";
+import { queryFormat } from "../files/previews/data/query";
+import { RevisionPicker } from "../refs/picker";
+import {
+  type DatasetManifest,
+  MANIFEST_PATH,
+  datasetPath,
+  parseDatasetManifest,
+  pathHex,
+} from "./model";
+
+const DataWorkbench = lazy(() =>
+  import("../files/previews/data/workbench").then((module) => ({
+    default: module.DataWorkbench,
+  })),
+);
+const MANIFEST_HEX = pathHex(MANIFEST_PATH);
+
+type Address = { repo: Repository; rev: string };
+type StudioLink = (selection?: Record<string, string | undefined>) => string;
+
+async function loadManifest(...args: Parameters<typeof request<FilePreview>>) {
+  const start = performance.now();
+  try {
+    const { data, timing } = await request<FilePreview>(...args);
+    const revision = new URLSearchParams(args[0].split("?")[1]).get("rev");
+    if (
+      data.commit !== revision ||
+      data.classification !== "OrdinaryGit" ||
+      !/^100(644|755)$/.test(data.mode) ||
+      data.preview.state !== "inline"
+    )
+      throw new Error(
+        `${MANIFEST_PATH} must be a regular UTF-8 Git file at this commit.`,
+      );
+    return { data: parseDatasetManifest(data.preview.text), timing };
+  } catch (error) {
+    if (error instanceof RequestFailure && error.status === 404)
+      return {
+        data: null,
+        timing: {
+          url: args[0],
+          roundtrip: performance.now() - start,
+          server: null,
+        },
+      };
+    throw error;
+  }
+}
+
+function DatasetWorkbench({
+  repo,
+  rev,
+  files,
+  name,
+  historyId,
+}: Address & { files: string[]; name: string; historyId: string }) {
+  const urls = useMemo(
+    () =>
+      files.map((path_hex) =>
+        endpoint(repo, "file-preview", { rev, path_hex }),
+      ),
+    [files, repo, rev],
+  );
+  const load = useCallback(
+    async (
+      ...[address, ...requestOptions]: Parameters<typeof request<FilePreview>>
+    ) => {
+      const start = performance.now();
+      const entries = [];
+      // Keep per-split metadata fan-out bounded before the engine opens ranges.
+      for (let offset = 0; offset < urls.length; offset += 8) {
+        entries.push(
+          ...(await Promise.all(
+            urls
+              .slice(offset, offset + 8)
+              .map((url) => request<FilePreview>(url, ...requestOptions)),
+          )),
+        );
+      }
+      return {
+        data: entries.map(({ data }, index) => {
+          const path = files[index];
+          const file = displayHex(path);
+          if (data.commit !== rev || !/^100(644|755)$/.test(data.mode))
+            throw new Error(`${file} must be a regular file at this commit.`);
+          const stored = storedContent(data.classification);
+          const size = stored ? data.stored_size : data.size;
+          if (!Number.isSafeInteger(size) || size === undefined || size < 0)
+            throw new Error(`The stored size of ${file} is unavailable.`);
+          return {
+            size,
+            url: endpoint(repo, stored?.route ?? "blob", {
+              rev,
+              path_hex: path,
+            }),
+          };
+        }),
+        timing: {
+          url: address,
+          roundtrip: performance.now() - start,
+          server: null,
+        },
+      };
+    },
+    [files, repo, rev, urls],
+  );
+  const state = useRequest(urls[0], repo.id, load);
+  const source = useMemo(() => {
+    if (!state.data) return;
+    return {
+      url: state.data[0].url,
+      size: state.data.reduce((total, file) => total + file.size, 0),
+      shardUrls:
+        state.data.length > 1 ? state.data.map((file) => file.url) : undefined,
+    };
+  }, [state.data]);
+  const format = queryFormat(displayHex(files[0]));
+  if (!format) return <p className="notice">Choose a supported data file.</p>;
+  return (
+    <Result state={state} timingLabel="Dataset files">
+      {() =>
+        source &&
+        (["sqlite", "arrow"].includes(format) &&
+        source.size > MAX_PREVIEW_BYTES ? (
+          <div className="notice" role="status">
+            <p>
+              Interactive {format === "sqlite" ? "SQLite" : "Arrow"} previews
+              are limited to {formatBytes(MAX_PREVIEW_BYTES)}. This file is{" "}
+              {formatBytes(source.size)}.
+            </p>
+            <a className="underline" href={source.url}>
+              Download file
+            </a>
+          </div>
+        ) : (
+          <div className="overflow-hidden rounded-lg border">
+            <Suspense
+              fallback={
+                <div className="notice" role="status">
+                  <Spinner /> Loading workbench…
+                </div>
+              }
+            >
+              <DataWorkbench
+                {...source}
+                format={format}
+                name={name}
+                historyId={historyId}
+              />
+            </Suspense>
+          </div>
+        ))
+      }
+    </Result>
+  );
+}
+
+function DatasetFiles({
+  repo,
+  rev,
+  folder,
+  file,
+  href,
+}: Address & { folder: string; file?: string; href: StudioLink }) {
+  const [cursors, setCursors] = useState<(string | undefined)[]>([undefined]);
+  const tree = useRequest<Page<Entry>>(
+    endpoint(repo, "tree", {
+      rev,
+      path_hex: folder,
+      cursor: cursors.at(-1),
+      limit: "100",
+    }),
+    repo.id,
+  );
+  const selectedFiles = useMemo(() => (file ? [file] : []), [file]);
+  return (
+    <>
+      <details open={!file} key={file ?? folder} className="rounded-lg border">
+        <summary className="cursor-pointer px-4 py-3 font-medium">
+          {folder ? displayHex(folder) : "Repository data files"}
+        </summary>
+        <Result state={tree} timingLabel="Repository files">
+          {(page) => {
+            const entries = page.items.filter(
+              (entry) =>
+                entry.kind === "Tree" ||
+                (entry.kind === "Blob" && queryFormat(entry.path)),
+            );
+            return (
+              <>
+                {folder && (
+                  <Link
+                    className="block border-t px-4 py-2 text-sm underline"
+                    href={href({ mode: "files", folder: parentHex(folder) })}
+                  >
+                    Parent folder
+                  </Link>
+                )}
+                {!entries.length && (
+                  <p className="border-t px-4 py-3 text-sm text-muted-foreground">
+                    {folder
+                      ? "No queryable files on this page."
+                      : "No queryable files or folders on this page. Add a Parquet, CSV, TSV, JSON, Arrow, or SQLite file to explore it here."}
+                  </p>
+                )}
+                <ul className="divide-y border-t">
+                  {entries.map((entry) => {
+                    const directory = entry.kind === "Tree";
+                    const Icon = directory ? FileDirectoryIcon : FileIcon;
+                    return (
+                      <li key={entry.path_hex}>
+                        <Link
+                          className="flex items-center gap-3 px-4 py-2 text-sm hover:bg-muted focus-visible:outline-inset"
+                          href={href(
+                            directory
+                              ? { mode: "files", folder: entry.path_hex }
+                              : { mode: "files", folder, file: entry.path_hex },
+                          )}
+                          aria-current={
+                            file === entry.path_hex ? "page" : undefined
+                          }
+                        >
+                          <Icon className="shrink-0 text-muted-foreground" />
+                          <span className="min-w-0 flex-1 break-all">
+                            {entry.path.split("/").at(-1)}
+                          </span>
+                          {typeof entry.size === "number" && (
+                            <span className="shrink-0 text-xs text-muted-foreground">
+                              {formatBytes(entry.size)}
+                            </span>
+                          )}
+                        </Link>
+                      </li>
+                    );
+                  })}
+                </ul>
+                {(page.next || cursors.length > 1) && (
+                  <div className="flex gap-2 border-t px-4 py-2">
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      disabled={cursors.length === 1}
+                      onClick={() => setCursors(cursors.slice(0, -1))}
+                    >
+                      Previous page
+                    </Button>
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      disabled={!page.next}
+                      onClick={() =>
+                        setCursors([...cursors, page.next ?? undefined])
+                      }
+                    >
+                      Next page
+                    </Button>
+                  </div>
+                )}
+              </>
+            );
+          }}
+        </Result>
+      </details>
+      {file && (
+        <section className="min-w-0 space-y-3" aria-label="Selected data file">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h2 className="break-all font-mono text-sm font-medium">
+              {displayHex(file)}
+            </h2>
+            <Button variant="outline" size="sm" asChild>
+              <Link href={repoHref(repo, { rev, path: file, kind: "Blob" })}>
+                View file
+              </Link>
+            </Button>
+          </div>
+          <DatasetWorkbench
+            key={file}
+            repo={repo}
+            rev={rev}
+            files={selectedFiles}
+            name={displayHex(file)}
+            historyId={JSON.stringify([repo.id, rev, file])}
+          />
+        </section>
+      )}
+    </>
+  );
+}
+
+function DatasetSplits({
+  repo,
+  rev,
+  manifest,
+  params,
+  href,
+}: Address & {
+  manifest: DatasetManifest;
+  params: URLSearchParams;
+  href: StudioLink;
+}) {
+  const requestedConfig = params.get("config");
+  const requestedSplit = params.get("split");
+  const configuration =
+    requestedConfig === null
+      ? manifest.configurations[0]
+      : manifest.configurations.find(({ name }) => name === requestedConfig);
+  const split =
+    requestedSplit === null
+      ? configuration?.splits[0]
+      : configuration?.splits.find(({ name }) => name === requestedSplit);
+  const key = JSON.stringify([repo.id, rev, configuration?.name, split?.name]);
+  return (
+    <>
+      <div className="flex flex-wrap items-end gap-3 rounded-lg border bg-muted/30 p-4">
+        <label className="grid min-w-36 gap-1 text-xs font-medium">
+          Configuration
+          <select
+            className="min-h-8 max-w-full rounded-md border bg-background px-2 text-sm"
+            value={configuration?.name ?? ""}
+            onChange={(event) => navigate(href({ config: event.target.value }))}
+          >
+            {!configuration && (
+              <option value="" disabled>
+                Select configuration
+              </option>
+            )}
+            {manifest.configurations.map(({ name }) => (
+              <option key={name}>{name}</option>
+            ))}
+          </select>
+        </label>
+        <label className="grid min-w-36 gap-1 text-xs font-medium">
+          Split
+          <select
+            className="min-h-8 max-w-full rounded-md border bg-background px-2 text-sm"
+            disabled={!configuration}
+            value={split?.name ?? ""}
+            onChange={(event) =>
+              navigate(
+                href({
+                  config: configuration?.name,
+                  split: event.target.value,
+                }),
+              )
+            }
+          >
+            {!split && (
+              <option value="" disabled>
+                Select split
+              </option>
+            )}
+            {configuration?.splits.map(({ name }) => (
+              <option key={name}>{name}</option>
+            ))}
+          </select>
+        </label>
+        {split && (
+          <span className="self-end pb-1.5 font-mono text-xs text-muted-foreground">
+            {split.files.length.toLocaleString()}{" "}
+            {split.files.length === 1 ? "file" : "files"}
+          </span>
+        )}
+        <div className="ml-auto flex flex-wrap gap-2">
+          {manifest.card && (
+            <Button asChild variant="outline" size="sm">
+              <Link
+                href={repoHref(repo, {
+                  rev,
+                  path: manifest.card,
+                  kind: "Blob",
+                })}
+              >
+                <BookIcon /> Dataset card
+              </Link>
+            </Button>
+          )}
+          <Button asChild variant="outline" size="sm">
+            <Link
+              href={repoHref(repo, { rev, path: MANIFEST_HEX, kind: "Blob" })}
+            >
+              Manifest
+            </Link>
+          </Button>
+        </div>
+      </div>
+      {configuration && split ? (
+        <DatasetWorkbench
+          key={key}
+          repo={repo}
+          rev={rev}
+          files={split.files}
+          name={`${configuration.name} / ${split.name}`}
+          historyId={key}
+        />
+      ) : (
+        <p className="notice" role="alert">
+          The requested configuration or split is absent from this revision.
+        </p>
+      )}
+    </>
+  );
+}
+
+export default function RepositoryDatasets({
+  repo,
+  refs,
+  revision,
+  rev,
+  url,
+}: {
+  repo: Repository;
+  refs: Refs;
+  revision?: string;
+  rev?: string;
+  url: URL;
+}) {
+  const commit =
+    rev && /^[a-f\d]{40}$/i.test(rev) ? rev.toLowerCase() : undefined;
+  const manifest = useRequest<DatasetManifest | null>(
+    commit
+      ? endpoint(repo, "file-preview", { rev: commit, path_hex: MANIFEST_HEX })
+      : null,
+    repo.id,
+    loadManifest,
+  );
+  const params = url.searchParams;
+  const folder = datasetPath(params.get("folder")) ?? "";
+  const requestedFile = datasetPath(params.get("file"));
+  const file =
+    requestedFile && queryFormat(displayHex(requestedFile))
+      ? requestedFile
+      : undefined;
+  const browsing = params.get("mode") === "files" || manifest.data === null;
+  const href: StudioLink = (selection = {}) =>
+    repoHref(repo, {
+      view: "datasets",
+      rev: revision ? revisionAddress(refs, revision) : undefined,
+      ...selection,
+    });
+  const permalink = new URLSearchParams(params);
+  permalink.delete("repository_id");
+  const commitLink =
+    commit &&
+    revision?.toLowerCase() !== commit &&
+    repoHref(repo, {
+      view: "datasets",
+      rev: commit,
+      ...Object.fromEntries(
+        ["mode", "folder", "file", "config", "split"].map((key) => [
+          key,
+          permalink.get(key) ?? undefined,
+        ]),
+      ),
+    });
+
+  return (
+    <section className="min-w-0 space-y-4" aria-label="Data Studio">
+      <header className="flex flex-wrap items-start justify-between gap-3 border-b py-3">
+        <div>
+          <h1 className="text-xl font-semibold tracking-tight">Data Studio</h1>
+          <p className="mt-1 text-sm text-muted-foreground">
+            Explore and query data at a repository revision.
+          </p>
+        </div>
+        <div className="flex flex-wrap items-center gap-2">
+          {revision && (
+            <RevisionPicker
+              refs={refs}
+              revision={revision}
+              onSelect={(name) =>
+                navigate(
+                  repoHref(repo, {
+                    view: "datasets",
+                    rev: revisionAddress(refs, name),
+                  }),
+                )
+              }
+            />
+          )}
+          {commitLink && (
+            <Button asChild variant="outline" size="sm">
+              <Link
+                href={commitLink}
+                aria-label="Open commit-pinned Data Studio"
+              >
+                <GitCommitIcon /> <code>{short(commit)}</code>
+              </Link>
+            </Button>
+          )}
+        </div>
+      </header>
+      {!commit ? (
+        <p className="notice" role="status">
+          {rev
+            ? "Choose a branch, tag, or full commit ID."
+            : "Add data files to get started."}
+        </p>
+      ) : (
+        <>
+          {(manifest.data || manifest.error) && (
+            <nav aria-label="Dataset views" className="flex gap-2">
+              <Button
+                asChild
+                size="sm"
+                variant={browsing ? "outline" : "secondary"}
+              >
+                <Link
+                  href={href()}
+                  aria-current={browsing ? undefined : "page"}
+                >
+                  Splits
+                </Link>
+              </Button>
+              <Button
+                asChild
+                size="sm"
+                variant={browsing ? "secondary" : "outline"}
+              >
+                <Link
+                  href={href({ mode: "files" })}
+                  aria-current={browsing ? "page" : undefined}
+                >
+                  Browse files
+                </Link>
+              </Button>
+            </nav>
+          )}
+          {browsing ? (
+            <DatasetFiles
+              key={folder}
+              repo={repo}
+              rev={commit}
+              folder={folder}
+              file={file}
+              href={href}
+            />
+          ) : (
+            <Result state={manifest} timingLabel="Dataset manifest">
+              {(data) =>
+                data && (
+                  <DatasetSplits
+                    repo={repo}
+                    rev={commit}
+                    manifest={data}
+                    params={params}
+                    href={href}
+                  />
+                )
+              }
+            </Result>
+          )}
+        </>
+      )}
+    </section>
+  );
+}

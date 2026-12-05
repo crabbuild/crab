@@ -1,5 +1,6 @@
 import {
   CodeIcon,
+  DatabaseIcon,
   GitPullRequestIcon,
   GlobeIcon,
   HomeIcon,
@@ -220,6 +221,12 @@ export function GlobalHeader({
       href: "/-/repositories",
       Icon: RepoIcon,
       active: url.pathname === "/-/repositories",
+    },
+    {
+      label: "Datasets",
+      href: "/-/datasets",
+      Icon: DatabaseIcon,
+      active: url.pathname === "/-/datasets",
     },
     {
       label: "Organizations",
