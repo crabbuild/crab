@@ -24,12 +24,22 @@ async function expectRenderedFont(page: Page) {
 test("real terminal components recover processes and nested layouts across owners and app replacement", async () => {
   test.setTimeout(90_000);
   const root = mkdtempSync(path.join(tmpdir(), "crab-term-e2e-"));
-  const server = await createServer({ root: desktop, server: { host: "127.0.0.1", port: 0, strictPort: false } });
+  const server = await createServer({
+    root: desktop,
+    cacheDir: path.join(root, "vite-cache"),
+    optimizeDeps: { entries: ["tests/fixtures/terminal-recovery/index.html"] },
+    server: { host: "127.0.0.1", port: 0, strictPort: false },
+  });
   await server.listen();
   const url = server.resolvedUrls?.local[0];
   if (!url) throw new Error("Terminal fixture renderer did not start");
   const args = [path.join(desktop, "tests/fixtures/terminal-recovery/main.cjs"), "--fixture-root", root, "--renderer-url", url];
-  const launch = (extra: string[] = []) => electron.launch({ executablePath: runtimeRequire("electron"), args: [...args, ...extra] });
+  // This fixture proves daemon-owned processes survive renderer eviction and an app restart.
+  const launch = (extra: string[] = []) => electron.launch({
+    executablePath: runtimeRequire("electron"),
+    args: [...args, ...extra],
+    env: { ...process.env, CRAB_PTY_MODE: "daemon" },
+  });
   const oldRuntime = path.join(root, "old-runtime");
   const oldEntry = path.join(oldRuntime, "daemon/daemon-main.cjs");
   cpSync(path.join(desktop, "dist-electron/daemon"), path.dirname(oldEntry), { recursive: true });
@@ -41,6 +51,7 @@ test("real terminal components recover processes and nested layouts across owner
   const records = () => existsSync(proof) ? readFileSync(proof, "utf8").trim().split("\n").map(line => JSON.parse(line)) : [];
   try {
     let page = await app.firstWindow();
+    await expect(page.locator('[data-session-type="daemon"]:visible')).toHaveCount(1, { timeout: 15_000 });
     await expect(page.locator(".xterm-helper-textarea:visible")).toHaveCount(1);
     await expectRenderedFont(page);
     const quote = (value: string) => process.platform === "win32" ? `"${value}"` : `'${value.replace(/'/g, "'\\''")}'`;
@@ -93,8 +104,11 @@ test("real terminal components recover processes and nested layouts across owner
     await page.keyboard.type("after-application-upgrade");
     await page.keyboard.press("Enter");
     await expect.poll(() => records().find(value => value.input === "after-application-upgrade")?.pid).toBe(pid);
+    const daemonTabs = page.locator('[data-session-type="daemon"]:visible');
+    await expect(daemonTabs).toHaveCount(3);
     await page.getByRole("button", { name: "New terminal", exact: true }).click();
     const newProof = path.join(root, "new-daemon.jsonl");
+    await expect(daemonTabs).toHaveCount(4);
     await expect(page.locator(".xterm-helper-textarea:focus")).toHaveCount(1);
     await page.keyboard.type([process.execPath, path.join(desktop, "tests/fixtures/terminal-recovery/agent.cjs"), newProof].map(quote).join(" "));
     await page.keyboard.press("Enter");
