@@ -11,8 +11,14 @@ import {
   KeyRoundIcon,
   UsersRoundIcon,
   AtSignIcon,
-  ChevronDownIcon,
 } from "lucide-react";
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/select";
 import {
   SettingsNav,
   type SettingsNavGroup,
@@ -143,25 +149,45 @@ export function Settings({
   const currentSection = sections.find((item) => item.id === section);
   return (
     <div className="settings-layout">
-      <label className="settings-section-picker">
-        <span className="sr-only">Repository settings section</span>
-        <select
+      <div className="settings-section-picker">
+        <Select
           value={currentSection?.href ?? ""}
-          onChange={(event) => navigate(event.currentTarget.value)}
+          onValueChange={(href) => {
+            if (href) navigate(href);
+          }}
         >
-          {!currentSection && (
-            <option value="" disabled>
-              Choose a section
-            </option>
-          )}
-          {sections.map(({ id, label, href }) => (
-            <option key={id} value={href}>
-              {label}
-            </option>
-          ))}
-        </select>
-        <ChevronDownIcon aria-hidden="true" />
-      </label>
+          <SelectTrigger
+            aria-label="Repository settings section"
+            className="w-full justify-between bg-card px-3 text-sm font-medium shadow-xs data-[size=default]:h-11"
+          >
+            <SelectValue placeholder="Choose a section" />
+          </SelectTrigger>
+          <SelectContent
+            position="popper"
+            align="start"
+            collisionPadding={4}
+            className="w-(--radix-select-trigger-width) border border-border"
+          >
+            {sections.map(({ id, label, href, Icon }) => (
+              <SelectItem
+                key={id}
+                value={href}
+                data-value={href}
+                className="min-h-10 py-2 pr-8 pl-2.5"
+              >
+                <span className="inline-flex min-w-0 items-center gap-2">
+                  <Icon
+                    aria-hidden="true"
+                    size={16}
+                    className="size-4 shrink-0 text-muted-foreground"
+                  />
+                  <span className="truncate">{label}</span>
+                </span>
+              </SelectItem>
+            ))}
+          </SelectContent>
+        </Select>
+      </div>
       <div className="settings-nav">
         <strong>Settings</strong>
         <SettingsNav

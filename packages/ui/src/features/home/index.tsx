@@ -31,12 +31,18 @@ import { reasons, type Reason } from "@/features/notifications/filters";
 import type { OrganizationMembershipEntry } from "@/features/organizations/choices";
 import { useOrganizationDirectory } from "@/features/organizations/directory";
 import { navigate, useRequest, type Repository } from "@/lib/api";
+import { useMediaQuery } from "@/lib/media-query";
 import type { AvatarConfig, OwnProfile, Session } from "@/lib/contracts";
 import { repoHref } from "@/lib/repository-route";
 import { cn } from "@/lib/utils";
 import crabMark from "../../../../web/crab.optimized.svg";
 import { HomeRail } from "./rail";
-import { HomeSidebar, type HomeContext, type HomeTab } from "./sidebar";
+import {
+  HomeSidebar,
+  HomeTopRepositories,
+  type HomeContext,
+  type HomeTab,
+} from "./sidebar";
 import { HomeWorkSection } from "./work-section";
 
 const PINNED_TAB_KEY = "crab-home-pinned-tab";
@@ -93,6 +99,7 @@ export function HomeDashboard({
     tabParam === "feed" ? "feed" : tabParam === "home" ? "home" : pinnedTab;
 
   const [context, setContext] = useState<HomeContext>({ kind: "personal" });
+  const compact = useMediaQuery("(max-width: 900px)");
   const newRepository = () =>
     navigate(
       context.kind === "organization" && context.entry.can_create
@@ -148,6 +155,18 @@ export function HomeDashboard({
       ? context.entry.organization.handle
       : undefined;
 
+  const topRepositories = (
+    <HomeTopRepositories
+      repositories={repositories}
+      repositoriesLoading={repositoryCatalog.loading}
+      repositoriesError={repositoryCatalog.error}
+      hasMoreRepositories={Boolean(repositoryCatalog.data?.next)}
+      onRetryRepositories={repositoryCatalog.retry}
+      onNewRepository={newRepository}
+      variant="card"
+    />
+  );
+
   return (
     <div className="home-shell">
       <HomeSidebar
@@ -172,6 +191,8 @@ export function HomeDashboard({
         hasMoreRepositories={Boolean(repositoryCatalog.data?.next)}
         onRetryRepositories={repositoryCatalog.retry}
         onNewRepository={newRepository}
+        compact={compact}
+        showRepositories={!compact}
       />
 
       <div className="home-content">
@@ -189,11 +210,15 @@ export function HomeDashboard({
                 onNewRepository={newRepository}
                 importHref={importHref}
               />
+              {compact && topRepositories}
               <HomeWorkSection kind="pull" scopeOwner={scopeOwner} />
               <HomeWorkSection kind="issue" scopeOwner={scopeOwner} />
             </>
           ) : (
-            <HomeFeed repositories={repositories} />
+            <>
+              <HomeFeed repositories={repositories} />
+              {compact && topRepositories}
+            </>
           )}
         </div>
 
@@ -280,8 +305,8 @@ function HomeCommandHero({
 
   return (
     <section aria-labelledby="home-greeting-heading" className="grid gap-3.5">
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="flex min-w-0 items-center gap-2.5">
+      <div className="flex items-center justify-between gap-2">
+        <div className="flex min-w-0 flex-1 items-center gap-2.5">
           <img
             src={crabMark}
             alt=""
@@ -289,12 +314,12 @@ function HomeCommandHero({
           />
           <h1
             id="home-greeting-heading"
-            className="m-0 truncate text-xl font-semibold tracking-tight text-foreground sm:text-2xl"
+            className="m-0 truncate text-lg font-semibold tracking-tight text-foreground sm:text-2xl"
           >
             {greetingForNow()}, {greetingName}!
           </h1>
         </div>
-        <span className="inline-flex items-center rounded-full border border-(--success)/40 bg-(--success)/10 px-2.5 py-0.5 text-xs font-medium text-(--success)">
+        <span className="inline-flex shrink-0 items-center rounded-full border border-(--success)/40 bg-(--success)/10 px-2.5 py-0.5 text-xs font-medium text-(--success)">
           Dashboard
         </span>
       </div>
@@ -328,7 +353,7 @@ function HomeCommandHero({
             className="block w-full resize-none border-0 bg-transparent p-0 text-sm leading-relaxed text-foreground shadow-none outline-none placeholder:text-muted-foreground"
           />
         </div>
-        <div className="flex flex-wrap items-center justify-between gap-2 px-3 pt-1 pb-2.5">
+        <div className="flex flex-wrap items-center justify-between gap-2 px-3 pt-1.5 pb-2.5">
           <div className="flex flex-wrap items-center gap-1.5">
             <DropdownMenu modal={false}>
               <DropdownMenuTrigger asChild>
@@ -366,7 +391,7 @@ function HomeCommandHero({
                     type="button"
                     variant="outline"
                     size="xs"
-                    className="h-7 max-w-52 gap-1.5 bg-background/80 px-2.5 text-xs font-medium"
+                    className="h-7 max-w-[160px] gap-1.5 bg-background/80 px-2.5 text-xs font-medium sm:max-w-52"
                   >
                     <RepoIcon size={13} aria-hidden="true" />
                     <span className="truncate">{scopeLabel}</span>
@@ -410,7 +435,7 @@ function HomeCommandHero({
             </Button>
           </div>
 
-          <div className="flex items-center gap-2">
+          <div className="flex w-full items-center justify-between gap-2 sm:w-auto sm:justify-end">
             {mode === "code" && (
               <DropdownMenu modal={false}>
                 <DropdownMenuTrigger asChild>
@@ -418,10 +443,12 @@ function HomeCommandHero({
                     type="button"
                     variant="ghost"
                     size="xs"
-                    className="h-7 gap-1 px-2 text-xs text-muted-foreground hover:text-foreground"
+                    className="h-7 min-w-0 max-w-full gap-1 px-2 text-xs text-muted-foreground hover:text-foreground"
                   >
-                    <span>Search in: {codeKindLabels[codeKind]}</span>
-                    <ChevronDownIcon className="size-3 opacity-60" />
+                    <span className="truncate">
+                      Search in: {codeKindLabels[codeKind]}
+                    </span>
+                    <ChevronDownIcon className="size-3 shrink-0 opacity-60" />
                   </Button>
                 </DropdownMenuTrigger>
                 <DropdownMenuContent align="end" className="w-44">
@@ -445,7 +472,10 @@ function HomeCommandHero({
               size="icon-xs"
               aria-label="Run workspace search"
               title="Run search"
-              className="size-7 text-muted-foreground hover:text-foreground"
+              className={cn(
+                "size-7 shrink-0 bg-muted/70 text-foreground hover:bg-accent",
+                mode !== "code" && "ml-auto",
+              )}
             >
               <SendHorizontalIcon className="size-4" aria-hidden="true" />
             </Button>
@@ -454,7 +484,7 @@ function HomeCommandHero({
       </form>
 
       <div
-        className="flex flex-wrap items-center justify-center gap-2"
+        className="flex min-w-0 max-w-full flex-nowrap items-center gap-2 overflow-x-auto pb-0.5 sm:flex-wrap sm:justify-center sm:overflow-visible sm:pb-0"
         role="group"
         aria-label="Quick actions"
       >
@@ -462,7 +492,7 @@ function HomeCommandHero({
           asChild
           variant="outline"
           size="sm"
-          className="h-8 rounded-lg bg-card px-3 text-xs font-medium"
+          className="h-8 shrink-0 rounded-lg bg-card px-3 text-xs font-medium"
         >
           <Link href="/-/code-search">
             <CodeIcon size={14} aria-hidden="true" />
@@ -474,7 +504,7 @@ function HomeCommandHero({
           variant="outline"
           size="sm"
           onClick={onNewRepository}
-          className="h-8 rounded-lg bg-card px-3 text-xs font-medium"
+          className="h-8 shrink-0 rounded-lg bg-card px-3 text-xs font-medium"
         >
           <RepoIcon size={14} aria-hidden="true" />
           New repository
@@ -483,7 +513,7 @@ function HomeCommandHero({
           asChild
           variant="outline"
           size="sm"
-          className="h-8 rounded-lg bg-card px-3 text-xs font-medium"
+          className="h-8 shrink-0 rounded-lg bg-card px-3 text-xs font-medium"
         >
           <Link href={importHref}>
             <RepoCloneIcon size={14} aria-hidden="true" />
@@ -494,7 +524,7 @@ function HomeCommandHero({
           asChild
           variant="outline"
           size="sm"
-          className="h-8 rounded-lg bg-card px-3 text-xs font-medium"
+          className="h-8 shrink-0 rounded-lg bg-card px-3 text-xs font-medium"
         >
           <Link href="/-/work">
             <ListTodoIcon className="size-3.5" aria-hidden="true" />
@@ -505,7 +535,7 @@ function HomeCommandHero({
           asChild
           variant="outline"
           size="sm"
-          className="h-8 rounded-lg bg-card px-3 text-xs font-medium"
+          className="h-8 shrink-0 rounded-lg bg-card px-3 text-xs font-medium"
         >
           <Link href="/-/organizations">
             <OrganizationIcon size={14} aria-hidden="true" />

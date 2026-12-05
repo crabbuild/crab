@@ -5,6 +5,7 @@ import { PaneResizer } from "@/components/layout/pane-resizer";
 import { useWorkspaceHeight } from "@/components/layout/use-workspace-height";
 import { Link } from "@/components/navigation/link";
 import { Result } from "@/components/request/result";
+import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Spinner } from "@/components/ui/spinner";
 import { DiscussionWorkspace } from "@/components/discussion/workspace";
@@ -43,6 +44,7 @@ import {
   TagIcon,
   ProjectIcon,
   RepoForkedIcon,
+  RepoIcon,
   SearchIcon,
 } from "@primer/octicons-react";
 import {
@@ -482,12 +484,8 @@ export function RepositoryPage({
   const showViewForks = Boolean(forkNetwork && view !== "forks");
   return (
     <>
-      <div className="repo-header flex flex-col xl:flex-row xl:items-center xl:gap-3">
-        <nav
-          ref={repositoryTabs}
-          aria-label="Repository"
-          className="min-w-0 xl:flex-1"
-        >
+      <div className="repo-header">
+        <nav ref={repositoryTabs} aria-label="Repository" className="min-w-0">
           {[
             {
               view: "code",
@@ -556,81 +554,6 @@ export function RepositoryPage({
               </Link>
             ))}
         </nav>
-        <div className="repo-header-actions flex shrink-0 flex-wrap items-center justify-end gap-2 border-t border-border/70 py-2 xl:flex-nowrap xl:border-t-0 xl:py-0">
-          {showWatch && (
-            <RepositoryWatch
-              key={`${repo.id}:${account}`}
-              repo={repo}
-              csrf={csrf}
-            />
-          )}
-          <RepositoryStar
-            key={`${repo.id}:${account}`}
-            repo={repo}
-            csrf={csrf}
-            signedIn={Boolean(account)}
-          />
-          {canCreateFork && account ? (
-            <GitImport
-              key={`${account}:${repo.id}`}
-              account={account}
-              organization={
-                organizationId
-                  ? {
-                      id: organizationId,
-                      name: ownership?.organization.name ?? repo.owner,
-                    }
-                  : undefined
-              }
-              fork={repo}
-              csrf={csrf}
-              onImported={(repository) => {
-                onRepositoryChanged();
-                navigate(repoHref(repository));
-              }}
-            />
-          ) : (
-            <Button
-              variant="outline"
-              size="sm"
-              aria-label="Fork repository"
-              disabled
-              title={
-                !account
-                  ? "Sign in to fork this repository"
-                  : repo.archived
-                    ? "Archived repositories cannot be forked"
-                    : "Forking is not enabled for this repository"
-              }
-            >
-              <RepoForkedIcon data-icon="inline-start" /> Fork
-            </Button>
-          )}
-          <div className="repo-search-actions flex shrink-0 items-center gap-2">
-            {showCodeSearch && (
-              <Button asChild variant="outline" size="sm" className="shrink-0">
-                <Link
-                  aria-label="Search code"
-                  href={repoHref(repo, { view: "code-search", at: revision })}
-                >
-                  <SearchIcon data-icon="inline-start" />
-                  <span>Search code</span>
-                </Link>
-              </Button>
-            )}
-            {showViewForks && forkNetwork && (
-              <Button asChild variant="outline" size="sm" className="shrink-0">
-                <Link
-                  aria-label="View forks"
-                  href={repoHref(forkNetwork, { view: "forks" })}
-                >
-                  <RepoForkedIcon data-icon="inline-start" />
-                  <span>View forks</span>
-                </Link>
-              </Button>
-            )}
-          </div>
-        </div>
       </div>
       {repo.fork && (
         <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-2 text-sm text-muted-foreground">
@@ -705,6 +628,110 @@ export function RepositoryPage({
       <div
         className={`repo-body${view === "projects" && route?.project ? " repo-project-workspace" : ""}${overview ? " repo-overview" : ""}${fileWorkspace ? " repo-file-workspace" : ""}${discussionNavigation ? " repo-discussion-workspace" : ""}${view === "pulls" && route?.pull && route.pullTab === "files" ? " repo-pull-files-workspace" : ""}${view === "settings" ? " repo-settings-workspace" : ""}`}
       >
+        {overview && !(publicReader && !publicView) && (
+          <header className="repo-overview-header">
+            <div className="repo-overview-identity">
+              {repo.fork ? (
+                <RepoForkedIcon size={18} aria-hidden="true" />
+              ) : (
+                <RepoIcon size={18} aria-hidden="true" />
+              )}
+              <h1 className="repo-overview-name">{repo.name}</h1>
+              <Badge variant="outline">
+                {repo.visibility === "public" ? "Public" : "Private"}
+              </Badge>
+              {repo.is_template && <Badge variant="secondary">Template</Badge>}
+            </div>
+            <div className="repo-header-actions flex min-w-0 max-w-full flex-wrap items-center justify-end gap-2">
+              {showWatch && (
+                <RepositoryWatch
+                  key={`watch:${repo.id}:${account}`}
+                  repo={repo}
+                  csrf={csrf}
+                />
+              )}
+              <RepositoryStar
+                key={`star:${repo.id}:${account}`}
+                repo={repo}
+                csrf={csrf}
+                signedIn={Boolean(account)}
+              />
+              {canCreateFork && account ? (
+                <GitImport
+                  key={`fork:${account}:${repo.id}`}
+                  account={account}
+                  organization={
+                    organizationId
+                      ? {
+                          id: organizationId,
+                          name: ownership?.organization.name ?? repo.owner,
+                        }
+                      : undefined
+                  }
+                  fork={repo}
+                  csrf={csrf}
+                  onImported={(repository) => {
+                    onRepositoryChanged();
+                    navigate(repoHref(repository));
+                  }}
+                />
+              ) : (
+                <Button
+                  variant="outline"
+                  size="sm"
+                  aria-label="Fork repository"
+                  disabled
+                  title={
+                    !account
+                      ? "Sign in to fork this repository"
+                      : repo.archived
+                        ? "Archived repositories cannot be forked"
+                        : "Forking is not enabled for this repository"
+                  }
+                >
+                  <RepoForkedIcon data-icon="inline-start" /> Fork
+                </Button>
+              )}
+              <div className="repo-search-actions flex shrink-0 items-center gap-2">
+                {showCodeSearch && (
+                  <Button
+                    asChild
+                    variant="outline"
+                    size="sm"
+                    className="shrink-0"
+                  >
+                    <Link
+                      aria-label="Search code"
+                      href={repoHref(repo, {
+                        view: "code-search",
+                        at: revision,
+                      })}
+                    >
+                      <SearchIcon data-icon="inline-start" />
+                      <span>Search code</span>
+                    </Link>
+                  </Button>
+                )}
+                {showViewForks && forkNetwork && (
+                  <Button
+                    asChild
+                    variant="outline"
+                    size="sm"
+                    className="shrink-0"
+                  >
+                    <Link
+                      aria-label="View forks"
+                      href={repoHref(forkNetwork, { view: "forks" })}
+                    >
+                      <RepoForkedIcon data-icon="inline-start" />
+                      <span>View forks</span>
+                    </Link>
+                  </Button>
+                )}
+              </div>
+            </div>
+          </header>
+        )}
         {publicReader && !publicView ? (
           <div className="notice">
             <h2>Repository access required</h2>
@@ -1147,11 +1174,14 @@ export function RepositoryPage({
                                       ? () => openFileAction("upload")
                                       : undefined
                                   }
-                                  onSearch={() =>
+                                  onSearch={() => {
+                                    setSearchFocusRequest(
+                                      (request) => request + 1,
+                                    );
                                     document
                                       .getElementById("repository-tree-search")
-                                      ?.focus()
-                                  }
+                                      ?.focus();
+                                  }}
                                 />
                                 {!compactFiles && (
                                   <Button

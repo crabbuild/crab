@@ -42,7 +42,269 @@ export type HomeContext =
   | { kind: "organization"; entry: OrganizationMembershipEntry };
 
 const PIN_TIP_KEY = "crab-home-pin-tip-dismissed";
-const INITIAL_REPO_COUNT = 10;
+const INITIAL_SIDEBAR_REPO_COUNT = 10;
+const INITIAL_CARD_REPO_COUNT = 5;
+
+export function HomeTopRepositories({
+  repositories,
+  repositoriesLoading,
+  repositoriesError,
+  hasMoreRepositories,
+  onRetryRepositories,
+  onNewRepository,
+  variant = "sidebar",
+}: {
+  repositories: Repository[];
+  repositoriesLoading: boolean;
+  repositoriesError?: string;
+  hasMoreRepositories: boolean;
+  onRetryRepositories: () => void;
+  onNewRepository: () => void;
+  variant?: "sidebar" | "card";
+}) {
+  const [searchOpen, setSearchOpen] = useState(false);
+  const [filterText, setFilterText] = useState("");
+  const [showAll, setShowAll] = useState(false);
+  const filterInputRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    if (searchOpen) filterInputRef.current?.focus();
+  }, [searchOpen]);
+
+  const card = variant === "card";
+  const initialCount = card
+    ? INITIAL_CARD_REPO_COUNT
+    : INITIAL_SIDEBAR_REPO_COUNT;
+  const query = filterText.trim().toLowerCase();
+  const filteredRepositories = query
+    ? repositories.filter((repo) =>
+        `${repo.owner}/${repo.name}`.toLowerCase().includes(query),
+      )
+    : repositories;
+  const visibleRepositories =
+    showAll || query
+      ? filteredRepositories
+      : filteredRepositories.slice(0, initialCount);
+  const canShowMore =
+    !query &&
+    ((!showAll && filteredRepositories.length > initialCount) ||
+      hasMoreRepositories);
+
+  const controls = (
+    <div className="flex items-center gap-1.5">
+      <Button
+        type="button"
+        variant="ghost"
+        size="icon-xs"
+        aria-label={
+          searchOpen ? "Close repository filter" : "Filter top repositories"
+        }
+        aria-expanded={searchOpen}
+        onClick={() => {
+          setSearchOpen((prev) => {
+            if (prev) setFilterText("");
+            return !prev;
+          });
+        }}
+        className="text-muted-foreground hover:text-foreground"
+      >
+        {searchOpen ? (
+          <XIcon className="size-3.5" aria-hidden="true" />
+        ) : (
+          <SearchIcon size={14} aria-hidden="true" />
+        )}
+      </Button>
+      <Button
+        type="button"
+        size="xs"
+        variant="outline"
+        onClick={onNewRepository}
+        className="h-6 gap-1 border-(--success)/40 bg-(--success)/10 px-2 text-xs font-medium text-(--success) hover:bg-(--success)/20"
+      >
+        <RepoIcon size={12} aria-hidden="true" />
+        New
+      </Button>
+    </div>
+  );
+
+  const body = (
+    <>
+      {searchOpen && (
+        <div className={card ? "border-b border-border p-2.5" : "mb-2"}>
+          <Input
+            ref={filterInputRef}
+            type="search"
+            value={filterText}
+            onChange={(event) => setFilterText(event.target.value)}
+            placeholder="Find a repository…"
+            aria-label="Find a repository"
+            className={
+              card ? "h-8 bg-background text-sm" : "h-7 bg-background text-xs"
+            }
+          />
+        </div>
+      )}
+
+      {repositoriesLoading && repositories.length === 0 ? (
+        <div
+          role="status"
+          className={
+            card
+              ? "flex items-center gap-2 px-4 py-5 text-sm text-muted-foreground"
+              : "flex items-center gap-2 px-2 py-3 text-xs text-muted-foreground"
+          }
+        >
+          <Spinner /> Loading repositories…
+        </div>
+      ) : repositoriesError ? (
+        <div
+          role="alert"
+          className={
+            card
+              ? "flex flex-wrap items-center justify-between gap-2 px-4 py-4 text-sm text-muted-foreground"
+              : "grid gap-2 px-2 py-2 text-xs"
+          }
+        >
+          <span className="text-muted-foreground">{repositoriesError}</span>
+          <Button
+            variant="outline"
+            size="xs"
+            className="w-fit"
+            onClick={onRetryRepositories}
+          >
+            Retry
+          </Button>
+        </div>
+      ) : visibleRepositories.length > 0 ? (
+        <>
+          <ul
+            className={
+              card
+                ? "m-0 list-none divide-y divide-border p-0"
+                : "m-0 grid list-none gap-0.5 p-0"
+            }
+            aria-label="Top repositories"
+          >
+            {visibleRepositories.map((repo) => {
+              const ownerInitial = Array.from(repo.owner)[0]?.toUpperCase();
+              return (
+                <li key={repo.id}>
+                  <Link
+                    href={repoHref(repo)}
+                    className={
+                      card
+                        ? "flex min-h-10 items-center gap-2.5 px-3.5 py-2 text-sm text-foreground transition-colors hover:bg-muted/50 hover:no-underline"
+                        : "flex items-center gap-2 rounded-md px-1.5 py-1.5 text-sm text-foreground transition-colors hover:bg-accent/60 hover:no-underline"
+                    }
+                  >
+                    <span
+                      className={cn(
+                        "grid shrink-0 place-items-center rounded-full border border-border bg-muted font-semibold text-muted-foreground",
+                        card ? "size-5 text-[11px]" : "size-4.5 text-[10px]",
+                      )}
+                      aria-hidden="true"
+                    >
+                      {ownerInitial || <RepoIcon size={10} />}
+                    </span>
+                    <span className="min-w-0 flex-1 truncate text-[13px] font-medium">
+                      {repo.owner}/{repo.name}
+                    </span>
+                    {repo.visibility === "private" && (
+                      <LockIcon
+                        size={12}
+                        className="shrink-0 text-muted-foreground/70"
+                        aria-label="Private"
+                      />
+                    )}
+                  </Link>
+                </li>
+              );
+            })}
+          </ul>
+          <div
+            className={
+              card
+                ? "border-t border-border bg-muted/25 px-3.5 py-2"
+                : "mt-2 flex items-center justify-between gap-2 px-1.5"
+            }
+          >
+            {canShowMore ? (
+              !showAll && filteredRepositories.length > initialCount ? (
+                <button
+                  type="button"
+                  onClick={() => setShowAll(true)}
+                  className="text-xs font-medium text-muted-foreground hover:text-foreground hover:underline"
+                >
+                  Show more
+                </button>
+              ) : (
+                <Link
+                  href="/-/repositories"
+                  className="text-xs font-medium text-muted-foreground hover:text-foreground hover:underline"
+                >
+                  Show more
+                </Link>
+              )
+            ) : (
+              <Link
+                href="/-/repositories"
+                className="text-xs font-medium text-muted-foreground hover:text-foreground hover:underline"
+              >
+                Browse all repositories
+              </Link>
+            )}
+          </div>
+        </>
+      ) : (
+        <p
+          className={
+            card
+              ? "m-0 px-4 py-5 text-sm text-muted-foreground"
+              : "m-0 px-2 py-3 text-xs text-muted-foreground"
+          }
+        >
+          {query
+            ? "No repositories match your filter."
+            : "No repositories available yet."}
+        </p>
+      )}
+    </>
+  );
+
+  if (card) {
+    return (
+      <section
+        aria-labelledby="home-top-repositories-heading"
+        className="grid gap-2.5"
+      >
+        <div className="flex items-center justify-between gap-2">
+          <h2
+            id="home-top-repositories-heading"
+            className="m-0 text-sm font-semibold"
+          >
+            Top repositories
+          </h2>
+          {controls}
+        </div>
+        <div className="overflow-hidden rounded-lg border border-border bg-card">
+          {body}
+        </div>
+      </section>
+    );
+  }
+
+  return (
+    <div className="p-3">
+      <div className="mb-2 flex items-center justify-between gap-2 px-1">
+        <h2 className="m-0 text-xs font-semibold tracking-tight text-foreground">
+          Top repositories
+        </h2>
+        {controls}
+      </div>
+      {body}
+    </div>
+  );
+}
 
 export function HomeSidebar({
   accountName,
@@ -61,6 +323,8 @@ export function HomeSidebar({
   hasMoreRepositories,
   onRetryRepositories,
   onNewRepository,
+  compact = false,
+  showRepositories = true,
 }: {
   accountName: string;
   accountHandle?: string;
@@ -78,6 +342,8 @@ export function HomeSidebar({
   hasMoreRepositories: boolean;
   onRetryRepositories: () => void;
   onNewRepository: () => void;
+  compact?: boolean;
+  showRepositories?: boolean;
 }) {
   const [tipDismissed, setTipDismissed] = useState(() => {
     try {
@@ -86,14 +352,6 @@ export function HomeSidebar({
       return false;
     }
   });
-  const [searchOpen, setSearchOpen] = useState(false);
-  const [filterText, setFilterText] = useState("");
-  const [showAll, setShowAll] = useState(false);
-  const filterInputRef = useRef<HTMLInputElement>(null);
-
-  useEffect(() => {
-    if (searchOpen) filterInputRef.current?.focus();
-  }, [searchOpen]);
 
   const dismissTip = () => {
     setTipDismissed(true);
@@ -103,21 +361,6 @@ export function HomeSidebar({
       // Ignore storage failures.
     }
   };
-
-  const query = filterText.trim().toLowerCase();
-  const filteredRepositories = query
-    ? repositories.filter((repo) =>
-        `${repo.owner}/${repo.name}`.toLowerCase().includes(query),
-      )
-    : repositories;
-  const visibleRepositories =
-    showAll || query
-      ? filteredRepositories
-      : filteredRepositories.slice(0, INITIAL_REPO_COUNT);
-  const canShowMore =
-    !query &&
-    ((!showAll && filteredRepositories.length > INITIAL_REPO_COUNT) ||
-      hasMoreRepositories);
 
   const primaryLabel =
     context.kind === "organization"
@@ -130,26 +373,29 @@ export function HomeSidebar({
 
   return (
     <aside className="home-sidebar" aria-label="Dashboard sidebar">
-      <div className="p-3">
+      <div className={compact ? "px-3 py-2.5" : "p-3"}>
         <DropdownMenu modal={false}>
           <DropdownMenuTrigger asChild>
             <button
               type="button"
-              className="flex w-full items-center gap-2.5 rounded-lg px-2 py-2 text-left transition-colors hover:bg-accent/70 focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
+              className={cn(
+                "flex w-full items-center gap-2.5 rounded-lg text-left transition-colors hover:bg-accent/70 focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none",
+                compact ? "px-1.5 py-1.5" : "px-2 py-2",
+              )}
               aria-label="Switch dashboard context"
             >
               {context.kind === "organization" ? (
                 <OrganizationAvatar
                   id={context.entry.organization.id}
                   avatar={context.entry.organization.avatar}
-                  size={32}
+                  size={compact ? 28 : 32}
                   className="shrink-0"
                 />
               ) : (
                 <UserAvatar
                   name={primaryLabel}
                   avatar={accountAvatar}
-                  size={32}
+                  size={compact ? 28 : 32}
                 />
               )}
               <div className="min-w-0 flex-1">
@@ -238,7 +484,14 @@ export function HomeSidebar({
           </div>
         )}
 
-        <nav aria-label="Dashboard views" className="mt-2 grid gap-0.5">
+        <nav
+          aria-label="Dashboard views"
+          className={
+            compact
+              ? "mt-2 grid grid-cols-2 gap-1 rounded-lg bg-muted/70 p-1"
+              : "mt-2 grid gap-0.5"
+          }
+        >
           {(
             [
               { id: "home", label: "Home", Icon: HomeIcon },
@@ -252,12 +505,16 @@ export function HomeSidebar({
                 key={id}
                 className={cn(
                   "group relative flex items-center rounded-md transition-colors",
-                  active
-                    ? "bg-accent/80 font-medium text-foreground"
-                    : "text-muted-foreground hover:bg-accent/40 hover:text-foreground",
+                  compact
+                    ? active
+                      ? "bg-background font-medium text-foreground shadow-xs"
+                      : "text-muted-foreground hover:text-foreground"
+                    : active
+                      ? "bg-accent/80 font-medium text-foreground"
+                      : "text-muted-foreground hover:bg-accent/40 hover:text-foreground",
                 )}
               >
-                {active && (
+                {!compact && active && (
                   <span
                     className="absolute top-1.5 bottom-1.5 left-0 w-0.5 rounded-full bg-(--info)"
                     aria-hidden="true"
@@ -267,7 +524,10 @@ export function HomeSidebar({
                   type="button"
                   onClick={() => onSelectTab(id)}
                   aria-current={active ? "page" : undefined}
-                  className="flex min-w-0 flex-1 items-center gap-2.5 px-2.5 py-1.5 text-left text-sm focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
+                  className={cn(
+                    "flex min-w-0 flex-1 items-center gap-2 text-left text-sm focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none",
+                    compact ? "px-2.5 py-1.5" : "gap-2.5 px-2.5 py-1.5",
+                  )}
                 >
                   <Icon size={16} aria-hidden="true" />
                   <span>{label}</span>
@@ -285,7 +545,8 @@ export function HomeSidebar({
                       : `Pin ${label} as default`
                   }
                   className={cn(
-                    "mr-1.5 inline-flex size-6 shrink-0 items-center justify-center rounded transition-colors hover:bg-background/70 focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none",
+                    "inline-flex size-6 shrink-0 items-center justify-center rounded transition-colors hover:bg-background/70 focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none",
+                    compact ? "mr-1" : "mr-1.5",
                     pinned
                       ? "text-(--info)"
                       : "text-muted-foreground/70 hover:text-foreground",
@@ -299,7 +560,12 @@ export function HomeSidebar({
         </nav>
 
         {!tipDismissed && (
-          <div className="mt-3 rounded-lg border border-border bg-background/80 p-3 text-xs shadow-xs">
+          <div
+            className={cn(
+              "rounded-lg border border-border bg-background/80 p-3 text-xs shadow-xs",
+              compact ? "mt-2.5" : "mt-3",
+            )}
+          >
             <div className="flex items-center justify-between gap-2">
               <strong className="font-semibold text-foreground">
                 Pin your homepage
@@ -325,155 +591,20 @@ export function HomeSidebar({
         )}
       </div>
 
-      <Separator />
-
-      <div className="p-3">
-        <div className="mb-2 flex items-center justify-between gap-2 px-1">
-          <h2 className="m-0 text-xs font-semibold tracking-tight text-foreground">
-            Top repositories
-          </h2>
-          <div className="flex items-center gap-1">
-            <Button
-              type="button"
-              variant="ghost"
-              size="icon-xs"
-              aria-label={
-                searchOpen
-                  ? "Close repository filter"
-                  : "Filter top repositories"
-              }
-              aria-expanded={searchOpen}
-              onClick={() => {
-                setSearchOpen((prev) => {
-                  if (prev) setFilterText("");
-                  return !prev;
-                });
-              }}
-              className="text-muted-foreground hover:text-foreground"
-            >
-              {searchOpen ? (
-                <XIcon className="size-3.5" aria-hidden="true" />
-              ) : (
-                <SearchIcon size={14} aria-hidden="true" />
-              )}
-            </Button>
-            <Button
-              type="button"
-              size="xs"
-              variant="outline"
-              onClick={onNewRepository}
-              className="h-6 gap-1 border-(--success)/40 bg-(--success)/10 px-2 text-xs font-medium text-(--success) hover:bg-(--success)/20"
-            >
-              <RepoIcon size={12} aria-hidden="true" />
-              New
-            </Button>
-          </div>
-        </div>
-
-        {searchOpen && (
-          <div className="mb-2">
-            <Input
-              ref={filterInputRef}
-              type="search"
-              value={filterText}
-              onChange={(event) => setFilterText(event.target.value)}
-              placeholder="Find a repository…"
-              aria-label="Find a repository"
-              className="h-7 bg-background text-xs"
-            />
-          </div>
-        )}
-
-        {repositoriesLoading && repositories.length === 0 ? (
-          <div
-            role="status"
-            className="flex items-center gap-2 px-2 py-3 text-xs text-muted-foreground"
-          >
-            <Spinner /> Loading repositories…
-          </div>
-        ) : repositoriesError ? (
-          <div role="alert" className="grid gap-2 px-2 py-2 text-xs">
-            <span className="text-muted-foreground">{repositoriesError}</span>
-            <Button
-              variant="outline"
-              size="xs"
-              className="w-fit"
-              onClick={onRetryRepositories}
-            >
-              Retry
-            </Button>
-          </div>
-        ) : visibleRepositories.length > 0 ? (
-          <>
-            <ul
-              className="m-0 grid list-none gap-0.5 p-0"
-              aria-label="Top repositories"
-            >
-              {visibleRepositories.map((repo) => {
-                const ownerInitial = Array.from(repo.owner)[0]?.toUpperCase();
-                return (
-                  <li key={repo.id}>
-                    <Link
-                      href={repoHref(repo)}
-                      className="flex items-center gap-2 rounded-md px-1.5 py-1.5 text-sm text-foreground transition-colors hover:bg-accent/60 hover:no-underline"
-                    >
-                      <span
-                        className="grid size-4.5 shrink-0 place-items-center rounded-full border border-border bg-muted text-[10px] font-semibold text-muted-foreground"
-                        aria-hidden="true"
-                      >
-                        {ownerInitial || <RepoIcon size={10} />}
-                      </span>
-                      <span className="min-w-0 flex-1 truncate text-[13px] font-medium">
-                        {repo.owner}/{repo.name}
-                      </span>
-                      {repo.visibility === "private" && (
-                        <LockIcon
-                          size={12}
-                          className="shrink-0 text-muted-foreground/70"
-                          aria-label="Private"
-                        />
-                      )}
-                    </Link>
-                  </li>
-                );
-              })}
-            </ul>
-            <div className="mt-2 flex items-center justify-between gap-2 px-1.5">
-              {canShowMore ? (
-                !showAll && filteredRepositories.length > INITIAL_REPO_COUNT ? (
-                  <button
-                    type="button"
-                    onClick={() => setShowAll(true)}
-                    className="text-xs text-muted-foreground hover:text-foreground hover:underline"
-                  >
-                    Show more
-                  </button>
-                ) : (
-                  <Link
-                    href="/-/repositories"
-                    className="text-xs text-muted-foreground hover:text-foreground hover:underline"
-                  >
-                    Show more
-                  </Link>
-                )
-              ) : (
-                <Link
-                  href="/-/repositories"
-                  className="text-xs text-muted-foreground hover:text-foreground hover:underline"
-                >
-                  Browse all repositories
-                </Link>
-              )}
-            </div>
-          </>
-        ) : (
-          <p className="m-0 px-2 py-3 text-xs text-muted-foreground">
-            {query
-              ? "No repositories match your filter."
-              : "No repositories available yet."}
-          </p>
-        )}
-      </div>
+      {showRepositories && (
+        <>
+          <Separator />
+          <HomeTopRepositories
+            repositories={repositories}
+            repositoriesLoading={repositoriesLoading}
+            repositoriesError={repositoriesError}
+            hasMoreRepositories={hasMoreRepositories}
+            onRetryRepositories={onRetryRepositories}
+            onNewRepository={onNewRepository}
+            variant="sidebar"
+          />
+        </>
+      )}
     </aside>
   );
 }

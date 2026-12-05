@@ -48,7 +48,7 @@ test("Security settings recover a stale history page on mobile", async ({
   ).toHaveCount(0);
   await expect(
     page.getByRole("combobox", { name: "Repository settings section" }),
-  ).toHaveValue("/team/project/settings/security");
+  ).toHaveText("Security");
   await expect(
     page.getByText("No scan reports in the 30 commits on this page."),
   ).toBeVisible();
@@ -137,10 +137,29 @@ for (const access of ["admin", "maintain", "read"] as const)
     const sections = page.getByRole("combobox", {
       name: "Repository settings section",
     });
-    await expect(sections.getByRole("option")).toHaveText(expected);
+    const triggerBox = await sections.boundingBox();
+    expect(triggerBox).not.toBeNull();
+    await sections.click();
+    const listbox = page.getByRole("listbox");
+    await expect(listbox).toBeVisible();
+    const listboxBox = await listbox.boundingBox();
+    expect(listboxBox).not.toBeNull();
+    expect(listboxBox!.y).toBeGreaterThanOrEqual(
+      triggerBox!.y + triggerBox!.height - 1,
+    );
+    expect(Math.abs(listboxBox!.width - triggerBox!.width)).toBeLessThanOrEqual(
+      4,
+    );
+    expect(listboxBox!.x).toBeGreaterThanOrEqual(0);
+    expect(listboxBox!.x + listboxBox!.width).toBeLessThanOrEqual(375);
+    await expect(listbox.getByRole("option")).toHaveText(expected);
     if (access !== "read") {
-      await sections.selectOption({ label: "General" });
+      await listbox
+        .getByRole("option", { name: "General", exact: true })
+        .click();
       await expect(page).toHaveURL("/team/project/settings");
+    } else {
+      await page.keyboard.press("Escape");
     }
     expect(
       await page.evaluate(() => document.documentElement.scrollWidth),

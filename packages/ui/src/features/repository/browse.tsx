@@ -163,7 +163,8 @@ export function Directory({
         const attributionPage =
           attribution.data?.state === "ready" ? attribution.data : null;
         const currentAttribution =
-          attributionPage?.generation === page.generation &&
+          attributionPage &&
+          attributionPage.generation === page.generation &&
           attributionPage.commit === page.commit &&
           attributionPage.directory_oid === page.directory_oid
             ? new Map(
