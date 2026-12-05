@@ -20,7 +20,8 @@ export function daemonControlRoot(directory: string): string {
     ? path.dirname(path.dirname(directory)) : directory;
 }
 
-function directories(root: string): string[] {
+/** Find the control directories for the root owner and local app runtimes. */
+export function daemonDirectories(root: string): string[] {
   const runtimes = path.join(root, "runtimes");
   const result = [root];
   if (fs.existsSync(runtimes)) {
@@ -43,7 +44,7 @@ export function prepareDaemonHistory(directory: string): string | undefined {
   if (directory === root) return;
   const destination = path.join(directory, "history");
   fs.mkdirSync(destination, { recursive: true });
-  for (const previous of directories(root)) {
+  for (const previous of daemonDirectories(root)) {
     if (previous === directory || isRunning(previous)) continue;
     // The tagged alpha.1 root owner used this global history location.
     const source = previous === root
@@ -193,7 +194,7 @@ export class DaemonSessions implements DaemonApi {
     const { controlRoot } = this.options;
     // v2.0.0-alpha.1 put its control files directly in the root. Keep that
     // owner reachable until its live terminals end; it never receives new spawns.
-    for (const directory of directories(controlRoot)) {
+    for (const directory of daemonDirectories(controlRoot)) {
       if (this.clients.has(directory)) continue;
       if (!isRunning(directory)) continue;
       const client = new DaemonClient({

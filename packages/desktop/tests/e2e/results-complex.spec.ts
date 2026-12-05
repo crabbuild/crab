@@ -12,7 +12,6 @@ import { promisify } from "node:util";
 import {
   appendFileSync,
   cpSync,
-  existsSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -22,7 +21,6 @@ import {
 import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { call, closeFixtureDaemon, packagedExecutable } from "./packaged-app";
-import { PROTOCOL_VERSION } from "../../electron/daemon/protocol";
 
 const execute = promisify(execFile);
 
@@ -497,12 +495,7 @@ test("complex trained Results remain interactive through native restart and cold
     };
   } finally {
     await app?.close();
-    if (
-      existsSync(
-        path.join(home, `.crab/desktop/daemon/daemon-v${PROTOCOL_VERSION}.pid`),
-      )
-    )
-      await closeFixtureDaemon(home);
+    await closeFixtureDaemon(home);
     rmSync(root, { recursive: true, force: true });
   }
   writeFileSync(

@@ -7,6 +7,7 @@ import { tmpdir } from "node:os";
 import { createHash, randomUUID } from "node:crypto";
 import { createServer } from "node:http";
 import { parse } from "yaml";
+import { daemonDirectory } from "../../electron/daemon/daemon-sessions";
 import { PROTOCOL_VERSION } from "../../electron/daemon/protocol";
 import { call, closeFixtureDaemon, packagedExecutable } from "./packaged-app";
 
@@ -17,6 +18,16 @@ const nextVersion = prerelease
   ? `${coreVersion}-${prerelease.split(".")[0]}.${Number(prerelease.split(".")[1]) + 1}`
   : `${major}.${minor}.${patch + 1}`;
 
+async function expectDaemonReady(page: Page): Promise<void> {
+  // The packaged window opens before the main process registers PTY IPC.
+  await expect.poll(() => page.evaluate(async () => {
+    try { return (await window.crab.getPtyMode()).resolvedMode; }
+    catch (error) {
+      if (!(error instanceof Error) || !error.message.includes("No handler registered")) throw error;
+      return undefined;
+    }
+  })).toBe("daemon");
+}
 
 async function closeFixtureTerminals(application: ElectronApplication, directory: string): Promise<void> {
   const repoPath = realpathSync(directory);
@@ -182,7 +193,7 @@ test("workflow sidebar manages files, flushes edits, and runs cross-file depende
     await page.getByRole("button", { name: "Run All", exact: true }).click();
     await expect(sidebar.getByRole("button", { name: "New workflow", exact: true })).toBeDisabled();
     await expect(files.getByRole("button").filter({ hasText: "prepare.workflow.yaml" })).toBeDisabled();
-    await expect(page.getByText("Completed", { exact: true })).toBeVisible({ timeout: 20_000 });
+    await expect(page.getByRole("tabpanel", { name: "Editor", exact: true }).getByText("Completed", { exact: true })).toBeVisible({ timeout: 20_000 });
     expect(readFileSync(path.join(repo, "model.txt"), "utf8")).toBe("preparedtrained");
     await expect(page.getByRole("region", { name: "Workflow output", exact: true })).toContainText("prepare.package: Completed");
     await page.screenshot({ path: test.info().outputPath("workflow-cross-file-run.png") });
@@ -285,7 +296,7 @@ test("workflow commands stream output and surface failures through the packaged 
     const primary = page.getByRole("navigation", { name: "Primary", exact: true });
     await primary.getByRole("button", { name: "Data Workflows", exact: true }).click();
     await page.getByRole("button", { name: "Run All", exact: true }).click();
-    await expect(page.getByText("Completed", { exact: true })).toBeVisible();
+    await expect(page.getByRole("tabpanel", { name: "Editor", exact: true }).getByText("Completed", { exact: true })).toBeVisible();
     const output = page.getByRole("region", { name: "Workflow output", exact: true });
     await expect(output.getByText("helloxxxx", { exact: true })).toBeVisible();
     await expect(output.getByText("hhhh", { exact: true })).toBeVisible();
@@ -298,7 +309,7 @@ test("workflow commands stream output and surface failures through the packaged 
     writeFileSync(path.join(repo, "crab.yaml"), workflow.replace('cmd: "echo hhhh"', `cmd: ${JSON.stringify(failedCommand)}`));
     await primary.getByRole("button", { name: "Data Workflows", exact: true }).click();
     await page.getByRole("button", { name: "Run All", exact: true }).click();
-    await expect(page.getByText("Failed", { exact: true })).toBeVisible();
+    await expect(page.getByRole("tabpanel", { name: "Editor", exact: true }).getByText("Failed", { exact: true })).toBeVisible();
     await expect(output.getByText("stage-failure", { exact: true })).toBeVisible();
     await expect(output.getByRole("alert")).toBeVisible();
     await expect(output.getByText(/xxxx: Failed/)).toBeVisible();
@@ -350,7 +361,7 @@ test("packaged desktop opens and reads a real repository through its v2 agent", 
       const bridge = (window as unknown as { crab: { rpc: (method: string, params: unknown) => Promise<{ pong?: string }> } }).crab;
       try { return (await bridge.rpc("ping", {})).pong; } catch { return undefined; }
     })).toBe(desktopVersion);
-    expect(await page.evaluate(async () => (await window.crab.getPtyMode()).resolvedMode)).toBe("daemon");
+    await expectDaemonReady(page);
     const text = await page.evaluate(async root => {
       const bridge = (window as unknown as { crab: { rpc: (method: string, params: unknown) => Promise<Record<string, unknown>> } }).crab;
       const handle = await bridge.rpc("open_local", { repo_id: "smoke", path: root });
@@ -545,7 +556,13 @@ for (const deletion of ["before-launch", "after-launch"] as const) {
     cpSync(path.resolve(path.dirname(executablePath), "../.."), previousApp, { recursive: true, verbatimSymlinks: true });
     const env = { ...process.env, HOME: home, USERPROFILE: home, CRAB_CACHE_DIR: path.join(root, "cache") };
     const profile = path.join(root, "profile");
-    const pidFile = path.join(home, ".crab/desktop/daemon", `daemon-v${PROTOCOL_VERSION}.pid`);
+    const controlRoot = path.join(home, ".crab/desktop/daemon");
+    const pidFile = (bundle: string) => path.join(
+      daemonDirectory(controlRoot, path.join(bundle, "Contents/Resources/app.asar/dist-electron/daemon/daemon-main.cjs")),
+      `daemon-v${PROTOCOL_VERSION}.pid`,
+    );
+    const previousPidFile = pidFile(previousApp);
+    const currentPidFile = pidFile(path.resolve(path.dirname(executablePath), "../.."));
     let application: ElectronApplication | undefined;
     let repositoryOpened = false;
     try {
@@ -553,8 +570,8 @@ for (const deletion of ["before-launch", "after-launch"] as const) {
       let page = await application.firstWindow();
       await page.getByRole("button", { name: "Skip", exact: true }).click();
       await page.getByRole("button", { name: "No thanks", exact: true }).click();
-      await expect.poll(async () => (await page.evaluate(() => window.crab.getPtyMode())).resolvedMode).toBe("daemon");
-      const previous = JSON.parse(readFileSync(pidFile, "utf8")) as { pid: number; entryPath: string };
+      await expectDaemonReady(page);
+      const previous = JSON.parse(readFileSync(previousPidFile, "utf8")) as { pid: number; entryPath: string };
       expect(previous.entryPath.startsWith(previousApp)).toBe(true);
       const previousPid = previous.pid;
       await application.close();
@@ -564,8 +581,8 @@ for (const deletion of ["before-launch", "after-launch"] as const) {
       page = await application.firstWindow();
       await expect.poll(async () => { try { return (await call(page, "ping", {})).pong; } catch { return undefined; } }).toBe(desktopVersion);
       if (deletion === "after-launch") {
-        await expect.poll(async () => (await page.evaluate(() => window.crab.getPtyMode())).resolvedMode).toBe("daemon");
-        expect(JSON.parse(readFileSync(pidFile, "utf8")).pid).toBe(previousPid);
+        await expectDaemonReady(page);
+        expect(JSON.parse(readFileSync(previousPidFile, "utf8")).pid).toBe(previousPid);
         expect(await application.evaluate((_, entry) => process.getBuiltinModule("fs").existsSync(entry), previous.entryPath)).toBe(true);
         rmSync(previousApp, { recursive: true, force: true });
         expect(await application.evaluate((_, entry) => process.getBuiltinModule("fs").existsSync(entry), previous.entryPath)).toBe(true);
@@ -583,14 +600,14 @@ for (const deletion of ["before-launch", "after-launch"] as const) {
       await page.keyboard.type(`node -e "require('fs').writeFileSync(process.argv[1],process.cwd())" "${proof}"`);
       await page.keyboard.press("Enter");
       await expect.poll(() => (existsSync(proof) ? readFileSync(proof, "utf8") : "")).toBe(realpathSync(repository));
-      expect(JSON.parse(readFileSync(pidFile, "utf8")).pid).not.toBe(previousPid);
+      expect(JSON.parse(readFileSync(currentPidFile, "utf8")).pid).not.toBe(previousPid);
       await page.screenshot({ path: test.info().outputPath("terminal-runtime-recovered.png") });
     } finally {
       if (application) {
         try { if (repositoryOpened) await closeFixtureTerminals(application, repository); }
         finally { await application.close(); }
       }
-      if (existsSync(pidFile)) await closeFixtureDaemon(home);
+      await closeFixtureDaemon(home);
       rmSync(root, { recursive: true, force: true });
     }
   });
