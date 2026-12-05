@@ -142,6 +142,9 @@ async fn squash_and_delete(h: &Harness, alice: &str) -> (Vec<String>, Value) {
     .error_for_status()
     .unwrap();
     git::success(path, &["push", remote.as_str(), "--delete", "feature"]).await;
+    // Pushes schedule browse indexing. Join the fixture's writer before
+    // taking the same sweep lease that protects production history pruning.
+    repository.finish_maintenance().await.unwrap();
     repack_and_prune(h, layout, head).await;
     git::success(path, &["fetch", remote.as_str(), "main"]).await;
     git::success(path, &["merge", "--ff-only", "FETCH_HEAD"]).await;
@@ -191,6 +194,13 @@ async fn repack_and_prune(
     assert!(repack.work.pack_bytes_written > 0);
     assert!(repack.packs_after < view.git_pack_count());
 
+    let sweep = crab_coordination::GcFenceLease::acquire_sweep(
+        layout.store().inner(),
+        layout.repo_prefix(),
+        Duration::from_secs(60),
+    )
+    .await
+    .unwrap();
     let root = open_root(layout).await.unwrap();
     let chain = load_history_chain(
         layout,
@@ -231,13 +241,14 @@ async fn repack_and_prune(
         Ok::<_, crab_metadata::error::MetadataError>(())
     }
     .await;
-    let root = end_gc(
+    let released = end_gc(
         layout,
         replaced.as_ref().unwrap_or(&fenced).clone(),
         &fence_id,
     )
-    .await
-    .unwrap();
+    .await;
+    sweep.release().await.unwrap();
+    let root = released.unwrap();
     replaced.unwrap();
     cleanup.unwrap();
     let chain = load_history_chain(
