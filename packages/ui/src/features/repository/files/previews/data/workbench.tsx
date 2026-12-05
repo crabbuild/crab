@@ -24,9 +24,11 @@ import { useEffect, useId, useMemo, useRef, useState } from "react";
 import {
   ColumnsIcon,
   DownloadIcon,
+  GraphIcon,
   HistoryIcon,
   PlayIcon,
   StopIcon,
+  TableIcon,
 } from "@primer/octicons-react";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { DataTable } from "./explorer";
@@ -757,7 +759,7 @@ export function DataWorkbench({
                   aria-pressed={view === "table"}
                   aria-checked={undefined}
                 >
-                  Table
+                  <TableIcon /> Table
                 </ToggleGroupItem>
                 <ToggleGroupItem
                   value="chart"
@@ -765,7 +767,7 @@ export function DataWorkbench({
                   aria-pressed={view === "chart"}
                   aria-checked={undefined}
                 >
-                  Chart
+                  <GraphIcon /> Chart
                 </ToggleGroupItem>
               </ToggleGroup>
             )}
