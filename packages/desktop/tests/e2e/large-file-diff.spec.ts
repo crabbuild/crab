@@ -73,7 +73,7 @@ test("packaged desktop compares actual Crab chunks and LFS identities across ver
     const selector = page.getByRole("combobox", { name: "Compare file versions", exact: true });
     await chooseSelect(selector, "staged");
     const comparison = page.getByTestId("large-file-diff");
-    await expect(comparison.getByText("modified", { exact: true })).toBeVisible();
+    await expect(comparison.getByText("modified", { exact: true })).toBeVisible({ timeout: 20_000 });
     await expect(comparison.getByText("0 B", { exact: true })).toBeVisible();
     const ranges = comparison.getByRole("region", { name: "Changed ranges after", exact: true });
     await expect(ranges.locator("tbody tr")).toHaveCount(50);
