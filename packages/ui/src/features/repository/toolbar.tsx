@@ -11,6 +11,7 @@ import {
   FileAddedIcon,
   GitBranchIcon,
   PlusIcon,
+  SyncIcon,
   SearchIcon,
   TagIcon,
   UploadIcon,
@@ -19,7 +20,7 @@ import { navigate, type Refs, type Repository } from "@/lib/api";
 import { CloneMenu } from "@/features/git-access";
 import { RevisionPicker } from "./refs/picker";
 import { Link } from "@/components/navigation/link";
-import { useRef } from "react";
+import { useRef, type MouseEventHandler } from "react";
 
 export function RepositoryRefControls({
   repo,
@@ -115,13 +116,13 @@ export function RepositoryToolbar({
   path?: string;
   kind?: string;
   onRefresh: () => void;
-  onBrowse?: () => void;
+  onBrowse?: MouseEventHandler<HTMLButtonElement>;
   onCreateBranch?: (name: string) => Promise<void>;
   onCreateFile?: () => void;
   onUploadFiles?: () => void;
 }) {
   return (
-    <div className="toolbar">
+    <div className="toolbar repository-toolbar">
       <RepositoryRefControls
         repo={repo}
         refs={refs}
@@ -151,11 +152,19 @@ export function RepositoryToolbar({
             onUploadFiles={onUploadFiles}
           />
         )}
-        <Button variant="outline" onClick={onRefresh}>
-          Refresh
+        <Button
+          variant="outline"
+          className="repository-refresh"
+          aria-label="Refresh"
+          onClick={onRefresh}
+        >
+          <SyncIcon />
+          <span>Refresh</span>
         </Button>
         {view === "code" && (
-          <CloneMenu repo={repo} revision={archiveRevision} />
+          <div className="repository-clone-action">
+            <CloneMenu repo={repo} revision={archiveRevision} />
+          </div>
         )}
       </div>
     </div>
@@ -185,8 +194,12 @@ function AddFileMenu({
             <PlusIcon data-icon="inline-start" />
           </Button>
         ) : (
-          <Button variant="outline">
-            Add file
+          <Button
+            variant="outline"
+            className="add-file-menu"
+            aria-label="Add file"
+          >
+            <span>Add file</span>
             <PlusIcon data-icon="inline-end" />
           </Button>
         )}

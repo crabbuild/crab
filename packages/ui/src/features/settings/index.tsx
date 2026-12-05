@@ -11,6 +11,7 @@ import {
   KeyRoundIcon,
   UsersRoundIcon,
   AtSignIcon,
+  ChevronDownIcon,
 } from "lucide-react";
 import {
   SettingsNav,
@@ -18,7 +19,7 @@ import {
 } from "@/components/navigation/settings-nav";
 import { Link } from "@/components/navigation/link";
 import type { OrganizationView, Session } from "@/lib/contracts";
-import type { Refs, Repository } from "@/lib/api";
+import { navigate, type Refs, type Repository } from "@/lib/api";
 import { repoHref } from "@/lib/repository-route";
 import { DeployTokens } from "./deploy-tokens";
 import { GeneralSettings } from "./general";
@@ -128,29 +129,45 @@ export function Settings({
   ] satisfies (Omit<SettingsNavGroup<Section>["items"][number], "href"> & {
     show: boolean | undefined;
   })[];
-  const navigation: SettingsNavGroup<Section>[] = [
-    {
-      items: items
-        .filter((item) => item.show)
-        .map(({ id, label, Icon }) => ({
-          id,
-          label,
-          Icon,
-          href: repoHref(repo, {
-            view: "settings",
-            section: id === "general" ? undefined : id,
-          }),
-        })),
-    },
-  ];
+  const sections = items
+    .filter((item) => item.show)
+    .map(({ id, label, Icon }) => ({
+      id,
+      label,
+      Icon,
+      href: repoHref(repo, {
+        view: "settings",
+        section: id === "general" ? undefined : id,
+      }),
+    }));
+  const currentSection = sections.find((item) => item.id === section);
   return (
     <div className="settings-layout">
+      <label className="settings-section-picker">
+        <span className="sr-only">Repository settings section</span>
+        <select
+          value={currentSection?.href ?? ""}
+          onChange={(event) => navigate(event.currentTarget.value)}
+        >
+          {!currentSection && (
+            <option value="" disabled>
+              Choose a section
+            </option>
+          )}
+          {sections.map(({ id, label, href }) => (
+            <option key={id} value={href}>
+              {label}
+            </option>
+          ))}
+        </select>
+        <ChevronDownIcon aria-hidden="true" />
+      </label>
       <div className="settings-nav">
         <strong>Settings</strong>
         <SettingsNav
           label="Repository settings"
           active={section}
-          groups={navigation}
+          groups={[{ items: sections }]}
         />
       </div>
       {section === "security" ? (

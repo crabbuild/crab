@@ -16,7 +16,7 @@ import { RepositoryMarkdown } from "./markdown";
 import { enableCodeKeyboardScroll, type CodeThemes } from "@/lib/code-theme";
 import { File } from "@pierre/diffs/react";
 import { repoHref } from "@/lib/repository-route";
-import { useState } from "react";
+import { useState, type MouseEventHandler } from "react";
 import { useFileCommands } from "./commands";
 import { useFileDraft } from "./use-file-draft";
 
@@ -105,7 +105,10 @@ export function CreateFile({
   theme,
   codeThemes,
   onOpenTree,
-}: TextEditorProps & { directoryHex: string; onOpenTree?: () => void }) {
+}: TextEditorProps & {
+  directoryHex: string;
+  onOpenTree?: MouseEventHandler<HTMLButtonElement>;
+}) {
   const [commitOpen, setCommitOpen] = useState(false);
   const draft = useFileDraft(
     repo,

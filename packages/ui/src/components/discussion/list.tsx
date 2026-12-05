@@ -38,6 +38,7 @@ import {
   PopoverTrigger,
 } from "@/components/ui/popover";
 import { navigate, type Repository, type RepositoryLabel } from "@/lib/api";
+import { useMediaQuery } from "@/lib/media-query";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import {
   Tooltip,
@@ -115,6 +116,12 @@ export function discussionFilters(url: URL) {
 
 export type DiscussionDensity = "default" | "comfortable" | "compact";
 
+const densityOptions = [
+  { value: "comfortable", label: "Comfortable", Icon: Rows2Icon },
+  { value: "default", label: "Default", Icon: Rows3Icon },
+  { value: "compact", label: "Compact", Icon: Rows4Icon },
+] as const;
+
 export function DiscussionListControls({
   repo,
   url,
@@ -123,6 +130,7 @@ export function DiscussionListControls({
   loading,
   density,
   onDensityChange,
+  withSelectAll,
   selecting,
   href,
 }: {
@@ -136,10 +144,12 @@ export function DiscussionListControls({
   loading: boolean;
   density: DiscussionDensity;
   onDensityChange: (density: DiscussionDensity) => void;
+  withSelectAll: boolean;
   selecting: boolean;
   href: (filters: Record<string, string | undefined>) => string;
 }) {
   const filters = discussionFilters(url);
+  const showDensity = useMediaQuery("(min-width: 768px)");
   const [sortOpen, setSortOpen] = useState(false);
   const toolbar = useRef<HTMLDivElement>(null);
   const [layout, setLayout] = useState<"full" | "overflow" | "compact">("full");
@@ -150,8 +160,11 @@ export function DiscussionListControls({
     const update = () => {
       const width = element.clientWidth;
       if (!width) return;
+      // The tablet density group adds three touch targets and a gap.
+      const iconRowWidth =
+        344 + (withSelectAll ? 36 : 0) + (showDensity ? 140 : 0);
       setLayout(
-        width < 320
+        width < iconRowWidth
           ? "compact"
           : width < (view === "pulls" ? 932 : 872)
             ? "overflow"
@@ -162,7 +175,7 @@ export function DiscussionListControls({
     observer.observe(element);
     update();
     return () => observer.disconnect();
-  }, [view]);
+  }, [view, withSelectAll, showDensity]);
   const navigation = data?.navigation;
   const lock = data?.lock_filter;
   const [supportsConversationFilter, setSupportsConversationFilter] =
@@ -218,66 +231,66 @@ export function DiscussionListControls({
     </>
   );
   return (
-    <div ref={toolbar} className="issues-filters flex-wrap" inert={selecting}>
-      <div className="discussion-counts gap-3">
-        {!data ? (
-          <span role="status" className="text-sm text-muted-foreground">
-            {loading ? "Loading results…" : "Results unavailable"}
-          </span>
-        ) : navigation?.kind === "state" ? (
-          <nav
-            aria-label={
-              view === "issues" ? "Issue state" : "Pull request state"
-            }
-          >
-            <ButtonGroup className="discussion-segments">
-              {(["open", "closed"] as const).map((state) => {
-                const query = navigation[state];
-                const label = (
-                  <>
-                    {state === "open" ? "Open" : "Closed"}{" "}
-                    <span className="discussion-state-count">
-                      {new Intl.NumberFormat().format(data.counts[state])}
-                    </span>
-                  </>
-                );
-                return query === null ? (
-                  <Button
-                    key={state}
-                    variant="ghost"
-                    size="sm"
-                    disabled
-                    title="Shorten this search to change its state filter"
-                  >
-                    {label}
-                  </Button>
-                ) : (
-                  <Button asChild variant="ghost" size="sm" key={state}>
-                    <Link
-                      aria-current={
-                        navigation.selected === state ? "page" : undefined
-                      }
-                      href={href({ ...filters, q: query })}
+    <div className="issues-filters" inert={selecting}>
+      <div ref={toolbar} className="discussion-filter-row">
+        <div className="discussion-counts">
+          {!data ? (
+            <span role="status" className="text-sm text-muted-foreground">
+              {loading ? "Loading results…" : "Results unavailable"}
+            </span>
+          ) : navigation?.kind === "state" ? (
+            <nav
+              aria-label={
+                view === "issues" ? "Issue state" : "Pull request state"
+              }
+            >
+              <ButtonGroup className="discussion-segments">
+                {(["open", "closed"] as const).map((state) => {
+                  const query = navigation[state];
+                  const label = (
+                    <>
+                      {state === "open" ? "Open" : "Closed"}{" "}
+                      <span className="discussion-state-count">
+                        {new Intl.NumberFormat().format(data.counts[state])}
+                      </span>
+                    </>
+                  );
+                  return query === null ? (
+                    <Button
+                      key={state}
+                      variant="ghost"
+                      size="sm"
+                      disabled
+                      title="Shorten this search to change its state filter"
                     >
                       {label}
-                    </Link>
-                  </Button>
-                );
-              })}
-            </ButtonGroup>
-          </nav>
-        ) : (
-          <h3 className="m-0 text-sm font-medium">
-            {new Intl.NumberFormat().format(data.matching)}{" "}
-            {data.matching === 1 ? "result" : "results"}
-          </h3>
-        )}
-      </div>
-      <div className="discussion-toolbar-actions ml-auto flex min-w-0 max-w-full flex-wrap items-center gap-2">
+                    </Button>
+                  ) : (
+                    <Button asChild variant="ghost" size="sm" key={state}>
+                      <Link
+                        aria-current={
+                          navigation.selected === state ? "page" : undefined
+                        }
+                        href={href({ ...filters, q: query })}
+                      >
+                        {label}
+                      </Link>
+                    </Button>
+                  );
+                })}
+              </ButtonGroup>
+            </nav>
+          ) : (
+            <h3 className="m-0 text-sm font-medium">
+              {new Intl.NumberFormat().format(data.matching)}{" "}
+              {data.matching === 1 ? "result" : "results"}
+            </h3>
+          )}
+        </div>
         <div
           role="group"
           aria-label="Discussion filters"
-          className="flex max-w-full flex-wrap items-center gap-2"
+          className="discussion-toolbar-actions"
         >
           {layout !== "compact" && filterButton("authors")}
           {layout !== "compact" && filterButton("labels")}
@@ -413,48 +426,41 @@ export function DiscussionListControls({
             )}
           </DropdownMenu>
         </div>
-        <ToggleGroup
-          className="discussion-segments"
-          type="single"
-          size="sm"
-          spacing={0}
-          aria-label="List density"
-          value={density}
-          onValueChange={(value) => {
-            if (
-              value === "comfortable" ||
-              value === "default" ||
-              value === "compact"
-            )
-              onDensityChange(value);
-          }}
-        >
-          {(
-            [
-              { value: "comfortable", label: "Comfortable", Icon: Rows2Icon },
-              { value: "default", label: "Default", Icon: Rows3Icon },
-              { value: "compact", label: "Compact", Icon: Rows4Icon },
-            ] as const
-          ).map(({ value, label, Icon }) => (
-            <Tooltip key={value}>
-              <TooltipTrigger asChild>
-                {/* Tooltip and toggle each own data-state; keep the tooltip
-                      on its wrapper so it cannot replace the selected style. */}
-                <span className="inline-flex">
-                  <ToggleGroupItem value={value} aria-label={label}>
-                    <Icon />
-                  </ToggleGroupItem>
-                </span>
-              </TooltipTrigger>
-              <TooltipContent>{label}</TooltipContent>
-            </Tooltip>
-          ))}
-        </ToggleGroup>
+        {showDensity && (
+          <ToggleGroup
+            className="discussion-segments discussion-density"
+            type="single"
+            size="sm"
+            spacing={0}
+            aria-label="List density"
+            value={density}
+            onValueChange={(value) => {
+              const option = densityOptions.find(
+                (entry) => entry.value === value,
+              );
+              if (option) onDensityChange(option.value);
+            }}
+          >
+            {densityOptions.map(({ value, label, Icon }) => (
+              <Tooltip key={value}>
+                <TooltipTrigger asChild>
+                  {/* Keep tooltip state on the wrapper so it cannot replace the toggle state. */}
+                  <span className="inline-flex">
+                    <ToggleGroupItem value={value} aria-label={label}>
+                      <Icon />
+                    </ToggleGroupItem>
+                  </span>
+                </TooltipTrigger>
+                <TooltipContent>{label}</TooltipContent>
+              </Tooltip>
+            ))}
+          </ToggleGroup>
+        )}
       </div>
       {cannotChangeState && (
-        <span role="status" className="muted basis-full pb-2 text-xs">
+        <p role="status" className="muted mt-1 text-xs">
           Shorten this search to change its state filter.
-        </span>
+        </p>
       )}
       <span className="sr-only" aria-live="polite">
         Sorted by {sortLabel},{" "}

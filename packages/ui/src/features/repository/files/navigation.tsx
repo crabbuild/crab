@@ -1,6 +1,20 @@
 import { Button } from "@/components/ui/button";
+import {
+  Dialog,
+  DialogClose,
+  DialogContent,
+  DialogTitle,
+} from "@/components/ui/dialog";
 import { repoHref, revisionAddress } from "@/lib/repository-route";
-import { Fragment, useLayoutEffect, useRef, useState } from "react";
+import {
+  Fragment,
+  useLayoutEffect,
+  useRef,
+  useState,
+  type MouseEventHandler,
+  type ReactNode,
+  type RefObject,
+} from "react";
 
 import {
   ArrowUpIcon,
@@ -9,8 +23,15 @@ import {
   KebabHorizontalIcon,
   SearchIcon,
   SidebarExpandIcon,
+  XIcon,
 } from "@primer/octicons-react";
-import { navigate, displayHex, type Refs, type Repository } from "@/lib/api";
+import {
+  navigate,
+  displayHex,
+  parentHex,
+  type Refs,
+  type Repository,
+} from "@/lib/api";
 import { CloneMenu } from "@/features/git-access";
 import { RevisionPicker } from "../refs/picker";
 import { Link } from "@/components/navigation/link";
@@ -61,6 +82,21 @@ export function FileBreadcrumb({
   }));
   return (
     <div className="breadcrumb">
+      {path && (
+        <Button
+          asChild
+          variant="ghost"
+          size="icon"
+          className="file-parent-link"
+        >
+          <Link
+            href={repoHref(repo, { rev, path: parentHex(path) })}
+            aria-label="Go to parent folder"
+          >
+            <ArrowUpIcon />
+          </Link>
+        </Button>
+      )}
       <nav ref={trail} className="breadcrumb-path" aria-label="File path">
         <Link href={repoHref(repo, { rev })}>{repo.name}</Link>
         {path && (
@@ -107,6 +143,58 @@ export function FileBreadcrumb({
   );
 }
 
+export function FileTreePane({
+  compact,
+  open,
+  onOpenChange,
+  returnFocus,
+  children,
+}: {
+  compact: boolean;
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+  returnFocus: RefObject<HTMLElement | null>;
+  children: ReactNode;
+}) {
+  if (!compact)
+    return (
+      <aside id="repository-file-tree" className="tree-sidebar">
+        {children}
+      </aside>
+    );
+
+  return (
+    <Dialog open={open} onOpenChange={onOpenChange}>
+      <DialogContent
+        id="repository-file-tree"
+        className="mobile-file-tree"
+        showCloseButton={false}
+        // Radix's overlay scroll lock cannot see the tree's shadow DOM scrollport.
+        overlay={
+          <div aria-hidden="true" className="mobile-file-tree-backdrop" />
+        }
+        aria-describedby={undefined}
+        onCloseAutoFocus={(event) => {
+          const opener = returnFocus.current;
+          if (!opener?.isConnected) return;
+          event.preventDefault();
+          opener.focus({ preventScroll: true });
+        }}
+      >
+        <div className="mobile-file-tree-header">
+          <DialogTitle>Repository files</DialogTitle>
+          <DialogClose asChild>
+            <Button aria-label="Close file tree" size="icon" variant="ghost">
+              <XIcon />
+            </Button>
+          </DialogClose>
+        </div>
+        {children}
+      </DialogContent>
+    </Dialog>
+  );
+}
+
 export function FileNavigation({
   repo,
   refs,
@@ -129,8 +217,8 @@ export function FileNavigation({
   kind: string;
   view: string;
   treeOpen: boolean;
-  onOpenTree: () => void;
-  onSearch: () => void;
+  onOpenTree: MouseEventHandler<HTMLButtonElement>;
+  onSearch: MouseEventHandler<HTMLButtonElement>;
 }) {
   const navigation = useRef<HTMLDivElement>(null);
   useLayoutEffect(() => {
@@ -170,6 +258,7 @@ export function FileNavigation({
           <Button
             onClick={onOpenTree}
             aria-label="Open file tree"
+            aria-controls="repository-file-tree"
             aria-expanded={false}
             size="icon"
             variant="outline"

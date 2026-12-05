@@ -13,6 +13,7 @@ import { FileTypeIcon } from "./file-type-icon";
 import {
   displayHex,
   endpoint,
+  parentHex,
   useRequest,
   type Entry,
   type Page,
@@ -194,9 +195,7 @@ export function Directory({
                   </Button>
                 </div>
               )}
-              {items.length === 0 ? (
-                <div className="notice">This directory is empty.</div>
-              ) : (
+              {(path || items.length > 0) && (
                 <table className="file-table">
                   <thead>
                     <tr>
@@ -210,6 +209,29 @@ export function Directory({
                     </tr>
                   </thead>
                   <tbody>
+                    {path && (
+                      <tr>
+                        <td className="directory-name">
+                          <Link
+                            href={repoHref(repo, {
+                              rev: revision,
+                              path: parentHex(path),
+                            })}
+                            aria-label=".. (parent folder)"
+                          >
+                            <FileDirectoryFillIcon
+                              aria-hidden="true"
+                              className="folder-icon"
+                            />
+                            ..
+                          </Link>
+                        </td>
+                        <td className="directory-size" />
+                        <td className="directory-commit-cell" />
+                        <td className="directory-commit-date" />
+                        <td className="directory-download" />
+                      </tr>
+                    )}
                     {[...items]
                       .sort((left, right) =>
                         compareFileItems(
@@ -324,6 +346,9 @@ export function Directory({
                       ))}
                   </tbody>
                 </table>
+              )}
+              {items.length === 0 && (
+                <div className="notice">This directory is empty.</div>
               )}
               {(page.next || cursors.length > 1) && (
                 <div className="pagination">

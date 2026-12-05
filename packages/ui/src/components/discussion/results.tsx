@@ -100,6 +100,7 @@ export function DiscussionResults({
               loading={page.loading}
               density={density}
               onDensityChange={setDensity}
+              withSelectAll={Boolean(selection)}
               selecting={Boolean(bulk.selected.length || bulk.recovering)}
             />
             <BulkActions repo={repo} bulk={bulk} />

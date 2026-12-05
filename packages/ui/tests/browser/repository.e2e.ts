@@ -2021,12 +2021,14 @@ test("source stays beside the file tree across tablet widths and remains reachab
         .poll(() =>
           page.evaluate(() => {
             const tree = document
-              .querySelector(".tree-sidebar")!
-              .getBoundingClientRect();
+              .querySelector(".tree-sidebar")
+              ?.getBoundingClientRect();
             const main = document
               .querySelector(".code-main")!
               .getBoundingClientRect();
-            return main.left >= tree.right && main.right <= innerWidth;
+            return (
+              !!tree && main.left >= tree.right && main.right <= innerWidth
+            );
           }),
         )
         .toBe(true);
@@ -2050,6 +2052,118 @@ test("source stays beside the file tree across tablet widths and remains reachab
     )
     .toBe(785);
   await expectNoAccessibilityViolations(page);
+});
+
+test("scrolls a long file tree inside the sheet", async ({
+  browserName,
+  context,
+  page,
+}) => {
+  await page.route("**/api/repos/team/project/tree?*", (route) =>
+    route.fulfill({
+      json: {
+        items: Array.from({ length: 100 }, (_, index) => {
+          const path = `file-${index}.txt`;
+          return { path, path_hex: pathHex(path), kind: "Blob", oid };
+        }),
+        next: null,
+        commit: oid,
+        generation: 1,
+        directory_oid: oid,
+      },
+    }),
+  );
+  await page.setViewportSize({ width: 390, height: 700 });
+  await page.goto("/team/project/blob/main/README.md");
+  const openFiles = page.getByRole("button", { name: "Open file tree" });
+  await openFiles.click();
+  const sheet = page.getByRole("dialog", { name: "Repository files" });
+  const scrollport = sheet.locator("[data-file-tree-virtualized-scroll]");
+  await expect(
+    sheet.getByRole("treeitem", { name: "file-0.txt" }),
+  ).toBeInViewport();
+  const pageTop = await page.evaluate(() => window.scrollY);
+  const { x, y, height } = (await scrollport.boundingBox())!;
+  if (browserName === "chromium") {
+    const client = await context.newCDPSession(page);
+    await client.send("Emulation.setTouchEmulationEnabled", {
+      enabled: true,
+      maxTouchPoints: 1,
+    });
+    const startY = y + height - 30;
+    await client.send("Input.dispatchTouchEvent", {
+      type: "touchStart",
+      touchPoints: [{ x: x + 64, y: startY }],
+    });
+    for (let distance = 30; distance <= 240; distance += 30) {
+      await client.send("Input.dispatchTouchEvent", {
+        type: "touchMove",
+        touchPoints: [{ x: x + 64, y: startY - distance }],
+      });
+    }
+    await client.send("Input.dispatchTouchEvent", {
+      type: "touchEnd",
+      touchPoints: [],
+    });
+    await client.detach();
+  } else {
+    await page.mouse.move(x + 64, y + height / 2);
+    await page.mouse.wheel(0, 240);
+  }
+  await expect
+    .poll(() => scrollport.evaluate((node) => node.scrollTop))
+    .toBeGreaterThan(100);
+  await expect(
+    sheet.getByRole("button", { name: "Close file tree" }),
+  ).toBeInViewport();
+  expect(await page.evaluate(() => window.scrollY)).toBe(pageTop);
+  await page.mouse.click(32, 32);
+  await expect(sheet).toBeHidden();
+  await expect(openFiles).toBeFocused();
+});
+
+test.describe("phone code navigation", () => {
+  test.use({ hasTouch: true, isMobile: true });
+
+  test("keeps source visible and dismisses the file tree after navigation", async ({
+    page,
+  }) => {
+    await page.setViewportSize({ width: 320, height: 800 });
+    await page.goto("/team/project/blob/main/src/index.ts");
+    const openFiles = page.getByRole("button", { name: "Open file tree" });
+    const files = page.getByRole("dialog", { name: "Repository files" });
+    await expect(page.locator(".file-source-code")).toBeInViewport();
+    const breadcrumbs = page.getByRole("navigation", { name: "File path" });
+    const commit = page.locator(".file-viewer > .latest-commit");
+    await expect
+      .poll(async () => {
+        const path = (await breadcrumbs.boundingBox())!;
+        return (await commit.boundingBox())!.y - path.y - path.height;
+      })
+      .toBeGreaterThanOrEqual(8);
+    await expect(files).toHaveCount(0);
+    await openFiles.tap();
+    await expect(
+      files.getByRole("treeitem", { name: "README.md" }),
+    ).toBeVisible();
+    await page.keyboard.press("Escape");
+    await expect(files).toBeHidden();
+    await expect(openFiles).toBeFocused();
+    await page.getByRole("link", { name: "Go to parent folder" }).tap();
+    await expect(page).toHaveURL("/team/project/tree/main/src");
+    const parent = page.getByRole("link", { name: ".. (parent folder)" });
+    await expect(parent).toHaveAttribute("href", "/team/project/tree/main");
+    await parent.tap();
+    await expect(page).toHaveURL("/team/project/tree/main");
+    await expect(parent).toHaveCount(0);
+    await page.goBack();
+    await expect(parent).toBeVisible();
+    await openFiles.tap();
+    await files.getByRole("treeitem", { name: "README.md" }).tap();
+    await expect(page).toHaveURL("/team/project/blob/main/README.md");
+    await expect(files).toBeHidden();
+    await expectNoAccessibilityViolations(page);
+  });
 });
 
 test("Symbols grip stays at the viewport midpoint across file lengths and scrolling", async ({
@@ -3246,13 +3360,14 @@ test("a short file leaves the tree usable after reopening and resizing", async (
       .toBeLessThanOrEqual(1);
   }
   await page.setViewportSize({ width: 390, height: 844 });
-  await expect(sidebar.locator(".repository-tree")).toHaveCSS(
-    "height",
-    "300px",
-  );
-  await sidebar.getByRole("combobox", { name: "Go to file" }).fill("readme");
+  await expect(sidebar).toBeHidden();
+  await page.getByRole("button", { name: "Go to file" }).click();
+  const drawer = page.getByRole("dialog", { name: "Repository files" });
+  const search = drawer.getByRole("combobox", { name: "Go to file" });
+  await expect(search).toBeFocused();
+  await search.fill("readme");
   await expect(
-    sidebar.getByRole("option", { name: "README.md" }),
+    drawer.getByRole("option", { name: "README.md" }),
   ).toBeInViewport();
 });
 
@@ -3387,8 +3502,12 @@ test("file tree and content panes resize with pointer and keyboard controls", as
 
   await page.setViewportSize({ width: 600, height: 900 });
   await expect(separator).toBeHidden();
-  await expect(treePane).toBeVisible();
+  await expect(treePane).toBeHidden();
   await expect(contentPane).toBeVisible();
+  await page.getByRole("button", { name: "Open file tree" }).click();
+  await expect(
+    page.getByRole("dialog", { name: "Repository files" }),
+  ).toBeVisible();
   await expectNoAccessibilityViolations(page);
 });
 
@@ -4005,6 +4124,7 @@ test("mobile Code menu stays within the viewport and theme selection persists", 
   const codeButton = page.getByRole("button", { name: "Code", exact: true });
   const dialog = page.getByRole("dialog", { name: "Clone with HTTP" });
   for (const [width, theme] of [
+    [320, "light"],
     [360, "dark"],
     [390, "light"],
   ] as const) {
@@ -5142,11 +5262,12 @@ test("repository header places View forks to the right of Search code and stays 
     return route.fallback();
   });
 
-  for (const viewport of [
-    { width: 1280, height: 720 },
-    { width: 1024, height: 768 },
-    { width: 768, height: 900 },
-    { width: 390, height: 844 },
+  for (const { gutter, ...viewport } of [
+    { width: 1280, height: 720, gutter: "24px" },
+    { width: 1024, height: 768, gutter: "24px" },
+    { width: 768, height: 900, gutter: "16px" },
+    { width: 390, height: 844, gutter: "4px" },
+    { width: 320, height: 800, gutter: "4px" },
   ]) {
     await page.setViewportSize(viewport);
     if (viewport.width === 1280) {
@@ -5154,6 +5275,11 @@ test("repository header places View forks to the right of Search code and stays 
     }
 
     const header = page.locator(".repo-header");
+    await expect(header).toHaveCSS("padding-inline-start", gutter);
+    await expect(page.locator(".repo-overview")).toHaveCSS(
+      "padding-inline-start",
+      gutter,
+    );
     const nav = header.getByRole("navigation", { name: "Repository" });
     const watch = header.getByRole("button", { name: "Watch", exact: true });
     const searchCode = header.getByRole("link", {

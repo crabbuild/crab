@@ -3,6 +3,14 @@
 React application embedded by `crab-server`. GitHub repository layouts and
 interactions are the reference; Geist colors and typography define the theme.
 
+On phones, file pages show the selected branch and a parent-folder link above
+the source. Open **Repository files** to browse the scrollable tree or search
+by path. Subfolder listings start with **..** to go up one level.
+Issues and Pull Requests group saved navigation behind a disclosure. Repository
+Settings uses a section picker, and narrow Project tables show each item's
+labeled fields in a stacked row. Wider layouts keep the resizable file tree,
+discussion and Settings sidebars, and multi-column Project tables.
+
 Use **Manage filters** in Notifications to name a view and save its repository,
 organization, reason, notification type, and original author. Saved filters
 follow your account across sessions and use current repository access.
@@ -507,9 +515,11 @@ The Issues and Pull Requests search boxes highlight qualifiers, values, and
 Boolean operators as you type. Press `/` to focus search or use **Add filter**
 to browse available qualifiers without replacing the current query. Choose a
 qualifier to see matching values from the server. Use the arrow keys to move
-through suggestions and Enter or Tab to insert the highlighted choice. On
-narrow lists, **More filters** keeps the filter pickers available alongside
-sort and list density.
+through suggestions and Enter or Tab to insert the highlighted choice. The
+toolbar places **Open**, **Closed**, filters, and sort on one row. On narrow
+lists, open **More filters** for the additional pickers. Screens at least 768px
+wide show the list density switcher. Both lists use your saved density at any
+screen width.
 
 Use the primitive APIs directly: buttons contain icons with `data-icon`, inputs
 with addons use `InputGroup`, menus compose their groups/items, and forms use
