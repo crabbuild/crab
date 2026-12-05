@@ -4,7 +4,8 @@ React application embedded by `crab-server`. GitHub repository layouts and
 interactions are the reference; Geist colors and typography define the theme.
 
 On phones, file pages show the selected branch and a parent-folder link above
-the source. Open **Repository files** to browse the tree or search by path.
+the source. Open **Repository files** to browse the scrollable tree or search
+by path. Subfolder listings start with **..** to go up one level.
 Issues and Pull Requests group saved navigation behind a disclosure. Repository
 Settings uses a section picker, and narrow Project tables show each item's
 labeled fields in a stacked row. Wider layouts keep the resizable file tree,

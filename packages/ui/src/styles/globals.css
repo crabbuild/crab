@@ -6459,6 +6459,17 @@ body:has([data-discussion-filter]) {
   margin: --spacing(3) --spacing(2);
   color: var(--muted-foreground);
 }
+html:has(.mobile-file-tree[data-state="open"]) {
+  overflow: hidden;
+}
+.mobile-file-tree-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 50;
+  background: var(--overlay);
+  pointer-events: auto;
+  touch-action: none;
+}
 .mobile-file-tree {
   inset: auto 0 0;
   display: flex;
@@ -8401,6 +8412,9 @@ body:has([data-discussion-filter]) {
     grid-column: 1 / -1;
     grid-row: 2;
     border-block-end: 1px solid var(--border);
+  }
+  .file-viewer > .file-navigation + .latest-commit {
+    margin-top: --spacing(2);
   }
   .file-navigation .revision-picker-anchor {
     min-width: 0;

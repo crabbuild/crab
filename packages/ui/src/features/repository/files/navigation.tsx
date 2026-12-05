@@ -169,6 +169,10 @@ export function FileTreePane({
         id="repository-file-tree"
         className="mobile-file-tree"
         showCloseButton={false}
+        // Radix's overlay scroll lock cannot see the tree's shadow DOM scrollport.
+        overlay={
+          <div aria-hidden="true" className="mobile-file-tree-backdrop" />
+        }
         aria-describedby={undefined}
         onCloseAutoFocus={(event) => {
           const opener = returnFocus.current;
