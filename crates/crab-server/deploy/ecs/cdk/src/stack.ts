@@ -1,0 +1,324 @@
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import {
+  CfnOutput,
+  CfnParameter,
+  CustomResource,
+  Duration,
+  Names,
+  RemovalPolicy,
+  Stack,
+  type StackProps,
+  aws_certificatemanager as acm,
+  aws_cognito as cognito,
+  aws_ec2 as ec2,
+  aws_ecr as ecr,
+  aws_ecs as ecs,
+  aws_elasticloadbalancingv2 as elb,
+  aws_iam as iam,
+  aws_lambda as lambda,
+  aws_lambda_nodejs as nodejs,
+  aws_logs as logs,
+  aws_route53 as route53,
+  aws_route53_targets as targets,
+  aws_s3 as s3,
+  aws_secretsmanager as secretsmanager,
+  custom_resources as custom,
+} from "aws-cdk-lib";
+import { Construct } from "constructs";
+
+interface CrabServerStackProps extends StackProps {
+  hostname: string;
+  image: string;
+  hostedZoneId?: string;
+  hostedZoneName?: string;
+  certificateArn?: string;
+}
+
+const repositoryPrefix = "repositories";
+const proxyPort = 8080;
+const scratch = "/var/lib/crab/server";
+
+export class CrabServerStack extends Stack {
+  constructor(scope: Construct, id: string, props: CrabServerStackProps) {
+    super(scope, id, props);
+
+    const { hostname, image, hostedZoneId, hostedZoneName, certificateArn } = props;
+    if (!/^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(hostname)) {
+      throw new Error("Set -c hostname to the lowercase public DNS name of Crab.");
+    }
+    if (!/^[a-z0-9./:_-]+@sha256:[0-9a-f]{64}$/.test(image)) {
+      throw new Error("Set -c image to a Linux amd64 Crab server image pinned by SHA-256 digest.");
+    }
+    if (Boolean(hostedZoneId) !== Boolean(hostedZoneName)) {
+      throw new Error("Provide hostedZoneId and hostedZoneName together.");
+    }
+    const zoneName = hostedZoneName?.replace(/\.$/, "");
+    if (zoneName && hostname !== zoneName && !hostname.endsWith(`.${zoneName}`)) {
+      throw new Error("The Crab hostname must belong to the supplied hosted zone.");
+    }
+    const zone = hostedZoneId && zoneName
+      ? route53.HostedZone.fromHostedZoneAttributes(this, "HostedZone", { hostedZoneId, zoneName })
+      : undefined;
+    if (!zone && !certificateArn) {
+      throw new Error("For external DNS, supply an issued ACM certificateArn in the deployment region.");
+    }
+    if (certificateArn && !/^arn:[a-z0-9-]+:acm:[a-z0-9-]+:\d{12}:certificate\/[0-9a-f-]+$/.test(certificateArn)) {
+      throw new Error("certificateArn must be an ACM certificate ARN.");
+    }
+
+    const publicUrl = `https://${hostname}`;
+    const firstUserEmail = new CfnParameter(this, "FirstUserEmail", {
+      type: "String",
+      noEcho: true,
+      allowedPattern: "[^\\s@]+@[^\\s@]+\\.[^\\s@]+",
+      description: "Email address of the first Crab user. This address receives password recovery mail when requested.",
+    });
+    const bucket = new s3.Bucket(this, "Repositories", {
+      blockPublicAccess: s3.BlockPublicAccess.BLOCK_ALL,
+      enforceSSL: true,
+      versioned: true,
+      encryption: s3.BucketEncryption.S3_MANAGED,
+      objectOwnership: s3.ObjectOwnership.BUCKET_OWNER_ENFORCED,
+      removalPolicy: RemovalPolicy.RETAIN,
+      lifecycleRules: [{
+        prefix: `${repositoryPrefix}/`,
+        abortIncompleteMultipartUploadAfter: Duration.days(1),
+        noncurrentVersionExpiration: Duration.days(90),
+      }],
+    });
+    bucket.policy?.applyRemovalPolicy(RemovalPolicy.RETAIN);
+    const userPool = new cognito.UserPool(this, "Users", {
+      featurePlan: cognito.FeaturePlan.LITE,
+      selfSignUpEnabled: false,
+      signInAliases: { email: true },
+      autoVerify: { email: true },
+      signInCaseSensitive: false,
+      accountRecovery: cognito.AccountRecovery.EMAIL_ONLY,
+      passwordPolicy: { minLength: 14 },
+      deletionProtection: true,
+      removalPolicy: RemovalPolicy.RETAIN,
+    });
+    const client = userPool.addClient("Crab", {
+      generateSecret: false,
+      preventUserExistenceErrors: true,
+      authFlows: { userSrp: true },
+      supportedIdentityProviders: [cognito.UserPoolClientIdentityProvider.COGNITO],
+      oAuth: {
+        flows: { authorizationCodeGrant: true },
+        scopes: [cognito.OAuthScope.OPENID, cognito.OAuthScope.PROFILE, cognito.OAuthScope.EMAIL],
+        callbackUrls: [`${publicUrl}/auth/callback`],
+        logoutUrls: [`${publicUrl}/`],
+      },
+    });
+    const domain = userPool.addDomain("Login", {
+      cognitoDomain: {
+        domainPrefix: `crab-${this.account}-${this.region}-${Names.uniqueId(userPool).slice(-8).toLowerCase()}`,
+      },
+      managedLoginVersion: cognito.ManagedLoginVersion.CLASSIC_HOSTED_UI,
+    });
+
+    const state = new secretsmanager.Secret(this, "State", {
+      removalPolicy: RemovalPolicy.RETAIN,
+      generateSecretString: {
+        secretStringTemplate: JSON.stringify({ storageInitialized: "false" }),
+        generateStringKey: "stateKey",
+        passwordLength: 64,
+        excludePunctuation: true,
+      },
+    });
+    const initialize = new nodejs.NodejsFunction(this, "Initialize", {
+      runtime: lambda.Runtime.NODEJS_22_X,
+      entry: join(__dirname, "initialize.ts"),
+      handler: "handler",
+      timeout: Duration.seconds(60),
+      bundling: { externalModules: [] },
+      logGroup: new logs.LogGroup(this, "InitializeLogs", {
+        retention: logs.RetentionDays.TWO_WEEKS,
+        removalPolicy: RemovalPolicy.DESTROY,
+      }),
+    });
+    initialize.addToRolePolicy(new iam.PolicyStatement({
+      actions: ["secretsmanager:GetSecretValue", "secretsmanager:PutSecretValue"],
+      resources: [state.secretArn],
+    }));
+    userPool.grant(initialize, "cognito-idp:AdminGetUser", "cognito-idp:AdminCreateUser", "cognito-idp:AdminSetUserPassword");
+    const provider = new custom.Provider(this, "Initializer", {
+      onEventHandler: initialize,
+      frameworkLambdaLoggingLevel: lambda.ApplicationLogLevel.ERROR,
+      logGroup: new logs.LogGroup(this, "InitializerLogs", {
+        retention: logs.RetentionDays.TWO_WEEKS,
+        removalPolicy: RemovalPolicy.DESTROY,
+      }),
+    });
+    const material = new CustomResource(this, "InitializePeerIdentity", {
+      serviceToken: provider.serviceToken,
+      properties: { Operation: "peer", SecretArn: state.secretArn },
+    });
+
+    const vpc = new ec2.Vpc(this, "Network", {
+      maxAzs: 2,
+      natGateways: 0,
+      subnetConfiguration: [{ name: "Public", subnetType: ec2.SubnetType.PUBLIC, cidrMask: 24 }],
+    });
+    vpc.addGatewayEndpoint("S3", { service: ec2.GatewayVpcEndpointAwsService.S3 });
+    const cluster = new ecs.Cluster(this, "Cluster", { vpc });
+    const task = new ecs.FargateTaskDefinition(this, "Task", {
+      cpu: 1024,
+      memoryLimitMiB: 3072,
+      ephemeralStorageGiB: 50,
+      runtimePlatform: { cpuArchitecture: ecs.CpuArchitecture.X86_64, operatingSystemFamily: ecs.OperatingSystemFamily.LINUX },
+    });
+    task.addToTaskRolePolicy(new iam.PolicyStatement({
+      actions: ["s3:GetBucketLocation"],
+      resources: [bucket.bucketArn],
+    }));
+    task.addToTaskRolePolicy(new iam.PolicyStatement({
+      actions: ["s3:ListBucket"],
+      resources: [bucket.bucketArn],
+      conditions: { StringLike: { "s3:prefix": [repositoryPrefix, `${repositoryPrefix}/*`] } },
+    }));
+    task.addToTaskRolePolicy(new iam.PolicyStatement({
+      actions: ["s3:GetObject", "s3:PutObject", "s3:DeleteObject", "s3:AbortMultipartUpload"],
+      resources: [bucket.arnForObjects(`${repositoryPrefix}/*`)],
+    }));
+    const privateEcr = /^(\d{12})\.dkr\.ecr\.([a-z0-9-]+)\.amazonaws\.com(?:\.cn)?\/(.+)@(sha256:[0-9a-f]{64})$/.exec(image);
+    let containerImage: ecs.ContainerImage = ecs.ContainerImage.fromRegistry(image);
+    if (privateEcr) {
+      const [, account, region, repository, digest] = privateEcr;
+      if (account !== this.account || region !== this.region) {
+        throw new Error("Use a private ECR image in the deployment account and region.");
+      }
+      containerImage = ecs.ContainerImage.fromEcrRepository(
+        ecr.Repository.fromRepositoryName(this, "ImageRepository", repository),
+        digest,
+      );
+    }
+    const container = task.addContainer("Crab", {
+      image: containerImage,
+      user: "10001:10001",
+      entryPoint: ["/bin/bash", "-c"],
+      command: [readFileSync(join(__dirname, "start-crab.sh"), "utf8")],
+      environment: {
+        AWS_REGION: this.region,
+        AWS_EC2_METADATA_DISABLED: "true",
+        CRAB_SERVER_CONFIG: `listen = "127.0.0.1:8788"
+management_listen = "127.0.0.1:8789"
+
+[storage]
+url = "s3://${bucket.bucketName}/${repositoryPrefix}"
+region = "${this.region}"
+
+[cells]
+data_dir = "/var/lib/crab/cells"
+local_disk_limit_bytes = 34359738368
+peer_advertise = "https://localhost:8789"
+peer_certificate = "${scratch}/peer.crt"
+peer_private_key = "${scratch}/peer.key"
+peer_ca = "${scratch}/peer-ca.crt"
+durability = "object"
+
+[auth]
+issuer = "${userPool.userPoolProviderUrl}"
+client_id = "${client.userPoolClientId}"
+public_url = "${publicUrl}"
+state_key_file = "${scratch}/state-key"
+`,
+      },
+      secrets: {
+        CRAB_STATE_KEY: ecs.Secret.fromSecretsManager(state, "stateKey"),
+        CRAB_PEER_CA: ecs.Secret.fromSecretsManager(state, "peerCa"),
+        CRAB_PEER_CERTIFICATE: ecs.Secret.fromSecretsManager(state, "peerCertificate"),
+        CRAB_PEER_PRIVATE_KEY: ecs.Secret.fromSecretsManager(state, "peerPrivateKey"),
+        CRAB_STORAGE_INITIALIZED: ecs.Secret.fromSecretsManager(state, "storageInitialized"),
+      },
+      logging: ecs.LogDrivers.awsLogs({
+        streamPrefix: "crab",
+        logGroup: new logs.LogGroup(this, "ServerLogs", {
+          retention: logs.RetentionDays.TWO_WEEKS,
+          removalPolicy: RemovalPolicy.DESTROY,
+        }),
+      }),
+      healthCheck: {
+        command: ["CMD", "/usr/local/bin/crab-server", "--config", `${scratch}/server.toml`, "healthcheck"],
+        startPeriod: Duration.seconds(120),
+      },
+      stopTimeout: Duration.seconds(120),
+    });
+    container.addPortMappings({ containerPort: proxyPort });
+
+    const albGroup = new ec2.SecurityGroup(this, "LoadBalancerSecurity", { vpc, allowAllOutbound: false, disableInlineRules: true });
+    const taskGroup = new ec2.SecurityGroup(this, "TaskSecurity", { vpc, disableInlineRules: true });
+    albGroup.addIngressRule(ec2.Peer.anyIpv4(), ec2.Port.tcp(443));
+    albGroup.addEgressRule(taskGroup, ec2.Port.tcp(proxyPort));
+    taskGroup.addIngressRule(albGroup, ec2.Port.tcp(proxyPort));
+    const alb = new elb.ApplicationLoadBalancer(this, "LoadBalancer", {
+      vpc,
+      internetFacing: true,
+      securityGroup: albGroup,
+      dropInvalidHeaderFields: true,
+      preserveHostHeader: true,
+      idleTimeout: Duration.minutes(10),
+    });
+    const certificate = certificateArn
+      ? acm.Certificate.fromCertificateArn(this, "Certificate", certificateArn)
+      : new acm.Certificate(this, "Certificate", { domainName: hostname, validation: acm.CertificateValidation.fromDns(zone) });
+    const https = alb.addListener("Https", {
+      port: 443,
+      protocol: elb.ApplicationProtocol.HTTPS,
+      sslPolicy: elb.SslPolicy.RECOMMENDED_TLS,
+      certificates: [certificate],
+      open: false,
+      defaultAction: elb.ListenerAction.fixedResponse(404),
+    });
+    const service = new ecs.FargateService(this, "Service", {
+      cluster,
+      taskDefinition: task,
+      desiredCount: 1,
+      // The singleton advertises one logical peer address. Replacement tasks must run serially.
+      minHealthyPercent: 0,
+      maxHealthyPercent: 100,
+      circuitBreaker: { rollback: true },
+      assignPublicIp: true,
+      vpcSubnets: { subnetType: ec2.SubnetType.PUBLIC },
+      securityGroups: [taskGroup],
+      healthCheckGracePeriod: Duration.minutes(3),
+      enableExecuteCommand: true,
+    });
+    service.node.addDependency(material);
+    https.addTargets("Crab", {
+      port: proxyPort,
+      protocol: elb.ApplicationProtocol.HTTP,
+      priority: 10,
+      conditions: [elb.ListenerCondition.hostHeaders([hostname])],
+      targets: [service.loadBalancerTarget({ containerName: container.containerName, containerPort: proxyPort })],
+      healthCheck: { path: "/livez" },
+      deregistrationDelay: Duration.seconds(120),
+    });
+    const ready = new CustomResource(this, "FinalizeBootstrap", {
+      serviceToken: provider.serviceToken,
+      properties: {
+        Operation: "finalize",
+        SecretArn: state.secretArn,
+        UserPoolId: userPool.userPoolId,
+        FirstUserEmail: firstUserEmail.valueAsString,
+      },
+    });
+    // ALB health proves the initial private preparation finished before the first user can sign in.
+    ready.node.addDependency(service, client, domain);
+
+    if (zone) {
+      new route53.ARecord(this, "Host", {
+        zone,
+        recordName: `${hostname}.`,
+        target: route53.RecordTarget.fromAlias(new targets.LoadBalancerTarget(alb)),
+      });
+    }
+    new CfnOutput(this, "Url", { value: publicUrl });
+    new CfnOutput(this, "LoadBalancerDnsName", { value: alb.loadBalancerDnsName });
+    new CfnOutput(this, "RepositoryBucket", { value: bucket.bucketName });
+    new CfnOutput(this, "UserPoolId", { value: userPool.userPoolId });
+    new CfnOutput(this, "ClusterName", { value: cluster.clusterName });
+    new CfnOutput(this, "ServiceName", { value: service.serviceName });
+  }
+}

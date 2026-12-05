@@ -23,7 +23,7 @@ flowchart LR
 | EKS | `helm/crab-server` | EKS Pod Identity association | Recommended team profile; live qualification required |
 | GKE | `helm/crab-server` | GKE Workload Identity Federation | Recommended team profile; live qualification required |
 | AKS | `helm/crab-server` | AKS Workload ID | Recommended team profile; live qualification required |
-| ECS/Fargate | `ecs/task-definition.example.json` | ECS task role | Evaluation profile; replacement grace is too short |
+| ECS/Fargate | [AWS CDK](ecs/cdk/README.md), `ecs/task-definition.example.json` | ECS task role | Evaluation profile; replacement grace is too short |
 | Cloudflare Containers / R2 | `cloudflare/` | Bucket-scoped S3 credentials behind Cloudflare Access | Single-operator evaluation; native release gates apply |
 
 The Kubernetes chart generates configuration from typed values, runs three or more replicas,
