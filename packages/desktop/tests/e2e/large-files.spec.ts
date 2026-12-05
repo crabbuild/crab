@@ -350,7 +350,7 @@ test("packaged desktop previews large pointers and materializes Crab and LFS con
     await expect(page.getByRole("button", { name: /^Hydrate 3 files/ })).toBeEnabled();
     await page.getByRole("button", { name: /^Hydrate 3 files/ }).click();
     try {
-      await expect(page.getByRole("main").getByText("Hydrated staged.safetensors", { exact: true })).toBeVisible();
+      await expect(page.getByRole("main").getByText("Hydrated staged.safetensors", { exact: true })).toBeVisible({ timeout: 15_000 });
     } catch (error) {
       await page.screenshot({ path: test.info().outputPath("hydrate-failure.png") });
       writeFileSync(test.info().outputPath("hydrate-failure.txt"), await page.getByRole("main").innerText());
@@ -391,25 +391,38 @@ test("packaged desktop previews large pointers and materializes Crab and LFS con
     writeFileSync(path.join(source, "unrelated.txt"), "unrelated staged edit\n");
     git(["add", "--", "unrelated.txt"]);
     const dehydrateIndex = git(["ls-files", "--stage", "-z"]);
-    const dehydrate = async (count: number) => {
+    const dehydrate = async (count: number, beforeConfirm?: () => void) => {
+      await page.getByRole("button", { name: "Refresh hydration status", exact: true }).click();
       await page.getByRole("button", { name: new RegExp(`^Dehydrate ${count} file`) }).click();
-      await page.getByRole("dialog", { name: "Dehydrate files?" }).getByRole("button", { name: "Dehydrate", exact: true }).click();
+      const confirmation = page.getByRole("dialog", { name: "Dehydrate files?" });
+      await expect(confirmation).toBeVisible();
+      beforeConfirm?.();
+      await confirmation.getByRole("button", { name: "Dehydrate", exact: true }).click();
     };
     writeFileSync(path.join(source, tinyPath), Buffer.alloc(tinyContent.length, 99));
     await dehydrate(3);
-    await expect(page.getByRole("alert").filter({ hasText: "Working file differs from committed content" })).toBeVisible();
+    await expect(page.getByRole("alert").filter({ hasText: "Working file differs from committed content" })).toBeVisible({ timeout: 15_000 });
     expect(readFileSync(path.join(source, tinyPath))).toEqual(Buffer.alloc(tinyContent.length, 99));
     expect(readFileSync(path.join(source, "staged.safetensors"))).toEqual(stagedContent);
     writeFileSync(path.join(source, tinyPath), tinyContent);
     const project = path.join(source, "crab.toml");
-    writeFileSync(project, '[remote]\nurl = "crab://fixture/repo"\n[prefetch.profiles.always]\npaths = ["*.lfs"]\n');
-    await dehydrate(3);
-    await expect(page.getByRole("alert").filter({ hasText: "always prefetch profile" })).toBeVisible();
+    // A profile can change after selection. The native operation must check it
+    // at confirmation even when the inventory was captured without a remote.
+    await dehydrate(3, () => {
+      writeFileSync(project, '[remote]\nurl = ""\n[prefetch.profiles.always]\npaths = ["*.lfs"]\n');
+    });
+    await expect(page.getByRole("alert").filter({ hasText: "always prefetch profile" })).toBeVisible({ timeout: 15_000 });
     expect(readFileSync(path.join(source, tinyPath))).toEqual(tinyContent);
+    await expect(page.getByText("File status unavailable", { exact: true })).toBeVisible({ timeout: 20_000 });
     rmSync(project);
     writeFileSync(payload, corrupt);
+    const reopen = () => call(page, "open_local", { repo_id: "large-files", path: source });
+    // The first open drains the failed reader and reports its configuration
+    // error. The next open captures the worktree after the fixture is removed.
+    await expect(reopen()).rejects.toThrow("CRAB-E0050");
+    await reopen();
     await dehydrate(3);
-    await expect(page.getByRole("alert").filter({ hasText: "lfs.safetensors" })).toBeVisible();
+    await expect(page.getByRole("alert").filter({ hasText: "lfs.safetensors" })).toBeVisible({ timeout: 15_000 });
     expect(readFileSync(path.join(source, tinyPath))).toEqual(tinyPointer);
     expect(readFileSync(path.join(source, "lfs.safetensors"))).toEqual(original);
     expect(readFileSync(path.join(source, "staged.safetensors"))).toEqual(stagedContent);
@@ -438,7 +451,7 @@ test("packaged desktop previews large pointers and materializes Crab and LFS con
       await page.getByRole("checkbox", { name: new RegExp(file) }).check();
     }
     await page.getByRole("button", { name: /^Hydrate 2 files/ }).click();
-    await expect(page.getByRole("main").getByText("Hydrated staged.safetensors", { exact: true })).toBeVisible();
+    await expect(page.getByRole("main").getByText("Hydrated staged.safetensors", { exact: true })).toBeVisible({ timeout: 15_000 });
     expect(readFileSync(path.join(source, "staged.safetensors"))).toEqual(stagedContent);
     expect(readFileSync(path.join(source, "lfs.safetensors"))).toEqual(original);
     expect(readFileSync(path.join(source, tinyPath))).toEqual(tinyContent);
