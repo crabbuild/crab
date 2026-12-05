@@ -1,7 +1,7 @@
 import { test, expect, _electron as electron } from "@playwright/test";
 import { execFileSync, spawn } from "node:child_process";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
-import { existsSync, chmodSync, mkdtempSync, mkdirSync, writeFileSync, readFileSync, renameSync, rmSync } from "node:fs";
+import { existsSync, chmodSync, mkdtempSync, mkdirSync, writeFileSync, readFileSync, renameSync, rmSync, utimesSync } from "node:fs";
 import * as path from "node:path";
 import { tmpdir } from "node:os";
 import { answerConfirmation, call, packagedExecutable } from "./packaged-app";
@@ -59,7 +59,17 @@ test("whole-file restoration protects literal selections, staging and pending ed
   for (const file of files) writeFileSync(path.join(source, file), staged);
   git(["add", "--", ...files]);
   const index = git(["ls-files", "--stage", "-z"]);
-  for (const file of files) writeFileSync(path.join(source, file), dirty);
+  const editTrackedFiles = () => {
+    // The staged and dirty fixtures have the same size. Give the edits a
+    // distinct mtime so Git detects them even on coarse filesystem clocks.
+    const modified = new Date(Date.now() - 2_000);
+    for (const file of files) {
+      const target = path.join(source, file);
+      writeFileSync(target, dirty);
+      utimesSync(target, modified, modified);
+    }
+  };
+  editTrackedFiles();
   writeFileSync(path.join(source, "untracked.bin"), dirty);
   const application = await electron.launch({ executablePath: packagedExecutable(), args: [`--user-data-dir=${path.join(root, "profile")}`], env: Object.fromEntries(Object.entries(env).filter((entry): entry is [string, string] => typeof entry[1] === "string")) });
   try {
@@ -93,7 +103,7 @@ test("whole-file restoration protects literal selections, staging and pending ed
     expect(git(["ls-files", "--stage", "-z"])).toEqual(index);
     await expect(page.getByText("Index vs HEAD", { exact: true })).toBeVisible();
     await expect(page.getByRole("button", { name: "Discard entire file change", exact: true })).toBeDisabled();
-    for (const file of files) writeFileSync(path.join(source, file), dirty);
+    editTrackedFiles();
     await page.getByRole("radiogroup", { name: "View mode", exact: true }).locator("..").getByRole("button", { name: "Refresh", exact: true }).click();
     for (const file of files.slice(0, 2)) await row(file).click({ modifiers: [process.platform === "darwin" ? "Meta" : "Control"] });
     await page.getByRole("button", { name: "Discard selected files", exact: true }).click();
