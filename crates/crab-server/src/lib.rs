@@ -52,17 +52,10 @@ pub fn cell_capacity(config: &Config) -> Result<Vec<u8>> {
 
 /// Initializes the empty application Cell for one newly cataloged repository.
 pub async fn initialize_repository_cell(config: &Config, repository: uuid::Uuid) -> Result<()> {
-    config.validate()?;
-    let catalog = catalog::CatalogStore::from_config(config)?;
-    cells::prepare_repository(
-        config,
-        &catalog,
-        repository,
-        catalog::RepositoryApplicationState::EmptyCellPending,
-    )
-    .await?;
-    catalog.mark_cell_ready(repository).await?;
-    Ok(())
+    catalog::CatalogStore::with_config(config, async |catalog| {
+        catalog.initialize_repository(repository).await
+    })
+    .await
 }
 
 /// Startup and server lifecycle errors with their original sources retained.

@@ -79,9 +79,11 @@ pub(super) async fn probe_storage_contract(
 ///
 /// Returns the original configuration, storage, catalog, or coordination error.
 pub async fn probe_storage(config: &Config) -> Result<()> {
-    let catalog = CatalogStore::from_config(config)?;
-    catalog.load().await?;
-    probe_storage_contract(&catalog, &transfer_admission(&catalog)).await
+    CatalogStore::with_config(config, async |catalog| {
+        catalog.load().await?;
+        probe_storage_contract(&catalog, &transfer_admission(&catalog)).await
+    })
+    .await
 }
 
 #[cfg(test)]

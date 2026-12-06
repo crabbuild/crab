@@ -1,9 +1,14 @@
 #![cfg(unix)]
 
+use std::sync::{
+    Arc,
+    atomic::{AtomicUsize, Ordering},
+};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 mod automation;
+mod catalog_routes;
 mod credential_recovery;
 mod deploy_audit;
 mod file_recovery;
@@ -28,7 +33,11 @@ struct Host {
     stop: CancellationToken,
     work: tokio_util::task::TaskTracker,
     management: tokio::task::JoinHandle<std::io::Result<()>>,
-    _public: tokio::net::TcpListener,
+    public: Option<tokio::task::JoinHandle<std::io::Result<()>>>,
+    _reserved_public: Option<tokio::net::TcpListener>,
+    origin: String,
+    server: Option<Arc<super::Server>>,
+    owner_requests: Arc<AtomicUsize>,
 }
 
 impl Host {
@@ -38,6 +47,17 @@ impl Host {
         files: &crate::tests::tls::IdentityFiles,
         buckets: (Bucket, Bucket),
         durability: crate::CellDurabilityMode,
+    ) -> Self {
+        Self::start_with_catalog(directory, name, files, buckets, durability, None).await
+    }
+
+    async fn start_with_catalog(
+        directory: &std::path::Path,
+        name: &str,
+        files: &crate::tests::tls::IdentityFiles,
+        buckets: (Bucket, Bucket),
+        durability: crate::CellDurabilityMode,
+        root: Option<crate::storage_root::StorageRoot>,
     ) -> Self {
         let public = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let management = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -74,12 +94,6 @@ impl Host {
         let peers =
             crate::peer::incoming(internal.local_addr().unwrap(), work.clone(), stop.clone())
                 .unwrap();
-        let stopped = stop.clone();
-        let management = tokio::spawn(async move {
-            axum::serve(tls.listener(management), peers)
-                .with_graceful_shutdown(stopped.cancelled_owned())
-                .await
-        });
         let budget = crate::server::capacity::CellRuntimeBudget::from_resources(
             crate::resources::local_resources(directory, config.cells.local_disk_limit_bytes)
                 .unwrap(),
@@ -94,17 +108,73 @@ impl Host {
             transport.stream_http.clone(),
             budget,
             buckets,
-            crate::cells::application::compiled().unwrap(),
+            None,
         )
         .await
         .unwrap();
+        let origin = format!("http://{}", public.local_addr().unwrap());
+        let owner_requests = Arc::new(AtomicUsize::new(0));
+        let mut peers = peers;
+        let (server, public, reserved) = if let Some(root) = root {
+            let catalog = crate::catalog::CatalogStore::with_cells(root, cells.client.clone());
+            let (document, _) = catalog.load().await.unwrap();
+            let repositories = crate::repository::catalog::materialize(&catalog, document)
+                .await
+                .unwrap();
+            let mut server = super::Server::for_test(
+                repositories.into(),
+                super::storage::transfer_admission(&catalog),
+            );
+            server.catalog = Some(catalog);
+            server.cells = Some(cells.client.clone());
+            server.catalog_healthy.store(true, Ordering::Release);
+            server.owner_routing = Some(super::http::owner::Routing::new(
+                cells.owner.clone(),
+                transport.stream_http.clone(),
+            ));
+            let server = Arc::new(server);
+            let app = super::http::router(server.clone());
+            let received = owner_requests.clone();
+            let dispatch = super::http::owner::router(app.clone(), None).route_layer(
+                axum::middleware::from_fn(move |request, next: axum::middleware::Next| {
+                    let received = received.clone();
+                    async move {
+                        received.fetch_add(1, Ordering::Relaxed);
+                        next.run(request).await
+                    }
+                }),
+            );
+            peers = peers.merge(dispatch);
+            let stopped = stop.clone();
+            let public = tokio::spawn(async move {
+                axum::serve(public, app)
+                    .with_graceful_shutdown(stopped.cancelled_owned())
+                    .await
+            });
+            (Some(server), Some(public), None)
+        } else {
+            (None, None, Some(public))
+        };
+        let stopped = stop.clone();
+        let management = tokio::spawn(async move {
+            axum::serve(
+                tls.listener(management),
+                peers.into_make_service_with_connect_info::<crate::peer::tls::PeerTlsIdentity>(),
+            )
+            .with_graceful_shutdown(stopped.cancelled_owned())
+            .await
+        });
         Self {
             cells,
             transport,
             stop,
             work,
             management,
-            _public: public,
+            public,
+            _reserved_public: reserved,
+            origin,
+            server,
+            owner_requests,
         }
     }
 
@@ -115,6 +185,9 @@ impl Host {
         crate::cells::runtime::finish_shutdown(NodeOutcome::Stopped(report)).unwrap();
         self.stop.cancel();
         self.management.await.unwrap().unwrap();
+        if let Some(public) = self.public {
+            public.await.unwrap().unwrap();
+        }
         self.work.close();
         self.work.wait().await;
         self.transport.shutdown().await.unwrap();
@@ -131,6 +204,77 @@ async fn cellar_routes_repository_commands_over_mutual_tls_and_restores_after_ow
         crate::CellDurabilityMode::Object,
     )
     .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn catalog_route_reservation_survives_remote_dispatch_and_owner_handoff() {
+    use crate::cells::{Address, catalog};
+
+    let local = tempfile::tempdir().unwrap();
+    let bucket = Bucket::open_dev(&local.path().join("objects.sqlite")).unwrap();
+    let buckets = (bucket.clone(), bucket);
+    let files = crate::tests::tls::IdentityFiles::generate();
+    let durability = crate::CellDurabilityMode::Object;
+    let first = Host::start(
+        local.path(),
+        "catalog-owner",
+        &files,
+        buckets.clone(),
+        durability,
+    )
+    .await;
+    let name = catalog::RouteName::new("team", "project").unwrap();
+    let address = Address::Catalog(catalog::Query::Route(name.clone()).partition().unwrap());
+    first.cells.client.initialize(address).await.unwrap();
+
+    let second = Host::start(local.path(), "catalog-peer", &files, buckets, durability).await;
+    let now = crate::cells::unix_now_ms().unwrap();
+    let identity = MutationIdentity {
+        request_id: Uuid::now_v7(),
+        issued_at_ms: now,
+        expires_at_ms: now + 60_000,
+    };
+    let repository = Uuid::now_v7();
+    let operation = Uuid::now_v7();
+    let reservation = || catalog::Change::Reserve {
+        name: name.clone(),
+        repository,
+        operation,
+        expected_generation: 0,
+    };
+    let committed = second
+        .cells
+        .client
+        .command::<catalog::Apply>(address, identity, reservation())
+        .await
+        .unwrap();
+    let catalog::Outcome::Reserved(binding) = committed.output else {
+        panic!("remote catalog reservation failed");
+    };
+
+    first.stop(ShutdownMode::Handoff).await;
+    let replay = second
+        .cells
+        .client
+        .command::<catalog::Apply>(address, identity, reservation())
+        .await
+        .unwrap();
+    assert_eq!(replay, committed);
+    assert_eq!(
+        second
+            .cells
+            .client
+            .query::<catalog::Get>(address, Some(replay.receipt), catalog::Query::Route(name))
+            .await
+            .unwrap()
+            .output,
+        catalog::Observation::Route(catalog::RouteSlot {
+            generation: 1,
+            pending: Some(binding),
+            active: None
+        }),
+    );
+    second.stop(ShutdownMode::Preserve).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]

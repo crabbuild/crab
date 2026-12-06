@@ -52,18 +52,23 @@ transaction. The native SDK supplies the current owner and its output gate.
 Read receipts bind repository identity and application revision. Serving never
 creates missing application schema.
 
+[How Crab Server models repositories in Cellar](cellar-architecture.md) maps the
+catalog, Git storage, and Cell classes, then traces issue creation and transfer.
+
 ## Ownership
 
-Object storage is the repository authority. Runtime caches and temporary files are disposable.
-
-New collaboration data needs a versioned storage and concurrency contract under the repository prefix. It must not reuse Git object, metadata, or lock namespaces.
+Git data and the server catalog live in Crab's object-store namespaces. Native
+collaboration state uses Cellar's SQLite/LTX persistence under `.crab/cellar/`.
+Discussion attachments and release asset bytes use dedicated paths under the
+repository prefix. Preserve the node's local durability state through a restart
+as described in [the Cellar lifecycle contract](../CELLAR.md#fleet-lifecycle).
 
 The service account needs object reads plus conditional writes and deletes for:
 
 - Repository metadata, manifests, refs, packs, visibility, and locator state
 - Ref-journal transactions, prepared heads, and cleanup
 - Per-ref, namespace, generation-owner, and GC coordination keys
-- The complete `app/v1` application namespace
+- Cellar's `.crab/cellar/` namespace and the repository's attachment and release asset prefixes
 - LFS objects, lock records, and multipart lifecycle
 - The server catalog and shared OIDC/session/Git-token namespace
 
@@ -158,10 +163,11 @@ Example JSON body, subject to the server's authentication and mutation checks:
 ```
 
 Issue and PR create bodies optionally accept `metadata` with `label_ids`,
-`assignee_ids` (stable actor UUIDs), and `milestone` (number or null). Setting any
-initial metadata requires triage access. The targets must be available when the
-native creation runs; selected metadata and milestone progress commit atomically
-with the discussion at version one.
+`assignee_ids` (stable actor UUIDs), and `milestone` (number or null). Triage access
+allows initial metadata selection. Issue creation can also use a signed template
+grant for its exact default labels and assignees. The native operation checks
+that the selected targets are available. Metadata and milestone progress commit
+atomically with the discussion at version one.
 
 Generate a fresh submission ID for a new issue. If the response is lost, retry
 with the same ID and entire original payload, including metadata: the reservation
@@ -169,10 +175,10 @@ preserves the issue number. Reusing that ID with different content or another
 author is a conflict. A replay returns the current record and preserves later
 metadata edits.
 
-The Cell command commits and publishes before the handler loads label and
-assignee presentation data. A lost or failed HTTP response therefore does not
-prove that the write failed. Retry with the same submission ID and payload; a
-new ID represents a new mutation. Unknown Cell outcomes remain distinguishable
+The Cell command commits and crosses Cellar's configured durability gate before
+the handler loads label and assignee presentation data. A lost or failed HTTP
+response leaves the outcome uncertain. Retry with the same submission ID and
+payload. A new ID represents a new mutation. Unknown Cell outcomes remain distinguishable
 from unavailable routing and contract failures in the HTTP error mapping.
 
 ## Admission ownership

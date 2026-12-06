@@ -24,34 +24,37 @@ pub(super) async fn run(config: &Config, input_file: &Path, operation: Operation
             "Import recovery input exceeds 16 KiB",
         ));
     }
-    let catalog = CatalogStore::from_config(config)?;
-    let cancel = CancellationToken::new();
-    #[cfg(unix)]
-    let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
-    #[cfg(unix)]
-    let termination = terminate.recv();
-    #[cfg(not(unix))]
-    let termination = std::future::pending::<()>();
-    let shutdown = async {
-        tokio::select! { signal = tokio::signal::ctrl_c() => signal, _ = termination => Ok(()) }
-    };
-    let operation = async {
-        match operation {
-            Operation::Inspect => {
-                let input: InspectImportRecovery = serde_json::from_slice(&body)?;
-                Ok(serde_json::to_value(
-                    catalog.inspect_import_recovery(input, &cancel).await?,
-                )?)
+    let value = CatalogStore::with_config(config, async move |catalog| {
+        let cancel = CancellationToken::new();
+        #[cfg(unix)]
+        let mut terminate =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+        #[cfg(unix)]
+        let termination = terminate.recv();
+        #[cfg(not(unix))]
+        let termination = std::future::pending::<()>();
+        let shutdown = async {
+            tokio::select! { signal = tokio::signal::ctrl_c() => signal, _ = termination => Ok(()) }
+        };
+        let operation = async {
+            match operation {
+                Operation::Inspect => {
+                    let input: InspectImportRecovery = serde_json::from_slice(&body)?;
+                    Ok(serde_json::to_value(
+                        catalog.inspect_import_recovery(input, &cancel).await?,
+                    )?)
+                }
+                Operation::Abandon => {
+                    let input: AbandonUnpublishedImport = serde_json::from_slice(&body)?;
+                    Ok(serde_json::to_value(
+                        catalog.abandon_unpublished_import(input, &cancel).await?,
+                    )?)
+                }
             }
-            Operation::Abandon => {
-                let input: AbandonUnpublishedImport = serde_json::from_slice(&body)?;
-                Ok(serde_json::to_value(
-                    catalog.abandon_unpublished_import(input, &cancel).await?,
-                )?)
-            }
-        }
-    };
-    let value = drain_on_shutdown(operation, &cancel, shutdown).await?;
+        };
+        drain_on_shutdown(operation, &cancel, shutdown).await
+    })
+    .await?;
     println!("{}", serde_json::to_string_pretty(&value)?);
     Ok(())
 }

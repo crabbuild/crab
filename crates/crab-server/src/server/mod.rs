@@ -59,6 +59,7 @@ pub(crate) struct Server {
     pub(crate) repositories: RepositorySet,
     pub(crate) runtime: Arc<RemoteGitRuntime>,
     pub(crate) cells: Option<Arc<crate::cells::CellClient>>,
+    owner_routing: Option<http::owner::Routing>,
     native_services: Option<Arc<dyn NativeDomain>>,
     graceful_shutdown: AtomicBool,
     #[cfg(test)]
@@ -87,7 +88,6 @@ pub(crate) struct Server {
     pub(crate) email: Option<email::Sender>,
     pub(crate) git_import: Option<git_import::ImportContext>,
     pub(crate) catalog: Option<CatalogStore>,
-    repository_setup: Option<Arc<Config>>,
     pub(crate) catalog_healthy: AtomicBool,
     pub(crate) node_healthy: AtomicBool,
     pub(crate) cell_capacity: CellCapacityReport,
@@ -111,6 +111,7 @@ impl Server {
             repositories,
             runtime: Arc::new(runtime),
             cells: None,
+            owner_routing: None,
             native_services: None,
             graceful_shutdown: AtomicBool::new(false),
             cell_test_runtime: None,
@@ -136,7 +137,6 @@ impl Server {
             email: None,
             git_import: None,
             catalog: None,
-            repository_setup: None,
             catalog_healthy: AtomicBool::new(false),
             node_healthy: AtomicBool::new(false),
             cell_capacity: capacity::for_test(),
@@ -172,21 +172,13 @@ impl Server {
         id: Uuid,
         pending: crate::catalog::RepositoryApplicationState,
     ) -> Result<()> {
-        #[cfg(test)]
-        if self.cell_test_runtime.is_some() {
-            if catalog.needs_cell_initialization(id, pending).await? {
-                self.cells()
-                    .ok_or(crate::cells::Error::Unavailable)?
-                    .initialize(id)
-                    .await?;
-            }
-            return Ok(());
+        if catalog.needs_cell_initialization(id, pending).await? {
+            self.cells()
+                .ok_or(crate::cells::Error::Unavailable)?
+                .initialize(id)
+                .await?;
         }
-        let config = self
-            .repository_setup
-            .as_deref()
-            .ok_or(crate::Error::Config("Repository setup is unavailable"))?;
-        crate::cells::prepare_repository(config, catalog, id, pending).await
+        Ok(())
     }
 
     pub(crate) async fn install_catalog(
@@ -314,17 +306,14 @@ fn lfs_read_cache(
 pub async fn serve(config: Config) -> Result<()> {
     config.validate()?;
     let s3_gateway = config.s3_gateway()?;
-    let catalog = CatalogStore::from_config(&config)?;
-    catalog.flush_membership_audit().await?;
-    let (document, _) = catalog.load().await?;
-    let repositories = crate::repository::catalog::materialize(&catalog, document).await?;
+    let root = crate::storage_root::StorageRoot::build(&config.storage)?;
     let auth =
         match config.auth.clone() {
-            Some(config) => Some(Authentication::new(config, catalog.root()).map_err(
-                |source| crate::Error::Identity {
+            Some(config) => Some(Authentication::new(config, &root).map_err(|source| {
+                crate::Error::Identity {
                     source: Box::new(source),
-                },
-            )?),
+                }
+            })?),
             None => None,
         };
     let email = config
@@ -449,6 +438,28 @@ pub async fn serve(config: Config) -> Result<()> {
             return Err(error.into());
         }
     };
+    let catalog = CatalogStore::with_cells(root, started.client.clone());
+    let repositories = async {
+        catalog.flush_membership_audit().await?;
+        let (document, _) = catalog.load().await?;
+        crate::repository::catalog::materialize(&catalog, document).await
+    }
+    .await;
+    let repositories = match repositories {
+        Ok(repositories) => repositories,
+        Err(error) => {
+            let stopped = started
+                .node
+                .shutdown(cellar::sdk::ShutdownMode::Preserve)
+                .await
+                .map_err(crate::cells::Error::sdk)
+                .and_then(crate::cells::runtime::finish_shutdown);
+            let transport_result = transport.shutdown().await;
+            stopped?;
+            transport_result?;
+            return Err(error);
+        }
+    };
     let mut node = started.node;
     let cancellation = CancellationToken::new();
     #[cfg(feature = "provider-cdn")]
@@ -464,6 +475,10 @@ pub async fn serve(config: Config) -> Result<()> {
         repositories: repositories.into(),
         runtime: runtime.clone(),
         cells: Some(started.client.clone()),
+        owner_routing: Some(http::owner::Routing::new(
+            started.owner,
+            transport.stream_http.clone(),
+        )),
         native_services: Some(node.services()),
         graceful_shutdown: AtomicBool::new(false),
         shutdown_mode: tokio::sync::watch::channel(cellar::sdk::ShutdownMode::Preserve).0,
@@ -493,14 +508,19 @@ pub async fn serve(config: Config) -> Result<()> {
         email,
         git_import: Some(git_import::ImportContext::new(&config, public_address)),
         catalog: Some(catalog),
-        repository_setup: Some(Arc::new(config.clone())),
         catalog_healthy: AtomicBool::new(true),
         node_healthy: AtomicBool::new(false),
         cell_capacity: capacity,
         metrics,
         security_audit_scan: Default::default(),
     });
-    let management = management::router(server.clone(), incoming);
+    let public_app = http::router(server.clone());
+    let s3_app = server
+        .s3
+        .as_ref()
+        .map(|_| crate::s3::router(server.clone()));
+    let management = management::router(server.clone(), incoming)
+        .merge(http::owner::router(public_app.clone(), s3_app));
     let stopped = management_shutdown.clone();
     let mut management_task = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
         axum::serve(
@@ -523,7 +543,6 @@ pub async fn serve(config: Config) -> Result<()> {
     let mut s3_ended = false;
     let mut background = tokio::task::JoinSet::new();
     let stop = cancellation.clone();
-    let public_app = http::router(server.clone());
     let public = async move {
         axum::serve(listener, public_app)
             .with_graceful_shutdown(stop.cancelled_owned())

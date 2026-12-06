@@ -1,0 +1,82 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 755" role="img" aria-labelledby="title description">
+  <title id="title">One repository, three storage responsibilities</title>
+  <desc id="description">Browser, API, and Git clients enter Crab Server. Crab resolves repository identity and grants from the catalog, and composes applicable organization authority. The Git path uses the catalog prefix. Typed application calls enter embedded Cellar, which routes to Repository, Organization, or Directory Cells. Cellar uses a per-Cell SQLite database and LTX log and publishes durable state to object storage. Other nodes communicate over private mutual TLS.</desc>
+  <defs>
+    <style>
+      text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
+      .title { fill: #f8fafc; font-size: 27px; font-weight: 700; }
+      .subtitle { fill: #b5c3d6; font-size: 16px; }
+      .name { fill: #f8fafc; font-size: 17px; font-weight: 700; }
+      .detail { fill: #d0daea; font-size: 15px; }
+      .edge { fill: #d0daea; font-size: 15px; font-weight: 500; }
+      .region { font-size: 13px; font-weight: 700; letter-spacing: 1.3px; }
+      .note { fill: #d0daea; font-size: 15px; }
+      .code { fill: #d0daea; font-family: ui-monospace, "SF Mono", Consolas, monospace; font-size: 14px; }
+    </style>
+    <pattern id="grid" width="40" height="40" patternUnits="userSpaceOnUse">
+      <path d="M40 0H0V40" fill="none" stroke="#1a2940" stroke-width=".6"/>
+    </pattern>
+    <marker id="cyan" markerWidth="9" markerHeight="7" refX="8" refY="3.5" orient="auto"><path d="M0 0 9 3.5 0 7Z" fill="#22d3ee"/></marker>
+    <marker id="green" markerWidth="9" markerHeight="7" refX="8" refY="3.5" orient="auto"><path d="M0 0 9 3.5 0 7Z" fill="#34d399"/></marker>
+    <marker id="violet" markerWidth="9" markerHeight="7" refX="8" refY="3.5" orient="auto"><path d="M0 0 9 3.5 0 7Z" fill="#a78bfa"/></marker>
+    <marker id="amber" markerWidth="9" markerHeight="7" refX="8" refY="3.5" orient="auto"><path d="M0 0 9 3.5 0 7Z" fill="#fbbf24"/></marker>
+    <marker id="slate" markerWidth="9" markerHeight="7" refX="8" refY="3.5" orient="auto"><path d="M0 0 9 3.5 0 7Z" fill="#94a3b8"/></marker>
+    <marker id="blue" markerWidth="9" markerHeight="7" refX="8" refY="3.5" orient="auto"><path d="M0 0 9 3.5 0 7Z" fill="#60a5fa"/></marker>
+  </defs>
+  <rect x="0" y="0" width="1200" height="755" rx="18" fill="#0f172a"/>
+  <rect x="0" y="0" width="1200" height="755" rx="18" fill="url(#grid)"/>
+  <text x="36" y="48" class="title" text-anchor="start">One repository, three storage responsibilities</text>
+  <text x="36" y="75" class="subtitle" text-anchor="start">The catalog resolves the public name. Its repository UUID selects the collaboration Cell.</text>
+  <rect x="306" y="319" width="854" height="316" rx="12" fill="#101d32" stroke="#34d399" stroke-width="1.4" stroke-dasharray="7 5"/>
+  <text x="735" y="346" class="region" text-anchor="start" fill="#34d399">CELLAR 0.1.2  /  EMBEDDED IN CRAB SERVER</text>
+  <path d="M258 162 H322" fill="none" stroke="#22d3ee" stroke-width="1.6" marker-end="url(#cyan)"/>
+  <path d="M630 151 H735" fill="none" stroke="#fbbf24" stroke-width="1.6" marker-end="url(#amber)"/>
+  <path d="M630 184 H675 V261 H735" fill="none" stroke="#fbbf24" stroke-width="1.6" marker-end="url(#amber)"/>
+  <text x="699" y="251" class="edge" text-anchor="middle">prefix</text>
+  <path d="M479 206 V369" fill="none" stroke="#34d399" stroke-width="1.6" marker-end="url(#green)"/>
+  <text x="494" y="282" class="edge" text-anchor="start">typed Cell request</text>
+  <path d="M258 410 H322" fill="none" stroke="#34d399" stroke-width="1.6" marker-end="url(#green)"/>
+  <path d="M630 413 H684 V397 H735" fill="none" stroke="#a78bfa" stroke-width="1.6" marker-end="url(#violet)"/>
+  <path d="M684 413 V489 H735" fill="none" stroke="#a78bfa" stroke-width="1.6" marker-end="url(#violet)"/>
+  <path d="M684 489 V581 H735" fill="none" stroke="#a78bfa" stroke-width="1.6" marker-end="url(#violet)"/>
+  <path d="M479 456 V526" fill="none" stroke="#a78bfa" stroke-width="1.6" marker-end="url(#violet)"/>
+  <path d="M479 602 V660" fill="none" stroke="#fbbf24" stroke-width="1.6" marker-end="url(#amber)"/>
+  <rect x="36" y="116" width="222" height="90" rx="10" fill="#102c3b" stroke="#22d3ee" stroke-width="1.4"/>
+  <text x="54" y="156" class="name" text-anchor="start">Clients</text>
+  <text x="54" y="177" class="detail" text-anchor="start">Browser, HTTP API, Git</text>
+  <rect x="322" y="116" width="308" height="90" rx="10" fill="#102e2e" stroke="#34d399" stroke-width="1.4"/>
+  <text x="340" y="146" class="name" text-anchor="start">Crab Server</text>
+  <text x="340" y="167" class="detail" text-anchor="start">HTTP admission and authorization</text>
+  <text x="340" y="188" class="detail" text-anchor="start">Catalog, Git, and application handlers</text>
+  <rect x="735" y="116" width="425" height="90" rx="10" fill="#332b27" stroke="#fbbf24" stroke-width="1.4"/>
+  <text x="753" y="146" class="name" text-anchor="start">Crab catalog in object storage</text>
+  <text x="753" y="167" class="detail" text-anchor="start">owner/name → UUID, prefix, access policy</text>
+  <text x="753" y="188" class="code" text-anchor="start">.crab/http-server/v1/catalog.json</text>
+  <rect x="735" y="227" width="425" height="69" rx="10" fill="#332b27" stroke="#fbbf24" stroke-width="1.4"/>
+  <text x="753" y="257" class="name" text-anchor="start">Git data at repository prefix</text>
+  <text x="753" y="278" class="detail" text-anchor="start">Refs, packs, Git metadata, and LFS content</text>
+  <rect x="36" y="372" width="222" height="76" rx="10" fill="#1b293d" stroke="#94a3b8" stroke-width="1.4"/>
+  <text x="54" y="405" class="name" text-anchor="start">Other Crab nodes</text>
+  <text x="54" y="426" class="detail" text-anchor="start">Private mTLS peer traffic</text>
+  <rect x="322" y="369" width="308" height="87" rx="10" fill="#102e2e" stroke="#34d399" stroke-width="1.4"/>
+  <text x="340" y="397" class="name" text-anchor="start">Cellar node</text>
+  <text x="340" y="418" class="detail" text-anchor="start">Route to the leased owner</text>
+  <text x="340" y="439" class="detail" text-anchor="start">Activate or recover the Cell</text>
+  <rect x="735" y="360" width="402" height="74" rx="10" fill="#222445" stroke="#a78bfa" stroke-width="1.4"/>
+  <text x="753" y="392" class="name" text-anchor="start">Repository Cell  /  repository UUID</text>
+  <text x="753" y="413" class="detail" text-anchor="start">Issues, PRs, reviews, checks, releases</text>
+  <rect x="735" y="452" width="402" height="74" rx="10" fill="#222445" stroke="#a78bfa" stroke-width="1.4"/>
+  <text x="753" y="484" class="name" text-anchor="start">Organization Cell  /  organization UUID</text>
+  <text x="753" y="505" class="detail" text-anchor="start">Members, teams, policy, shared projects</text>
+  <rect x="735" y="544" width="402" height="74" rx="10" fill="#222445" stroke="#a78bfa" stroke-width="1.4"/>
+  <text x="753" y="576" class="name" text-anchor="start">Directory Cell  /  singleton</text>
+  <text x="753" y="597" class="detail" text-anchor="start">Accounts, public profiles, private inboxes</text>
+  <rect x="322" y="526" width="308" height="76" rx="10" fill="#222445" stroke="#a78bfa" stroke-width="1.4"/>
+  <text x="340" y="559" class="name" text-anchor="start">Local SQLite and LTX</text>
+  <text x="340" y="580" class="detail" text-anchor="start">One database per Cell</text>
+  <rect x="322" y="660" width="451" height="67" rx="10" fill="#332b27" stroke="#fbbf24" stroke-width="1.4"/>
+  <text x="340" y="689" class="name" text-anchor="start">Cellar data in object storage</text>
+  <text x="340" y="710" class="code" text-anchor="start">storage.url/.crab/cellar/</text>
+  <text x="804" y="687" class="note" text-anchor="start">Catalog grants combine with current</text>
+  <text x="804" y="709" class="note" text-anchor="start">Organization membership and team state.</text>
+</svg>

@@ -1,0 +1,76 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 649" role="img" aria-labelledby="title description">
+  <title id="title">Inside one Repository Cell</title>
+  <desc id="description">This selected entity model shows issue and pull request records within one Repository Cell. Issue comments reference issues by SQL foreign key, and PR reviews and threads have their own pull-local relationships. Typed documents can refer to either discussion using kind and number. Label definitions, project items, the derived discussion index, commit checks, and release metadata share the Cell&#x27;s native transaction boundary.</desc>
+  <defs>
+    <style>
+      text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
+      .title { fill: #f8fafc; font-size: 27px; font-weight: 700; }
+      .subtitle { fill: #b5c3d6; font-size: 16px; }
+      .name { fill: #f8fafc; font-size: 17px; font-weight: 700; }
+      .detail { fill: #d0daea; font-size: 15px; }
+      .edge { fill: #d0daea; font-size: 15px; font-weight: 500; }
+      .region { font-size: 13px; font-weight: 700; letter-spacing: 1.3px; }
+      .note { fill: #d0daea; font-size: 15px; }
+      .code { fill: #d0daea; font-family: ui-monospace, "SF Mono", Consolas, monospace; font-size: 14px; }
+    </style>
+    <pattern id="grid" width="40" height="40" patternUnits="userSpaceOnUse">
+      <path d="M40 0H0V40" fill="none" stroke="#1a2940" stroke-width=".6"/>
+    </pattern>
+    <marker id="cyan" markerWidth="9" markerHeight="7" refX="8" refY="3.5" orient="auto"><path d="M0 0 9 3.5 0 7Z" fill="#22d3ee"/></marker>
+    <marker id="green" markerWidth="9" markerHeight="7" refX="8" refY="3.5" orient="auto"><path d="M0 0 9 3.5 0 7Z" fill="#34d399"/></marker>
+    <marker id="violet" markerWidth="9" markerHeight="7" refX="8" refY="3.5" orient="auto"><path d="M0 0 9 3.5 0 7Z" fill="#a78bfa"/></marker>
+    <marker id="amber" markerWidth="9" markerHeight="7" refX="8" refY="3.5" orient="auto"><path d="M0 0 9 3.5 0 7Z" fill="#fbbf24"/></marker>
+    <marker id="slate" markerWidth="9" markerHeight="7" refX="8" refY="3.5" orient="auto"><path d="M0 0 9 3.5 0 7Z" fill="#94a3b8"/></marker>
+    <marker id="blue" markerWidth="9" markerHeight="7" refX="8" refY="3.5" orient="auto"><path d="M0 0 9 3.5 0 7Z" fill="#60a5fa"/></marker>
+  </defs>
+  <rect x="0" y="0" width="1200" height="649" rx="18" fill="#0f172a"/>
+  <rect x="0" y="0" width="1200" height="649" rx="18" fill="url(#grid)"/>
+  <text x="36" y="48" class="title" text-anchor="start">Inside one Repository Cell</text>
+  <text x="36" y="75" class="subtitle" text-anchor="start">The catalog UUID identifies the Cell. Issue and pull numbers are local to their own sequences.</text>
+  <rect x="36" y="108" width="1128" height="505" rx="12" fill="#101d32" stroke="#a78bfa" stroke-width="1.4" stroke-dasharray="7 5"/>
+  <text x="58" y="135" class="region" text-anchor="start" fill="#a78bfa">REPOSITORY CELL  /  ONE SQLITE DATABASE</text>
+  <path d="M216 241 V303" fill="none" stroke="#a78bfa" stroke-width="1.6" marker-end="url(#violet)"/>
+  <text x="229" y="276" class="edge" text-anchor="start">1 to many · SQL FK</text>
+  <path d="M984 241 V303" fill="none" stroke="#a78bfa" stroke-width="1.6" marker-end="url(#violet)"/>
+  <text x="997" y="276" class="edge" text-anchor="start">1 to many</text>
+  <path d="M449 198 H377" fill="none" stroke="#34d399" stroke-width="1.6" stroke-dasharray="7 5" marker-end="url(#green)"/>
+  <path d="M751 198 H823" fill="none" stroke="#34d399" stroke-width="1.6" stroke-dasharray="7 5" marker-end="url(#green)"/>
+  <rect x="55" y="152" width="322" height="89" rx="10" fill="#222445" stroke="#a78bfa" stroke-width="1.4"/>
+  <text x="73" y="181" class="name" text-anchor="start">Issue</text>
+  <text x="73" y="202" class="code" text-anchor="start">repository_issues</text>
+  <text x="73" y="223" class="detail" text-anchor="start">PK number · body · state · version</text>
+  <rect x="449" y="152" width="302" height="89" rx="10" fill="#102e2e" stroke="#34d399" stroke-width="1.4"/>
+  <text x="600" y="181" class="name" text-anchor="middle">Typed discussion reference</text>
+  <text x="600" y="202" class="code" text-anchor="middle">(kind, number)</text>
+  <text x="600" y="223" class="detail" text-anchor="middle">Used by reactions and activity</text>
+  <rect x="823" y="152" width="322" height="89" rx="10" fill="#222445" stroke="#a78bfa" stroke-width="1.4"/>
+  <text x="841" y="181" class="name" text-anchor="start">Pull request</text>
+  <text x="841" y="202" class="code" text-anchor="start">repository_pulls</text>
+  <text x="841" y="223" class="detail" text-anchor="start">PK number · base/head refs and OIDs</text>
+  <rect x="55" y="303" width="322" height="89" rx="10" fill="#222445" stroke="#a78bfa" stroke-width="1.4"/>
+  <text x="73" y="332" class="name" text-anchor="start">Issue comments</text>
+  <text x="73" y="353" class="code" text-anchor="start">repository_issue_comments</text>
+  <text x="73" y="374" class="detail" text-anchor="start">PK (issue_number, number)</text>
+  <rect x="449" y="303" width="302" height="89" rx="10" fill="#102e2e" stroke="#34d399" stroke-width="1.4"/>
+  <text x="467" y="332" class="name" text-anchor="start">Repository planning</text>
+  <text x="467" y="353" class="detail" text-anchor="start">Issues and PRs as project items</text>
+  <text x="467" y="374" class="detail" text-anchor="start">Sub-issue edges link issue rows</text>
+  <rect x="823" y="303" width="322" height="89" rx="10" fill="#222445" stroke="#a78bfa" stroke-width="1.4"/>
+  <text x="841" y="332" class="name" text-anchor="start">PR discussion and review</text>
+  <text x="841" y="353" class="detail" text-anchor="start">Comments, reviews, threads, replies</text>
+  <text x="841" y="374" class="detail" text-anchor="start">Each uses pull-local identifiers</text>
+  <rect x="55" y="432" width="322" height="89" rx="10" fill="#222445" stroke="#a78bfa" stroke-width="1.4"/>
+  <text x="73" y="461" class="name" text-anchor="start">Issue metadata</text>
+  <text x="73" y="482" class="detail" text-anchor="start">Lifecycle, labels, assignees</text>
+  <text x="73" y="503" class="detail" text-anchor="start">Milestones and dependency edges</text>
+  <rect x="449" y="432" width="302" height="89" rx="10" fill="#142b46" stroke="#60a5fa" stroke-width="1.4"/>
+  <text x="467" y="461" class="name" text-anchor="start">Discussion search</text>
+  <text x="467" y="482" class="detail" text-anchor="start">Derived SQL indexes and FTS5</text>
+  <text x="467" y="503" class="detail" text-anchor="start">Refreshed in the mutation</text>
+  <rect x="823" y="432" width="322" height="89" rx="10" fill="#222445" stroke="#a78bfa" stroke-width="1.4"/>
+  <text x="841" y="461" class="name" text-anchor="start">Other repository state</text>
+  <text x="841" y="482" class="detail" text-anchor="start">Statuses and checks keyed by OID</text>
+  <text x="841" y="503" class="detail" text-anchor="start">Release and asset metadata</text>
+  <rect x="55" y="553" width="1090" height="40" rx="10" fill="#17243a"/>
+  <text x="75" y="579" class="note" text-anchor="start">One transaction can update SQL rows, typed KV documents, derived indexes, and the transport receipt.</text>
+</svg>

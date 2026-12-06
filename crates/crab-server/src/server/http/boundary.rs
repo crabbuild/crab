@@ -136,7 +136,13 @@ async fn boundary_request(server: Arc<Server>, mut request: Request, next: Next)
     let protected = request.uri().path().starts_with("/api/")
         && request.uri().path() != "/api/session"
         && !github_request;
-    let public_read = public_read_route(request.method(), request.uri())
+    let public_read = (public_read_route(request.method(), request.uri())
+        || (github_request
+            && request.uri().path().starts_with("/api/v3/repos/")
+            && matches!(
+                *request.method(),
+                axum::http::Method::GET | axum::http::Method::HEAD
+            )))
         && !machine_request
         && (!git_request || !request.headers().contains_key("authorization"));
     if public_read
@@ -224,7 +230,9 @@ async fn boundary_request(server: Arc<Server>, mut request: Request, next: Next)
     if !denied && !rejected_mutation && (principal.authenticated() || public_read) {
         let address = params.as_ref().and_then(|params| {
             let owner = params.get("owner")?.as_str();
-            let name = params.get("name")?.as_str();
+            let name = params
+                .get(if github_request { "repo" } else { "name" })?
+                .as_str();
             let name = if git_request {
                 name.strip_suffix(".git")?
             } else {
@@ -336,6 +344,7 @@ async fn boundary_request(server: Arc<Server>, mut request: Request, next: Next)
         }
     }
     if public_read
+        && !github_request
         && principal.is_anonymous()
         && request.uri().path() != "/api/repos"
         && !public_attachment(request.uri().path())
@@ -352,6 +361,26 @@ async fn boundary_request(server: Arc<Server>, mut request: Request, next: Next)
         // of the live routing key. Its refreshed grant must still match the
         // captured UUID; absent/invalid identity denies repository access.
         principal = principal.scoped_to_repository(requested_repository);
+    }
+    if !bad_credentials
+        && !denied
+        && !rejected_mutation
+        && authorization_error.is_none()
+        && redirect.is_none()
+        && !delegated_request
+        && principal.import_grant().is_none()
+    {
+        match super::owner::dispatch(
+            &server,
+            request,
+            resolved_repository_id,
+            super::owner::Surface::Public,
+        )
+        .await
+        {
+            super::owner::Dispatch::Local(local) => request = local,
+            super::owner::Dispatch::Response(response) => return response,
+        }
     }
     let check_archive = !denied
         && !rejected_mutation

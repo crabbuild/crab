@@ -437,12 +437,23 @@ impl CatalogStore {
         {
             pending.clone()
         } else {
-            let (body, _) = self
-                .root
-                .store
-                .get_with_etag_bounded(&self.root.path(&position.path()), MAX_AUDIT_BYTES as u64)
-                .await?;
-            serde_json::from_slice::<AccessAudit>(&body)?
+            match &self.backend {
+                super::CatalogBackend::Cellar(client) => {
+                    super::cellar::load_audit(client, position).await?
+                }
+                #[cfg(test)]
+                super::CatalogBackend::Fixture => {
+                    let (body, _) = self
+                        .root
+                        .store
+                        .get_with_etag_bounded(
+                            &self.root.path(&position.path()),
+                            MAX_AUDIT_BYTES as u64,
+                        )
+                        .await?;
+                    serde_json::from_slice::<AccessAudit>(&body)?
+                }
+            }
         };
         if event.position() != position || !event.valid() {
             return Err(CatalogError::Invalid(

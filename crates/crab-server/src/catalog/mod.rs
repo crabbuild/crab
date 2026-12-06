@@ -18,6 +18,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 use tokio::sync::RwLock;
 
+#[cfg(test)]
 use bytes::Bytes;
 use crab_storage::{ETag, StorageError};
 use serde::{Deserialize, Serialize};
@@ -27,6 +28,8 @@ use crate::{
     BranchProtection, RepositoryAccess, RepositoryConfig, RepositoryGroup, RepositoryMember,
     storage_root::{POLICY_LEASE_RESOURCE, POLICY_LEASE_TTL, StorageRoot},
 };
+
+mod cellar;
 
 fn stable_identity(value: &ETag) -> bool {
     value
@@ -43,7 +46,8 @@ const SCHEMA_VERSION: u32 = 3;
 const MAX_CATALOG_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_REPOSITORIES: usize = 10_000;
 const MAX_CAS_ATTEMPTS: usize = 8;
-const CATALOG_RELATIVE_PATH: &str = ".crab/http-server/v1/catalog.json";
+#[cfg(test)]
+const CATALOG_FIXTURE_PATH: &str = ".crab/http-server/v1/catalog.json";
 const MEMBERSHIP_AUDIT_RELATIVE_PREFIX: &str = ".crab/http-server/v1/audit/membership";
 
 #[derive(Debug, thiserror::Error)]
@@ -58,6 +62,8 @@ pub enum CatalogError {
     Storage(#[from] StorageError),
     #[error("repository catalog encoding failed")]
     Json(#[from] serde_json::Error),
+    #[error("repository catalog Cellar operation failed")]
+    Cell(#[from] crate::cells::Error),
     #[error("repository catalog is invalid: {0}")]
     Invalid(&'static str),
     #[error("repository destination is already in use")]
@@ -964,6 +970,7 @@ impl CatalogRecord {
     }
 }
 
+#[cfg(test)]
 #[derive(Clone)]
 struct CachedCatalog {
     document: Arc<CatalogDocument>,
@@ -974,8 +981,19 @@ struct CachedCatalog {
 #[derive(Clone)]
 pub struct CatalogStore {
     root: StorageRoot,
+    backend: CatalogBackend,
+    cellar_latest: Arc<RwLock<Option<cellar::Loaded>>>,
+    #[cfg(test)]
     path: object_store::path::Path,
+    #[cfg(test)]
     latest: Arc<RwLock<Option<CachedCatalog>>>,
+}
+
+#[derive(Clone)]
+enum CatalogBackend {
+    Cellar(Arc<crate::cells::CellClient>),
+    #[cfg(test)]
+    Fixture,
 }
 
 enum InsertMode {
@@ -1020,19 +1038,57 @@ pub(crate) struct GitImportReservation {
 }
 
 impl CatalogStore {
+    #[cfg(test)]
     pub(crate) fn new(root: StorageRoot) -> Self {
-        let path = root.path(CATALOG_RELATIVE_PATH);
+        let path = root.path(CATALOG_FIXTURE_PATH);
         Self {
             root,
+            backend: CatalogBackend::Fixture,
+            cellar_latest: Default::default(),
             path,
             latest: Arc::new(RwLock::new(None)),
         }
     }
 
-    /// Open the catalog configured for this server deployment.
-    pub fn from_config(config: &crate::Config) -> crate::Result<Self> {
+    pub(crate) fn with_cells(root: StorageRoot, client: Arc<crate::cells::CellClient>) -> Self {
+        Self {
+            #[cfg(test)]
+            path: root.path(CATALOG_FIXTURE_PATH),
+            #[cfg(test)]
+            latest: Default::default(),
+            root,
+            backend: CatalogBackend::Cellar(client),
+            cellar_latest: Default::default(),
+        }
+    }
+
+    /// Connect an operator command to the deployment's native catalog.
+    pub async fn with_config<T>(
+        config: &crate::Config,
+        operation: impl AsyncFnOnce(Self) -> crate::Result<T>,
+    ) -> crate::Result<T> {
         config.validate()?;
-        Ok(Self::new(StorageRoot::build(&config.storage)?))
+        let root = StorageRoot::build(&config.storage)?;
+        crate::cells::with_maintenance(config, async move |client| {
+            operation(Self::with_cells(root, client)).await
+        })
+        .await
+    }
+
+    /// Initialize the collaboration Cell for a newly created repository.
+    pub async fn initialize_repository(&self, repository: Uuid) -> crate::Result<()> {
+        if self
+            .needs_cell_initialization(repository, RepositoryApplicationState::EmptyCellPending)
+            .await?
+        {
+            match &self.backend {
+                CatalogBackend::Cellar(client) => client.initialize(repository).await?,
+                #[cfg(test)]
+                CatalogBackend::Fixture => return Err(crate::cells::Error::Unavailable.into()),
+            }
+        }
+        self.mark_cell_ready(repository).await?;
+        Ok(())
     }
 
     pub(crate) fn root(&self) -> &StorageRoot {
@@ -1609,28 +1665,11 @@ impl CatalogStore {
         };
         let position = event.position();
         let relative_path = position.path();
-        let path = self.root.path(&relative_path);
-        match self
-            .root
-            .store
-            .create_strict(&path, Bytes::from(serde_json::to_vec(&event)?))
-            .await
-        {
-            Ok(()) => {}
-            Err(StorageError::StateConflict { .. }) => {
-                let (body, _) = self
-                    .root
-                    .store
-                    .get_with_etag_bounded(&path, MAX_CATALOG_BYTES)
-                    .await?;
-                if serde_json::from_slice::<audit::AccessAudit>(&body)? != event {
-                    return Err(CatalogError::Invalid("immutable membership audit differs"));
-                }
-            }
-            Err(error) => return Err(error.into()),
+        match &self.backend {
+            CatalogBackend::Cellar(client) => cellar::store_audit(client, &event).await?,
+            #[cfg(test)]
+            CatalogBackend::Fixture => self.store_fixture_audit(&relative_path, &event).await?,
         }
-        // Catalog roots are portable backup units. Persisting a root-qualified
-        // key here would make an otherwise byte-exact restore prefix-dependent.
         document.membership_audit_head = Some(relative_path);
         for (organization, _) in event.organizations() {
             document
@@ -1640,6 +1679,35 @@ impl CatalogStore {
         document.pending_membership_audit = None;
         document.validate(&self.root)?;
         let _ = self.write_document(&document, etag).await?;
+        Ok(())
+    }
+
+    #[cfg(test)]
+    async fn store_fixture_audit(
+        &self,
+        relative_path: &str,
+        event: &audit::AccessAudit,
+    ) -> Result<(), CatalogError> {
+        let path = self.root.path(relative_path);
+        match self
+            .root
+            .store
+            .create_strict(&path, Bytes::from(serde_json::to_vec(event)?))
+            .await
+        {
+            Ok(()) => {}
+            Err(StorageError::StateConflict { .. }) => {
+                let (body, _) = self
+                    .root
+                    .store
+                    .get_with_etag_bounded(&path, MAX_CATALOG_BYTES)
+                    .await?;
+                if &serde_json::from_slice::<audit::AccessAudit>(&body)? != event {
+                    return Err(CatalogError::Invalid("immutable membership audit differs"));
+                }
+            }
+            Err(error) => return Err(error.into()),
+        }
         Ok(())
     }
 
@@ -1896,6 +1964,19 @@ impl CatalogStore {
     }
 
     async fn write_document(
+        &self,
+        document: &CatalogDocument,
+        etag: Option<ETag>,
+    ) -> Result<bool, CatalogError> {
+        match &self.backend {
+            CatalogBackend::Cellar(client) => self.write_cellar(client, document, etag).await,
+            #[cfg(test)]
+            CatalogBackend::Fixture => self.write_fixture(document, etag).await,
+        }
+    }
+
+    #[cfg(test)]
+    async fn write_fixture(
         &self,
         document: &CatalogDocument,
         etag: Option<ETag>,

@@ -152,8 +152,8 @@ and CSRF checks used by every other unsafe repository API.
 Each changed CLI or browser replacement writes a catalog v3 membership audit
 event in the same commit. Only version 3 catalogs and canonical relative audit
 references are accepted; there is no automatic catalog conversion.
-The bounded pending outbox flushes to
-`.crab/http-server/v1/audit/membership/` and is retried after interruption.
+The bounded pending outbox seals each event in its Cellar shard. It retries
+interrupted delivery and advances the audit heads after the event is durable.
 There is no browser audit-history API yet.
 
 An authenticated account without membership sees an empty catalog. Unauthorized
@@ -167,12 +167,10 @@ repository, but the admitted grant and Git token bind its immutable UUID. The
 provider issuer must also match; display names and public handles grant nothing.
 Git publication and LFS upload refresh grants at their existing late checkpoints.
 These reads do not make catalog changes and repository publications one atomic
-transaction: cross-authority fencing remains unfinished. Admission adds one
-bounded catalog object read per authenticated repository request; handlers with
-late permission checks perform additional reads. Repository listing reads the
-catalog once and indexes grants by UUID. There is no permission cache that waits
-for the routing refresh interval. Explicit local-operator mode bypasses these
-member lookups.
+transaction. Admission checks the current Cellar catalog manifest before
+reusing a snapshot. Handlers with late permission checks read it again.
+Repository listing reads one snapshot and indexes grants by UUID. Explicit
+local-operator mode bypasses these member lookups.
 
 ## Assign a repository to an organization
 

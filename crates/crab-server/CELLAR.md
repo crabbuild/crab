@@ -10,12 +10,15 @@ Cell's SQLite database and LTX log on local disk and publishes them to object
 storage.
 
 Crab keeps the product rules. Crab owns HTTP authorization, Git publication,
-repository policy and the catalog. Repository grants stay in the catalog, not in
-a Cell.
+repository policy and the catalog. Catalog shards and their manifest persist
+through Cellar, independently of each Repository Cell.
 
 This page covers the runtime and its storage, the data each Cell class owns,
 the explicit preparation each upgrade needs, fleet lifecycle, operator changes
 and verification evidence.
+
+For illustrated walkthroughs of entity ownership, issue creation, and issue
+transfer, see [How Crab Server models repositories in Cellar](docs/cellar-architecture.md).
 
 ![crab-server runs one native Cellar node. The node hosts Repository, Organization and Directory Cells, keeps local SQLite and LTX state, publishes to object storage and talks to peer nodes over private mTLS.](../../diagram/crab-server/cellar-runtime.svg)
 
@@ -41,13 +44,14 @@ and verification evidence.
 
 ### Cell classes
 
-The compiled application binds three Cell classes:
+The compiled application binds these Cell classes:
 
 | Binding | Cell | Owns |
 |---|---|---|
 | `REPOSITORIES` | One native `Repository` Cell per catalog UUID | Repository collaboration records |
 | `DIRECTORY` | One shared native `Directory` Cell | Private qualified account keys and chosen public actor profiles |
 | `ORGANIZATIONS` | Independent native `Organization` Cells | Explicit membership, invitation and team authority |
+| `CATALOG_PARTITIONS` | Catalog manifest and shards | Repository placement, lifecycle, grants and audit state |
 
 Repository grants remain in the catalog. Team grants resolve against current
 Organization membership.
@@ -62,9 +66,9 @@ Organization membership.
   management command. See [Preparation](#preparation).
 - Serving a catalog-ready repository without that schema fails. It does not
   recreate an empty collaboration database.
-- The initializer requires object durability. It drains its native node and
-  waits for its temporary node lease to expire before marking the catalog
-  ready.
+- Serving nodes initialize a pending repository through their Cellar runtime
+  before marking the catalog ready. Offline CLI commands use an object-durable
+  maintenance node and wait for its lease to expire after shutdown.
 
 ### Request path
 
@@ -81,6 +85,10 @@ Organization membership.
 - Successful HTTP output uses the SDK output gate, including its ownership and
   durability checks.
 - Transport requests and replies use bounded JSON.
+- Named public repository requests confirm the Repository Cell owner before
+  dispatch. Private forwarding carries the expected UUID and owner epoch,
+  while the receiving router repeats authorization and streams the public
+  request and response bodies.
 
 ### Receipts and retries
 

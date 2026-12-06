@@ -1062,46 +1062,50 @@ async fn repository(
         RepositoryCommand::Create(arguments) => {
             let identity = arguments.identity;
             let members = identity.members(config.auth.is_some())?;
-            let catalog = CatalogStore::from_config(config)?;
-            let record = catalog
-                .create_repository(
-                    identity.owner,
-                    identity.name,
-                    identity.prefix,
-                    arguments.default_branch,
-                    identity.description,
-                    members,
-                )
-                .await?;
-            crab_server::initialize_repository_cell(config, record.id).await?;
-            let (document, _) = catalog.load().await?;
-            let ready = document
-                .repositories
-                .into_iter()
-                .find(|candidate| candidate.id == record.id)
-                .ok_or(crab_server::catalog::CatalogError::NotFound)?;
+            let ready = CatalogStore::with_config(config, async move |catalog| {
+                let record = catalog
+                    .create_repository(
+                        identity.owner,
+                        identity.name,
+                        identity.prefix,
+                        arguments.default_branch,
+                        identity.description,
+                        members,
+                    )
+                    .await?;
+                catalog.initialize_repository(record.id).await?;
+                let (document, _) = catalog.load().await?;
+                Ok(document
+                    .repositories
+                    .into_iter()
+                    .find(|candidate| candidate.id == record.id)
+                    .ok_or(crab_server::catalog::CatalogError::NotFound)?)
+            })
+            .await?;
             println!("{}", serde_json::to_string_pretty(&ready)?);
         }
         RepositoryCommand::Adopt(arguments) => {
             let identity = arguments.identity;
             let members = identity.members(config.auth.is_some())?;
-            let catalog = CatalogStore::from_config(config)?;
-            let record = catalog
-                .adopt_repository(
-                    identity.owner,
-                    identity.name,
-                    identity.prefix,
-                    identity.description,
-                    members,
-                )
-                .await?;
-            crab_server::initialize_repository_cell(config, record.id).await?;
-            let (document, _) = catalog.load().await?;
-            let ready = document
-                .repositories
-                .into_iter()
-                .find(|candidate| candidate.id == record.id)
-                .ok_or(crab_server::catalog::CatalogError::NotFound)?;
+            let ready = CatalogStore::with_config(config, async move |catalog| {
+                let record = catalog
+                    .adopt_repository(
+                        identity.owner,
+                        identity.name,
+                        identity.prefix,
+                        identity.description,
+                        members,
+                    )
+                    .await?;
+                catalog.initialize_repository(record.id).await?;
+                let (document, _) = catalog.load().await?;
+                Ok(document
+                    .repositories
+                    .into_iter()
+                    .find(|candidate| candidate.id == record.id)
+                    .ok_or(crab_server::catalog::CatalogError::NotFound)?)
+            })
+            .await?;
             println!("{}", serde_json::to_string_pretty(&ready)?);
         }
         RepositoryCommand::SetMembers(arguments) => {
@@ -1109,15 +1113,17 @@ async fn repository(
                 members_from_path(&arguments.members_file)?,
                 config.auth.is_some(),
             )?;
-            let catalog = CatalogStore::from_config(config)?;
-            let record = catalog
-                .set_members(
-                    &arguments.owner,
-                    &arguments.name,
-                    members,
-                    config.auth.is_some(),
-                )
-                .await?;
+            let record = CatalogStore::with_config(config, async move |catalog| {
+                Ok(catalog
+                    .set_members(
+                        &arguments.owner,
+                        &arguments.name,
+                        members,
+                        config.auth.is_some(),
+                    )
+                    .await?)
+            })
+            .await?;
             println!("{}", serde_json::to_string_pretty(&record)?);
         }
         RepositoryCommand::InspectImportRecovery { input_file } => {
@@ -1153,8 +1159,9 @@ async fn repository(
             println!("{result}");
         }
         RepositoryCommand::List => {
-            let catalog = CatalogStore::from_config(config)?;
-            let (document, _) = catalog.load().await?;
+            let document =
+                CatalogStore::with_config(config, async |catalog| Ok(catalog.load().await?.0))
+                    .await?;
             println!("{}", serde_json::to_string_pretty(&document)?);
         }
     }

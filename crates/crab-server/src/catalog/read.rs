@@ -1,14 +1,11 @@
 use std::sync::Arc;
 
-use crab_storage::{ETag, StorageError};
-use serde::Deserialize;
+use crab_storage::ETag;
 
-use super::{
-    CachedCatalog, CatalogDocument, CatalogError, CatalogStore, MAX_CATALOG_BYTES,
-    MembershipSnapshot, SCHEMA_VERSION, stable_identity,
-};
+use super::{CatalogBackend, CatalogDocument, CatalogError, CatalogStore, MembershipSnapshot};
 
-#[derive(Deserialize)]
+#[cfg(test)]
+#[derive(serde::Deserialize)]
 struct CatalogSchema {
     schema_version: u32,
 }
@@ -22,6 +19,17 @@ impl CatalogStore {
     pub(crate) async fn load_snapshot(
         &self,
     ) -> Result<(Arc<CatalogDocument>, Option<ETag>), CatalogError> {
+        match &self.backend {
+            CatalogBackend::Cellar(client) => self.load_cellar(client).await,
+            #[cfg(test)]
+            CatalogBackend::Fixture => self.load_fixture().await,
+        }
+    }
+
+    #[cfg(test)]
+    async fn load_fixture(&self) -> Result<(Arc<CatalogDocument>, Option<ETag>), CatalogError> {
+        use super::{CachedCatalog, MAX_CATALOG_BYTES, SCHEMA_VERSION, stable_identity};
+        use crab_storage::StorageError;
         let previous = self.latest.read().await.clone();
         if let Some(previous) = previous {
             // Every reuse needs a fresh provider token, or a warm reader could

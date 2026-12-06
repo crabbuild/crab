@@ -7,8 +7,9 @@ use serde_json::Value;
 use std::sync::Arc;
 use uuid::Uuid;
 
-use super::{Address, Error, Result, directory, organization, repository};
+use super::{Address, Error, Result, catalog, directory, organization, repository};
 
+mod catalog_recovery;
 mod issue_transfer_recovery;
 mod project_issue_recovery;
 
@@ -23,6 +24,7 @@ const MAX_RETRY_WINDOW_MS: i64 = 24 * 60 * 60 * 1000;
 pub(crate) const SCRIPT: &str = "crab-repository";
 pub(crate) const VERSION: &str = "v1";
 pub(crate) const INITIALIZE: u32 = 0;
+pub(crate) const REPOSITORY_OWNER: u32 = u32::MAX;
 
 pub(crate) struct SqlStatement {
     pub sql: String,
@@ -302,9 +304,31 @@ async fn command_from_alarm<C: Mutation>(
         minimum: None,
         input: serde_json::to_value(input)?,
     };
-    // The ordinary native output gate proves the other Cell's decision
-    // durable before the caller acknowledges its own queued work.
-    let response = context
+    Ok(serde_json::from_value(
+        fetch_cell(context, request).await?.output,
+    )?)
+}
+
+async fn initialize_from_alarm(context: &Context, target: Address) -> Result<()> {
+    fetch_cell(
+        context,
+        Request {
+            target,
+            operation: INITIALIZE,
+            mutation: None,
+            input: Value::Null,
+            minimum: None,
+        },
+    )
+    .await?;
+    Ok(())
+}
+
+async fn fetch_cell(context: &Context, request: Request) -> Result<Reply> {
+    let target = request.target;
+    // The native output gate proves the other Cell's decision durable before
+    // the caller advances or acknowledges its queued work.
+    let mut response = context
         .namespace(target.namespace())
         .map_err(Error::sdk)?
         .get_by_name(&target.name())
@@ -320,12 +344,24 @@ async fn command_from_alarm<C: Mutation>(
         )
         .await
         .map_err(Error::sdk)?;
-    if response.status != 200 || response.stream.is_some() || response.body.len() > MAX_RESULT_BYTES
+    if response.status != 200
+        || response.websocket.is_some()
+        || response.body.len() > MAX_RESULT_BYTES
     {
         return Err(Error::Unavailable);
     }
-    let reply: Reply = serde_json::from_slice(&response.body)?;
-    Ok(serde_json::from_value(reply.output)?)
+    // Cellar relays peer replies as streams even for an owner's bounded JSON
+    // result. Apply the same byte limit before decoding either representation.
+    if let Some(mut stream) = response.stream.take() {
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk.map_err(std::io::Error::other).map_err(Error::sdk)?;
+            if response.body.len().saturating_add(chunk.len()) > MAX_RESULT_BYTES {
+                return Err(Error::Invalid("Cell result exceeds its byte limit"));
+            }
+            response.body.extend_from_slice(&chunk);
+        }
+    }
+    Ok(serde_json::from_slice(&response.body)?)
 }
 
 async fn request_bytes(
@@ -346,6 +382,20 @@ async fn request_bytes(
 
 struct ApplicationCell {
     class: &'static str,
+    owner: Option<OwnerNode>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub(crate) struct OwnerNode {
+    pub(crate) name: String,
+    pub(crate) advertise: String,
+    pub(crate) generation: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub(crate) struct OwnerProof {
+    pub(crate) node: OwnerNode,
+    pub(crate) epoch: u64,
 }
 
 impl Cell for ApplicationCell {
@@ -361,10 +411,43 @@ impl Cell for ApplicationCell {
                     issue_transfer_recovery::alarm(&context).await?;
                     return Ok(Output::Done);
                 }
+                Invocation::Alarm { .. } if self.class == catalog::CLASS => {
+                    catalog_recovery::alarm(&context).await?;
+                    return Ok(Output::Done);
+                }
                 _ => return Ok(Output::Done),
             };
             let body = request_bytes(&context, request.body).await?;
             let request: Request = serde_json::from_slice(&body)?;
+            if request.operation == REPOSITORY_OWNER {
+                let owner = self.owner.as_ref().ok_or(Error::Unavailable)?;
+                let identity = context.identity().ok_or(Error::Unavailable)?;
+                if !matches!(request.target, Address::Repository(_))
+                    || request.mutation.is_some()
+                    || identity.name.as_deref() != Some(request.target.name().as_str())
+                {
+                    return Err(
+                        Error::Invalid("repository owner query does not match its Cell").into(),
+                    );
+                }
+                context.invocation_authority()?;
+                let reply = Reply {
+                    revision: identity.epoch,
+                    rejected: false,
+                    output: serde_json::to_value(OwnerProof {
+                        node: owner.clone(),
+                        epoch: identity.epoch,
+                    })?,
+                };
+                return Ok(Output::Http(
+                    cellar::sdk::http::Response::new(
+                        200,
+                        serde_json::to_vec(&reply)?,
+                        vec![("content-type".into(), "application/json".into())],
+                    )
+                    .into_http(&context)?,
+                ));
+            }
             let storage = context.storage()?;
             storage.sql_cursor("PRAGMA foreign_keys = ON", &[])?;
             let now_ms = super::unix_now_ms()?;
@@ -394,6 +477,12 @@ impl Cell for ApplicationCell {
                         &transaction,
                         create,
                         request.operation,
+                        request.mutation.is_some(),
+                    )?,
+                    Address::Catalog(partition) => catalog::initialize(
+                        &transaction,
+                        partition,
+                        create,
                         request.mutation.is_some(),
                     )?,
                 }
@@ -470,6 +559,12 @@ fn execute(context: &mut Transaction<'_>, request: &Request) -> Result<Reply> {
             Address::Directory => {
                 directory::dispatch_read(context, request.operation, request.input.clone())?
             }
+            Address::Catalog(partition) => catalog::dispatch_read(
+                context,
+                partition,
+                request.operation,
+                request.input.clone(),
+            )?,
         };
         return Ok(Reply {
             revision: revision(context, request.target)?,
@@ -487,6 +582,7 @@ fn execute(context: &mut Transaction<'_>, request: &Request) -> Result<Reply> {
         Address::Repository(_) => "repository_command_receipts",
         Address::Directory => "directory_command_receipts",
         Address::Organization(_) => "organization_command_receipts",
+        Address::Catalog(_) => "catalog_command_receipts",
     };
     // Prune a bounded batch after the retry retention window so
     // receipts cannot grow forever or turn one command into an unbounded GC.
@@ -532,6 +628,12 @@ fn execute(context: &mut Transaction<'_>, request: &Request) -> Result<Reply> {
         Address::Directory => {
             directory::dispatch_mutation(application, request.operation, request.input.clone())
         }
+        Address::Catalog(partition) => catalog::dispatch_mutation(
+            application,
+            partition,
+            request.operation,
+            request.input.clone(),
+        ),
     })?;
     let (rejected, output) = match result {
         MutationResult::Success(value) => (false, value),
@@ -562,6 +664,7 @@ fn revision(context: &Transaction<'_>, target: Address) -> Result<u64> {
         Address::Organization(_) => {
             "SELECT app_revision FROM organization_identity WHERE singleton = 1"
         }
+        Address::Catalog(_) => return catalog::revision(context),
     };
     let result = context.sql(&SqlBatch {
         statements: vec![SqlStatement {
@@ -581,7 +684,7 @@ fn revision(context: &Transaction<'_>, target: Address) -> Result<u64> {
     }
 }
 
-pub(crate) fn compiled() -> Result<Arc<dyn Application>> {
+pub(crate) fn compiled(owner: Option<OwnerNode>) -> Result<Arc<dyn Application>> {
     let registry = Registry::new(|context, event| {
         Box::pin(async move {
             let Invocation::Fetch(mut request) = event else {
@@ -591,8 +694,13 @@ pub(crate) fn compiled() -> Result<Arc<dyn Application>> {
             // Cellar cannot safely redispatch streamed bodies. This bounded
             // command envelope must remain replayable when an owner route expires.
             let body = request_bytes(&context, request.body).await?;
-            request.body = cellar::engine_api::RequestBody::Bytes(body.into());
             let target = Address::parse(url.path())?;
+            if matches!(target, Address::Catalog(catalog::Partition::Routes(_)))
+                && let Some(response) = catalog_recovery::resolve(&context, target, &body).await?
+            {
+                return Ok(Output::Http(response));
+            }
+            request.body = cellar::engine_api::RequestBody::Bytes(body.into());
             let response = context
                 .namespace(target.namespace())?
                 .get_by_name(&target.name())
@@ -601,15 +709,17 @@ pub(crate) fn compiled() -> Result<Arc<dyn Application>> {
             Ok(Output::Http(response))
         })
     })
-    .cell(repository::CLASS, |_, _| {
+    .cell(repository::CLASS, move |_, _| {
         Ok(Arc::new(ApplicationCell {
             class: repository::CLASS,
+            owner: owner.clone(),
         }))
     })
     .map_err(Error::sdk)?
     .cell(directory::CLASS, |_, _| {
         Ok(Arc::new(ApplicationCell {
             class: directory::CLASS,
+            owner: None,
         }))
     })
     .map_err(Error::sdk)?;
@@ -617,6 +727,14 @@ pub(crate) fn compiled() -> Result<Arc<dyn Application>> {
         .cell(organization::CLASS, |_, _| {
             Ok(Arc::new(ApplicationCell {
                 class: organization::CLASS,
+                owner: None,
+            }))
+        })
+        .map_err(Error::sdk)?
+        .cell(catalog::CLASS, |_, _| {
+            Ok(Arc::new(ApplicationCell {
+                class: catalog::CLASS,
+                owner: None,
             }))
         })
         .map_err(Error::sdk)?;

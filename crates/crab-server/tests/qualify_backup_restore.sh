@@ -133,7 +133,8 @@ jq \
 cmp "${work_dir}/source-manifest.json" "${work_dir}/restored-manifest.json"
 
 jq --exit-status \
-  'any(.[]; .key == "repositories/.crab/http-server/v1/catalog.json")' \
+  'all(.[]; .key != "repositories/.crab/http-server/v1/catalog.json") and
+   ([.[] | select(.key | startswith("repositories/.crab/cellar/cells/CatalogPartition:") and endswith("/own.json"))] | length) >= 3' \
   "${work_dir}/source-manifest.json" >/dev/null
 jq --exit-status --arg lfs_key "$lfs_key" \
   'any(.[]; .key == "repositories/crab/hello/v2/root") and
@@ -146,9 +147,8 @@ jq --exit-status --arg lfs_key "$lfs_key" \
             .key != "repositories/crab/hello/layout")' \
   "${work_dir}/source-manifest.json" >/dev/null
 jq --exit-status \
-  'any(.[]; .key == "repositories/cells/v1/identity.json") and
-   any(.[]; (.key | startswith("repositories/cells/v1/apps/")) and (.key | endswith("/control.json"))) and
-   any(.[]; (.key | startswith("repositories/cells/v1/apps/")) and (.key | contains("/objects/")) and (.key | endswith(".root")))' \
+  'any(.[]; .key | startswith("repositories/.crab/cellar/cells/Repository:") and contains("/ltx/")) and
+   any(.[]; .key | startswith("repositories/.crab/cellar/cells/Directory:") and contains("/ltx/"))' \
   "${work_dir}/source-manifest.json" >/dev/null
 jq --exit-status --arg probe "$global_probe" \
   'any(.[]; .key == $probe)' "${work_dir}/source-manifest.json" >/dev/null

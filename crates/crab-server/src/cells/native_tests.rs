@@ -7,7 +7,7 @@ use std::sync::{
 use uuid::Uuid;
 
 fn lose_responses(remaining: Arc<AtomicUsize>) -> Arc<dyn cellar::sdk::Application> {
-    let application = application::compiled().unwrap();
+    let application = application::compiled(None).unwrap();
     let cells = application.clone();
     let mut registry = cellar::sdk::Registry::new(move |context, invocation| {
         let application = application.clone();
@@ -30,7 +30,12 @@ fn lose_responses(remaining: Arc<AtomicUsize>) -> Arc<dyn cellar::sdk::Applicati
             Ok(output)
         })
     });
-    for class in [repository::CLASS, directory::CLASS, organization::CLASS] {
+    for class in [
+        repository::CLASS,
+        directory::CLASS,
+        organization::CLASS,
+        catalog::CLASS,
+    ] {
         let cells = cells.clone();
         registry = registry
             .cell(class, move |context, identity| {

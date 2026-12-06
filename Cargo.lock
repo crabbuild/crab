@@ -3260,6 +3260,7 @@ dependencies = [
  "tree-sitter-typescript",
  "ts-rs",
  "url",
+ "urlencoding",
  "uuid",
  "x509-cert",
  "zip 6.0.0",

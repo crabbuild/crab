@@ -88,14 +88,11 @@ inside that explicit development boundary.
 
 ## Use one durable repository catalog
 
-The deployment configuration contains only a provider URL. The catalog path is
-derived and versioned:
+The deployment configuration contains one provider URL. Cellar persists
+catalog shards and their committed manifest below the root's `.crab/cellar/`
+namespace. The server and CLI reconstruct a catalog snapshot from these Cells.
 
-```text
-{storage root}/.crab/http-server/v1/catalog.json
-```
-
-The document is bounded to 8 MiB and 10,000 records. A record carries a stable
+The snapshot is bounded to 8 MiB and 10,000 records. A record carries a stable
 UUIDv7 identity, public owner/name, relative repository prefix, placement
 generation, presentation metadata, membership, and initial branch-protection
 rules.
@@ -122,9 +119,10 @@ rules.
 }
 ```
 
-Every logical mutation reads the document with its provider CAS token, validates
-the whole next document, sorts it deterministically, increments `version`, and
-uses conditional create or update. A state conflict restarts the bounded loop.
+A mutation reads a snapshot and manifest revision, validates and orders the
+next catalog state, and stages changed pages at the shard owners. The manifest
+owner compares the expected revision and commits the new snapshot. Mutations
+with retryable conflicts reload the snapshot in a bounded loop.
 Names are unique ignoring case; prefixes and IDs are exactly unique. Only catalog
 schema version 3 is accepted. Audit references must be canonical relative paths;
 older schemas and absolute-path aliases are rejected without conversion.

@@ -15,12 +15,13 @@ use cellar::{
 };
 use tokio::net::TcpListener;
 
-use super::{CellClient, Error, Result, application, directory, organization, repository};
+use super::{CellClient, Error, Result, application, catalog, directory, organization, repository};
 use crate::{CellDurabilityMode, Config};
 
 pub(crate) struct RunningCells {
     pub node: Node,
     pub client: Arc<CellClient>,
+    pub owner: application::OwnerNode,
 }
 
 pub(crate) fn finish_shutdown(outcome: cellar::sdk::NodeOutcome) -> Result<()> {
@@ -159,7 +160,7 @@ pub(crate) async fn start(
         stream_http,
         budget,
         buckets,
-        application::compiled()?,
+        None,
     )
     .await
 }
@@ -177,7 +178,7 @@ pub(crate) async fn start_with_buckets(
     stream_http: reqwest::Client,
     budget: crate::server::capacity::CellRuntimeBudget,
     buckets: (Bucket, Bucket),
-    application: Arc<dyn cellar::sdk::Application>,
+    application: Option<Arc<dyn cellar::sdk::Application>>,
 ) -> Result<RunningCells> {
     let (bucket, lease_bucket) = buckets;
     let bootstrap = cellar::sdk::ExecutionDomain::new(tokio::runtime::Handle::current());
@@ -190,6 +191,11 @@ pub(crate) async fn start_with_buckets(
     let signer = Arc::new(PeerProbeSigner::generate());
     let advertise =
         &config.cells.peer_advertise[url::Position::BeforeHost..url::Position::AfterPort];
+    let owner = application::OwnerNode {
+        name: node_name.clone(),
+        advertise: advertise.to_owned(),
+        generation: signer.public_key_hex(),
+    };
     let max_resident = budget.max_active_cells;
     let actor = ActorOptions {
         core: ActorPolicy {
@@ -213,7 +219,7 @@ pub(crate) async fn start_with_buckets(
         },
         lease_ttl_ms: 10_000,
         placement_weight: 1,
-        generation: signer.public_key_hex(),
+        generation: owner.generation.clone(),
         resume_generation: None,
     };
     // The SDK worker includes the namespace fetch while a cold replica restores.
@@ -287,6 +293,10 @@ pub(crate) async fn start_with_buckets(
         containers: None,
         metrics: None,
     };
+    let application = match application {
+        Some(application) => application,
+        None => application::compiled(Some(owner.clone()))?,
+    };
     let applications = CompiledApplications::default()
         .register(application::SCRIPT, application::VERSION, move || {
             Ok(application.clone())
@@ -298,6 +308,7 @@ pub(crate) async fn start_with_buckets(
     Ok(RunningCells {
         node,
         client: Arc::new(CellClient::new(ingress)),
+        owner,
     })
 }
 
@@ -316,11 +327,13 @@ fn graph() -> DeploymentGraph {
                 repository::CLASS.into(),
                 directory::CLASS.into(),
                 organization::CLASS.into(),
+                catalog::CLASS.into(),
             ],
             bindings: vec![
                 (repository::NAMESPACE.into(), repository::CLASS.into()),
                 (directory::NAMESPACE.into(), directory::CLASS.into()),
                 (organization::NAMESPACE.into(), organization::CLASS.into()),
+                (catalog::NAMESPACE.into(), catalog::CLASS.into()),
             ],
             sql_bindings: Vec::new(),
             kv_bindings: Vec::new(),
@@ -350,7 +363,12 @@ pub(crate) async fn test_node(
     directory: &std::path::Path,
     public_address: SocketAddr,
 ) -> RunningCells {
-    test_node_with_application(directory, public_address, application::compiled().unwrap()).await
+    test_node_with_application(
+        directory,
+        public_address,
+        application::compiled(None).unwrap(),
+    )
+    .await
 }
 
 #[cfg(test)]
@@ -406,7 +424,7 @@ pub(crate) async fn test_node_with_application(
         budget,
         // Local SQLite fixtures have no HTTP pool or provider queue to isolate.
         (bucket.clone(), bucket),
-        application,
+        Some(application),
     )
     .await
     .unwrap()

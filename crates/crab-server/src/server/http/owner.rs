@@ -1,0 +1,250 @@
+use std::sync::Arc;
+
+use axum::{
+    Router,
+    body::Body,
+    extract::{ConnectInfo, Request, State},
+    http::{HeaderMap, HeaderName, HeaderValue, StatusCode, Uri, header},
+    response::{IntoResponse, Response},
+    routing::any,
+};
+use serde::{Deserialize, Serialize};
+use tower::ServiceExt;
+use uuid::Uuid;
+
+use crate::{
+    cells::application::{OwnerNode, OwnerProof},
+    peer::tls::PeerTlsIdentity,
+    server::Server,
+};
+
+const PATH: &str = "/internal/repository-owner";
+const ROUTE: &str = "x-crab-peer-repository";
+const TARGET: &str = "x-crab-peer-target";
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Binding {
+    repository: Uuid,
+    proof: OwnerProof,
+    surface: Surface,
+}
+
+#[derive(Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
+pub(crate) enum Surface {
+    Public,
+    S3,
+}
+
+#[derive(Clone)]
+struct Forwarded(Arc<Binding>);
+
+pub(crate) struct Routing {
+    node: OwnerNode,
+    client: reqwest::Client,
+}
+
+impl Routing {
+    pub(crate) fn new(node: OwnerNode, client: reqwest::Client) -> Self {
+        Self { node, client }
+    }
+}
+
+pub(crate) enum Dispatch {
+    Local(Request),
+    Response(Response),
+}
+
+pub(crate) async fn dispatch(
+    server: &Server,
+    request: Request,
+    repository: Option<Uuid>,
+    surface: Surface,
+) -> Dispatch {
+    let forwarded = request.extensions().get::<Forwarded>();
+    let Some(repo) = repository else {
+        return if forwarded.is_some() {
+            Dispatch::Response(StatusCode::NOT_FOUND.into_response())
+        } else {
+            Dispatch::Local(request)
+        };
+    };
+    let Some(routing) = &server.owner_routing else {
+        return if forwarded.is_some() {
+            Dispatch::Response(unavailable())
+        } else {
+            Dispatch::Local(request)
+        };
+    };
+    if forwarded
+        .is_some_and(|forwarded| forwarded.0.repository != repo || forwarded.0.surface != surface)
+    {
+        return Dispatch::Response(StatusCode::NOT_FOUND.into_response());
+    }
+    let Some(client) = server.cells() else {
+        return Dispatch::Response(unavailable());
+    };
+    let proof = match client.repository_owner(repo).await {
+        Ok(proof) => proof,
+        Err(error) => {
+            tracing::warn!(repository = %repo, %error, "Repository owner could not be confirmed");
+            return Dispatch::Response(unavailable());
+        }
+    };
+    let local = proof.node == routing.node;
+    if let Some(forwarded) = forwarded {
+        // Every forwarded request re-enters the public boundary. Binding the
+        // proof to this process and epoch prevents forwarding loops and stale
+        // owners from starting a handler after a handoff.
+        return if local && forwarded.0.proof == proof {
+            tracing::debug!(
+                event = "repository_owner_request",
+                repository = %repo,
+                owner = %proof.node.name,
+                epoch = proof.epoch,
+                "accepted forwarded repository request"
+            );
+            Dispatch::Local(request)
+        } else {
+            Dispatch::Response(unavailable())
+        };
+    }
+    if local {
+        return Dispatch::Local(request);
+    }
+    let binding = Binding {
+        repository: repo,
+        proof,
+        surface,
+    };
+    Dispatch::Response(
+        forward(routing, binding, request)
+            .await
+            .unwrap_or_else(|error| {
+                tracing::warn!(repository = %repo, %error, "Repository owner transport failed");
+                unavailable()
+            }),
+    )
+}
+
+fn unavailable() -> Response {
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        [(header::RETRY_AFTER, "1")],
+    )
+        .into_response()
+}
+
+async fn forward(routing: &Routing, binding: Binding, request: Request) -> crate::Result<Response> {
+    let (mut parts, body) = request.into_parts();
+    let target = parts
+        .uri
+        .path_and_query()
+        .map_or("/", |value| value.as_str());
+    let target = HeaderValue::from_str(target)
+        .map_err(|_| crate::Error::Config("repository request target cannot be forwarded"))?;
+    let token = serde_json::to_string(&binding)?;
+    end_to_end(&mut parts.headers);
+    let endpoint = format!("http://{}{PATH}", binding.proof.node.advertise);
+    let mut request = routing
+        .client
+        .request(parts.method, endpoint)
+        .headers(parts.headers)
+        .header(ROUTE, token)
+        .header(TARGET, target);
+    if !http_body::Body::is_end_stream(&body) {
+        request = request.body(reqwest::Body::wrap_stream(body.into_data_stream()));
+    }
+    // The body is streamed once. A transport error can occur after admission,
+    // so retry belongs to the client and its operation-specific receipt.
+    let response = request
+        .send()
+        .await
+        .map_err(|source| crate::Error::PeerTls {
+            context: "repository owner HTTP dispatch",
+            source: Box::new(source.without_url()),
+        })?;
+    let mut headers = response.headers().clone();
+    end_to_end(&mut headers);
+    let status = response.status();
+    let mut response = Response::new(Body::from_stream(response.bytes_stream()));
+    *response.headers_mut() = headers;
+    *response.status_mut() = status;
+    Ok(response)
+}
+
+fn end_to_end(headers: &mut HeaderMap) {
+    let nominated = headers
+        .get_all(header::CONNECTION)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
+        .filter_map(|name| HeaderName::from_bytes(name.trim().as_bytes()).ok())
+        .collect::<Vec<_>>();
+    for name in nominated {
+        headers.remove(name);
+    }
+    for name in [
+        "connection",
+        "keep-alive",
+        "proxy-authenticate",
+        "proxy-authorization",
+        "te",
+        "trailer",
+        "transfer-encoding",
+        "upgrade",
+        ROUTE,
+        TARGET,
+    ] {
+        headers.remove(name);
+    }
+}
+
+#[derive(Clone)]
+struct Surfaces {
+    public: Router,
+    s3: Option<Router>,
+}
+
+pub(crate) fn router(public: Router, s3: Option<Router>) -> Router {
+    Router::new()
+        .route(PATH, any(receive))
+        .with_state(Surfaces { public, s3 })
+}
+
+async fn receive(
+    State(surfaces): State<Surfaces>,
+    ConnectInfo(_peer): ConnectInfo<PeerTlsIdentity>,
+    mut request: Request,
+) -> Response {
+    let binding = request
+        .headers_mut()
+        .remove(ROUTE)
+        .and_then(|header| serde_json::from_slice::<Binding>(header.as_bytes()).ok());
+    let target = request
+        .headers_mut()
+        .remove(TARGET)
+        .and_then(|header| Uri::try_from(header.as_bytes()).ok());
+    let (Some(binding), Some(target)) = (binding, target) else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    if target.scheme().is_some() || target.authority().is_some() || !target.path().starts_with('/')
+    {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    let router = match binding.surface {
+        Surface::Public => surfaces.public,
+        Surface::S3 => match surfaces.s3 {
+            Some(router) => router,
+            None => return StatusCode::NOT_FOUND.into_response(),
+        },
+    };
+    *request.uri_mut() = target;
+    request
+        .extensions_mut()
+        .insert(Forwarded(Arc::new(binding)));
+    match router.oneshot(request).await {
+        Ok(response) => response,
+        Err(never) => match never {},
+    }
+}

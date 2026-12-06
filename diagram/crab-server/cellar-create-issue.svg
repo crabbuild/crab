@@ -1,0 +1,76 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 831" role="img" aria-labelledby="title description">
+  <title id="title">Create an issue and return its committed detail</title>
+  <desc id="description">A browser creates an issue through Crab HTTP. Crab authorizes the route and sends CreateIssue to the Repository Cell owner through Cellar. The owner commits the issue, projection, and transport receipt together. Cellar waits for durability proof before releasing the result. Crab reads issue detail at or after that Cell revision and enriches the result before returning 201.</desc>
+  <defs>
+    <style>
+      text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
+      .title { fill: #f8fafc; font-size: 27px; font-weight: 700; }
+      .subtitle { fill: #b5c3d6; font-size: 16px; }
+      .name { fill: #f8fafc; font-size: 17px; font-weight: 700; }
+      .detail { fill: #d0daea; font-size: 15px; }
+      .edge { fill: #d0daea; font-size: 15px; font-weight: 500; }
+      .region { font-size: 13px; font-weight: 700; letter-spacing: 1.3px; }
+      .note { fill: #d0daea; font-size: 15px; }
+      .code { fill: #d0daea; font-family: ui-monospace, "SF Mono", Consolas, monospace; font-size: 14px; }
+    </style>
+    <pattern id="grid" width="40" height="40" patternUnits="userSpaceOnUse">
+      <path d="M40 0H0V40" fill="none" stroke="#1a2940" stroke-width=".6"/>
+    </pattern>
+    <marker id="cyan" markerWidth="9" markerHeight="7" refX="8" refY="3.5" orient="auto"><path d="M0 0 9 3.5 0 7Z" fill="#22d3ee"/></marker>
+    <marker id="green" markerWidth="9" markerHeight="7" refX="8" refY="3.5" orient="auto"><path d="M0 0 9 3.5 0 7Z" fill="#34d399"/></marker>
+    <marker id="violet" markerWidth="9" markerHeight="7" refX="8" refY="3.5" orient="auto"><path d="M0 0 9 3.5 0 7Z" fill="#a78bfa"/></marker>
+    <marker id="amber" markerWidth="9" markerHeight="7" refX="8" refY="3.5" orient="auto"><path d="M0 0 9 3.5 0 7Z" fill="#fbbf24"/></marker>
+    <marker id="slate" markerWidth="9" markerHeight="7" refX="8" refY="3.5" orient="auto"><path d="M0 0 9 3.5 0 7Z" fill="#94a3b8"/></marker>
+    <marker id="blue" markerWidth="9" markerHeight="7" refX="8" refY="3.5" orient="auto"><path d="M0 0 9 3.5 0 7Z" fill="#60a5fa"/></marker>
+  </defs>
+  <rect x="0" y="0" width="1200" height="831" rx="18" fill="#0f172a"/>
+  <rect x="0" y="0" width="1200" height="831" rx="18" fill="url(#grid)"/>
+  <text x="36" y="48" class="title" text-anchor="start">Create an issue and return its committed detail</text>
+  <text x="36" y="75" class="subtitle" text-anchor="start">The browser submission ID and the native transport receipt cover retries at different boundaries.</text>
+  <path d="M120 171 V755" fill="none" stroke="#52647e" stroke-width="1" stroke-dasharray="5 6"/>
+  <path d="M360 171 V755" fill="none" stroke="#52647e" stroke-width="1" stroke-dasharray="5 6"/>
+  <path d="M600 171 V755" fill="none" stroke="#52647e" stroke-width="1" stroke-dasharray="5 6"/>
+  <path d="M840 171 V755" fill="none" stroke="#52647e" stroke-width="1" stroke-dasharray="5 6"/>
+  <path d="M1080 171 V755" fill="none" stroke="#52647e" stroke-width="1" stroke-dasharray="5 6"/>
+  <rect x="28" y="104" width="184" height="67" rx="10" fill="#102c3b" stroke="#22d3ee" stroke-width="1.4"/>
+  <text x="120" y="133" class="name" text-anchor="middle">Browser / API client</text>
+  <text x="120" y="154" class="detail" text-anchor="middle">Public request_id</text>
+  <rect x="268" y="104" width="184" height="67" rx="10" fill="#102e2e" stroke="#34d399" stroke-width="1.4"/>
+  <text x="360" y="133" class="name" text-anchor="middle">Crab HTTP</text>
+  <text x="360" y="154" class="detail" text-anchor="middle">Admission and rendering</text>
+  <rect x="508" y="104" width="184" height="67" rx="10" fill="#102e2e" stroke="#34d399" stroke-width="1.4"/>
+  <text x="600" y="133" class="name" text-anchor="middle">Cellar ingress</text>
+  <text x="600" y="154" class="detail" text-anchor="middle">Routes to active owner</text>
+  <rect x="748" y="104" width="184" height="67" rx="10" fill="#222445" stroke="#a78bfa" stroke-width="1.4"/>
+  <text x="840" y="133" class="name" text-anchor="middle">Repository Cell</text>
+  <text x="840" y="154" class="detail" text-anchor="middle">One repository UUID</text>
+  <rect x="988" y="104" width="184" height="67" rx="10" fill="#332b27" stroke="#fbbf24" stroke-width="1.4"/>
+  <text x="1080" y="133" class="name" text-anchor="middle">Durability proof</text>
+  <text x="1080" y="154" class="detail" text-anchor="middle">Bucket or eligible peers</text>
+  <path d="M126 211 H353" fill="none" stroke="#22d3ee" stroke-width="1.6" marker-end="url(#cyan)"/>
+  <text x="240" y="202" class="edge code" text-anchor="middle">POST …/issues</text>
+  <path d="M366 262 H593" fill="none" stroke="#34d399" stroke-width="1.6" marker-end="url(#green)"/>
+  <text x="480" y="253" class="edge" text-anchor="middle">CreateIssue + submission ID</text>
+  <path d="M606 313 H833" fill="none" stroke="#a78bfa" stroke-width="1.6" marker-end="url(#violet)"/>
+  <text x="720" y="304" class="edge" text-anchor="middle">Invoke on owner</text>
+  <path d="M846 350 H877" fill="none" stroke="#a78bfa" stroke-width="1.6"/>
+  <rect x="877" y="333" width="290" height="118" rx="10" fill="#222445" stroke="#a78bfa" stroke-width="1.4"/>
+  <text x="895" y="366" class="name" text-anchor="start">One SQLite transaction</text>
+  <text x="895" y="387" class="detail" text-anchor="start">Allocate issue number and write row</text>
+  <text x="895" y="408" class="detail" text-anchor="start">Update activity and search index</text>
+  <text x="895" y="429" class="detail" text-anchor="start">Commit with transport receipt</text>
+  <path d="M846 495 H1073" fill="none" stroke="#fbbf24" stroke-width="1.6" marker-end="url(#amber)"/>
+  <text x="960" y="486" class="edge" text-anchor="middle">Wait for configured proof</text>
+  <path d="M1074 541 H847" fill="none" stroke="#fbbf24" stroke-width="1.6" stroke-dasharray="7 5" marker-end="url(#amber)"/>
+  <text x="960" y="532" class="edge" text-anchor="middle">Proof covers committed write</text>
+  <path d="M834 590 H367" fill="none" stroke="#a78bfa" stroke-width="1.6" stroke-dasharray="7 5" marker-end="url(#violet)"/>
+  <text x="600" y="581" class="edge" text-anchor="middle">Release reply with target and revision</text>
+  <path d="M366 641 H833" fill="none" stroke="#34d399" stroke-width="1.6" marker-end="url(#green)"/>
+  <text x="600" y="632" class="edge" text-anchor="middle">GetIssueDetail with minimum revision, through Cellar</text>
+  <path d="M834 689 H367" fill="none" stroke="#a78bfa" stroke-width="1.6" stroke-dasharray="7 5" marker-end="url(#violet)"/>
+  <text x="600" y="680" class="edge" text-anchor="middle">Return issue snapshot for enrichment</text>
+  <path d="M354 742 H127" fill="none" stroke="#22d3ee" stroke-width="1.6" stroke-dasharray="7 5" marker-end="url(#cyan)"/>
+  <text x="240" y="733" class="edge" text-anchor="middle">201 Created after enrichment</text>
+  <rect x="36" y="775" width="1128" height="30" rx="6" fill="#17243a"/>
+  <text x="51" y="796" class="note" text-anchor="start">If the HTTP reply is lost, retry with the same request_id and payload to recover the issue number.</text>
+</svg>

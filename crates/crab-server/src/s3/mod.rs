@@ -42,6 +42,7 @@ use s3s::{
 };
 use tokio::sync::Semaphore;
 
+use crate::server::http::owner::{self, Dispatch, Surface};
 use crate::{app, auth::Principal, repository::Repository, server::Server};
 
 mod content;
@@ -68,17 +69,7 @@ struct Tenants {
 
 /// Builds the S3 service for this server's catalog repositories.
 pub(crate) fn service(server: Arc<Server>) -> S3Service {
-    let domain = server
-        .s3
-        .as_ref()
-        .and_then(|s3| s3.url.as_ref())
-        .and_then(|url| {
-            let host = url.host_str()?.to_ascii_lowercase();
-            Some(match url.port() {
-                Some(port) => format!("{host}:{port}"),
-                None => host,
-            })
-        });
+    let host = bucket_host(&server);
     let keys = Arc::new(Keys {
         server: Arc::clone(&server),
         verified: Mutex::default(),
@@ -95,8 +86,8 @@ pub(crate) fn service(server: Arc<Server>) -> S3Service {
     // Keys are repository paths; a collapsed `//` would name another file.
     config.normalize_forward_slash_path = false;
     builder.set_config(Arc::new(StaticConfigProvider::new(Arc::new(config))));
-    if let Some(domain) = domain {
-        builder.set_host(BucketHosts { domain });
+    if let Some(host) = host {
+        builder.set_host(host);
     }
     builder.build()
 }
@@ -107,28 +98,83 @@ pub(crate) async fn serve(
     listener: tokio::net::TcpListener,
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> std::io::Result<()> {
-    let service = service(server);
-    let app = axum::Router::new().fallback_service(tower::service_fn(
+    axum::serve(listener, router(server))
+        .with_graceful_shutdown(shutdown)
+        .await
+}
+
+pub(crate) fn router(server: Arc<Server>) -> axum::Router {
+    let host = bucket_host(&server);
+    let service = service(server.clone());
+    axum::Router::new().fallback_service(tower::service_fn(
         move |request: axum::extract::Request| {
             let service = service.clone();
+            let server = server.clone();
+            let repository = object_repository(&server, host.as_ref(), &request);
             async move {
+                let request = match owner::dispatch(&server, request, repository, Surface::S3).await
+                {
+                    Dispatch::Local(request) => request,
+                    Dispatch::Response(response) => return Ok::<_, Infallible>(response),
+                };
                 let request = request.map(s3s::Body::http_body_unsync);
-                // s3s answers protocol failures as S3 responses; an error here
-                // is an internal failure it has already logged.
-                Ok::<_, Infallible>(match service.call(request).await {
+                Ok(match service.call(request).await {
                     Ok(response) => response.map(axum::body::Body::new),
                     Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
                 })
             }
         },
-    ));
-    axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown)
-        .await
+    ))
+}
+
+fn bucket_host(server: &Server) -> Option<BucketHosts> {
+    let url = server.s3.as_ref()?.url.as_ref()?;
+    let host = url.host_str()?.to_ascii_lowercase();
+    Some(BucketHosts {
+        domain: url
+            .port()
+            .map_or_else(|| host.clone(), |port| format!("{host}:{port}")),
+    })
+}
+
+fn object_repository(
+    server: &Server,
+    host: Option<&BucketHosts>,
+    request: &axum::extract::Request,
+) -> Option<uuid::Uuid> {
+    let path = urlencoding::decode(request.uri().path()).ok()?;
+    let authority = request
+        .headers()
+        .get(axum::http::header::HOST)
+        .and_then(|value| value.to_str().ok())
+        .or_else(|| {
+            request
+                .uri()
+                .authority()
+                .map(axum::http::uri::Authority::as_str)
+        });
+    let virtual_host = host
+        .zip(authority)
+        .and_then(|(host, authority)| host.parse_host_header(authority).ok());
+    let parsed = s3s::path::parse_virtual_hosted_style(
+        virtual_host.as_ref().and_then(VirtualHost::bucket),
+        &path,
+    )
+    .ok()?;
+    let s3s::path::S3Path::Object { bucket, key } = parsed else {
+        // Bucket operations can span many repositories and stay at ingress.
+        return None;
+    };
+    let (repository, _) = split_key(&key)?;
+    server
+        .repositories
+        .get(&(bucket.into(), repository.into()))
+        .map(|repository| repository.id)
 }
 
 /// Virtual-hosted addressing below the configured S3 host. Every other host
 /// is path-style, so clients that reach an address directly keep working.
+#[derive(Clone)]
 struct BucketHosts {
     domain: String,
 }

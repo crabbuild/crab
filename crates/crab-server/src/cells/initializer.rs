@@ -1,88 +1,87 @@
+use std::sync::Arc;
+
 use cellar::sdk::ShutdownMode;
 use tokio::net::TcpListener;
+use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use uuid::Uuid;
 
-use crate::{
-    Config, Error, Result,
-    catalog::{CatalogStore, RepositoryApplicationState},
-};
+use crate::{Config, Error, Result};
 
-pub(crate) async fn prepare_repository(
+pub(crate) async fn with_maintenance<T>(
     config: &Config,
-    catalog: &CatalogStore,
-    repository: Uuid,
-    pending: RepositoryApplicationState,
-) -> Result<()> {
-    if !catalog
-        .needs_cell_initialization(repository, pending)
-        .await?
-    {
-        return Ok(());
-    }
+    run: impl AsyncFnOnce(Arc<super::CellClient>) -> Result<T>,
+) -> Result<T> {
     std::fs::create_dir_all(&config.cells.data_dir)?;
     let local = tempfile::Builder::new()
         .prefix("crab-cellar-init-")
         .tempdir_in(&config.cells.data_dir)?;
     let public = TcpListener::bind("127.0.0.1:0").await?;
     let internal = TcpListener::bind("127.0.0.1:0").await?;
-    let address = internal.local_addr()?;
+    let peer = TcpListener::bind((config.management_listen.ip(), 0)).await?;
+    let address = peer.local_addr()?;
     let mut maintenance = config.clone();
     maintenance.cells.data_dir = local.path().to_owned();
-    // The initializer has no lasting local cache or peer. Catalog readiness
-    // must therefore be backed by object publication before it exits.
+    // The process has no persistent replica. Its acknowledged state must
+    // reach object storage before it closes or releases a lease.
     maintenance.cells.durability = crate::CellDurabilityMode::Object;
-    maintenance.cells.peer_advertise = url::Url::parse(&format!("https://{address}"))
-        .map_err(|_| Error::Config("repository initialization address is invalid"))?;
-    // Only a not-yet-published repository enters this short-lived node. Publish
-    // readiness after its Cellar domain has flushed and joined, so serving
-    // nodes cannot route new traffic to the initializer's loopback endpoint.
-    let client = reqwest::Client::builder()
-        .no_proxy()
-        .build()
-        .map_err(|source| Error::Cell(super::Error::sdk(source)))?;
-    let node_name = format!("crab-init-{}", Uuid::now_v7());
-    let mut budget = crate::server::capacity::CellRuntimeBudget::from_resources(
+    maintenance
+        .cells
+        .peer_advertise
+        .set_port(Some(address.port()))
+        .map_err(|_| Error::Config("maintenance Cellar peer address is invalid"))?;
+    let tls = crate::peer::tls::LoadedPeerTls::load(&maintenance.cells)?;
+    let work = TaskTracker::new();
+    let stop = CancellationToken::new();
+    let incoming = crate::peer::incoming(internal.local_addr()?, work.clone(), stop.clone())?;
+    let transport = crate::peer::PeerTransport::start(&tls).await?;
+    let node_name = format!("crab-maintenance-{}", Uuid::now_v7());
+    let budget = crate::server::capacity::CellRuntimeBudget::from_resources(
         crate::resources::local_resources(local.path(), config.cells.local_disk_limit_bytes)?,
     )?;
-    budget.max_active_cells = 1;
-    let started = match super::runtime::start(
+    let started = super::runtime::start(
         &maintenance,
         public.local_addr()?,
         internal,
         node_name.clone(),
-        client.clone(),
-        client,
+        transport.http.clone(),
+        transport.stream_http.clone(),
         budget,
     )
-    .await
-    {
+    .await;
+    let started = match started {
         Ok(started) => started,
         Err(error) => {
-            // Failed startup cannot prove that all begun native work joined.
             let _retained = local.keep();
+            let _ = transport.shutdown().await;
             return Err(error.into());
         }
     };
-    let initialized: Result<()> = async {
-        let cell = started.client.repository(repository)?;
-        cell.client.initialize(repository).await?;
-        Ok(())
-    }
-    .await;
-    let stopped = match started.node.shutdown(ShutdownMode::Preserve).await {
-        Ok(stopped) => stopped,
-        Err(error) => {
-            let _retained = local.keep();
-            return Err(super::Error::sdk(error).into());
-        }
-    };
-    if let Err(error) = super::runtime::finish_shutdown(stopped) {
-        // A failed drain may leave recovery evidence in this directory.
+    let stopped = stop.clone();
+    let peer = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
+        axum::serve(tls.listener(peer), incoming)
+            .with_graceful_shutdown(stopped.cancelled_owned())
+            .await
+    }));
+    let result = run(started.client).await;
+    let stopped = started
+        .node
+        .shutdown(ShutdownMode::Preserve)
+        .await
+        .map_err(super::Error::sdk)
+        .and_then(super::runtime::finish_shutdown);
+    stop.cancel();
+    let peer_result = peer.await;
+    work.close();
+    work.wait().await;
+    let transport_result = transport.shutdown().await;
+    if let Err(error) = stopped {
         let _retained = local.keep();
         return Err(error.into());
     }
-    initialized?;
-    wait_for_initializer_lease(config, &node_name).await
+    peer_result??;
+    transport_result?;
+    wait_for_initializer_lease(config, &node_name).await?;
+    result
 }
 
 async fn wait_for_initializer_lease(config: &Config, node: &str) -> Result<()> {

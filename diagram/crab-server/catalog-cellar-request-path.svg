@@ -1,0 +1,142 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 1020" role="img" aria-labelledby="title description">
+  <title id="title">Route a repository request to its Crab owner</title>
+  <desc id="description">In this ten-node example, a client connects to Crab Node 2. Node 2 resolves the public name through the route partition on Node 4, then gets repository metadata by UUID from Node 9. Cellar resolves the current owner of Repository UUID and routes the repository-scoped read or write to Node 7 over private mutual TLS. Node 7 checks current authorization, runs the Crab handler, and returns the response or stream through Node 2. The same handler runs locally when the receiving node owns the Cell. The lower panels show pull request and organization project workflows.</desc>
+  <defs>
+    <style>
+      text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
+      .title { fill: #f8fafc; font-size: 27px; font-weight: 700; }
+      .subtitle { fill: #b5c3d6; font-size: 16px; }
+      .name { fill: #f8fafc; font-size: 17px; font-weight: 700; }
+      .detail, .edge { fill: #d0daea; font-size: 15px; }
+      .edge { font-weight: 500; }
+      .label { fill: #b5c3d6; font-size: 13px; font-weight: 700; letter-spacing: 1px; }
+      .code { font-family: ui-monospace, "SF Mono", Consolas, monospace; font-size: 14px; }
+      .panel { fill: #101c30; stroke: #344660; }
+      .client { fill: #102c3b; stroke: #22d3ee; }
+      .crab, .metadata { fill: #102e2e; stroke: #34d399; }
+      .route, .entity { fill: #222445; stroke: #a78bfa; }
+      .git { fill: #332b27; stroke: #fbbf24; }
+      .org { fill: #142b46; stroke: #60a5fa; }
+      .life { fill: none; stroke: #52647e; stroke-width: 1; stroke-dasharray: 5 6; }
+      .arrow { fill: none; stroke-width: 1.7; }
+      .http { stroke: #22d3ee; marker-end: url(#cyan); }
+      .route-call { stroke: #a78bfa; marker-end: url(#violet); }
+      .metadata-call { stroke: #34d399; marker-end: url(#green); }
+      .read { stroke: #60a5fa; marker-end: url(#blue); }
+      .git-call { stroke: #fbbf24; marker-end: url(#amber); }
+      .return { stroke-dasharray: 7 5; }
+    </style>
+    <pattern id="grid" width="40" height="40" patternUnits="userSpaceOnUse">
+      <path d="M40 0H0V40" fill="none" stroke="#1a2940" stroke-width=".6"/>
+    </pattern>
+    <marker id="cyan" markerWidth="9" markerHeight="7" refX="8" refY="3.5" orient="auto"><path d="M0 0 9 3.5 0 7Z" fill="#22d3ee"/></marker>
+    <marker id="violet" markerWidth="9" markerHeight="7" refX="8" refY="3.5" orient="auto"><path d="M0 0 9 3.5 0 7Z" fill="#a78bfa"/></marker>
+    <marker id="green" markerWidth="9" markerHeight="7" refX="8" refY="3.5" orient="auto"><path d="M0 0 9 3.5 0 7Z" fill="#34d399"/></marker>
+    <marker id="blue" markerWidth="9" markerHeight="7" refX="8" refY="3.5" orient="auto"><path d="M0 0 9 3.5 0 7Z" fill="#60a5fa"/></marker>
+    <marker id="amber" markerWidth="9" markerHeight="7" refX="8" refY="3.5" orient="auto"><path d="M0 0 9 3.5 0 7Z" fill="#fbbf24"/></marker>
+  </defs>
+
+  <rect width="1280" height="1020" rx="18" fill="#0f172a"/>
+  <rect width="1280" height="1020" rx="18" fill="url(#grid)"/>
+  <text x="36" y="48" class="title">Route a repository request to its Crab owner</text>
+  <text x="36" y="75" class="subtitle">Proposed fleet routing. Any of the ten Crab nodes can accept the public request.</text>
+
+  <path d="M132 166V558 M386 166V558 M642 166V365 M898 166V365 M1150 166V518" class="life"/>
+  <rect x="36" y="104" width="192" height="62" rx="10" class="client"/>
+  <rect x="276" y="104" width="220" height="62" rx="10" class="crab"/>
+  <rect x="532" y="104" width="220" height="62" rx="10" class="route"/>
+  <rect x="784" y="104" width="228" height="62" rx="10" class="metadata"/>
+  <rect x="1056" y="104" width="188" height="62" rx="10" class="entity"/>
+  <g text-anchor="middle">
+    <text x="132" y="130" class="name">Public client</text>
+    <text x="132" y="151" class="detail">Browser, Git, LFS, S3</text>
+    <text x="386" y="130" class="name">Crab Node 2</text>
+    <text x="386" y="151" class="detail">Ingress and response relay</text>
+    <text x="642" y="130" class="name">Route partition owner</text>
+    <text x="642" y="151" class="detail">Crab Node 4</text>
+    <text x="898" y="130" class="name">Metadata partition owner</text>
+    <text x="898" y="151" class="detail">Crab Node 9</text>
+    <text x="1150" y="130" class="name">Crab Node 7</text>
+    <text x="1150" y="151" class="detail">Repository Cell owner</text>
+
+    <path d="M139 204H379" class="arrow http"/>
+    <text x="259" y="194" class="edge">Repository read or write</text>
+    <path d="M393 248H635" class="arrow route-call"/>
+    <text x="514" y="238" class="edge">Query by normalized name</text>
+    <path d="M635 287H393" class="arrow route-call return"/>
+    <text x="514" y="277" class="edge">Repository UUID and name claim</text>
+    <path d="M393 326H891" class="arrow metadata-call"/>
+    <text x="642" y="316" class="edge">Query metadata by repository UUID</text>
+    <path d="M891 365H393" class="arrow metadata-call return"/>
+    <text x="642" y="355" class="edge">Canonical name, readiness, grants, and Git prefix</text>
+  </g>
+
+  <rect x="276" y="389" width="786" height="57" rx="9" class="panel"/>
+  <text x="294" y="413" class="detail">Node 2 binds the request to the UUID and checks route identity and readiness.</text>
+  <text x="294" y="433" class="detail">Cellar resolves the live owner of Repository(UUID). A local owner runs the handler directly.</text>
+
+  <g text-anchor="middle">
+    <path d="M393 478H1143" class="arrow route-call"/>
+    <text x="768" y="468" class="edge">Forward the UUID-bound request to Node 7 over private mTLS</text>
+    <path d="M1143 518H393" class="arrow route-call return"/>
+    <text x="768" y="508" class="edge">Node 7 checks current access, executes, and returns the response or stream</text>
+    <path d="M379 558H139" class="arrow http return"/>
+    <text x="259" y="548" class="edge">Relay status, headers, and body</text>
+  </g>
+
+  <rect x="36" y="582" width="1208" height="65" rx="10" class="panel"/>
+  <text x="54" y="608" class="name">Cellar ownership selects the repository handler</text>
+  <text x="54" y="631" class="detail">The owner runs Crab’s Cell and Git operations. After failover, Cellar restores the Cell and routes new requests to the replacement owner.</text>
+
+  <rect x="36" y="672" width="596" height="296" rx="12" class="panel"/>
+  <rect x="648" y="672" width="596" height="296" rx="12" class="panel"/>
+  <text x="54" y="704" class="name">Pull requests</text>
+  <text x="54" y="726" class="detail">PR and review state stay in the base Repository Cell.</text>
+  <text x="666" y="704" class="name">Organization projects</text>
+  <text x="666" y="726" class="detail">Enter by organization UUID. Resolve linked repository metadata by UUID.</text>
+
+  <text x="54" y="753" class="label">READ PR AND COMPARISON DATA</text>
+  <rect x="54" y="763" width="249" height="39" rx="7" class="entity"/>
+  <path d="M303 783H348" class="arrow git-call"/>
+  <rect x="349" y="763" width="265" height="39" rx="7" class="git"/>
+  <text x="179" y="788" class="detail" text-anchor="middle">Read PR in base Cell</text>
+  <text x="481" y="788" class="detail" text-anchor="middle">Read base and head Git snapshots</text>
+
+  <text x="54" y="825" class="label">CREATE PR</text>
+  <rect x="54" y="835" width="249" height="39" rx="7" class="git"/>
+  <path d="M303 855H348" class="arrow route-call"/>
+  <rect x="349" y="835" width="265" height="39" rx="7" class="entity"/>
+  <text x="179" y="860" class="detail" text-anchor="middle">Capture Git ref tips</text>
+  <text x="481" y="860" class="detail" text-anchor="middle">Write PR in base Cell</text>
+
+  <text x="54" y="897" class="label">MERGE PR</text>
+  <rect x="54" y="907" width="171" height="39" rx="7" class="entity"/>
+  <path d="M225 927H248" class="arrow git-call"/>
+  <rect x="249" y="907" width="170" height="39" rx="7" class="git"/>
+  <path d="M419 927H442" class="arrow route-call"/>
+  <rect x="443" y="907" width="171" height="39" rx="7" class="entity"/>
+  <text x="139" y="932" class="detail" text-anchor="middle">Reserve in base Cell</text>
+  <text x="334" y="932" class="detail" text-anchor="middle">Publish Git ref</text>
+  <text x="529" y="932" class="detail" text-anchor="middle">Complete in base Cell</text>
+
+  <text x="666" y="753" class="label">READ PROJECT ITEMS</text>
+  <rect x="666" y="763" width="246" height="39" rx="7" class="org"/>
+  <path d="M912 783H955" class="arrow read"/>
+  <rect x="956" y="763" width="270" height="39" rx="7" class="entity"/>
+  <text x="789" y="788" class="detail" text-anchor="middle">Read planning rows in Org Cell</text>
+  <text x="1091" y="788" class="detail" text-anchor="middle">Read work from Repository Cells</text>
+
+  <text x="666" y="825" class="label">CREATE LINKED ISSUE</text>
+  <rect x="666" y="835" width="169" height="39" rx="7" class="org"/>
+  <path d="M835 855H858" class="arrow route-call"/>
+  <rect x="859" y="835" width="174" height="39" rx="7" class="entity"/>
+  <path d="M1033 855H1056" class="arrow read"/>
+  <rect x="1057" y="835" width="169" height="39" rx="7" class="org"/>
+  <text x="750" y="860" class="detail" text-anchor="middle">Reserve in Org Cell</text>
+  <text x="946" y="860" class="detail" text-anchor="middle">Create in Repo Cell</text>
+  <text x="1142" y="860" class="detail" text-anchor="middle">Resolve in Org Cell</text>
+
+  <text x="666" y="906" class="detail">Read both scopes with current access checks and redact unreadable work.</text>
+  <text x="666" y="931" class="detail">Planning edits stay in the Organization Cell.</text>
+  <text x="36" y="997" class="detail">Reservations and durable results let Crab resume writes across Git and Cell boundaries.</text>
+</svg>
