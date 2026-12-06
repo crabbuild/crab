@@ -4,8 +4,8 @@
 
 | Field | Value |
 | --- | --- |
-| Status | Local 115 MiB compatibility verified. The verified-binding build returned 32 correct results in all ten 10 GiB cohorts and both mixed waves. The warm deep-page p95 reached 1,041 ms against the 750 ms gate. Stable cold admission, cross-replica tenant isolation, and first-cloud qualification remain open. |
-| Source baseline | `codex/crab-datasets` rebased onto `f23a41a9249`, reviewed 2026-12-05. The qualification reports identify their captured binary separately. |
+| Status | Local 115 MiB compatibility and two independent 81 MiB runs pass on the capture-admission build. The latest 10 GiB replay returned all mixed reads, and warm deep p95 reached 666 ms. Cold first and spread waves rejected requests. Warm equality and spread exceeded 750 ms. Stable 10 GiB admission, cross-replica tenant isolation, and first-cloud qualification remain open. |
+| Source baseline | `codex/crab-datasets` rebased onto `76712074e4c`. The qualification reports identify their captured binary separately. |
 | Priority, effort, risk | P0 · L · High, across publication, authorization, and retention |
 | First delivery | 10 GiB pre-sharded Parquet split with pinned browsing, one selective filter, and one-shard rebuild |
 | Release dependency | Exact-build provider, identity, and recovery qualification for each advertised deployment |
@@ -324,6 +324,7 @@ replacement revision. The Data Studio fixture covers projection and continuation
 | Three-worker fixture staging (`dataset-parallel-fixture-smoke.json`, `dataset-parallel-fixture-gb.json`) | The exact 10 GiB fixture and query digests matched the previous serial run. Staging took 26m31s compared with 42m11s serially. All ten standard cohorts returned 32 correct results and the replacement reopened zero unchanged source objects. The verifier rejected the warm latency gate. Warm first/deep/equality/spread p95 was 1,351/2,365/1,780/1,099 ms. Both mixed runs completed all Git fetches and ref reads. Cold and warm mixed dataset runs completed 32 and 30 of 32. |
 | Job-local preparation catalogs (`dataset-preparation-catalog-smoke.json`) | All 20 focused tests and the 81 MiB verifier passed. Relative to the previous smoke run with identical fixture and query digests, preparation used 259 versus 496 body requests and the same 2,635,050 source bytes. Observed preparation time was 1.64s versus 9.89s. The HTTP test proves one preparation claim across two native shards and a separate claim for pages. |
 | Verified file and shard bindings (`dataset-projection-bindings-smoke.json`, `dataset-projection-bindings-smoke-b.json`, `dataset-projection-bindings-gb.json`) | At `964aadfab63`, 53 hydration tests, 12 focused server tests, and strict Clippy passed. Both 81 MiB runs reduced the warm deep wave from 288 to 84 body requests. Run B passed the verifier. Run A returned 8 of 32 cold equality pages and reported 24 page admission rejections. Both mixed waves in both runs returned all 32 dataset reads and all Git and ref peers. The 10 GiB replay used the same fixture and ordered query digests as the three-worker baseline. All ten standard and both mixed waves returned 32 correct results. Warm first, deep, equality, and spread p95 moved from 1,351/2,365/1,780/1,099 ms to 164/1,041/274/194 ms. The verifier rejected warm deep against the 750 ms gate. The warm deep wave made 209 instead of 295 body requests and read zero xorb bytes. Preparation used 1,878 instead of 3,185 body requests across the preparation and binding changes. Replacement reopened zero unchanged source objects. |
+| Capture-only projection admission (`dataset-capture-admission-mb.json`, `dataset-capture-admission-smoke-a.json`, `dataset-capture-admission-smoke-b.json`, `dataset-capture-admission-gb-a.json`) | At `d8d0813fd6b`, 21 focused server tests, strict Clippy, 115 MiB compatibility, and both independent 81 MiB reports passed. A paused origin write proved that a second reader of the same capture leaves payload capacity available. The 10 GiB replay matched the previous fixture and ordered query digests. Cold first and spread returned 30 and 23 of 32 with page-admission rejections. All other standard cohorts and both mixed waves returned 32 correct dataset reads. All Git and ref peers completed, and replacement reopened zero unchanged source objects. Warm first, deep, equality, and spread p95 measured 538/666/761/1,761 ms. The run shared the host with other RustFS work. The verifier rejected cold first. |
 
 The same verified-binding binary passed 115 MiB compatibility
 (`dataset-projection-bindings-mb.json`).
@@ -413,12 +414,14 @@ Record mixed-traffic evidence before the first cloud pilot. [Transfer admission]
 3. **D1.3 · Requalify the 10 GiB path (M).** After `sharded-smoke` reaches
    32 correct responses in every wave, run `gb` twice on fresh RustFS state
    using the same build. Stage with up to three workers and fold the shard
-   digests in manifest order. The latest warm deep wave spent a median 219 ms
-   in the page queue, with a maximum 876 ms waiting for a projection slot and
-   a median 21 ms reading ranges. The failed cold smoke wave spent a median
-   1.72 s waiting for a projection slot among successful requests. Measure
-   provider lease acquisition and shared capture separately, then keep
-   coalesced capture waiters from occupying the payload capacity. Attribute
+   digests in manifest order. On the capture-admission build, all waiting
+   readers leave projection capacity available until the shared catalog is
+   ready. They still occupy admitted page capacity. In the cold first wave,
+   registration reached 1.22 s and successful requests waited a median 1.70 s
+   for page capacity. In the warm spread wave, projection-slot wait reached
+   2.16 s and range delivery took a median 17 ms. Separate local queue time
+   from origin lease acquisition and retirement. Qualify bounded cold capture
+   and payload scheduling together while protecting mixed traffic. Attribute
    remaining metadata bodies by object family before tuning the cache budget.
    Replay the qualifying
    workload on the intended cloud and deployment profile. Compare ordered
