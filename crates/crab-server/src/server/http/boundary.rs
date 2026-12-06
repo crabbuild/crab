@@ -15,6 +15,52 @@ use uuid::Uuid;
 
 use super::moved;
 
+const PAGE_POLICY: &str = "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; connect-src 'self' https://extensions.duckdb.org; style-src 'self' 'unsafe-inline'; worker-src 'self' blob:; img-src 'self' data: blob:; media-src 'self' blob:; frame-src 'self' blob:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'";
+
+fn python_worker_policy(path: &str, origin: &str) -> Option<axum::http::HeaderValue> {
+    let name = path
+        .strip_prefix("/assets/python-worker-")?
+        .strip_suffix(".js")?;
+    if name.is_empty()
+        || !name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+    {
+        return None;
+    }
+    // Installed Python packages execute in this worker. The asset prefix lets
+    // it boot Pyodide without granting fetch access to authenticated Crab APIs.
+    const PYODIDE_CDN: &str = "https://cdn.jsdelivr.net/pyodide/";
+    let uri = origin.parse::<axum::http::Uri>().ok()?;
+    let host = uri.host()?.trim_matches(['[', ']']);
+    // CSP host sources can match DNS names and 127.0.0.1. Other IP hosts
+    // boot the same pinned runtime from Pyodide's distribution instead.
+    let assets = if host != "127.0.0.1" && host.parse::<IpAddr>().is_ok() {
+        PYODIDE_CDN.to_owned()
+    } else {
+        format!("{origin}/assets/")
+    };
+    axum::http::HeaderValue::from_str(&format!(
+        "default-src 'none'; script-src {assets} 'wasm-unsafe-eval'; connect-src {assets} https://pypi.org https://files.pythonhosted.org {PYODIDE_CDN}"
+    )).ok()
+}
+
+#[cfg(test)]
+#[test]
+fn python_worker_can_fetch_runtime_assets_and_packages_only() {
+    let origin = "https://crab.example";
+    let policy = python_worker_policy("/assets/python-worker-2T_v3.js", origin).unwrap();
+    assert_eq!(
+        policy,
+        "default-src 'none'; script-src https://crab.example/assets/ 'wasm-unsafe-eval'; connect-src https://crab.example/assets/ https://pypi.org https://files.pythonhosted.org https://cdn.jsdelivr.net/pyodide/"
+    );
+    assert!(python_worker_policy("/assets/python-worker-directory/nested.js", origin).is_none());
+    assert!(python_worker_policy("/assets/duckdb-worker-2T_v3.js", origin).is_none());
+    let ip_policy =
+        python_worker_policy("/assets/python-worker-2T_v3.js", "http://[::1]:8788").unwrap();
+    assert!(!ip_policy.to_str().unwrap().contains("[::1]"));
+}
+
 pub(super) async fn protect(
     State(server): State<Arc<Server>>,
     request: Request,
@@ -87,6 +133,17 @@ async fn boundary_request(server: Arc<Server>, mut request: Request, next: Next)
     if !valid_host {
         return StatusCode::FORBIDDEN.into_response();
     }
+    let response_policy = if request.uri().path().starts_with("/assets/python-worker-") {
+        let origin = server
+            .auth
+            .as_ref()
+            .map(crate::auth::Authentication::origin)
+            .or_else(|| host.map(|host| format!("http://{host}")));
+        origin.and_then(|origin| python_worker_policy(request.uri().path(), &origin))
+    } else {
+        None
+    }
+    .unwrap_or_else(|| axum::http::HeaderValue::from_static(PAGE_POLICY));
     // A delegated request carries the principal its outer GitHub API request
     // authenticated. Extensions never cross the network, so none is forged.
     let delegated = request
@@ -487,13 +544,17 @@ async fn boundary_request(server: Arc<Server>, mut request: Request, next: Next)
         .headers_mut()
         .entry("cache-control")
         .or_insert(axum::http::HeaderValue::from_static("no-store"));
+    response
+        .headers_mut()
+        .insert("content-security-policy", response_policy);
     (
         [
             ("x-content-type-options", "nosniff"),
             ("referrer-policy", "same-origin"),
-            ("content-security-policy", "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; connect-src 'self' https://extensions.duckdb.org; style-src 'self' 'unsafe-inline'; worker-src 'self' blob:; img-src 'self' data: blob:; media-src 'self' blob:; frame-src 'self' blob:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'"),
-        ], response,
-    ).into_response()
+        ],
+        response,
+    )
+        .into_response()
 }
 
 fn public_account_action(method: &axum::http::Method, uri: &axum::http::Uri) -> bool {

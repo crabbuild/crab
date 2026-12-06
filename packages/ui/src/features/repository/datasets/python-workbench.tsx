@@ -8,38 +8,39 @@ import {
 } from "@/components/ui/dropdown-menu";
 import { Spinner } from "@/components/ui/spinner";
 import { endpoint, request, useRequest, type Repository } from "@/lib/api";
-import { defaultKeymap, history, historyKeymap } from "@codemirror/commands";
-import { python } from "@codemirror/lang-python";
-import {
-  indentOnInput,
-  indentUnit,
-  syntaxHighlighting,
-} from "@codemirror/language";
-import {
-  drawSelection,
-  EditorView,
-  keymap,
-  lineNumbers,
-} from "@codemirror/view";
 import {
   ChevronDownIcon,
   PlayIcon,
   SquareFillIcon,
   SyncIcon,
 } from "@primer/octicons-react";
-import { useEffect, useId, useRef, useState } from "react";
+import { useContext, useEffect, useId, useMemo, useRef, useState } from "react";
+import { RequestIdentity } from "@/lib/request-lifetime";
 import type { DatasetRow } from "./chart-data";
 import {
   IndexPreparing,
   preparationPoll,
   type PendingPreparation,
 } from "./preparation";
-import { pythonHighlight } from "./python-syntax";
-import type { PythonMessage, PythonOutput, PythonRun } from "./python-worker";
+import { PythonEditor } from "./python-editor";
+import { PythonOutputs } from "./python-outputs";
+import type { startPythonLanguage } from "./python-language";
+import { PythonProjectPanel } from "./python-project-panel";
+import { loadProject, starter, type Dependency } from "./python-project";
+import type { PythonMessage, PythonRequest } from "./python-worker";
+import { PythonWorkspace } from "./python-workspace";
 
 const sampleSize = 100;
 const examples = {
-  "Preview rows": "# Show the first five rows.\nrows[:5]",
+  "Preview rows": starter,
+  "Show a flow diagram": [
+    'display({"text/markdown": """',
+    "```mermaid",
+    "flowchart LR",
+    "    A[Dataset sample] --> B[Python analysis] --> C[Result]",
+    "```",
+    '"""}, raw=True)',
+  ].join("\n"),
   "Count missing values": [
     "columns = list(dict.fromkeys(key for row in rows for key in row))",
     "[",
@@ -73,36 +74,11 @@ type Sample = {
   next_cursor?: string | null;
 };
 type RunState =
-  | PythonMessage
+  | Exclude<PythonMessage, { state: "configured" | "types" }>
   | { state: "idle" }
   | { state: "starting" }
-  | { state: "stopped" };
-
-const editorTheme = EditorView.theme({
-  "&": { color: "var(--foreground)", backgroundColor: "var(--background)" },
-  ".cm-scroller": {
-    fontFamily: "var(--font-mono)",
-    fontSize: "var(--text-caption)",
-    lineHeight: "1.65",
-  },
-  ".cm-content": {
-    minHeight: "14rem",
-    paddingBlock: "10px",
-    caretColor: "var(--foreground)",
-  },
-  ".cm-line": { paddingInline: "10px" },
-  ".cm-gutters": {
-    backgroundColor: "var(--muted)",
-    color: "var(--muted-foreground)",
-    border: "0",
-  },
-  ".cm-lineNumbers .cm-gutterElement": { paddingInline: "8px" },
-  ".cm-selectionBackground, ::selection": {
-    backgroundColor: "var(--secondary) !important",
-  },
-  ".cm-cursor": { borderLeftColor: "var(--foreground)" },
-  "&.cm-focused": { outline: "none" },
-});
+  | { state: "stopped" }
+  | { state: "ready" };
 
 async function loadSample(
   ...args: Parameters<typeof request<Sample | PendingPreparation>>
@@ -127,6 +103,15 @@ export default function PythonWorkbench({
   split,
   csrf,
 }: Props) {
+  const account = useContext(RequestIdentity);
+  const projectKey = JSON.stringify([
+    "crab-python-project",
+    account,
+    repo.id,
+    rev,
+    config,
+    split,
+  ]);
   const sample = useRequest(
     endpoint(repo, "datasets/rows", {
       rev,
@@ -154,142 +139,234 @@ export default function PythonWorkbench({
             onRetry={sample.retry}
           />
         ) : (
-          <Worksheet sample={data} />
+          <Worksheet key={projectKey} projectKey={projectKey} sample={data} />
         )
       }
     </Result>
   );
 }
 
-function Worksheet({ sample }: { sample: Sample }) {
+function Worksheet({
+  sample,
+  projectKey,
+}: {
+  sample: Sample;
+  projectKey: string;
+}) {
   const help = useId();
-  const container = useRef<HTMLDivElement>(null);
-  const editor = useRef<EditorView>(null);
   const worker = useRef<Worker>(null);
   const active = useRef(false);
-  const runRef = useRef(() => {});
-  const [canRun, setCanRun] = useState(true);
+  const [project, setProject] = useState(() => loadProject(projectKey));
   const [result, setResult] = useState<RunState>({ state: "idle" });
-  const busy = result.state === "starting" || result.state === "running";
+  const [versions, setVersions] = useState<Record<string, string>>({});
+  const [dependencyError, setDependencyError] = useState("");
+  const [packageTypes, setPackageTypes] = useState<Record<string, string>>({});
+  const [language, setLanguage] =
+    useState<ReturnType<typeof startPythonLanguage>>();
+  const [languageFailed, setLanguageFailed] = useState(false);
+  const [languageAttempt, setLanguageAttempt] = useState(0);
+  const filesRef = useRef(project.files);
+  filesRef.current = project.files;
+  const columns = useMemo(
+    () =>
+      [...new Set(sample.rows.flatMap(({ row }) => Object.keys(row)))].slice(
+        0,
+        100,
+      ),
+    [sample.rows],
+  );
+  const busy =
+    result.state === "starting" ||
+    result.state === "running" ||
+    result.state === "installing";
+  const file =
+    project.files.find(({ path }) => path === project.active) ??
+    project.files[0];
+
+  useEffect(() => () => worker.current?.terminate(), []);
+
+  useEffect(() => {
+    let disposed = false;
+    let server: ReturnType<typeof startPythonLanguage> | undefined;
+    setLanguage(undefined);
+    setLanguageFailed(false);
+    const fail = () => {
+      if (!disposed) {
+        setLanguage(undefined);
+        setLanguageFailed(true);
+      }
+    };
+    void import("./python-language")
+      .then(async ({ startPythonLanguage }) => {
+        if (disposed) return;
+        server = startPythonLanguage(
+          filesRef.current,
+          packageTypes,
+          columns,
+          {
+            select: (path) =>
+              setProject((project) => ({ ...project, active: path })),
+            edit: (path, source) =>
+              setProject((project) => ({
+                ...project,
+                files: project.files.map((file) =>
+                  file.path === path ? { ...file, source } : file,
+                ),
+              })),
+          },
+          fail,
+        );
+        if ((await server.ready) && !disposed) {
+          server.reconcile(filesRef.current);
+          setLanguage(server);
+        }
+      })
+      .catch(fail);
+    return () => {
+      disposed = true;
+      server?.close();
+    };
+  }, [packageTypes, columns, languageAttempt]);
+
+  useEffect(() => {
+    language?.reconcile(project.files);
+  }, [language, project.files]);
+
+  useEffect(() => {
+    try {
+      sessionStorage.setItem(projectKey, JSON.stringify(project));
+    } catch {
+      // Editing and execution still work in browsers with storage disabled.
+    }
+  }, [projectKey, project]);
 
   function disposeWorker() {
     active.current = false;
     worker.current?.terminate();
     worker.current = null;
+    setVersions({});
   }
 
-  function run() {
-    const code = editor.current?.state.doc.toString();
-    if (!code?.trim() || active.current) return;
+  function stop() {
+    disposeWorker();
+    setResult({ state: "stopped" });
+  }
+
+  function dispatch(command: PythonRequest) {
     active.current = true;
+    setDependencyError("");
+    function failed(message: string) {
+      disposeWorker();
+      if (command.action === "configure") {
+        const error = message
+          .split("\n")
+          .find((line) =>
+            /^(?:ValueError|RuntimeError|TypeError|OSError):/.test(line),
+          );
+        setDependencyError(error ?? message);
+        setResult({ state: "stopped" });
+      } else {
+        setResult({ state: "error", message, output: [], restart: true });
+      }
+    }
     try {
       const current =
         worker.current ??
         new Worker(new URL("./python-worker.ts", import.meta.url), {
           type: "module",
         });
-      const starting = !worker.current;
-      if (starting) {
-        worker.current = current;
-        current.onmessage = ({ data }: MessageEvent<PythonMessage>) => {
-          if (worker.current !== current) return;
-          if (data.state !== "running") active.current = false;
+      worker.current = current;
+      current.onmessage = ({ data }: MessageEvent<PythonMessage>) => {
+        if (worker.current !== current) return;
+        if (data.state === "types") {
+          setPackageTypes((previous) =>
+            Object.keys(previous).length === Object.keys(data.files).length &&
+            Object.entries(data.files).every(
+              ([path, source]) => previous[path] === source,
+            )
+              ? previous
+              : data.files,
+          );
+          return;
+        }
+        const inProgress =
+          data.state === "running" || data.state === "installing";
+        if (!inProgress) active.current = false;
+        if (data.state === "configured" && command.action === "configure") {
+          setProject((existing) => ({
+            ...existing,
+            dependencies: command.setup.dependencies,
+          }));
+          setVersions(data.versions);
+          setResult({ state: "ready" });
+        } else if (data.state === "error" && command.action === "configure") {
+          failed(data.message);
+        } else if (data.state !== "configured") {
           setResult(data);
+          if (data.state === "done") setVersions(data.versions);
           if (data.state === "error" && data.restart) disposeWorker();
-        };
-        current.onerror = () => {
-          if (worker.current !== current) return;
-          disposeWorker();
-          setResult({
-            state: "error",
-            message:
-              "The Python worker stopped. Run again to start a new session.",
-            console: "",
-            restart: true,
-          });
-        };
-      }
-      setResult({ state: starting ? "starting" : "running" });
-      current.postMessage({
-        code,
-        rows: starting ? sample.rows.map(({ row }) => row) : [],
-      } satisfies PythonRun);
+        }
+      };
+      current.onerror = () => {
+        if (worker.current === current)
+          failed(
+            "The Python worker stopped. Start a new session and try again.",
+          );
+      };
+      setResult({ state: command.setup ? "starting" : "running" });
+      current.postMessage(command);
     } catch (error) {
-      disposeWorker();
-      setResult({
-        state: "error",
-        message: String(error),
-        console: "",
-        restart: true,
-      });
+      failed(String(error));
     }
   }
-  runRef.current = run;
 
-  useEffect(() => {
-    if (!container.current) return;
-    const runFromEditor = () => {
-      runRef.current();
-      return true;
-    };
-    const view = new EditorView({
-      parent: container.current,
-      doc: examples["Preview rows"],
-      extensions: [
-        python(),
-        syntaxHighlighting(pythonHighlight),
-        lineNumbers(),
-        history(),
-        drawSelection(),
-        indentOnInput(),
-        indentUnit.of("    "),
-        EditorView.lineWrapping,
-        editorTheme,
-        keymap.of([
-          { key: "Ctrl-Enter", run: runFromEditor },
-          { mac: "Cmd-Enter", run: runFromEditor },
-          ...defaultKeymap,
-          ...historyKeymap,
-        ]),
-        EditorView.contentAttributes.of({
-          "aria-label": "Python code",
-          "aria-describedby": help,
-          "aria-multiline": "true",
-          autocapitalize: "off",
-          spellcheck: "false",
-        }),
-        EditorView.updateListener.of((update) => {
-          if (update.docChanged)
-            setCanRun(!!update.state.doc.toString().trim());
-        }),
-      ],
+  function run() {
+    if (!file.source.trim() || active.current) return;
+    dispatch({
+      action: "run",
+      entry: file.path,
+      files: project.files,
+      setup: worker.current
+        ? undefined
+        : {
+            rows: sample.rows.map(({ row }) => row),
+            dependencies: project.dependencies,
+          },
     });
-    editor.current = view;
-    return () => {
-      editor.current = null;
-      view.destroy();
-      disposeWorker();
-    };
-  }, [help]);
+  }
+
+  function changeDependencies(dependencies: Dependency[]) {
+    if (active.current) return;
+    disposeWorker();
+    dispatch({
+      action: "configure",
+      setup: { rows: sample.rows.map(({ row }) => row), dependencies },
+    });
+  }
+
+  function edit(source: string) {
+    setProject((existing) => ({
+      ...existing,
+      files: existing.files.map((item) =>
+        item.path === file.path ? { ...item, source } : item,
+      ),
+    }));
+  }
 
   const count = sample.rows.length;
   const partial = sample.next_offset != null || !!sample.next_cursor;
   return (
-    <section
-      aria-label="Python workbench"
-      className="min-w-0 overflow-hidden rounded-lg border bg-background"
-    >
-      <header className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2 border-b bg-muted/40 px-3 py-2">
-        <div>
-          <h2 className="text-sm font-semibold">Python workbench</h2>
-          <p id={help} className="text-xs text-muted-foreground">
-            {partial ? "First " : ""}
-            {count.toLocaleString()} {count === 1 ? "row" : "rows"} in{" "}
-            <code>rows</code>
-            {" · Runs in your browser"}
-          </p>
-        </div>
-        <div className="flex flex-wrap items-center gap-1.5">
+    <PythonWorkspace
+      summary={
+        <p id={help} className="text-xs text-muted-foreground">
+          {partial ? "First " : ""}
+          {count.toLocaleString()} {count === 1 ? "row" : "rows"} in{" "}
+          <code>rows</code>
+          {" · Runs in your browser"}
+        </p>
+      }
+      actions={
+        <>
           <DropdownMenu modal={false}>
             <DropdownMenuTrigger asChild>
               <Button variant="outline" size="sm">
@@ -297,176 +374,95 @@ function Worksheet({ sample }: { sample: Sample }) {
               </Button>
             </DropdownMenuTrigger>
             <DropdownMenuContent align="end">
-              {Object.entries(examples).map(([label, code]) => (
-                <DropdownMenuItem
-                  key={label}
-                  onSelect={() => {
-                    const view = editor.current;
-                    if (view)
-                      view.dispatch({
-                        changes: {
-                          from: 0,
-                          to: view.state.doc.length,
-                          insert: code,
-                        },
-                      });
-                  }}
-                >
+              {Object.entries(examples).map(([label, source]) => (
+                <DropdownMenuItem key={label} onSelect={() => edit(source)}>
                   {label}
                 </DropdownMenuItem>
               ))}
             </DropdownMenuContent>
           </DropdownMenu>
           {worker.current && !busy && (
-            <Button
-              variant="ghost"
-              size="sm"
-              onClick={() => {
-                disposeWorker();
-                setResult({ state: "stopped" });
-              }}
-            >
+            <Button variant="ghost" size="sm" onClick={stop}>
               <SyncIcon /> Reset session
             </Button>
           )}
           {busy ? (
-            <Button
-              variant="outline"
-              size="sm"
-              onClick={() => {
-                disposeWorker();
-                setResult({ state: "stopped" });
-              }}
-            >
+            <Button variant="outline" size="sm" onClick={stop}>
               <SquareFillIcon /> Stop
             </Button>
           ) : (
-            <Button size="sm" onClick={run} disabled={!canRun}>
+            <Button size="sm" onClick={run} disabled={!file.source.trim()}>
               <PlayIcon /> Run Python
             </Button>
           )}
-        </div>
-      </header>
-      <div className="grid min-w-0 md:grid-cols-2">
-        <div className="min-w-0">
-          <div className="flex min-h-8 items-center justify-between gap-2 border-b px-3 text-xs text-muted-foreground">
-            <span className="font-mono">analysis.py</span>
-            <kbd>Ctrl/⌘ + Enter</kbd>
-          </div>
-          <div
-            className="max-h-[55vh] overflow-auto focus-within:ring-2 focus-within:ring-inset focus-within:ring-ring"
-            ref={container}
-          />
-        </div>
-        <section
-          aria-label="Python output"
-          className="min-w-0 border-t md:border-l md:border-t-0"
-        >
-          <h3 className="m-0 flex min-h-8 items-center border-b px-3 text-xs font-medium">
-            Output
-          </h3>
-          <Output result={result} />
-        </section>
-      </div>
-    </section>
+        </>
+      }
+      files={
+        <PythonProjectPanel
+          project={project}
+          changeProject={setProject}
+          changeDependencies={changeDependencies}
+          versions={versions}
+          busy={busy}
+          dependencyError={dependencyError}
+        />
+      }
+      editor={
+        <PythonEditor
+          key={file.path}
+          path={file.path}
+          source={file.source}
+          help={help}
+          client={language?.client}
+          languageFailed={languageFailed}
+          retryLanguage={() => setLanguageAttempt((attempt) => attempt + 1)}
+          onChange={edit}
+          onRun={run}
+        />
+      }
+      output={<Output result={result} />}
+      outputHasError={result.state === "error"}
+    />
   );
 }
 
 function Output({ result }: { result: RunState }) {
-  if (result.state === "running" || result.state === "starting")
+  if (
+    result.state === "running" ||
+    result.state === "starting" ||
+    result.state === "installing"
+  )
     return (
       <p
         role="status"
         className="flex items-center gap-2 p-3 text-sm text-muted-foreground"
       >
         <Spinner />{" "}
-        {result.state === "starting" ? "Starting Python…" : "Running analysis…"}
+        {result.state === "starting"
+          ? "Starting Python…"
+          : result.state === "installing"
+            ? "Installing dependencies…"
+            : "Running analysis…"}
       </p>
     );
-  if (result.state === "stopped" || result.state === "idle")
+  if (
+    result.state === "stopped" ||
+    result.state === "idle" ||
+    result.state === "ready"
+  )
     return (
       <p role="status" className="p-3 text-sm text-muted-foreground">
         {result.state === "stopped"
           ? "Python session cleared. Run the code to start again."
-          : "Run the code to see its result here."}
+          : result.state === "ready"
+            ? "Dependencies updated. Run a file to continue."
+            : "Run the code to see its result here."}
       </p>
     );
-  const output: PythonOutput = result.state === "done" ? result.output : {};
   return (
-    <div className="max-h-[55vh] min-w-0 overflow-auto">
-      {result.state === "error" && (
-        <pre
-          role="alert"
-          className="whitespace-pre-wrap break-words border-b p-3 font-mono text-xs text-destructive"
-        >
-          {result.message}
-        </pre>
-      )}
-      {output.table && (
-        <>
-          {output.table.total > output.table.rows.length && (
-            <p className="px-3 py-2 text-xs text-muted-foreground">
-              Showing {output.table.rows.length} of{" "}
-              {output.table.total.toLocaleString()} rows
-            </p>
-          )}
-          <table
-            aria-label="Python result"
-            className="w-full text-left font-mono text-xs"
-          >
-            <thead className="bg-muted/40">
-              <tr>
-                {output.table.columns.map((column) => (
-                  <th
-                    scope="col"
-                    key={column}
-                    className="border-b px-3 py-2 font-medium"
-                  >
-                    {column}
-                  </th>
-                ))}
-              </tr>
-            </thead>
-            <tbody>
-              {output.table.rows.map((row, i) => (
-                <tr key={i} className="border-b last:border-b-0">
-                  {row.map((value, j) => (
-                    <td
-                      key={j}
-                      className="max-w-64 whitespace-pre-wrap px-3 py-2 align-top [overflow-wrap:anywhere]"
-                    >
-                      {value ?? (
-                        <span className="text-muted-foreground">null</span>
-                      )}
-                    </td>
-                  ))}
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </>
-      )}
-      {output.text !== undefined && (
-        <pre className="whitespace-pre-wrap break-words p-3 font-mono text-xs">
-          {output.text}
-        </pre>
-      )}
-      {result.console && (
-        <pre
-          aria-label="Python console"
-          className="whitespace-pre-wrap break-words border-t p-3 font-mono text-xs"
-        >
-          {result.console}
-        </pre>
-      )}
-      {result.state === "done" &&
-        !output.table &&
-        output.text === undefined &&
-        !result.console && (
-          <p role="status" className="p-3 text-sm text-muted-foreground">
-            Run complete.
-          </p>
-        )}
-    </div>
+    <PythonOutputs
+      items={result.output}
+      error={result.state === "error" ? result.message : undefined}
+    />
   );
 }

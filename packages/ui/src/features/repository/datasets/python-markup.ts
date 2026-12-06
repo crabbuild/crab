@@ -1,0 +1,43 @@
+import DOMPurify from "dompurify";
+
+export function sanitizePythonMarkup(html: string) {
+  return DOMPurify.sanitize(html, {
+    ALLOWED_TAGS: [
+      "p",
+      "br",
+      "pre",
+      "code",
+      "strong",
+      "b",
+      "em",
+      "i",
+      "del",
+      "s",
+      "span",
+      "div",
+      "ul",
+      "ol",
+      "li",
+      "blockquote",
+      "h1",
+      "h2",
+      "h3",
+      "h4",
+      "hr",
+      "table",
+      "caption",
+      "thead",
+      "tbody",
+      "tfoot",
+      "tr",
+      "th",
+      "td",
+      "dl",
+      "dt",
+      "dd",
+    ],
+    ALLOWED_ATTR: ["colspan", "rowspan", "scope"],
+    ALLOW_DATA_ATTR: false,
+    ALLOW_ARIA_ATTR: false,
+  });
+}

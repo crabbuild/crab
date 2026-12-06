@@ -3,6 +3,7 @@ import { cn } from "@/lib/utils";
 import { Dialog as DialogPrimitive } from "radix-ui";
 
 import { Button } from "@/components/ui/button";
+import { OverlayContainer } from "./overlay-container";
 import { XIcon } from "lucide-react";
 
 function Dialog({
@@ -18,9 +19,17 @@ function DialogTrigger({
 }
 
 function DialogPortal({
+  container,
   ...props
 }: React.ComponentProps<typeof DialogPrimitive.Portal>) {
-  return <DialogPrimitive.Portal data-slot="dialog-portal" {...props} />;
+  const preferred = React.useContext(OverlayContainer);
+  return (
+    <DialogPrimitive.Portal
+      data-slot="dialog-portal"
+      container={container ?? preferred}
+      {...props}
+    />
+  );
 }
 
 function DialogClose({

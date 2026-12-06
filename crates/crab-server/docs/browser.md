@@ -373,11 +373,41 @@ browser session and makes it available as a list of dictionaries named
 **rows**. Pick an example or edit the Python and select **Run Python**. Use
 **Ctrl+Enter** or **Command+Enter** to run from the editor.
 
-Crab serves Pyodide with the application and runs the code in a browser worker.
-The workbench supports the bundled Python standard library. Results and
-printed output appear next to the editor. Python variables persist between
-runs in the workbench. **Stop** and **Reset session** clear the Python session
-and keep the editor contents.
+Scroll the workbench to the top of the page to give it the full viewport, or
+select **Full screen** to keep Data Studio navigation out of view while you
+work. Press **Escape** or select **Exit full screen** to return to the page.
+Drag a pane divider or focus it and use the arrow keys to resize. On wide
+screens, dock **Output** below or to the right of the editor. Minimize
+**Output** to make room for editing and select **Show output** to see the
+latest results. The **Files** pane can also be hidden from the toolbar.
+
+Crab runs the code in a browser worker using a pinned Pyodide runtime. Crab
+serves the runtime with the application on named hosts and `127.0.0.1`. On
+other literal IP hosts, the browser loads the same version from Pyodide’s CDN
+because browser content security policies cannot scope those hosts by path.
+Use **Files** to create, rename, or delete Python files. For example, create
+`metrics/summary.py` and import it with `from metrics.summary import total`
+from another file. **Run Python** runs the file open in the editor. The project
+files and package requirements are saved in the current browser tab, scoped to
+the account, repository, commit, configuration, and split.
+
+Use **Dependencies** to install a package such as `pandas` or a version
+requirement such as `pandas==3.0.2`. Micropip resolves compatible PyPI and
+Pyodide packages and their dependencies. Changing the requirements starts a
+fresh Python session. **Stop** and **Reset session** also clear Python variables
+and keep the project. Results and printed output appear beside the editor.
+
+The editor runs a Python language server in the browser. Use the **Python code
+actions** menu for completion, definitions, references, renaming, and signature
+help. Hover over symbols for their types and documentation, and over underlined
+code for diagnostics. The language server reads sources and type stubs from
+packages loaded in Pyodide, within the browser's analysis limits.
+
+Use `print()` for console output and `display()` for results. The workbench can
+show several outputs from one run, including data frames, JSON, images,
+Matplotlib figures, Markdown with Mermaid diagrams, and inline Vega charts.
+For explicit rich output, pass a MIME bundle such as
+`display({"text/markdown": "## Results"}, raw=True)`.
 
 ### Use a dataset in Python
 

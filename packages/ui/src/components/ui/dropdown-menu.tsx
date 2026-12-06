@@ -1,5 +1,6 @@
 import * as React from "react";
 import { OverlayVisibility, useOverlayState } from "./use-overlay-state";
+import { OverlayContainer } from "./overlay-container";
 import { cn } from "@/lib/utils";
 import { DropdownMenu as DropdownMenuPrimitive } from "radix-ui";
 import { CheckIcon, ChevronRightIcon } from "lucide-react";
@@ -18,10 +19,16 @@ function DropdownMenu({
 }
 
 function DropdownMenuPortal({
+  container,
   ...props
 }: React.ComponentProps<typeof DropdownMenuPrimitive.Portal>) {
+  const preferred = React.useContext(OverlayContainer);
   return (
-    <DropdownMenuPrimitive.Portal data-slot="dropdown-menu-portal" {...props} />
+    <DropdownMenuPrimitive.Portal
+      data-slot="dropdown-menu-portal"
+      container={container ?? preferred}
+      {...props}
+    />
   );
 }
 
@@ -49,7 +56,7 @@ function DropdownMenuContent({
   // Hidden panels must also remove the portal before the next tab is shown.
   if (!visible) return null;
   return (
-    <DropdownMenuPrimitive.Portal>
+    <DropdownMenuPortal>
       <DropdownMenuPrimitive.Content
         data-slot="dropdown-menu-content"
         sideOffset={sideOffset}
@@ -75,7 +82,7 @@ function DropdownMenuContent({
             event.preventDefault();
         }}
       />
-    </DropdownMenuPrimitive.Portal>
+    </DropdownMenuPortal>
   );
 }
 
