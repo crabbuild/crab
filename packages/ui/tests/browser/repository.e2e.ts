@@ -3071,7 +3071,7 @@ test("Data Studio browses, charts, and filters a pinned index on mobile", async 
   await rows.getByRole("button", { name: "Charts", exact: true }).click();
   const charts = rows.getByRole("region", { name: "Dataset charts" });
   const kind = charts.getByRole("combobox", { name: "Chart type" });
-  await expect(kind).toHaveValue("distribution");
+  await expect(kind).toHaveText("Histogram");
   await expect(
     charts
       .getByRole("img", { name: "Histogram for dataset page 1" })
@@ -3080,23 +3080,27 @@ test("Data Studio browses, charts, and filters a pinned index on mobile", async 
   await expect(
     charts.getByText("Page 1 · 2 of 2 displayed rows charted"),
   ).toBeVisible();
-  await kind.selectOption("line");
+  await kind.click();
+  await page.getByRole("option", { name: "Line", exact: true }).click();
   await expect(
     charts.getByRole("img", { name: "Line for dataset page 1" }).locator("svg"),
   ).toBeVisible();
-  await kind.selectOption("scatter");
+  await kind.click();
+  await page.getByRole("option", { name: "Scatter", exact: true }).click();
   await expect(
     charts
       .getByRole("img", { name: "Scatter for dataset page 1" })
       .locator("svg"),
   ).toBeVisible();
-  await expect(charts.getByRole("combobox", { name: "Y axis" })).toHaveValue(
+  await expect(charts.getByRole("combobox", { name: "Y axis" })).toHaveText(
     "votes",
   );
-  await kind.selectOption("categories");
-  await charts
-    .getByRole("combobox", { name: "Column" })
-    .selectOption("approved");
+  await kind.click();
+  await page
+    .getByRole("option", { name: "Category counts", exact: true })
+    .click();
+  await charts.getByRole("combobox", { name: "Column" }).click();
+  await page.getByRole("option", { name: "approved", exact: true }).click();
   await expect(
     charts.getByText("Page 1 · 1 of 2 displayed rows charted"),
   ).toBeVisible();
@@ -3105,7 +3109,10 @@ test("Data Studio browses, charts, and filters a pinned index on mobile", async 
       .getByRole("img", { name: "Category counts for dataset page 1" })
       .locator("svg"),
   ).toBeVisible();
-  await kind.selectOption("missing");
+  await kind.click();
+  await page
+    .getByRole("option", { name: "Missing values", exact: true })
+    .click();
   await expect(
     charts
       .getByRole("img", { name: "Missing values for dataset page 1" })
@@ -3169,8 +3176,10 @@ test("Data Studio browses, charts, and filters a pinned index on mobile", async 
   await rows.getByRole("button", { name: "Filter", exact: true }).click();
   const filter = rows.getByRole("form", { name: "Filter dataset rows" });
   await filter.getByRole("combobox", { name: "Column" }).fill("score");
-  await filter.getByRole("combobox", { name: "Type" }).selectOption("number");
-  await filter.getByRole("combobox", { name: "Comparison" }).selectOption("ge");
+  await filter.getByRole("combobox", { name: "Type" }).click();
+  await page.getByRole("option", { name: "Number", exact: true }).click();
+  await filter.getByRole("combobox", { name: "Comparison" }).click();
+  await page.getByRole("option", { name: "At least", exact: true }).click();
   await filter.getByRole("textbox", { name: "Value" }).fill("9007199254740993");
   await filter.getByRole("button", { name: "Apply filter" }).click();
   await expect(rows.getByRole("cell", { name: "High score" })).toBeVisible();
@@ -3342,8 +3351,8 @@ test("Data Studio profiles an entire pinned split and opens a typed row filter",
   await expect(filter.getByRole("combobox", { name: "Column" })).toHaveValue(
     "language",
   );
-  await expect(filter.getByRole("combobox", { name: "Type" })).toHaveValue(
-    "text",
+  await expect(filter.getByRole("combobox", { name: "Type" })).toHaveText(
+    "Text",
   );
   await filter.getByRole("textbox", { name: "Value" }).fill("Spanish");
   await filter.getByRole("button", { name: "Apply filter" }).click();
@@ -3456,9 +3465,8 @@ test("Data Studio queries a commit-pinned Parquet split and opens a SQLite file"
     train.getByRole("cell", { name: "60", exact: true }),
   ).toBeVisible();
 
-  await studio
-    .getByRole("combobox", { name: "Split", exact: true })
-    .selectOption("test");
+  await studio.getByRole("combobox", { name: "Split", exact: true }).click();
+  await page.getByRole("option", { name: "test", exact: true }).click();
   const testSplit = studio.getByRole("region", {
     name: "default / test query workbench",
   });

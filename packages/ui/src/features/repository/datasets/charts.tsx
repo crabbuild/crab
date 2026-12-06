@@ -1,4 +1,12 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useId, useMemo, useRef, useState } from "react";
+import {
+  Select,
+  SelectContent,
+  SelectGroup,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/select";
 import { parse, View } from "vega";
 import { expressionInterpreter } from "vega-interpreter";
 import { compile, type TopLevelSpec } from "vega-lite";
@@ -25,8 +33,6 @@ const KINDS = {
   categories: { label: "Category counts", icon: ChartBar },
   missing: { label: "Missing values", icon: Columns3 },
 };
-const SELECT =
-  "h-8 w-full min-w-0 rounded-md border border-input bg-background px-2 text-sm focus-visible:outline-ring";
 
 function buildPlot(
   kind: ChartKind,
@@ -300,28 +306,44 @@ function ColumnPicker({
   value?: string;
   onChange: (value: string) => void;
 }) {
+  const id = useId();
+  // Prefix values so unnamed columns ("") never collide with Radix SelectItem's non-empty value rule.
+  const selectedValue = value === undefined ? "" : `col:${value}`;
   return (
-    <label className="grid min-w-28 flex-1 gap-1.5 text-xs font-medium sm:max-w-60">
-      {label}
-      <select
-        className={SELECT}
-        value={value ?? ""}
+    <div className="grid min-w-28 flex-1 gap-1.5 sm:max-w-60">
+      <label htmlFor={id} className="text-xs font-medium">
+        {label}
+      </label>
+      <Select
         disabled={!options.length}
-        onChange={(event) => onChange(event.target.value)}
+        value={selectedValue}
+        onValueChange={(next) => {
+          if (next.startsWith("col:")) onChange(next.slice(4));
+        }}
       >
-        {value !== undefined && !options.includes(value) && (
-          <option value={value}>
-            {value || "Unnamed column"} (no values here)
-          </option>
-        )}
-        {value === undefined && <option value="">No matching columns</option>}
-        {options.map((column, index) => (
-          <option key={column} value={column}>
-            {column || `Unnamed column ${index + 1}`}
-          </option>
-        ))}
-      </select>
-    </label>
+        <SelectTrigger id={id} className="w-full">
+          <SelectValue placeholder="No matching columns" />
+        </SelectTrigger>
+        <SelectContent
+          position="popper"
+          align="start"
+          className="border border-border"
+        >
+          <SelectGroup>
+            {value !== undefined && !options.includes(value) && (
+              <SelectItem value={`col:${value}`}>
+                {value || "Unnamed column"} (no values here)
+              </SelectItem>
+            )}
+            {options.map((column, index) => (
+              <SelectItem key={`col:${column}`} value={`col:${column}`}>
+                {column || `Unnamed column ${index + 1}`}
+              </SelectItem>
+            ))}
+          </SelectGroup>
+        </SelectContent>
+      </Select>
+    </div>
   );
 }
 
@@ -362,29 +384,43 @@ export default function DatasetCharts({
       points.length ? buildPlot(mode, points, x, y, rows.length) : undefined,
     [mode, points, x, y, rows.length],
   );
+  const chartTypeId = useId();
   const { icon: Icon, label } = KINDS[mode];
   return (
     <section className="min-w-0" aria-label="Dataset charts">
       <div className="border-b bg-muted/30 px-3 py-3">
         <div className="flex flex-wrap items-end gap-3">
-          <label className="grid min-w-36 flex-1 gap-1.5 text-xs font-medium sm:max-w-60">
-            <span className="flex items-center gap-1.5">
-              <Icon size={14} aria-hidden="true" /> Chart type
-            </span>
-            <select
-              className={SELECT}
-              value={mode}
-              onChange={(event) =>
-                onChange({ kind: event.target.value as ChartKind })
-              }
+          <div className="grid min-w-36 flex-1 gap-1.5 sm:max-w-60">
+            <label
+              htmlFor={chartTypeId}
+              className="flex items-center gap-1.5 text-xs font-medium"
             >
-              {Object.entries(KINDS).map(([value, { label: name }]) => (
-                <option key={value} value={value}>
-                  {name}
-                </option>
-              ))}
-            </select>
-          </label>
+              <Icon size={14} aria-hidden="true" /> Chart type
+            </label>
+            <Select
+              value={mode}
+              onValueChange={(value) => {
+                if (value) onChange({ kind: value as ChartKind });
+              }}
+            >
+              <SelectTrigger id={chartTypeId} className="w-full">
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent
+                position="popper"
+                align="start"
+                className="border border-border"
+              >
+                <SelectGroup>
+                  {Object.entries(KINDS).map(([value, { label: name }]) => (
+                    <SelectItem key={value} value={value}>
+                      {name}
+                    </SelectItem>
+                  ))}
+                </SelectGroup>
+              </SelectContent>
+            </Select>
+          </div>
           {mode !== "line" && mode !== "missing" && (
             <ColumnPicker
               label={mode === "scatter" ? "X axis" : "Column"}

@@ -27,7 +27,15 @@ import {
   GraphIcon,
   TableIcon,
 } from "@primer/octicons-react";
-import { lazy, Suspense, useCallback, useMemo, useState } from "react";
+import { lazy, Suspense, useCallback, useId, useMemo, useState } from "react";
+import {
+  Select,
+  SelectContent,
+  SelectGroup,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/select";
 import { storedContent } from "../files/content";
 import { MAX_PREVIEW_BYTES } from "../files/previews/model";
 import { queryFormat } from "../files/previews/data/query";
@@ -331,6 +339,7 @@ function DatasetSplits({
   href: StudioLink;
   csrf: string;
 }) {
+  const controlId = useId();
   const configurations = [
     ...new Set(manifest.splits.map(({ config }) => config)),
   ];
@@ -361,51 +370,72 @@ function DatasetSplits({
   return (
     <>
       <div className="flex flex-wrap items-end gap-3 rounded-lg border bg-muted/30 p-4">
-        <label className="grid min-w-36 gap-1 text-xs font-medium">
-          Configuration
-          <select
-            className="min-h-8 max-w-full rounded-md border bg-background px-2 text-sm"
-            value={splits.length ? config : ""}
-            onChange={(event) =>
-              navigate(href({ config: event.target.value, panel }))
-            }
+        <div className="grid min-w-36 gap-1">
+          <label
+            htmlFor={`${controlId}-config`}
+            className="text-xs font-medium"
           >
-            {!splits.length && (
-              <option value="" disabled>
-                Select configuration
-              </option>
-            )}
-            {configurations.map((name) => (
-              <option key={name}>{name}</option>
-            ))}
-          </select>
-        </label>
-        <label className="grid min-w-36 gap-1 text-xs font-medium">
-          Split
-          <select
-            className="min-h-8 max-w-full rounded-md border bg-background px-2 text-sm"
+            Configuration
+          </label>
+          <Select
+            value={splits.length ? config : ""}
+            onValueChange={(value) => {
+              if (value) navigate(href({ config: value, panel }));
+            }}
+          >
+            <SelectTrigger
+              id={`${controlId}-config`}
+              className="w-full max-w-64"
+            >
+              <SelectValue placeholder="Select configuration" />
+            </SelectTrigger>
+            <SelectContent
+              position="popper"
+              align="start"
+              className="border border-border"
+            >
+              <SelectGroup>
+                {configurations.map((name) => (
+                  <SelectItem key={name} value={name}>
+                    {name}
+                  </SelectItem>
+                ))}
+              </SelectGroup>
+            </SelectContent>
+          </Select>
+        </div>
+        <div className="grid min-w-36 gap-1">
+          <label htmlFor={`${controlId}-split`} className="text-xs font-medium">
+            Split
+          </label>
+          <Select
             disabled={!splits.length}
             value={split?.split ?? ""}
-            onChange={(event) =>
-              navigate(
-                href({
-                  config,
-                  split: event.target.value,
-                  panel,
-                }),
-              )
-            }
+            onValueChange={(value) => {
+              if (value) navigate(href({ config, split: value, panel }));
+            }}
           >
-            {!split && (
-              <option value="" disabled>
-                Select split
-              </option>
-            )}
-            {splits.map(({ split: name }) => (
-              <option key={name}>{name}</option>
-            ))}
-          </select>
-        </label>
+            <SelectTrigger
+              id={`${controlId}-split`}
+              className="w-full max-w-64"
+            >
+              <SelectValue placeholder="Select split" />
+            </SelectTrigger>
+            <SelectContent
+              position="popper"
+              align="start"
+              className="border border-border"
+            >
+              <SelectGroup>
+                {splits.map(({ split: name }) => (
+                  <SelectItem key={name} value={name}>
+                    {name}
+                  </SelectItem>
+                ))}
+              </SelectGroup>
+            </SelectContent>
+          </Select>
+        </div>
         {split && (
           <span className="self-end pb-1.5 font-mono text-xs text-muted-foreground">
             {split.sharded
