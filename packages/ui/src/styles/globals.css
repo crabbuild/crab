@@ -9097,14 +9097,8 @@ html:has(.mobile-file-tree[data-state="open"]) {
   margin: --spacing(2) 0 0;
 }
 
-.activity-page {
-  width: 100%;
-  max-width: 1100px;
-  margin: 0 auto;
-}
 .activity-panel {
   padding: --spacing(4);
-  margin-block: --spacing(5);
 }
 .activity-panel .section-heading {
   margin-bottom: --spacing(3);

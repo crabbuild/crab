@@ -98,7 +98,6 @@ const PullRequests = lazy(() =>
   })),
 );
 const ProjectsPage = lazy(() => import("@/features/projects"));
-const ActivityPage = lazy(() => import("@/features/activity"));
 const MilestonesPage = lazy(() => import("@/features/milestones"));
 const LabelsPage = lazy(() =>
   import("@/features/labels").then((module) => ({
@@ -196,7 +195,6 @@ export function RepositoryPage({
       view === "issues" ||
       view === "labels" ||
       view === "milestones" ||
-      view === "activity" ||
       view === "forks"
       ? null
       : endpoint(repo, "refs"),
@@ -495,7 +493,6 @@ export function RepositoryPage({
                 !issuesView &&
                 view !== "pulls" &&
                 view !== "settings" &&
-                view !== "activity" &&
                 view !== "projects",
             },
             {
@@ -515,12 +512,6 @@ export function RepositoryPage({
               label: "Projects",
               icon: ProjectIcon,
               active: view === "projects",
-            },
-            {
-              view: "activity",
-              label: "Activity",
-              icon: HistoryIcon,
-              active: view === "activity",
             },
             ...(!publicReader || repo.can_admin || repo.can_maintain
               ? [
@@ -813,16 +804,6 @@ export function RepositoryPage({
               <ProjectsPage repo={repo} url={url} project={route?.project} />
             </Suspense>
           </DiscussionWorkspace>
-        ) : view === "activity" ? (
-          <Suspense
-            fallback={
-              <div className="notice" role="status">
-                <Spinner /> Loading activity…
-              </div>
-            }
-          >
-            <ActivityPage repo={repo} />
-          </Suspense>
         ) : view === "rulesets" ? (
           <Suspense
             fallback={
@@ -852,6 +833,7 @@ export function RepositoryPage({
                     csrf={csrf}
                     section={
                       route?.section === "security" ||
+                      route?.section === "activity" ||
                       route?.section === "branches" ||
                       route?.section === "properties" ||
                       route?.section === "members" ||
@@ -1361,7 +1343,8 @@ export function RepositoryPage({
                                     <>
                                       <Link
                                         href={repoHref(repo, {
-                                          view: "activity",
+                                          view: "settings",
+                                          section: "activity",
                                         })}
                                       >
                                         <HistoryIcon /> Activity

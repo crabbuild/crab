@@ -56,6 +56,8 @@ async function repository(page: Page) {
           ],
         },
       });
+    if (path === "/api/repos/team/project/refs")
+      return route.fulfill({ json: { head: null, refs: [], generation: 1 } });
     unexpected.push(path);
     return route.fulfill({
       status: 404,
@@ -115,7 +117,17 @@ test("repository activity retains pages through errors and links to the closing 
       },
     });
   });
-  await page.goto("/team/project/activity?powerbar=1");
+  await page.goto("/team/project/settings/activity?powerbar=1");
+  const repoNav = page.getByRole("navigation", {
+    name: "Repository",
+    exact: true,
+  });
+  await expect(
+    repoNav.getByRole("link", { name: "Activity", exact: true }),
+  ).toHaveCount(0);
+  await expect(
+    repoNav.getByRole("link", { name: "Settings", exact: true }),
+  ).toHaveAttribute("aria-current", "page");
   const panel = page.getByRole("region", { name: "Activity", exact: true });
   await expect(panel.locator("li")).toHaveCount(1);
   await expect(panel).toContainText("Alice closed");
@@ -311,7 +323,7 @@ test("inline review activity links remain distinguishable in dark mode", async (
   await page.route("**/api/repos/team/project/activity?**", (route) =>
     route.fulfill({ json: { items: events, next: null } }),
   );
-  await page.goto("/team/project/activity");
+  await page.goto("/team/project/settings/activity");
   await expect(page.locator("[data-activity-number]")).toHaveCount(3);
   await selectDarkTheme(page);
   await page.setViewportSize({ width: 390, height: 844 });
@@ -334,7 +346,7 @@ test("pin and history events share one icon family and size", async ({
       },
     }),
   );
-  await page.goto("/team/project/activity");
+  await page.goto("/team/project/settings/activity");
   const icons = page.locator(".activity-events > .conversation-activity > svg");
   await expect(icons).toHaveCount(2);
   expect(

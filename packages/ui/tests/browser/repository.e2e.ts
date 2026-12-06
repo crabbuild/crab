@@ -854,7 +854,6 @@ test("GitHub paths retain file context, pin permalinks, and restore browser hist
     "Issues",
     "Pull requests",
     "Projects",
-    "Activity",
     "Settings",
   ]);
   await expect(
@@ -868,7 +867,12 @@ test("GitHub paths retain file context, pin permalinks, and restore browser hist
   ).toHaveAttribute("href", "/team/project/projects");
   await expect(
     navigation.getByRole("link", { name: "Activity", exact: true }),
-  ).toHaveAttribute("href", "/team/project/activity");
+  ).toHaveCount(0);
+  await expect(
+    page
+      .getByRole("complementary", { name: "About this repository" })
+      .getByRole("link", { name: "Activity", exact: true }),
+  ).toHaveAttribute("href", "/team/project/settings/activity");
   await page.getByRole("button", { name: "Add file", exact: true }).click();
   await page.getByRole("menuitem", { name: "Create new file" }).click();
   await expect(page).toHaveURL("/team/project/new/main");
@@ -5324,7 +5328,7 @@ test("repository header places View forks to the right of Search code and stays 
     "/team/project/issues",
     "/team/project/pulls",
     "/team/project/projects",
-    "/team/project/activity",
+    "/team/project/settings/activity",
     "/team/project/settings",
   ]) {
     await page.goto(path);

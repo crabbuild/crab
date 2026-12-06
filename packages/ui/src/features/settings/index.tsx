@@ -11,6 +11,7 @@ import {
   KeyRoundIcon,
   UsersRoundIcon,
   AtSignIcon,
+  HistoryIcon,
 } from "lucide-react";
 import {
   Select,
@@ -28,6 +29,7 @@ import type { OrganizationView, Session } from "@/lib/contracts";
 import { navigate, type Refs, type Repository } from "@/lib/api";
 import { repoHref } from "@/lib/repository-route";
 import { DeployTokens } from "./deploy-tokens";
+import RepositoryActivity from "@/features/activity";
 import { GeneralSettings } from "./general";
 import { MemberSettings } from "./members";
 import { MentionSettings } from "./mentions";
@@ -40,6 +42,7 @@ import { OutboundWebhooks } from "./webhooks";
 
 type Section =
   | "security"
+  | "activity"
   | "general"
   | "branches"
   | "properties"
@@ -83,6 +86,7 @@ export function Settings({
       show: repo.can_admin || repo.can_maintain,
     },
     { id: "security", label: "Security", Icon: ShieldIcon, show: true },
+    { id: "activity", label: "Activity", Icon: HistoryIcon, show: true },
     {
       id: "branches",
       label: "Branches",
@@ -198,6 +202,8 @@ export function Settings({
       </div>
       {section === "security" ? (
         <RepositorySecurity repo={repo} refs={refs} url={url} />
+      ) : section === "activity" ? (
+        <RepositoryActivity repo={repo} />
       ) : !repo.can_admin && !(section === "general" && repo.can_maintain) ? (
         <div className="notice error" role="alert">
           Administrator access is required for these settings.

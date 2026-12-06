@@ -98,7 +98,11 @@ describe("GitHub repository addresses", () => {
       "/team/repo.name/milestones/9",
       { view: "milestones", milestone: "9" },
     ],
-    [{ view: "activity" }, "/team/repo.name/activity", { view: "activity" }],
+    [
+      { view: "settings", section: "activity" },
+      "/team/repo.name/settings/activity",
+      { view: "settings", section: "activity" },
+    ],
     [{ view: "pulls" }, "/team/repo.name/pulls", { view: "pulls" }],
     [
       { view: "pulls", action: "queue", branch: "refs/heads/release/next" },
@@ -257,6 +261,7 @@ describe("GitHub repository addresses", () => {
   it.each([
     "/team/repo.name/unknown",
     "/team/repo.name/properties",
+    "/team/repo.name/activity",
     "/team/repo.name/results",
     "/team/repo.name/results?report=frozen-report",
     "/team/repo.name/blob/main",

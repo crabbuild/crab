@@ -92,7 +92,6 @@ pub(crate) async fn serve(request: Request) -> Response {
                         | "settings"
                         | "labels"
                         | "milestones"
-                        | "activity"
                         | "results"
                         | "new"
                         | "upload"
@@ -201,6 +200,9 @@ mod tests {
                 "/team/repo.name/settings/security?branch=main",
                 StatusCode::OK,
             ),
+            ("/team/repo.name/settings/activity", StatusCode::OK),
+            ("/team/repo.name/activity", StatusCode::NOT_FOUND),
+            ("/team/repo.name/activity/unknown", StatusCode::NOT_FOUND),
             ("/team/repo.name/security", StatusCode::NOT_FOUND),
             ("/team/repo.name/security/unknown", StatusCode::NOT_FOUND),
             ("/team/repo.name/results", StatusCode::OK),

@@ -5,8 +5,6 @@ import { useEffect, useRef, useState } from "react";
 import type { ActivityEvent } from "@/components/discussion/conversation/model";
 import { ActivityItem } from "@/components/discussion/conversation/activity";
 import { endpoint, useRequest, type Repository } from "@/lib/api";
-import { repoHref } from "@/lib/repository-route";
-import { Link } from "@/components/navigation/link";
 import { RequestWidget } from "@/components/request/result";
 
 interface Page {
@@ -16,11 +14,8 @@ interface Page {
 
 export default function RepositoryActivity({ repo }: { repo: Repository }) {
   return (
-    <section className="activity-page">
-      <div className="section-heading">
-        <h2>Activity</h2>
-        <Link href={repoHref(repo)}>Back to code</Link>
-      </div>
+    <section className="settings-content">
+      <h2>Activity</h2>
       <ActivityTimeline repo={repo} />
     </section>
   );
