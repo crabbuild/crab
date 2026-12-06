@@ -4,7 +4,7 @@
 
 | Field | Value |
 | --- | --- |
-| Status | Local 115 MiB compatibility verified. With retained catalogs, one 81 MiB run passed all ten 32-reader cohorts and one rejected 24 cold deep pages. The earlier 10 GiB run matched every solo result and reused unchanged shards. Its cold and warm spread waves completed 31 and 8 of 32 requests. The concurrency, cross-replica tenant isolation, and cloud gates remain open. |
+| Status | Local 115 MiB compatibility verified. Two clean-checkout 81 MiB runs with paired projection slots passed all ten 32-reader cohorts and the report comparison. A concurrent-ingest replay rejected 24 cold first pages. The new 10 GiB attempt timed out during fixture ingest. The 10 GiB latency, cross-replica tenant isolation, and cloud gates remain open. |
 | Source baseline | `codex/crab-datasets` rebased onto `f23a41a9249`, reviewed 2026-12-05. The qualification reports identify their captured binary separately. |
 | Priority, effort, risk | P0 · L · High, across publication, authorization, and retention |
 | First delivery | 10 GiB pre-sharded Parquet split with pinned browsing, one selective filter, and one-shard rebuild |
@@ -318,6 +318,9 @@ replacement revision. The Data Studio fixture covers projection and continuation
 | Mixed replay (`dataset-mixed-wire-smoke-b.json` and test log) | After the separate ingest finished, all 16 reader-count probes and all four Git fetches and four ref requests per mixed wave completed. The cold and warm mixed dataset cohorts completed 24 and 32 of 32. Maximum Git fetch time was 348 ms in the peer baseline, 447 ms in the cold mixed wave, and 584 ms in the warm wave. The standard verifier rejected an incomplete cold first wave. |
 | 10 GiB lease-handoff replay (`dataset-slot-handoff-gb-a.json`) | 10,745,059,840 source bytes across 40 shards and 163,840 rows. The split prepared in 40.1 seconds after fixture ingest. Every solo result matched. Cold and warm first pages and no-match lookups completed all 32 requests. Cold deep/equality/spread completed 24/16/31, and warm deep/equality/spread completed 22/29/8. The verifier rejected the cold deep wave. Warm first p95 was 1,843 ms. In the warm spread successes, median projection admission was 1,247 ms and joining retained capture was 690 ms. The cold deep solo request read 210,398 source bytes. Replacement reopened zero unchanged source bodies. |
 | Bounded retention reuse (`dataset-retained-window-smoke-a.json`, `dataset-retained-window-smoke-b.json`) | At `5a0745da7d0`, 43 focused tests, strict Clippy, and 115 MiB compatibility passed. Both 81 MiB runs completed every warm cohort and reopened zero unchanged source bodies. Warm spread p95 was 998 and 387 ms. Run A completed 8 of 32 cold deep reads. Its successful cold deep reads spent a median 1,246 ms on projection admission and 860 ms joining retained capture. Run B passed all ten standard cohorts. Both mixed runs completed all Git fetches and repo ref reads. Cold mixed dataset waves completed 30 and 32 requests. |
+| Paired projection slots (`dataset-paired-handoff-smoke-a.json`, `dataset-paired-handoff-smoke-b.json`) | At `8bc714f77cb`, 43 focused tests and strict Clippy passed. Both 81 MiB runs shared the host with a separate 10 GiB fixture ingest. Run A passed all ten standard cohorts. Run B completed 8 of 32 cold first pages and all 32 reads in the other standard cohorts. Warm first p95 was 562–644 ms. Warm deep p95 was 1,350–2,404 ms, and the slowest projection admission in run A's warm deep wave was 2,287 ms with zero new retention setup. Both mixed runs completed all dataset spread, Git fetch, and ref reads. |
+| 10 GiB retention reuse attempt (`dataset-retained-window-gb/test.log`) | The loopback runner reached its 45-minute budget during serial fixture ingest. RustFS held about 8.0 GiB on disk at termination. The run produced no read measurements or qualification report. |
+| Paired replay after ingest (`dataset-paired-handoff-smoke-c.json`, `dataset-paired-handoff-smoke-d.json`) | Both 81 MiB runs completed every standard cohort and mixed request, and both replacements reopened zero unchanged source bodies. Warm first p95 was 266–415 ms. Warm deep p95 was 439–1,064 ms. Run D passed the verifier comparison with run A. Run C used the same test binary with an uncommitted plan edit and passed its individual verifier. Run D's warm equality p95 reached 2,867 ms with a maximum 1,834 ms spent in projection admission and zero new retention setup. |
 
 The harness reports are worktree build artifacts. Archive their sanitized
 equivalents alongside the exact release build during qualification.
@@ -348,9 +351,11 @@ successor on the same replica after its previous reader has drained. Each pair
 covers at most one reader. An idle lease stays reusable for at most 150 ms, and
 eligibility ends two seconds after the original acquisition. The local permit
 becomes free after remote retirement finishes. Separate page queue time and
-retained catalog setup at 1/8/16/32 readers on the 10 GiB split. Trace lease expiration between neighboring
-cohorts and the cost of each retained capture leader. Compare cold and warm
-latency with fixed slot capacity, current grants, and cancellation checks.
+retained catalog setup at 1/8/16/32 readers on the 10 GiB split. Measure physical
+lease acquisitions and releases around cold capture and warm burst boundaries.
+Use the results to keep cold capture from competing with each waiting page for
+deployment admission. Compare latency with fixed slot capacity, current grants,
+and cancellation checks.
 Record mixed-traffic evidence before the first cloud pilot. [Transfer admission](../crates/crab-server/src/transfer_admission.rs)
 
 1. **D1.1 · Amortize native reads (M).** Trace admission wait, snapshot open,
@@ -389,8 +394,9 @@ Record mixed-traffic evidence before the first cloud pilot. [Transfer admission]
    gate still fails.
 3. **D1.3 · Requalify the 10 GiB path (M).** After `sharded-smoke` reaches
    32 correct responses in every wave, run `gb` twice on fresh RustFS state
-   using the same build. Replay the qualifying workload on the intended
-   cloud and deployment profile. Compare ordered result hashes, latency,
+   using the same build. Bound parallel fixture staging and preserve ordered
+   digests so each run has time for all HTTP waves. Replay the qualifying
+   workload on the intended cloud and deployment profile. Compare ordered result hashes, latency,
    attributed reads, memory, disk, and unchanged-shard body reads to the
    declared gates. Keep the pilot private until D2 passes on that deployment.
 
