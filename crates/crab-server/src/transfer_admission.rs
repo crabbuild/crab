@@ -1,8 +1,14 @@
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
 use crab_coordination::{CoordinationError, FixedSlotAdmissionTicket};
 use crab_storage::Store;
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::{
+    sync::{Notify, OwnedSemaphorePermit, Semaphore, oneshot},
+    time::Instant,
+};
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
 const RESOURCE_PREFIX: &str = "http-transfer-admission";
@@ -12,6 +18,8 @@ const PROBE_RESOURCE_PREFIX: &str = "http-transfer-admission-probe";
 const PROBE_CAPACITY: usize = 16;
 const LEASE_TTL: Duration = Duration::from_secs(5 * 60);
 const INTERACTIVE_WAIT: Duration = Duration::from_secs(2);
+const PROJECTION_HANDOFF_WINDOW: Duration = Duration::from_secs(2);
+const PROJECTION_IDLE_GRACE: Duration = Duration::from_millis(150);
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum Error {
@@ -31,6 +39,7 @@ pub(crate) struct TransferAdmission {
     local_capacity: usize,
     lease_ttl: Duration,
     pub(crate) local: Arc<Semaphore>,
+    handoff: Option<Arc<TicketHandoff>>,
     workers: TaskTracker,
 }
 
@@ -48,6 +57,7 @@ impl TransferAdmission {
             local_capacity: capacity,
             lease_ttl,
             local: Arc::new(Semaphore::new(capacity)),
+            handoff: None,
             workers: TaskTracker::new(),
         }
     }
@@ -64,6 +74,7 @@ impl TransferAdmission {
             local_capacity,
             lease_ttl: self.lease_ttl,
             local: Arc::new(Semaphore::new(local_capacity)),
+            handoff: Some(Arc::new(TicketHandoff::default())),
             workers: TaskTracker::new(),
         }
     }
@@ -101,7 +112,7 @@ impl TransferAdmission {
         &self,
         cancellation: &CancellationToken,
     ) -> Result<TransferPermit, Error> {
-        let deadline = tokio::time::Instant::now() + INTERACTIVE_WAIT;
+        let deadline = Instant::now() + INTERACTIVE_WAIT;
         let mut backoff = Duration::from_millis(20);
         loop {
             let local = tokio::select! {
@@ -117,7 +128,7 @@ impl TransferAdmission {
             }
             // The node permit can become free before its shared ticket is
             // released. Wait outside the slot so cancellation keeps it free.
-            let wake = tokio::time::Instant::now() + backoff;
+            let wake = Instant::now() + backoff;
             if wake >= deadline {
                 return Err(Error::Busy);
             }
@@ -134,6 +145,12 @@ impl TransferAdmission {
         local: OwnedSemaphorePermit,
         cancellation: &CancellationToken,
     ) -> Result<TransferPermit, Error> {
+        if cancellation.is_cancelled() || self.local.is_closed() {
+            return Err(Error::Cancelled);
+        }
+        if let Some(lease) = self.handoff.as_ref().and_then(|handoff| handoff.take()) {
+            return Ok(TransferPermit::start(local, lease, cancellation, self));
+        }
         let mut ticket = FixedSlotAdmissionTicket::new(
             self.store.inner(),
             &self.prefix,
@@ -142,18 +159,15 @@ impl TransferAdmission {
             self.lease_ttl,
         )?;
         for _ in 0..self.capacity {
+            let issued = Instant::now();
             let admitted = tokio::select! {
                 biased;
                 () = cancellation.cancelled() => return Err(Error::Cancelled),
                 result = ticket.try_admit() => result?,
             };
             if admitted {
-                return Ok(TransferPermit::start(
-                    local,
-                    ticket,
-                    cancellation,
-                    &self.workers,
-                ));
+                let lease = Lease { ticket, issued };
+                return Ok(TransferPermit::start(local, lease, cancellation, self));
             }
         }
         Err(Error::Busy)
@@ -169,6 +183,9 @@ impl TransferAdmission {
 
     pub(crate) fn close(&self) {
         self.local.close();
+        if let Some(handoff) = &self.handoff {
+            handoff.closed.cancel();
+        }
         self.workers.close();
     }
 
@@ -177,67 +194,145 @@ impl TransferAdmission {
     }
 }
 
+struct Lease {
+    ticket: FixedSlotAdmissionTicket,
+    issued: Instant,
+}
+
+struct IdleTicket {
+    lease: Lease,
+    until: Instant,
+    taken: Arc<Notify>,
+}
+
+#[derive(Default)]
+struct TicketHandoff {
+    idle: Mutex<Vec<IdleTicket>>,
+    closed: CancellationToken,
+}
+
+impl TicketHandoff {
+    fn take(&self) -> Option<Lease> {
+        let mut idle = self
+            .idle
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self.closed.is_cancelled() {
+            return None;
+        }
+        let now = Instant::now();
+        let index = idle.iter().position(|entry| entry.until > now)?;
+        let entry = idle.swap_remove(index);
+        entry.taken.notify_one();
+        Some(entry.lease)
+    }
+
+    async fn park(&self, lease: Lease, local: OwnedSemaphorePermit) -> Option<Lease> {
+        let now = Instant::now();
+        let window = PROJECTION_HANDOFF_WINDOW.min(lease.ticket.ttl() / 3);
+        let until = (now + PROJECTION_IDLE_GRACE).min(lease.issued + window);
+        if until <= now || self.closed.is_cancelled() {
+            return Some(lease);
+        }
+        let taken = Arc::new(Notify::new());
+        self.idle
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(IdleTicket {
+                lease,
+                until,
+                taken: Arc::clone(&taken),
+            });
+        // Make the acknowledged ticket visible before waking a local waiter.
+        // The same physical slot can only back one active transfer at a time.
+        drop(local);
+        tokio::select! {
+            () = taken.notified() => return None,
+            () = self.closed.cancelled() => {},
+            () = tokio::time::sleep_until(until) => {},
+        }
+        let mut idle = self
+            .idle
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let index = idle
+            .iter()
+            .position(|entry| Arc::ptr_eq(&entry.taken, &taken))?;
+        Some(idle.swap_remove(index).lease)
+    }
+}
+
 pub(crate) struct TransferPermit {
+    finished: Option<oneshot::Sender<()>>,
     local: Option<OwnedSemaphorePermit>,
-    stop: CancellationToken,
-    _stop_on_drop: tokio_util::sync::DropGuard,
     _worker: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl TransferPermit {
     fn start(
         local: OwnedSemaphorePermit,
-        mut ticket: FixedSlotAdmissionTicket,
+        mut lease: Lease,
         cancellation: &CancellationToken,
-        workers: &TaskTracker,
+        admission: &TransferAdmission,
     ) -> Self {
-        let stop = CancellationToken::new();
-        let stopped = stop.clone();
+        let (finished, mut stopped) = oneshot::channel();
         let operation = cancellation.clone();
-        let worker = workers.spawn(async move {
-            let interval = (ticket.ttl() / 3).max(Duration::from_secs(1));
-            let mut ticker = tokio::time::interval(interval);
+        let (local, handoff) = match &admission.handoff {
+            Some(handoff) => (None, Some((Arc::clone(handoff), local))),
+            None => (Some(local), None),
+        };
+        let worker = admission.workers.spawn(async move {
+            let interval = (lease.ticket.ttl() / 3).max(Duration::from_secs(1));
+            let mut ticker = tokio::time::interval_at(lease.issued + interval, interval);
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            ticker.tick().await;
-            loop {
+            let recycle = loop {
                 tokio::select! {
                     biased;
-                    () = stopped.cancelled() => break,
+                    signal = &mut stopped => break signal.is_err(),
                     _ = ticker.tick() => {
-                        if let Err(error) = ticket.renew().await {
+                        if let Err(error) = lease.ticket.renew().await {
                             operation.cancel();
                             tracing::warn!(error = %error, "deployment-wide transfer admission lease was lost");
-                            break;
+                            // A projection still owns its node slot until cancelled
+                            // workers have drained, even after the global lease is lost.
+                            if handoff.is_some() {
+                                let _ = stopped.await;
+                            }
+                            break false;
                         }
                     }
                 }
-            }
-            if let Err(error) = ticket.release().await {
+            };
+            let release = match handoff {
+                Some((handoff, local)) if recycle => handoff.park(lease, local).await,
+                local => {
+                    drop(local);
+                    Some(lease)
+                }
+            };
+            if let Some(lease) = release
+                && let Err(error) = lease.ticket.release().await
+            {
                 tracing::warn!(error = %error, "deployment-wide transfer admission release failed");
             }
         });
         Self {
-            local: Some(local),
-            stop: stop.clone(),
-            _stop_on_drop: stop.drop_guard(),
+            finished: Some(finished),
+            local,
             _worker: Some(worker),
         }
     }
 
     pub(crate) async fn release(mut self) {
-        self.stop.cancel();
+        if let Some(finished) = self.finished.take() {
+            let _ = finished.send(());
+        }
         // A slow object-store lease cleanup must not hold a node-local request
         // slot after the response has been completed.
         self.local.take();
         if let Some(worker) = self._worker.take() {
             let _ = worker.await;
         }
-    }
-}
-
-impl Drop for TransferPermit {
-    fn drop(&mut self) {
-        self.stop.cancel();
     }
 }
 
@@ -391,11 +486,50 @@ mod tests {
         }
         assert!(matches!(large.try_acquire(&cancel).await, Err(Error::Busy)));
         ordinary.try_acquire(&cancel).await.unwrap().release().await;
-        first.release().await;
+        drop(first);
+        // The local slot is returned after the ticket is parked. A replica
+        // cannot count that idle ticket as an additional deployment slot.
+        let drained = small.local.acquire().await.unwrap();
+        assert_eq!(
+            small.handoff.as_ref().unwrap().idle.lock().unwrap().len(),
+            1
+        );
+        assert!(matches!(large.try_acquire(&cancel).await, Err(Error::Busy)));
+        small.close();
+        drop(drained);
+        small.wait().await;
         large.try_acquire(&cancel).await.unwrap().release().await;
         for permit in remaining {
             permit.release().await;
         }
+    }
+
+    #[tokio::test]
+    async fn projection_handoff_reuses_one_acknowledged_ticket() {
+        use crab_storage::test_support::CountingObjectStore;
+
+        let counter = Arc::new(CountingObjectStore::new(Arc::new(InMemory::new())));
+        let admission = TransferAdmission::new(
+            Store::new(counter.clone()),
+            "root/.crab/http-server/v1/admission".into(),
+            1,
+        )
+        .dataset_projections(1);
+        let first = CancellationToken::new();
+        let permit = admission.wait_for_capacity(&first).await.unwrap();
+        let acquired = counter.put_requests();
+        assert_eq!(acquired, 1);
+        first.cancel();
+        drop(permit);
+
+        let second = CancellationToken::new();
+        let permit = admission.wait_for_capacity(&second).await.unwrap();
+        assert!(!second.is_cancelled());
+        assert_eq!(counter.put_requests(), acquired);
+        permit.release().await;
+        assert_eq!(counter.put_requests(), acquired + 1);
+        admission.close();
+        admission.wait().await;
     }
 
     #[tokio::test]

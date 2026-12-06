@@ -1177,6 +1177,10 @@ projection session between shards. Dataset pages can take up to
 eight of the twelve bulk read slots. Native projections use eight deployment
 slots independent of Git and ordinary file transfers. Each replica can use
 fewer projection slots based on its memory limit and CPU capacity.
+After a projection drains, its replica can hand its acknowledged deployment
+slot to one successor at a time. An idle slot is released after 150 ms, and
+handoff eligibility ends two seconds after acquisition. Shutdown releases idle
+slots immediately. Each successor uses its own cancellation and authorization.
 Concurrent pages can wait briefly for capacity before receiving HTTP 429.
 The `Server-Timing` response header reports page admission (`dataset_queue`),
 revision resolution (`dataset_snapshot`), and page production (`dataset_query`)

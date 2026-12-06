@@ -4,7 +4,7 @@
 
 | Field | Value |
 | --- | --- |
-| Status | Local 115 MiB compatibility verified. The earlier 10 GiB diagnostic matched solo results and reused unchanged shards. Sharing live retention raised the measured 81 MiB spread completion to 23 of 32 cold and 24 of 32 warm. Concurrent delivery, cross-replica tenant isolation, and cloud qualification remain open. |
+| Status | Local 115 MiB compatibility verified. Local lease handoff passed two 81 MiB runs with 32 correct responses in all ten cohorts. The earlier 10 GiB diagnostic matched solo results and reused unchanged shards. The current 10 GiB latency gate, cross-replica tenant isolation, and cloud qualification remain open. |
 | Source baseline | `codex/crab-datasets` rebased onto `f23a41a9249`, reviewed 2026-12-05. The qualification reports identify their captured binary separately. |
 | Priority, effort, risk | P0 · L · High, across publication, authorization, and retention |
 | First delivery | 10 GiB pre-sharded Parquet split with pinned browsing, one selective filter, and one-shard rebuild |
@@ -313,6 +313,7 @@ replacement revision. The Data Studio fixture covers projection and continuation
 | Fair dispatch (`dataset-fair-dispatch-sharded-smoke.json`) | Of 32 same-key requests per operation, cold first/deep/equality completed 15/16/15 and warm first/deep/equality completed 13/15/14. Spread completed 8 cold and 15 warm. Both no-match waves completed all 32. Page admission rejected most remaining requests, and warm first had one projection-admission rejection. The current verifier rejected incomplete concurrent results. |
 | Stage attribution (`dataset-read-phases-sharded-a.json`) | With the same 81 MiB fixture, the warm deep successes spent median 883 ms in projection admission, 786 ms registering retention, 19 ms delivering ranges, and 2 ms decoding. Warm spread medians were 447 ms in projection admission and 802 ms registering retention. Warm equality spent median 1,586 ms registering retention. Both no-match waves skipped projection work and completed all 32 requests. Spread completed 14 cold and 16 warm. The verifier rejected the incomplete payload waves. |
 | Shared live retention (`dataset-shared-capture-sharded-a.json`) | On 81 MiB, cold first/deep/equality completed 31/24/24 and warm first/deep/equality completed 32/24/16. Spread completed 23 cold and 24 warm. Warm deep median query time fell from 1,688 ms to 785 ms across the two loopback runs. Its median projection admission was 424 ms and joining the retained session took 175 ms. Both no-match waves completed all 32 and the replacement reopened zero unchanged source bodies. The native fixture proved claim reuse after initiator cancellation and a new claim after ref advance. The verifier still rejected incomplete concurrent results. |
+| Local lease handoff (`dataset-slot-handoff-sharded-a.json`, `dataset-slot-handoff-sharded-b.json`) | Two fresh 81 MiB RustFS runs verified 32 correct responses in each of ten cohorts. Warm deep median projection admission fell from 424 ms to 0.021 ms in the first replay. Warm spread p95 was 588–617 ms. Warm deep p95 was 956–1,028 ms, above the separate pilot target. Both replacements reopened zero unchanged source bodies. The admission regression observed one conditional acquisition and one release for two sequential readers, with an independent replica still bound by the fixed deployment inventory. |
 
 The harness reports are worktree build artifacts. Archive their sanitized
 equivalents alongside the exact release build during qualification.
@@ -333,11 +334,12 @@ pinned pointer and authorizes at the response boundary. The sharded report now
 requires separate same-key and spread waves. The 10 GiB spread sends 32 readers
 to distinct row groups. The 81 MiB fixture spreads them across all 20 groups.
 
-For the next D1.2 increment, measure fixed-slot admission and release separately
-under contention. Include successful claims, failed slot probes, and storage
-requests needed to release a slot. Test 1/8/16/32 readers and preserve current
-deployment and per-node capacity bounds while reducing coordination work.
-Repeat the selective and mixed-traffic gates before the first cloud pilot.
+The slot owner can hand an acknowledged lease to a successor on the same replica
+after its previous reader has drained. Each slot covers at most one reader. An
+idle slot is released after 150 ms, and reuse ends two seconds after the original
+acquisition. The next latency pass should separate page queue time and retained
+catalog setup at 1/8/16/32 readers. Record cold, warm, and mixed-traffic evidence
+before the first cloud pilot. [Transfer admission](../crates/crab-server/src/transfer_admission.rs)
 
 1. **D1.1 · Amortize native reads (M).** Trace admission wait, snapshot open,
    native retention, pointer verification, range fetch, decode, and response
