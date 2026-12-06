@@ -4,7 +4,7 @@
 
 | Field | Value |
 | --- | --- |
-| Status | Local 115 MiB compatibility verified. Local lease handoff passed two 81 MiB runs with 32 correct responses in all ten cohorts. The current 10 GiB run matched all solo results and reused unchanged shards. It completed 31 of 32 cold spread reads and 8 of 32 warm, leaving the 10 GiB latency and completeness gates open. Cross-replica tenant isolation and cloud qualification remain open. |
+| Status | Local 115 MiB compatibility verified. With retained catalogs, one 81 MiB run passed all ten 32-reader cohorts and one rejected 24 cold deep pages. The earlier 10 GiB run matched every solo result and reused unchanged shards. Its cold and warm spread waves completed 31 and 8 of 32 requests. The concurrency, cross-replica tenant isolation, and cloud gates remain open. |
 | Source baseline | `codex/crab-datasets` rebased onto `f23a41a9249`, reviewed 2026-12-05. The qualification reports identify their captured binary separately. |
 | Priority, effort, risk | P0 · L · High, across publication, authorization, and retention |
 | First delivery | 10 GiB pre-sharded Parquet split with pinned browsing, one selective filter, and one-shard rebuild |
@@ -16,7 +16,7 @@ Deliver the 10 GiB pilot on one customer-owned deployment first. Complete durabl
 
 Start with D1.2 to resolve concurrent payload delivery and the remaining D2.2 work to enforce organization budgets. Both can build on the existing verified shard receipt, checkpoint, and explicit job API. The [implementation packets](#implementation-packets) name the owners, dependencies, and exit evidence. At kickoff, inspect `git diff --stat f23a41a9249...HEAD` and `git status --short`, then reconcile the affected packet with the current code.
 
-1. **Critical path · Qualify concurrent pinned reads.** Eliminate repeated retention registration for the same live catalog and measure the remaining transfer coordination cost. Pass the cold and warm 32-reader waves, including spread and concurrent Git traffic, before moving the 10 GiB pilot to its first cloud.
+1. **Critical path · Qualify concurrent pinned reads.** Reuse verified catalogs across pages, reduce deployment slot reacquisition and cold registration cost, and pass the cold and warm 32-reader waves. Include spread reads and concurrent Git traffic before moving the 10 GiB pilot to its first cloud.
 2. **Parallel pilot gate · Protect team workloads.** Complete durable submission and usage budgets, multi-replica fencing and recovery, and bounded authorized catalog projection. Run the combined tenant and read workload on the pilot deployment.
 3. **Team production · Qualify 100 GiB exploration.** Deliver streaming conversion, typed filters, text indexes, mergeable profiles, and expiring exports. Expose capability coverage, bounded results, and job progress in Data Studio.
 4. **Enterprise production · Qualify 1 TiB operation.** Ship retention, holds, audited recovery, and budgeted SQL in an isolated worker. Verify the packaged release with the supported storage and identity configuration.
@@ -317,6 +317,7 @@ replacement revision. The Data Studio fixture covers projection and continuation
 | Mixed-traffic diagnostic (`dataset-mixed-wire-smoke-a.json` and test log) | On the same host as a separate 10 GiB fixture ingest, all 16 reader-count probes returned complete dataset results. Each mixed wave completed all four actual Git fetches and all four repository ref requests. The cold and warm mixed dataset cohorts completed 32 and 22 of 32. Maximum Git fetch time was 261 ms in the peer baseline, 1,025 ms in the cold mixed wave, and 902 ms in the warm wave. The standard sharded-smoke verifier rejected an incomplete cold deep wave on that run. |
 | Mixed replay (`dataset-mixed-wire-smoke-b.json` and test log) | After the separate ingest finished, all 16 reader-count probes and all four Git fetches and four ref requests per mixed wave completed. The cold and warm mixed dataset cohorts completed 24 and 32 of 32. Maximum Git fetch time was 348 ms in the peer baseline, 447 ms in the cold mixed wave, and 584 ms in the warm wave. The standard verifier rejected an incomplete cold first wave. |
 | 10 GiB lease-handoff replay (`dataset-slot-handoff-gb-a.json`) | 10,745,059,840 source bytes across 40 shards and 163,840 rows. The split prepared in 40.1 seconds after fixture ingest. Every solo result matched. Cold and warm first pages and no-match lookups completed all 32 requests. Cold deep/equality/spread completed 24/16/31, and warm deep/equality/spread completed 22/29/8. The verifier rejected the cold deep wave. Warm first p95 was 1,843 ms. In the warm spread successes, median projection admission was 1,247 ms and joining retained capture was 690 ms. The cold deep solo request read 210,398 source bytes. Replacement reopened zero unchanged source bodies. |
+| Bounded retention reuse (`dataset-retained-window-smoke-a.json`, `dataset-retained-window-smoke-b.json`) | At `5a0745da7d0`, 43 focused tests, strict Clippy, and 115 MiB compatibility passed. Both 81 MiB runs completed every warm cohort and reopened zero unchanged source bodies. Warm spread p95 was 998 and 387 ms. Run A completed 8 of 32 cold deep reads. Its successful cold deep reads spent a median 1,246 ms on projection admission and 860 ms joining retained capture. Run B passed all ten standard cohorts. Both mixed runs completed all Git fetches and repo ref reads. Cold mixed dataset waves completed 30 and 32 requests. |
 
 The harness reports are worktree build artifacts. Archive their sanitized
 equivalents alongside the exact release build during qualification.
@@ -342,11 +343,12 @@ pinned pointer and authorizes at the response boundary. The sharded report now
 requires separate same-key and spread waves. The 10 GiB spread sends 32 readers
 to distinct row groups. The 81 MiB fixture spreads them across all 20 groups.
 
-The slot owner can hand an acknowledged lease to a successor on the same replica
-after its previous reader has drained. Each slot covers at most one reader. An
-idle slot is released after 150 ms, and reuse ends two seconds after the original
-acquisition. Separate page queue time and retained catalog setup at
-1/8/16/32 readers on the 10 GiB split. Trace lease expiration between neighboring
+The slot owner can hand the acknowledged lease and its local permit to a
+successor on the same replica after its previous reader has drained. Each pair
+covers at most one reader. An idle lease stays reusable for at most 150 ms, and
+eligibility ends two seconds after the original acquisition. The local permit
+becomes free after remote retirement finishes. Separate page queue time and
+retained catalog setup at 1/8/16/32 readers on the 10 GiB split. Trace lease expiration between neighboring
 cohorts and the cost of each retained capture leader. Compare cold and warm
 latency with fixed slot capacity, current grants, and cancellation checks.
 Record mixed-traffic evidence before the first cloud pilot. [Transfer admission](../crates/crab-server/src/transfer_admission.rs)
