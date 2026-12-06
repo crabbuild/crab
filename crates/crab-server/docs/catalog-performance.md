@@ -103,6 +103,40 @@ binaries and add `--route both --max-load 12`. The load guard can reject a
 sample when unrelated work raises host load. An isolated deployment remains
 necessary for provider latency and saturation measurements.
 
+## Partitioned catalog comparison
+
+Three paired trials compared the scoped-refresh manifest binary described
+above with the partitioned catalog implementation. Each deployment had two
+Crab nodes, eight repositories, and 128 grants on the primary repository.
+Eight workers split requests across both public listeners. The runs used
+the same optimized profile, embedded UI, workload counts, and local RustFS
+object durability. The direction of each pair alternated by trial.
+
+The original load cap of 12 did not admit a timed sample while both
+deployments were ready. The follow-up reused those seeded deployments
+before any timed request and raised the one-minute load cap to 22. The
+observed one-minute load was 11.48 to 14.38 on 12 logical CPUs. The
+deployments shared host CPU and storage with other processes. The paired
+run completed 1,056 requests.
+
+| Request | Manifest success/s | Partitioned success/s | Manifest p95 | Partitioned p95 |
+| --- | ---: | ---: | ---: | ---: |
+| Exact-name catalog lookup | 1,299 | 1,110 | 9.14 ms | 12.60 ms |
+| Repository description edit | 0.631 | 1.218 | 15.75 s | 10.62 s |
+| Issue read | 188.6 | 451.8 | 24.68 ms | 25.91 ms |
+| Issue create | 6.37 | 7.72 | 1.79 s | 1.38 s |
+
+The partitioned catalog accepted 48 of 48 description edits. The manifest
+accepted 38 and returned HTTP 409 for the remaining ten. Successful edit
+throughput rose 93% and p95 fell 33%. Exact-name lookup throughput fell 15%.
+The third trial accounted for the pooled issue-read throughput gain. In the
+first two trials, the manifest handled more issue reads per second.
+Every timed catalog lookup, issue read, and issue create succeeded.
+
+Use the harness command above with the scoped-refresh manifest and the
+partitioned binaries, plus `--route both --max-load 22`, to repeat the
+workload. Hosted-provider latency and saturation still need an isolated run.
+
 ## Production qualification
 
 The focused catalog tests covered page-batch atomicity, snapshot and audit
