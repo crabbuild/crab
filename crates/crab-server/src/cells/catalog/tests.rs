@@ -45,6 +45,183 @@ fn record(id: Uuid, name: &str) -> Box<CatalogRecord> {
     )
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn snapshot_sweep_preserves_committed_staged_and_audit_pages() {
+    use snapshot::{
+        AuditIndex, AuditKey, Commit, CommitManifest, Manifest, Page, PageKey, PutPage, ReadAudit,
+        ReadPage, SealAudit, Sweep, SweepPages,
+    };
+
+    let local = tempfile::tempdir().unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let node = runtime::test_node(local.path(), listener.local_addr().unwrap()).await;
+    let client = &node.client;
+    let manifest = Address::Catalog(Partition::Manifest);
+    let header = Address::Catalog(Partition::Snapshot(0));
+    let shard = Address::Catalog(Partition::Snapshot(1));
+    for address in [manifest, header, shard] {
+        client.initialize(address).await.unwrap();
+    }
+
+    let stage = |shard, value: &'static str, staged_from| async move {
+        let digest = blake3::hash(value.as_bytes()).to_hex().to_string();
+        client
+            .command::<PutPage>(
+                Address::Catalog(Partition::Snapshot(shard)),
+                identity(),
+                Page {
+                    key: PageKey {
+                        shard,
+                        digest: digest.clone(),
+                    },
+                    text: value.to_owned(),
+                    staged_from,
+                },
+            )
+            .await
+            .unwrap();
+        digest
+    };
+    let header = stage(0, "header", Some(0)).await;
+    let orphan_header = stage(0, "abandoned header", Some(0)).await;
+    let old = stage(1, "old", Some(0)).await;
+    let audited = stage(1, "also audit data", Some(0)).await;
+    assert_eq!(stage(1, "also audit data", None).await, audited);
+    let audit = || AuditKey {
+        shard: 1,
+        revision: 1,
+        id: Uuid::from_u128(1),
+    };
+    assert!(
+        client
+            .command::<SealAudit>(
+                shard,
+                identity(),
+                AuditIndex {
+                    key: audit(),
+                    pages: vec![audited.clone()],
+                }
+            )
+            .await
+            .unwrap()
+            .output
+    );
+
+    let commit = |expected, body| {
+        let contents = Manifest(std::collections::BTreeMap::from([
+            (0, vec![header.clone()]),
+            (1, vec![body]),
+        ]));
+        async move {
+            client
+                .command::<CommitManifest>(
+                    manifest,
+                    identity(),
+                    Commit {
+                        expected,
+                        manifest: contents,
+                    },
+                )
+                .await
+                .unwrap()
+                .output
+        }
+    };
+    assert_eq!(commit(0, old.clone()).await, Some(1));
+    let new = stage(1, "current", Some(1)).await;
+    assert_eq!(commit(1, new.clone()).await, Some(2));
+
+    // A writer starting at revision 2 may reuse audited bytes and even a
+    // previously retired digest before the collector observes another commit.
+    assert_eq!(stage(1, "also audit data", Some(2)).await, audited);
+    let orphan = stage(1, "stale attempt", Some(1)).await;
+    let pending = stage(1, "current attempt", Some(2)).await;
+    client
+        .command::<SweepPages>(
+            shard,
+            identity(),
+            Sweep {
+                shard: 1,
+                revision: 2,
+                retained: vec![new.clone()],
+                after: None,
+            },
+        )
+        .await
+        .unwrap();
+    let read = |digest| async move {
+        client
+            .query::<ReadPage>(shard, None, PageKey { shard: 1, digest })
+            .await
+            .unwrap()
+            .output
+    };
+    assert_eq!(read(old.clone()).await, None);
+    assert_eq!(read(orphan).await, None);
+    let delayed = stage(1, "late obsolete write", Some(1)).await;
+    assert_eq!(read(delayed).await, None);
+    assert_eq!(read(new.clone()).await.as_deref(), Some("current"));
+    assert_eq!(
+        read(pending.clone()).await.as_deref(),
+        Some("current attempt")
+    );
+    assert_eq!(
+        client
+            .query::<ReadAudit>(shard, None, audit())
+            .await
+            .unwrap()
+            .output,
+        Some(vec![audited.clone()])
+    );
+    assert_eq!(read(audited).await.as_deref(), Some("also audit data"));
+    assert_eq!(commit(1, old.clone()).await, None);
+    assert_eq!(stage(1, "old", Some(2)).await, old);
+    assert_eq!(commit(2, old.clone()).await, Some(3));
+    // A delayed sweep captured at revision 2 must not delete a later commit.
+    client
+        .command::<SweepPages>(
+            shard,
+            identity(),
+            Sweep {
+                shard: 1,
+                revision: 2,
+                retained: vec![new],
+                after: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(read(old).await.as_deref(), Some("old"));
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            let stale = client
+                .query::<ReadPage>(
+                    Address::Catalog(Partition::Snapshot(0)),
+                    None,
+                    PageKey {
+                        shard: 0,
+                        digest: orphan_header.clone(),
+                    },
+                )
+                .await
+                .unwrap();
+            if stale.output.is_none() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("manifest alarm reclaims an abandoned page without a foreground sweep");
+    runtime::finish_shutdown(
+        node.node
+            .shutdown(cellar::sdk::ShutdownMode::Preserve)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+}
+
 #[test]
 fn normalized_names_and_partition_addresses_have_one_encoding() {
     let upper = RouteName::new("Team", "My.Repo").unwrap();

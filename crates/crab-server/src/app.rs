@@ -1268,13 +1268,11 @@ pub(crate) async fn membership(
             let snapshot = server
                 .catalog()
                 .ok_or(Error::NotFound)?
-                .membership(&repo.config.owner, &repo.config.name)
+                .membership_for_repository(repo.id, &repo.config.owner, &repo.config.name)
                 .await
                 .map_err(repository_access_error)?;
             // A local credential must not bypass catalog removal on a stale peer.
-            if snapshot.repository_id != repo.id
-                || snapshot.name != repo.config.name
-                || snapshot.ownership_epoch != repo.ownership_epoch
+            if snapshot.ownership_epoch != repo.ownership_epoch
                 || snapshot.forked_from != repo.forked_from
             {
                 return Err(Error::NotFound);
@@ -1312,17 +1310,12 @@ pub(crate) async fn catalog_membership(
     let snapshot = server
         .catalog()
         .ok_or(Error::NotFound)?
-        .membership(&repo.config.owner, &repo.config.name)
+        .membership_for_repository(repo.id, &repo.config.owner, &repo.config.name)
         .await
         .map_err(|error| match error {
             crate::catalog::CatalogError::NotFound => Error::NotFound,
             error => Error::Membership(Box::new(error)),
         })?;
-    // Catalog lookup is case-insensitive. A pinned route from before a
-    // case-only rename must not authorize rules against the old spelling.
-    if snapshot.name != repo.config.name {
-        return Err(Error::NotFound);
-    }
     let current = membership_snapshot(server, principal, repo, snapshot).await?;
     if !current.principal.can_read(repo.id) {
         return Err(Error::NotFound);

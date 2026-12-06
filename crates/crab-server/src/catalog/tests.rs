@@ -46,6 +46,17 @@ async fn native_catalog_keeps_committed_membership_audit_in_cellar() {
         .await
         .unwrap();
     let reopened = CatalogStore::with_cells(root.clone(), node.client.clone());
+    let bound = reopened
+        .membership_for_repository(repository.id, "team", "project")
+        .await
+        .unwrap();
+    assert_eq!(bound, catalog.membership("team", "project").await.unwrap());
+    assert!(matches!(
+        reopened
+            .membership_for_repository(repository.id, "team", "Project")
+            .await,
+        Err(CatalogError::NotFound)
+    ));
     let (snapshot, _) = reopened.load().await.unwrap();
     assert!(snapshot.pending_membership_audit.is_none());
     let head = snapshot.membership_audit_head.as_deref().unwrap();

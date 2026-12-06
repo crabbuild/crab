@@ -289,12 +289,9 @@ async fn owned_repository(
         let snapshot = server
             .catalog()
             .ok_or(Error::NotFound)?
-            .membership(&repo.config.owner, &repo.config.name)
+            .membership_for_repository(repo.id, &repo.config.owner, &repo.config.name)
             .await
             .map_err(app::repository_access_error)?;
-        if snapshot.name != repo.config.name {
-            return Err(Error::NotFound);
-        }
         app::membership_snapshot(server, principal, &repo, snapshot).await?
     } else {
         app::membership(server, principal, &repo).await?

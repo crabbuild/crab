@@ -44,10 +44,10 @@ pub(super) async fn current_grants(
         return Ok(None);
     };
     match catalog
-        .membership(&repo.config.owner, &repo.config.name)
+        .membership_for_repository(repo.id, &repo.config.owner, &repo.config.name)
         .await
     {
-        Ok(snapshot) => Ok((snapshot.repository_id == repo.id).then_some(snapshot)),
+        Ok(snapshot) => Ok(Some(snapshot)),
         Err(crate::catalog::CatalogError::NotFound) => Ok(None),
         Err(error) => Err(Error::Membership(Box::new(error))),
     }

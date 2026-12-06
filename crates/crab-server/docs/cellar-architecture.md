@@ -74,8 +74,22 @@ manifest before reusing its cached snapshot. A cold reader reconstructs and
 validates the snapshot from the referenced pages. A warm reader reuses shards
 whose committed page lists are unchanged. The server materializes
 and verifies ready repositories when it installs a new catalog revision.
+Once a repository UUID is known, grant checks use the catalog header, the UUID's
+shard, and the upstream shard for a fork from the same committed manifest.
 Manifest publication serializes catalog commits across the storage root.
 [Catalog snapshots](../src/catalog/cellar.rs), [Catalog installation](../src/server/mod.rs)
+
+**Snapshot retention.** After a manifest commit, a Cellar alarm sweeps each
+shard in bounded batches. It compares the shard's staged page revisions with
+the current manifest and retains both referenced pages and pages an eligible
+writer can still commit. A cold reader retries against the fresh manifest if
+its captured revision lost a page. Membership audit pages are retained before
+their audit index becomes visible. Each shard discards page staging below its
+sweep revision so delayed writes cannot recreate reclaimed pages. The sweep
+collects obsolete pages with staging revisions and preserves pages written
+before tracking was added. Cellar's LTX compaction and retention govern when
+historical copies of deleted rows leave object storage.
+[Sweep rules](../src/cells/catalog/snapshot.rs), [Alarm](../src/cells/application/catalog_recovery.rs)
 
 **Thousands of repositories.** If deployments can have independent namespaces,
 use separate configured storage roots. Each root gets its own catalog and
@@ -131,6 +145,7 @@ checking the metadata owner's matching commit.
 | --- | --- | --- |
 | Route | Hash the full normalized `owner/name` | Unique name claim, repository UUID, aliases, and generation-bound reservations |
 | Repository metadata | Hash the stable repository UUID | Canonical name and version, placement, readiness, grants, and operation decisions |
+| Storage prefix | Hash the first normalized prefix component within the configured root | Exact prefix claims and ancestor or descendant conflicts, with generations bound to the metadata decision |
 
 ![A lookup maps a name to its UUID and reads the repository metadata partition. Cross-partition rename reserves the new name and commits the canonical name and decision. A replacement owner restores the metadata partition and either resumes or aborts an uncommitted rename, or finalizes the routes for a committed rename.](../../../diagram/crab-server/catalog-cellar-partitions.svg)
 
@@ -151,6 +166,15 @@ under the relevant policy fence. One transaction updates the canonical name,
 advances its version, and records the commit decision and recovery work. Each
 route update happens in its own Cell transaction. [Current rename authorization and policy lease](../src/api/repository_name/mod.rs),
 [Existing cross-Cell recovery pattern](../src/cells/application/issue_transfer_recovery.rs)
+
+Creation or a placement change must claim its prefix before the metadata
+decision. The prefix partition serializes `team`, `team/app`, and
+`team/app/release` together even when they belong to different repositories.
+The same operation and generation must govern release, including after a
+crash. A rename that retains placement can keep the existing claim. Operations
+that atomically revoke grants across multiple repositories still require a
+durable decision that covers every affected grant. [Current catalog validation](../src/catalog/mod.rs),
+[Cross-repository grant revocation](../src/catalog/outside_removal.rs)
 
 **Lookup during finalization.** The durable metadata commit decides which name
 is canonical. A pending destination resolves to the renamed repository only
@@ -245,6 +269,21 @@ still requires an atomic publication fence.
 [Public owner dispatch](../src/server/http/owner.rs),
 [S3 object routing](../src/s3/mod.rs),
 [Git publication leases](../src/git/receive/publish.rs)
+
+**Git publication fence still to implement.** Persist an epoch-checked decision
+in the Repository Cell for an exact prepared Git transaction. Bind the
+decision to the repository UUID, placement, captured ref bases, and immutable
+publication descriptor. Only a durable decision permits object-store
+materialization. The replacement owner must recover pending decisions before
+the affected refs can receive another write, applying the same publication proof
+if the reply or original owner disappears. Object-store writers and maintenance
+must preserve pending decisions as they already share the ref and GC fences.
+The existing coordinated writer separates immutable preparation from regional
+materialization. Qualification must hold an old owner's write at the provider
+during a real takeover, for both one ref and multiple refs, and cover loss of
+the decision reply and loss of the materialization reply.
+[Coordinated publication](../../crab-write/src/capsule_protocol.rs),
+[Ref leases and GC fences](../../crab-remote/src/publication.rs)
 
 The lower panels show where pull requests and organization projects cross
 between repository, Git, and organization state.

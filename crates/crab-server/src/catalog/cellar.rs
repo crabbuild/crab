@@ -17,8 +17,8 @@ use crate::cells::{
 };
 
 use super::{
-    CatalogDocument, CatalogError, CatalogRecord, CatalogStore, MAX_CATALOG_BYTES, SCHEMA_VERSION,
-    audit, deletion, import_recovery, membership_changes,
+    CatalogDocument, CatalogError, CatalogRecord, CatalogStore, MAX_CATALOG_BYTES,
+    MembershipSnapshot, SCHEMA_VERSION, audit, deletion, import_recovery, membership_changes,
 };
 
 #[derive(Clone)]
@@ -151,18 +151,20 @@ async fn load_pages(
     shard: u16,
     pages: Vec<String>,
     max_bytes: usize,
-) -> Result<String, CatalogError> {
+) -> Result<Option<String>, CatalogError> {
     let mut contents = String::new();
     for digest in pages {
         let key = PageKey {
             shard,
             digest: digest.clone(),
         };
-        let page = client
+        let Some(page) = client
             .query::<ReadPage>(Address::Catalog(Partition::Snapshot(shard)), None, key)
             .await?
             .output
-            .ok_or(CatalogError::Invalid("committed catalog page is missing"))?;
+        else {
+            return Ok(None);
+        };
         if page.len() > PAGE_BYTES
             || contents.len().saturating_add(page.len()) > max_bytes
             || blake3::hash(page.as_bytes()).to_hex().as_str() != digest.as_str()
@@ -173,7 +175,7 @@ async fn load_pages(
         }
         contents.push_str(&page);
     }
-    Ok(contents)
+    Ok(Some(contents))
 }
 
 async fn stage_pages(
@@ -181,6 +183,7 @@ async fn stage_pages(
     shard: u16,
     mut contents: &str,
     previous: Option<Vec<String>>,
+    staged_from: Option<u64>,
 ) -> Result<Vec<String>, CatalogError> {
     let mut pages = Vec::new();
     let address = Address::Catalog(Partition::Snapshot(shard));
@@ -205,6 +208,7 @@ async fn stage_pages(
                             digest: digest.clone(),
                         },
                         text: text.to_owned(),
+                        staged_from,
                     },
                 )
                 .await?;
@@ -234,7 +238,7 @@ pub(super) async fn store_audit(
             "catalog audit record exceeds its byte limit",
         ));
     }
-    let pages = stage_pages(client, key.shard, &contents, None).await?;
+    let pages = stage_pages(client, key.shard, &contents, None, None).await?;
     if client
         .command::<SealAudit>(
             Address::Catalog(Partition::Snapshot(key.shard)),
@@ -262,49 +266,116 @@ pub(super) async fn load_audit(
         .output
         .ok_or(CatalogError::Invalid("catalog audit record is missing"))?;
     Ok(serde_json::from_str(
-        &load_pages(client, shard, pages, audit::MAX_AUDIT_BYTES).await?,
+        &load_pages(client, shard, pages, audit::MAX_AUDIT_BYTES)
+            .await?
+            .ok_or(CatalogError::Invalid(
+                "committed catalog audit page is missing",
+            ))?,
     )?)
 }
 
 impl CatalogStore {
+    pub(super) async fn cellar_membership(
+        &self,
+        client: &CellClient,
+        repository: Uuid,
+        owner: &str,
+        name: &str,
+    ) -> Result<MembershipSnapshot, CatalogError> {
+        let address = Address::Catalog(Partition::Manifest);
+        let mut head = client.query::<ReadManifest>(address, None, ()).await?;
+        for _ in 0..super::MAX_CAS_ATTEMPTS {
+            let revision = head.receipt.revision;
+            if revision == 0 {
+                return Err(CatalogError::NotFound);
+            }
+            let cached = self.cellar_latest.read().await.clone();
+            let snapshot = if let Some(cached) =
+                cached.as_ref().filter(|entry| entry.revision == revision)
+            {
+                let record = bound_record(&cached.document.repositories, repository, owner, name)?;
+                Some(cached.document.membership_snapshot(record)?)
+            } else {
+                membership_from_shards(
+                    client,
+                    &head.output,
+                    cached.as_ref(),
+                    repository,
+                    owner,
+                    name,
+                )
+                .await?
+            };
+            if let Some(snapshot) = snapshot {
+                return Ok(snapshot);
+            }
+            head = client.query::<ReadManifest>(address, None, ()).await?;
+            if head.receipt.revision == revision {
+                return Err(CatalogError::Invalid("committed catalog page is missing"));
+            }
+        }
+        Err(CatalogError::Conflict)
+    }
+
     pub(super) async fn load_cellar(
         &self,
         client: &CellClient,
     ) -> Result<(Arc<CatalogDocument>, Option<ETag>), CatalogError> {
-        let head = client
-            .query::<ReadManifest>(Address::Catalog(Partition::Manifest), None, ())
-            .await?;
-        let revision = head.receipt.revision;
-        if revision == 0 {
-            return Ok((Arc::new(CatalogDocument::default()), None));
+        let address = Address::Catalog(Partition::Manifest);
+        let mut head = client.query::<ReadManifest>(address, None, ()).await?;
+        for _ in 0..super::MAX_CAS_ATTEMPTS {
+            let revision = head.receipt.revision;
+            if revision == 0 {
+                return Ok((Arc::new(CatalogDocument::default()), None));
+            }
+            if let Some(snapshot) = self
+                .materialize_manifest(client, revision, head.output)
+                .await?
+            {
+                return Ok((snapshot, revision_token(revision)));
+            }
+            // Compaction may reclaim pages from a superseded manifest while a
+            // cold reader is loading it. Missing pages in the current manifest
+            // remain a corruption error, never an empty or partial catalog.
+            head = client.query::<ReadManifest>(address, None, ()).await?;
+            if head.receipt.revision == revision {
+                return Err(CatalogError::Invalid("committed catalog page is missing"));
+            }
         }
+        Err(CatalogError::Conflict)
+    }
+
+    async fn materialize_manifest(
+        &self,
+        client: &CellClient,
+        revision: u64,
+        manifest: Manifest,
+    ) -> Result<Option<Arc<CatalogDocument>>, CatalogError> {
         let cached = self.cellar_latest.read().await.clone();
         if let Some(cached) = cached.as_ref().filter(|entry| entry.revision == revision) {
-            return Ok((cached.document.clone(), revision_token(revision)));
+            return Ok(Some(cached.document.clone()));
         }
         // Cached shard bytes are usable only when the fresh committed manifest
         // names the exact same ordered pages. A grant change cannot retain the
         // previous contents of the affected shard.
-        let manifest = Arc::new(head.output);
+        let manifest = Arc::new(manifest);
         let shards = stream::iter(manifest.0.clone().into_iter().map(|(shard, pages)| {
-            let reusable = cached
-                .as_ref()
-                .filter(|entry| entry.manifest.0.get(&shard) == Some(&pages))
-                .and_then(|entry| entry.shards.get(&shard))
-                .cloned();
+            let cached = cached.clone();
             async move {
-                let contents = match reusable {
-                    Some(contents) => contents,
-                    None => Arc::from(
-                        load_pages(client, shard, pages, MAX_CATALOG_BYTES as usize).await?,
-                    ),
-                };
+                let contents = committed_shard(client, cached.as_ref(), shard, pages).await?;
                 Ok::<_, CatalogError>((shard, contents))
             }
         }))
         .buffer_unordered(8)
         .try_collect::<BTreeMap<_, _>>()
         .await?;
+        let Some(shards) = shards
+            .into_iter()
+            .map(|(shard, contents)| contents.map(|contents| (shard, contents)))
+            .collect::<Option<BTreeMap<_, _>>>()
+        else {
+            return Ok(None);
+        };
         let document = decode(&shards)?;
         document.validate(&self.root)?;
         let document = Arc::new(document);
@@ -315,7 +386,7 @@ impl CatalogStore {
             shards: Arc::new(shards),
         })
         .await;
-        Ok((document, revision_token(revision)))
+        Ok(Some(document))
     }
 
     pub(super) async fn write_cellar(
@@ -331,11 +402,12 @@ impl CatalogStore {
             return Ok(false);
         }
         let encoded = encode(document)?;
+        let revision = head.receipt.revision;
         let mut previous_shards = head.output.0;
         let manifest = stream::iter(encoded.clone().into_iter().map(|(shard, contents)| {
             let previous = previous_shards.remove(&shard);
             async move {
-                let pages = stage_pages(client, shard, &contents, previous).await?;
+                let pages = stage_pages(client, shard, &contents, previous, Some(revision)).await?;
                 Ok::<_, CatalogError>((shard, pages))
             }
         }))
@@ -381,4 +453,88 @@ impl CatalogStore {
             *latest = Some(next);
         }
     }
+}
+
+async fn committed_shard(
+    client: &CellClient,
+    cached: Option<&Loaded>,
+    shard: u16,
+    pages: Vec<String>,
+) -> Result<Option<Arc<str>>, CatalogError> {
+    if let Some(contents) = cached
+        .filter(|entry| entry.manifest.0.get(&shard) == Some(&pages))
+        .and_then(|entry| entry.shards.get(&shard))
+    {
+        return Ok(Some(contents.clone()));
+    }
+    Ok(load_pages(client, shard, pages, MAX_CATALOG_BYTES as usize)
+        .await?
+        .map(Arc::from))
+}
+
+pub(super) fn bound_record<'a>(
+    records: &'a [CatalogRecord],
+    repository: Uuid,
+    owner: &str,
+    name: &str,
+) -> Result<&'a CatalogRecord, CatalogError> {
+    records
+        .iter()
+        .find(|record| record.id == repository && record.owner == owner && record.name == name)
+        .ok_or(CatalogError::NotFound)
+}
+
+async fn membership_from_shards(
+    client: &CellClient,
+    manifest: &Manifest,
+    cached: Option<&Loaded>,
+    repository: Uuid,
+    owner: &str,
+    name: &str,
+) -> Result<Option<MembershipSnapshot>, CatalogError> {
+    let index = shard(repository);
+    let Some(pages) = manifest.0.get(&index) else {
+        return Err(CatalogError::NotFound);
+    };
+    let header = manifest
+        .0
+        .get(&0)
+        .ok_or(CatalogError::Invalid("catalog snapshot header is missing"))?;
+    let (state, header) = tokio::try_join!(
+        committed_shard(client, cached, index, pages.clone()),
+        committed_shard(client, cached, 0, header.clone()),
+    )?;
+    let (Some(state), Some(header)) = (state, header) else {
+        return Ok(None);
+    };
+    let header: CatalogDocument = serde_json::from_str(&header)?;
+    if header.schema_version != SCHEMA_VERSION {
+        return Err(CatalogError::Invalid("unsupported catalog schema"));
+    }
+    let state: Shard = serde_json::from_str(&state)?;
+    let record = bound_record(&state.repositories, repository, owner, name)?;
+    let upstream = match record
+        .forked_from
+        .map(shard)
+        .filter(|&shard| shard != index)
+        .and_then(|source| manifest.0.get(&source).map(|pages| (source, pages)))
+    {
+        Some((source_index, pages)) => {
+            let Some(source) = committed_shard(client, cached, source_index, pages.clone()).await?
+            else {
+                return Ok(None);
+            };
+            Some(serde_json::from_str::<Shard>(&source)?)
+        }
+        _ => None,
+    };
+    let source = record.access_record(record.forked_from.and_then(|id| {
+        upstream
+            .as_ref()
+            .unwrap_or(&state)
+            .repositories
+            .iter()
+            .find(|record| record.id == id)
+    }))?;
+    Ok(Some(record.access_snapshot(header.version, source)))
 }

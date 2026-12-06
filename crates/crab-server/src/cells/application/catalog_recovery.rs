@@ -1,7 +1,7 @@
 use super::*;
 use crate::cells::catalog::{
     Apply, Change, Get, Metadata, NameIntent, NameWork, Observation, Outcome, Partition, Query,
-    RouteBinding, RouteName, Settlement,
+    RouteBinding, RouteName, Settlement, snapshot,
 };
 
 pub(super) async fn resolve(
@@ -93,6 +93,13 @@ fn resolved_response(
 
 pub(super) async fn alarm(context: &Context) -> Result<()> {
     let storage = context.storage().map_err(Error::sdk)?;
+    if context
+        .identity()
+        .and_then(|identity| identity.name.as_deref())
+        == Some("manifest")
+    {
+        return sweep_snapshot(context, &storage).await;
+    }
     let now_ms = super::super::unix_now_ms()?;
     let work = storage
         .transaction_sync(|storage| Ok(catalog::next_name_work(&Transaction { storage, now_ms })?))
@@ -106,6 +113,32 @@ pub(super) async fn alarm(context: &Context) -> Result<()> {
         tracing::warn!(%error, "Catalog name recovery will be retried");
     }
     Ok(())
+}
+
+async fn sweep_snapshot(context: &Context, storage: &Storage) -> Result<()> {
+    let now_ms = super::super::unix_now_ms()?;
+    let work = storage
+        .transaction_sync(|storage| Ok(snapshot::next_sweep(&Transaction { storage, now_ms })?))
+        .map_err(Error::sdk)?;
+    let Some(work) = work else {
+        return Ok(());
+    };
+    let target = Address::Catalog(Partition::Snapshot(work.shard));
+    let result = command_from_alarm::<snapshot::SweepPages>(context, target, work.clone()).await;
+    let next = match result {
+        Ok(next) => next,
+        Err(Error::NotInitialized) => None,
+        Err(error) => {
+            tracing::warn!(%error, "Catalog snapshot cleanup will be retried");
+            return Ok(());
+        }
+    };
+    storage
+        .transaction_sync(|storage| {
+            snapshot::finish_sweep(&Transaction { storage, now_ms }, work, next)?;
+            Ok(())
+        })
+        .map_err(Error::sdk)
 }
 
 async fn reserve(context: &Context, storage: &Storage, intent: Box<NameIntent>) -> Result<()> {

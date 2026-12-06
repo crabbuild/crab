@@ -11,6 +11,11 @@ use crate::cells::{
 };
 
 const HEAD: &str = "catalog/v1/manifest";
+const PAGE_PINS: &str = "catalog/v1/page-pins/";
+const SWEEP: &str = "catalog/v1/snapshot-sweep";
+const SWEEP_REVISION: &str = "catalog/v1/snapshot-sweep-revision";
+const SWEEP_BATCH: usize = 32;
+const SWEEP_INTERVAL_MS: i64 = 1_000;
 pub(crate) const PAGE_BYTES: usize = 16 * 1024;
 pub(crate) const SHARD_COUNT: u16 = 64;
 pub(crate) const MAX_PAGES: usize = 1024;
@@ -29,6 +34,22 @@ pub(crate) struct PageKey {
 pub(crate) struct Page {
     pub(crate) key: PageKey,
     pub(crate) text: String,
+    pub(crate) staged_from: Option<u64>,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+pub(crate) struct Sweep {
+    pub(crate) shard: u16,
+    pub(crate) revision: u64,
+    pub(crate) retained: Vec<String>,
+    pub(crate) after: Option<String>,
+}
+
+#[derive(Deserialize, Serialize)]
+struct Cursor {
+    started_at: u64,
+    shard: u16,
+    after: Option<String>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -109,12 +130,86 @@ impl Mutation for PutPage {
         {
             return Err(Error::Invalid("invalid catalog snapshot page content"));
         }
-        // Equal addresses identify equal immutable data. Reusing pages keeps
-        // unchanged shards out of the publication path.
-        if context.document::<String>(&path)?.is_none() {
+        if let Some(base) = page.staged_from
+            && base < context.document::<u64>(SWEEP_REVISION)?.unwrap_or(0)
+        {
+            // The manifest CAS for this base already lost. A delayed writer
+            // cannot recreate pages behind the collector's cursor.
+            return Ok(MutationResult::Success(()));
+        }
+        let pin = format!("{PAGE_PINS}{}", page.key.digest);
+        let already_present = context.document::<String>(&path)?.is_some();
+        match page.staged_from {
+            // An audit page is retained before its index is sealed. Once its
+            // pin is absent a snapshot writer cannot make it collectible again.
+            None => {
+                context.delete_document(&pin)?;
+            }
+            Some(revision) => {
+                if let Some(previous) = context.document::<u64>(&pin)? {
+                    context.put_document(&pin, &revision.max(previous))?;
+                } else if !already_present {
+                    context.put_document(&pin, &revision)?;
+                }
+            }
+        }
+        if !already_present {
             context.put_document(&path, &page.text)?;
         }
         Ok(MutationResult::Success(()))
+    }
+}
+
+pub(crate) struct SweepPages;
+impl Mutation for SweepPages {
+    const CLASS: &'static str = super::CLASS;
+    const ID: u32 = 5;
+    type Input = Sweep;
+    type Output = Option<String>;
+
+    fn execute(
+        context: &mut Transaction<'_>,
+        input: Sweep,
+    ) -> Result<MutationResult<Option<String>>> {
+        if input.revision == 0
+            || input.retained.len() > MAX_PAGES
+            || input.retained.iter().any(|digest| !valid_digest(digest))
+            || input
+                .after
+                .as_deref()
+                .is_some_and(|digest| !valid_digest(digest))
+        {
+            return Err(Error::Invalid("invalid catalog page sweep"));
+        }
+        let previous = context.document::<u64>(SWEEP_REVISION)?.unwrap_or(0);
+        if input.revision < previous {
+            return Ok(MutationResult::Success(None));
+        }
+        if input.revision > previous {
+            context.put_document(SWEEP_REVISION, &input.revision)?;
+        }
+        let after = input.after.map(|digest| format!("{PAGE_PINS}{digest}"));
+        let batch = context.documents_after::<u64>(PAGE_PINS, after.as_deref(), SWEEP_BATCH)?;
+        let retained: std::collections::BTreeSet<_> =
+            input.retained.iter().map(String::as_str).collect();
+        // Unreferenced pages staged against an older manifest cannot be used
+        // by a successful manifest commit. Newer writers pin their bytes in
+        // this same transaction space before attempting their manifest CAS.
+        for (pin, staged_from) in &batch {
+            let digest = &pin[PAGE_PINS.len()..];
+            if *staged_from < input.revision && !retained.contains(digest) {
+                context.delete_document(&page_path(&PageKey {
+                    shard: input.shard,
+                    digest: digest.to_owned(),
+                })?)?;
+                context.delete_document(pin)?;
+            }
+        }
+        let next = batch
+            .last()
+            .filter(|_| batch.len() == SWEEP_BATCH)
+            .map(|(pin, _)| pin[PAGE_PINS.len()..].to_owned());
+        Ok(MutationResult::Success(next))
     }
 }
 
@@ -182,10 +277,73 @@ impl Mutation for CommitManifest {
         {
             return Err(Error::Invalid("invalid catalog snapshot manifest"));
         }
+        let next = advance(input.expected)?;
         context.put_document(HEAD, &input.manifest)?;
         bump_revision(context)?;
-        Ok(MutationResult::Success(Some(advance(input.expected)?)))
+        if context.document::<Cursor>(SWEEP)?.is_none() {
+            restart_sweep(context, next)?;
+        }
+        Ok(MutationResult::Success(Some(next)))
     }
+}
+
+fn restart_sweep(context: &Transaction<'_>, revision: u64) -> Result<()> {
+    context.put_document(
+        SWEEP,
+        &Cursor {
+            started_at: revision,
+            shard: 0,
+            after: None,
+        },
+    )?;
+    schedule_sweep(context)
+}
+
+fn schedule_sweep(context: &Transaction<'_>) -> Result<()> {
+    context.set_alarm(Some(context.now_ms().saturating_add(SWEEP_INTERVAL_MS)))
+}
+
+pub(in crate::cells) fn next_sweep(context: &Transaction<'_>) -> Result<Option<Sweep>> {
+    let Some(cursor) = context.document::<Cursor>(SWEEP)? else {
+        return Ok(None);
+    };
+    // Schedule a retry before leaving this transaction. A failed or displaced
+    // alarm must leave its cursor available to the next owner.
+    schedule_sweep(context)?;
+    let mut manifest: Manifest = context.document(HEAD)?.unwrap_or_default();
+    Ok(Some(Sweep {
+        shard: cursor.shard,
+        revision: revision(context)?,
+        retained: manifest.0.remove(&cursor.shard).unwrap_or_default(),
+        after: cursor.after,
+    }))
+}
+
+pub(in crate::cells) fn finish_sweep(
+    context: &Transaction<'_>,
+    sweep: Sweep,
+    next: Option<String>,
+) -> Result<()> {
+    let Some(mut cursor) = context.document::<Cursor>(SWEEP)? else {
+        return Ok(());
+    };
+    if cursor.shard != sweep.shard || cursor.after != sweep.after {
+        return Ok(());
+    }
+    if let Some(after) = next {
+        cursor.after = Some(after);
+    } else if cursor.shard < SHARD_COUNT {
+        cursor.shard += 1;
+        cursor.after = None;
+    } else {
+        let current = revision(context)?;
+        if current != cursor.started_at {
+            return restart_sweep(context, current);
+        }
+        context.delete_document(SWEEP)?;
+        return context.set_alarm(None);
+    }
+    context.put_document(SWEEP, &cursor)
 }
 
 pub(super) fn dispatch_read(
@@ -248,6 +406,20 @@ pub(super) fn dispatch_mutation(
             Ok(match SealAudit::execute(context, index)? {
                 MutationResult::Success(true) => MutationResult::Success(Value::Bool(true)),
                 _ => MutationResult::Rejected(Value::Bool(false)),
+            })
+        }
+        (Partition::Snapshot(shard), <SweepPages as Mutation>::ID) => {
+            let sweep: Sweep = serde_json::from_value(input)?;
+            if sweep.shard != shard {
+                return Err(Error::Invalid("catalog sweep belongs to another shard"));
+            }
+            Ok(match SweepPages::execute(context, sweep)? {
+                MutationResult::Success(next) => {
+                    MutationResult::Success(serde_json::to_value(next)?)
+                }
+                MutationResult::Rejected(_) => {
+                    return Err(Error::Invalid("catalog sweep rejected"));
+                }
             })
         }
         _ => Err(Error::Invalid(

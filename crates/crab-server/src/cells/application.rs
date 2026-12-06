@@ -344,6 +344,9 @@ async fn fetch_cell(context: &Context, request: Request) -> Result<Reply> {
         )
         .await
         .map_err(Error::sdk)?;
+    if response.status == 428 {
+        return Err(Error::NotInitialized);
+    }
     if response.status != 200
         || response.websocket.is_some()
         || response.body.len() > MAX_RESULT_BYTES

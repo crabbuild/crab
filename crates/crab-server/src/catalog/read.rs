@@ -93,4 +93,21 @@ impl CatalogStore {
             .ok_or(CatalogError::NotFound)?;
         document.membership_snapshot(record)
     }
+
+    pub(crate) async fn membership_for_repository(
+        &self,
+        id: uuid::Uuid,
+        owner: &str,
+        name: &str,
+    ) -> Result<MembershipSnapshot, CatalogError> {
+        match &self.backend {
+            CatalogBackend::Cellar(client) => self.cellar_membership(client, id, owner, name).await,
+            #[cfg(test)]
+            CatalogBackend::Fixture => {
+                let (document, _) = self.load_snapshot().await?;
+                let record = super::cellar::bound_record(&document.repositories, id, owner, name)?;
+                document.membership_snapshot(record)
+            }
+        }
+    }
 }
