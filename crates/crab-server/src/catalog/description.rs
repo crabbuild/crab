@@ -33,7 +33,7 @@ impl CatalogRecord {
 impl CatalogStore {
     pub(crate) async fn change_description(
         &self,
-        expected_revision: u64,
+        authorized: &CatalogDocument,
         repository: Uuid,
         input: Description,
     ) -> Result<Option<CatalogDocument>, CatalogError> {
@@ -42,7 +42,7 @@ impl CatalogStore {
                 "Enter a single-line description of up to 350 characters",
             ));
         }
-        self.edit_metadata(expected_revision, repository, |record| {
+        self.edit_metadata(authorized, repository, |record| {
             let current = record.description();
             if current.description == input.description {
                 return Ok(false);
@@ -61,14 +61,12 @@ impl CatalogStore {
 
     pub(super) async fn edit_metadata(
         &self,
-        expected_revision: u64,
+        authorized: &CatalogDocument,
         repository: Uuid,
         edit: impl FnOnce(&mut CatalogRecord) -> Result<bool, CatalogError>,
     ) -> Result<Option<CatalogDocument>, CatalogError> {
-        let (mut document, etag) = self.load_for_mutation().await?;
-        // The HTTP caller authorized this exact catalog revision. A concurrent
-        // access change must be reauthorized before editing the repository.
-        if document.version != expected_revision {
+        let (mut document, etag) = self.load().await?;
+        if !document.matches_repository_context(authorized, repository) {
             return Ok(None);
         }
         let record = document
@@ -88,8 +86,11 @@ impl CatalogStore {
             .checked_add(1)
             .ok_or(CatalogError::Conflict)?;
         document.validate(&self.root)?;
-        if self.write_document(&document, etag).await? {
-            Ok(Some(document))
+        if self
+            .commit_document(&document, etag, Some(repository))
+            .await?
+        {
+            Ok(Some(self.load().await?.0))
         } else {
             Ok(None)
         }

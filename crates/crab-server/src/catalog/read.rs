@@ -11,6 +11,26 @@ struct CatalogSchema {
 }
 
 impl CatalogStore {
+    pub(crate) async fn named_binding(
+        &self,
+        owner: &str,
+        name: &str,
+    ) -> Result<Option<(uuid::Uuid, bool)>, CatalogError> {
+        let key = super::rename::name_key(owner, name);
+        match &self.backend {
+            CatalogBackend::Cellar(client) => self.cellar_name(client, &key).await,
+            #[cfg(test)]
+            CatalogBackend::Fixture => {
+                let (document, _) = self.load_snapshot().await?;
+                Ok(document.repositories.iter().find_map(|record| {
+                    record.names().find_map(|(binding, canonical)| {
+                        (binding == key).then_some((record.id, canonical))
+                    })
+                }))
+            }
+        }
+    }
+
     pub async fn load(&self) -> Result<(CatalogDocument, Option<ETag>), CatalogError> {
         let (document, etag) = self.load_snapshot().await?;
         Ok((document.as_ref().clone(), etag))
@@ -83,12 +103,25 @@ impl CatalogStore {
         owner: &str,
         name: &str,
     ) -> Result<MembershipSnapshot, CatalogError> {
+        let repository = match &self.backend {
+            CatalogBackend::Cellar(client) => {
+                let key = super::rename::name_key(owner, name);
+                let Some((id, true)) = self.cellar_name(client, &key).await? else {
+                    return Err(CatalogError::NotFound);
+                };
+                Some(id)
+            }
+            #[cfg(test)]
+            CatalogBackend::Fixture => None,
+        };
         let (document, _) = self.load_snapshot().await?;
         let record = document
             .repositories
             .iter()
             .find(|record| {
-                record.owner.eq_ignore_ascii_case(owner) && record.name.eq_ignore_ascii_case(name)
+                repository.is_none_or(|id| record.id == id)
+                    && record.owner.eq_ignore_ascii_case(owner)
+                    && record.name.eq_ignore_ascii_case(name)
             })
             .ok_or(CatalogError::NotFound)?;
         document.membership_snapshot(record)

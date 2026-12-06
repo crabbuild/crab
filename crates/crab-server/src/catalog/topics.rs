@@ -54,11 +54,11 @@ impl Topics {
 impl CatalogStore {
     pub(crate) async fn change_topics(
         &self,
-        expected_revision: u64,
+        authorized: &CatalogDocument,
         repository: Uuid,
         input: Topics,
     ) -> Result<Option<CatalogDocument>, CatalogError> {
-        self.edit_metadata(expected_revision, repository, |record| {
+        self.edit_metadata(authorized, repository, |record| {
             if record.topics.names == input.names {
                 return Ok(false);
             }

@@ -323,21 +323,6 @@ async fn command_from_alarm<C: Mutation>(
     )?)
 }
 
-async fn initialize_from_alarm(context: &Context, target: Address) -> Result<()> {
-    fetch_cell(
-        context,
-        Request {
-            target,
-            operation: INITIALIZE,
-            mutation: None,
-            input: Value::Null,
-            minimum: None,
-        },
-    )
-    .await?;
-    Ok(())
-}
-
 async fn fetch_cell(context: &Context, request: Request) -> Result<Reply> {
     let target = request.target;
     // The native output gate proves the other Cell's decision durable before
@@ -716,11 +701,6 @@ pub(crate) fn compiled(owner: Option<OwnerNode>) -> Result<Arc<dyn Application>>
             // command envelope must remain replayable when an owner route expires.
             let body = request_bytes(&context, request.body).await?;
             let target = Address::parse(url.path())?;
-            if matches!(target, Address::Catalog(catalog::Partition::Routes(_)))
-                && let Some(response) = catalog_recovery::resolve(&context, target, &body).await?
-            {
-                return Ok(Output::Http(response));
-            }
             request.body = cellar::engine_api::RequestBody::Bytes(body.into());
             let response = context
                 .namespace(target.namespace())?

@@ -1,31 +1,22 @@
-use std::collections::BTreeMap;
-
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use uuid::Uuid;
 
-use super::{Partition, advance, bump_revision, revision};
+use super::Partition;
 use crate::cells::{
     Error, Result,
     application::{Mutation, MutationResult, Read, Transaction},
 };
 
-const HEAD: &str = "catalog/v1/manifest";
 const PAGE_PINS: &str = "catalog/v1/page-pins/";
-const SWEEP: &str = "catalog/v1/snapshot-sweep";
 const SWEEP_REVISION: &str = "catalog/v1/snapshot-sweep-revision";
 const SWEEP_BATCH: usize = 32;
-const SWEEP_INTERVAL_MS: i64 = 1_000;
 pub(crate) const PAGE_BYTES: usize = 16 * 1024;
 // A fully escaped page can expand by six bytes per input byte. This batch
 // stays within the 2 MiB reply envelope even at that bound.
 pub(crate) const PAGE_BATCH: usize = 16;
 pub(crate) const SHARD_COUNT: u16 = 64;
 pub(crate) const MAX_PAGES: usize = 1024;
-
-#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(transparent)]
-pub(crate) struct Manifest(pub(crate) BTreeMap<u16, Vec<String>>);
 
 #[derive(Deserialize, Serialize)]
 pub(crate) struct PageSelection {
@@ -55,19 +46,6 @@ pub(crate) struct Sweep {
 }
 
 #[derive(Deserialize, Serialize)]
-struct Cursor {
-    started_at: u64,
-    shard: u16,
-    after: Option<String>,
-}
-
-#[derive(Deserialize, Serialize)]
-pub(crate) struct Commit {
-    pub(crate) expected: u64,
-    pub(crate) manifest: Manifest,
-}
-
-#[derive(Deserialize, Serialize)]
 pub(crate) struct AuditKey {
     pub(crate) shard: u16,
     pub(crate) revision: u64,
@@ -87,7 +65,7 @@ fn audit_path(key: AuditKey) -> Result<String> {
     Ok(format!("catalog/v1/audit/{}-{}", key.revision, key.id))
 }
 
-fn page_path(digest: &str) -> Result<String> {
+pub(super) fn page_path(digest: &str) -> Result<String> {
     if !valid_digest(digest) {
         return Err(Error::Invalid("invalid catalog snapshot page address"));
     }
@@ -99,18 +77,6 @@ fn valid_digest(digest: &str) -> bool {
         && digest
             .bytes()
             .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
-}
-
-pub(crate) struct ReadManifest;
-impl Read for ReadManifest {
-    const CLASS: &'static str = super::CLASS;
-    const ID: u32 = 2;
-    type Input = ();
-    type Output = Manifest;
-
-    fn execute(context: &mut Transaction<'_>, (): ()) -> Result<Manifest> {
-        Ok(context.document(HEAD)?.unwrap_or_default())
-    }
 }
 
 pub(crate) struct ReadPages;
@@ -152,7 +118,7 @@ impl Mutation for PutPages {
         if let Some(base) = input.staged_from
             && base < context.document::<u64>(SWEEP_REVISION)?.unwrap_or(0)
         {
-            // The manifest CAS for this base already lost. A delayed writer
+            // This generation can no longer commit. A delayed writer
             // cannot recreate pages behind the collector's cursor.
             return Ok(MutationResult::Success(()));
         }
@@ -220,9 +186,8 @@ impl Mutation for SweepPages {
         let batch = context.documents_after::<u64>(PAGE_PINS, after.as_deref(), SWEEP_BATCH)?;
         let retained: std::collections::BTreeSet<_> =
             input.retained.iter().map(String::as_str).collect();
-        // Unreferenced pages staged against an older manifest cannot be used
-        // by a successful manifest commit. Newer writers pin their bytes in
-        // this same transaction space before attempting their manifest CAS.
+        // A retired generation cannot commit. Current writers pin their
+        // pages here before attempting to prepare or install the new head.
         for (pin, staged_from) in &batch {
             let digest = &pin[PAGE_PINS.len()..];
             if *staged_from < input.revision && !retained.contains(digest) {
@@ -277,100 +242,6 @@ impl Mutation for SealAudit {
     }
 }
 
-pub(crate) struct CommitManifest;
-impl Mutation for CommitManifest {
-    const CLASS: &'static str = super::CLASS;
-    const ID: u32 = 3;
-    type Input = Commit;
-    type Output = Option<u64>;
-
-    fn execute(
-        context: &mut Transaction<'_>,
-        input: Commit,
-    ) -> Result<MutationResult<Option<u64>>> {
-        if revision(context)? != input.expected {
-            return Ok(MutationResult::Rejected(None));
-        }
-        let shards = &input.manifest.0;
-        if !shards.contains_key(&0)
-            || shards.values().map(Vec::len).sum::<usize>() > MAX_PAGES
-            || shards.iter().any(|(&shard, pages)| {
-                shard > SHARD_COUNT
-                    || pages.is_empty()
-                    || !pages.iter().all(|page| valid_digest(page))
-            })
-        {
-            return Err(Error::Invalid("invalid catalog snapshot manifest"));
-        }
-        let next = advance(input.expected)?;
-        context.put_document(HEAD, &input.manifest)?;
-        bump_revision(context)?;
-        if context.document::<Cursor>(SWEEP)?.is_none() {
-            restart_sweep(context, next)?;
-        }
-        Ok(MutationResult::Success(Some(next)))
-    }
-}
-
-fn restart_sweep(context: &Transaction<'_>, revision: u64) -> Result<()> {
-    context.put_document(
-        SWEEP,
-        &Cursor {
-            started_at: revision,
-            shard: 0,
-            after: None,
-        },
-    )?;
-    schedule_sweep(context)
-}
-
-fn schedule_sweep(context: &Transaction<'_>) -> Result<()> {
-    context.set_alarm(Some(context.now_ms().saturating_add(SWEEP_INTERVAL_MS)))
-}
-
-pub(in crate::cells) fn next_sweep(context: &Transaction<'_>) -> Result<Option<Sweep>> {
-    let Some(cursor) = context.document::<Cursor>(SWEEP)? else {
-        return Ok(None);
-    };
-    // Schedule a retry before leaving this transaction. A failed or displaced
-    // alarm must leave its cursor available to the next owner.
-    schedule_sweep(context)?;
-    let mut manifest: Manifest = context.document(HEAD)?.unwrap_or_default();
-    Ok(Some(Sweep {
-        shard: cursor.shard,
-        revision: revision(context)?,
-        retained: manifest.0.remove(&cursor.shard).unwrap_or_default(),
-        after: cursor.after,
-    }))
-}
-
-pub(in crate::cells) fn finish_sweep(
-    context: &Transaction<'_>,
-    sweep: Sweep,
-    next: Option<String>,
-) -> Result<()> {
-    let Some(mut cursor) = context.document::<Cursor>(SWEEP)? else {
-        return Ok(());
-    };
-    if cursor.shard != sweep.shard || cursor.after != sweep.after {
-        return Ok(());
-    }
-    if let Some(after) = next {
-        cursor.after = Some(after);
-    } else if cursor.shard < SHARD_COUNT {
-        cursor.shard += 1;
-        cursor.after = None;
-    } else {
-        let current = revision(context)?;
-        if current != cursor.started_at {
-            return restart_sweep(context, current);
-        }
-        context.delete_document(SWEEP)?;
-        return context.set_alarm(None);
-    }
-    context.put_document(SWEEP, &cursor)
-}
-
 pub(super) fn dispatch_read(
     context: &mut Transaction<'_>,
     partition: Partition,
@@ -378,9 +249,6 @@ pub(super) fn dispatch_read(
     input: Value,
 ) -> Result<Value> {
     match (partition, operation) {
-        (Partition::Manifest, <ReadManifest as Read>::ID) => {
-            crate::cells::application::invoke_read::<ReadManifest>(context, input)
-        }
         (Partition::Snapshot(shard), <ReadPages as Read>::ID) => {
             let selection: PageSelection = serde_json::from_value(input)?;
             if selection.shard != shard {
@@ -412,12 +280,9 @@ pub(super) fn dispatch_mutation(
     input: Value,
 ) -> Result<MutationResult<Value>> {
     match (partition, operation) {
-        (Partition::Manifest, <CommitManifest as Mutation>::ID) => {
-            crate::cells::application::invoke_mutation::<CommitManifest>(context, input)
-        }
         (Partition::Snapshot(shard), <PutPages as Mutation>::ID) => {
             let batch: StagedPages = serde_json::from_value(input)?;
-            if batch.shard != shard {
+            if batch.shard != shard || batch.staged_from.is_some() {
                 return Err(Error::Invalid("catalog page belongs to another shard"));
             }
             PutPages::execute(context, batch)?;
@@ -433,20 +298,6 @@ pub(super) fn dispatch_mutation(
             Ok(match SealAudit::execute(context, index)? {
                 MutationResult::Success(true) => MutationResult::Success(Value::Bool(true)),
                 _ => MutationResult::Rejected(Value::Bool(false)),
-            })
-        }
-        (Partition::Snapshot(shard), <SweepPages as Mutation>::ID) => {
-            let sweep: Sweep = serde_json::from_value(input)?;
-            if sweep.shard != shard {
-                return Err(Error::Invalid("catalog sweep belongs to another shard"));
-            }
-            Ok(match SweepPages::execute(context, sweep)? {
-                MutationResult::Success(next) => {
-                    MutationResult::Success(serde_json::to_value(next)?)
-                }
-                MutationResult::Rejected(_) => {
-                    return Err(Error::Invalid("catalog sweep rejected"));
-                }
             })
         }
         _ => Err(Error::Invalid(

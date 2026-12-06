@@ -43,6 +43,7 @@ fn stable_identity(value: &ETag) -> bool {
 }
 
 const SCHEMA_VERSION: u32 = 3;
+#[cfg(test)]
 const MAX_CATALOG_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_REPOSITORIES: usize = 10_000;
 pub(crate) const MAX_CAS_ATTEMPTS: usize = 8;
@@ -361,6 +362,16 @@ impl Default for CatalogDocument {
 }
 
 impl CatalogDocument {
+    fn matches_repository_context(&self, authorized: &Self, repository: Uuid) -> bool {
+        let current = self.repository_by_id(repository);
+        if current != authorized.repository_by_id(repository) {
+            return false;
+        }
+        current
+            .and_then(|record| record.forked_from)
+            .is_none_or(|id| self.repository_by_id(id) == authorized.repository_by_id(id))
+    }
+
     /// Whether every repository at this owner address belongs to `expected`.
     ///
     /// `expected` identifies the single owning account, organization, or
@@ -412,7 +423,7 @@ impl CatalogDocument {
             ));
         }
         if let Some(event) = &self.pending_membership_audit {
-            if event.position().revision != self.version
+            if !event.position().valid(self.version)
                 || !event.valid()
                 || !self.valid_pending_scopes(event)
                 || event.previous() != self.membership_audit_head.as_deref()
@@ -538,6 +549,13 @@ impl CatalogDocument {
         self.validate_transfers()?;
         self.validate_deletions(root, &records, &mut prefixes)?;
         self.validate_retired_imports(root, &mut prefixes)?;
+        if prefixes.iter().any(|prefix| {
+            prefix
+                .match_indices('/')
+                .any(|(end, _)| prefixes.contains(&prefix[..end]))
+        }) {
+            return Err(CatalogError::Invalid("repository storage prefixes overlap"));
+        }
         Ok(())
     }
 
@@ -1199,9 +1217,16 @@ impl CatalogStore {
             transfer: None,
             mirror: None,
         };
+        let runtime = record.runtime_config(&self.root, &default_branch)?;
+        crate::config::validate_repository(&runtime)
+            .map_err(|_| CatalogError::Invalid("repository record failed validation"))?;
+        // Reserve the address and prefix before initializing Git. An operator
+        // can retry a failed initializer at the same pending repository UUID.
+        let record = self
+            .insert_with_mode(record, InsertMode::ExistingPrefix)
+            .await?;
         self.initialize_git(&record, &default_branch, false).await?;
-        self.insert_with_mode(record, InsertMode::ExistingPrefix)
-            .await
+        Ok(record)
     }
 
     pub(crate) async fn reserve_browser_repository(
@@ -1973,8 +1998,19 @@ impl CatalogStore {
         document: &CatalogDocument,
         etag: Option<ETag>,
     ) -> Result<bool, CatalogError> {
+        self.commit_document(document, etag, None).await
+    }
+
+    async fn commit_document(
+        &self,
+        document: &CatalogDocument,
+        etag: Option<ETag>,
+        repository: Option<Uuid>,
+    ) -> Result<bool, CatalogError> {
         match &self.backend {
-            CatalogBackend::Cellar(client) => self.write_cellar(client, document, etag).await,
+            CatalogBackend::Cellar(client) => {
+                self.write_cellar(client, document, etag, repository).await
+            }
             #[cfg(test)]
             CatalogBackend::Fixture => self.write_fixture(document, etag).await,
         }

@@ -10,29 +10,30 @@ use crate::cells::{
     catalog::{
         Partition,
         snapshot::{
-            AuditIndex, AuditKey, Commit, CommitManifest, Manifest, PAGE_BATCH, PAGE_BYTES, Page,
-            PageSelection, PutPages, ReadAudit, ReadManifest, ReadPages, SHARD_COUNT, SealAudit,
-            StagedPages,
+            AuditIndex, AuditKey, PAGE_BATCH, PAGE_BYTES, Page, PageSelection, PutPages, ReadAudit,
+            ReadPages, SHARD_COUNT, SealAudit, StagedPages,
         },
+        transaction::{self, Head, ROW_SHARDS, ReadView},
     },
 };
 
 use super::{
-    CatalogDocument, CatalogError, CatalogRecord, CatalogStore, MAX_CATALOG_BYTES,
-    MembershipSnapshot, SCHEMA_VERSION, audit, deletion, import_recovery, membership_changes,
+    CatalogDocument, CatalogError, CatalogRecord, CatalogStore, MembershipSnapshot, SCHEMA_VERSION,
+    audit, deletion, import_recovery, membership_changes,
 };
+
+type Images = BTreeMap<Partition, Arc<str>>;
+type Heads = BTreeMap<Partition, Head>;
 
 #[derive(Clone)]
 pub(super) struct Loaded {
-    pub(super) revision: u64,
-    pub(super) document: Arc<CatalogDocument>,
-    manifest: Arc<Manifest>,
-    shards: Arc<BTreeMap<u16, Arc<str>>>,
+    document: Arc<CatalogDocument>,
+    heads: Arc<Heads>,
+    rows: Arc<Images>,
+    token: Option<ETag>,
+    generation: u64,
 }
 
-// The top-level snapshot keeps the existing cross-record commit boundary for
-// audit, namespace ownership, and authorization. Stable UUID shards keep
-// unrelated entity bytes outside a write's durability path.
 #[derive(Default, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 struct Shard {
@@ -44,75 +45,78 @@ struct Shard {
     former_grants: BTreeMap<Uuid, BTreeMap<Uuid, membership_changes::FormerGrants>>,
 }
 
-fn shard(id: Uuid) -> u16 {
+fn audit_shard(id: Uuid) -> u16 {
     let hash = blake3::hash(id.as_bytes());
     1 + u16::from(hash.as_bytes()[0]) % SHARD_COUNT
 }
 
-fn encode(document: &CatalogDocument) -> Result<BTreeMap<u16, Arc<str>>, CatalogError> {
+fn encode_rows(document: &CatalogDocument) -> Result<Images, CatalogError> {
     let mut head = document.clone();
-    let mut shards = BTreeMap::<u16, Shard>::new();
+    head.version = 0;
+    let mut shards = BTreeMap::<Partition, Shard>::new();
     for record in std::mem::take(&mut head.repositories) {
         shards
-            .entry(shard(record.id))
+            .entry(Partition::rows(record.id))
             .or_default()
             .repositories
             .push(record);
     }
     for record in std::mem::take(&mut head.deleted_repositories) {
         shards
-            .entry(shard(record.repository.id))
+            .entry(Partition::rows(record.repository.id))
             .or_default()
             .deleted
             .push(record);
     }
     for record in std::mem::take(&mut head.retired_imports) {
         shards
-            .entry(shard(record.repository.id))
+            .entry(Partition::rows(record.repository.id))
             .or_default()
             .retired
             .push(record);
     }
     for (id, position) in std::mem::take(&mut head.organization_audit_heads) {
         shards
-            .entry(shard(id))
+            .entry(Partition::rows(id))
             .or_default()
             .organization_audit
             .insert(id, position);
     }
     for (id, pending) in std::mem::take(&mut head.pending_membership_changes) {
         shards
-            .entry(shard(id))
+            .entry(Partition::rows(id))
             .or_default()
             .pending_membership
             .insert(id, pending);
     }
     for (id, grants) in std::mem::take(&mut head.former_repository_grants) {
         shards
-            .entry(shard(id))
+            .entry(Partition::rows(id))
             .or_default()
             .former_grants
             .insert(id, grants);
     }
-    let mut encoded = BTreeMap::from([(0, Arc::<str>::from(serde_json::to_string(&head)?))]);
-    for (shard, contents) in shards {
-        encoded.insert(shard, Arc::from(serde_json::to_string(&contents)?));
+    let mut encoded = Images::new();
+    if head != CatalogDocument::default() {
+        encoded.insert(Partition::Rows(0), Arc::from(serde_json::to_string(&head)?));
     }
-    if encoded.values().map(|shard| shard.len()).sum::<usize>() as u64 > MAX_CATALOG_BYTES {
-        return Err(CatalogError::Invalid("catalog exceeds its byte limit"));
+    for (partition, contents) in shards {
+        encoded.insert(partition, Arc::from(serde_json::to_string(&contents)?));
     }
     Ok(encoded)
 }
 
-fn decode(shards: &BTreeMap<u16, Arc<str>>) -> Result<CatalogDocument, CatalogError> {
-    let head = shards
-        .get(&0)
-        .ok_or(CatalogError::Invalid("catalog snapshot header is missing"))?;
-    let mut document: CatalogDocument = serde_json::from_str(head)?;
+fn decode(rows: &Images, version: u64) -> Result<CatalogDocument, CatalogError> {
+    let mut document = rows
+        .get(&Partition::Rows(0))
+        .map(|header| serde_json::from_str::<CatalogDocument>(header))
+        .transpose()?
+        .unwrap_or_default();
+    document.version = version;
     if document.schema_version != SCHEMA_VERSION {
         return Err(CatalogError::Invalid("unsupported catalog schema"));
     }
-    for (_, encoded) in shards.range(1..) {
+    for (_, encoded) in rows.range(Partition::Rows(1)..) {
         let state: Shard = serde_json::from_str(encoded)?;
         document.repositories.extend(state.repositories);
         document.deleted_repositories.extend(state.deleted);
@@ -131,11 +135,16 @@ fn decode(shards: &BTreeMap<u16, Arc<str>>) -> Result<CatalogDocument, CatalogEr
     Ok(document)
 }
 
-fn revision_token(revision: u64) -> Option<ETag> {
-    (revision != 0).then(|| ETag {
+fn revision_token(heads: &Heads) -> Result<Option<ETag>, CatalogError> {
+    if heads.values().all(|head| head.generation == 0) {
+        return Ok(None);
+    }
+    // Serialize tuples so the structural partition addresses are round-trippable.
+    let bytes = serde_json::to_vec(&heads.iter().collect::<Vec<_>>())?;
+    Ok(Some(ETag {
         e_tag: None,
-        version: Some(revision.to_string()),
-    })
+        version: Some(blake3::hash(&bytes).to_hex().to_string()),
+    }))
 }
 
 fn mutation() -> Result<MutationIdentity, CatalogError> {
@@ -149,15 +158,16 @@ fn mutation() -> Result<MutationIdentity, CatalogError> {
 
 async fn load_pages(
     client: &CellClient,
-    shard: u16,
-    pages: Vec<String>,
+    partition: Partition,
+    pages: &[String],
     max_bytes: usize,
 ) -> Result<Option<String>, CatalogError> {
     let mut contents = String::new();
+    let shard = page_shard(partition);
     for digests in pages.chunks(PAGE_BATCH) {
         let Some(batch) = client
             .query::<ReadPages>(
-                Address::Catalog(Partition::Snapshot(shard)),
+                Address::Catalog(partition),
                 None,
                 PageSelection {
                     shard,
@@ -189,13 +199,14 @@ async fn load_pages(
 
 async fn stage_pages(
     client: &CellClient,
-    shard: u16,
+    partition: Partition,
     mut contents: &str,
     previous: Option<Vec<String>>,
     staged_from: Option<u64>,
 ) -> Result<Vec<String>, CatalogError> {
     let mut pages = Vec::new();
-    let address = Address::Catalog(Partition::Snapshot(shard));
+    let address = Address::Catalog(partition);
+    let shard = page_shard(partition);
     if previous.is_none() {
         client.initialize(address).await?;
     }
@@ -234,7 +245,7 @@ async fn stage_pages(
 
 fn audit_key(position: audit::Position) -> AuditKey {
     AuditKey {
-        shard: shard(position.id),
+        shard: audit_shard(position.id),
         revision: position.revision,
         id: position.id,
     }
@@ -251,7 +262,14 @@ pub(super) async fn store_audit(
             "catalog audit record exceeds its byte limit",
         ));
     }
-    let pages = stage_pages(client, key.shard, &contents, None, None).await?;
+    let pages = stage_pages(
+        client,
+        Partition::Snapshot(key.shard),
+        &contents,
+        None,
+        None,
+    )
+    .await?;
     if client
         .command::<SealAudit>(
             Address::Catalog(Partition::Snapshot(key.shard)),
@@ -279,53 +297,149 @@ pub(super) async fn load_audit(
         .output
         .ok_or(CatalogError::Invalid("catalog audit record is missing"))?;
     Ok(serde_json::from_str(
-        &load_pages(client, shard, pages, audit::MAX_AUDIT_BYTES)
-            .await?
-            .ok_or(CatalogError::Invalid(
-                "committed catalog audit page is missing",
-            ))?,
+        &load_pages(
+            client,
+            Partition::Snapshot(shard),
+            &pages,
+            audit::MAX_AUDIT_BYTES,
+        )
+        .await?
+        .ok_or(CatalogError::Invalid(
+            "committed catalog audit page is missing",
+        ))?,
     )?)
 }
 
+fn page_shard(partition: Partition) -> u16 {
+    match partition {
+        Partition::Snapshot(shard) => shard,
+        _ => 0,
+    }
+}
+
+fn component_names(document: &CatalogDocument) -> Result<Images, CatalogError> {
+    let mut names = BTreeMap::<Partition, BTreeMap<String, (Uuid, bool)>>::new();
+    let mut prefixes = BTreeMap::<Partition, BTreeMap<&str, Uuid>>::new();
+    for record in &document.repositories {
+        for (key, canonical) in record.names() {
+            names
+                .entry(Partition::names(&key))
+                .or_default()
+                .insert(key, (record.id, canonical));
+        }
+    }
+    for record in document
+        .repositories
+        .iter()
+        .chain(
+            document
+                .deleted_repositories
+                .iter()
+                .map(|entry| &entry.repository),
+        )
+        .chain(
+            document
+                .retired_imports
+                .iter()
+                .map(|entry| &entry.repository),
+        )
+    {
+        prefixes
+            .entry(Partition::prefixes(&record.prefix))
+            .or_default()
+            .insert(&record.prefix, record.id);
+    }
+    let mut images = Images::new();
+    for (partition, claims) in names {
+        images.insert(partition, Arc::from(serde_json::to_string(&claims)?));
+    }
+    for (partition, claims) in prefixes {
+        images.insert(partition, Arc::from(serde_json::to_string(&claims)?));
+    }
+    Ok(images)
+}
+
+fn state_row(loaded: &Loaded, partition: Partition) -> Option<Arc<str>> {
+    loaded.rows.get(&partition).cloned()
+}
+
+const READ_CONCURRENCY: usize = 16;
+const MAX_PARTITION_BYTES: usize = crate::cells::catalog::snapshot::MAX_PAGES * PAGE_BYTES;
+
+async fn read_head(client: &CellClient, partition: Partition) -> Result<Head, CatalogError> {
+    let state = client
+        .query::<ReadView>(Address::Catalog(partition), None, ())
+        .await?
+        .output;
+    if let Some(prepared) = state.prepared
+        && read_decision(client, prepared.commit).await? == transaction::Outcome::Committed
+        && let Some(head) = prepared.write.next
+    {
+        return Ok(head);
+    }
+    Ok(state.head)
+}
+
+async fn read_decision(
+    client: &CellClient,
+    commit: transaction::Commit,
+) -> Result<transaction::Outcome, CatalogError> {
+    client
+        .query::<transaction::ReadDecision>(
+            Address::Catalog(Partition::decision(commit.id)),
+            None,
+            commit,
+        )
+        .await?
+        .output
+        .ok_or(CatalogError::Invalid(
+            "catalog partition has no transaction decision",
+        ))
+}
+
+async fn read_heads(
+    client: &CellClient,
+    partitions: impl IntoIterator<Item = Partition>,
+) -> Result<Heads, CatalogError> {
+    stream::iter(
+        partitions
+            .into_iter()
+            .map(|partition| async move { Ok((partition, read_head(client, partition).await?)) }),
+    )
+    .buffer_unordered(READ_CONCURRENCY)
+    .try_collect()
+    .await
+}
+
+async fn read_image(
+    client: &CellClient,
+    partition: Partition,
+    head: &Head,
+) -> Result<Option<Arc<str>>, CatalogError> {
+    Ok(
+        load_pages(client, partition, &head.pages, MAX_PARTITION_BYTES)
+            .await?
+            .map(Arc::from),
+    )
+}
+
 impl CatalogStore {
-    pub(super) async fn cellar_membership(
+    pub(super) async fn cellar_name(
         &self,
         client: &CellClient,
-        repository: Uuid,
-        owner: &str,
-        name: &str,
-    ) -> Result<MembershipSnapshot, CatalogError> {
-        let address = Address::Catalog(Partition::Manifest);
-        let mut head = client.query::<ReadManifest>(address, None, ()).await?;
+        key: &str,
+    ) -> Result<Option<(Uuid, bool)>, CatalogError> {
+        let partition = Partition::names(key);
         for _ in 0..super::MAX_CAS_ATTEMPTS {
-            let revision = head.receipt.revision;
-            if revision == 0 {
-                return Err(CatalogError::NotFound);
+            let head = read_head(client, partition).await?;
+            if head.pages.is_empty() {
+                return Ok(None);
             }
-            let cached = self.cellar_latest.read().await.clone();
-            let snapshot = if let Some(cached) =
-                cached.as_ref().filter(|entry| entry.revision == revision)
-            {
-                let record = bound_record(&cached.document.repositories, repository, owner, name)?;
-                Some(cached.document.membership_snapshot(record)?)
-            } else {
-                membership_from_shards(
-                    client,
-                    &head.output,
-                    cached.as_ref(),
-                    repository,
-                    owner,
-                    name,
-                )
-                .await?
+            let Some(image) = read_image(client, partition, &head).await? else {
+                continue;
             };
-            if let Some(snapshot) = snapshot {
-                return Ok(snapshot);
-            }
-            head = client.query::<ReadManifest>(address, None, ()).await?;
-            if head.receipt.revision == revision {
-                return Err(CatalogError::Invalid("committed catalog page is missing"));
-            }
+            let bindings: BTreeMap<String, (Uuid, bool)> = serde_json::from_str(&image)?;
+            return Ok(bindings.get(key).copied());
         }
         Err(CatalogError::Conflict)
     }
@@ -334,72 +448,143 @@ impl CatalogStore {
         &self,
         client: &CellClient,
     ) -> Result<(Arc<CatalogDocument>, Option<ETag>), CatalogError> {
-        let address = Address::Catalog(Partition::Manifest);
-        let mut head = client.query::<ReadManifest>(address, None, ()).await?;
+        let loaded = self.collect_cellar(client).await?;
+        Ok((loaded.document, loaded.token))
+    }
+
+    async fn collect_cellar(&self, client: &CellClient) -> Result<Loaded, CatalogError> {
+        let rows = || (0..=ROW_SHARDS).map(Partition::Rows);
         for _ in 0..super::MAX_CAS_ATTEMPTS {
-            let revision = head.receipt.revision;
-            if revision == 0 {
-                return Ok((Arc::new(CatalogDocument::default()), None));
+            let heads = read_heads(client, rows()).await?;
+            let cached = self.cellar_latest.read().await.clone();
+            if let Some(cached) = cached.as_ref().filter(|cached| *cached.heads == heads) {
+                // The first collect matched an already verified point in time.
+                // Counters never go backwards, so this capture is consistent.
+                return Ok(cached.clone());
             }
-            if let Some(snapshot) = self
-                .materialize_manifest(client, revision, head.output)
-                .await?
-            {
-                return Ok((snapshot, revision_token(revision)));
+            let mut images = Images::new();
+            let mut missing = Vec::new();
+            for (&partition, head) in &heads {
+                if head.pages.is_empty() {
+                    continue;
+                }
+                if let Some(image) = cached
+                    .as_ref()
+                    .filter(|cache| cache.heads.get(&partition) == Some(head))
+                    .and_then(|cache| state_row(cache, partition))
+                {
+                    images.insert(partition, image);
+                } else {
+                    missing.push((partition, head.clone()));
+                }
             }
-            // Compaction may reclaim pages from a superseded manifest while a
-            // cold reader is loading it. Missing pages in the current manifest
-            // remain a corruption error, never an empty or partial catalog.
-            head = client.query::<ReadManifest>(address, None, ()).await?;
-            if head.receipt.revision == revision {
+            let fetched: Images =
+                stream::iter(missing.into_iter().map(|(partition, head)| async move {
+                    Ok::<_, CatalogError>(
+                        read_image(client, partition, &head)
+                            .await?
+                            .map(|image| (partition, image)),
+                    )
+                }))
+                .buffer_unordered(READ_CONCURRENCY)
+                .try_filter_map(|image| async move { Ok(image) })
+                .try_collect()
+                .await?;
+            images.extend(fetched);
+            // An intervening decision can make participants return a mix of
+            // generations. The equal second collect proves an actual view.
+            if read_heads(client, rows()).await? != heads {
+                continue;
+            }
+            if images.len() != heads.values().filter(|head| !head.pages.is_empty()).count() {
                 return Err(CatalogError::Invalid("committed catalog page is missing"));
             }
+            let (version, generation) = heads
+                .values()
+                .try_fold((0u64, 0u64), |(version, generation), head| {
+                    Some((
+                        version.checked_add(head.changes)?,
+                        generation.checked_add(head.generation)?,
+                    ))
+                })
+                .ok_or(CatalogError::Invalid("catalog counters overflowed"))?;
+            let document = decode(&images, version)?;
+            document.validate(&self.root)?;
+            let loaded = Loaded {
+                document: Arc::new(document),
+                token: revision_token(&heads)?,
+                generation,
+                heads: Arc::new(heads),
+                rows: Arc::new(images),
+            };
+            let mut latest = self.cellar_latest.write().await;
+            if latest
+                .as_ref()
+                .is_none_or(|current| current.generation <= generation)
+            {
+                *latest = Some(loaded.clone());
+            }
+            return Ok(loaded);
         }
         Err(CatalogError::Conflict)
     }
 
-    async fn materialize_manifest(
+    pub(super) async fn cellar_membership(
         &self,
         client: &CellClient,
-        revision: u64,
-        manifest: Manifest,
-    ) -> Result<Option<Arc<CatalogDocument>>, CatalogError> {
-        let cached = self.cellar_latest.read().await.clone();
-        if let Some(cached) = cached.as_ref().filter(|entry| entry.revision == revision) {
-            return Ok(Some(cached.document.clone()));
-        }
-        // Cached shard bytes are usable only when the fresh committed manifest
-        // names the exact same ordered pages. A grant change cannot retain the
-        // previous contents of the affected shard.
-        let manifest = Arc::new(manifest);
-        let shards = stream::iter(manifest.0.clone().into_iter().map(|(shard, pages)| {
-            let cached = cached.clone();
-            async move {
-                let contents = committed_shard(client, cached.as_ref(), shard, pages).await?;
-                Ok::<_, CatalogError>((shard, contents))
+        repository: Uuid,
+        owner: &str,
+        name: &str,
+    ) -> Result<MembershipSnapshot, CatalogError> {
+        let partition = Partition::rows(repository);
+        for _ in 0..super::MAX_CAS_ATTEMPTS {
+            let head = read_head(client, partition).await?;
+            let Some(row) = self.read_row(client, partition, &head).await? else {
+                continue;
+            };
+            let record = bound_record(&row.repositories, repository, owner, name)?;
+            let source = record
+                .forked_from
+                .map(Partition::rows)
+                .filter(|source| *source != partition);
+            if let Some(source) = source {
+                let before = read_head(client, source).await?;
+                let Some(rows) = self.read_row(client, source, &before).await? else {
+                    continue;
+                };
+                if read_head(client, partition).await? != head
+                    || read_head(client, source).await? != before
+                {
+                    continue;
+                }
+                return access(record, &rows, head.changes);
             }
-        }))
-        .buffer_unordered(8)
-        .try_collect::<BTreeMap<_, _>>()
-        .await?;
-        let Some(shards) = shards
-            .into_iter()
-            .map(|(shard, contents)| contents.map(|contents| (shard, contents)))
-            .collect::<Option<BTreeMap<_, _>>>()
-        else {
-            return Ok(None);
+            return access(record, &row, head.changes);
+        }
+        Err(CatalogError::Conflict)
+    }
+
+    async fn read_row(
+        &self,
+        client: &CellClient,
+        partition: Partition,
+        head: &Head,
+    ) -> Result<Option<Shard>, CatalogError> {
+        if head.pages.is_empty() {
+            return Ok(Some(Shard::default()));
+        }
+        let cached = self.cellar_latest.read().await.clone();
+        let cached = cached
+            .as_ref()
+            .filter(|cache| cache.heads.get(&partition) == Some(head))
+            .and_then(|cache| state_row(cache, partition));
+        let image = match cached {
+            Some(image) => Some(image),
+            None => read_image(client, partition, head).await?,
         };
-        let document = decode(&shards)?;
-        document.validate(&self.root)?;
-        let document = Arc::new(document);
-        self.cache_cellar(Loaded {
-            revision,
-            document: document.clone(),
-            manifest,
-            shards: Arc::new(shards),
-        })
-        .await;
-        Ok(Some(document))
+        image
+            .map(|image| serde_json::from_str(&image).map_err(Into::into))
+            .transpose()
     }
 
     pub(super) async fn write_cellar(
@@ -407,87 +592,255 @@ impl CatalogStore {
         client: &CellClient,
         document: &CatalogDocument,
         tag: Option<ETag>,
+        repository: Option<Uuid>,
     ) -> Result<bool, CatalogError> {
-        let address = Address::Catalog(Partition::Manifest);
         let cached = self.cellar_latest.read().await.clone();
-        let (revision, mut previous_shards) =
-            if let Some(head) = cached.filter(|head| revision_token(head.revision) == tag) {
-                // The caller just captured this revision. The manifest CAS
-                // validates it after staging, and stale pages cannot publish.
-                (head.revision, head.manifest.0.clone())
-            } else {
-                let head = client.query::<ReadManifest>(address, None, ()).await?;
-                if revision_token(head.receipt.revision) != tag {
-                    return Ok(false);
-                }
-                (head.receipt.revision, head.output.0)
-            };
-        let encoded = encode(document)?;
-        let manifest = stream::iter(encoded.clone().into_iter().map(|(shard, contents)| {
-            let previous = previous_shards.remove(&shard);
-            async move {
-                let pages = stage_pages(client, shard, &contents, previous, Some(revision)).await?;
-                Ok::<_, CatalogError>((shard, pages))
+        let base = match cached.filter(|cached| cached.token == tag) {
+            Some(base) => base,
+            None => self.collect_cellar(client).await?,
+        };
+        if base.token != tag {
+            return Ok(false);
+        }
+        let after = encode_rows(document)?;
+        let count = match document.version.checked_sub(base.document.version) {
+            Some(0) => false,
+            Some(1) => true,
+            _ => {
+                return Err(CatalogError::Invalid(
+                    "catalog write has an invalid revision",
+                ));
             }
-        }))
-        .buffer_unordered(8)
+        };
+        let old_indexes = component_names(&base.document)?;
+        let new_indexes = component_names(document)?;
+        let mut before = base.rows.as_ref().clone();
+        before.extend(old_indexes);
+        let mut desired = after;
+        desired.extend(new_indexes);
+        let mut changes = before
+            .keys()
+            .chain(desired.keys())
+            .copied()
+            .filter(|partition| before.get(partition) != desired.get(partition))
+            .collect::<std::collections::BTreeSet<_>>();
+        if changes.is_empty() {
+            return Ok(!count);
+        }
+        let counter = changes
+            .iter()
+            .copied()
+            .find(|partition| matches!(partition, Partition::Rows(_)))
+            .ok_or(CatalogError::Invalid(
+                "catalog index changed without its record",
+            ))?;
+        let indexes = changes
+            .iter()
+            .copied()
+            .filter(|partition| !matches!(partition, Partition::Rows(_)))
+            .collect::<Vec<_>>();
+        let index_heads = read_heads(client, indexes.iter().copied()).await?;
+        for partition in indexes {
+            // All claims are projections of the same committed row versions.
+            // A stale route or prefix reservation cannot be reused blindly.
+            let expected = before
+                .get(&partition)
+                .map_or_else(Vec::new, |image| page_digests(image));
+            if index_heads[&partition].pages != expected {
+                return Ok(false);
+            }
+        }
+        match repository {
+            // Narrow callers preserve placement, namespace ownership and the
+            // access graph. Lock the exact source whose grants authorized them.
+            Some(id) => {
+                changes.insert(Partition::rows(id));
+                if let Some(source) = base
+                    .document
+                    .repository_by_id(id)
+                    .and_then(|record| record.forked_from)
+                {
+                    changes.insert(Partition::rows(source));
+                }
+            }
+            // Lifecycle and grant operations inspect whole collections (fork
+            // graphs, namespace ownership and the audit chain).
+            None => changes.extend((0..=ROW_SHARDS).map(Partition::Rows)),
+        }
+        let mut staged = Vec::with_capacity(changes.len());
+        for partition in changes {
+            let head = base
+                .heads
+                .get(&partition)
+                .or_else(|| index_heads.get(&partition))
+                .ok_or(CatalogError::Invalid("catalog write has no authority"))?;
+            let previous = before.get(&partition);
+            let next = desired.get(&partition);
+            let change = (next != previous).then(|| next.cloned().unwrap_or_else(|| Arc::from("")));
+            staged.push((partition, head.clone(), change));
+        }
+        let writes = stream::iter(
+            staged
+                .into_iter()
+                .map(|(partition, head, change)| async move {
+                    let expected = head.generation;
+                    let next = if let Some(contents) = change {
+                        let generation = expected.checked_add(1).ok_or(CatalogError::Conflict)?;
+                        let pages = stage_pages(
+                            client,
+                            partition,
+                            &contents,
+                            (expected != 0).then_some(head.pages),
+                            Some(expected),
+                        )
+                        .await?;
+                        Some(Head {
+                            generation,
+                            changes: head.changes + u64::from(count && partition == counter),
+                            pages,
+                        })
+                    } else {
+                        if expected == 0 {
+                            client.initialize(Address::Catalog(partition)).await?;
+                        }
+                        None
+                    };
+                    Ok::<_, CatalogError>((partition, transaction::Write { expected, next }))
+                }),
+        )
+        .buffer_unordered(READ_CONCURRENCY)
         .try_collect::<BTreeMap<_, _>>()
         .await?;
-        let manifest = Arc::new(Manifest(manifest));
-        if revision == 0 {
-            client.initialize(address).await?;
-        }
-        // The manifest is the only commit point. Every referenced page has
-        // crossed its own Cellar output gate before the head can publish it.
-        let result = client
-            .command::<CommitManifest>(
-                address,
-                mutation()?,
-                Commit {
-                    expected: revision,
-                    manifest: manifest.as_ref().clone(),
-                },
-            )
-            .await?;
-        let Some(revision) = result.output else {
-            return Ok(false);
-        };
-        self.cache_cellar(Loaded {
-            revision,
-            document: Arc::new(document.clone()),
-            manifest,
-            shards: Arc::new(encoded),
-        })
-        .await;
-        Ok(true)
-    }
-
-    async fn cache_cellar(&self, next: Loaded) {
-        let mut latest = self.cellar_latest.write().await;
-        if latest
-            .as_ref()
-            .is_none_or(|entry| entry.revision <= next.revision)
-        {
-            *latest = Some(next);
-        }
+        publish(client, writes).await
     }
 }
 
-async fn committed_shard(
-    client: &CellClient,
-    cached: Option<&Loaded>,
-    shard: u16,
-    pages: Vec<String>,
-) -> Result<Option<Arc<str>>, CatalogError> {
-    if let Some(contents) = cached
-        .filter(|entry| entry.manifest.0.get(&shard) == Some(&pages))
-        .and_then(|entry| entry.shards.get(&shard))
-    {
-        return Ok(Some(contents.clone()));
+fn page_digests(mut contents: &str) -> Vec<String> {
+    let mut pages = Vec::new();
+    while !contents.is_empty() {
+        let end = contents.floor_char_boundary(PAGE_BYTES.min(contents.len()));
+        let (page, remaining) = contents.split_at(end);
+        pages.push(blake3::hash(page.as_bytes()).to_hex().to_string());
+        contents = remaining;
     }
-    Ok(load_pages(client, shard, pages, MAX_CATALOG_BYTES as usize)
+    pages
+}
+
+async fn settle(
+    client: &CellClient,
+    partition: Partition,
+    commit: transaction::Commit,
+    outcome: transaction::Outcome,
+) -> Result<(), CatalogError> {
+    client
+        .command::<transaction::Settle>(
+            Address::Catalog(partition),
+            mutation()?,
+            transaction::Resolution { commit, outcome },
+        )
+        .await?;
+    Ok(())
+}
+
+async fn settle_previous(client: &CellClient, partition: Partition) -> Result<(), CatalogError> {
+    let view = client
+        .query::<ReadView>(Address::Catalog(partition), None, ())
         .await?
-        .map(Arc::from))
+        .output;
+    if let Some(prepared) = view.prepared {
+        let outcome = read_decision(client, prepared.commit).await?;
+        if outcome != transaction::Outcome::Pending {
+            settle(client, partition, prepared.commit, outcome).await?;
+        }
+    }
+    Ok(())
+}
+
+async fn decide(
+    client: &CellClient,
+    commit: transaction::Commit,
+    action: transaction::DecideInput,
+) -> Result<transaction::Outcome, CatalogError> {
+    Ok(client
+        .command::<transaction::Decide>(
+            Address::Catalog(Partition::decision(commit.id)),
+            mutation()?,
+            action,
+        )
+        .await?
+        .output)
+}
+
+async fn publish(
+    client: &CellClient,
+    writes: BTreeMap<Partition, transaction::Write>,
+) -> Result<bool, CatalogError> {
+    use transaction::{Commit, DecideInput, Outcome};
+    if writes.len() == 1 {
+        let Some((partition, write)) = writes.into_iter().next() else {
+            return Ok(false);
+        };
+        settle_previous(client, partition).await?;
+        return Ok(client
+            .command::<transaction::Save>(Address::Catalog(partition), mutation()?, write)
+            .await?
+            .output);
+    }
+    let commit = Commit {
+        id: Uuid::now_v7(),
+        expires_at_ms: crate::cells::unix_now_ms()?.saturating_add(transaction::WINDOW_MS),
+    };
+    client
+        .initialize(Address::Catalog(Partition::decision(commit.id)))
+        .await?;
+    decide(client, commit, DecideInput::Begin(commit)).await?;
+    let touched = writes.keys().copied().collect::<Vec<_>>();
+    let votes = stream::iter(writes.into_iter().map(|(partition, write)| async move {
+        settle_previous(client, partition).await?;
+        Ok::<_, CatalogError>(
+            client
+                .command::<transaction::Prepare>(
+                    Address::Catalog(partition),
+                    mutation()?,
+                    transaction::Prepared { commit, write },
+                )
+                .await?
+                .output,
+        )
+    }))
+    .buffer_unordered(READ_CONCURRENCY)
+    .collect::<Vec<_>>()
+    .await;
+    // A busy participant rejects immediately. Only unanimous durable votes
+    // can commit. An ambiguous vote is recovered through the abort decision.
+    let action = if votes.iter().all(|vote| matches!(vote, Ok(true))) {
+        DecideInput::Commit(commit)
+    } else {
+        DecideInput::Abort(commit)
+    };
+    let outcome = decide(client, commit, action).await?;
+    stream::iter(touched.into_iter().map(|partition| async move {
+        if let Err(error) = settle(client, partition, commit, outcome).await {
+            tracing::warn!(%partition, %error, "Catalog transaction participant will recover its decision");
+        }
+    })).buffer_unordered(READ_CONCURRENCY).collect::<Vec<_>>().await;
+    if let Some(error) = votes.into_iter().find_map(Result::err) {
+        return Err(error);
+    }
+    Ok(outcome == Outcome::Committed)
+}
+
+fn access(
+    record: &CatalogRecord,
+    row: &Shard,
+    revision: u64,
+) -> Result<MembershipSnapshot, CatalogError> {
+    let source = record.access_record(
+        record
+            .forked_from
+            .and_then(|id| row.repositories.iter().find(|record| record.id == id)),
+    )?;
+    Ok(record.access_snapshot(revision, source))
 }
 
 pub(super) fn bound_record<'a>(
@@ -500,59 +853,4 @@ pub(super) fn bound_record<'a>(
         .iter()
         .find(|record| record.id == repository && record.owner == owner && record.name == name)
         .ok_or(CatalogError::NotFound)
-}
-
-async fn membership_from_shards(
-    client: &CellClient,
-    manifest: &Manifest,
-    cached: Option<&Loaded>,
-    repository: Uuid,
-    owner: &str,
-    name: &str,
-) -> Result<Option<MembershipSnapshot>, CatalogError> {
-    let index = shard(repository);
-    let Some(pages) = manifest.0.get(&index) else {
-        return Err(CatalogError::NotFound);
-    };
-    let header = manifest
-        .0
-        .get(&0)
-        .ok_or(CatalogError::Invalid("catalog snapshot header is missing"))?;
-    let (state, header) = tokio::try_join!(
-        committed_shard(client, cached, index, pages.clone()),
-        committed_shard(client, cached, 0, header.clone()),
-    )?;
-    let (Some(state), Some(header)) = (state, header) else {
-        return Ok(None);
-    };
-    let header: CatalogDocument = serde_json::from_str(&header)?;
-    if header.schema_version != SCHEMA_VERSION {
-        return Err(CatalogError::Invalid("unsupported catalog schema"));
-    }
-    let state: Shard = serde_json::from_str(&state)?;
-    let record = bound_record(&state.repositories, repository, owner, name)?;
-    let upstream = match record
-        .forked_from
-        .map(shard)
-        .filter(|&shard| shard != index)
-        .and_then(|source| manifest.0.get(&source).map(|pages| (source, pages)))
-    {
-        Some((source_index, pages)) => {
-            let Some(source) = committed_shard(client, cached, source_index, pages.clone()).await?
-            else {
-                return Ok(None);
-            };
-            Some(serde_json::from_str::<Shard>(&source)?)
-        }
-        _ => None,
-    };
-    let source = record.access_record(record.forked_from.and_then(|id| {
-        upstream
-            .as_ref()
-            .unwrap_or(&state)
-            .repositories
-            .iter()
-            .find(|record| record.id == id)
-    }))?;
-    Ok(Some(record.access_snapshot(header.version, source)))
 }

@@ -10,7 +10,7 @@ Cell's SQLite database and LTX log on local disk and publishes them to object
 storage.
 
 Crab keeps the product rules. Crab owns HTTP authorization, Git publication,
-repository policy and the catalog. Catalog shards and their manifest persist
+repository policy and the catalog. Name, UUID, and prefix partitions persist
 through Cellar, independently of each Repository Cell.
 
 This page covers the runtime and its storage, the data each Cell class owns,
@@ -51,7 +51,7 @@ The compiled application binds these Cell classes:
 | `REPOSITORIES` | One native `Repository` Cell per catalog UUID | Repository collaboration records |
 | `DIRECTORY` | One shared native `Directory` Cell | Private qualified account keys and chosen public actor profiles |
 | `ORGANIZATIONS` | Independent native `Organization` Cells | Explicit membership, invitation and team authority |
-| `CATALOG_PARTITIONS` | Catalog manifest and shards | Repository placement, lifecycle, grants and audit state |
+| `CATALOG_PARTITIONS` | Name, UUID, prefix, decision, and audit partitions | Repository placement, lifecycle, grants and audit state |
 
 Repository grants remain in the catalog. Team grants resolve against current
 Organization membership.

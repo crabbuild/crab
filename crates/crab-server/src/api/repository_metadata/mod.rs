@@ -141,7 +141,7 @@ trait MetadataEdit: Clone + Send + Sync {
     fn apply(
         self,
         catalog: &CatalogStore,
-        revision: u64,
+        authorized: &CatalogDocument,
         repository: Uuid,
     ) -> impl Future<Output = std::result::Result<Option<CatalogDocument>, CatalogError>> + Send;
 }
@@ -162,10 +162,12 @@ impl MetadataEdit for Description {
     async fn apply(
         self,
         catalog: &CatalogStore,
-        revision: u64,
+        authorized: &CatalogDocument,
         repository: Uuid,
     ) -> std::result::Result<Option<CatalogDocument>, CatalogError> {
-        catalog.change_description(revision, repository, self).await
+        catalog
+            .change_description(authorized, repository, self)
+            .await
     }
 }
 
@@ -189,10 +191,10 @@ impl MetadataEdit for Topics {
     async fn apply(
         self,
         catalog: &CatalogStore,
-        revision: u64,
+        authorized: &CatalogDocument,
         repository: Uuid,
     ) -> std::result::Result<Option<CatalogDocument>, CatalogError> {
-        catalog.change_topics(revision, repository, self).await
+        catalog.change_topics(authorized, repository, self).await
     }
 }
 
@@ -218,10 +220,12 @@ impl MetadataEdit for Attributes {
     async fn apply(
         self,
         catalog: &CatalogStore,
-        revision: u64,
+        authorized: &CatalogDocument,
         repository: Uuid,
     ) -> std::result::Result<Option<CatalogDocument>, CatalogError> {
-        catalog.change_attributes(revision, repository, self).await
+        catalog
+            .change_attributes(authorized, repository, self)
+            .await
     }
 }
 
@@ -245,7 +249,7 @@ async fn save<T: MetadataEdit>(
         }
         let published = input
             .clone()
-            .apply(&catalog, document.version, repository)
+            .apply(&catalog, &document, repository)
             .await
             .map_err(|error| match error {
                 CatalogError::Conflict => T::conflict(),
@@ -306,7 +310,7 @@ async fn write_forking(
         }
         app::account(&principal)?;
         catalog
-            .change_forking(document.version, repository, input)
+            .change_forking(&document, repository, input)
             .await
             .map_err(|error| match error {
                 CatalogError::Conflict => Error::Conflict,

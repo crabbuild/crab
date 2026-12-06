@@ -43,177 +43,80 @@ ready Repository Cells. An absent collaboration schema on a ready repository is
 an error. Existing schema changes use explicit preparation. [Initializer](../src/cells/initializer.rs),
 [Server readiness](../src/server/mod.rs), [Preparation](../CELLAR.md#preparation)
 
-### Concurrent catalog updates
+### Cellar-backed catalog
 
-Catalog rows are grouped by stable repository or organization UUID. A catalog
-mutation stages changed shard pages at their Cellar owners, then compares the
-expected revision and commits the manifest in one Cell transaction. Readers
-observe the prior complete snapshot until the new manifest commits. This keeps
-namespace and prefix claims, grants, and pending audit state consistent when
-a mutation touches multiple shards.
-[Catalog snapshots](../src/catalog/cellar.rs),
-[Manifest commit](../src/cells/catalog/snapshot.rs)
-
-- **Repository publication.** Crab reloads the document, reapplies the target
-  repository's readiness change, and tries again with a fresh manifest revision.
-  It allows up to eight attempts and returns a conflict if it exhausts them.
-  [Publication loop](../src/catalog/mod.rs)
-- **Description, topic, and attribute edits.** The handler authorizes the
-  request against a captured catalog revision. If another request advances the
-  manifest, the handler reloads the catalog and checks access again before
-  retrying with the original field version. An outdated field version or an
-  exhausted retry budget returns `409 Conflict`.
-  [Metadata mutation](../src/catalog/description.rs), [HTTP handler](../src/api/repository_metadata/mod.rs),
-  [HTTP error mapping](../src/app.rs)
-
-### Scaling the catalog
-
-**Current format.** One storage root has a catalog capped at 8 MiB and
-10,000 records, including deleted repositories and retired imports. Unchanged
-shards reuse data already committed to Cellar. A reader checks the current
-manifest before reusing its cached snapshot. A cold reader reconstructs and
-validates the snapshot from the referenced pages. A warm reader reuses shards
-whose committed page lists are unchanged. The server materializes and verifies
-ready repositories at startup. Later installs retain unchanged repository
-runtimes and verify newly admitted placements.
-Each shard read or stage command carries up to 16 pages. Staging commits the
-whole batch in one Cell transaction before the manifest can reference it.
-Once a repository UUID is known, grant checks use the catalog header, the UUID's
-shard, and the upstream shard for a fork from the same committed manifest.
-Manifest publication serializes catalog commits across the storage root.
-[Catalog snapshots](../src/catalog/cellar.rs), [Catalog installation](../src/server/mod.rs),
-[Performance and qualification](catalog-performance.md)
-
-**Snapshot retention.** After a manifest commit, a Cellar alarm sweeps each
-shard in bounded batches. It compares the shard's staged page revisions with
-the current manifest and retains both referenced pages and pages an eligible
-writer can still commit. A cold reader retries against the fresh manifest if
-its captured revision lost a page. Membership audit pages are retained before
-their audit index becomes visible. Each shard discards page staging below its
-sweep revision so delayed writes cannot recreate reclaimed pages. The sweep
-collects obsolete pages with staging revisions and preserves pages written
-before tracking was added. Cellar's LTX compaction and retention govern when
-historical copies of deleted rows leave object storage.
-[Sweep rules](../src/cells/catalog/snapshot.rs), [Alarm](../src/cells/application/catalog_recovery.rs)
-
-**Thousands of repositories.** If deployments can have independent namespaces,
-use separate configured storage roots. Each root gets its own catalog and
-identity state. For one shared namespace, qualify representative record sizes,
-concurrent catalog writes, repository listing, and startup and refresh latency.
-Those measurements show whether the byte ceiling, write conflicts, or full
-repository initialization is the first constraint. [Storage root boundary](development.md#configure-one-storage-root)
-
-**One namespace with millions of repositories.** A proposed design is an
-indexed catalog with stable UUID records, point lookups by normalized
-`owner/name`, and explicit storage-prefix reservations. Use indexes and
-cursor-based pages for listing, and materialize and verify each repository
-before serving it. Preserve name uniqueness, rename redirects, deleted and
-retired reservations, current grant checks, and the audit record that commits
-with an access change. Replace the global authorization revision with versions
-for the repository and the access dependencies the operation actually checked.
-[Validation and access rules](../src/catalog/mod.rs), [Rename transaction](../src/catalog/rename.rs),
-[Current listing path](../src/api/catalog_browse/mod.rs)
-
-- **With a transactional metadata store.** Commit repository records, route
-  claims, prefix reservations, and access audit outbox entries together. Use
-  unique indexes to enforce name and prefix claims. Git payloads and Repository
-  Cells keep their own storage and stable UUIDs. PostgreSQL is one example of a
-  store with these primitives. [Transactions](https://www.postgresql.org/docs/current/tutorial-transactions.html),
-  [Unique constraints](https://www.postgresql.org/docs/current/ddl-constraints.html#DDL-CONSTRAINTS-UNIQUE-CONSTRAINTS)
-- **With object storage alone.** Partition the catalog into Cells that own
-  disjoint route and repository keys. A rename across Cells uses a durable
-  name reservation and a single commit decision. [Proposed Cellar catalog](#proposed-cellar-backed-catalog)
-
-Fresh storage starts with an empty Cellar manifest. Server startup and the
-CLI use Cellar for catalog reads and writes.
-
-### Proposed Cellar-backed catalog
-
-Separate public name claims from repository metadata into two sets of Cellar
-Cells. Use `cells.durability = "object"` so catalog writes must reach object
-storage before Cellar acknowledges them. Cellar hosts each partition's SQLite
-state on its current owner and restores it from LTX on takeover. Each partition
-has its own transaction boundary. [Durability mode](../src/config/mod.rs),
+Fresh storage starts with empty catalog partitions. The server and CLI use
+the same Cellar authority. In object durability mode, Cellar acknowledges
+each prepared value and commit decision after its LTX state reaches storage.
 [Native persistence and output gate](../CELLAR.md#runtime-and-persistence)
 
-**Implementation status.** The serving catalog uses UUID shards and a
-committed manifest. The independent name and metadata operations below
-exercise a design for removing the manifest from point mutations. Those
-operations include generation-checked route reservations, record revisions,
-and durable name intents. Native ingress resolves those names only after
-checking the metadata owner's matching commit.
+| Partition | Address | Owns |
+| --- | --- | --- |
+| Repository rows | Hash the stable UUID | Canonical address, placement, readiness, grants, and lifecycle state |
+| Names | Hash the normalized `owner/name` | Canonical name claims and aliases bound to repository UUIDs |
+| Storage prefixes | Hash the first normalized prefix component | Prefix claims, including reservations retained by deletion and import retirement |
+| Decisions | Hash the transaction UUID | The terminal outcome of changes that span partitions |
+| Audit | Hash the audit entry ID | Sealed audit records and retained pages |
+
+A description, topic, or attribute edit uses the repository partition's
+generation and the grant dependencies captured during authorization. A
+single-partition edit commits in that Cell. An edit on a fork also fences the
+upstream row used for its grant. The handler retries with fresh authorization
+when a dependency changes and keeps the caller's field version. Unrelated
+partition commits can proceed concurrently.
+[Metadata edit](../src/catalog/description.rs),
+[HTTP handler](../src/api/repository_metadata/mod.rs)
+
+### Atomic rename, prefix ownership, and grants
+
+A rename stages the canonical row and the affected name claims. The old
+address becomes an alias for the same UUID. Claiming an address already used
+as an alias removes that alias in the same decision. A create reserves both
+the canonical name and its storage prefix before Git initialization. Prefixes
+with the same first component share an owner, so a parent prefix cannot race a
+child prefix reservation.
+
+For a transaction spanning Cells, Crab prepares the participants at the
+generations it read. A busy or changed participant rejects the prepare. Only
+durable acknowledgement from every participant allows the operation's
+Decision Cell to commit. Readers use the previous values while the outcome is
+pending or aborted. Once the decision commits, readers use the prepared values
+as committed even while the participants are still installing them.
+
+A participant's alarm resolves a committed transaction after caller or
+owner loss. An unfinished transaction expires at its Decision Cell, which
+serializes expiry against commit. The alarm then releases that exact
+preparation. An alias and a canonical row cut over at the same durable
+decision.
+
+Lifecycle and grant mutations that inspect a wider collection fence the row
+partitions they read. This keeps changes such as revoking a grant across
+repositories atomic with the audit outbox. The audit chain still orders grant
+events across the storage root.
+[Catalog validation](../src/catalog/mod.rs),
+[Transaction protocol](../src/cells/catalog/transaction.rs),
+[Alarm recovery](../src/cells/application/catalog_recovery.rs)
+
+### Catalog reads and retention
+
+A name lookup resolves a UUID through the name partition. Request admission
+checks the address, readiness, and current grants on the UUID row. A fork
+read checks the upstream partition and revalidates both generations. Catalog
+listing and startup collect the row generations twice when assembling a new
+view. Equal generations across both collects establish a consistent snapshot.
+A warm reader can reuse a previously verified view when its generations
+match. Startup verifies ready Repository Cells, and refresh reuses unchanged
+repository runtimes.
+
+Each participant stores bounded page batches. Its alarm keeps committed
+and in-flight pages, then clears obsolete pages in batches after the
+generation advances. A reader that loses an old page recaptures the current
+view. Audit pages live in separate partitions and are retained before the
+audit entry is published. Cellar's LTX compaction controls retention of
+historical copies in object storage.
 [Serving catalog](../src/catalog/cellar.rs),
-[Native route and metadata operations](../src/cells/catalog/mod.rs),
-[Route recovery](../src/cells/application/catalog_recovery.rs)
-
-| Partition | How Crab finds it | What it owns |
-| --- | --- | --- |
-| Route | Hash the full normalized `owner/name` | Unique name claim, repository UUID, aliases, and generation-bound reservations |
-| Repository metadata | Hash the stable repository UUID | Canonical name and version, placement, readiness, grants, and operation decisions |
-| Storage prefix | Hash the first normalized prefix component within the configured root | Exact prefix claims and ancestor or descendant conflicts, with generations bound to the metadata decision |
-
-![A lookup maps a name to its UUID and reads the repository metadata partition. Cross-partition rename reserves the new name and commits the canonical name and decision. A replacement owner restores the metadata partition and either resumes or aborts an uncommitted rename, or finalizes the routes for a committed rename.](../../../diagram/crab-server/catalog-cellar-partitions.svg)
-
-**Lookup.** Read the route partition for the normalized name, then the metadata
-partition for the UUID. Check current readiness and access before serving or
-redirecting. An alias follows the UUID to its latest canonical name. Git storage
-and the Repository Cell keep their existing addresses. Name claims must still
-respect namespace ownership and retained reservations. [Current name and namespace validation](../src/catalog/mod.rs),
-[Current UUID-based redirects](../src/catalog/rename.rs), [Current redirect access checks](../src/server/repository_route.rs)
-
-**Rename across partitions.** For `team/alpha` → `team/beta`, the metadata
-partition serializes renames of that UUID. It records an intent with the
-operation ID, expected name version, and exact source and destination names.
-The destination route partition reserves `team/beta` for that operation and
-returns a durable reservation. Any prior alias stays available until commit.
-The metadata partition revalidates the reservation, name version, and authority
-under the relevant policy fence. One transaction updates the canonical name,
-advances its version, and records the commit decision and recovery work. Each
-route update happens in its own Cell transaction. [Current rename authorization and policy lease](../src/api/repository_name/mod.rs),
-[Existing cross-Cell recovery pattern](../src/cells/application/issue_transfer_recovery.rs)
-
-Creation or a placement change must claim its prefix before the metadata
-decision. The prefix partition serializes `team`, `team/app`, and
-`team/app/release` together even when they belong to different repositories.
-The same operation and generation must govern release, including after a
-crash. A rename that retains placement can keep the existing claim. Operations
-that atomically revoke grants across multiple repositories still require a
-durable decision that covers every affected grant. [Current catalog validation](../src/catalog/mod.rs),
-[Cross-repository grant revocation](../src/catalog/outside_removal.rs)
-
-**Lookup during finalization.** The durable metadata commit decides which name
-is canonical. A pending destination resolves to the renamed repository only
-when its exact operation and reservation match the committed decision. Before
-commit it keeps its prior mapping, or returns not found if the slot was empty.
-After commit, the old route already points to the same UUID, so the metadata
-read tells Crab to redirect. If Crab cannot establish the decision, it returns
-temporarily unavailable for that pending lookup.
-
-| Recovered state after the owner dies | Lookup behavior | Replacement owner's work |
-| --- | --- | --- |
-| No durable rename commit | `team/alpha` stays canonical. `team/beta` keeps its previous mapping. | Resume the same intent after rechecking authority, or durably abort it and fence the operation before releasing the reservation. |
-| Durable rename commit | `team/beta` resolves through the commit decision. `team/alpha` redirects after access checks. | Replay unfinished route updates. A retry with the same operation ID can recover the committed outcome. |
-
-After lease expiry and restore, a Cell alarm resumes the durable work. Each
-finalize or release checks the operation ID and reservation generation, so a
-delayed message cannot change a reused name. If a route owner dies, Cellar
-restores that route partition and the metadata owner can replay its pending
-command. A timeout leaves the outcome uncertain. The recovered decision
-determines which path applies. [Native Cell failover during a write](#when-the-owner-dies-during-an-issue-write)
-
-**Scale the request paths as well as the writes.** Hashing the full name lets
-busy namespaces spread across route partitions. For illustration, one million
-live repositories across 4,096 metadata partitions average about 244 per
-partition before tombstones and other records. Choose partition sizes based on
-serialized bytes, traffic skew, and cold restore latency. Activate on demand,
-use paged indexes for listing and search, and recheck current access before
-returning results. Point lookups contact a bounded number of partitions as the
-deployment grows. [Current startup verification](../src/server/mod.rs), [Current listing path](../src/api/catalog_browse/mod.rs)
-
-Start with a same-owner rename across two route partitions. Qualify process loss
-after reservation, after durable commit, and during finalization. Cross-owner
-transfers also need consent, namespace claims, and the corresponding grant and
-ownership epoch changes at commit. [Current ownership transfer](../src/catalog/transfer.rs)
+[Page lifecycle](../src/cells/catalog/snapshot.rs),
+[Performance and qualification](catalog-performance.md)
 
 #### End-to-end read and write path
 

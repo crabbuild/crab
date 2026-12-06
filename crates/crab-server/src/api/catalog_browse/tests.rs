@@ -550,7 +550,7 @@ async fn topic_search_binds_the_cursor_to_current_authorized_matches() {
     let (before, _) = catalog.load().await.unwrap();
     let published = catalog
         .change_topics(
-            before.version,
+            &before,
             id("project-notes"),
             crate::catalog::topics::Topics {
                 names: Vec::new(),

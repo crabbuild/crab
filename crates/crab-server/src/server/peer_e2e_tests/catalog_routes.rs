@@ -1,183 +1,5 @@
 use super::*;
-use crate::cells::{Address, CellClient, catalog};
-
-fn mutation() -> MutationIdentity {
-    let now = crate::cells::unix_now_ms().unwrap();
-    MutationIdentity {
-        request_id: Uuid::now_v7(),
-        issued_at_ms: now,
-        expires_at_ms: now + 60_000,
-    }
-}
-
-async fn resolve(client: &CellClient, name: &catalog::RouteName) -> Option<Box<catalog::Metadata>> {
-    let query = catalog::Query::Resolve(name.clone());
-    let address = Address::Catalog(query.partition().unwrap());
-    let response = client
-        .query::<catalog::Get>(address, None, query)
-        .await
-        .unwrap();
-    let catalog::Observation::Resolved(record) = response.output else {
-        panic!("catalog lookup returned a partition record instead of a repository");
-    };
-    record
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn named_catalog_lookup_routes_to_repository_owner_and_replays_after_handoff() {
-    let local = tempfile::tempdir().unwrap();
-    let bucket = Bucket::open_dev(&local.path().join("objects.sqlite")).unwrap();
-    let buckets = (bucket.clone(), bucket);
-    let files = crate::tests::tls::IdentityFiles::generate();
-    let durability = crate::CellDurabilityMode::Object;
-    let first = Host::start(
-        local.path(),
-        "catalog-route-owner",
-        &files,
-        buckets.clone(),
-        durability,
-    )
-    .await;
-    let repository = Uuid::now_v7();
-    let name = catalog::RouteName::new("Team", "Project").unwrap();
-    let routes = Address::Catalog(catalog::Query::Route(name.clone()).partition().unwrap());
-    let metadata = Address::Catalog(catalog::Partition::metadata(repository));
-    for target in [routes, Address::Repository(repository)] {
-        first.cells.client.initialize(target).await.unwrap();
-    }
-    let second = Host::start(local.path(), "catalog-ingress", &files, buckets, durability).await;
-    second.cells.client.initialize(metadata).await.unwrap();
-    assert!(resolve(&second.cells.client, &name).await.is_none());
-
-    let record = serde_json::from_value(serde_json::json!({
-        "id": repository,
-        "owner": "Team",
-        "name": "Project",
-        "prefix": "team/project",
-        "placement_generation": 1,
-        "application": "cell_ready",
-        "description": "",
-        "members": [],
-        "protected_branches": [],
-    }))
-    .unwrap();
-    let intent = catalog::Change::PublishName(Box::new(catalog::NameIntent {
-        operation: Uuid::now_v7(),
-        record,
-        expected_revision: 0,
-        expected_generation: 0,
-    }));
-    assert_eq!(
-        second
-            .cells
-            .client
-            .command::<catalog::Apply>(metadata, mutation(), intent)
-            .await
-            .unwrap()
-            .output,
-        catalog::Outcome::NameDecision(catalog::NameDecision::Pending)
-    );
-    let resolved = tokio::time::timeout(std::time::Duration::from_secs(15), async {
-        loop {
-            if let Some(record) = resolve(&second.cells.client, &name).await {
-                break record;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-        }
-    })
-    .await
-    .expect("catalog name intent did not commit");
-    assert_eq!(resolved.record.id, repository);
-
-    let uncommitted = catalog::RouteName::new("Team", "Uncommitted").unwrap();
-    let target = Address::Catalog(
-        catalog::Query::Route(uncommitted.clone())
-            .partition()
-            .unwrap(),
-    );
-    first.cells.client.initialize(target).await.unwrap();
-    let claim = second
-        .cells
-        .client
-        .command::<catalog::Apply>(
-            target,
-            mutation(),
-            catalog::Change::Reserve {
-                name: uncommitted.clone(),
-                repository,
-                operation: Uuid::now_v7(),
-                expected_generation: 0,
-            },
-        )
-        .await
-        .unwrap();
-    let catalog::Outcome::Reserved(binding) = claim.output else {
-        panic!("expected a reservation for an unused name");
-    };
-    assert_eq!(
-        second
-            .cells
-            .client
-            .command::<catalog::Apply>(
-                target,
-                mutation(),
-                catalog::Change::Settle {
-                    name: uncommitted.clone(),
-                    binding,
-                    commit: true,
-                },
-            )
-            .await
-            .unwrap()
-            .output,
-        catalog::Outcome::Settled
-    );
-    assert!(resolve(&second.cells.client, &uncommitted).await.is_none());
-
-    let submission = mutation();
-    let issue = || CreateIssueInput {
-        metadata: Default::default(),
-        submission_id: *submission.request_id.as_bytes(),
-        author: RepositoryAuthor {
-            issuer: "https://identity.test".into(),
-            subject: "alice".into(),
-            name: "Alice".into(),
-        },
-        title: "Issue through native name routing".into(),
-        body: String::new(),
-    };
-    let target = Address::Repository(resolved.record.id);
-    let created = second
-        .cells
-        .client
-        .command::<CreateIssue>(target, submission, issue())
-        .await
-        .unwrap();
-    assert!(matches!(&created.output, CreateIssueOutcome::Created(record) if record.number == 1));
-
-    first.stop(ShutdownMode::Handoff).await;
-    let relocated = resolve(&second.cells.client, &name).await.unwrap();
-    assert_eq!(relocated.record.id, resolved.record.id);
-    let target = Address::Repository(relocated.record.id);
-    let replay = second
-        .cells
-        .client
-        .command::<CreateIssue>(target, submission, issue())
-        .await
-        .unwrap();
-    assert_eq!(replay, created);
-    assert!(
-        second
-            .cells
-            .client
-            .query::<GetIssue>(target, Some(replay.receipt), 2)
-            .await
-            .unwrap()
-            .output
-            .is_none()
-    );
-    second.stop(ShutdownMode::Preserve).await;
-}
+use crate::cells::Address;
 
 #[tokio::test(flavor = "multi_thread")]
 async fn public_http_uses_the_cellar_catalog_and_executes_on_the_current_owner() {
@@ -384,5 +206,54 @@ async fn public_http_uses_the_cellar_catalog_and_executes_on_the_current_owner()
         StatusCode::NOT_FOUND,
     );
     assert_eq!(second.owner_requests.load(Ordering::Relaxed), 0);
+    let server = second.server.as_ref().unwrap();
+    let catalog = server.catalog().unwrap();
+    let (authorized, _) = catalog.load().await.unwrap();
+    let request = Uuid::now_v7();
+    let rename = || crate::catalog::Rename {
+        repository: new.id,
+        expected_version: 0,
+        request,
+        name: "renamed".into(),
+    };
+    let renamed = catalog
+        .rename_repository(&authorized, rename())
+        .await
+        .unwrap();
+    assert_eq!(
+        catalog.named_binding("team", "project").await.unwrap(),
+        Some((new.id, false))
+    );
+    assert_eq!(
+        catalog.named_binding("team", "renamed").await.unwrap(),
+        Some((new.id, true))
+    );
+    assert_eq!(
+        catalog
+            .rename_repository(&renamed, rename())
+            .await
+            .unwrap()
+            .version,
+        renamed.version
+    );
+    let collision = catalog
+        .create_repository(
+            "other".into(),
+            "nested".into(),
+            "team/project/nested".into(),
+            "main".into(),
+            String::new(),
+            Vec::new(),
+        )
+        .await;
+    assert!(matches!(
+        collision,
+        Err(crate::catalog::CatalogError::Invalid(
+            "repository storage prefixes overlap"
+        ))
+    ));
+    let follow = http.get(format!("{issue_path}/1")).send().await.unwrap();
+    assert_eq!(follow.status(), StatusCode::OK);
+    assert!(follow.url().path().starts_with("/api/repos/team/renamed/"));
     second.stop(ShutdownMode::Preserve).await;
 }

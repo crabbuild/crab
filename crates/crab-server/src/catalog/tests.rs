@@ -50,7 +50,16 @@ async fn native_catalog_keeps_committed_membership_audit_in_cellar() {
         .membership_for_repository(repository.id, "team", "project")
         .await
         .unwrap();
-    assert_eq!(bound, catalog.membership("team", "project").await.unwrap());
+    let named = catalog.membership("team", "project").await.unwrap();
+    // The request path reads the UUID authority's revision. The operator
+    // surface returns the catalog snapshot revision for whole-catalog policy CAS.
+    assert_eq!(
+        bound,
+        MembershipSnapshot {
+            revision: bound.revision,
+            ..named
+        }
+    );
     assert!(matches!(
         reopened
             .membership_for_repository(repository.id, "team", "Project")
@@ -79,6 +88,103 @@ async fn native_catalog_keeps_committed_membership_audit_in_cellar() {
         root.store.head(&root.path(head)).await,
         Err(StorageError::NotFound { .. })
     ));
+    crate::cells::runtime::finish_shutdown(
+        node.node
+            .shutdown(::cellar::sdk::ShutdownMode::Preserve)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn independent_edits_can_commit_from_the_same_catalog_capture() {
+    use crate::cells::catalog::Partition;
+
+    let local = tempfile::tempdir().unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let node = crate::cells::runtime::test_node(local.path(), listener.local_addr().unwrap()).await;
+    let root = StorageRoot::memory(
+        crab_storage::Store::new(Arc::new(InMemory::new())),
+        "independent",
+    );
+    let catalog = CatalogStore::with_cells(root.clone(), node.client.clone());
+    let reserve = |name: &'static str, request_id| {
+        let catalog = catalog.clone();
+        async move {
+            let record = catalog
+                .reserve_browser_repository(
+                    BrowserNamespace::Personal("team".into()),
+                    BrowserCreation {
+                        request_id,
+                        name: name.into(),
+                        description: String::new(),
+                        visibility: visibility::Visibility::Private,
+                        properties: Default::default(),
+                        add_readme: false,
+                        gitignore_template: None,
+                        license_template: None,
+                    },
+                    actor(),
+                    vec![admin()],
+                )
+                .await
+                .unwrap();
+            catalog.initialize_repository(record.id).await.unwrap();
+            record
+        }
+    };
+    let request = Uuid::from_u128(1);
+    let other = (2..=32)
+        .map(Uuid::from_u128)
+        .find(|id| {
+            Partition::rows(browser_repository_id("team", *id))
+                != Partition::rows(browser_repository_id("team", request))
+        })
+        .unwrap();
+    let alpha = reserve("alpha", request).await;
+    let beta = reserve("beta", other).await;
+    assert_ne!(Partition::rows(alpha.id), Partition::rows(beta.id));
+    let other_node = CatalogStore::with_cells(root, node.client.clone());
+    let (capture, _) = catalog.load().await.unwrap();
+    let (left, right) = tokio::join!(
+        catalog.change_description(
+            &capture,
+            alpha.id,
+            description::Description {
+                description: "first edit".into(),
+                version: 0,
+            }
+        ),
+        other_node.change_description(
+            &capture,
+            beta.id,
+            description::Description {
+                description: "second edit".into(),
+                version: 0,
+            }
+        )
+    );
+    assert!(left.unwrap().is_some());
+    assert!(right.unwrap().is_some());
+    let (after, _) = catalog.load().await.unwrap();
+    assert_eq!(after.version, capture.version + 2);
+    assert_eq!(
+        after
+            .repository_by_id(alpha.id)
+            .unwrap()
+            .description()
+            .description,
+        "first edit"
+    );
+    assert_eq!(
+        after
+            .repository_by_id(beta.id)
+            .unwrap()
+            .description()
+            .description,
+        "second edit"
+    );
     crate::cells::runtime::finish_shutdown(
         node.node
             .shutdown(::cellar::sdk::ShutdownMode::Preserve)

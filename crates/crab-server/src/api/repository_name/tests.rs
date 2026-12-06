@@ -209,7 +209,7 @@ async fn stale_peer_recovers_the_canonical_route_and_name_reuse_releases_the_ali
     let (document, _) = catalog.load().await.unwrap();
     let renamed = catalog
         .rename_repository(
-            document.version,
+            &document,
             Rename {
                 repository: original,
                 expected_version: 0,

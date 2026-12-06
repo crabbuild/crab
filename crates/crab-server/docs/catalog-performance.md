@@ -95,8 +95,8 @@ samples ranged from 8.90 to 11.70. Both deployments shared the host and disk.
 The scoped refresh accepted about 26% more description edits per second and
 had 14% lower p95. The baseline accepted 39 of 48 edits and the scoped refresh
 accepted 37 of 48. All other edits returned HTTP 409. Every timed issue read,
-issue create, and catalog lookup succeeded. The shared manifest still serializes
-catalog writes, and steady-state issue results varied across the short trials.
+issue create, and catalog lookup succeeded. Both builds in this comparison used the same shared manifest. Steady-state
+issue results varied across the short trials.
 
 To repeat this comparison, run the harness command above with the two Cellar
 binaries and add `--route both --max-load 12`. The load guard can reject a
@@ -113,10 +113,8 @@ passed in isolation, including on the build with the Git publication drain fix.
 - Qualify the Repository Cell's Git publication decisions on deployment
   providers. Test process loss, delayed CAS, lost replies, and recovery pin
   listing. Enforce exclusive managed writer access to the repository prefix.
-- Move name, repository metadata, and prefix commits to independently
-  versioned authorities with durable rename, uniqueness, and grant decisions.
-  Cover reservation races, rename recovery, fork grant revocation, and audit
-  retention. The snapshot manifest remains the shared catalog commit point.
+- Qualify name, UUID, and prefix transaction recovery under production load.
+  Include reservation races, fork grant revocation, and retained audit events.
 - Measure owner discovery, peer relay, grant checks, and commit durability
   separately. Catalog refresh now reuses unchanged runtimes and continues to
   verify newly admitted placements.
