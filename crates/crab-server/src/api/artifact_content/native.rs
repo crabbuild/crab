@@ -150,13 +150,31 @@ impl CachedProjection {
     }
 }
 
-#[derive(Default)]
 pub(in crate::api) struct ProjectionReuse {
-    ranges: Arc<VerifiedXorbCache>,
+    ranges: Option<Arc<VerifiedXorbCache>>,
+    capacity: usize,
     cached: Arc<Mutex<HashMap<ProjectionKey, CachedProjection>>>,
 }
 
+impl Default for ProjectionReuse {
+    fn default() -> Self {
+        Self {
+            ranges: Some(Arc::default()),
+            capacity: RETAINED_PROJECTIONS,
+            cached: Arc::default(),
+        }
+    }
+}
+
 impl ProjectionReuse {
+    pub(in crate::api) fn for_preparation() -> Self {
+        Self {
+            ranges: None,
+            capacity: 1,
+            cached: Arc::default(),
+        }
+    }
+
     async fn retained(&self, key: &ProjectionKey) -> Option<Arc<ProjectionRuntime>> {
         let cached = self.cached.lock().await;
         let entry = cached.get(key).filter(|entry| entry.usable())?;
@@ -170,7 +188,7 @@ impl ProjectionReuse {
         }
         let victim = if cached.contains_key(&key) {
             Some(key.clone())
-        } else if cached.len() == RETAINED_PROJECTIONS {
+        } else if cached.len() == self.capacity {
             cached
                 .iter()
                 .min_by_key(|(_, entry)| entry.expires)
@@ -224,7 +242,9 @@ impl ProjectionReuse {
     pub(in crate::api) async fn evict_for_qualification(&self) {
         let evicted = std::mem::take(&mut *self.cached.lock().await);
         drop(evicted);
-        self.ranges.clear();
+        if let Some(ranges) = &self.ranges {
+            ranges.clear();
+        }
     }
 }
 
@@ -242,7 +262,8 @@ impl ProjectedRead {
         server: &Server,
         entry: &Repository,
         cancellation: &CancellationToken,
-        reuse: Option<(&ProjectionReuse, &str)>,
+        reuse: &ProjectionReuse,
+        state: &str,
         timing: Option<&ReadTiming>,
     ) -> Result<Option<Self>, ApiError> {
         let cancel = cancellation.child_token();
@@ -258,27 +279,10 @@ impl ProjectedRead {
                 return Err(ReadError::from(error).into());
             }
         };
-        let cached = match reuse {
-            Some((reuse, state)) => {
-                reuse
-                    .retained(&ProjectionKey::new(entry, state.into()))
-                    .await
-            }
-            None => None,
-        };
-        let runtime = match cached {
+        let key = ProjectionKey::new(entry, state.into());
+        let runtime = match reuse.retained(&key).await {
             Some(runtime) => runtime,
-            None => {
-                Self::capture(
-                    server,
-                    entry,
-                    &cancel,
-                    &permit,
-                    reuse.map(|(reuse, _)| reuse),
-                    timing,
-                )
-                .await?
-            }
+            None => Self::capture(server, entry, &cancel, &permit, reuse, timing).await?,
         };
         runtime.retained.pin().map_err(ReadError::from)?;
         Ok(Some(Self {
@@ -294,7 +298,7 @@ impl ProjectedRead {
         entry: &Repository,
         cancel: &CancellationToken,
         permit: &Arc<transfer_admission::TransferPermit>,
-        reuse: Option<&ProjectionReuse>,
+        reuse: &ProjectionReuse,
         timing: Option<&ReadTiming>,
     ) -> Result<Arc<ProjectionRuntime>, ApiError> {
         let capture = Phase::Capture
@@ -303,72 +307,59 @@ impl ProjectedRead {
         let view = Phase::GitView
             .measure(timing, entry.open_git_view())
             .await?;
-        let slot = match reuse {
-            Some(reuse) => Some(
-                reuse
-                    .slot(server, ProjectionKey::new(entry, view.state_digest()))
-                    .await,
-            ),
-            None => None,
-        };
-        let initialize = || async {
-            let catalog = view.pointer_catalog_lookup(&entry.layout, MAX_CATALOG_BYTES)?;
-            let retained = Phase::Retain
-                .measure(timing, capture.retain(&entry.layout, &view, &catalog))
-                .await?;
-            let _setup = Phase::Setup.start(timing);
-            let staging = Arc::new(
-                server
-                    .local_staging
-                    .create(CACHE_METADATA_BYTES, cancel)
-                    .await
-                    .map_err(io::Error::other)
-                    .map_err(ReadError::from)?,
-            );
-            let cache = Arc::clone(&staging);
-            let layout = entry.layout.clone();
-            let shared_ranges = reuse.map(|reuse| {
-                let mut identity =
-                    blake3::Hasher::new_derive_key("Crab dataset projection cache v1");
-                identity.update(entry.id.as_bytes());
-                identity.update(&entry.ownership_epoch.to_be_bytes());
-                identity.update(&entry.identity.placement_generation().to_be_bytes());
-                (Arc::clone(&reuse.ranges), *identity.finalize().as_bytes())
-            });
-            let setup_permit = Arc::clone(permit);
-            let session_retention = retained.clone();
-            let session = tokio::task::spawn_blocking(move || {
-                // Request cancellation can detach this blocking setup.
-                let _permit = setup_permit;
-                ProjectionSession::new(
-                    layout,
-                    catalog,
-                    &cache.path().join("cache"),
-                    session_retention,
-                    shared_ranges,
-                )
-            })
-            .await
-            .map_err(|error| ReadError::Io(io::Error::other(error)))??;
-            Ok::<_, ApiError>(Arc::new(ProjectionRuntime {
-                session: Arc::new(session),
-                retained,
-                _staging: staging,
-            }))
-        };
-        match slot {
-            Some(slot) => {
-                let waiting = Phase::SharedProjection.start(timing);
-                let runtime = slot
-                    .get_or_try_init(|| {
-                        drop(waiting);
-                        initialize()
-                    })
+        let slot = reuse
+            .slot(server, ProjectionKey::new(entry, view.state_digest()))
+            .await;
+        let waiting = Phase::SharedProjection.start(timing);
+        let runtime = slot
+            .get_or_try_init(|| async {
+                drop(waiting);
+                let catalog = view.pointer_catalog_lookup(&entry.layout, MAX_CATALOG_BYTES)?;
+                let retained = Phase::Retain
+                    .measure(timing, capture.retain(&entry.layout, &view, &catalog))
                     .await?;
-                Ok(Arc::clone(runtime))
-            }
-            None => initialize().await,
-        }
+                let _setup = Phase::Setup.start(timing);
+                let staging = Arc::new(
+                    server
+                        .local_staging
+                        .create(CACHE_METADATA_BYTES, cancel)
+                        .await
+                        .map_err(io::Error::other)
+                        .map_err(ReadError::from)?,
+                );
+                let cache = Arc::clone(&staging);
+                let layout = entry.layout.clone();
+                let shared_ranges = reuse.ranges.as_ref().map(|ranges| {
+                    let mut identity =
+                        blake3::Hasher::new_derive_key("Crab dataset projection cache v1");
+                    identity.update(entry.id.as_bytes());
+                    identity.update(&entry.ownership_epoch.to_be_bytes());
+                    identity.update(&entry.identity.placement_generation().to_be_bytes());
+                    (Arc::clone(ranges), *identity.finalize().as_bytes())
+                });
+                let setup_permit = Arc::clone(permit);
+                let session_retention = retained.clone();
+                let session = tokio::task::spawn_blocking(move || {
+                    // Request cancellation can detach this blocking setup.
+                    let _permit = setup_permit;
+                    ProjectionSession::new(
+                        layout,
+                        catalog,
+                        &cache.path().join("cache"),
+                        session_retention,
+                        shared_ranges,
+                    )
+                })
+                .await
+                .map_err(|error| ReadError::Io(io::Error::other(error)))??;
+                Ok::<_, ApiError>(Arc::new(ProjectionRuntime {
+                    session: Arc::new(session),
+                    retained,
+                    _staging: staging,
+                }))
+            })
+            .await?;
+        Ok(Arc::clone(runtime))
     }
 
     pub(in crate::api) async fn bind(

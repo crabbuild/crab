@@ -1174,9 +1174,12 @@ caches up to eight retained catalogs for up to ten seconds from capture.
 Reuse requires the same repository, ownership epoch, storage placement and
 origin-revalidated catalog state. Expiry retires the claim after its active
 reads drain. Each page keeps its own transfer admission, pinned pointer
-binding, cancellation, and access checks. Preparation releases its
-projection session between shards. Dataset pages can take up to
-eight of the twelve bulk read slots. Native projections use eight deployment
+binding, cancellation, and access checks. A preparation attempt can retain
+one catalog for its pinned snapshot for up to ten seconds from capture.
+Each shard releases its transfer permit when its reads drain. Preparation
+uses a separate catalog cache, and verified range caching stays scoped to
+pages. Dataset pages can take up to eight of the twelve bulk read slots.
+Native projections use eight deployment
 slots independent of Git and ordinary file transfers. Each replica can use
 fewer projection slots based on its memory limit and CPU capacity.
 After a projection drains, its replica can hand its local permit and

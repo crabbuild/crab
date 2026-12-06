@@ -186,7 +186,7 @@ async fn page(
                 &repo,
                 &data,
                 &cancel,
-                Some(&server.dataset_indexes.projections),
+                &server.dataset_indexes.projections,
                 measured,
             );
             index::page(

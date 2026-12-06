@@ -119,7 +119,7 @@ pub(in crate::api::datasets) struct Reader<'a> {
     pub(in crate::api::datasets) cancel: &'a CancellationToken,
     pub(in crate::api::datasets) timing: Option<&'a ReadTiming>,
     native: OnceCell<ProjectedRead>,
-    reuse: Option<&'a ProjectionReuse>,
+    reuse: &'a ProjectionReuse,
 }
 
 impl<'a> Reader<'a> {
@@ -129,7 +129,7 @@ impl<'a> Reader<'a> {
         repo: &'a Repository,
         data: &'a Dataset,
         cancel: &'a CancellationToken,
-        reuse: Option<&'a ProjectionReuse>,
+        reuse: &'a ProjectionReuse,
         timing: Option<&'a ReadTiming>,
     ) -> Self {
         Self {
@@ -151,8 +151,8 @@ impl<'a> Reader<'a> {
                     self.server,
                     self.repo,
                     self.cancel,
-                    self.reuse
-                        .map(|reuse| (reuse, self.data.state_digest.as_str())),
+                    self.reuse,
+                    &self.data.state_digest,
                     self.timing,
                 )
                 .boxed()

@@ -2,6 +2,7 @@ use bytes::Bytes;
 
 use super::index::{Error, PreparationLease};
 use super::*;
+use crate::api::artifact_content::ProjectionReuse;
 use crate::cells::repository::dataset_jobs::{self, CheckpointPage, Progress, Update};
 
 mod inventory;
@@ -104,6 +105,7 @@ pub(super) async fn build(
 ) -> Result<Update, Problem> {
     let internal = Principal::local().scoped_to_repository(Some(repo.id));
     let cache = &server.dataset_indexes.sharded;
+    let projection = ProjectionReuse::for_preparation();
     let (schema, input_pages) = declaration.resolve(data).await?;
     let paths = inventory::shard_paths(data, &schema, &input_pages).await?;
     let mut progress = Progress::new(paths.len() as u32).map_err(app::Error::Cell)?;
@@ -131,8 +133,10 @@ pub(super) async fn build(
                 (artifact, verified)
             }
             None => {
-                // Release projection capacity between preparation shards.
-                let reader = source::Reader::new(server, &internal, repo, data, cancel, None, None);
+                // Reuse the job's catalog while releasing projection capacity
+                // between shards. Background work leaves the page cache alone.
+                let reader =
+                    source::Reader::new(server, &internal, repo, data, cancel, &projection, None);
                 prepare(cache, &reader, &mut source, &schema, eq, identity, cancel).await?
             }
         };

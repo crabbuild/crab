@@ -336,8 +336,9 @@ under the original claim. The cache can hold up to 64 MiB of idle staging
 reservations under the existing node disk budget.
 Each page keeps a separate transfer slot, cancellation token, and grant checks.
 Each pointer resolves from the pinned Git snapshot and binds to the retained
-catalog before its ranges are read. Preparation releases the session between
-shards. [Dataset source reads](../crates/crab-server/src/api/datasets/sharded/source.rs) · [Native projection session](../crates/crab-server/src/api/artifact_content/native.rs)
+catalog before its ranges are read. Each preparation attempt keeps at most
+one retained catalog and releases transfer permits between shards. Its
+catalog drops at expiry or when the attempt ends. [Dataset source reads](../crates/crab-server/src/api/datasets/sharded/source.rs) · [Native projection session](../crates/crab-server/src/api/artifact_content/native.rs)
 
 Interactive sessions share one 64 MiB verified xorb range cache per server.
 Repository UUID, ownership epoch and storage placement isolate entries.
@@ -364,7 +365,8 @@ Record mixed-traffic evidence before the first cloud pilot. [Transfer admission]
    `Reader` in `rows.rs` and per admitted preparation shard in `sharded/mod.rs`.
    Preserve cancellation through EOF, digest and size checks, and final
    authorization. The HTTP regression covers two native shards, three row
-   groups, one retention claim, and occupied ordinary transfer slots. Compare
+   groups, one preparation claim, one page-cache claim, and occupied ordinary
+   transfer slots. Compare
    exact builds with the same `sharded-smoke` fixture and tune the stages
    demonstrated to dominate hold time.
 2. **D1.2 · Protect mixed traffic and account for concurrency (M).** The

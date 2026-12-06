@@ -798,14 +798,8 @@ async fn sharded_viewer_reuses_native_ranges_and_binds_continuations_to_revision
         .with_env_filter("crab_server::api::datasets::index=debug")
         .with_test_writer()
         .finish();
-    let worker = tokio::spawn(super::run(Arc::clone(&h.server)).with_subscriber(trace));
     let root = "/api/repos/team/private/datasets";
     let selectors = format!("rev={old}&config=default&split=train");
-    let index = ready(&h, root, &selectors, &cookie).await;
-    assert_eq!(index["sharded"], true);
-    assert_eq!(index["rows"], 3);
-    assert_eq!(index["equality_field"], 1);
-
     let prefix = repo.layout.read_retention_prefix();
     let claims = || async {
         repo.store
@@ -816,7 +810,18 @@ async fn sharded_viewer_reuses_native_ranges_and_binds_continuations_to_revision
             .filter(|object| object.location.as_ref().ends_with("/claim"))
             .count()
     };
+    let before_preparation = claims().await;
+    let worker = tokio::spawn(super::run(Arc::clone(&h.server)).with_subscriber(trace));
+    let index = ready(&h, root, &selectors, &cookie).await;
+    assert_eq!(index["sharded"], true);
+    assert_eq!(index["rows"], 3);
+    assert_eq!(index["equality_field"], 1);
     let prior = claims().await;
+    assert_eq!(
+        prior,
+        before_preparation + 1,
+        "native shards share the preparation catalog"
+    );
     let path = format!("{root}/rows?{selectors}&length=1&columns=1");
     let page = h.json(&path, &cookie).await;
     assert_eq!(page["rows"], json!([{"row_idx":0,"row":{"key":"1"}}]));
@@ -876,10 +881,8 @@ async fn sharded_viewer_reuses_native_ranges_and_binds_continuations_to_revision
         &h.server,
         &repo,
         &first_request,
-        Some((
-            &h.server.dataset_indexes.projections,
-            &view.source.journal_state_digest,
-        )),
+        &h.server.dataset_indexes.projections,
+        &view.source.journal_state_digest,
         None,
     )
     .await
@@ -925,10 +928,8 @@ async fn sharded_viewer_reuses_native_ranges_and_binds_continuations_to_revision
         &h.server,
         &repo,
         &h.server.cancellation,
-        Some((
-            &h.server.dataset_indexes.projections,
-            &view.source.journal_state_digest,
-        )),
+        &h.server.dataset_indexes.projections,
+        &view.source.journal_state_digest,
         None,
     )
     .await
