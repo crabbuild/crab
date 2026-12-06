@@ -4,6 +4,7 @@ use bytes::Bytes;
 use crab_storage::StoreLayout;
 use crab_storage::test_support::ObjectReadKind;
 use futures_util::future::join_all;
+use futures_util::stream::{self, StreamExt};
 use parquet::{
     basic::Compression,
     data_type::{BoolType, ByteArray, ByteArrayType, Int64Type},
@@ -21,6 +22,7 @@ const SCHEMA: &[u8] = br#"{"version":1,"equality":1,"fields":[{"id":1,"name":"ke
 const GROUP_ROWS: u64 = 1024;
 const GROUPS: u64 = 4;
 const SHARD_ROWS: u64 = GROUP_ROWS * GROUPS;
+const FIXTURE_STAGING_WORKERS: usize = 3;
 const READERS: usize = 32;
 const PAGE_ROWS: u64 = 25;
 const START_KEY: u64 = SERIAL;
@@ -152,6 +154,26 @@ fn fixture(path: &Path, shard: usize, payload: usize, version: u8) -> (u64, [u8;
     let mut digest = Sha256::new();
     let stored = std::io::copy(&mut input, &mut digest).unwrap();
     (stored, digest.finalize().into())
+}
+
+async fn stage_fixture(
+    layout: &StoreLayout<Store>,
+    workspace: &Path,
+    shard: usize,
+    payload: usize,
+    version: u8,
+) -> (u64, [u8; 32], Vec<u8>, PointerCatalog) {
+    let workspace = workspace.to_owned();
+    let (scratch, source, stored, sha) = tokio::task::spawn_blocking(move || {
+        let scratch = tempfile::tempdir_in(workspace).unwrap();
+        let source = scratch.path().join("source.parquet");
+        let (stored, sha) = fixture(&source, shard, payload, version);
+        (scratch, source, stored, sha)
+    })
+    .await
+    .unwrap();
+    let (pointer, catalog) = stage_native_file(layout, &source, scratch.path()).await;
+    (stored, sha, pointer, catalog)
 }
 
 async fn publish(
@@ -495,12 +517,15 @@ async fn rustfs_dataset_pilot() {
     let mut catalog = PointerCatalog::new();
     let mut unchanged_paths = HashSet::new();
     let ingest = Instant::now();
-    for shard in 0..scale.shards {
-        let scratch = tempfile::tempdir_in(&workspace).unwrap();
-        let source = scratch.path().join("source.parquet");
-        let (stored, sha) = fixture(&source, shard, scale.payload, 0);
-        let (pointer, next) = stage_native_file(&repo.layout, &source, scratch.path()).await;
-        if shard + 1 != scale.shards {
+    // Keep one scratch directory per in-flight shard and fold the results in
+    // manifest order so scheduling cannot change the digest or replacement.
+    let staged = stream::iter(0..scale.shards)
+        .map(|shard| stage_fixture(&repo.layout, &workspace, shard, scale.payload, 0))
+        .buffered(FIXTURE_STAGING_WORKERS);
+    tokio::pin!(staged);
+    while let Some((stored, sha, pointer, next)) = staged.next().await {
+        let completed = pointers.len() + 1;
+        if completed != scale.shards {
             unchanged_paths.extend(
                 next.xorbs()
                     .keys()
@@ -511,6 +536,7 @@ async fn rustfs_dataset_pilot() {
         pointers.push(pointer);
         shard_sizes.push(stored);
         digest.update(sha);
+        eprintln!("Staged fixture shard {completed}/{}", scale.shards);
     }
     let head = publish(&repo.layout, &pointers, catalog, "refs/heads/main").await;
     let ingest_ns = ingest.elapsed().as_nanos();
@@ -603,11 +629,8 @@ async fn rustfs_dataset_pilot() {
     assert_eq!(continued["rows"], oracle(PAGE_ROWS..2 * PAGE_ROWS, 0));
     assert_eq!(continued["next_offset"], 2 * PAGE_ROWS);
 
-    let scratch = tempfile::tempdir_in(&workspace).unwrap();
-    let replacement = scratch.path().join("replacement.parquet");
-    let (replacement_size, _) = fixture(&replacement, scale.shards - 1, scale.payload, 1);
-    let (pointer, delta) = stage_native_file(&repo.layout, &replacement, scratch.path()).await;
-    drop(scratch);
+    let (replacement_size, _, pointer, delta) =
+        stage_fixture(&repo.layout, &workspace, scale.shards - 1, scale.payload, 1).await;
     *pointers.last_mut().unwrap() = pointer;
     let updated = publish(&repo.layout, &pointers, delta, "refs/heads/updated").await;
     counter.reset();
