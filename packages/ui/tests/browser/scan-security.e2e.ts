@@ -111,6 +111,7 @@ for (const access of ["admin", "maintain", "read"] as const)
         ? [
             "General",
             "Security",
+            "Activity",
             "Branches",
             "Rulesets",
             "Members",
@@ -119,8 +120,8 @@ for (const access of ["admin", "maintain", "read"] as const)
             "Team mentions",
           ]
         : access === "maintain"
-          ? ["General", "Security"]
-          : ["Security"];
+          ? ["General", "Security", "Activity"]
+          : ["Security", "Activity"];
     await expect(nav.getByRole("link")).toHaveText(expected);
     await page.setViewportSize({ width: 1740, height: 1000 });
     const icons = await nav.locator("a > svg").evaluateAll((nodes) =>
