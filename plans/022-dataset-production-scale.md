@@ -4,7 +4,7 @@
 
 | Field | Value |
 | --- | --- |
-| Status | Local 115 MiB compatibility verified. Bounded staging completed the 10 GiB fixture and all ten standard cohorts returned 32 correct results. The warm latency verifier rejected the run, and warm mixed traffic completed 30 of 32 dataset reads. Job-local catalog reuse passed the 81 MiB verifier. The 10 GiB latency, cross-replica tenant isolation, and cloud gates remain open. |
+| Status | Local 115 MiB compatibility verified. The verified-binding build returned 32 correct results in all ten 10 GiB cohorts and both mixed waves. The warm deep-page p95 reached 1,041 ms against the 750 ms gate. Stable cold admission, cross-replica tenant isolation, and first-cloud qualification remain open. |
 | Source baseline | `codex/crab-datasets` rebased onto `f23a41a9249`, reviewed 2026-12-05. The qualification reports identify their captured binary separately. |
 | Priority, effort, risk | P0 · L · High, across publication, authorization, and retention |
 | First delivery | 10 GiB pre-sharded Parquet split with pinned browsing, one selective filter, and one-shard rebuild |
@@ -323,6 +323,10 @@ replacement revision. The Data Studio fixture covers projection and continuation
 | Paired replay after ingest (`dataset-paired-handoff-smoke-c.json`, `dataset-paired-handoff-smoke-d.json`) | Both 81 MiB runs completed every standard cohort and mixed request, and both replacements reopened zero unchanged source bodies. Warm first p95 was 266–415 ms. Warm deep p95 was 439–1,064 ms. Run D passed the verifier comparison with run A. Run C used the same test binary with an uncommitted plan edit and passed its individual verifier. Run D's warm equality p95 reached 2,867 ms with a maximum 1,834 ms spent in projection admission and zero new retention setup. |
 | Three-worker fixture staging (`dataset-parallel-fixture-smoke.json`, `dataset-parallel-fixture-gb.json`) | The exact 10 GiB fixture and query digests matched the previous serial run. Staging took 26m31s compared with 42m11s serially. All ten standard cohorts returned 32 correct results and the replacement reopened zero unchanged source objects. The verifier rejected the warm latency gate. Warm first/deep/equality/spread p95 was 1,351/2,365/1,780/1,099 ms. Both mixed runs completed all Git fetches and ref reads. Cold and warm mixed dataset runs completed 32 and 30 of 32. |
 | Job-local preparation catalogs (`dataset-preparation-catalog-smoke.json`) | All 20 focused tests and the 81 MiB verifier passed. Relative to the previous smoke run with identical fixture and query digests, preparation used 259 versus 496 body requests and the same 2,635,050 source bytes. Observed preparation time was 1.64s versus 9.89s. The HTTP test proves one preparation claim across two native shards and a separate claim for pages. |
+| Verified file and shard bindings (`dataset-projection-bindings-smoke.json`, `dataset-projection-bindings-smoke-b.json`, `dataset-projection-bindings-gb.json`) | At `964aadfab63`, 53 hydration tests, 12 focused server tests, and strict Clippy passed. Both 81 MiB runs reduced the warm deep wave from 288 to 84 body requests. Run B passed the verifier. Run A returned 8 of 32 cold equality pages and reported 24 page admission rejections. Both mixed waves in both runs returned all 32 dataset reads and all Git and ref peers. The 10 GiB replay used the same fixture and ordered query digests as the three-worker baseline. All ten standard and both mixed waves returned 32 correct results. Warm first, deep, equality, and spread p95 moved from 1,351/2,365/1,780/1,099 ms to 164/1,041/274/194 ms. The verifier rejected warm deep against the 750 ms gate. The warm deep wave made 209 instead of 295 body requests and read zero xorb bytes. Preparation used 1,878 instead of 3,185 body requests across the preparation and binding changes. Replacement reopened zero unchanged source objects. |
+
+The same verified-binding binary passed 115 MiB compatibility
+(`dataset-projection-bindings-mb.json`).
 
 The harness reports are worktree build artifacts. Archive their sanitized
 equivalents alongside the exact release build during qualification.
@@ -405,10 +409,14 @@ Record mixed-traffic evidence before the first cloud pilot. [Transfer admission]
 3. **D1.3 · Requalify the 10 GiB path (M).** After `sharded-smoke` reaches
    32 correct responses in every wave, run `gb` twice on fresh RustFS state
    using the same build. Stage with up to three workers and fold the shard
-   digests in manifest order. Warm deep reads consumed zero source response
-   bytes but made 295 body requests across the 32-reader wave. Attribute
-   catalog binding and reconstruction metadata reads separately and reuse
-   verified bindings within the retained catalog. Replay the qualifying
+   digests in manifest order. The latest warm deep wave spent a median 219 ms
+   in the page queue, with a maximum 876 ms waiting for a projection slot and
+   a median 21 ms reading ranges. The failed cold smoke wave spent a median
+   1.72 s waiting for a projection slot among successful requests. Measure
+   provider lease acquisition and shared capture separately, then keep
+   coalesced capture waiters from occupying the payload capacity. Attribute
+   remaining metadata bodies by object family before tuning the cache budget.
+   Replay the qualifying
    workload on the intended cloud and deployment profile. Compare ordered
    result hashes, latency, attributed reads, memory, disk, and unchanged-shard
    body reads to the declared gates. Keep the pilot private until D2 passes
