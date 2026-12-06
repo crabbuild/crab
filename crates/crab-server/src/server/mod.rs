@@ -194,20 +194,9 @@ impl Server {
         let router = self.cells().ok_or(crate::Error::Config(
             "repository catalog installation requires Cell routing",
         ))?;
-        let repositories = document
-            .repositories
-            .iter()
-            .filter(|record| {
-                record.application == crate::catalog::RepositoryApplicationState::CellReady
-            })
-            .map(|record| record.id)
-            .collect::<Vec<_>>();
-        // Every publisher validates Cell readiness before advancing the shared
-        // revision; otherwise import could make refresh skip unverified Cells.
-        router.verify_repositories(repositories).await?;
-        let next = crate::repository::catalog::materialize(&catalog, document).await?;
-        self.repositories.replace(next);
-        Ok(())
+        self.repositories
+            .install_catalog(&catalog, document, &router)
+            .await
     }
 
     fn native_is_alive(&self) -> bool {

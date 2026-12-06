@@ -347,6 +347,13 @@ def summarize(rows):
     return summary
 
 
+def host_load(limit):
+    load = os.getloadavg()
+    if limit is not None and load[0] > limit:
+        raise AssertionError(f"one-minute host load {load[0]:.2f} exceeds {limit:.2f}")
+    return load
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--server", action="append", required=True, metavar="NAME=BINARY")
@@ -357,18 +364,23 @@ def main():
     parser.add_argument("--write-requests", type=int, default=24, help="Writes per workload and trial")
     parser.add_argument("--concurrency", type=int, default=8)
     parser.add_argument("--trials", type=int, default=3)
+    routes = ("first", "second", "first-many", "both")
+    parser.add_argument("--route", choices=routes, action="append", help="Select a route shape. Repeat to compare several shapes.")
+    parser.add_argument("--max-load", type=float, help="Maximum one-minute host load before and after each timed sample")
     args = parser.parse_args()
     if not 1 <= args.concurrency <= args.repositories <= 1000 or min(args.requests, args.write_requests) < args.concurrency or args.trials < 1:
         parser.error("require 1 ≤ concurrency ≤ repositories ≤ 1000, request counts ≥ concurrency and trials ≥ 1")
     if not 0 <= args.primary_members <= 500:
         parser.error("require 0–500 synthetic primary members")
+    if args.max_load is not None and (not math.isfinite(args.max_load) or args.max_load <= 0):
+        parser.error("require a positive finite host load limit")
     args.artifacts.mkdir(parents=True, exist_ok=True)
     run = Path(tempfile.mkdtemp(prefix="catalog-perf-", dir=args.artifacts.resolve()))
     report = {
         "host": platform.platform(), "logical_cpus": os.cpu_count(), "repositories": args.repositories,
         "primary_members": args.primary_members, "rows": [],
         "workload": "persistent loopback HTTP, two processes, fresh RustFS object durability",
-        "binaries": {},
+        "binaries": {}, "max_one_minute_load": args.max_load,
     }
     print(f"Writing measurements to {run / 'results.json'}", flush=True)
     creation_ids = [request_id() for _ in range(args.repositories - 1)]
@@ -389,7 +401,8 @@ def main():
             order = deployed if trial % 2 == 0 else deployed[::-1]
             for name in ("catalog-read", "issue-read", "issue-write", "catalog-edit"):
                 count = args.write_requests if name in {"issue-write", "catalog-edit"} else args.requests
-                for route in ("first", "second", "first-many", "both"):
+                for route in dict.fromkeys(args.route or routes):
+                    wait("host load before comparison", lambda: host_load(args.max_load), timeout=900)
                     for label, ((first, second), records) in order:
                         ingresses, targets, workers = {
                             "first": ((first,), records[:1], 1),
@@ -398,8 +411,9 @@ def main():
                             "both": ((first, second), records, args.concurrency),
                         }[route]
                         row = {"server": label, "trial": trial + 1, "workload": name,
-                               "ingress": route, "workers": workers, "load_before": os.getloadavg()}
+                               "ingress": route, "workers": workers, "load_before": host_load(args.max_load)}
                         row.update(measure(ingresses, targets, name, workers, count))
+                        row["load_after"] = host_load(args.max_load)
                         report["rows"].append(row)
                         (run / "results.json").write_text(json.dumps(report, indent=2) + "\n")
                         print(json.dumps({k: v for k, v in row.items() if k != "success_ms"}, sort_keys=True), flush=True)
