@@ -7884,74 +7884,6 @@ html:has(.mobile-file-tree[data-state="open"]) {
 .data-chart {
   min-height: 300px;
 }
-.data-chart-controls {
-  display: flex;
-  flex-direction: row;
-  flex-wrap: wrap;
-  align-items: end;
-  gap: --spacing(3);
-  padding: --spacing(2.5) --spacing(3);
-  border-bottom: 1px solid var(--border);
-}
-.data-chart-controls > [data-slot="field"] {
-  min-width: 0;
-  width: min(100%, 15rem);
-}
-.data-chart-bars {
-  display: grid;
-  gap: 7px;
-  max-height: min(58vh, 620px);
-  padding: --spacing(3.5);
-  overflow: auto;
-}
-.data-chart-row {
-  display: grid;
-  grid-template-columns: minmax(80px, 160px) minmax(120px, 1fr) minmax(
-      60px,
-      auto
-    );
-  gap: --spacing(2.5);
-  align-items: center;
-  min-height: 22px;
-}
-.data-chart-label {
-  overflow: hidden;
-  font-size: var(--text-xs);
-  text-align: right;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.data-chart-track {
-  position: relative;
-  height: 12px;
-  overflow: hidden;
-  border-radius: 3px;
-  background: var(--muted);
-}
-.data-chart-bar {
-  position: absolute;
-  top: 0;
-  display: block;
-  height: 100%;
-  border-radius: inherit;
-  background: linear-gradient(90deg, var(--info), var(--success));
-}
-.data-chart-bar.negative {
-  background: var(--destructive);
-}
-.data-chart-zero {
-  position: absolute;
-  z-index: 1;
-  top: 0;
-  bottom: 0;
-  width: 1px;
-  background: var(--muted-foreground);
-  opacity: 0.7;
-}
-.data-chart-row code {
-  color: var(--muted-foreground);
-  font-size: var(--text-xs);
-}
 .data-chart-empty {
   display: grid;
   min-height: 300px;
@@ -8572,8 +8504,7 @@ html:has(.mobile-file-tree[data-state="open"]) {
     flex: 0 0 auto;
   }
   .data-query-actions,
-  .data-results-toolbar,
-  .data-chart-controls {
+  .data-results-toolbar {
     align-items: stretch;
     flex-direction: column;
   }
@@ -8597,9 +8528,6 @@ html:has(.mobile-file-tree[data-state="open"]) {
   .data-query-error {
     align-items: stretch;
     flex-direction: column;
-  }
-  .data-chart-row {
-    grid-template-columns: minmax(64px, 100px) minmax(80px, 1fr) auto;
   }
   .image-stage,
   .notebook-preview {

@@ -2535,6 +2535,9 @@ test("SQL workbench shares form controls and keeps chart axes keyboard accessibl
   ] as const) {
     await page.setViewportSize({ width, height: 900 });
     await selectTheme(page, theme);
+    await expect(
+      workbench.getByRole("combobox", { name: "Label", exact: true }),
+    ).toHaveText("name");
     await label.press("ArrowDown");
     const category = page.getByRole("option", {
       name: "category",
@@ -2544,9 +2547,11 @@ test("SQL workbench shares form controls and keeps chart axes keyboard accessibl
     await category.press("Enter");
     await expect(label).toBeFocused();
     await expect(label).toHaveText("category");
-    await expect(workbench.locator(".data-chart-label").first()).toHaveText(
-      "primary",
-    );
+    await expect(
+      workbench
+        .getByRole("img", { name: "Bar chart for query result" })
+        .locator("svg"),
+    ).toBeVisible();
     await value.press("ArrowDown");
     await expect(
       page.getByRole("option", { name: "category", exact: true }),
@@ -2555,9 +2560,30 @@ test("SQL workbench shares form controls and keeps chart axes keyboard accessibl
     await count.focus();
     await count.press("Enter");
     await expect(value).toBeFocused();
+    await expect(value).toHaveText("count");
     await expect(
-      workbench.getByRole("img", { name: "primary: 2", exact: true }),
+      workbench
+        .getByRole("img", { name: "Bar chart for query result" })
+        .locator("svg"),
     ).toBeVisible();
+    const chartData = workbench.getByText("Chart data", { exact: true });
+    if (width === 1280) await chartData.click();
+    await expect(
+      workbench.getByRole("row", { name: "primary 2" }),
+    ).toBeVisible();
+    const chartKind = workbench.getByRole("combobox", {
+      name: "Chart type",
+      exact: true,
+    });
+    await chartKind.click();
+    await page.getByRole("option", { name: "Donut", exact: true }).click();
+    await expect(
+      workbench
+        .getByRole("img", { name: "Donut for query result" })
+        .locator("svg"),
+    ).toBeVisible();
+    await chartKind.click();
+    await page.getByRole("option", { name: "Bar chart", exact: true }).click();
     await expect(
       workbench.locator(
         "select:visible, input:not([data-slot]):visible, button:not([data-slot]):visible",
@@ -3107,6 +3133,39 @@ test("Data Studio browses, charts, and filters a pinned index on mobile", async 
   await expect(
     charts
       .getByRole("img", { name: "Category counts for dataset page 1" })
+      .locator("svg"),
+  ).toBeVisible();
+  await kind.click();
+  await page.getByRole("option", { name: "Bar chart", exact: true }).click();
+  await expect(
+    charts
+      .getByRole("img", { name: "Bar chart for dataset page 1" })
+      .locator("svg"),
+  ).toBeVisible();
+  await kind.click();
+  await page.getByRole("option", { name: "Area", exact: true }).click();
+  await expect(
+    charts.getByRole("img", { name: "Area for dataset page 1" }).locator("svg"),
+  ).toBeVisible();
+  await kind.click();
+  await page.getByRole("option", { name: "Box plot", exact: true }).click();
+  await expect(
+    charts
+      .getByRole("img", { name: "Box plot for dataset page 1" })
+      .locator("svg"),
+  ).toBeVisible();
+  await kind.click();
+  await page.getByRole("option", { name: "Donut", exact: true }).click();
+  await expect(
+    charts
+      .getByRole("img", { name: "Donut for dataset page 1" })
+      .locator("svg"),
+  ).toBeVisible();
+  await kind.click();
+  await page.getByRole("option", { name: "Heatmap", exact: true }).click();
+  await expect(
+    charts
+      .getByRole("img", { name: "Heatmap for dataset page 1" })
       .locator("svg"),
   ).toBeVisible();
   await kind.click();
