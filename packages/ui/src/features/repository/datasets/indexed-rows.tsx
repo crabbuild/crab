@@ -496,8 +496,8 @@ function RowBrowser({
 
   return (
     <section className="min-w-0 rounded-lg border" aria-label="Indexed rows">
-      <header className="flex flex-wrap items-center justify-between gap-2 border-b px-3 py-2.5">
-        <div className="flex flex-wrap items-center gap-3">
+      <header className="flex flex-wrap items-center justify-between gap-2 border-b px-3 py-2">
+        <div className="flex flex-wrap items-center gap-2.5">
           <ToggleGroup
             type="single"
             role="group"
@@ -527,128 +527,128 @@ function RowBrowser({
               <GraphIcon /> Charts
             </ToggleGroupItem>
           </ToggleGroup>
-          <p className="text-sm text-muted-foreground tabular-nums">
+          <p className="text-xs text-muted-foreground tabular-nums sm:text-sm">
             {index.rows.toLocaleString()} {index.rows === 1 ? "row" : "rows"} in
             this split
           </p>
         </div>
-        {index.converted_parquet && (
-          <Button asChild size="sm" variant="outline">
-            <a
-              href={endpoint(repo, "datasets/parquet", selectors)}
-              download="dataset.parquet"
-            >
-              <DownloadIcon /> Download Parquet
-            </a>
-          </Button>
-        )}
-      </header>
-      <div className="flex flex-wrap items-start gap-2 border-b px-3 py-3">
-        {!index.sharded && (
-          <form
-            role="search"
-            aria-label="Search dataset rows"
-            className="flex min-w-56 max-w-md flex-1 flex-wrap gap-2"
-            onSubmit={(event) => {
-              event.preventDefault();
-              const term = query.trim();
-              if (
-                term &&
-                (Array.from(term).length < 3 ||
-                  new TextEncoder().encode(term).length > 256)
-              ) {
-                setSearchError(
-                  "Enter at least 3 characters and at most 256 bytes.",
-                );
-                return;
-              }
-              setSearchError("");
-              apply(
-                term ? { action: "search", query: term } : { action: "rows" },
-              );
-            }}
-          >
-            <Input
-              type="search"
-              placeholder="Search text"
-              aria-label="Search rows"
-              className="min-w-32 flex-1"
-              maxLength={256}
-              value={query}
-              aria-invalid={!!searchError}
-              aria-describedby={searchError ? searchHelp : undefined}
-              onChange={(event) => {
-                setQuery(event.target.value);
+        <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+          {!index.sharded && (
+            <form
+              role="search"
+              aria-label="Search dataset rows"
+              className="flex min-w-0 items-center gap-1.5"
+              onSubmit={(event) => {
+                event.preventDefault();
+                const term = query.trim();
+                if (
+                  term &&
+                  (Array.from(term).length < 3 ||
+                    new TextEncoder().encode(term).length > 256)
+                ) {
+                  setSearchError(
+                    "Enter at least 3 characters and at most 256 bytes.",
+                  );
+                  return;
+                }
                 setSearchError("");
+                apply(
+                  term ? { action: "search", query: term } : { action: "rows" },
+                );
               }}
-            />
-            <Button type="submit" size="sm" variant="outline">
-              <SearchIcon /> Search
-            </Button>
-            {searchError && (
-              <p
-                className="w-full text-sm text-destructive"
-                id={searchHelp}
-                role="alert"
-              >
-                {searchError}
-              </p>
-            )}
-          </form>
-        )}
-        {index.columns && (
-          <Popover>
-            <PopoverTrigger asChild>
-              <Button size="sm" variant="outline">
-                <ColumnsIcon /> Columns ({projected.length})
-              </Button>
-            </PopoverTrigger>
-            <PopoverContent
-              align="start"
-              className="max-h-72 overflow-auto p-3"
             >
-              <fieldset className="grid gap-2">
-                <legend className="mb-2 text-sm font-medium">
-                  Columns to read
-                </legend>
-                {index.columns.map(({ id, name }) => (
-                  <label
-                    key={id}
-                    className="flex items-start gap-2 break-all text-sm"
-                  >
-                    <input
-                      type="checkbox"
-                      className="mt-0.5 size-4 accent-primary"
-                      checked={projected.includes(id)}
-                      disabled={projected.length === 1 && projected[0] === id}
-                      onChange={() => {
-                        setProjected((current) =>
-                          current.includes(id)
-                            ? current.filter((column) => column !== id)
-                            : [...current, id],
-                        );
-                        setOffsets(FIRST_PAGE);
-                      }}
-                    />
-                    {name}
-                  </label>
-                ))}
-              </fieldset>
-            </PopoverContent>
-          </Popover>
-        )}
-        {(!index.sharded || equality) && (
-          <Button
-            size="sm"
-            variant={filterOpen ? "secondary" : "outline"}
-            aria-expanded={filterOpen}
-            aria-controls={filterControls}
-            onClick={() => setFilterOpen(!filterOpen)}
-          >
-            <FilterIcon /> Filter
-          </Button>
-        )}
-      </div>
+              <Input
+                type="search"
+                placeholder="Search text"
+                aria-label="Search rows"
+                className="h-7 w-36 text-sm sm:w-48"
+                maxLength={256}
+                value={query}
+                aria-invalid={!!searchError}
+                aria-describedby={searchError ? searchHelp : undefined}
+                onChange={(event) => {
+                  setQuery(event.target.value);
+                  setSearchError("");
+                }}
+              />
+              <Button type="submit" size="sm" variant="outline">
+                <SearchIcon /> Search
+              </Button>
+            </form>
+          )}
+          {index.columns && (
+            <Popover>
+              <PopoverTrigger asChild>
+                <Button size="sm" variant="outline">
+                  <ColumnsIcon /> Columns ({projected.length})
+                </Button>
+              </PopoverTrigger>
+              <PopoverContent
+                align="start"
+                className="max-h-72 overflow-auto p-3"
+              >
+                <fieldset className="grid gap-2">
+                  <legend className="mb-2 text-sm font-medium">
+                    Columns to read
+                  </legend>
+                  {index.columns.map(({ id, name }) => (
+                    <label
+                      key={id}
+                      className="flex items-start gap-2 break-all text-sm"
+                    >
+                      <input
+                        type="checkbox"
+                        className="mt-0.5 size-4 accent-primary"
+                        checked={projected.includes(id)}
+                        disabled={projected.length === 1 && projected[0] === id}
+                        onChange={() => {
+                          setProjected((current) =>
+                            current.includes(id)
+                              ? current.filter((column) => column !== id)
+                              : [...current, id],
+                          );
+                          setOffsets(FIRST_PAGE);
+                        }}
+                      />
+                      {name}
+                    </label>
+                  ))}
+                </fieldset>
+              </PopoverContent>
+            </Popover>
+          )}
+          {(!index.sharded || equality) && (
+            <Button
+              size="sm"
+              variant={filterOpen ? "secondary" : "outline"}
+              aria-expanded={filterOpen}
+              aria-controls={filterControls}
+              onClick={() => setFilterOpen(!filterOpen)}
+            >
+              <FilterIcon /> Filter
+            </Button>
+          )}
+          {index.converted_parquet && (
+            <Button asChild size="sm" variant="outline">
+              <a
+                href={endpoint(repo, "datasets/parquet", selectors)}
+                download="dataset.parquet"
+              >
+                <DownloadIcon /> Download Parquet
+              </a>
+            </Button>
+          )}
+        </div>
+      </header>
+      {searchError && (
+        <p
+          className="border-b bg-destructive/5 px-3 py-1.5 text-sm text-destructive"
+          id={searchHelp}
+          role="alert"
+        >
+          {searchError}
+        </p>
+      )}
       <div id={filterControls} hidden={!filterOpen}>
         {equality ? (
           <EqualityForm column={equality.name} onApply={apply} />
