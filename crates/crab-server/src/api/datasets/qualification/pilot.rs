@@ -25,7 +25,7 @@ const READERS: usize = 32;
 const PAGE_ROWS: u64 = 25;
 const START_KEY: u64 = SERIAL;
 const TIMED_PHASES: [&str; ReadTiming::NAMES.len()] = ReadTiming::NAMES;
-const COLD_CACHE_POLICY: &str = "dataset metadata and verified range caches evicted before each solo request and wave; RustFS and Git caches retained";
+const COLD_CACHE_POLICY: &str = "dataset metadata, retained projections, and verified range caches evicted before each cold solo request and wave; RustFS and Git caches retained";
 
 struct Scale {
     shards: usize,
@@ -398,7 +398,11 @@ async fn evict_dataset_caches(h: &Harness) {
         .sharded
         .evict_for_qualification()
         .await;
-    h.server.dataset_indexes.projections.clear_ranges();
+    h.server
+        .dataset_indexes
+        .projections
+        .evict_for_qualification()
+        .await;
 }
 
 async fn measure_wave<'a>(

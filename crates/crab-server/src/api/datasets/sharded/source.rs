@@ -147,10 +147,17 @@ impl<'a> Reader<'a> {
     async fn projection(&self) -> Result<&ProjectedRead, Problem> {
         self.native
             .get_or_try_init(|| async {
-                ProjectedRead::open(self.server, self.repo, self.cancel, self.reuse, self.timing)
-                    .boxed()
-                    .await?
-                    .ok_or(Problem::Content(StatusCode::TOO_MANY_REQUESTS))
+                ProjectedRead::open(
+                    self.server,
+                    self.repo,
+                    self.cancel,
+                    self.reuse
+                        .map(|reuse| (reuse, self.data.state_digest.as_str())),
+                    self.timing,
+                )
+                .boxed()
+                .await?
+                .ok_or(Problem::Content(StatusCode::TOO_MANY_REQUESTS))
             })
             .await
     }

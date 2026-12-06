@@ -323,8 +323,13 @@ equivalents alongside the exact release build during qualification.
 
 Interactive pages open their native projection session on first use. Shards
 in that page share the retained catalog, hydrator, staging, and transfer slot.
-The shared-capture implementation also lets overlapping pages use one session
-when their freshly verified catalog state and repository placement match.
+The shared-capture implementation lets overlapping and sequential pages use
+one session when their freshly verified catalog state and repository placement
+match. Each replica caches at most eight retained catalogs for up to ten
+seconds. A hit uses the exact state digest from the page's existing origin
+revalidation. Eviction drops the cache's ownership and drains active reads
+under the original claim. The cache can hold up to 64 MiB of idle staging
+reservations under the existing node disk budget.
 Each page keeps a separate transfer slot, cancellation token, and grant checks.
 Each pointer resolves from the pinned Git snapshot and binds to the retained
 catalog before its ranges are read. Preparation releases the session between
@@ -340,13 +345,11 @@ to distinct row groups. The 81 MiB fixture spreads them across all 20 groups.
 The slot owner can hand an acknowledged lease to a successor on the same replica
 after its previous reader has drained. Each slot covers at most one reader. An
 idle slot is released after 150 ms, and reuse ends two seconds after the original
-acquisition. The next latency pass should separate page queue time and retained
-catalog setup at 1/8/16/32 readers on the 10 GiB split. Trace lease expiration
-between neighboring cohorts and the cost of each retained capture leader.
-Evaluate a bounded reuse window for the same freshly verified catalog state.
-Keep fixed slot capacity, current grants, and cancellation checks in the
-before-and-after comparison. Record cold, warm, and mixed-traffic evidence
-before the first cloud pilot. [Transfer admission](../crates/crab-server/src/transfer_admission.rs)
+acquisition. Separate page queue time and retained catalog setup at
+1/8/16/32 readers on the 10 GiB split. Trace lease expiration between neighboring
+cohorts and the cost of each retained capture leader. Compare cold and warm
+latency with fixed slot capacity, current grants, and cancellation checks.
+Record mixed-traffic evidence before the first cloud pilot. [Transfer admission](../crates/crab-server/src/transfer_admission.rs)
 
 1. **D1.1 · Amortize native reads (M).** Trace admission wait, snapshot open,
    native retention, pointer verification, range fetch, decode, and response
@@ -554,7 +557,7 @@ python3 crab/scripts/e2e/run_dataset_scale.py --tier sharded-smoke --run-id data
 python3 crab/scripts/verify-dataset-scale-report.py --require-tier sharded-smoke "$CARGO_TARGET_DIR/dataset-smoke-01.json"
 ```
 
-The verifier rejects incomplete waves and applies the p95 limit in the `gb` tier. It checks body GETs and response bytes on solo reads and as a wave aggregate. The version-2 sharded report records same-key and spread waves. Cold runs evict dataset metadata and verified ranges and retain the RustFS and Git caches. The harness appends diagnostic cohorts for 1, 8, 16, and 32 readers and pairs dataset spread reads with real Git fetches and repository ref requests. The log records their separate completion and latency and their aggregate object-store traffic. The release gate still needs approved peer workload thresholds, per-reader I/O attribution, process-cold coverage, and the packaged deployment tests. Record each cache reset and the captured build digest. Fail verification when expected data, workload, fault, or provider evidence is missing. Capacity reports aggregate physical requests, including metadata calls, separately from the qualifying body GET gate.
+The verifier rejects incomplete waves and applies the p95 limit in the `gb` tier. It checks body GETs and response bytes on solo reads and as a wave aggregate. The version-2 sharded report records same-key and spread waves. Cold runs evict dataset metadata, retained projection sessions, and verified ranges and retain the RustFS and Git caches. The harness appends diagnostic cohorts for 1, 8, 16, and 32 readers and pairs dataset spread reads with real Git fetches and repository ref requests. The log records their separate completion and latency and their aggregate object-store traffic. The release gate still needs approved peer workload thresholds, per-reader I/O attribution, process-cold coverage, and the packaged deployment tests. Record each cache reset and the captured build digest. Fail verification when expected data, workload, fault, or provider evidence is missing. Capacity reports aggregate physical requests, including metadata calls, separately from the qualifying body GET gate.
 
 Keep diagnostic and release evidence distinct. The current runner drives the repository HTTP stack from a test binary and the verifier accepts only an identified loopback RustFS origin. The deployment gate must drive the packaged server over its deployed HTTP entry point. Add a provider-aware report contract that binds the release image digest, source revision, configuration digest, provider/region, topology, fixture, load tier, identity mode, and per-operation results. Exclude credentials and source or result values from the evidence bundle. Negative verifier fixtures must omit required coverage, change the image digest, hide an incomplete wave behind a warm-cache case, and omit a recovery outcome. Require nonzero exit for each fixture. [RustFS workflow](../.github/workflows/dataset-scale-rustfs.yml) · [Current verifier](../crab/scripts/verify-dataset-scale-report.py)
 

@@ -1,9 +1,4 @@
-use std::{
-    collections::HashMap,
-    io,
-    ops::Range,
-    sync::{Arc, Weak},
-};
+use std::{collections::HashMap, io, ops::Range, sync::Arc, time::Duration};
 
 use axum::{
     body::Body,
@@ -23,9 +18,13 @@ use crab_read::{
     ArtifactPointer, ProjectedArtifact, ProjectionSession, ReadError, VerifiedXorbCache,
     capsule_protocol::CapsuleRepositoryView,
 };
+use crab_remote_git::RepositoryIdentity;
 use crab_storage::{Store, StoreLayout};
 use futures_util::{StreamExt, TryStreamExt};
-use tokio::sync::{Mutex, OnceCell};
+use tokio::{
+    sync::{Mutex, OnceCell},
+    time::Instant,
+};
 use tokio_util::sync::{CancellationToken, DropGuard};
 use uuid::Uuid;
 
@@ -47,6 +46,8 @@ use super::ContentRequest;
 // The hydrator keeps its metadata files in private transfer staging. Payload
 // caching stays disabled so previews cannot grow an unaccounted cache.
 const CACHE_METADATA_BYTES: u64 = 8 * 1024 * 1024;
+const RETAINED_PROJECTIONS: usize = 8;
+const PROJECTION_REUSE_WINDOW: Duration = Duration::from_secs(10);
 
 pub(super) struct Capture {
     admission: ReadRetentionCapture,
@@ -113,55 +114,135 @@ struct ProjectionRuntime {
 }
 
 type ProjectionSlot = OnceCell<Arc<ProjectionRuntime>>;
-type ProjectionKey = (Uuid, u32, u64, String);
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct ProjectionKey {
+    repository: Uuid,
+    ownership_epoch: u32,
+    placement: RepositoryIdentity,
+    state: String,
+}
+
+impl ProjectionKey {
+    fn new(entry: &Repository, state: String) -> Self {
+        Self {
+            repository: entry.id,
+            ownership_epoch: entry.ownership_epoch,
+            placement: entry.identity.clone(),
+            state,
+        }
+    }
+}
+
+struct CachedProjection {
+    slot: Arc<ProjectionSlot>,
+    expires: Instant,
+    _cancel_expiry: DropGuard,
+}
+
+impl CachedProjection {
+    fn usable(&self) -> bool {
+        self.expires > Instant::now()
+            && self
+                .slot
+                .get()
+                .is_none_or(|runtime| runtime.retained.pin().is_ok())
+    }
+}
 
 #[derive(Default)]
 pub(in crate::api) struct ProjectionReuse {
     ranges: Arc<VerifiedXorbCache>,
-    active: Mutex<HashMap<ProjectionKey, Weak<ProjectionSlot>>>,
+    cached: Arc<Mutex<HashMap<ProjectionKey, CachedProjection>>>,
 }
 
 impl ProjectionReuse {
-    async fn slot(&self, entry: &Repository, state: String) -> Arc<ProjectionSlot> {
-        let key = (
-            entry.id,
-            entry.ownership_epoch,
-            entry.identity.placement_generation(),
-            state,
-        );
-        let mut active = self.active.lock().await;
-        active.retain(|_, slot| slot.strong_count() != 0);
-        let slot = active.entry(key).or_default();
-        if let Some(runtime) = slot.upgrade() {
-            return runtime;
+    async fn retained(&self, key: &ProjectionKey) -> Option<Arc<ProjectionRuntime>> {
+        let cached = self.cached.lock().await;
+        let entry = cached.get(key).filter(|entry| entry.usable())?;
+        entry.slot.get().cloned()
+    }
+
+    async fn slot(&self, server: &Server, key: ProjectionKey) -> Arc<ProjectionSlot> {
+        let mut cached = self.cached.lock().await;
+        if let Some(entry) = cached.get(&key).filter(|entry| entry.usable()) {
+            return Arc::clone(&entry.slot);
         }
-        let runtime = Arc::new(OnceCell::new());
-        *slot = Arc::downgrade(&runtime);
-        runtime
+        let victim = if cached.contains_key(&key) {
+            Some(key.clone())
+        } else if cached.len() == RETAINED_PROJECTIONS {
+            cached
+                .iter()
+                .min_by_key(|(_, entry)| entry.expires)
+                .map(|(key, _)| key.clone())
+        } else {
+            None
+        };
+        let evicted = victim.and_then(|key| cached.remove(&key));
+        let slot = Arc::new(OnceCell::new());
+        let expires = Instant::now() + PROJECTION_REUSE_WINDOW;
+        let expiry = CancellationToken::new();
+        cached.insert(
+            key.clone(),
+            CachedProjection {
+                slot: Arc::clone(&slot),
+                expires,
+                _cancel_expiry: expiry.clone().drop_guard(),
+            },
+        );
+        drop(cached);
+        drop(evicted);
+
+        // Eviction drops only the cache's ownership. Active reads and their
+        // workers keep the runtime until the last verified range drains.
+        let registry = Arc::downgrade(&self.cached);
+        let expected = Arc::downgrade(&slot);
+        let shutdown = server.cancellation.clone();
+        server.receives.spawn(async move {
+            tokio::select! {
+                () = expiry.cancelled() => return,
+                () = shutdown.cancelled() => {},
+                () = tokio::time::sleep_until(expires) => {},
+            }
+            let Some(registry) = registry.upgrade() else {
+                return;
+            };
+            let mut cached = registry.lock().await;
+            if cached
+                .get(&key)
+                .is_some_and(|entry| std::ptr::eq(expected.as_ptr(), Arc::as_ptr(&entry.slot)))
+            {
+                let evicted = cached.remove(&key);
+                drop(cached);
+                drop(evicted);
+            }
+        });
+        slot
     }
 
     #[cfg(test)]
-    pub(in crate::api) fn clear_ranges(&self) {
+    pub(in crate::api) async fn evict_for_qualification(&self) {
+        let evicted = std::mem::take(&mut *self.cached.lock().await);
+        drop(evicted);
         self.ranges.clear();
     }
 }
 
 pub(in crate::api) struct ProjectedRead {
     runtime: Arc<ProjectionRuntime>,
-    _slot: Option<Arc<ProjectionSlot>>,
     permit: Arc<transfer_admission::TransferPermit>,
     cancel: CancellationToken,
     _cancel_on_drop: DropGuard,
 }
 
 impl ProjectedRead {
-    // A fresh view identifies the retained runtime. Requests only share its
-    // catalog and cache. Each holds its own permit and authorizes its pointer.
+    // Reuse needs the state digest from this request's origin-revalidated view.
+    // Each reader still holds its own permit and authorizes its own pointer.
     pub(in crate::api) async fn open(
         server: &Server,
         entry: &Repository,
         cancellation: &CancellationToken,
-        reuse: Option<&ProjectionReuse>,
+        reuse: Option<(&ProjectionReuse, &str)>,
         timing: Option<&ReadTiming>,
     ) -> Result<Option<Self>, ApiError> {
         let cancel = cancellation.child_token();
@@ -177,6 +258,45 @@ impl ProjectedRead {
                 return Err(ReadError::from(error).into());
             }
         };
+        let cached = match reuse {
+            Some((reuse, state)) => {
+                reuse
+                    .retained(&ProjectionKey::new(entry, state.into()))
+                    .await
+            }
+            None => None,
+        };
+        let runtime = match cached {
+            Some(runtime) => runtime,
+            None => {
+                Self::capture(
+                    server,
+                    entry,
+                    &cancel,
+                    &permit,
+                    reuse.map(|(reuse, _)| reuse),
+                    timing,
+                )
+                .await?
+            }
+        };
+        runtime.retained.pin().map_err(ReadError::from)?;
+        Ok(Some(Self {
+            runtime,
+            permit,
+            cancel,
+            _cancel_on_drop: cancel_on_drop,
+        }))
+    }
+
+    async fn capture(
+        server: &Server,
+        entry: &Repository,
+        cancel: &CancellationToken,
+        permit: &Arc<transfer_admission::TransferPermit>,
+        reuse: Option<&ProjectionReuse>,
+        timing: Option<&ReadTiming>,
+    ) -> Result<Arc<ProjectionRuntime>, ApiError> {
         let capture = Phase::Capture
             .measure(timing, Capture::observe(server, &entry.layout))
             .await?;
@@ -184,7 +304,11 @@ impl ProjectedRead {
             .measure(timing, entry.open_git_view())
             .await?;
         let slot = match reuse {
-            Some(reuse) => Some(reuse.slot(entry, view.state_digest()).await),
+            Some(reuse) => Some(
+                reuse
+                    .slot(server, ProjectionKey::new(entry, view.state_digest()))
+                    .await,
+            ),
             None => None,
         };
         let initialize = || async {
@@ -196,7 +320,7 @@ impl ProjectedRead {
             let staging = Arc::new(
                 server
                     .local_staging
-                    .create(CACHE_METADATA_BYTES, &cancel)
+                    .create(CACHE_METADATA_BYTES, cancel)
                     .await
                     .map_err(io::Error::other)
                     .map_err(ReadError::from)?,
@@ -211,7 +335,7 @@ impl ProjectedRead {
                 identity.update(&entry.identity.placement_generation().to_be_bytes());
                 (Arc::clone(&reuse.ranges), *identity.finalize().as_bytes())
             });
-            let setup_permit = Arc::clone(&permit);
+            let setup_permit = Arc::clone(permit);
             let session_retention = retained.clone();
             let session = tokio::task::spawn_blocking(move || {
                 // Request cancellation can detach this blocking setup.
@@ -232,7 +356,7 @@ impl ProjectedRead {
                 _staging: staging,
             }))
         };
-        let runtime = match &slot {
+        match slot {
             Some(slot) => {
                 let waiting = Phase::SharedProjection.start(timing);
                 let runtime = slot
@@ -241,20 +365,10 @@ impl ProjectedRead {
                         initialize()
                     })
                     .await?;
-                Arc::clone(runtime)
+                Ok(Arc::clone(runtime))
             }
-            None => initialize().await?,
-        };
-        // The cohort slot is weakly held. Requests may only join a claim that
-        // still admits reads. The runtime drains its own pins after it is lost.
-        runtime.retained.pin().map_err(ReadError::from)?;
-        Ok(Some(Self {
-            runtime,
-            _slot: slot,
-            permit,
-            cancel,
-            _cancel_on_drop: cancel_on_drop,
-        }))
+            None => initialize().await,
+        }
     }
 
     pub(in crate::api) async fn bind(
@@ -404,4 +518,42 @@ pub(super) async fn download(
         }
     }
     Ok(response)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn cached_projection_slots_expire_without_new_requests() {
+        let server = Server::for_test(
+            std::collections::BTreeMap::<(String, String), Repository>::new().into(),
+            transfer_admission::TransferAdmission::new(
+                Store::new(Arc::new(object_store::memory::InMemory::new())),
+                "projection-test".into(),
+                1,
+            ),
+        );
+        let cache = ProjectionReuse::default();
+        let mut key = ProjectionKey {
+            repository: Uuid::new_v4(),
+            ownership_epoch: 1,
+            placement: RepositoryIdentity::new("provider", "repository", 1).unwrap(),
+            state: "oldest".into(),
+        };
+        let oldest = Arc::downgrade(&cache.slot(&server, key.clone()).await);
+        for index in 0..RETAINED_PROJECTIONS {
+            tokio::time::advance(Duration::from_millis(1)).await;
+            key.state = index.to_string();
+            cache.slot(&server, key.clone()).await;
+        }
+        assert!(oldest.upgrade().is_none());
+        assert_eq!(cache.cached.lock().await.len(), RETAINED_PROJECTIONS);
+
+        tokio::time::advance(PROJECTION_REUSE_WINDOW).await;
+        server.receives.close();
+        server.receives.wait().await;
+        assert!(cache.cached.lock().await.is_empty());
+        server.shutdown_runtimes().await.unwrap();
+    }
 }

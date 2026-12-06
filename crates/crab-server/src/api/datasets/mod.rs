@@ -254,6 +254,7 @@ struct Dataset {
     manifest: Manifest,
     snapshot: crab_remote_git::RemoteGitSnapshot,
     operation: OperationContext,
+    state_digest: String,
 }
 
 use crate::cells::repository::dataset_jobs::Artifact;
@@ -292,6 +293,7 @@ async fn open(
             manifest,
             snapshot,
             operation,
+            state_digest: opened.source.journal_state_digest,
         }),
         Err(error) => {
             operation.finish(Ok(())).await?;

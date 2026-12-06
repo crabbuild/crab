@@ -90,7 +90,7 @@ def verify(path: Path, tier: str) -> dict:
     }
     if tier != "mb":
         measurement.update(
-            cold_first="dataset metadata and verified range caches evicted before each solo request and wave; RustFS and Git caches retained",
+            cold_first="dataset metadata, retained projections, and verified range caches evicted before each cold solo request and wave; RustFS and Git caches retained",
             warm="same server after the preceding reads for the same operation",
             io_scope="solo request and concurrent wave aggregate",
             source_response_bytes="declared successful native xorb response ranges",

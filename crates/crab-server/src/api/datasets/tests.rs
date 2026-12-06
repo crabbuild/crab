@@ -806,10 +806,22 @@ async fn sharded_viewer_reuses_native_ranges_and_binds_continuations_to_revision
     assert_eq!(index["rows"], 3);
     assert_eq!(index["equality_field"], 1);
 
+    let prefix = repo.layout.read_retention_prefix();
+    let claims = || async {
+        repo.store
+            .list_prefix(&prefix)
+            .await
+            .unwrap()
+            .iter()
+            .filter(|object| object.location.as_ref().ends_with("/claim"))
+            .count()
+    };
+    let prior = claims().await;
     let path = format!("{root}/rows?{selectors}&length=1&columns=1");
     let page = h.json(&path, &cookie).await;
     assert_eq!(page["rows"], json!([{"row_idx":0,"row":{"key":"1"}}]));
     assert_eq!(page["next_offset"], 1);
+    assert_eq!(claims().await, prior + 1);
     let cursor = page["next_cursor"].as_str().unwrap();
     counter.reset();
     let continued = h.json(&format!("{path}&cursor={cursor}"), &cookie).await;
@@ -826,17 +838,6 @@ async fn sharded_viewer_reuses_native_ranges_and_binds_continuations_to_revision
         }),
         "paging within a native shard should reuse the same verified xorb ranges"
     );
-    let prefix = repo.layout.read_retention_prefix();
-    let claims = || async {
-        repo.store
-            .list_prefix(&prefix)
-            .await
-            .unwrap()
-            .iter()
-            .filter(|object| object.location.as_ref().ends_with("/claim"))
-            .count()
-    };
-    let prior = claims().await;
     let mut ordinary_transfers = Vec::new();
     for _ in 0..h.server.transfer_admission.available_permits() {
         ordinary_transfers.push(
@@ -865,16 +866,20 @@ async fn sharded_viewer_reuses_native_ranges_and_binds_continuations_to_revision
         ])
     );
     assert_eq!(
-        claims().await - prior,
-        1,
-        "all groups across both native shards share a retention claim"
+        claims().await,
+        prior + 1,
+        "sequential pages across both native shards share the retained catalog"
     );
     let first_request = h.server.cancellation.child_token();
+    let view = repo.revalidate(&h.server, &first_request).await.unwrap();
     let held = crate::api::artifact_content::ProjectedRead::open(
         &h.server,
         &repo,
         &first_request,
-        Some(&h.server.dataset_indexes.projections),
+        Some((
+            &h.server.dataset_indexes.projections,
+            &view.source.journal_state_digest,
+        )),
         None,
     )
     .await
@@ -912,11 +917,18 @@ async fn sharded_viewer_reuses_native_ranges_and_binds_continuations_to_revision
         catalog,
     )
     .await;
+    let view = repo
+        .revalidate(&h.server, &h.server.cancellation)
+        .await
+        .unwrap();
     let fresh = crate::api::artifact_content::ProjectedRead::open(
         &h.server,
         &repo,
         &h.server.cancellation,
-        Some(&h.server.dataset_indexes.projections),
+        Some((
+            &h.server.dataset_indexes.projections,
+            &view.source.journal_state_digest,
+        )),
         None,
     )
     .await
@@ -981,6 +993,19 @@ async fn sharded_viewer_reuses_native_ranges_and_binds_continuations_to_revision
 
     h.close().await;
     worker.await.unwrap().unwrap();
+    for claim in repo.store.list_prefix(&prefix).await.unwrap() {
+        if claim.location.as_ref().ends_with("/claim") {
+            assert!(
+                crab_coordination::read_retention::load_read_retention_root(
+                    repo.store.inner(),
+                    &claim.location,
+                )
+                .await
+                .unwrap()
+                .is_none()
+            );
+        }
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

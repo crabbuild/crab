@@ -1169,9 +1169,11 @@ Use `offset` for a direct seek. Send only one of `offset` and `cursor`.
 Sharded browsing reads projected Parquet column ranges through verified native
 chunk reads. Each page uses one pinned Git snapshot and checks current grants
 before returning rows. A page that reads native payloads shares one retained
-catalog and transfer admission across its shards and ranges. Overlapping
-pages with the same freshly verified catalog state can share its active
-retention claim. Each page keeps its own transfer admission, pinned pointer
+catalog and transfer admission across its shards and ranges. Each replica
+caches up to eight retained catalogs for up to ten seconds from capture.
+Reuse requires the same repository, ownership epoch, storage placement and
+origin-revalidated catalog state. Expiry retires the claim after its active
+reads drain. Each page keeps its own transfer admission, pinned pointer
 binding, cancellation, and access checks. Preparation releases its
 projection session between shards. Dataset pages can take up to
 eight of the twelve bulk read slots. Native projections use eight deployment
