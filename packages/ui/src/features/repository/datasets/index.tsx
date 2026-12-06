@@ -369,11 +369,11 @@ function DatasetSplits({
   const key = JSON.stringify([repo.id, rev, config, split?.split]);
   return (
     <>
-      <div className="flex flex-wrap items-end gap-3 rounded-lg border bg-muted/30 p-4">
-        <div className="grid min-w-36 gap-1">
+      <div className="flex flex-wrap items-center gap-x-3 gap-y-2 rounded-lg border bg-muted/30 px-3 py-2">
+        <div className="flex items-center gap-1.5">
           <label
             htmlFor={`${controlId}-config`}
-            className="text-xs font-medium"
+            className="text-xs font-medium text-muted-foreground"
           >
             Configuration
           </label>
@@ -385,7 +385,8 @@ function DatasetSplits({
           >
             <SelectTrigger
               id={`${controlId}-config`}
-              className="w-full max-w-64"
+              size="sm"
+              className="min-w-24 max-w-48"
             >
               <SelectValue placeholder="Select configuration" />
             </SelectTrigger>
@@ -404,8 +405,11 @@ function DatasetSplits({
             </SelectContent>
           </Select>
         </div>
-        <div className="grid min-w-36 gap-1">
-          <label htmlFor={`${controlId}-split`} className="text-xs font-medium">
+        <div className="flex items-center gap-1.5">
+          <label
+            htmlFor={`${controlId}-split`}
+            className="text-xs font-medium text-muted-foreground"
+          >
             Split
           </label>
           <Select
@@ -417,7 +421,8 @@ function DatasetSplits({
           >
             <SelectTrigger
               id={`${controlId}-split`}
-              className="w-full max-w-64"
+              size="sm"
+              className="min-w-20 max-w-48"
             >
               <SelectValue placeholder="Select split" />
             </SelectTrigger>
@@ -437,15 +442,58 @@ function DatasetSplits({
           </Select>
         </div>
         {split && (
-          <span className="self-end pb-1.5 font-mono text-xs text-muted-foreground">
+          <span className="font-mono text-xs text-muted-foreground">
             {split.sharded
               ? "Sharded Parquet"
               : `${split.files.length.toLocaleString()} ${split.files.length === 1 ? "file" : "files"}`}
           </span>
         )}
-        <div className="ml-auto flex flex-wrap gap-2">
+        {split?.viewer && !split.sharded && (
+          <nav
+            aria-label="Split views"
+            className="flex flex-wrap items-center gap-1.5 sm:border-l sm:pl-3"
+          >
+            <Button
+              asChild
+              size="sm"
+              variant={showingSql || showingProfile ? "outline" : "secondary"}
+            >
+              <Link
+                href={href({ config, split: split.split })}
+                aria-current={showingSql || showingProfile ? undefined : "page"}
+              >
+                <TableIcon /> Rows
+              </Link>
+            </Button>
+            <Button
+              asChild
+              size="sm"
+              variant={showingProfile ? "secondary" : "outline"}
+            >
+              <Link
+                href={href({ config, split: split.split, panel: "profile" })}
+                aria-current={showingProfile ? "page" : undefined}
+              >
+                <GraphIcon /> Profile
+              </Link>
+            </Button>
+            <Button
+              asChild
+              size="sm"
+              variant={showingSql ? "secondary" : "outline"}
+            >
+              <Link
+                href={href({ config, split: split.split, panel: "sql" })}
+                aria-current={showingSql ? "page" : undefined}
+              >
+                <CodeIcon /> SQL workbench
+              </Link>
+            </Button>
+          </nav>
+        )}
+        <div className="ml-auto flex flex-wrap items-center gap-1.5">
           {manifest.card && (
-            <Button asChild variant="outline" size="sm">
+            <Button asChild variant="ghost" size="sm">
               <Link
                 href={repoHref(repo, {
                   rev,
@@ -457,7 +505,7 @@ function DatasetSplits({
               </Link>
             </Button>
           )}
-          <Button asChild variant="outline" size="sm">
+          <Button asChild variant="ghost" size="sm">
             <Link
               href={repoHref(repo, { rev, path: MANIFEST_HEX, kind: "Blob" })}
             >
@@ -468,48 +516,6 @@ function DatasetSplits({
       </div>
       {split ? (
         <>
-          {split.viewer && !split.sharded && (
-            <nav aria-label="Split views" className="flex flex-wrap gap-2">
-              <Button
-                asChild
-                size="sm"
-                variant={showingSql || showingProfile ? "outline" : "secondary"}
-              >
-                <Link
-                  href={href({ config, split: split.split })}
-                  aria-current={
-                    showingSql || showingProfile ? undefined : "page"
-                  }
-                >
-                  <TableIcon /> Rows
-                </Link>
-              </Button>
-              <Button
-                asChild
-                size="sm"
-                variant={showingProfile ? "secondary" : "outline"}
-              >
-                <Link
-                  href={href({ config, split: split.split, panel: "profile" })}
-                  aria-current={showingProfile ? "page" : undefined}
-                >
-                  <GraphIcon /> Profile
-                </Link>
-              </Button>
-              <Button
-                asChild
-                size="sm"
-                variant={showingSql ? "secondary" : "outline"}
-              >
-                <Link
-                  href={href({ config, split: split.split, panel: "sql" })}
-                  aria-current={showingSql ? "page" : undefined}
-                >
-                  <CodeIcon /> SQL workbench
-                </Link>
-              </Button>
-            </nav>
-          )}
           {showingSql ? (
             <DatasetWorkbench
               key={key}
@@ -626,9 +632,42 @@ export default function RepositoryDatasets({
     });
 
   return (
-    <section className="min-w-0 space-y-4" aria-label="Data Studio">
-      <header className="flex flex-wrap items-center justify-between gap-3 border-b py-3">
-        <h1 className="text-xl font-semibold tracking-tight">Data Studio</h1>
+    <section className="min-w-0 space-y-2.5" aria-label="Data Studio">
+      <header className="flex flex-wrap items-center justify-between gap-2 border-b py-2">
+        <div className="flex flex-wrap items-center gap-3">
+          <h1 className="text-lg font-semibold tracking-tight">Data Studio</h1>
+          {(manifest.data || manifest.error) && (
+            <nav
+              aria-label="Dataset views"
+              className="flex items-center gap-1.5"
+            >
+              <Button
+                asChild
+                size="sm"
+                variant={browsing ? "outline" : "secondary"}
+              >
+                <Link
+                  href={href()}
+                  aria-current={browsing ? undefined : "page"}
+                >
+                  Splits
+                </Link>
+              </Button>
+              <Button
+                asChild
+                size="sm"
+                variant={browsing ? "secondary" : "outline"}
+              >
+                <Link
+                  href={href({ mode: "files" })}
+                  aria-current={browsing ? "page" : undefined}
+                >
+                  Browse files
+                </Link>
+              </Button>
+            </nav>
+          )}
+        </div>
         <div className="flex flex-wrap items-center gap-2">
           {revision && (
             <RevisionPicker
@@ -666,34 +705,6 @@ export default function RepositoryDatasets({
         </p>
       ) : (
         <>
-          {(manifest.data || manifest.error) && (
-            <nav aria-label="Dataset views" className="flex gap-2">
-              <Button
-                asChild
-                size="sm"
-                variant={browsing ? "outline" : "secondary"}
-              >
-                <Link
-                  href={href()}
-                  aria-current={browsing ? undefined : "page"}
-                >
-                  Splits
-                </Link>
-              </Button>
-              <Button
-                asChild
-                size="sm"
-                variant={browsing ? "secondary" : "outline"}
-              >
-                <Link
-                  href={href({ mode: "files" })}
-                  aria-current={browsing ? "page" : undefined}
-                >
-                  Browse files
-                </Link>
-              </Button>
-            </nav>
-          )}
           {browsing ? (
             <DatasetFiles
               key={folder}
