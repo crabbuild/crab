@@ -329,6 +329,16 @@ replacement revision. The Data Studio fixture covers projection and continuation
 The same verified-binding binary passed 115 MiB compatibility
 (`dataset-projection-bindings-mb.json`).
 
+After rebasing onto the Cellar catalog cutover, dataset recovery uses the
+shared alarm transaction and dataset operation IDs occupy their own range.
+At `23e8c962a17`, 14 focused server tests and both 81 MiB standard-wave
+verifiers passed (`dataset-capture-admission-cellar-smoke.json` and
+`dataset-capture-admission-cellar-smoke-b.json`). The first cold mixed wave
+returned 20 of 32 dataset pages with 12 page-admission rejections. The repeat
+and both warm mixed waves returned all 32. All Git and ref peers completed.
+Mixed results are checked from the run log. Include them in the automated
+pilot gate before claiming qualification.
+
 The harness reports are worktree build artifacts. Archive their sanitized
 equivalents alongside the exact release build during qualification.
 
