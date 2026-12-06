@@ -5,7 +5,11 @@ pub(super) async fn alarm(context: &Context) -> Result<()> {
     let storage = context.storage().map_err(Error::sdk)?;
     let now_ms = crate::cells::unix_now_ms()?;
     let ticket = storage
-        .transaction_sync(|storage| Ok(dataset_admission::due(&Transaction { storage, now_ms })?))
+        .transaction_sync(|storage| {
+            Ok(dataset_admission::due(&Transaction::alarm(
+                storage, now_ms,
+            ))?)
+        })
         .map_err(Error::sdk)?;
     let Some(ticket) = ticket else {
         return Ok(());
@@ -21,7 +25,7 @@ pub(super) async fn alarm(context: &Context) -> Result<()> {
         storage
             .transaction_sync(|storage| {
                 dataset_admission::Release::execute(
-                    &mut Transaction { storage, now_ms },
+                    &mut Transaction::alarm(storage, now_ms),
                     ticket.clone(),
                 )?;
                 Ok(())
